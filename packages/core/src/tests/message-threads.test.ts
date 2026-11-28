@@ -3,7 +3,9 @@ import { buildCacheKeepPrewarmBody, CacheKeepManager } from '../cachekeep.ts'
 import { signRequestBody } from '../cch.ts'
 import {
   __setLogTestSink,
+  formatLogLine,
   getLogLevel,
+  type LogLevel,
   type LogTestRecord,
   logger,
   setLogLevel,
@@ -1478,15 +1480,16 @@ async function observeAuditReply(
   prepared: ReturnType<MessageThreadTracker['prepare']>,
   id: string,
   content: unknown[],
+  deltas?: ReadonlyMap<number, readonly unknown[]>,
 ) {
   const events: unknown[] = [
     { type: 'message_start', message: { id, content: [] } },
   ]
   for (const [index, block] of content.entries()) {
-    events.push(
-      { type: 'content_block_start', index, content_block: block },
-      { type: 'content_block_stop', index },
-    )
+    events.push({ type: 'content_block_start', index, content_block: block })
+    for (const delta of deltas?.get(index) ?? [])
+      events.push({ type: 'content_block_delta', index, delta })
+    events.push({ type: 'content_block_stop', index })
   }
   events.push(
     { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
@@ -1494,6 +1497,200 @@ async function observeAuditReply(
   )
   await observeMessageThreadResponse(sse(events), prepared).text()
 }
+
+describe('message_thread_reply_diff', () => {
+  const text = { type: 'text', text: '<stream-tag> distinct reply text' }
+  const edited = { type: 'text', text: '<host-tag-longer> distinct reply text' }
+  const thinking = {
+    type: 'thinking',
+    thinking: 'distinct private reasoning',
+    signature: 'distinct-secret-signature',
+  }
+  const tool = {
+    type: 'tool_use',
+    id: 'distinct-call-id',
+    name: 'read',
+    input: { path: 'distinct-tool-argument' },
+  }
+
+  async function compare(
+    recorded: unknown[],
+    received: unknown[],
+    level: LogLevel = 'debug',
+    deltas?: ReadonlyMap<number, readonly unknown[]>,
+  ) {
+    const tracker = new MessageThreadTracker()
+    const original = input()
+    await observeAuditReply(
+      tracker.prepare(original),
+      'msg_diff',
+      recorded,
+      deltas,
+    )
+    const request = advance(original)
+    ;(request.body.messages as unknown[])[1] = {
+      role: 'assistant',
+      content: received,
+    }
+    const oldLevel = getLogLevel()
+    const records: LogTestRecord[] = []
+    setLogLevel(level)
+    __setLogTestSink((record) => records.push(record))
+    try {
+      const outgoing = await prepareMessageThreadRequest(tracker, {
+        session: request.session,
+        account: request.account,
+        credential: request.credential,
+        bodyText: JSON.stringify(request.body, null, 2),
+        headers: new Headers({ 'anthropic-beta': request.betas.join(',') }),
+      })
+      const diffs = records.filter(
+        ({ message }) => message === 'message_thread_reply_diff',
+      )
+      expect(diffs).toHaveLength(level === 'debug' ? 1 : 0)
+      if (level === 'debug') {
+        expect(diffs[0]?.level).toBe('debug')
+        expect(records).toContainEqual(
+          expect.objectContaining({
+            message: 'message_thread_create',
+            payload: expect.objectContaining({ reason: 'reply_changed' }),
+          }),
+        )
+      }
+      const wire = outgoing.bodyText
+      expect(JSON.parse(wire).thread).toEqual({ type: 'create' })
+      return { diff: diffs[0]?.payload, wire }
+    } finally {
+      setLogLevel(oldLevel)
+      __setLogTestSink(null)
+    }
+  }
+
+  test('locates a changed leading text tag and does not change request bytes', async () => {
+    const recorded = [thinking, text, tool]
+    const received = [thinking, edited, tool]
+    const { diff, wire } = await compare(recorded, received)
+    expect(diff).toMatchObject({
+      recorded_block_count: 3,
+      received_block_count: 3,
+      block_index: 1,
+      recorded_type: 'text',
+      received_type: 'text',
+      recorded_length: text.text.length,
+      received_length: edited.text.length,
+      recorded_hash: expect.stringMatching(/^[0-9a-f]{12}$/),
+      received_hash: expect.stringMatching(/^[0-9a-f]{12}$/),
+      diff_chunk: [0, 64],
+      only_on: null,
+    })
+    expect(diff?.recorded_hash).not.toBe(diff?.received_hash)
+    expect(wire).toBe((await compare(recorded, received, 'info')).wire)
+  })
+
+  test('identifies a thinking block omitted before a matching text block', async () => {
+    const { diff } = await compare([thinking, text], [text])
+    expect(diff).toMatchObject({
+      recorded_block_count: 2,
+      received_block_count: 1,
+      block_index: 0,
+      recorded_type: 'thinking',
+      received_type: null,
+      recorded_length: thinking.thinking.length,
+      recorded_signature_length: thinking.signature.length,
+      received_length: null,
+      diff_chunk: null,
+      only_on: 'recorded',
+    })
+  })
+
+  test('identifies changed tool input without logging any reply content', async () => {
+    const editedTool = { ...tool, input: { path: 'different-tool-argument' } }
+    const { diff } = await compare(
+      [text, tool, thinking],
+      [text, editedTool, thinking],
+    )
+    expect(diff).toMatchObject({
+      block_index: 1,
+      recorded_type: 'tool_use',
+      received_type: 'tool_use',
+      recorded_length: JSON.stringify(tool.input).length,
+      received_length: JSON.stringify(editedTool.input).length,
+      diff_chunk: null,
+      only_on: null,
+    })
+    const { diff: thinkingDiff } = await compare([thinking], [])
+    const { diff: textDiff } = await compare([text], [edited])
+    const logs = [diff, thinkingDiff, textDiff]
+      .map((payload) =>
+        formatLogLine(
+          'debug',
+          'message-threads',
+          'message_thread_reply_diff',
+          payload,
+        ),
+      )
+      .join('\n')
+    for (const secret of [
+      text.text,
+      edited.text,
+      tool.id,
+      tool.input.path,
+      editedTool.input.path,
+      thinking.thinking,
+      thinking.signature,
+    ])
+      expect(logs).not.toContain(secret)
+  })
+
+  test('locates a thinking change across streamed chunk boundaries', async () => {
+    const prefix = 'x'.repeat(63)
+    const recorded = { ...thinking, thinking: prefix, signature: '' }
+    const received = {
+      ...thinking,
+      thinking: `${prefix}🧪edited`,
+      signature: 'other-signature',
+    }
+    const { diff } = await compare(
+      [recorded],
+      [received],
+      'debug',
+      new Map([
+        [
+          0,
+          [
+            { type: 'thinking_delta', thinking: '\ud83e' },
+            { type: 'thinking_delta', thinking: '\uddeaoriginal' },
+            { type: 'signature_delta', signature: thinking.signature },
+          ],
+        ],
+      ]),
+    )
+    expect(diff).toMatchObject({
+      recorded_type: 'thinking',
+      received_type: 'thinking',
+      recorded_length: 73,
+      received_length: 71,
+      recorded_signature_length: thinking.signature.length,
+      received_signature_length: received.signature.length,
+      diff_chunk: [64, 128],
+    })
+  })
+
+  test('detects a same-length text change past the compared prefix', async () => {
+    const prefix = 'x'.repeat(32_768)
+    const { diff } = await compare(
+      [{ type: 'text', text: `${prefix}a` }],
+      [{ type: 'text', text: `${prefix}b` }],
+    )
+    expect(diff).toMatchObject({
+      block_index: 0,
+      recorded_length: 32_769,
+      received_length: 32_769,
+      diff_chunk: null,
+    })
+    expect(diff?.recorded_hash).not.toBe(diff?.received_hash)
+  })
+})
 
 test('usage-only fallback markers do not change reply fingerprints', async () => {
   const marker = {
