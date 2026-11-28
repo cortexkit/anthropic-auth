@@ -673,14 +673,14 @@ export function quotaPollCheckedAt(quota: OAuthQuotaSnapshot | undefined) {
     quota.extraUsage !== undefined ||
     standard.some((key) => quotaFieldSource(quota, key) === 'poll')
   if (!hasPoll) return 0
-  // Older mixed snapshots could put a header's clock here. Use only the
-  // surviving poll windows in that case; if none survived, the poll is due.
+  // Older mixed snapshots could put a header's clock here. Prefer any
+  // surviving poll-window clock over the possibly header-stamped clock.
   const topLevelIsHeader = standard.some(
     (key) =>
       quotaFieldSource(quota, key) === 'headers' &&
       quota[key]?.checkedAt === quota.checkedAt,
   )
-  return Math.max(
+  const checkedAt = Math.max(
     !topLevelIsHeader ? (quota.checkedAt ?? 0) : 0,
     ...(quota.scoped ?? []).map((window) => window.checkedAt),
     ...standard.map((key) =>
@@ -688,6 +688,23 @@ export function quotaPollCheckedAt(quota: OAuthQuotaSnapshot | undefined) {
         ? (quota[key]?.checkedAt ?? 0)
         : 0,
     ),
+  )
+  // A scoped array, even when empty, marks a poll whose clock can tie a header.
+  return topLevelIsHeader && checkedAt === 0 && Array.isArray(quota.scoped)
+    ? (quota.checkedAt ?? 0)
+    : checkedAt
+}
+
+export function quotaSnapshotIsHeaderOnly(quota: OAuthQuotaSnapshot): boolean {
+  return (
+    quota.source === 'headers' &&
+    quota.scoped === undefined &&
+    quota.extraUsage === undefined &&
+    quota.bindingWindowSource !== 'poll' &&
+    !quotaSnapshotOmitsFiveHour(quota) &&
+    quotaFieldSource(quota, 'five_hour') !== 'poll' &&
+    quotaFieldSource(quota, 'seven_day') !== 'poll' &&
+    (quota.checkedAt ?? 0) >= quotaSnapshotCheckedAt(quota)
   )
 }
 
@@ -743,6 +760,12 @@ export function mergeHeaderQuotaForPersistence(
   const pollCheckedAt = quotaPollCheckedAt(existing)
   const preservePollFields =
     pollCheckedAt > 0 && quotaPollCheckedAt(incoming) <= pollCheckedAt
+  // Two header-only snapshots share no poll clock to preserve. A late partial
+  // header should not date their merged snapshot before a retained window.
+  const keepExistingHeaderClock =
+    (existing.checkedAt ?? -1) > (incoming.checkedAt ?? -1) &&
+    quotaSnapshotIsHeaderOnly(existing) &&
+    quotaSnapshotIsHeaderOnly(incoming)
   const merged = {
     ...existing,
     ...incoming,
@@ -773,6 +796,7 @@ export function mergeHeaderQuotaForPersistence(
     ...(pollCheckedAt > 0 && {
       checkedAt: pollCheckedAt,
     }),
+    ...(keepExistingHeaderClock && { checkedAt: existing.checkedAt }),
   } satisfies OAuthQuotaSnapshot
   const fieldSources = fieldSourcesForMergedQuota(existing, incoming, merged)
   return {

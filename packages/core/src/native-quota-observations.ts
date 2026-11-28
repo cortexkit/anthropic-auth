@@ -2,6 +2,7 @@ import {
   type AccountStorage,
   getQuotaNextRefreshAt,
   type OAuthQuotaSnapshot,
+  quotaPollCheckedAt,
   quotaSnapshotCheckedAt,
 } from './accounts.ts'
 import { logger } from './logger.ts'
@@ -67,6 +68,19 @@ export class NativeQuotaObservations extends Map<
   private readonly publications = createNativeUsagePublisher('quota')
   // A header can replace the held reading without superseding the poll.
   private readonly polls = new Map<string, NativeQuotaObservation>()
+  // A newer poll can replace the record and then fail. Keep the last clock
+  // that was accepted so that failure does not let an older write through.
+  private readonly keptPollClocks = new Map<string, number>()
+
+  private rememberKeptPoll(key: string, checkedAt: number): void {
+    if ((this.keptPollClocks.get(key) ?? 0) >= checkedAt) return
+    this.keptPollClocks.delete(key)
+    if (this.keptPollClocks.size >= MAX_ACCOUNTS) {
+      const oldest = this.keptPollClocks.keys().next().value
+      if (oldest !== undefined) this.keptPollClocks.delete(oldest)
+    }
+    this.keptPollClocks.set(key, checkedAt)
+  }
 
   override set(accountId: string, observation: NativeQuotaObservation): this {
     const poll = this.polls?.get(accountId)
@@ -96,6 +110,7 @@ export class NativeQuotaObservations extends Map<
     now = Date.now(),
   ): { quota: OAuthQuotaSnapshot; clearAt?: number } | undefined {
     if (!lineage || !accountUuid) return undefined
+    const committedPollAt = quotaPollCheckedAt(committed)
     let result = committed
     let clearAt: number | undefined
     let matched = false
@@ -120,12 +135,19 @@ export class NativeQuotaObservations extends Map<
       )
         continue
       matched = true
-      result = fromNativeQuotaMap(
-        nativeQuotaCodec.merge(
-          result ? toNativeQuotaMap(result) : undefined,
-          toNativeQuotaMap(observation.entry.quota),
-        ),
+      // The store that queued the poll can expose it before the disk write.
+      // Keep the record for other readers, but don't replay it here.
+      if (
+        observation.entry.quota.source !== 'poll' ||
+        committedPollAt === 0 ||
+        committedPollAt < observation.entry.checkedAt
       )
+        result = fromNativeQuotaMap(
+          nativeQuotaCodec.merge(
+            result ? toNativeQuotaMap(result) : undefined,
+            toNativeQuotaMap(observation.entry.quota),
+          ),
+        )
       clearAt = Math.max(clearAt ?? 0, observation.quotaErrorClearedAt ?? 0)
     }
     return matched && result ? { quota: result, clearAt } : undefined
@@ -136,6 +158,14 @@ export class NativeQuotaObservations extends Map<
     observation: NativeQuotaObservation,
     write: (signal: AbortSignal) => Promise<boolean>,
   ): Promise<void> {
+    const pollKey =
+      observation.entry.quota.source === 'poll'
+        ? JSON.stringify([accountId, observation.lineage])
+        : undefined
+    const olderThanKeptPoll = () =>
+      pollKey !== undefined &&
+      (this.keptPollClocks.get(pollKey) ?? 0) > observation.entry.checkedAt
+    if (olderThanKeptPoll()) return Promise.resolve()
     const previous = this.get(accountId)
     if (
       !previous ||
@@ -144,7 +174,7 @@ export class NativeQuotaObservations extends Map<
         quotaSnapshotCheckedAt(observation.entry.quota)
     )
       this.set(accountId, observation)
-    const isPoll = observation.entry.quota.source === 'poll'
+    const isPoll = pollKey !== undefined
     const poll = this.polls.get(accountId)
     if (
       isPoll &&
@@ -168,12 +198,13 @@ export class NativeQuotaObservations extends Map<
             ? this.polls.get(accountId)
             : this.get(accountId)
           if (
-            current &&
-            current.lineage === observation.lineage &&
-            (isPoll
-              ? current.entry.checkedAt > observation.entry.checkedAt
-              : quotaSnapshotCheckedAt(current.entry.quota) >
-                quotaSnapshotCheckedAt(observation.entry.quota))
+            olderThanKeptPoll() ||
+            (current &&
+              current.lineage === observation.lineage &&
+              (isPoll
+                ? current.entry.checkedAt > observation.entry.checkedAt
+                : quotaSnapshotCheckedAt(current.entry.quota) >
+                  quotaSnapshotCheckedAt(observation.entry.quota)))
           )
             return
           kept = await write(this.publications.signal)
@@ -187,7 +218,10 @@ export class NativeQuotaObservations extends Map<
           }
           // A quota bookkeeping failure must not reject a successful poll.
         } finally {
-          if (!kept) {
+          if (kept) {
+            if (pollKey !== undefined)
+              this.rememberKeptPoll(pollKey, observation.entry.checkedAt)
+          } else {
             if (this.get(accountId) === observation) this.delete(accountId)
             if (this.polls.get(accountId) === observation)
               this.polls.delete(accountId)

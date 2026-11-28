@@ -568,14 +568,14 @@ test('new native header merges retain the poll clock even though legacy data cou
   expect(first.anthropic.source).toBe('headers')
   expect(first.anthropic.checkedAt).toBe(earlierPollAt)
   expect(second.anthropic.checkedAt).toBe(laterPollAt)
-  // Before the poll clock was retained, both histories produced the same map.
-  // Neither the two header windows nor the empty scoped list can recover it.
+  // Legacy header-stamped maps are indistinguishable from a same-ms tie.
+  // Use the shared timestamp conservatively rather than admitting older polls.
   const legacy = (map: NativeQuotaMap): NativeQuotaMap => ({
     ...map,
     anthropic: { ...map.anthropic, checkedAt: 2000 },
   })
   expect(legacy(first)).toEqual(legacy(second))
-  expect(quotaPollCheckedAt(fromNativeQuotaMap(legacy(first)))).toBe(0)
+  expect(quotaPollCheckedAt(fromNativeQuotaMap(legacy(first)))).toBe(2000)
   const latePoll = toNativeQuotaMap({
     accountIdentity: 'synthetic-account-A',
     source: 'poll',
@@ -605,8 +605,7 @@ test('new native header merges retain the poll clock even though legacy data cou
   expect(afterSecond.checkedAt).toBe(laterPollAt)
   expect(afterSecond.scoped).toEqual([])
   expect(afterSecond.extraUsage).toBeUndefined()
-  // A legacy snapshot without a recoverable poll clock may already have seen
-  // a later poll. Leave it alone until a poll newer than the headers arrives.
+  // The original poll clock is ambiguous; the late poll still cannot win.
   expect(nativeQuotaCodec.merge(legacy(first), latePoll)).toEqual(legacy(first))
 })
 
