@@ -12,23 +12,25 @@ import {
 import { basename, dirname, join } from 'node:path'
 import { readVaultRoster } from '@cortexkit/common-auth/claustrum'
 import {
-  type AccountOperationError,
   type AccountStorage,
   acquireRefreshFileLock,
+  failClosedOnUnknownQuota,
   getKillswitchThresholdsForAccount,
   getQuotaCheckIntervalMs,
   getQuotaMinimumRemainingThresholds,
   getScopedQuotaWindowForModel,
   isKillswitchEnabled,
-  isPermanentRefreshError,
   type OAuthQuotaSnapshot,
   quotaFieldSource,
   quotaRefusalRetryAfterSeconds,
   quotaRefusalTiming,
+  quotaSnapshotModelScopeIsExhausted,
   quotaSnapshotOmitsFiveHour,
   quotaSnapshotPassesModelScope,
+  quotaSnapshotPassesPolicy,
+  quotaWindowHasReset,
 } from './accounts.ts'
-import { logger } from './logger.ts'
+import { logger, shouldEmit } from './logger.ts'
 import { isClaudeFableOrMythos5Model } from './models.ts'
 import type { NativeQuotaPolicyLimit } from './native-account-runtime.ts'
 import {
@@ -154,13 +156,53 @@ export class StickyQuotaRetryCounter {
   }
 }
 
+/** A terminal local OAuth refusal; account selection cannot always return HTTP. */
+export class NativeLocalReauthError extends Error {
+  readonly kind = 'local-oauth-reauth'
+  readonly status = 401
+
+  response(): Response {
+    return Response.json(
+      {
+        type: 'error',
+        error: { type: 'authentication_error', message: this.message },
+      },
+      { status: this.status },
+    )
+  }
+}
+
+export function createOAuthReauthError(input: {
+  mainRequiresReauth?: boolean
+  fallbackReauthLabels?: readonly string[]
+  modelName?: string
+  quotaReason?: string
+}): NativeLocalReauthError | undefined {
+  const scope = input.modelName ? ` for ${input.modelName}` : ''
+  const labels = input.fallbackReauthLabels ?? []
+  const fallback = `Fallback Claude OAuth ${labels.length === 1 ? 'account requires' : 'accounts require'} re-login: ${labels.join(', ')}.`
+  const authentication = input.mainRequiresReauth
+    ? `Main Claude OAuth account requires re-login, and no fallback OAuth account is currently routable${scope}.${labels.length ? ` ${fallback}` : ''}`
+    : labels.length
+      ? `${fallback} No OAuth account is currently routable${scope}.`
+      : undefined
+  if (!authentication) return undefined
+  const error = new NativeLocalReauthError(
+    input.quotaReason
+      ? `${authentication} ${input.quotaReason}`
+      : authentication,
+  )
+  error.name = 'NativeLocalReauthError'
+  return error
+}
+
 /**
  * Build the terminal response for a complete sticky quota pool that has no
  * eligible route. This prevents callers from silently falling through to the
  * main account after the router deliberately excluded it.
  */
 export function createStickyNoRouteResponse(input: {
-  mainRefreshError?: AccountOperationError
+  mainRequiresReauth?: boolean
   fallbackReauthLabels?: readonly string[]
   routeQuotas: readonly OAuthQuotaSnapshot[]
   routeIdentities?: readonly (string | undefined)[]
@@ -168,6 +210,7 @@ export function createStickyNoRouteResponse(input: {
   storage?: AccountStorage | null
   sessionId?: string | null
   vaultPolicyLimits?: readonly NativeQuotaPolicyLimit[]
+  providerLimitNames?: readonly string[]
   waitForReset?: boolean
   modelId?: string
   now?: number
@@ -179,39 +222,17 @@ export function createStickyNoRouteResponse(input: {
         .find(Boolean)?.modelName
     : undefined
 
-  let authenticationMessage: string | undefined
-  if (isPermanentRefreshError(input.mainRefreshError)) {
-    authenticationMessage = modelName
-      ? `Main Claude OAuth account requires re-login, and no fallback OAuth account is currently routable for ${modelName}.`
-      : 'Main Claude OAuth account requires re-login, and no fallback OAuth account is currently routable.'
-  } else if (input.fallbackReauthLabels?.length) {
-    const scope = modelName ? ` for ${modelName}` : ''
-    authenticationMessage = `No OAuth account is currently routable${scope}. Fallback Claude OAuth accounts require re-login: ${input.fallbackReauthLabels.join(', ')}.`
-  }
-  if (authenticationMessage) {
-    return new Response(
-      JSON.stringify({
-        type: 'error',
-        error: {
-          type: 'authentication_error',
-          message: authenticationMessage,
-        },
-      }),
-      {
-        status: 401,
-        headers: { 'content-type': 'application/json' },
-      },
-    )
-  }
+  const reauth = createOAuthReauthError({ ...input, modelName })
+  if (reauth) return reauth.response()
 
+  const now = input.now ?? Date.now()
   const scopedBlocked = Boolean(
     modelId &&
       input.routeQuotas.length > 0 &&
-      input.routeQuotas.every(
-        (quota) => !quotaSnapshotPassesModelScope(quota, modelId),
+      input.routeQuotas.every((quota) =>
+        quotaSnapshotModelScopeIsExhausted(quota, modelId, now),
       ),
   )
-  const now = input.now ?? Date.now()
   const timing = quotaRefusalTiming({
     readings: input.routeQuotas.map((quota, index) => ({
       quota,
@@ -233,11 +254,13 @@ export function createStickyNoRouteResponse(input: {
         : 'quota floor',
   )
   const reason = limitNames
-    ? `No vault account currently satisfies quota policy: ${limitNames.join(', ')}. Open /claude → Killswitch / Quota to change these limits.`
+    ? `${input.providerLimitNames?.length ? 'Quota policy blocks some vault accounts' : 'No vault account currently satisfies quota policy'}: ${limitNames.join(', ')}. Open /claude → Killswitch / Quota to change these limits.`
     : scopedBlocked && modelName
       ? `${modelName} weekly limit reached, no routable OAuth accounts.`
       : 'No OAuth account currently satisfies sticky-balanced quota policy.'
-  return createQuotaRefusalResponse(reason, timing, now)
+  return createQuotaRefusalResponse(reason, timing, now, {
+    providerLimitNames: input.providerLimitNames,
+  })
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -419,6 +442,33 @@ export function stickyQuotaSnapshotIsFresh(
   now = Date.now(),
   modelId?: string,
 ) {
+  return stickyQuotaWindowsAreFresh(
+    quota,
+    storage,
+    now,
+    getScopedQuotaWindowForModel(quota, modelId),
+  )
+}
+
+export function stickyQuotaAdmissionIsFresh(
+  quota: OAuthQuotaSnapshot | undefined,
+  storage: AccountStorage | null,
+  now = Date.now(),
+  modelId?: string,
+) {
+  const scoped = getScopedQuotaWindowForModel(quota, modelId)
+  return (
+    stickyQuotaWindowsAreFresh(quota, storage, now, scoped) &&
+    !quotaWindowHasReset(scoped, now)
+  )
+}
+
+function stickyQuotaWindowsAreFresh(
+  quota: OAuthQuotaSnapshot | undefined,
+  storage: AccountStorage | null,
+  now: number,
+  scoped: ReturnType<typeof getScopedQuotaWindowForModel>,
+) {
   const maxAge = getQuotaCheckIntervalMs(storage)
   const standardFresh = (['five_hour', 'seven_day'] as const).every((key) => {
     if (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota)) return true
@@ -426,7 +476,6 @@ export function stickyQuotaSnapshotIsFresh(
     return Boolean(window && now - window.checkedAt < maxAge)
   })
   if (!standardFresh) return false
-  const scoped = getScopedQuotaWindowForModel(quota, modelId)
   return !scoped || now - scoped.checkedAt < maxAge
 }
 
@@ -501,7 +550,27 @@ export function stickyRouteCandidateWeight(input: {
   const { candidate, storage } = input
   const quota = knownQuota(candidate.quota)
   if (!quota) return 0
-  if (!stickyQuotaSnapshotIsFresh(quota, storage, now, input.modelId)) {
+  const scoped = getScopedQuotaWindowForModel(quota, input.modelId)
+  const scopedExpired = quotaWindowHasReset(scoped, now)
+  // Expiry makes a scope due for polling, but a failed poll must not make the
+  // router use the expired percentage or discard otherwise usable evidence.
+  if (
+    !stickyQuotaWindowsAreFresh(
+      quota,
+      storage,
+      now,
+      scopedExpired ? undefined : scoped,
+    )
+  ) {
+    return 0
+  }
+  if (
+    scopedExpired &&
+    (!quotaSnapshotPassesModelScope(quota, input.modelId, storage, now) ||
+      remainingThreshold(storage, candidate.accountId, 'scoped') > 0 ||
+      (isKillswitchEnabled(storage) && failClosedOnUnknownQuota(storage)))
+  ) {
+    input.onPolicyBlock?.('model-scoped')
     return 0
   }
   const weights: number[] = []
@@ -527,8 +596,8 @@ export function stickyRouteCandidateWeight(input: {
       ),
     )
   }
-  if (input.family === 'fable') {
-    const window = getScopedQuotaWindowForModel(quota, input.modelId)
+  if (input.family === 'fable' && !scopedExpired) {
+    const window = scoped
     if (window && Number.isFinite(window.remainingPercent)) {
       if (
         window.remainingPercent <=
@@ -554,12 +623,9 @@ export function stickyRouteKnownFableExhausted(
   now = Date.now(),
 ) {
   const quota = knownQuota(candidate.quota)
-  const window = getScopedQuotaWindowForModel(quota, 'claude-fable-5')
-  return Boolean(
-    window &&
-      stickyQuotaSnapshotIsFresh(quota, storage, now, 'claude-fable-5') &&
-      Number.isFinite(window.remainingPercent) &&
-      window.remainingPercent <= 0,
+  return (
+    stickyQuotaSnapshotIsFresh(quota, storage, now, 'claude-fable-5') &&
+    quotaSnapshotModelScopeIsExhausted(quota, 'claude-fable-5', now)
   )
 }
 
@@ -767,6 +833,7 @@ function quotaBlockerInForce(
  */
 export function createExhaustedNoRouteResponse(input: {
   exhausted: readonly StickyQuotaBlocker[]
+  providerLimitNames?: readonly string[]
   storage?: AccountStorage | null
   sessionId?: string | null
   now?: number
@@ -788,6 +855,7 @@ export function createExhaustedNoRouteResponse(input: {
       }),
     },
     now,
+    { providerLimitNames: input.providerLimitNames },
   )
 }
 
@@ -848,6 +916,108 @@ const localRecoveries = new Map<string, Promise<void>>()
 const warnedInvalidStates = new Set<string>()
 
 class InvalidStateRepairError extends Error {}
+
+export type WarmRetryRejection =
+  | NativeQuotaPolicyLimit
+  | 'excluded'
+  | 'missing-identity'
+  | 'credential-unavailable'
+  | 'not-candidate'
+  | 'quota-exhausted'
+  | 'quota-unknown'
+  | 'quota-stale'
+  | 'quota-invalid'
+
+export type RetryAccountCandidate = {
+  candidate: StickyRouteCandidate
+  ineligibleReason?: WarmRetryRejection
+  /** Null means the host checked for a blocker and found none. */
+  hostBlocker?: StickyQuotaBlocker['reason'] | null
+  policyLimits?: readonly NativeQuotaPolicyLimit[]
+}
+
+export function logRetryAccountChoice(input: {
+  sessionId: string
+  accountId: string
+  modelId?: string
+  family: StickyRouteFamily
+  storage: AccountStorage | null
+  routingUsable: boolean
+  routingAccountId?: string
+  pinnedAccountId?: string
+  preferredAccountId?: string
+  candidates: () => readonly RetryAccountCandidate[]
+  warmRejection?: WarmRetryRejection
+  now?: number
+}) {
+  if (!shouldEmit('debug')) return
+  const now = input.now ?? Date.now()
+  const activity = sessionCacheActivity.lastAcceptedAccount(input.sessionId)
+  const candidates = input.candidates()
+  const warmReason = !activity
+    ? 'cache-missing'
+    : activity.expiresAt <= now
+      ? 'cache-expired'
+      : activity.accountId === input.accountId
+        ? 'warm-selected'
+        : input.routingUsable
+          ? 'routed'
+          : (input.warmRejection ??
+            candidates.find(
+              (entry) => entry.candidate.accountId === activity.accountId,
+            )?.ineligibleReason ??
+            'not-candidate')
+  logger.debug('sticky-routing', 'retry account choice', {
+    sessionId: input.sessionId,
+    accountId: input.accountId,
+    modelId: input.modelId,
+    routingUsable: input.routingUsable,
+    routingAccountId: input.routingAccountId ?? null,
+    pinnedAccountId: input.pinnedAccountId ?? null,
+    preferredAccountId: input.preferredAccountId ?? null,
+    warmAccountId: activity?.accountId ?? null,
+    warmExpiresAt: activity?.expiresAt ?? null,
+    warmReason,
+    candidates: candidates.map(
+      ({ candidate, ineligibleReason, hostBlocker, policyLimits }) => {
+        const quota = knownQuota(candidate.quota)
+        const weightLimits = new Set<NativeQuotaPolicyLimit>()
+        const weight = stickyRouteCandidateWeight({
+          candidate,
+          family: input.family,
+          modelId: input.modelId,
+          storage: input.storage,
+          now,
+          onPolicyBlock: (limit) => weightLimits.add(limit),
+        })
+        return {
+          accountId: candidate.accountId,
+          order: candidate.order,
+          ineligibleReason: ineligibleReason ?? null,
+          quotaState: !quota
+            ? 'unknown'
+            : stickyQuotaSnapshotIsFresh(
+                  quota,
+                  input.storage,
+                  now,
+                  input.modelId,
+                )
+              ? 'fresh'
+              : 'stale',
+          floorPassed: quotaSnapshotPassesPolicy(quota, input.storage),
+          policyLimits: policyLimits ?? [],
+          weight,
+          weightLimits: [...weightLimits],
+          blocker:
+            stickyQuotaBlockerInForce({ quota, modelId: input.modelId, now })
+              ?.reason ?? null,
+          hostBlockerChecked: hostBlocker !== undefined,
+          hostBlocker: hostBlocker ?? null,
+        }
+      },
+    ),
+  })
+}
 
 export class StickySessionRouter {
   private loaded = false
@@ -1410,6 +1580,10 @@ export class StickySessionRouter {
     preferredAccountId?: string
     /** Prefer live cache activity over the sticky assignment when choosing our own retry. */
     preferWarmRetryAccount?: boolean
+    /** Include the host's retry filters in diagnostics, even for accounts not passed to the resolver. */
+    retryPool?: () => readonly RetryAccountCandidate[]
+    /** Account ID from routing advice the host could not admit. */
+    rejectedRoutingAccountId?: string
     excludeAccountIds?: ReadonlySet<string>
     /** Leave the current pin intact when selection cannot offer an account. */
     preserveOnNoCandidate?: boolean
@@ -1445,43 +1619,115 @@ export class StickySessionRouter {
       !input.excludeAccountIds?.has(candidate.accountId) &&
       (!input.accountIdentities ||
         identityForAccount(candidate.accountId) !== undefined)
-    const warm =
-      input.preferWarmRetryAccount && !input.routingAccountId
-        ? sessionCacheActivity.warmRetryAccount(
-            input.sessionId,
-            input.candidates.filter(canSelect),
-            (candidate) => candidate.accountId,
-            this.now(),
-          )
-        : undefined
-    const warmRetry =
-      warm &&
-      !stickyQuotaBlockerInForce({
-        quota: warm.quota,
-        modelId: input.modelId,
-        now: this.now(),
-      }) &&
-      (stickyRouteCandidateWeight({
-        candidate: warm,
-        family: input.family,
-        modelId: input.modelId,
-        storage: input.storage,
-        now: this.now(),
-      }) > 0 ||
-        (!knownQuota(warm.quota) &&
-          input.candidates.every(
-            (candidate) =>
-              !canSelect(candidate) || !knownQuota(candidate.quota),
-          )))
-        ? warm
-        : undefined
+    const candidates = input.candidates.filter(canSelect)
+    const routed = input.routingAccountId
+      ? candidates.find(
+          (candidate) => candidate.accountId === input.routingAccountId,
+        )
+      : undefined
+    const retryNow = this.now()
+    let warmRejection: WarmRetryRejection | undefined
+    const warmRetry = (() => {
+      if (!input.preferWarmRetryAccount || routed) return undefined
+      const warm = sessionCacheActivity.warmRetryAccount(
+        input.sessionId,
+        input.candidates,
+        (candidate) => candidate.accountId,
+        retryNow,
+      )
+      if (!warm) return undefined
+      if (!canSelect(warm)) {
+        warmRejection = input.excludeAccountIds?.has(warm.accountId)
+          ? 'excluded'
+          : 'missing-identity'
+        return undefined
+      }
+      if (
+        stickyQuotaBlockerInForce({
+          quota: warm.quota,
+          modelId: input.modelId,
+          now: retryNow,
+        })
+      ) {
+        warmRejection = 'quota-exhausted'
+        return undefined
+      }
+      const quota = knownQuota(warm.quota)
+      if (!quota) {
+        if (candidates.every((candidate) => !knownQuota(candidate.quota)))
+          return warm
+        warmRejection = 'quota-unknown'
+        return undefined
+      }
+      if (
+        stickyRouteCandidateWeight({
+          candidate: warm,
+          family: input.family,
+          modelId: input.modelId,
+          storage: input.storage,
+          now: retryNow,
+          onPolicyBlock: (limit) => {
+            warmRejection ??= limit
+          },
+        }) > 0
+      )
+        return warm
+      warmRejection ??= stickyQuotaSnapshotIsFresh(
+        quota,
+        input.storage,
+        retryNow,
+        input.modelId,
+      )
+        ? 'quota-invalid'
+        : 'quota-stale'
+      return undefined
+    })()
+    const retryPick =
+      (input.preferWarmRetryAccount ? routed : undefined) ?? warmRetry
     const cached = this.state.assignments[key]
+    const logChoice = (accountId: string) => {
+      if (!input.preferWarmRetryAccount) return
+      logRetryAccountChoice({
+        sessionId: input.sessionId,
+        accountId,
+        modelId: input.modelId,
+        family: input.family,
+        storage: input.storage,
+        routingUsable: routed !== undefined,
+        routingAccountId:
+          input.routingAccountId ?? input.rejectedRoutingAccountId,
+        pinnedAccountId: cached && this.logicalAccountId(cached),
+        preferredAccountId: input.preferredAccountId,
+        now: retryNow,
+        warmRejection,
+        candidates: () => {
+          const entries = new Map(
+            input
+              .retryPool?.()
+              .map((entry) => [entry.candidate.accountId, entry]),
+          )
+          for (const candidate of input.candidates) {
+            const previous = entries.get(candidate.accountId)
+            entries.set(candidate.accountId, {
+              ...previous,
+              candidate,
+              ineligibleReason: !canSelect(candidate)
+                ? input.excludeAccountIds?.has(candidate.accountId)
+                  ? 'excluded'
+                  : 'missing-identity'
+                : undefined,
+            })
+          }
+          return [...entries.values()]
+        },
+      })
+    }
     if (
       cached &&
       this.assignmentIsActive(cached) &&
       matchesAffinity(cached) &&
       matchesAccountIdentity(cached) &&
-      (!warmRetry || this.logicalAccountId(cached) === warmRetry.accountId) &&
+      (!retryPick || this.logicalAccountId(cached) === retryPick.accountId) &&
       input.retainAccountIds.has(this.logicalAccountId(cached)) &&
       !input.excludeAccountIds?.has(this.logicalAccountId(cached))
     ) {
@@ -1492,6 +1738,7 @@ export class StickySessionRouter {
         })
       }
       commitRequestChange(() => this.retryChange(key))
+      logChoice(this.logicalAccountId(cached))
       return {
         accountId: this.logicalAccountId(cached),
         assignment: { ...cached },
@@ -1513,12 +1760,13 @@ export class StickySessionRouter {
       current &&
       matchesAffinity(current) &&
       matchesAccountIdentity(current) &&
-      (!warmRetry || this.logicalAccountId(current) === warmRetry.accountId) &&
+      (!retryPick || this.logicalAccountId(current) === retryPick.accountId) &&
       input.retainAccountIds.has(this.logicalAccountId(current)) &&
       !input.excludeAccountIds?.has(this.logicalAccountId(current))
     ) {
       current.lastSeenAt = this.now()
       save('touch')
+      logChoice(this.logicalAccountId(current))
       return {
         accountId: this.logicalAccountId(current),
         assignment: { ...current },
@@ -1531,7 +1779,6 @@ export class StickySessionRouter {
     if (affinityChanged || identityChanged) {
       delete state.assignments[key]
     }
-    const candidates = input.candidates.filter(canSelect)
     const preferred =
       !affinityChanged && !identityChanged && input.preferredAccountId
         ? candidates.find(
@@ -1546,11 +1793,12 @@ export class StickySessionRouter {
               }) > 0,
           )
         : undefined
-    const selected = input.routingAccountId
-      ? candidates.find((row) => row.accountId === input.routingAccountId)
-      : (warmRetry ??
-        preferred ??
-        this.selectCandidate({ ...input, candidates, state }))
+    const selected =
+      input.routingAccountId && !input.preferWarmRetryAccount
+        ? routed
+        : (retryPick ??
+          preferred ??
+          this.selectCandidate({ ...input, candidates, state }))
     if (!selected) {
       if (current && !input.preserveOnNoCandidate) {
         delete state.assignments[key]
@@ -1574,6 +1822,7 @@ export class StickySessionRouter {
     }
     state.assignments[key] = assignment
     save('assign')
+    logChoice(selected.accountId)
     return {
       accountId: selected.accountId,
       assignment: { ...assignment },

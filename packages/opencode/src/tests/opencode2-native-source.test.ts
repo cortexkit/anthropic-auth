@@ -70,6 +70,11 @@ import { readNativeRuntime } from '../../../core/src/native-runtime'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths'
 import { nativePoolStoreLocks } from '../../../core/src/pool-store'
 import {
+  localAuthFixtureQuota,
+  localAuthRefusalScenarios,
+  seedLocalAuthRefusal,
+} from '../../../core/src/tests/local-auth-refusal-fixture.ts'
+import {
   holdRefreshJoin,
   observeRefreshJoin,
   refreshedJoinAccess,
@@ -349,13 +354,15 @@ afterEach(async () => {
   sessionCacheActivity.forget(scope.sessionID)
 })
 
-function waitRecorder(accountFor: () => unknown = () => null) {
+function waitRecorder(
+  accountFor: (request: Record<string, unknown>) => unknown = () => null,
+) {
   const globals = globalThis as Record<symbol, unknown>
   const key = Symbol.for('cortexkit.routing')
   const prior = globals[key]
   const reports: Record<string, unknown>[] = []
   globals[key] = () => ({
-    accountFor: async () => accountFor(),
+    accountFor: async (request: Record<string, unknown>) => accountFor(request),
     report: (report: Record<string, unknown>) => {
       if (report.kind === 'wait') reports.push(report)
     },
@@ -2888,6 +2895,83 @@ async function retryHost(native: ReturnType<typeof source>) {
   }
 }
 
+for (const mode of ['main-first', 'sticky-balanced'] as const) {
+  test.each(localAuthRefusalScenarios)(
+    `#916 OpenCode 2 ${mode}: %s`,
+    async (scenario) => {
+      const { paths, store, runtime } = await local()
+      const alternateIdentity = '00000000-0000-4000-8000-000000000916'
+      const alternateAccess = 'sk-ant-oat01-oc2-refusal-alternate'
+      const alternate =
+        scenario === 'live alternate' || scenario === 'quota-blocked alternate'
+      await store.updateSettings((settings) => ({
+        ...settings,
+        routing: { mode },
+        quota: {
+          enabled: alternate,
+          failClosedOnUnknownQuota: false,
+          minimumRemaining: { five_hour: 10, seven_day: 10 },
+        },
+      }))
+      if (alternate) {
+        await store.add({
+          id: 'alternate',
+          identity: alternateIdentity,
+          credential: {
+            type: 'oauth',
+            access: alternateAccess,
+            refresh: 'oc2-alternate-refresh',
+            expires: Date.now() + 3_600_000,
+          },
+        })
+        const subject = await seedLocalAuthRefusal(paths, 'proven', 'alternate')
+        await runtime.publishLocal(subject, {
+          quota: {
+            ...localAuthFixtureQuota(scenario === 'live alternate' ? 70 : 5),
+            accountIdentity: alternateIdentity,
+          },
+        })
+      }
+      const waiting =
+        scenario === 'validation wait' || scenario === 'stale record'
+      await seedLocalAuthRefusal(
+        paths,
+        waiting
+          ? scenario === 'stale record'
+            ? 'stale'
+            : 'validation'
+          : 'dead',
+      )
+      const outbound = spyOn(globalThis, 'fetch').mockRejectedValue(
+        new Error('Unexpected outbound request'),
+      )
+      cleanups.push(() => outbound.mockRestore())
+      const host = await retryHost(source(runtime, paths))
+      if (scenario === 'live alternate') {
+        expect((await host.send()).headers.get('authorization')).toBe(
+          `Bearer ${alternateAccess}`,
+        )
+      } else if (waiting) {
+        await expect(host.send()).rejects.toThrow(
+          "Claude couldn't confirm which account this login belongs to",
+        )
+      } else {
+        const error = await host.send().catch((error: unknown) => error)
+        expect(error).toMatchObject({
+          name: 'NativeLocalReauthError',
+          status: 401,
+        })
+        if (!(error instanceof Error)) throw new Error('Missing login refusal')
+        expect(error.message).toStartWith(
+          'Main Claude OAuth account requires re-login',
+        )
+        if (alternate) expect(error.message).toContain('quota floor')
+      }
+      expect(outbound).not.toHaveBeenCalled()
+    },
+  )
+}
+
 test.each(['scheduled check', 'reset account backoff'])(
   'a failed post-refresh Claude lookup in OpenCode 2 recovers by %s',
   async (recovery) => {
@@ -3770,6 +3854,189 @@ describe('OC2 installed quota reroutes', () => {
     return fixture
   }
 
+  async function publishFablePool(
+    fixture: Awaited<ReturnType<typeof vaultRetryPool>>,
+    checkedAt: number,
+    scopedReset: number,
+    fiveHourReset?: number,
+  ) {
+    for (const account of (await fixture.runtime.read()).accounts) {
+      const quota = account.quota
+      if (!quota?.five_hour || !quota.seven_day)
+        throw new Error('Missing quota fixture')
+      const providerOnly =
+        account.credentialId === spare && fiveHourReset !== undefined
+      await fixture.runtime.vault.publish(
+        await fixture.runtime.authorizeVault(account.id),
+        {
+          quota: {
+            ...quota,
+            source: 'poll',
+            checkedAt,
+            five_hour: providerOnly
+              ? {
+                  usedPercent: 100,
+                  remainingPercent: 0,
+                  checkedAt,
+                  resetsAt: new Date(fiveHourReset).toISOString(),
+                }
+              : { ...quota.five_hour, checkedAt },
+            seven_day:
+              fiveHourReset !== undefined && account.credentialId === main
+                ? {
+                    usedPercent: 100,
+                    remainingPercent: 0,
+                    checkedAt,
+                    resetsAt: new Date(checkedAt + 86_400_000).toISOString(),
+                  }
+                : { ...quota.seven_day, checkedAt },
+            scoped: providerOnly
+              ? []
+              : [
+                  {
+                    id: 'fable-weekly',
+                    title: 'Fable weekly',
+                    modelName: 'Fable',
+                    usedPercent: 100,
+                    remainingPercent: 0,
+                    checkedAt,
+                    resetsAt: new Date(scopedReset).toISOString(),
+                  },
+                ],
+          },
+        },
+      )
+    }
+  }
+
+  test.each(['cached', 'failed'] as const)(
+    'expired Fable admission refreshes and treats a %s vault reading as unknown',
+    async (refresh) => {
+      const fixture = await vaultRetryPool(
+        refresh === 'cached' ? 'sticky-balanced' : 'fallback-first',
+      )
+      const checkedAt = Date.now()
+      await publishFablePool(fixture, checkedAt, checkedAt + 60_000)
+      await fixture.runtime.updateSettings((settings) => {
+        settings.quota = { enabled: true, failClosedOnUnknownQuota: false }
+      })
+      const fetchQuota = spyOn(
+        fixture.runtime,
+        'fetchQuota',
+      ).mockImplementation(async (id) => {
+        if (refresh === 'failed') throw new Error('Usage endpoint unavailable')
+        const quota = (await fixture.runtime.read()).accounts.find(
+          (account) => account.id === id,
+        )?.quota
+        if (!quota) throw new Error('Missing cached vault reading')
+        return quota
+      })
+      try {
+        const host = await retryHost(source(fixture.runtime, fixture.paths))
+        const fable = { ...scope, modelID: 'claude-fable-5-2' }
+        await expect(
+          host.send({ ...fable, sessionID: 'live-fable' }),
+        ).rejects.toThrow('Fable scoped limit')
+        expect(fetchQuota).not.toHaveBeenCalled()
+        await atTime(checkedAt + 120_000, async () => {
+          const request = await host.send({
+            ...fable,
+            sessionID: 'expired-fable',
+          })
+          expect([main, work, spare].map(vaultBearer)).toContain(
+            request.headers.get('authorization') ?? '',
+          )
+          expect(fetchQuota).toHaveBeenCalledTimes(3)
+          expect(fetchQuota.mock.calls.map((call) => call[4])).toEqual([
+            'admission',
+            'admission',
+            'admission',
+          ])
+          await fixture.runtime.updateSettings((settings) => {
+            settings.quota = { enabled: true, failClosedOnUnknownQuota: true }
+          })
+          await expect(
+            host.send({ ...fable, sessionID: 'expired-fable-fail-closed' }),
+          ).rejects.toBeInstanceOf(NativeVaultQuotaPolicyError)
+          const account = (await fixture.runtime.read()).accounts[0]!
+          const quota = account.quota!
+          await fixture.runtime.vault.publish(
+            await fixture.runtime.authorizeVault(account.id),
+            {
+              quota: {
+                ...quota,
+                scoped: [
+                  {
+                    ...quota.scoped![0]!,
+                    checkedAt: Date.now(),
+                    remainingPercent: 90,
+                    usedPercent: 10,
+                    resetsAt: new Date(Date.now() + 86_400_000).toISOString(),
+                  },
+                ],
+              },
+            },
+          )
+          const recovered = await host.send({
+            ...fable,
+            sessionID: 'refreshed-fable',
+          })
+          expect(recovered.headers.get('authorization')).toBe(
+            vaultBearer(account.credentialId!),
+          )
+        })
+      } finally {
+        fetchQuota.mockRestore()
+      }
+    },
+  )
+
+  test.each([false, true])(
+    'mixed vault refusal names the provider limit once (provider resets first: %s)',
+    async (providerFirst) => {
+      const fixture = await vaultRetryPool('fallback-first')
+      const now = Date.now()
+      await publishFablePool(
+        fixture,
+        now,
+        now + 180_000,
+        now + (providerFirst ? 60_000 : 7_200_000),
+      )
+      const host = await retryHost(source(fixture.runtime, fixture.paths))
+      const fable = { ...scope, modelID: 'claude-fable-5-2' }
+      await atTime(now, async () => {
+        const refusal = await host.send(fable).catch((error: unknown) => error)
+        expect(refusal).toBeInstanceOf(NativeVaultQuotaPolicyError)
+        if (!(refusal instanceof NativeVaultQuotaPolicyError))
+          throw new Error('Expected a quota refusal')
+        expect(refusal.message).toContain('Fable scoped limit')
+        expect(refusal.message).toContain(
+          'Provider limits on other accounts (quota settings cannot raise these): 5-hour.',
+        )
+        expect(refusal.message.match(/5-hour/g)).toHaveLength(1)
+        expect(refusal.message).toContain(
+          providerFirst ? '(in 1 min)' : '(in 3 min)',
+        )
+        expect(refusal.message).toContain('Send the message again after')
+        for (const account of (await fixture.runtime.read()).accounts) {
+          if (account.credentialId !== spare)
+            await fixture.runtime.setEnabled(account.id, false)
+        }
+        const providerOnly = await host
+          .send({ ...fable, sessionID: 'provider-only' })
+          .catch((error: unknown) => error)
+        expect(providerOnly).toBeInstanceOf(NativeVaultQuotaPolicyError)
+        if (!(providerOnly instanceof NativeVaultQuotaPolicyError))
+          throw new Error('Expected a provider-only refusal')
+        expect(providerOnly.message).toContain('5-hour')
+        expect(providerOnly.message).not.toContain(
+          'quota settings cannot raise',
+        )
+        expect(providerOnly.message).not.toContain('Fable scoped limit')
+      })
+    },
+  )
+
   test.each([undefined, 'Fable', 'Claude-Fable-Pool', 'stored-only'] as const)(
     'installed scoped Fable 429 reports exhaustion and the failed physical attempt (stored pool %s)',
     async (storedPool) => {
@@ -3926,7 +4193,13 @@ describe('OC2 installed quota reroutes', () => {
     },
   )
 
-  test.each(['warm', 'exhausted', 'disabled', 'already refused'] as const)(
+  test.each([
+    'warm',
+    'exhausted',
+    'disabled',
+    'already refused',
+    'quota floor',
+  ] as const)(
     'vault: scoped Fable 429 and repeated routing advice respect the %s cache account',
     async (condition) => {
       const fixture = await vaultRetryPool('sticky-balanced', 20)
@@ -3935,22 +4208,38 @@ describe('OC2 installed quota reroutes', () => {
       const warm = { account_id: changedIdentity, credential_id: spare }
       const refused = { account_id: identity, credential_id: main }
       let advice = warm
-      waitRecorder(() => advice)
+      const asks: Record<string, unknown>[] = []
+      waitRecorder((request) => {
+        asks.push(request)
+        return advice
+      })
       const previous = await host.send(fable)
       expect(previous.headers.get('authorization')).toBe(vaultBearer(spare))
       await host.response(previous, 200, fable)
+      const snapshot = await fixture.runtime.read()
+      const warmRoute = snapshot.accounts.find(
+        (account) => account.credentialId === spare,
+      )
+      const coldRoute = snapshot.accounts.find(
+        (account) => account.credentialId === work,
+      )
+      if (!warmRoute || !coldRoute)
+        throw new Error('Missing retry fixture accounts')
 
-      if (condition === 'exhausted' || condition === 'disabled') {
-        const row = (await fixture.runtime.read()).accounts.find(
-          (account) => account.credentialId === spare,
-        )
-        if (!row) throw new Error('Missing warm account')
+      if (condition === 'quota floor') {
+        await fixture.runtime.updateSettings((settings) => {
+          settings.quota = {
+            enabled: true,
+            minimumRemaining: { five_hour: 20, seven_day: 20 },
+          }
+        })
+      } else if (condition === 'exhausted' || condition === 'disabled') {
         if (condition === 'disabled') {
-          await fixture.runtime.setEnabled(row.id, false)
+          await fixture.runtime.setEnabled(warmRoute.id, false)
         } else {
           const now = Date.now()
           await fixture.runtime.vault.publish(
-            await fixture.runtime.authorizeVault(row.id),
+            await fixture.runtime.authorizeVault(warmRoute.id),
             {
               quota: {
                 accountIdentity: changedIdentity,
@@ -3996,6 +4285,7 @@ describe('OC2 installed quota reroutes', () => {
 
       const request = await host.send(fable)
       expect(request.headers.get('authorization')).toBe(vaultBearer(main))
+      if (condition === 'warm') expect(asks.at(-1)?.warm_credential).toBe(spare)
       await host.response(request, 429, fable, {
         'anthropic-ratelimit-unified-7d-utilization': '0.64',
         'anthropic-ratelimit-unified-7d_fable-utilization': '1',
@@ -4003,6 +4293,17 @@ describe('OC2 installed quota reroutes', () => {
         'anthropic-ratelimit-unified-7d_fable-reset': String(
           Math.floor(Date.now() / 1000) + 86_400,
         ),
+      })
+      const previousAskCount = asks.length
+      const records: LogTestRecord[] = []
+      const previousLogLevel = getLogLevel()
+      setLogLevel('debug')
+      __setLogTestSink((record) => {
+        if (record.message === 'retry account choice') records.push(record)
+      })
+      cleanups.push(() => {
+        __setLogTestSink(null)
+        setLogLevel(previousLogLevel)
       })
       expect(
         await host.retry(
@@ -4017,6 +4318,70 @@ describe('OC2 installed quota reroutes', () => {
       expect(retry.headers.get('authorization')).toBe(
         vaultBearer(condition === 'warm' ? spare : work),
       )
+      if (condition === 'warm') {
+        expect(asks.length).toBeGreaterThan(previousAskCount)
+        for (const ask of asks.slice(previousAskCount))
+          expect(ask.warm_credential).toBe(spare)
+      }
+      expect(records).toHaveLength(1)
+      expect(records[0]).toMatchObject({
+        level: 'debug',
+        payload: {
+          sessionId: fable.sessionID,
+          accountId: condition === 'warm' ? warmRoute.id : coldRoute.id,
+          routingUsable: false,
+          routingAccountId: 'main',
+          pinnedAccountId: 'main',
+          warmAccountId: warmRoute.id,
+          warmExpiresAt: expect.any(Number),
+          warmReason: {
+            warm: 'warm-selected',
+            exhausted: 'model-scoped',
+            disabled: 'credential-unavailable',
+            'already refused': 'excluded',
+            'quota floor': 'quota-floor',
+          }[condition],
+          candidates: expect.arrayContaining([
+            expect.objectContaining({
+              accountId: 'main',
+              ineligibleReason: 'excluded',
+            }),
+            expect.objectContaining({
+              accountId: coldRoute.id,
+              ineligibleReason: null,
+              blocker: null,
+              hostBlockerChecked: true,
+              hostBlocker: null,
+            }),
+            expect.objectContaining({
+              accountId: warmRoute.id,
+              ...{
+                warm: {
+                  weight: 20,
+                  floorPassed: true,
+                  blocker: null,
+                  ineligibleReason: null,
+                },
+                exhausted: {
+                  weight: 0,
+                  blocker: 'model-scoped',
+                  ineligibleReason: 'model-scoped',
+                },
+                disabled: { ineligibleReason: 'credential-unavailable' },
+                'already refused': { ineligibleReason: 'excluded' },
+                'quota floor': {
+                  weight: 0,
+                  floorPassed: true,
+                  weightLimits: ['quota-floor'],
+                  hostBlockerChecked: true,
+                  hostBlocker: null,
+                  ineligibleReason: null,
+                },
+              }[condition],
+            }),
+          ]),
+        },
+      })
       await host.response(retry, 200, fable)
     },
   )

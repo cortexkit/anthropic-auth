@@ -3,6 +3,7 @@ import {
   type ClaudeGateway,
   claudeGatewayModelUrl,
   createExhaustedNoRouteResponse,
+  createNativeLocalNoRouteError,
   createNativeUsagePublisher,
   createNativeVaultNoRouteResponse,
   createQuotaRefusalResponse,
@@ -22,6 +23,7 @@ import {
   isQuotaBearingHeaderFrame,
   localMessageThreadCredential,
   logger,
+  logRetryAccountChoice,
   MAX_HOST_RETRY_MS,
   mergeHeaderQuotaForPersistence,
   type NativeAccountPolicy,
@@ -53,7 +55,9 @@ import {
   quotaRefusalTiming,
   quotaSnapshotCheckedAt,
   quotaSnapshotHasStandardWindows,
+  quotaWindowHasReset,
   RELAY_PROXY_REFUSAL,
+  type RetryAccountCandidate,
   type RoutingWaitClock,
   readNativeAccountsForRequest,
   readSessionCachePolicy,
@@ -71,11 +75,13 @@ import {
   shouldFallbackStatus,
   signRequestBody,
   startRoutingWait,
+  stickyQuotaAdmissionIsFresh,
   stickyQuotaBlockerInForce,
   stickyQuotaSnapshotIsFresh,
   stickyRetainRetryHeaders,
   stickyRetryAfterWithJitter,
   stickyRouteFamilyForModel,
+  type WarmRetryRejection,
   warnClaudeGatewayRelayIgnored,
   warnRelayProxyRefused,
 } from '@cortexkit/anthropic-auth-core'
@@ -741,6 +747,7 @@ export function createNativeAnthropicSource(
     const policies = new Map<string, NativeAccountPolicy>()
     const validationWaits: { account: NativeAccountView; retryAt: number }[] =
       []
+    const declines: NativeAccountView[] = []
     for (const account of snapshot.accounts) {
       if (account.type !== 'oauth') continue
       const policy = routingRelay.policy(
@@ -760,6 +767,11 @@ export function createNativeAnthropicSource(
         })
         active.signal.throwIfAborted()
         if (admission.status !== 'usable') {
+          if (
+            admission.status === 'refused' &&
+            admission.reason === 'invalid-grant'
+          )
+            declines.push(account)
           const retryAt = nativeValidationRetryAt(admission)
           if (retryAt !== undefined) validationWaits.push({ account, retryAt })
           continue
@@ -767,7 +779,7 @@ export function createNativeAnthropicSource(
       }
       oauth.push(account)
     }
-    return { oauth, policies, validationWaits }
+    return { oauth, policies, validationWaits, declines }
   }
   const paidFallback = async (
     input: ChooseAccountInput,
@@ -1184,15 +1196,20 @@ export function createNativeAnthropicSource(
         for (const account of snapshot.accounts) {
           if (!nativeAccountCanServe(account) || account.type !== 'oauth')
             continue
+          const now = Date.now()
           const fresh = quotaSnapshotHasStandardWindows(account.quota)
-            ? stickyQuotaSnapshotIsFresh(
+            ? stickyQuotaAdmissionIsFresh(
                 account.quota,
                 snapshot.policyStorage,
-                Date.now(),
+                now,
                 modelID,
               )
-            : Date.now() - quotaSnapshotCheckedAt(account.quota) <
-              getQuotaCheckIntervalMs(snapshot.policyStorage)
+            : !quotaWindowHasReset(
+                getScopedQuotaWindowForModel(account.quota, modelID),
+                now,
+              ) &&
+              now - quotaSnapshotCheckedAt(account.quota) <
+                getQuotaCheckIntervalMs(snapshot.policyStorage)
           if (fresh) continue
           try {
             // Admission: for a vault account the runtime may answer from its
@@ -1244,6 +1261,7 @@ export function createNativeAnthropicSource(
           warmCredentialId: routingWarmCredential(
             snapshot.accounts,
             assignment,
+            input.sessionID,
           ),
         },
       )
@@ -1253,7 +1271,7 @@ export function createNativeAnthropicSource(
         active.signal.throwIfAborted()
         assertTransport(snapshot, gateway())
       }
-      const { oauth, policies, validationWaits } = await oauthPool(
+      const { oauth, policies, validationWaits, declines } = await oauthPool(
         input,
         snapshot,
         modelID,
@@ -1263,14 +1281,61 @@ export function createNativeAnthropicSource(
       const excluded = input.phase === 'retry' ? input.excluded : undefined
       const previouslyRefused = (account: NativeAccountView) =>
         excluded?.includes(account.id)
-      const blockerFor = (account: NativeAccountView) =>
-        exhaustionInForce(
+      const checkedHostBlockers = new Map<
+        string,
+        NonNullable<RetryAccountCandidate['hostBlocker']> | null
+      >()
+      const blockerFor = (account: NativeAccountView) => {
+        const blocker = exhaustionInForce(
           input,
           account,
           snapshot,
           modelID,
           input.phase === 'retry',
         )
+        if (input.phase === 'retry')
+          checkedHostBlockers.set(account.id, blocker?.reason ?? null)
+        return blocker
+      }
+      const overriddenPolicies = new Map<string, NativeAccountPolicy>()
+      const retryPool = (routes: readonly NativeAccountView[]) => () => {
+        const eligibleIds = new Set(routes.map((account) => account.id))
+        const oauthIds = new Set(oauth.map((account) => account.id))
+        return snapshot.accounts
+          .filter((account) => account.type === 'oauth')
+          .map((account, order): RetryAccountCandidate => {
+            const id = account.id
+            const policy = overriddenPolicies.get(id) ?? policies.get(id)
+            const limits = policy?.quotaPolicyLimits
+            const blocker = checkedHostBlockers.get(id)
+            const ineligibleReason: WarmRetryRejection | undefined =
+              eligibleIds.has(id)
+                ? undefined
+                : id === lastRefuser
+                  ? 'excluded'
+                  : (limits?.[0] ??
+                    (blocker
+                      ? 'quota-exhausted'
+                      : !oauthIds.has(id)
+                        ? 'credential-unavailable'
+                        : excluded?.includes(id)
+                          ? 'excluded'
+                          : 'not-candidate'))
+            return {
+              candidate: {
+                accountId: id,
+                order,
+                quota: account.quota ?? { kind: 'unknown' },
+              },
+              hostBlocker: blocker,
+              policyLimits: limits,
+              ineligibleReason,
+            }
+          })
+      }
+      const advisedAccountId =
+        advice &&
+        snapshot.accounts.find((row) => routingChoiceMatches(advice, row))?.id
       if (advice) {
         const account = oauth.find((row) => routingChoiceMatches(advice, row))
         const candidates = oauth.map((row, order) => ({
@@ -1318,6 +1383,8 @@ export function createNativeAnthropicSource(
             inputBytes: 1,
             preserveOnNoCandidate: true,
             routingAccountId: account.id,
+            preferWarmRetryAccount: input.phase === 'retry' && !advice.hold,
+            retryPool: retryPool([account]),
           })
           active.signal.throwIfAborted()
           if (selected?.migrated) stickyQuotaRetries.clear(input.sessionID)
@@ -1345,11 +1412,16 @@ export function createNativeAnthropicSource(
         oauth.splice(
           0,
           oauth.length,
-          ...oauth.filter(
-            (account) =>
-              routingRelay.policy(input.sessionID, account, snapshot, modelID)
-                .status === 'allowed',
-          ),
+          ...oauth.filter((account) => {
+            const policy = routingRelay.policy(
+              input.sessionID,
+              account,
+              snapshot,
+              modelID,
+            )
+            overriddenPolicies.set(account.id, policy)
+            return policy.status === 'allowed'
+          }),
         )
       }
       // A refusal from a held account ends its hold unless this probe grants
@@ -1410,6 +1482,21 @@ export function createNativeAnthropicSource(
         ? usable.filter((row) => !previouslyRefused(row))
         : usable
       const routes = untried.length ? untried : usable
+      const logLocalRetryChoice = (accountId: string) => {
+        if (input.phase === 'retry')
+          logRetryAccountChoice({
+            sessionId: input.sessionID,
+            accountId,
+            family: stickyRouteFamilyForModel(modelID),
+            modelId: modelID,
+            storage: snapshot.policyStorage,
+            routingUsable: false,
+            routingAccountId: advisedAccountId,
+            pinnedAccountId: assignment?.accountId,
+            preferredAccountId: input.previousAccountId,
+            candidates: retryPool(routes),
+          })
+      }
       // As in the vault refusal, a sign-in failure takes precedence over quota.
       const quotaExplainsRefusal =
         exhausted.length > 0 &&
@@ -1432,7 +1519,7 @@ export function createNativeAnthropicSource(
             details.reason,
             details.timing,
             Date.now(),
-            { retry: 'manual' },
+            { retry: 'manual', providerLimitNames: details.providerLimitNames },
           )
         return await NativeVaultQuotaPolicyError.fromResponse(response)
       }
@@ -1489,6 +1576,8 @@ export function createNativeAnthropicSource(
           inputBytes: 1,
           preferredAccountId: input.previousAccountId,
           preferWarmRetryAccount: input.phase === 'retry',
+          retryPool: retryPool(routes),
+          rejectedRoutingAccountId: advisedAccountId,
           // A refusal leaves the host in charge; it must not clear its route.
           preserveOnNoCandidate: true,
         })
@@ -1522,7 +1611,11 @@ export function createNativeAnthropicSource(
                 (account) => account.id,
               )
             : undefined
-        if (warm || ordered[0]) return (warm ?? ordered[0])?.id
+        const selected = warm ?? ordered[0]
+        if (selected) {
+          logLocalRetryChoice(selected.id)
+          return selected.id
+        }
       }
       if (snapshot.mode === 'claustrum') {
         const holdForPool = poolHold()
@@ -1534,6 +1627,7 @@ export function createNativeAnthropicSource(
             sessionId: input.sessionID,
             modelId: modelID,
             policies,
+            providerBlockers: exhausted,
             sticky:
               getRoutingMode(snapshot.policyStorage) === 'sticky-balanced',
           })
@@ -1551,11 +1645,12 @@ export function createNativeAnthropicSource(
       }
       if (!advice) {
         const api = await paidFallback(input, snapshot, active)
-        if (api) return api
+        if (api) {
+          logLocalRetryChoice(api)
+          return api
+        }
         const holdForPool = poolHold()
         if (holdForPool) return holdForPool
-        // Local mode explains a pool that is out of quota as the vault does.
-        if (quotaExplainsRefusal) throw await refusal(exhaustedRefusal())
       }
       // Explain the earliest check only for a login that could otherwise serve.
       let earliestCheck = Infinity
@@ -1567,10 +1662,37 @@ export function createNativeAnthropicSource(
             .status === 'allowed'
         )
           earliestCheck = Math.min(earliestCheck, retryAt)
-      if (Number.isFinite(earliestCheck))
-        throw new Error(
-          formatNativeValidationBackoffMessage(formatPrimeTime(earliestCheck)),
-        )
+      const validationMessage = Number.isFinite(earliestCheck)
+        ? formatNativeValidationBackoffMessage(formatPrimeTime(earliestCheck))
+        : undefined
+      if (declines.length) {
+        const quotaReason =
+          !advice && quotaExplainsRefusal
+            ? quotaRefusalDetails(exhaustedRefusal())?.reason
+            : undefined
+        const reauth = createNativeLocalNoRouteError({
+          snapshot,
+          modelId: modelID,
+          declinedIds: declines
+            .filter(
+              (account) =>
+                routingRelay.policy(input.sessionID, account, snapshot, modelID)
+                  .status === 'allowed',
+            )
+            .map((account) => account.id),
+          policies,
+          sticky: getRoutingMode(snapshot.policyStorage) === 'sticky-balanced',
+          otherReasons: [quotaReason, validationMessage].filter(
+            (reason) => reason !== undefined,
+          ),
+        })
+        if (reauth) throw reauth
+      }
+      // With no routing advice, a local pool that is out of quota stops with a
+      // quota refusal that names the limit and its reset time.
+      if (!advice && quotaExplainsRefusal)
+        throw await refusal(exhaustedRefusal())
+      if (validationMessage) throw new Error(validationMessage)
       return undefined
     },
     dropChoice() {
@@ -2023,6 +2145,7 @@ export function createNativeAnthropicSource(
           warmCredentialId: routingWarmCredential(
             snapshot.accounts,
             assignment,
+            input.sessionID,
           ),
         },
       )
