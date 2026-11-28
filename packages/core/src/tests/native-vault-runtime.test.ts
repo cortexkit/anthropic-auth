@@ -25,6 +25,7 @@ import {
 } from '../native-custody.ts'
 import { nativeQuotaCodec } from '../native-quota-codec.ts'
 import { readNativeRuntime, updateNativeRuntime } from '../native-runtime.ts'
+import { readNativeAccountsForRequest } from '../native-vault-admission.ts'
 import { disconnectNativeVaultForHost } from '../native-vault-connection.ts'
 import { nativeVaultPaths } from '../native-vault-paths.ts'
 import {
@@ -197,6 +198,113 @@ async function fixture(outageWait = false) {
     },
   }
 }
+
+test('cold vault admission shares foreground discovery cooldown across requests', async () => {
+  const f = await fixture()
+  let lists = 0
+  const runtime = createNativeAccountRuntime({
+    paths: f.paths,
+    host: 'opencode',
+    vault: {
+      env: f.env,
+      connect: async () => ({
+        ...f.client,
+        listScoped: async () => {
+          lists++
+          throw new Error('synthetic listing failure')
+        },
+      }),
+    },
+  })
+  deferCleanup(() => runtime.close())
+  const admit = () =>
+    readNativeAccountsForRequest(runtime).catch((error) => error)
+  const first = await Promise.all([admit(), admit()])
+  for (const result of [...first, await admit()])
+    expect(result).toMatchObject({
+      name: 'NativeVaultNoAccountError',
+    })
+  // Each admission waits at most two seconds. The cooldown (250 ms doubling)
+  // lets four attempts into the first admissions' two seconds (0, 250, 750,
+  // 1750 ms), and only one more before the third admission's two seconds end.
+  expect(lists).toBeGreaterThan(1)
+  expect(lists).toBeLessThanOrEqual(5)
+}, 8000)
+
+test('successful vault discovery resets foreground cooldown to 250 ms', async () => {
+  const f = await fixture()
+  let failing = true
+  let lists = 0
+  const list = f.client.listScoped
+  f.client.listScoped = async (...args) => {
+    lists++
+    if (failing) throw new Error('synthetic listing failure')
+    return list(...args)
+  }
+  const fail = async () => {
+    await expect(f.runtime.refresh(undefined, 'ready')).rejects.toThrow()
+  }
+
+  await fail()
+  f.clock(now + 250)
+  await fail()
+  failing = false
+  expect((await f.runtime.refresh())?.view).toBeDefined()
+
+  failing = true
+  await fail()
+  expect(lists).toBe(4)
+  f.clock(now + 499)
+  expect((await f.runtime.refresh(undefined, 'ready'))?.view).toBeDefined()
+  expect(lists).toBe(4)
+  f.clock(now + 500)
+  await fail()
+  expect(lists).toBe(5)
+})
+
+test('cold vault admission takes a published roster during cooldown without coupling cancellation', async () => {
+  const f = await fixture()
+  let failing = true
+  let lists = 0
+  const list = f.client.listScoped
+  f.client.listScoped = async (...args) => {
+    lists++
+    if (failing) throw new Error('synthetic listing failure')
+    return list(...args)
+  }
+  const runtime = createNativeAccountRuntime({
+    paths: f.paths,
+    host: 'opencode',
+    vault: f.options,
+  })
+  deferCleanup(() => runtime.close())
+  await expect(runtime.vault.refresh(undefined, 'ready')).rejects.toThrow()
+
+  const refresh = runtime.vault.refresh
+  const waiting = gate()
+  let waits = 0
+  runtime.vault.refresh = (signal, admission) => {
+    if (admission === 'cold' && ++waits === 2) waiting.open()
+    return refresh(signal, admission)
+  }
+  const caller = new AbortController()
+  const stopped = new Error('caller cancelled')
+  const abandoned = readNativeAccountsForRequest(runtime, caller.signal).catch(
+    (error) => error,
+  )
+  const admission = readNativeAccountsForRequest(runtime)
+  trackDetached(admission.catch(() => {}))
+  await waiting.wait
+  caller.abort(stopped)
+  expect(await abandoned).toBe(stopped)
+
+  failing = false
+  expect((await runtime.vault.refresh())?.view).toBeDefined()
+  expect((await admission).accounts).toContainEqual(
+    expect.objectContaining({ source: 'vault', state: 'active' }),
+  )
+  expect(lists).toBe(2)
+})
 
 test('delayed vault fallback GET rejects a newly expired or revoked roster row before HTTP dispatch', async () => {
   for (const state of ['expired', 'revoked']) {

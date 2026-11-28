@@ -41,9 +41,13 @@ export async function readNativeAccountsForRequest(
   // owns discovery; model requests must not contend on the roster write lock.
   if (ready && hasActiveVaultAccount(snapshot)) return snapshot
 
+  // Cold callers share discovery in the vault runtime, but each request owns
+  // its deadline and can stop waiting without affecting any other request.
+  if (!ready) return refreshForRequest(runtime, 'cold', signal)
+
   let pending = refreshing.get(runtime)
   if (!pending) {
-    pending = refreshForRequest(runtime, ready).finally(() =>
+    pending = refreshForRequest(runtime, 'ready').finally(() =>
       refreshing.delete(runtime),
     )
     refreshing.set(runtime, pending)
@@ -53,40 +57,29 @@ export async function readNativeAccountsForRequest(
 
 async function refreshForRequest(
   runtime: NativeAccountRuntime,
-  ready: boolean,
+  admission: 'cold' | 'ready',
+  signal?: AbortSignal,
 ): Promise<NativeAccountSnapshot> {
-  // Wait at most two seconds for the vault to publish its account inventory.
-  // Concurrent requests share discovery: cancelling this request only ends
-  // its wait, while runtime.close() cancels discovery for all callers.
   const deadline = new AbortController()
   const timer = setTimeout(() => deadline.abort(), 2000)
-  const combined = deadline.signal
+  const combined = signal
+    ? AbortSignal.any([deadline.signal, signal])
+    : deadline.signal
   try {
-    while (!combined.aborted) {
-      let roster: Awaited<ReturnType<NativeAccountRuntime['vault']['refresh']>>
-      try {
-        roster = await runtime.vault.refresh(combined)
-      } catch {
-        if (ready || combined.aborted) break
-      }
-      if (roster?.view) {
-        const snapshot = await runtime.read()
-        if (snapshot.mode !== 'claustrum' || hasActiveVaultAccount(snapshot))
-          return snapshot
-        throw new NativeVaultNoAccountError()
-      }
-      if (ready) break
-      if (combined.aborted) break
-      await new Promise<void>((resolve) => {
-        const finish = () => {
-          clearTimeout(pause)
-          combined.removeEventListener('abort', finish)
-          resolve()
-        }
-        const pause = setTimeout(finish, 25)
-        combined.addEventListener('abort', finish, { once: true })
-        if (combined.aborted) finish()
-      })
+    const roster = await runtime.vault
+      .refresh(combined, admission)
+      .catch(() => undefined)
+    signal?.throwIfAborted()
+    if (roster?.view && !combined.aborted) {
+      const snapshot = await waitForRequest(runtime.read(), combined).catch(
+        (error) => {
+          signal?.throwIfAborted()
+          if (deadline.signal.aborted) throw new NativeVaultNoAccountError()
+          throw error
+        },
+      )
+      if (snapshot.mode !== 'claustrum' || hasActiveVaultAccount(snapshot))
+        return snapshot
     }
     throw new NativeVaultNoAccountError()
   } finally {

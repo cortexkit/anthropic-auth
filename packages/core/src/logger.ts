@@ -212,8 +212,12 @@ function emit(
   if (isTestEnv) return
   try {
     const line = `${formatLogLine(level, channel, message, payload)}\n`
-    buffer.push(line)
-    if (buffer.length >= BUFFER_SIZE_LIMIT) {
+    const bytes = Buffer.byteLength(line, 'utf8')
+    buffer.push({ line, bytes })
+    bufferedBytes += bytes
+    if (retryDelayMs) {
+      trimFailedBuffer()
+    } else if (buffer.length >= BUFFER_SIZE_LIMIT) {
       flush()
     } else {
       scheduleFlush()
@@ -246,23 +250,60 @@ export const logger = {
 const isTestEnv = process.env.NODE_ENV === 'test'
 const FLUSH_INTERVAL_MS = 500
 const BUFFER_SIZE_LIMIT = 50
+const FAILED_BUFFER_LINE_LIMIT = 1000
+const FAILED_BUFFER_BYTE_LIMIT = 1024 * 1024
+const MAX_FLUSH_RETRY_MS = 30_000
 
-let buffer: string[] = []
+let buffer: { line: string; bytes: number }[] = []
+let bufferedBytes = 0
+let droppedLines = 0
+let retryDelayMs = 0
 let flushTimer: ReturnType<typeof setTimeout> | null = null
+
+function trimFailedBuffer(): void {
+  let count = 0
+  for (const entry of buffer) {
+    if (
+      buffer.length - count <= FAILED_BUFFER_LINE_LIMIT &&
+      bufferedBytes <= FAILED_BUFFER_BYTE_LIMIT
+    )
+      break
+    bufferedBytes -= entry.bytes
+    count++
+  }
+  if (count > 0) {
+    buffer.splice(0, count)
+    droppedLines += count
+  }
+}
 
 function flush(): void {
   if (flushTimer) {
     clearTimeout(flushTimer)
     flushTimer = null
   }
-  if (buffer.length === 0) return
-  const data = buffer.join('')
-  buffer = []
+  if (buffer.length === 0 && droppedLines === 0) return
   try {
+    const notice = droppedLines
+      ? `logger: dropped ${droppedLines} lines after write failures\n`
+      : ''
     rotateLogFile()
-    fs.appendFileSync(LOG_FILE, data)
+    fs.appendFileSync(
+      LOG_FILE,
+      notice + buffer.map((entry) => entry.line).join(''),
+    )
+    buffer = []
+    bufferedBytes = 0
+    droppedLines = 0
+    retryDelayMs = 0
   } catch {
-    // Logging must never throw.
+    // Keep the failed batch ahead of later records until the next timed write.
+    trimFailedBuffer()
+    retryDelayMs = Math.min(
+      retryDelayMs ? retryDelayMs * 2 : FLUSH_INTERVAL_MS,
+      MAX_FLUSH_RETRY_MS,
+    )
+    scheduleFlush()
   }
 }
 
@@ -271,7 +312,9 @@ function scheduleFlush(): void {
   flushTimer = setTimeout(() => {
     flushTimer = null
     flush()
-  }, FLUSH_INTERVAL_MS)
+  }, retryDelayMs || FLUSH_INTERVAL_MS)
+  // A permanently unwritable log must not keep the host process alive.
+  if (retryDelayMs) flushTimer.unref?.()
 }
 
 // -- Back-compat shims ----------------------------------------------------
@@ -327,5 +370,7 @@ export function relayLog(message: string, data?: unknown): void {
 // -- Exit flush -----------------------------------------------------------
 
 if (!isTestEnv) {
-  process.on('exit', flush)
+  process.on('exit', () => {
+    if (!retryDelayMs) flush()
+  })
 }

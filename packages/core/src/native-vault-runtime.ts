@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { lstat } from 'node:fs/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 import type { ClaustrumClientOptions } from '@cortexkit/claustrum-client'
 import {
   acceptAccount,
@@ -253,7 +255,10 @@ export interface NativeVaultRuntime {
   watch(options: NativeVaultWatchOptions): NativeVaultWatch
   initializeSettings(): Promise<void>
   read(): Promise<NativeVaultRosterDocument | undefined>
-  refresh(signal?: AbortSignal): Promise<NativeVaultRosterDocument | undefined>
+  refresh(
+    signal?: AbortSignal,
+    admission?: 'cold' | 'ready',
+  ): Promise<NativeVaultRosterDocument | undefined>
   authorize(
     routeId: string,
     signal?: AbortSignal,
@@ -462,6 +467,18 @@ export function createNativeVaultRuntime(
   // notice that carries it runs no discovery. Tracked here rather than left
   // to custody, because a refresh can adopt a roster a peer process listed.
   let rosterView: string | undefined
+  let foregroundDelay = 0
+  let foregroundRetryAt = 0
+  let foregroundEpoch = 0
+  let foregroundWake = new AbortController()
+  let enrollmentStamp: string | undefined
+  function resetForegroundRetry() {
+    foregroundEpoch++
+    foregroundDelay = 0
+    foregroundRetryAt = 0
+    foregroundWake.abort()
+    foregroundWake = new AbortController()
+  }
   let insulaTransportEpoch = 0
   const newCustody = () =>
     createNativeCustody({
@@ -482,6 +499,7 @@ export function createNativeVaultRuntime(
           }
         : undefined,
       onConnectionChanged: () => {
+        resetForegroundRetry()
         insulaTransportEpoch++
         insula?.release()
         insula = undefined
@@ -490,6 +508,7 @@ export function createNativeVaultRuntime(
   let custody = newCustody()
   let custodyHosted = isVaultHosted()
   function closeCustody() {
+    resetForegroundRetry()
     // Closing the custody also stops its roster watch.
     closeRosterWatch()
     try {
@@ -499,7 +518,12 @@ export function createNativeVaultRuntime(
       insula = undefined
     }
   }
-  function retainRoster(roster: NativeVaultRosterDocument | undefined) {
+  function retainRoster(
+    roster: NativeVaultRosterDocument | undefined,
+    published = false,
+  ) {
+    if (roster?.view && (published || roster.view !== rosterView))
+      resetForegroundRetry()
     rosterView = roster?.view
     custody.retain(
       (roster?.rows ?? []).map((row) => ({
@@ -533,7 +557,7 @@ export function createNativeVaultRuntime(
   const unwatchAuthority = watchNativeVaultAuthority({
     roster: paths.roster,
     tokenPath,
-    retain: retainRoster,
+    retain: (roster) => retainRoster(roster, true),
     close: closeCustody,
     isHosted: () => isVaultHosted(),
   })
@@ -707,7 +731,12 @@ export function createNativeVaultRuntime(
   const retryUsed = new WeakSet<NativeCustodyReceipt>()
   const versions = new Map<string, number>()
   const reservedRouteIds = new Set<string>(['main'])
-  let refreshing: Promise<NativeVaultRosterDocument | undefined> | undefined
+  let refreshing:
+    | {
+        foreground: boolean
+        work: Promise<NativeVaultRosterDocument | undefined>
+      }
+    | undefined
   const watchers = new Set<NativeVaultWatchOptions>()
   let pollReady: Promise<void> | undefined
   let polling: Promise<void> | undefined
@@ -849,6 +878,69 @@ export function createNativeVaultRuntime(
     )
       throw new NativeCustodyError('route-unavailable')
   }
+  async function observeEnrollment(signal: AbortSignal) {
+    if (custodyHosted) return
+    // Enrollment replaces the token file atomically. Observe its identity
+    // without keeping a copy of the bearer or treating metadata as authority.
+    const stamp = await lstat(tokenPath, { bigint: true }).then(
+      (stat) => `${stat.dev}:${stat.ino}:${stat.ctimeNs}`,
+      () => undefined,
+    )
+    check(signal)
+    if (stamp !== enrollmentStamp) {
+      enrollmentStamp = stamp
+      resetForegroundRetry()
+    }
+  }
+
+  function startDiscovery(foreground: boolean) {
+    const epoch = foregroundEpoch
+    observeLock?.({
+      type: 'acquiring',
+      name: 'claustrum-roster',
+      path: paths.roster,
+    })
+    const work = refreshVaultRoster({
+      path: paths.roster,
+      custody: options.discover ? { discover: options.discover } : custody,
+      signal: shutdown.signal,
+      // Check authority again under the roster write lock before staging a
+      // new roster; returning false publishes nothing.
+      isActive: async () => {
+        const allowed = (await active()) && !(await relocation.isRelocated())
+        assertHostAuthorityStable()
+        return allowed
+      },
+      projection: () => ({ reservedRouteIds }),
+    })
+      .then(async (roster) => {
+        retainNativeVaultRoster(paths.roster, roster)
+        // Save the primary account selection once per discovery, not once per
+        // caller waiting for it.
+        await publishPrimaryPin(shutdown.signal)
+        return roster
+      })
+      .catch((error) => {
+        if (
+          attempt.foreground &&
+          foregroundEpoch === epoch &&
+          !shutdown.signal.aborted
+        ) {
+          foregroundDelay = Math.min(
+            foregroundDelay ? foregroundDelay * 2 : 250,
+            5000,
+          )
+          foregroundRetryAt = clock() + foregroundDelay
+        }
+        throw error
+      })
+      .finally(() => {
+        refreshing = undefined
+      })
+    const attempt = { foreground, work }
+    return attempt
+  }
+
   function signalFor(signal?: AbortSignal) {
     check(signal)
     return AbortSignal.any([shutdown.signal, ...(signal ? [signal] : [])])
@@ -1021,42 +1113,42 @@ export function createNativeVaultRuntime(
       check()
       return roster
     },
-    async refresh(signal) {
-      check(signal)
-      if (!(await active())) return undefined
-      check(signal)
-      // Abort this caller's wait, not the discovery operation: another caller
-      // may still need the result of that shared operation.
-      if (!refreshing)
-        observeLock?.({
-          type: 'acquiring',
-          name: 'claustrum-roster',
-          path: paths.roster,
-        })
-      refreshing ??= refreshVaultRoster({
-        path: paths.roster,
-        custody: options.discover ? { discover: options.discover } : custody,
-        signal: shutdown.signal,
-        // Common-auth asks again under the roster write lock before it stages
-        // a new roster; false there publishes nothing.
-        isActive: async () => {
-          const allowed = (await active()) && !(await relocation.isRelocated())
-          assertHostAuthorityStable()
-          return allowed
-        },
-        projection: () => ({ reservedRouteIds }),
-      })
-        .then(async (roster) => {
-          retainNativeVaultRoster(paths.roster, roster)
-          // Publish the primary account pin once for the shared discovery refresh,
-          // rather than once for each caller waiting for that refresh.
-          await publishPrimaryPin(shutdown.signal)
-          return roster
-        })
-        .finally(() => {
-          refreshing = undefined
-        })
-      return waitFor(refreshing, signalFor(signal))
+    async refresh(signal, admission) {
+      const combined = signalFor(signal)
+      if (!(await waitFor(active(), combined))) return undefined
+      for (;;) {
+        if (admission) await waitFor(observeEnrollment(combined), combined)
+        check(combined)
+        if (
+          admission === 'cold' ||
+          (admission && foregroundRetryAt > clock())
+        ) {
+          const wake = foregroundWake.signal
+          const roster = await waitFor(readVaultRoster(paths.roster), combined)
+          retainRoster(roster)
+          if (roster?.view) return roster
+          // In-process publication wakes us immediately. Re-read occasionally
+          // for a peer process's publication or an enrollment replacement.
+          const ms = Math.min(100, foregroundRetryAt - clock())
+          if (ms > 0) {
+            await sleep(ms, undefined, {
+              signal: AbortSignal.any([wake, combined]),
+            }).catch(() => check(combined))
+            continue
+          }
+        }
+        // Abort only this caller's wait; the shared discovery may still be
+        // needed by another request or the background watcher.
+        refreshing ??= startDiscovery(Boolean(admission))
+        const attempt = refreshing
+        if (admission) attempt.foreground = true
+        try {
+          return await waitFor(attempt.work, combined)
+        } catch (error) {
+          if (admission !== 'cold' || combined.aborted || !foregroundDelay)
+            throw error
+        }
+      }
     },
     async authorize(logicalId, signal) {
       const combined = signalFor(signal)
@@ -1500,7 +1592,7 @@ export function createNativeVaultRuntime(
         let timer: ReturnType<typeof setTimeout> | undefined
         try {
           await Promise.race([
-            Promise.allSettled([refreshing]),
+            Promise.allSettled([refreshing.work]),
             new Promise<void>((resolve) => {
               timer = (options.setTimeout ?? setTimeout)(
                 resolve,
@@ -1913,7 +2005,7 @@ export function leaseNativeVaultRuntime(
     },
     initializeSettings: () => use().initializeSettings(),
     read: () => use().read(),
-    refresh: (signal) => use().refresh(signal),
+    refresh: (signal, admission) => use().refresh(signal, admission),
     authorize: (id, signal) => use().authorize(id, signal),
     reportFailure: (receipt, status, source) =>
       use().reportFailure(receipt, status, source),
