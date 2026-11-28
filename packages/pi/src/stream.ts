@@ -1485,7 +1485,15 @@ async function sendAnthropicRequestAttempt(
     responseHeaders: Headers,
     status: number,
     sentModel = physicalModel,
+    upstreamConfirmed = true,
   ) => {
+    if (upstreamConfirmed)
+      native.observeConfirmedResponse(
+        attempt,
+        sentModel,
+        status,
+        responseHeaders,
+      )
     native.observeQuotaHeaders(attempt, responseHeaders, servingRuntime)
     if (options.prime || !relayAffinity) return
     if (
@@ -2227,7 +2235,13 @@ async function sendAnthropicRequestAttempt(
     ) => {
       const safe = scope?.redactResponse(guarded) ?? guarded
       if (candidate && (direct || upstreamStatus !== undefined || safe.ok)) {
-        observeResponseHeaders(candidate, safe.headers, safe.status, model)
+        observeResponseHeaders(
+          candidate,
+          safe.headers,
+          safe.status,
+          model,
+          direct || upstreamStatus === safe.status,
+        )
         if (safe.ok) markServed(candidate)
         void report(
           candidate,

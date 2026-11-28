@@ -6948,6 +6948,61 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     return { fixture, native, choose, host }
   }
 
+  test.each(['reset', 'success'] as const)(
+    'OC2 shares a confirmed weekly refusal across sessions until %s',
+    async (release) => {
+      const fixture = await vault()
+      const host = await retryHost(source(fixture.runtime, fixture.paths))
+      const other = { ...scope, sessionID: 'sess_other_quota' }
+      const inFlight = { ...scope, sessionID: 'sess_in_flight_quota' }
+      const now = wholeSecond()
+      const resetAt = now + 3 * 60 * 60_000
+      await atTime(now, async () => {
+        const refused = await host.send()
+        const accepted = release === 'success' && (await host.send(inFlight))
+        await host.response(refused, 429, scope, weeklyRejected(resetAt))
+        const stopped = await host.send(other).catch((error: unknown) => error)
+        expect(stopped).toBeInstanceOf(NativeVaultQuotaPolicyError)
+        expect((stopped as Error).message).toContain('This turn has stopped.')
+        if (accepted) await host.response(accepted, 200, inFlight)
+      })
+      const next = await atTime(release === 'reset' ? resetAt : now, () =>
+        host.send(other),
+      )
+      expect(next.headers.get('authorization')).toMatch(
+        /^Bearer sk-ant-oat01-vault-/,
+      )
+    },
+  )
+
+  test.each([true, false])(
+    'OC2 overrides shared routing advice for a refused login (alternate: %s)',
+    async (alternate) => {
+      const fixture = await (alternate ? vaultWithFallback() : vault())
+      waitRecorder(() => ({
+        account_id: identity,
+        credential_id: 'oauth:anthropic',
+      }))
+      const host = await retryHost(source(fixture.runtime, fixture.paths))
+      const refused = await host.send()
+      await host.response(
+        refused,
+        429,
+        scope,
+        weeklyRejected(wholeSecond() + 3 * 60 * 60_000),
+      )
+      const other = { ...scope, sessionID: 'sess_advised_quota' }
+      if (!alternate) {
+        await expect(host.send(other)).rejects.toThrow('This turn has stopped.')
+        return
+      }
+      const next = await host.send(other)
+      expect(next.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-oauth:anthropic:work',
+      )
+    },
+  )
+
   for (const custody of ['local', 'vault'] as const) {
     test(`${custody}: OC2 quota holds bridge the reporter's 38-minute reset through the installed adapter`, async () => {
       const fixture = custody === 'local' ? await local() : await vault()

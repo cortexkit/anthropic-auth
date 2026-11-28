@@ -2139,6 +2139,7 @@ for (const outcome of [
     }) as typeof fetch
     const scheduled = Promise.withResolvers<void>()
     let timer: (() => void) | undefined
+    let wakeAt = 0
     const messages: (string | undefined)[] = []
     const hooks = new Map<
       string,
@@ -2158,8 +2159,9 @@ for (const outcome of [
     await cortexKitPiAnthropicAuth(pi, {
       connectScoped: f.connect,
       quotaWait: {
-        setTimeout: ((callback: () => void) => {
+        setTimeout: ((callback: () => void, delay: number) => {
           timer = callback
+          wakeAt = Date.now() + delay
           scheduled.resolve()
           return 1
         }) as unknown as typeof setTimeout,
@@ -2201,6 +2203,18 @@ for (const outcome of [
         await runtime.vault.refresh()
       }
       if (outcome === 'superseded-resume') {
+        // Fire the timer at its deadline. The expired refusal must not mask
+        // whether the resumed quota check honors a superseded receipt.
+        const realNow = Date.now
+        const clock = spyOn(Date, 'now').mockImplementation(() =>
+          Math.max(realNow(), wakeAt),
+        )
+        deferCleanup(() => clock.mockRestore())
+        await expect(
+          f.native.authorize('main', undefined, model.id),
+        ).resolves.toMatchObject({
+          accountIdentity: fixtureAccountIdentity('main'),
+        })
         const retryIssued = Promise.withResolvers<{
           bearer: string
           version: number
@@ -4608,6 +4622,40 @@ test('Pi refuses a foreign CacheKeep target before authorizing a native receipt'
   expect(result.ok).toBe(false)
   expect(f.gets).toEqual([])
   expect(sends).toBe(0)
+})
+
+test('Pi does not resend a confirmed weekly refusal in another session', async () => {
+  await fixture()
+  let sends = 0
+  globalThis.fetch = Object.assign(
+    async (input: Parameters<typeof fetch>[0]) => {
+      if (!String(input).includes('/v1/messages'))
+        throw new Error('Unexpected non-message request')
+      sends++
+      if (sends > 1) return success()
+      return new Response('{}', {
+        status: 429,
+        headers: {
+          'anthropic-ratelimit-unified-7d-status': 'rejected',
+          'anthropic-ratelimit-unified-7d-reset': String(
+            Math.floor(Date.now() / 1000) + 3 * 60 * 60,
+          ),
+        },
+      })
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const first = await streamCortexKitAnthropic(model, context, {
+    sessionId: 'pi-weekly-refusal-first',
+  }).result()
+  expect(first.stopReason).toBe('error')
+  expect(sends).toBe(1)
+
+  const later = await streamCortexKitAnthropic(model, context, {
+    sessionId: 'pi-weekly-refusal-later',
+  }).result()
+  expect(sends).toBe(1)
+  expect(later.stopReason).toBe('error')
 })
 
 registerTest.each([
