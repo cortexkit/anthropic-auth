@@ -904,8 +904,8 @@ export function createNativeVaultRuntime(
       path: paths.roster,
       custody: options.discover ? { discover: options.discover } : custody,
       signal: shutdown.signal,
-      // Check authority again under the roster write lock before staging a
-      // new roster; returning false publishes nothing.
+      // Recheck custody under the roster write lock before staging a new
+      // roster; returning false publishes nothing.
       isActive: async () => {
         const allowed = (await active()) && !(await relocation.isRelocated())
         assertHostAuthorityStable()
