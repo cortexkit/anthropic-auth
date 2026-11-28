@@ -15,7 +15,6 @@ import {
   createNativeAnthropicAdapter,
   type NativeAnthropicSource,
 } from '../v2/adapter'
-import { createNativeAnthropicSource } from '../v2/source'
 
 type Provenance = { readonly custody: 'local'; readonly receipt: string }
 type Data = NativeAnthropicAttemptData<Provenance>
@@ -576,23 +575,6 @@ describe('opencode2 request dumps', () => {
     } finally {
       native.dispose()
     }
-  })
-
-  test('v2 source reads the dump switch from persisted settings', async () => {
-    const runtime = {
-      read: async () => ({
-        mode: 'local',
-        settings: { dump: { enabled: true } },
-        accounts: [],
-        policyStorage: { dump: { enabled: true } },
-      }),
-    } as unknown as Parameters<typeof createNativeAnthropicSource>[0]['runtime']
-    const source = createNativeAnthropicSource({
-      runtime,
-      paths: {} as never,
-      requestOptions: () => ({}),
-    })
-    await expect(source.isDumpEnabled?.()).resolves.toBe(true)
   })
 
   test('cachekeep prewarm writes a cachekeep-tagged dump', async () => {

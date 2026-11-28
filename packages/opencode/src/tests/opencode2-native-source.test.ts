@@ -6,17 +6,20 @@ import {
   spyOn,
   test,
 } from 'bun:test'
+import * as crypto from 'node:crypto'
 import { createHash } from 'node:crypto'
 import {
   access,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   symlink,
   writeFile,
 } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import * as core from '@cortexkit/anthropic-auth-core'
 import {
   __setLogTestSink,
   captureNativeLocalPoolBinding,
@@ -28,6 +31,7 @@ import {
   getMaxSameAccountWait,
   getStickyRoutingStatePath,
   getWaitForReset,
+  isDumpEnabled,
   type LogTestRecord,
   type NativeAccountRuntime,
   type NativeCustodyClient,
@@ -41,6 +45,7 @@ import {
   type RoutingWaitClock,
   readNativeAccountsForRequest,
   readNativeEnrollmentMode,
+  resetDumpState,
   resetVaultHostAuthorityForTests,
   resolveNativePoolPaths,
   runNativeMigration,
@@ -90,6 +95,8 @@ import { settingsTestPaths } from '../../../core/src/tests/settings-record-paths
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { vaultOutageClock } from '../../../core/src/tests/vault-outage-clock.ts'
 import { tokenFingerprint } from '../../../core/src/token-fingerprint'
+import { BILLING_LINEAGE_REQUEST_HEADER } from '../billing-lineage'
+import { LANE_START_REQUEST_HEADER, LANE_START_TEXT } from '../lane-start'
 import { ROUTING_HOLD_LIMIT_MS } from '../routing-relay'
 import {
   CLAUDE_POOL_LOGIN_METHOD_ID,
@@ -114,6 +121,7 @@ import {
   createNativeAnthropicSource,
   type NativeSourceProvenance,
 } from '../v2/source'
+import { createNativeWirePolicy } from '../v2/wire'
 
 const identity = '11111111-2222-4333-8444-555555555555'
 const changedIdentity = '99999999-2222-4333-8444-555555555555'
@@ -2674,8 +2682,14 @@ function rawPin(text: string, sessionID: string) {
 }
 
 /** Drives installNativeAnthropic's hooks with the real adapter and account runtime. */
-async function retryHost(native: ReturnType<typeof source>) {
-  const callbacks = new Map<string, (input: unknown) => unknown>()
+async function retryHost(
+  native: ReturnType<typeof source>,
+  options: {
+    wire?: ReturnType<typeof createNativeWirePolicy>
+    fetch?: typeof fetch
+  } = {},
+) {
+  const callbacks = new Map<string, Array<(input: unknown) => unknown>>()
   const responseBodies = new WeakMap<Response, string>()
   type HostEvent =
     ReturnType<
@@ -2713,16 +2727,23 @@ async function retryHost(native: ReturnType<typeof source>) {
     } as NonNullable<OpenCode2HookContext['event']>['subscribe'],
   }
   const hook: OpenCode2HookContext['session']['hook'] = async (name, run) => {
-    callbacks.set(name, (input) => run(input as SessionHooks[typeof name]))
+    const handler = (input: unknown) => run(input as SessionHooks[typeof name])
+    const handlers = callbacks.get(name) ?? []
+    handlers.push(handler)
+    callbacks.set(name, handlers)
     return {
       dispose: async () => {
-        callbacks.delete(name)
+        handlers.splice(handlers.indexOf(handler), 1)
       },
     }
   }
+  if (options.wire) {
+    const registration = await options.wire.install({ session: { hook } })
+    cleanups.push(() => registration.dispose())
+  }
   const installation = await installNativeAnthropic(
     { session: { hook }, event },
-    { source: native },
+    { source: native, fetch: options.fetch },
     { credential: preparedAnthropicCredential },
   )
   cleanups.push(() => installation.dispose())
@@ -2730,9 +2751,9 @@ async function retryHost(native: ReturnType<typeof source>) {
     name: Name,
     input: SessionHooks[Name],
   ) {
-    const callback = callbacks.get(name)
-    if (!callback) throw new Error(`Missing installed hook ${name}`)
-    await callback(input)
+    const handlers = callbacks.get(name)
+    if (!handlers?.length) throw new Error(`Missing installed hook ${name}`)
+    for (const handler of handlers) await handler(input)
   }
   const hostScope = (input = scope) => ({
     sessionID: input.sessionID as SessionHooks['http.request']['sessionID'],
@@ -2744,8 +2765,26 @@ async function retryHost(native: ReturnType<typeof source>) {
     },
     kind: input.kind,
   })
+  const modelHeaders = async (input = scope) => {
+    const headers: Record<string, string> = {}
+    await run('model.request', { ...hostScope(input), headers })
+    return headers
+  }
   return {
     installation,
+    modelHeaders,
+    async observe(
+      messages: SessionHooks['context']['messages'],
+      input = scope,
+    ) {
+      await run('context', {
+        ...hostScope(input),
+        messages,
+        system: [],
+        options: {},
+        tools: {},
+      })
+    },
     idle() {
       const idle: HostEvent = {
         id: 'evt_native_idle' as HostEvent['id'],
@@ -2773,6 +2812,7 @@ async function retryHost(native: ReturnType<typeof source>) {
           method: 'POST',
           signal,
           headers: {
+            ...(await modelHeaders(input)),
             ...(typeof credential === 'string'
               ? { authorization: `Bearer ${credential}` }
               : { 'x-api-key': credential.apiKey }),
@@ -2786,7 +2826,6 @@ async function retryHost(native: ReturnType<typeof source>) {
           }),
         }),
       }
-      await run('model.request', { ...hostScope(input), headers: {} })
       await run('http.request', draft)
       return draft.request
     },
@@ -2894,6 +2933,289 @@ async function retryHost(native: ReturnType<typeof source>) {
     },
   }
 }
+
+test('a successful direct vault send builds six full account views', async () => {
+  const f = await vault([7])
+  const read = spyOn(f.runtime, 'read')
+  cleanups.push(() => {
+    read.mockRestore()
+  })
+  const host = await retryHost(source(f.runtime, f.paths))
+  const request = await host.send()
+  expect(request.url).toBe('https://api.anthropic.com/v1/messages?beta=true')
+  expect(request.headers.get('authorization')).toBe(
+    'Bearer sk-ant-oat01-vault-7',
+  )
+  expect(await host.response(request, 200)).toHaveProperty('status', 200)
+  await host.installation.drain()
+  expect(f.gets).toHaveLength(1)
+  expect(read).toHaveBeenCalledTimes(6)
+})
+
+test.each([
+  ['disabled', false, false],
+  ['unreadable settings', false, true],
+  ['broken unrelated pool-state', true, true],
+] as const)(
+  'the response uses current dump policy with %s',
+  async (scenario, writesDump, globalFlag) => {
+    const f = await vault([7])
+    const paths = nativeVaultPaths(f.paths)
+    const dir = join(dirname(f.paths.config), 'dumps')
+    await mkdir(dir)
+    const previous = process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR
+    process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = dir
+    cleanups.push(() => {
+      resetDumpState()
+      if (previous === undefined)
+        delete process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR
+      else process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = previous
+    })
+    await f.store.updateSettings((settings) => ({
+      ...settings,
+      dump: { enabled: true },
+    }))
+    const host = await retryHost(source(f.runtime, f.paths))
+    const request = await host.send()
+    expect(isDumpEnabled()).toBe(true)
+    if (scenario === 'disabled') {
+      await f.store.updateSettings((settings) => ({
+        ...settings,
+        dump: { enabled: false },
+      }))
+    } else {
+      const file =
+        scenario === 'unreadable settings' ? paths.config : paths.state
+      const original = (await exists(file)) ? await readFile(file) : undefined
+      await writeFile(file, '{invalid-json', { mode: 0o600 })
+      cleanups.push(() => (original ? writeFile(file, original) : rm(file)))
+    }
+
+    const response = await host.response(request, 200)
+    expect(response.status).toBe(200)
+    await host.installation.drain()
+    const files = await readdir(dir)
+    expect(files.some((name) => name.endsWith('.body.json'))).toBe(writesDump)
+    expect(isDumpEnabled()).toBe(globalFlag)
+  },
+)
+
+const contextText = (
+  role: 'user' | 'assistant',
+  text: string,
+  id?: string,
+): SessionHooks['context']['messages'][number] => ({
+  role,
+  content: [{ type: 'text', text }],
+  ...(id === undefined ? {} : { id: id as never }),
+})
+
+test('billing observes the last user even without an ID; lane start still uses the last identified user', async () => {
+  const f = await vault([7])
+  const host = await retryHost(source(f.runtime, f.paths), {
+    wire: createNativeWirePolicy(),
+  })
+  const noId = contextText('user', 'unidentified')
+  await host.observe([
+    contextText('user', 'not the latest prompt', 'msg_old'),
+    noId,
+  ])
+  expect(
+    (await host.modelHeaders())[BILLING_LINEAGE_REQUEST_HEADER],
+  ).toBeUndefined()
+
+  await host.observe([contextText('user', LANE_START_TEXT, 'msg_lane')])
+  const lane = await host.modelHeaders()
+  expect(lane[BILLING_LINEAGE_REQUEST_HEADER]).toBeUndefined()
+  expect(lane[LANE_START_REQUEST_HEADER]).toBe('1')
+
+  await host.observe([contextText('user', LANE_START_TEXT, 'msg_lane'), noId])
+  const trailing = await host.modelHeaders()
+  expect(trailing[BILLING_LINEAGE_REQUEST_HEADER]).toBeUndefined()
+  expect(trailing[LANE_START_REQUEST_HEADER]).toBe('1')
+
+  await host.observe([
+    contextText('user', 'real prompt', 'msg_real'),
+    contextText('assistant', 'tail'),
+  ])
+  const ordinary = await host.modelHeaders()
+  expect(ordinary[BILLING_LINEAGE_REQUEST_HEADER]).toBeDefined()
+  expect(ordinary[LANE_START_REQUEST_HEADER]).toBeUndefined()
+})
+
+const wireCases = ['vault', 'local', 'continuation', 'refusal retry'] as const
+const wirePromptId = 'aabbccdd-1111-4222-8333-abcdef012345'
+// Pin the signed bytes to catch serialization changes. Also compare the HTTP
+// prompt ID and the billing text, so a failure shows directly whether the
+// turn's prompt ID or the previous request ID in the billing line changed.
+const wireGolden = (digest: string, cch: string, previous = '', index = 1) => [
+  digest,
+  wirePromptId,
+  `x-anthropic-billing-header: cc_version=2.1.302.4df; cc_entrypoint=cli; cch=${cch};${previous} cc_prompt_id=${wirePromptId}; cc_turn_origin=human; cc_prompt_index=${index}; cc_turn_index=${index};`,
+]
+const directWire = wireGolden(
+  '9c61ed02eaf0eaebb118a68941230e28145ad91f022a0e2d87f7e7b7678883c5',
+  '2ad85',
+)
+const wireGoldens: Record<(typeof wireCases)[number], string[][]> = {
+  vault: [directWire],
+  local: [directWire],
+  continuation: [
+    directWire,
+    wireGolden(
+      '139651e4fb698c368c24ea4409cee6ccd6bc4af5cd16da213899d46579cd67b1',
+      '714aa',
+      ' cc_prev_req=req_wireFirst01;',
+      2,
+    ),
+  ],
+  'refusal retry': [
+    wireGolden(
+      'f4e5f0f5ef2386ac587181448c314d2a07b6fba0a21540687d51f5a51a7879a1',
+      '2ad85',
+    ),
+    wireGolden(
+      '6fdcae8959726f6cc77bf778b7284b77cfdfe53c1815129dfa617bbb4f184c07',
+      '47b26',
+    ),
+  ],
+}
+test.each(wireCases)(
+  'signed request bytes and billing headers match the baseline: %s',
+  async (scenario) => {
+    const f = scenario === 'local' ? await local() : await vault([7])
+    const uuid = spyOn(crypto, 'randomUUID')
+    const stableIdentity = spyOn(
+      core,
+      'getClaudeCodeIdentityForVerifiedAccount',
+    ).mockImplementation((accountIdentity, accountUuid) => ({
+      accountIdentity,
+      accountUuid,
+      deviceId: 'd'.repeat(64),
+      sessionId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' as never,
+    }))
+    cleanups.push(() => {
+      uuid.mockRestore()
+      stableIdentity.mockRestore()
+    })
+    const wire = createNativeWirePolicy()
+    const native = createNativeAnthropicSource({
+      runtime: f.runtime,
+      paths: f.paths,
+      requestOptions: wire.requestOptions,
+      responseOptions: wire.responseOptions,
+      onRequestId: wire.onRequestId,
+    })
+    cleanups.push(() => native.close())
+    const signatures: string[][] = []
+    const record = (text: string, headers: Headers) => {
+      const body = JSON.parse(text)
+      const billing = body.system.find((part: { text?: string }) =>
+        part.text?.startsWith('x-anthropic-billing-header:'),
+      )?.text
+      expect(billing).toMatch(/cch=[0-9a-f]{5};/)
+      signatures.push([
+        createHash('sha256').update(text).digest('hex'),
+        headers.get('x-claude-code-prompt-id') ?? '',
+        billing,
+      ])
+      return body
+    }
+    const modelID =
+      scenario === 'refusal retry' ? 'claude-fable-5-2' : 'claude-opus-5-5'
+    const input = {
+      ...scope,
+      modelID,
+      sessionID: `ses_wire_${wireCases.indexOf(scenario)}`,
+    }
+    const sse = (event: string, data: object) =>
+      `event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`
+    const reply = (model: string, refuses = false) =>
+      sse('message_start', {
+        message: { id: 'msg_wire_reply', model, usage: { input_tokens: 10 } },
+      }) +
+      (refuses
+        ? ''
+        : sse('content_block_start', {
+            index: 0,
+            content_block: { type: 'text', text: 'answer' },
+          }) + sse('content_block_stop', { index: 0 })) +
+      sse('message_delta', {
+        delta: refuses
+          ? {
+              stop_reason: 'refusal',
+              stop_details: {
+                type: 'refusal',
+                category: 'cyber',
+                fallback_credit_token: 'synthetic_wire_credit',
+              },
+            }
+          : { stop_reason: 'end_turn' },
+        usage: { output_tokens: 2 },
+      }) +
+      sse('message_stop', {})
+    const upstream = Object.assign(
+      async (_url: unknown, init?: RequestInit) => {
+        expect(scenario).toBe('refusal retry')
+        const body = record(String(init?.body), new Headers(init?.headers))
+        expect(body).toMatchObject({
+          model: 'claude-opus-4-8',
+          fallback_credit_token: 'synthetic_wire_credit',
+        })
+        return new Response(reply(body.model), {
+          headers: {
+            'content-type': 'text/event-stream',
+            'request-id': 'req_wireFallback01',
+          },
+        })
+      },
+      { preconnect: fetch.preconnect },
+    ) as typeof fetch
+    const host = await retryHost(native, { wire, fetch: upstream })
+    const prompt = contextText(
+      'user',
+      'test the signed payload',
+      'msg_wire_prompt',
+    )
+    uuid.mockReturnValueOnce(wirePromptId)
+    await host.observe([prompt], input)
+    const messages = [{ role: 'user', content: 'test the signed payload' }]
+    const send = () => host.send(input, undefined, { messages, stream: true })
+    const first = await send()
+    const firstBody = record(await first.clone().text(), first.headers)
+    expect(first.headers.get('x-claude-code-prompt-id')).toBe(wirePromptId)
+    expect(firstBody.thread).toMatchObject({ type: 'create' })
+    const result = await host.response(
+      first,
+      200,
+      input,
+      { 'content-type': 'text/event-stream', 'request-id': 'req_wireFirst01' },
+      reply(modelID, scenario === 'refusal retry'),
+    )
+    expect(host.body(result)).toContain('answer')
+    if (scenario === 'continuation') {
+      await host.observe([prompt, contextText('assistant', 'answer')], input)
+      messages.push(
+        { role: 'assistant', content: 'answer' },
+        { role: 'user', content: 'continue the same prompt' },
+      )
+      const next = await send()
+      expect(
+        record(await next.clone().text(), next.headers).thread,
+      ).toMatchObject({ type: 'continue' })
+      expect(signatures.at(-1)?.[2]).toContain('cc_prev_req=req_wireFirst01;')
+      await host.response(
+        next,
+        200,
+        input,
+        { 'content-type': 'text/event-stream' },
+        reply(modelID),
+      )
+    }
+    await host.installation.drain()
+    expect(signatures).toEqual(wireGoldens[scenario])
+  },
+)
 
 for (const mode of ['main-first', 'sticky-balanced'] as const) {
   test.each(localAuthRefusalScenarios)(

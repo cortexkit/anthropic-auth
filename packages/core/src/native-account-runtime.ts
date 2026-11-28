@@ -253,6 +253,7 @@ export interface NativeAccountRuntime {
    */
   getRelayStatusNotes?(): string[]
   read(model?: string): Promise<NativeAccountSnapshot>
+  readDumpEnabled(): Promise<boolean>
   /** Memory-only policy settings for a tracked target; never persist the returned record. */
   resolveSettings?(stored: AccountStorage, model?: string): AccountStorage
   /** No-model settings and every explicit model override, for /claude status. */
@@ -428,6 +429,7 @@ export function acquireNativeAccountRuntime(
     updateRelay: (patch) => use().updateRelay(patch),
     getRelayStatusNotes: () => use().getRelayStatusNotes?.() ?? [],
     read: (model) => use().read(model),
+    readDumpEnabled: () => use().readDumpEnabled(),
     resolveSettings: (stored, model) =>
       use().resolveSettings?.(stored, model) ?? stored,
     getSettingsStatus: () => use().getSettingsStatus?.(),
@@ -1278,6 +1280,25 @@ function buildNativeAccountRuntime(
       projectedFrom.set(view.snapshot, view)
       lastSnapshot = view.snapshot
       return view.snapshot
+    },
+    async readDumpEnabled() {
+      const { mode, store: selectedStore } = await selectedStorage()
+      const settings = await readNativePoolSettings(
+        selectedStore.readSettings(),
+      )
+      if (settings.status !== 'ready')
+        throw new NativeRuntimeError('publication-refused')
+      // Recheck the custody mode (local accounts or the vault) after reading
+      // vault settings, so a mode switch cannot enable a dump from the old store.
+      if (mode === 'claustrum') await requireMode(mode)
+      check()
+      const { dump } = runtimeSettings.resolve({ dump: settings.settings.dump })
+      return (
+        dump !== null &&
+        typeof dump === 'object' &&
+        !Array.isArray(dump) &&
+        Object.getOwnPropertyDescriptor(dump, 'enabled')?.value === true
+      )
     },
     peek: () => lastSnapshot,
     async authorizeLocal(routeId, request = {}) {

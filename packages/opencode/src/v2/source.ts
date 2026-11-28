@@ -498,9 +498,11 @@ export function createNativeAnthropicSource(
   }
   const readDumpEnabled = async (): Promise<boolean> => {
     try {
-      const snapshot = await runtime.read()
-      syncDumpEnabled(snapshot)
-      return isDumpPersistentlyEnabled(snapshot.policyStorage)
+      const enabled = await runtime.readDumpEnabled()
+      try {
+        setDumpEnabled(enabled)
+      } catch {}
+      return enabled
     } catch {
       return false
     }
