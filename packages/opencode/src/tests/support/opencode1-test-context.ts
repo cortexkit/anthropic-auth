@@ -1,6 +1,9 @@
 import { afterAll, afterEach, beforeEach, test as bunTest } from 'bun:test'
 import { rm } from 'node:fs/promises'
-import type { NativeCustodyClient } from '@cortexkit/anthropic-auth-core'
+import type {
+  NativeAccountRuntimeOptions,
+  NativeCustodyClient,
+} from '@cortexkit/anthropic-auth-core'
 import { resetClaudeCodeIdentityCachesForTest } from '@cortexkit/anthropic-auth-core'
 import { TestLifetime } from '../../../../core/src/tests/test-lifetime.ts'
 import {
@@ -28,6 +31,7 @@ export type PluginRuntimeOverrides = Partial<{
   clearInterval: typeof globalThis.clearInterval
   scopedRosterPollIntervalMs: number
   claustrumScopedConnect: () => Promise<NativeCustodyClient>
+  nativeLocal: NativeAccountRuntimeOptions['local']
   cacheKeepAggregateRefreshIntervalMs: number
   tuiPickupTimeoutMs: number
   beforeSidebarAccountReload: () => void | Promise<void>

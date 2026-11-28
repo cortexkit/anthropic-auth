@@ -44,12 +44,16 @@ export async function setUserRefusalFallbackMode(
 /**
  * Opt-in setup hooks that reset caches, dump state, fast-mode state,
  * notifications and sidebar hooks, configure the profile/fallback
- * environment, and create an empty migrated fixture. Register once per
- * describe block or test file. Teardown drains the test body's lifetime,
+ * environment, and create an empty migrated fixture unless the caller
+ * installs its own. Register once per describe block or test file. Teardown
+ * drains the test body's lifetime,
  * or the context's test lifetime when no body lifetime exists, before
  * restoring fetch, Math.random and Date.now.
  */
-export function installLoaderSetup(ctx: Opencode1TestContext) {
+export function installLoaderSetup(
+  ctx: Opencode1TestContext,
+  { migrateEmptyPool = true } = {},
+) {
   const originalFetch = globalThis.fetch
   const originalRandom = Math.random
   const originalDateNow = Date.now
@@ -69,7 +73,8 @@ export function installLoaderSetup(ctx: Opencode1TestContext) {
     ctx.testSidebarWriteHooks.clear()
     ctx.sidebarWriteListeners.clear()
     process.env.OPENCODE_ANTHROPIC_AUTH_DISABLE_PROFILE_HYDRATION = '1'
-    await useTempAccountFile(ctx, createFallbackStorage({ accounts: [] }))
+    if (migrateEmptyPool)
+      await useTempAccountFile(ctx, createFallbackStorage({ accounts: [] }))
   })
 
   afterEach(async () => {

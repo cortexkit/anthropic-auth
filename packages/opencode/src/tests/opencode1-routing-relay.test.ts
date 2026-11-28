@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, spyOn } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, spyOn } from 'bun:test'
 import { gunzipSync } from 'node:zlib'
 import {
   sessionCacheActivity,
@@ -32,16 +32,108 @@ import { extractUrl, MESSAGES_URL } from './test-fetch'
 
 const ctx = createOpencode1TestContext()
 installOpencode1TestHooks(ctx)
-const test = createOpencode1Test(ctx)
+const relayTest = createOpencode1Test(ctx)
 const globals = globalThis as Record<symbol, unknown>
 const key = Symbol.for('cortexkit.routing')
+const SLOW_TEST_MS = 2_000
+
+function createTiming() {
+  const start = performance.now()
+  let name = 'before the test body'
+  let failed = false
+  let reported = false
+  let asks = 0
+  const marks: string[] = []
+  const elapsed = () => Math.round(performance.now() - start)
+  const report = (reason: string) => {
+    reported = true
+    console.warn(
+      `[OC1 relay timing] ${name} (${reason}, ${elapsed()} ms): ${marks.join(', ')}`,
+    )
+  }
+  // Report the outstanding phase even if the body or teardown never settles.
+  const alarm = setTimeout(() => report('still running'), SLOW_TEST_MS)
+  alarm.unref()
+  return {
+    mark(phase: string) {
+      marks.push(`${elapsed()} ms ${phase}`)
+    },
+    nextAsk() {
+      return ++asks
+    },
+    async run(nameOfTest: string, body: () => unknown) {
+      name = nameOfTest
+      this.mark('body start')
+      try {
+        await body()
+      } catch (error) {
+        failed = true
+        this.mark('body failed')
+        throw error
+      } finally {
+        this.mark('body end; teardown starts')
+      }
+    },
+    finish() {
+      clearTimeout(alarm)
+      this.mark('teardown end')
+      if (failed || reported || elapsed() >= SLOW_TEST_MS)
+        report(failed ? 'failed' : 'slow')
+    },
+  }
+}
+
+let timing: ReturnType<typeof createTiming> | undefined
+
+function test(name: string, body: () => unknown) {
+  relayTest(name, () => timing!.run(name, body))
+}
+test.each =
+  <T>(rows: readonly T[]) =>
+  (name: string, body: (row: T) => unknown) =>
+    relayTest.each(rows)(name, (row) =>
+      timing!.run(name.replace('%s', String(row)), () => body(row)),
+    )
+
+function setRouting<Handle extends object>(
+  accessor: (sessionId: string) => Handle,
+) {
+  const trace = timing!
+  globals[key] = (sessionId: string) => {
+    const handle = accessor(sessionId)
+    if (!('accountFor' in handle) || typeof handle.accountFor !== 'function')
+      return handle
+    const accountFor = handle.accountFor
+    return {
+      ...handle,
+      async accountFor(...args: unknown[]) {
+        const ask = trace.nextAsk()
+        trace.mark(`routing ask ${ask} start`)
+        try {
+          return await Reflect.apply(accountFor, handle, args)
+        } finally {
+          trace.mark(`routing ask ${ask} end`)
+        }
+      },
+    }
+  }
+}
 afterEach(() => {
   delete globals[key]
   sessionCacheActivity.forget('ses_relay_oc1_warm_retry')
+  timing?.finish()
+  timing = undefined
 })
 
 describe('OC1 shared routing relay', () => {
-  installLoaderSetup(ctx)
+  beforeEach(() => {
+    timing = createTiming()
+    timing.mark('setup start')
+  })
+  // Each case installs its own pool before loading the plugin.
+  installLoaderSetup(ctx, { migrateEmptyPool: false })
+  beforeEach(() => timing?.mark('setup complete (no empty pool migration)'))
+
   async function fixture(
     mode = 'normal',
     responseFor?: () => Response,
@@ -57,6 +149,7 @@ describe('OC1 shared routing relay', () => {
       second?: 'healthy' | 'blocked'
     },
   ) {
+    const trace = timing!
     const now = Date.now()
     const paidBackup = mode.startsWith('paid backup')
     const mainExhausted = paidBackup && mode !== 'paid backup'
@@ -118,6 +211,7 @@ describe('OC1 shared routing relay', () => {
         scoped: [],
       }
     }
+    trace.mark('pool install (migration) start')
     await useTempAccountFile(
       ctx,
       bindPoolAccounts(
@@ -238,8 +332,18 @@ describe('OC1 shared routing relay', () => {
         }),
       ),
     )
+    trace.mark('pool install (migration) end')
     const sends: string[] = []
     const bodies: string[] = []
+    function sendResponse() {
+      const send = sends.length
+      trace.mark(`messages send ${send} start`)
+      try {
+        return responseFor ? Promise.resolve(responseFor()) : undefined
+      } finally {
+        trace.mark(`messages send ${send} end`)
+      }
+    }
     globalThis.fetch = mock(
       withNativeAdmission(ctx, (input: any, init: any) => {
         if (extractUrl(input).startsWith('https://relay.example.test')) {
@@ -248,7 +352,8 @@ describe('OC1 shared routing relay', () => {
           sends.push(
             new Headers(envelope.upstream.headers).get('authorization') ?? '',
           )
-          if (responseFor) return Promise.resolve(responseFor())
+          const response = sendResponse()
+          if (response) return response
         }
         if (
           orderedQuota &&
@@ -256,7 +361,8 @@ describe('OC1 shared routing relay', () => {
           !new Headers(init?.headers).get('authorization')?.includes('main')
         )
           return Promise.resolve(new Response('{}', { status: 503 }))
-        if (extractUrl(input).includes('/api/oauth/usage'))
+        if (extractUrl(input).includes('/api/oauth/usage')) {
+          trace.mark('quota poll answered')
           return Promise.resolve(
             new Response(
               JSON.stringify(
@@ -274,6 +380,7 @@ describe('OC1 shared routing relay', () => {
               ),
             ),
           )
+        }
         if (extractUrl(input).includes('/v1/messages')) {
           sends.push(new Headers(init?.headers).get('authorization') ?? '')
           bodies.push(
@@ -281,7 +388,8 @@ describe('OC1 shared routing relay', () => {
               ? gunzipSync(init.body).toString()
               : String(init.body),
           )
-          if (responseFor) return Promise.resolve(responseFor())
+          const response = sendResponse()
+          if (response) return response
         }
         return Promise.resolve(
           new Response('ok', {
@@ -293,7 +401,14 @@ describe('OC1 shared routing relay', () => {
         )
       }),
     ) as unknown as typeof fetch
-    const plugin = await getPlugin(ctx)
+    trace.mark('plugin creation start')
+    const plugin = await getPlugin(ctx, undefined, undefined, {
+      nativeLocal: {
+        onLockEvent: ({ type, name, detached }) =>
+          trace.mark(`lock ${name} ${type}${detached ? ' (background)' : ''}`),
+      },
+    })
+    trace.mark('plugin creation end; loader start')
     const loader = (await plugin.auth!.loader!(
       async () => ({
         type: 'oauth',
@@ -303,27 +418,36 @@ describe('OC1 shared routing relay', () => {
       }),
       { models: {} } as any,
     )) as any
-    const send = (
+    trace.mark('loader end')
+    let requests = 0
+    const send = async (
       payload?: Record<string, unknown> | ReadableStream<Uint8Array>,
-    ) =>
-      loader.fetch(MESSAGES_URL, {
-        method: 'POST',
-        headers: { 'x-session-affinity': sessionId },
-        body:
-          payload instanceof ReadableStream
-            ? payload
-            : JSON.stringify(
-                payload ?? {
-                  model: mode.startsWith('fable')
-                    ? 'claude-fable-5'
-                    : mode === 'reserve'
-                      ? 'claude-opus-4-8'
-                      : 'claude-sonnet-5',
-                  messages: [{ role: 'user', content: 'hello' }],
-                  max_tokens: 10,
-                },
-              ),
-      }) as Promise<Response>
+    ): Promise<Response> => {
+      const request = ++requests
+      trace.mark(`request ${request} start`)
+      try {
+        return await loader.fetch(MESSAGES_URL, {
+          method: 'POST',
+          headers: { 'x-session-affinity': sessionId },
+          body:
+            payload instanceof ReadableStream
+              ? payload
+              : JSON.stringify(
+                  payload ?? {
+                    model: mode.startsWith('fable')
+                      ? 'claude-fable-5'
+                      : mode === 'reserve'
+                        ? 'claude-opus-4-8'
+                        : 'claude-sonnet-5',
+                    messages: [{ role: 'user', content: 'hello' }],
+                    max_tokens: 10,
+                  },
+                ),
+        })
+      } finally {
+        trace.mark(`request ${request} end`)
+      }
+    }
     return {
       sends,
       send,
@@ -458,12 +582,12 @@ describe('OC1 shared routing relay', () => {
         'ses_relay_oc1_warm_retry',
       )
       let accountId = syntheticFallbackAccountUuid(1)
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () => ({
           account_id: accountId,
           credential_id: 'local',
         }),
-      })
+      }))
       const payload = {
         model: 'claude-fable-5-2',
         messages: [{ role: 'user', content: 'hello' }],
@@ -485,7 +609,7 @@ describe('OC1 shared routing relay', () => {
   test('OC1 OAuth sends runner notes from its session handle in the final signed body', async () => {
     const f = await fixture()
     const reports: unknown[] = []
-    globals[key] = (sessionId: string) => {
+    setRouting((sessionId: string) => {
       expect(sessionId).toBe('ses_relay_oc1')
       return {
         turn_notes: () => [
@@ -493,7 +617,7 @@ describe('OC1 shared routing relay', () => {
         ],
         report: (payload: unknown) => reports.push(payload),
       }
-    }
+    })
     let sent: any
     let sentHeaders = new Headers()
     const fetchImpl = globalThis.fetch
@@ -559,13 +683,13 @@ describe('OC1 shared routing relay', () => {
       account_id: syntheticFallbackAccountUuid(0),
       credential_id: 'local',
     }
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => answer,
       report: (value: Record<string, unknown>) => {
         reports.push(value)
         throw new Error('report failure cannot fail the request')
       },
-    })
+    }))
     await (await f.send()).text()
     expect(f.sends.at(-1)).toBe('Bearer sk-ant-oat01-fallback-access')
     const routingReports = () =>
@@ -596,7 +720,7 @@ describe('OC1 shared routing relay', () => {
         account_id: accountId,
         credential_id: 'local',
       }))
-      globals[key] = () => ({ accountFor })
+      setRouting(() => ({ accountFor }))
       await (await f.send()).text()
       expect(accountFor).toHaveBeenCalledTimes(1)
       expect(f.sends).toEqual([`Bearer sk-ant-oat01-${token}-access`])
@@ -611,12 +735,12 @@ describe('OC1 shared routing relay', () => {
       'fallback-first',
     )
     const authorizeLocal = spyOn(f.nativeAccounts, 'authorizeLocal')
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => ({
         account_id: syntheticMainAccountUuid,
         credential_id: 'local',
       }),
-    })
+    }))
     try {
       expect(await (await f.send()).text()).toBe('ok')
       expect(f.sends).toEqual(['Bearer sk-ant-oat01-fallback-access'])
@@ -646,12 +770,12 @@ describe('OC1 shared routing relay', () => {
           }
         : authorize(id, options),
     )
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => ({
         account_id: syntheticFallbackAccountUuid(0),
         credential_id: 'local',
       }),
-    })
+    }))
     try {
       expect(await (await f.send()).text()).toBe('ok')
       expect(authorizeLocal).toHaveBeenCalledWith(
@@ -695,7 +819,7 @@ describe('OC1 shared routing relay', () => {
           removeFromNextRead = true
         return authorization
       })
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () => {
           advised = true
           return {
@@ -703,7 +827,7 @@ describe('OC1 shared routing relay', () => {
             credential_id: 'local',
           }
         },
-      })
+      }))
       try {
         expect(await (await f.send()).text()).toBe('ok')
         expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
@@ -733,7 +857,7 @@ describe('OC1 shared routing relay', () => {
           ? { status: 'refused', reason: 'not-active', persisted: false }
           : authorize(id, options),
       )
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () => {
           const first = ++asks === 1
           if (first && mode === 'fallback-first') return null
@@ -744,7 +868,7 @@ describe('OC1 shared routing relay', () => {
             credential_id: 'local',
           }
         },
-      })
+      }))
       try {
         const response = await f.send()
         expect(response.status).toBe(status)
@@ -786,12 +910,12 @@ describe('OC1 shared routing relay', () => {
           throw new Error('primary refresh failed')
         return authorize(id, options)
       })
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () => ({
           account_id: syntheticFallbackAccountUuid(++asks === 1 ? 0 : 1),
           credential_id: 'local',
         }),
-      })
+      }))
       const getMain = f.quotaManager.getMain.bind(f.quotaManager)
       const mainQuota = spyOn(f.quotaManager, 'getMain').mockImplementation(
         (...args) =>
@@ -834,12 +958,12 @@ describe('OC1 shared routing relay', () => {
       'main-first',
     )
     let asks = 0
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () =>
         ++asks === 1
           ? null
           : { account_id: syntheticMainAccountUuid, credential_id: 'local' },
-    })
+    }))
     try {
       const response = await f.send()
       expect(response.status).toBe(503)
@@ -865,7 +989,7 @@ describe('OC1 shared routing relay', () => {
       'main-first',
     )
     let asks = 0
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () =>
         ++asks === 2
           ? {
@@ -873,7 +997,7 @@ describe('OC1 shared routing relay', () => {
               credential_id: 'local',
             }
           : null,
-    })
+    }))
     try {
       expect(await (await f.send()).text()).toBe('primary refused')
       expect(cancelMain).not.toHaveBeenCalled()
@@ -900,7 +1024,7 @@ describe('OC1 shared routing relay', () => {
       throw new Error('migration transport failed')
     })
     let asks = 0
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => ({
         account_id:
           ++asks === 1
@@ -908,7 +1032,7 @@ describe('OC1 shared routing relay', () => {
             : syntheticFallbackAccountUuid(0),
         credential_id: 'local',
       }),
-    })
+    }))
     const request = f.send()
     try {
       await expect(request).rejects.toThrow('migration transport failed')
@@ -938,7 +1062,7 @@ describe('OC1 shared routing relay', () => {
         ? { status: 'refused', reason: 'not-active', persisted: false }
         : authorize(id, options)
     })
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => {
         asked = true
         return {
@@ -946,7 +1070,7 @@ describe('OC1 shared routing relay', () => {
           credential_id: 'local',
         }
       },
-    })
+    }))
     try {
       expect(await (await f.send()).text()).toBe('ok')
       expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
@@ -973,7 +1097,7 @@ describe('OC1 shared routing relay', () => {
       account_id: syntheticFallbackAccountUuid(0),
       credential_id: 'local',
     }))
-    globals[key] = () => ({ accountFor })
+    setRouting(() => ({ accountFor }))
     await expect(f.send()).rejects.toThrow('network fixture')
     expect(accountFor).toHaveBeenCalledTimes(1)
     expect(f.sends).toEqual(['Bearer sk-ant-oat01-fallback-access'])
@@ -997,12 +1121,12 @@ describe('OC1 shared routing relay', () => {
       'fallback-first',
     )
     let asks = 0
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () =>
         ++asks === 1
           ? null
           : { account_id: syntheticMainAccountUuid, credential_id: 'local' },
-    })
+    }))
     await expect(f.send()).rejects.toThrow('advised transport failed')
     expect(asks).toBe(2)
     expect(f.sends).toEqual([
@@ -1027,7 +1151,7 @@ describe('OC1 shared routing relay', () => {
         'main-first',
       )
       let asks = 0
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () => ({
           account_id:
             asks++ % 2 === 0
@@ -1035,7 +1159,7 @@ describe('OC1 shared routing relay', () => {
               : syntheticFallbackAccountUuid(0),
           credential_id: 'local',
         }),
-      })
+      }))
       const response = await f.send()
       const main = 'Bearer sk-ant-oat01-main-access'
       const fallback = 'Bearer sk-ant-oat01-fallback-access'
@@ -1073,12 +1197,12 @@ describe('OC1 shared routing relay', () => {
       f.quotaManager,
       'refreshFallback',
     ).mockReturnValue(pending.promise)
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => ({
         account_id: syntheticFallbackAccountUuid(0),
         credential_id: 'local',
       }),
-    })
+    }))
     try {
       expect(await (await f.send()).text()).toBe('ok')
       expect(f.sends).toEqual(['Bearer sk-ant-oat01-fallback-access'])
@@ -1101,7 +1225,7 @@ describe('OC1 shared routing relay', () => {
       )
       const f = await fixture('normal', () => upstream, undefined, mode)
       let asks = 0
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () =>
           ++asks === 1
             ? {
@@ -1112,7 +1236,7 @@ describe('OC1 shared routing relay', () => {
                 credential_id: 'local',
               }
             : { refused: { code: 'account_selection_final' } },
-      })
+      }))
       const request = f.send()
       try {
         const response = await request
@@ -1135,7 +1259,7 @@ describe('OC1 shared routing relay', () => {
     const accountFor = mock(async () => ({
       refused: { code: 'account_selection_final' },
     }))
-    globals[key] = () => ({ accountFor })
+    setRouting(() => ({ accountFor }))
     const response = await f.send(
       new ReadableStream({ start: (controller) => controller.close() }),
     )
@@ -1163,12 +1287,12 @@ describe('OC1 shared routing relay', () => {
       'fallback-first',
     )
     let asks = 0
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () =>
         ++asks === 2
           ? { account_id: syntheticMainAccountUuid, credential_id: 'local' }
           : null,
-    })
+    }))
     const request = f.send()
     try {
       const response = await request
@@ -1224,7 +1348,7 @@ describe('OC1 shared routing relay', () => {
       ]
       const f = await fixture('normal', () => responses.shift()!)
       let asks = 0
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () => ({
           account_id:
             ++asks === 1
@@ -1232,7 +1356,7 @@ describe('OC1 shared routing relay', () => {
               : syntheticFallbackAccountUuid(0),
           credential_id: 'local',
         }),
-      })
+      }))
       const request = f.send({
         model: 'claude-sonnet-5',
         stream: streaming,
@@ -1268,12 +1392,12 @@ describe('OC1 shared routing relay', () => {
           mode,
         )
         let asks = 0
-        globals[key] = () => ({
+        setRouting(() => ({
           accountFor: async () =>
             ++asks === 1 || advised
               ? { account_id: syntheticMainAccountUuid, credential_id: 'local' }
               : null,
-        })
+        }))
         const response = await f.send()
         expect(asks).toBe(2)
         expect(response.status).toBe(advised ? 429 : 200)
@@ -1304,7 +1428,7 @@ describe('OC1 shared routing relay', () => {
           hold: { retry_after_ms: 100 },
         }),
       }))
-      globals[key] = () => ({ accountFor })
+      setRouting(() => ({ accountFor }))
       const response = await f.send()
       await response.text()
       expect(accountFor).toHaveBeenCalledTimes(1)
@@ -1327,12 +1451,12 @@ describe('OC1 shared routing relay', () => {
           : new Response('paid'),
       )
       let asks = 0
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () =>
           ++asks === 2 && advised
             ? { account_id: syntheticMainAccountUuid, credential_id: 'local' }
             : null,
-      })
+      }))
       const response = await f.send()
       expect(asks).toBe(2)
       expect(response.status).toBe(advised ? 429 : 200)
@@ -1357,12 +1481,12 @@ describe('OC1 shared routing relay', () => {
       'main-first',
     )
     let asks = 0
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () =>
         ++asks === 1
           ? { account_id: syntheticMainAccountUuid, credential_id: 'local' }
           : null,
-    })
+    }))
     const quotaPoll = spyOn(f.quotaManager, 'refreshMain')
     try {
       expect(await (await f.send()).text()).toBe('fallback served')
@@ -1396,7 +1520,7 @@ describe('OC1 shared routing relay', () => {
       undefined,
       'fallback-first',
     )
-    globals[key] = () => ({ accountFor: async () => null })
+    setRouting(() => ({ accountFor: async () => null }))
     const response = await f.send()
     expect(response.status).toBe(429)
     expect(await response.text()).toBe('refusal 2')
@@ -1423,7 +1547,7 @@ describe('OC1 shared routing relay', () => {
         account_id: syntheticMainAccountUuid,
         credential_id: 'local',
       }))
-      globals[key] = () => ({ accountFor })
+      setRouting(() => ({ accountFor }))
       const quotaPoll = spyOn(f.quotaManager, 'refreshMain')
       try {
         const response = await f.send()
@@ -1465,7 +1589,7 @@ describe('OC1 shared routing relay', () => {
         },
       )
       let asks = 0
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () => {
           if (++asks !== 1) return null
           // The advised account disappears from the recheck, then becomes available locally.
@@ -1475,7 +1599,7 @@ describe('OC1 shared routing relay', () => {
             credential_id: 'local',
           }
         },
-      })
+      }))
       try {
         const response = await f.send()
         if (retryProbeRuns) {
@@ -1500,12 +1624,12 @@ describe('OC1 shared routing relay', () => {
   test('sticky reroute asks shared routing again and honors a final refusal', async () => {
     const f = await fixture('normal', () => new Response(null, { status: 403 }))
     let choices = 0
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () =>
         ++choices === 1
           ? { account_id: syntheticMainAccountUuid, credential_id: 'local' }
           : { refused: { code: 'account_selection_final' } },
-    })
+    }))
     const response = await f.send()
     expect(choices).toBe(2)
     expect(response.status).toBe(403)
@@ -1527,12 +1651,12 @@ describe('OC1 shared routing relay', () => {
         mode,
       )
       let choices = 0
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () =>
           ++choices === 1
             ? null
             : { refused: { code: 'account_selection_final' } },
-      })
+      }))
       const response = await f.send()
       expect(choices).toBe(2)
       expect(await response.json()).toMatchObject({
@@ -1554,12 +1678,12 @@ describe('OC1 shared routing relay', () => {
           }),
     )
     const reports: Record<string, unknown>[] = []
-    globals[key] = () => ({
+    setRouting(() => ({
       report: (report: Record<string, unknown>) => {
         if (report.kind === 'billing') reports.push(report)
         return new Promise(() => {})
       },
-    })
+    }))
     const response = await f.send()
     expect(response.status).toBe(200)
     await response.text()
@@ -1602,11 +1726,11 @@ describe('OC1 shared routing relay', () => {
       true,
     )
     const reports: Record<string, unknown>[] = []
-    globals[key] = () => ({
+    setRouting(() => ({
       report: (report: Record<string, unknown>) => {
         if (report.kind === 'billing') reports.push(report)
       },
-    })
+    }))
     await (await f.send()).text()
     await Bun.sleep(10)
     expect(f.sends).toHaveLength(1)
@@ -1625,7 +1749,7 @@ describe('OC1 shared routing relay', () => {
   for (const mode of ['null', 'unknown']) {
     test(`${mode} advice falls back to our own account choice`, async () => {
       const f = await fixture(mode)
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () =>
           mode === 'null'
             ? null
@@ -1637,7 +1761,7 @@ describe('OC1 shared routing relay', () => {
                 credential_id: 'local',
                 ...(mode === 'floor' ? { hold: { retry_after_ms: 100 } } : {}),
               },
-      })
+      }))
       await (await f.send()).text()
       expect(f.sends.at(-1)).toBe('Bearer sk-ant-oat01-main-access')
     })
@@ -1650,7 +1774,7 @@ describe('OC1 shared routing relay', () => {
   ])('routing refusal %s stops OC1 before any Anthropic send', async (code) => {
     const f = await fixture()
     let asks = 0
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => {
         asks++
         return {
@@ -1661,7 +1785,7 @@ describe('OC1 shared routing relay', () => {
           },
         }
       },
-    })
+    }))
     const response = await f.send()
     expect(response.status).toBe(code === 'account_selection_final' ? 403 : 429)
     expect(response.headers.get('retry-after')).toBe(
@@ -1689,14 +1813,14 @@ describe('OC1 shared routing relay', () => {
     const f = await fixture()
     const ids: unknown[] = []
     const reset = Date.now() + 30 * 60_000
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async (request: Record<string, unknown>) => {
         ids.push(request.request_id)
         return request.waits_for_capacity
           ? { refused: { code: 'concurrency_full', resets_at_ms: reset } }
           : { refused: { code: 'account_selection_final' } }
       },
-    })
+    }))
     for (let i = 0; i < 2; i++) {
       const response = await f.send()
       expect(response.status).toBe(429)
@@ -1728,14 +1852,14 @@ describe('OC1 shared routing relay', () => {
       )
       const reset = Date.now() + 2 * 60_000
       let choices = 0
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () =>
           ++choices === 1
             ? mode === 'sticky-balanced'
               ? { account_id: syntheticMainAccountUuid, credential_id: 'local' }
               : null
             : { refused: { code: 'concurrency_full', resets_at_ms: reset } },
-      })
+      }))
       const started = Date.now()
       const response = await f.send()
       expect(Date.now() - started).toBeLessThan(4_000)
@@ -1752,12 +1876,12 @@ describe('OC1 shared routing relay', () => {
     'routing quota trust serves OC1 advice despite %s',
     async (mode) => {
       const f = await fixture(mode)
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () => ({
           account_id: syntheticFallbackAccountUuid(0),
           credential_id: 'local',
         }),
-      })
+      }))
       expect((await f.send()).status).toBe(200)
       expect(f.sends).toEqual(['Bearer sk-ant-oat01-fallback-access'])
     },
@@ -1773,12 +1897,12 @@ describe('OC1 shared routing relay', () => {
       response.headers.delete('anthropic-ratelimit-unified-7d-utilization')
       return response
     })
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => ({
         account_id: syntheticFallbackAccountUuid(0),
         credential_id: 'local',
       }),
-    })
+    }))
     const response = await f.send({
       model: SOURCE_MODEL,
       stream: true,
@@ -1798,13 +1922,13 @@ describe('OC1 shared routing relay', () => {
   test('a signed-out routing pick is replaced by our own OC1 subscription', async () => {
     const f = await fixture('signed out')
     const reports: any[] = []
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => ({
         account_id: syntheticFallbackAccountUuid(0),
         credential_id: 'local',
       }),
       report: (value: unknown) => reports.push(value),
-    })
+    }))
     expect((await f.send()).status).toBe(200)
     expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
     expect(
@@ -1815,7 +1939,7 @@ describe('OC1 shared routing relay', () => {
   test('no accessor and undefined advice leave OC1 request bytes and choice unchanged', async () => {
     const f = await fixture()
     expect((await f.send()).status).toBe(200)
-    globals[key] = () => ({ accountFor: async () => undefined })
+    setRouting(() => ({ accountFor: async () => undefined }))
     expect((await f.send()).status).toBe(200)
     expect(f.sends).toEqual([
       'Bearer sk-ant-oat01-main-access',
@@ -1827,14 +1951,14 @@ describe('OC1 shared routing relay', () => {
   test('an eligible hold returns 429 and capped Retry-After without sending', async () => {
     const f = await fixture()
     const reports: Record<string, unknown>[] = []
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => ({
         account_id: syntheticFallbackAccountUuid(0),
         credential_id: 'local',
         hold: { retry_after_ms: 9_000_000 },
       }),
       report: (report: Record<string, unknown>) => reports.push(report),
-    })
+    }))
     const response = await f.send()
     expect(response.status).toBe(429)
     expect(response.headers.get('retry-after')).toBe(
@@ -1860,13 +1984,13 @@ describe('OC1 shared routing relay', () => {
     const f = await fixture('blocked')
     const baseline = await f.send()
     const baselineBody = await baseline.text()
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => ({
         account_id: 'unknown',
         credential_id: 'unknown',
         hold: { retry_after_ms: 123_000 },
       }),
-    })
+    }))
     const response = await f.send()
     expect(response.status).toBe(baseline.status)
     expect(response.headers.get('retry-after')).toBe(
@@ -1887,12 +2011,12 @@ describe('OC1 shared routing relay', () => {
         }),
     )
     const reports: unknown[] = []
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => null,
       report: (report: { kind?: string }) => {
         if (report.kind !== 'billing') reports.push(report)
       },
-    })
+    }))
     await (await f.send()).text()
     expect(reports).toEqual([
       {
@@ -1927,11 +2051,11 @@ describe('OC1 shared routing relay', () => {
           ),
       )
       const reports: Array<{ outcome: string; [key: string]: unknown }> = []
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () => null,
         report: (report: { outcome: string; [key: string]: unknown }) =>
           reports.push(report),
-      })
+      }))
       const response = await f.send()
       expect(response.status).toBe(429)
       expect(Number(response.headers.get('retry-after'))).toBeLessThanOrEqual(
@@ -1982,10 +2106,10 @@ describe('OC1 shared routing relay', () => {
         modelId,
       )
       const reports: Array<{ outcome: string; [key: string]: unknown }> = []
-      globals[key] = () => ({
+      setRouting(() => ({
         accountFor: async () => null,
         report: (report: (typeof reports)[number]) => reports.push(report),
-      })
+      }))
       const response = await f.send()
       await response.body?.cancel()
       expect(
@@ -2019,10 +2143,10 @@ describe('OC1 shared routing relay', () => {
         : new Response('ok'),
     )
     const reports: Array<{ outcome: string; [key: string]: unknown }> = []
-    globals[key] = () => ({
+    setRouting(() => ({
       accountFor: async () => null,
       report: (report: (typeof reports)[number]) => reports.push(report),
-    })
+    }))
     const response = await f.send({
       model: 'claude-fable-5-2',
       messages: [{ role: 'user', content: 'hello' }],
