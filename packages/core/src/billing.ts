@@ -5,6 +5,11 @@ import {
   reportRouting,
 } from '@cortexkit/common-auth/routing-accessor'
 import { logger } from './logger.ts'
+import {
+  createSseParseCache,
+  type SseParseCache,
+  sseParseCacheFor,
+} from './sse.ts'
 import { copyStreamResponseTiming } from './stream-completion.ts'
 
 export type AnthropicBillingReport = Extract<
@@ -181,7 +186,10 @@ export function createAnthropicBillingObserver(
   status: number,
   headers: Headers,
   sse = headers.get('content-type')?.includes('text/event-stream') ?? false,
+  cache?: SseParseCache,
 ) {
+  const sseCache = sse ? (cache ?? createSseParseCache()) : undefined
+  const releaseCache = sseCache?.retain()
   const base = {
     ...identity(input),
     status,
@@ -292,7 +300,7 @@ export function createAnthropicBillingObserver(
   let overflow = false
   const parse = (text: string) => {
     try {
-      const value = JSON.parse(text)
+      const value = sseCache ? sseCache.json(text)?.value : JSON.parse(text)
       observe(value)
       if (!sse && record(record(value)?.usage)) finalUsage = true
     } catch {}
@@ -318,8 +326,12 @@ export function createAnthropicBillingObserver(
   return {
     push: consume,
     finish() {
-      if (!sse && !overflow) parse(pending + decoder.decode())
-      finish()
+      try {
+        if (!sse && !overflow) parse(pending + decoder.decode())
+        finish()
+      } finally {
+        releaseCache?.()
+      }
     },
   }
 }
@@ -336,6 +348,7 @@ export function observeAnthropicBillingResponse(
     response.status,
     response.headers,
     sse,
+    sseParseCacheFor(response),
   )
   if (!response.ok || !response.body) {
     observer.finish()
@@ -358,6 +371,7 @@ export function observeAnthropicBillingResponse(
         } catch (error) {
           observer.finish()
           controller.error(error)
+          void reader.cancel(error).catch(() => {})
           reader.releaseLock()
         }
       },

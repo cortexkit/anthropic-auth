@@ -408,8 +408,14 @@ export * from './settings-record.ts'
 export * from './settings-service.ts'
 export * from './settings-start.ts'
 export * from './settings-three-way.ts'
-export type { SseEvent, SseFramer, SseFramerOptions } from './sse.ts'
+export type {
+  SseEvent,
+  SseFramer,
+  SseFramerOptions,
+  SseParseCache,
+} from './sse.ts'
 export {
+  copySseJson,
   createSseFramer,
   DEFAULT_SSE_MAX_FRAME_BYTES,
   decodeSseFrame,
@@ -417,6 +423,7 @@ export {
   isTerminatedSseFrame,
   parseSseFrame,
   SseFrameTooLargeError,
+  sseParseCacheFor,
 } from './sse.ts'
 export * from './start.ts'
 export * from './state-layout-decision.ts'

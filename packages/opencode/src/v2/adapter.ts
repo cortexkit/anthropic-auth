@@ -55,7 +55,6 @@ import {
   type ProviderErrorRedactor,
   type ProviderErrorResponseScope,
   type ProviderResponseMode,
-  parseSseFrame,
   prepareMessageThreadRequest,
   protectFallbackCreditResponse,
   RELAY_PROXY_REFUSAL,
@@ -77,10 +76,12 @@ import {
   rewriteApiKeyRequestBody,
   runWithRequestSignal,
   SERVER_SIDE_FALLBACK_BETA,
+  type SseParseCache,
   sanitizeClaudeCodeRequestBody,
   sendWithRequestGzip,
   setDumpEnabled as setDumpEnabledCore,
   signRequestBody,
+  sseParseCacheFor,
   stateLayoutOfPaths,
   stateRefusalCause,
   stateRefusalPublicMessage,
@@ -810,6 +811,7 @@ function observeUnjoinedSourceReturn(
   const json =
     /\bjson\b/i.test(contentType) && !/text\/event-stream/i.test(contentType)
   const framer = json ? undefined : createSseFramer()
+  const cache = sseParseCacheFor(response)
   const decoder = json ? new TextDecoder() : undefined
   let text = ''
   let bytes = 0
@@ -818,13 +820,11 @@ function observeUnjoinedSourceReturn(
   let hasStopReason = false
   let observing = true
   const inspectFrame = (frame: Uint8Array) => {
-    const { event, data } = parseSseFrame(
-      decodeSseFrame(frame, { streamStart }),
-    )
+    const { event, data } = cache.frame(decodeSseFrame(frame, { streamStart }))
     streamStart = false
     if (event === 'error') observing = false
     if (!observing || !data || data === '[DONE]') return
-    const payload = parseJson(data)
+    const payload = cache.json(data)?.value
     if (!isRecord(payload) || payload.type === 'error') observing = false
     else if (payload.type === 'message_start') {
       started = true
@@ -837,50 +837,79 @@ function observeUnjoinedSourceReturn(
       settle()
     }
   }
-  const body = response.body.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        if (observing) {
-          try {
-            if (framer) {
-              for (const frame of framer.push(chunk)) inspectFrame(frame)
-            } else if (decoder) {
-              bytes += chunk.byteLength
-              observing = bytes <= NON_STREAMING_DIAGNOSTICS_MAX_BYTES
-              text = observing
-                ? text + decoder.decode(chunk, { stream: true })
-                : ''
-            }
-          } catch {
-            observing = false
-          }
-        }
-        controller.enqueue(chunk)
-      },
-      flush() {
-        if (!observing) return
+  const reader = response.body.getReader()
+  const releaseCache = framer ? cache.retain() : undefined
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    releaseCache?.()
+    text = ''
+    reader.releaseLock()
+  }
+  const body = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
         try {
-          if (framer) {
-            const tail = framer.finish()
-            if (tail && isTerminatedSseFrame(tail)) inspectFrame(tail)
-          } else if (decoder) {
-            const message = parseJson(text + decoder.decode())
-            if (
-              isRecord(message) &&
-              message.type === 'message' &&
-              typeof message.stop_reason === 'string' &&
-              message.stop_reason
-            )
-              settle()
+          const next = await reader.read()
+          if (released) return
+          if (next.done) {
+            finish()
+            release()
+            controller.close()
+            return
           }
-        } catch {
-          // A failed observation must not change the reply the host receives.
-        } finally {
-          text = ''
+          inspectChunk(next.value)
+          controller.enqueue(next.value)
+        } catch (error) {
+          if (released) return
+          void reader.cancel(error).catch(() => {})
+          release()
+          controller.error(error)
         }
       },
-    }),
+      cancel(reason) {
+        const cancelled = reader.cancel(reason)
+        release()
+        return cancelled
+      },
+    },
+    { highWaterMark: 0 },
   )
+  function inspectChunk(chunk: Uint8Array) {
+    if (!observing) return
+    try {
+      if (framer) {
+        for (const frame of framer.push(chunk)) inspectFrame(frame)
+      } else if (decoder) {
+        bytes += chunk.byteLength
+        observing = bytes <= NON_STREAMING_DIAGNOSTICS_MAX_BYTES
+        text = observing ? text + decoder.decode(chunk, { stream: true }) : ''
+      }
+    } catch {
+      observing = false
+    }
+  }
+  const finish = () => {
+    if (!observing) return
+    try {
+      if (framer) {
+        const tail = framer.finish()
+        if (tail && isTerminatedSseFrame(tail)) inspectFrame(tail)
+      } else if (decoder) {
+        const message = parseJson(text + decoder.decode())
+        if (
+          isRecord(message) &&
+          message.type === 'message' &&
+          typeof message.stop_reason === 'string' &&
+          message.stop_reason
+        )
+          settle()
+      }
+    } catch {
+      // A failed observation must not change the reply the host receives.
+    }
+  }
   return copyStreamResponseTiming(response, new Response(body, response))
 }
 
@@ -1118,6 +1147,7 @@ export function createNativeAnthropicAdapter<Q, P>(
   // request asked for (a streamed request's error frames are withheld even
   // when the response has no event-stream content type).
   const modes = new WeakMap<Data, ProviderResponseMode>()
+  const responseParses = new WeakMap<Data, SseParseCache>()
   /**
    * Fails closed for a response whose credentials are gone. A successful
    * response is read by a secretless scope in the request's mode, retired
@@ -2883,10 +2913,9 @@ export function createNativeAnthropicAdapter<Q, P>(
         }
         // The relay's own failure can repeat the relay token or the
         // credential in the envelope it was given.
-        return observeUnjoinedSourceReturn(
-          scrubResponse(data, response),
-          physical?.settleSourceReturn,
-        )
+        const safe = scrubResponse(data, response)
+        responseParses.set(data, sseParseCacheFor(safe))
+        return observeUnjoinedSourceReturn(safe, physical?.settleSourceReturn)
       }
       if (data && gzippedSends.has(data)) {
         gzippedSends.delete(data)
@@ -3011,6 +3040,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         safe = joinRefusalFallbackStream(safe, physical.join)
       } else if (!joined)
         safe = observeUnjoinedSourceReturn(safe, physical?.settleSourceReturn)
+      if (data) responseParses.set(data, sseParseCacheFor(safe))
       let incompleteObserver:
         | ReturnType<typeof createDumpResponseObserver>
         | undefined
@@ -3283,7 +3313,10 @@ export function createNativeAnthropicAdapter<Q, P>(
         localRefusals.get(attempt.data) === 'response_tool_names'
       )
         return undefined
-      const parsed = parseJson(payload)
+      // The host provides data text, not the complete frame. The attempt
+      // identifies the response that supplied it.
+      const cache = attempt.data && responseParses.get(attempt.data)
+      const parsed = cache ? cache.json(payload)?.value : parseJson(payload)
       if (!isRecord(parsed)) return undefined
       const type = typeof parsed.type === 'string' ? parsed.type : event
       // Mark output at the first text, thinking or tool block so a later
@@ -3354,6 +3387,7 @@ export function createNativeAnthropicAdapter<Q, P>(
     async onAttemptEnd(attempt, outcome) {
       const data = attempt.data
       if (!data) return
+      responseParses.delete(data)
       hostAttempts.delete(data)
       if (outcome.error || outcome.status !== 429)
         quotaStopMessages.delete(data)

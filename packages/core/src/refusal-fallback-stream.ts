@@ -11,6 +11,7 @@ import {
   parseSseFrame,
   type SseEvent,
   SseFrameTooLargeError,
+  sseParseCacheFor,
 } from './sse.ts'
 import {
   copyStreamResponseTiming,
@@ -185,7 +186,7 @@ async function* readFrames(
   const reader = body.getReader()
   let eof = false
   let first = true
-  const cancel = () => void reader.cancel().catch(() => {})
+  const cancel = () => void reader.cancel(signal.reason).catch(() => {})
   const decode = (bytes: Uint8Array) => {
     if (first) {
       first = false
@@ -428,6 +429,8 @@ export function joinRefusalFallbackStream(
 ): Response {
   const sourceBody = response.body
   if (!response.ok || !sourceBody) return response
+  const releaseSourceCache = sseParseCacheFor(response).retain()
+  let releaseJoinedCache: (() => void) | undefined
   const { isFresh, retry, signal, clock = realClock } = options
   const maxBytes = Math.min(
     options.maxPendingBytes ?? DEFAULT_SSE_MAX_FRAME_BYTES,
@@ -657,6 +660,7 @@ export function joinRefusalFallbackStream(
     let pendingTerminal: Frame | undefined
     let onCommitted: (() => void) | undefined
     let onFinished: (() => void) | undefined
+    let releaseRetryCache: (() => void) | undefined
     const stale = new Error('Stale fallback response')
     const beforeContent = () => {
       const output: Uint8Array[] = []
@@ -681,9 +685,10 @@ export function joinRefusalFallbackStream(
       onCommitted = result.onCommitted
       onFinished = result.onFinished
       if (!target.ok || retrySignal.aborted || !target.body) {
-        void target.body?.cancel().catch(() => {})
+        void target.body?.cancel(retrySignal.reason).catch(() => {})
         return false
       }
+      releaseRetryCache = sseParseCacheFor(target).retain()
       if (result.onThinkingDigest)
         provenance = observeThinking(result.onThinkingDigest)
       const attempt = createAttempt(maxBytes, updateHeartbeat)
@@ -738,6 +743,7 @@ export function joinRefusalFallbackStream(
       if (committed || abort.signal.aborted) throw error
       return false
     } finally {
+      releaseRetryCache?.()
       if (!committed) retryAbort.abort()
       provenance?.finish()
       provenance = undefined
@@ -797,6 +803,7 @@ export function joinRefusalFallbackStream(
           }
         }
         await frames.return(undefined)
+        releaseSourceCache()
         await waitForDemand()
         const fresh = freshAtRefusal && isFresh()
         const details = record(delta.stop_details)
@@ -864,12 +871,14 @@ export function joinRefusalFallbackStream(
 
   const onAbort = () => {
     abort.abort(signal?.reason)
-    if (!started) void sourceBody.cancel().catch(() => {})
+    if (!started) void sourceBody.cancel(abort.signal.reason).catch(() => {})
     finish(() => controller.error(abort.signal.reason))
   }
   function finish(end?: () => void) {
     if (finished) return
     finished = true
+    releaseSourceCache()
+    releaseJoinedCache?.()
     signal?.removeEventListener('abort', onAbort)
     stopTimer?.()
     stopTimer = undefined
@@ -911,7 +920,7 @@ export function joinRefusalFallbackStream(
       },
       cancel(reason) {
         abort.abort(reason)
-        if (!started) void sourceBody.cancel().catch(() => {})
+        if (!started) void sourceBody.cancel(reason).catch(() => {})
         finish()
       },
     },
@@ -919,12 +928,13 @@ export function joinRefusalFallbackStream(
   )
   const headers = new Headers(response.headers)
   headers.delete('content-length')
-  return copyStreamResponseTiming(
-    response,
-    new Response(body, {
-      headers,
-      status: response.status,
-      statusText: response.statusText,
-    }),
-  )
+  const joined = new Response(body, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  })
+  // Timing comes from the first send, but the host can also read retry frames.
+  releaseJoinedCache = sseParseCacheFor(joined).retain()
+  if (finished) releaseJoinedCache()
+  return copyStreamResponseTiming(response, joined)
 }

@@ -23,13 +23,16 @@ import { Buffer } from 'node:buffer'
 import { types as utilTypes } from 'node:util'
 import {
   createSseFramer,
+  createSseParseCache,
   DEFAULT_SSE_MAX_FRAME_BYTES,
   decodeSseFrame,
+  inheritSseParseCache,
   isSseCandidateFrame,
   isTerminatedSseFrame,
-  parseSseFrame,
   type SseEvent,
   SseFrameTooLargeError,
+  type SseParseCache,
+  sseParseCacheFor,
 } from './sse.ts'
 import { copyStreamResponseTiming } from './stream-completion.ts'
 
@@ -655,10 +658,14 @@ function tryParseJson(text: string): { ok: true; value: unknown } | undefined {
  * from its scrubbed parse, which also drops every earlier duplicate key, and
  * any other text is scrubbed in place.
  */
-function scrubPayload(text: string, secrets: readonly string[]): string {
+function scrubPayload(
+  text: string,
+  secrets: readonly string[],
+  cached?: { value: unknown } | null,
+): string {
   const clean = scrubText(text, secrets)
   if (clean === text) return text
-  const parsed = tryParseJson(text)
+  const parsed = cached === undefined ? tryParseJson(text) : cached
   if (!parsed) return clean
   const serialized = JSON.stringify(scrubJson(parsed.value, secrets))
   // Re-serializing can still form a credential the walk could not see (for
@@ -1579,14 +1586,14 @@ function rewriteFrame(
   frame: Uint8Array,
   state: RedactorState,
   streamStart: boolean,
+  cache: SseParseCache,
 ): Uint8Array {
   if (!isSseCandidateFrame(frame)) return frame
   const text = decodeSseFrame(frame, { streamStart })
-  const event = parseSseFrame(text)
-  const parsed = event.data === undefined ? undefined : tryParseJson(event.data)
+  const event = cache.frame(text)
+  const parsed = event.data === undefined ? null : cache.json(event.data)
   const isError =
-    event.event === 'error' ||
-    (parsed !== undefined && isErrorPayload(parsed.value))
+    event.event === 'error' || (parsed !== null && isErrorPayload(parsed.value))
   if (!isError) return frame
   const secrets = state.secrets
   const rebuilt =
@@ -1630,12 +1637,20 @@ function rewriteFrame(
             data:
               event.data === undefined
                 ? undefined
-                : scrubPayload(event.data, secrets),
+                : scrubPayload(event.data, secrets, parsed),
           })
   const safe =
     rebuilt === frame || secrets === null
       ? rebuilt
-      : checkRebuiltFrame(rebuilt, frame, text, event, parsed, secrets)
+      : checkRebuiltFrame(
+          rebuilt,
+          frame,
+          text,
+          event,
+          parsed ?? undefined,
+          secrets,
+        )
+  if (safe !== frame) cache.forget(text, event.data)
   if (safe === frame || !streamStart || !startsWithByteOrderMark(frame))
     return safe
   const marked = new Uint8Array(BYTE_ORDER_MARK.length + safe.length)
@@ -1695,9 +1710,11 @@ function startsWithByteOrderMark(frame: Uint8Array): boolean {
 function wrapEventStream(
   source: ReadableStream<Uint8Array>,
   state: RedactorState,
+  cache: SseParseCache,
 ): ReadableStream<Uint8Array> {
   state.wrappedBodies += 1
-  const pipeline = createFramePipeline(state)
+  const releaseCache = cache.retain()
+  const pipeline = createFramePipeline(state, cache)
   const openReader = () => source.getReader()
   let reader: ReturnType<typeof openReader> | undefined
   const emit = (
@@ -1726,6 +1743,7 @@ function wrapEventStream(
               const tail = pipeline.finish()
               framing = false
               emit(controller, tail)
+              releaseCache()
               controller.close()
               reachTerminal(state, 'eof')
               return
@@ -1741,6 +1759,7 @@ function wrapEventStream(
             }
           }
         } catch (error) {
+          releaseCache()
           // Scrub with the live credentials, retire them, then cancel the
           // source; that cancel may never settle.
           const safe =
@@ -1757,6 +1776,7 @@ function wrapEventStream(
         }
       },
       cancel(reason) {
+        releaseCache()
         // Retire the credentials first: the source's cancel may never settle.
         reachTerminal(state, 'cancel')
         return forwardCancel(reader ?? source, reason)
@@ -1782,7 +1802,10 @@ interface FramePipeline {
  * first of the stream, the only place a byte-order mark is dropped; the
  * framer keeps a mark split across chunks inside that first frame.
  */
-function createFramePipeline(state: RedactorState): FramePipeline {
+function createFramePipeline(
+  state: RedactorState,
+  cache = createSseParseCache(),
+): FramePipeline {
   const framer = createSseFramer({
     maxFrameBytes: PROVIDER_ERROR_MAX_FRAME_BYTES,
   })
@@ -1791,7 +1814,7 @@ function createFramePipeline(state: RedactorState): FramePipeline {
     const out: Uint8Array[] = []
     let run: Uint8Array | undefined
     for (const frame of frames) {
-      const output = rewriteFrame(frame, state, streamStart)
+      const output = rewriteFrame(frame, state, streamStart, cache)
       streamStart = false
       if (
         output === frame &&
@@ -2014,7 +2037,7 @@ function withOriginalUrl(
 type SuccessFraming = 'content-type' | ProviderResponseMode
 
 function redactResponseParts(
-  original: object,
+  original: Response,
   response: ResponseParts,
   state: RedactorState,
   framing: SuccessFraming,
@@ -2035,7 +2058,9 @@ function redactResponseParts(
     // A subclass or shadowed Response is rebuilt so its overrides cannot run
     // later.
     const body =
-      source === null || !eventStream ? source : wrapEventStream(source, state)
+      source === null || !eventStream
+        ? source
+        : wrapEventStream(source, state, sseParseCacheFor(original))
     return withOriginalUrl(
       new Response(body, {
         status: response.status,
@@ -2079,6 +2104,7 @@ function redactResponseWith(
   const result = redactResponseParts(response, parts, state, 'content-type')
   if (!(result instanceof Response))
     throw new TypeError('Provider error redactor expects a Response')
+  inheritSseParseCache(response, result)
   return result
 }
 

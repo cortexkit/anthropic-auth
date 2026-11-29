@@ -14,7 +14,7 @@ import {
 import type { NativeLocalPoolBinding } from './pool-binding.ts'
 import { raceWithSignal } from './request-abort.ts'
 import { isServerFallbackUsageMarker } from './server-fallback-usage.ts'
-import { createSseFramer, decodeSseFrame, parseSseFrame } from './sse.ts'
+import { createSseFramer, decodeSseFrame, sseParseCacheFor } from './sse.ts'
 import { copyStreamResponseTiming } from './stream-completion.ts'
 
 export const MESSAGE_THREADS_BETA = 'message-threads-2026-08-12'
@@ -1283,6 +1283,8 @@ export function observeMessageThreadResponse(
   }
   const reader = response.body.getReader()
   const framer = createSseFramer()
+  const cache = sseParseCacheFor(response)
+  const releaseCache = cache.retain()
   const facts: MessageThreadCompletion = { stopped: false }
   const reply = new ReplyFingerprint(
     prepared.normalizeToolName ?? (() => undefined),
@@ -1290,11 +1292,30 @@ export function observeMessageThreadResponse(
   let inspecting = true
   let streamStart = true
   const parse = (frame: Uint8Array) => {
-    const data = parseSseFrame(decodeSseFrame(frame, { streamStart })).data
+    const data = cache.frame(decodeSseFrame(frame, { streamStart })).data
     streamStart = false
     if (!data || data === '[DONE]') return
     try {
-      const event = JSON.parse(data)
+      const event = cache.json(data)?.value as
+        | {
+            type?: string
+            index?: unknown
+            content_block?: { type?: string }
+            delta?: { stop_reason?: unknown }
+            usage?: { iterations?: { type?: string }[] }
+            message?: {
+              id?: unknown
+              content?: unknown
+              stop_reason?: unknown
+              usage?: { iterations?: { type?: string }[] }
+            }
+          }
+        | null
+        | undefined
+      if (event == null) {
+        facts.rewritten = true
+        return
+      }
       if (event.type === 'message_start') {
         if (typeof event.message?.id === 'string')
           facts.messageId = event.message.id
@@ -1348,6 +1369,7 @@ export function observeMessageThreadResponse(
                   facts.replyFingerprint = reply.digest()
                   prepared.complete(facts)
                 }
+                releaseCache()
                 controller.close()
                 return
               }
@@ -1361,11 +1383,14 @@ export function observeMessageThreadResponse(
               }
               controller.enqueue(chunk.value)
             } catch (error) {
+              releaseCache()
               prepared.fail('stream_error')
               controller.error(error)
+              void reader.cancel(error).catch(() => {})
             }
           },
           cancel(reason) {
+            releaseCache()
             prepared.fail('stream_cancelled')
             return reader.cancel(reason)
           },
