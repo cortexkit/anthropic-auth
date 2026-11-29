@@ -1475,7 +1475,7 @@ for (const platform of ['linux', 'win32'] as const) {
       },
     })
     const lockSpy = spyOn(locks, 'withLock').mockImplementation(intercepted)
-    const pending = f.runtime.vault.publish(receipt, { lastUsed: now + 1 })
+    const pending = f.runtime.vault.publish(receipt, { lastUsed: now + 1_000 })
     const settled = Promise.allSettled([pending])
     cleanup.push(async () => {
       release.open()

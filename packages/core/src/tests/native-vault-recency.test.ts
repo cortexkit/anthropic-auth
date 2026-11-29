@@ -360,7 +360,7 @@ async function stagingLeftovers(runtimePath: string) {
 
 test('a lastUsed write overtaken by a newer vault receipt before its final rename resolves false and keeps the response', async () => {
   const f = await fixture()
-  const held = await recencyOvertakenBeforeRename(f, { lastUsed: now + 5 })
+  const held = await recencyOvertakenBeforeRename(f, { lastUsed: now + 1_000 })
   expect(held.outcome.status).toBe('fulfilled')
   const delivered =
     held.outcome.status === 'fulfilled' ? held.outcome.value : undefined
@@ -480,7 +480,7 @@ test('a roster account replacement before the runtime rename refuses publication
   const before = await readBytes(f.vaultPaths.runtime)
   const hold = holdNextRuntimeStage(f.vaultPaths.runtime)
   const pending = Promise.allSettled([
-    f.runtime.publish(receipt, { lastUsed: now + 5 }),
+    f.runtime.publish(receipt, { lastUsed: now + 1_000 }),
   ])
   trackDetached(pending)
   try {
@@ -814,7 +814,7 @@ for (const [name, interfere] of fatalDuringHold)
     const f = await fixture()
     const held = await recencyOvertakenBeforeRename(
       f,
-      { lastUsed: now + 5 },
+      { lastUsed: now + 1_000 },
       () => interfere(f),
     )
     expectRefused(held.outcome)
@@ -872,7 +872,7 @@ test('a failure while a lastUsed write is held still waits for that write before
   const f = await fixture()
   const failure = new Error('synthetic interference failure')
   const [helper] = await Promise.allSettled([
-    recencyOvertakenBeforeRename(f, { lastUsed: now + 5 }, async () => {
+    recencyOvertakenBeforeRename(f, { lastUsed: now + 1_000 }, async () => {
       // The staged write owns only the runtime lock. Prove that lock exists
       // before checking its release, rather than checking an unused path.
       expect(
