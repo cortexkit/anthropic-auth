@@ -11,6 +11,7 @@ import { nativeQuotaCodec } from '../native-quota-codec.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
 import { createNativePoolStore, nativePoolStoreLocks } from '../pool-store.ts'
 import { settingsDefinition } from '../settings-definition.ts'
+import { writeSettingsImportRecord } from '../settings-mode.ts'
 import { settingsMoveHolderFiles } from '../settings-move-fence.ts'
 import {
   __resetSettingsMoveFenceLogForTest,
@@ -1250,7 +1251,7 @@ test('later-host import compares effective values: implicit killswitch floors 5/
   })
 })
 
-test('later-host import refuses a concurrent protection change without writing or adopting', async () => {
+test('later-host import retries a concurrent protection change without writing or adopting', async () => {
   const f = await fixture()
   f.options.env = {
     ...f.options.env,
@@ -1285,20 +1286,66 @@ test('later-host import refuses a concurrent protection change without writing o
   cleanup.push(() => interceptor?.dispose())
   expect(await f.start()).toMatchObject({
     mode: 'legacy',
-    outcome: 'import-refused',
-    mayOpenService: false,
+    outcome: 'import-pending',
+    mayOpenService: true,
   })
   expect(raced).toBe(true)
   expect(await io.readFile(moved.paths.target, 'utf8')).toBe(tightened)
   expect(await absent(moved.paths.records.beside.imports.pi)).toBe(true)
   expect(
     f.messages.filter((message) =>
-      message.includes('writing its legacy protection'),
+      message.includes('changed during the legacy protection import'),
     ),
   ).toHaveLength(1)
   await interceptor?.dispose()
   expect(await f.start()).toMatchObject({ mode: 'user-file' })
   expect(await absent(moved.paths.records.beside.imports.pi)).toBe(false)
+})
+
+test('stale import stays pending when a recorded winner’s file disappears before the recheck', async () => {
+  const f = await fixture()
+  await put(f.stores.opencode.config, {
+    quota: { minimumRemaining: { five_hour: 10 } },
+  })
+  await put(f.paths.target, { log_level: 'warn' })
+  let removed = false
+  const interceptor = await openSettingsService({
+    file: f.paths.target,
+    records: f.paths.records,
+    dependencies: {
+      open: (config) => {
+        const handle = openSettings(settingsDefinition, config)
+        return {
+          ...handle,
+          watch: () => () => {},
+          update: async (plan, context) => {
+            await put(f.paths.target, { quota_minimum_remaining_five_hour: 10 })
+            await writeSettingsImportRecord(f.paths, 'opencode')
+            await interceptor!.refresh()
+            try {
+              return await handle.update(plan, context)
+            } catch (error) {
+              await io.unlink(f.paths.target)
+              removed = true
+              throw error
+            }
+          },
+        }
+      },
+    },
+  })
+  cleanup.push(() => interceptor?.dispose())
+  expect(await f.start()).toMatchObject({
+    mode: 'legacy',
+    outcome: 'import-pending',
+    mayOpenService: true,
+  })
+  expect(removed).toBe(true)
+  // A deletion grace period keeps the winner's snapshot ready while the
+  // path is missing. That snapshot alone is not proof of a usable file.
+  expect(interceptor!.snapshot().status).toBe('ready')
+  expect(await absent(f.paths.target)).toBe(true)
+  expect(await absent(f.paths.records.beside.imports.opencode)).toBe(false)
 })
 
 test('an import check whose file turns unusable while the legacy store is read neither records the import nor adopts the file', async () => {

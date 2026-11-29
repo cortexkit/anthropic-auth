@@ -95,10 +95,9 @@ export interface SettingsMoveStartupResult {
      */
     | 'import-unknown'
     /**
-     * The file is in charge, but this host's legacy store was never imported
-     * and the file can't be checked against it yet: it is empty, unparseable,
-     * unreadable, or holds an invalid protection value. The host stays
-     * legacy, and its runtime runs the import check again.
+     * The file is in charge, but this host can't confirm its import: the file
+     * is unusable or changed during the check. The host stays legacy, and
+     * its runtime checks again.
      */
     | 'import-pending'
   move?: MoveResult
@@ -129,13 +128,20 @@ export type SettingsHostImportOutcome =
    * The file exists but can't be checked yet: it is empty, unparseable,
    * unreadable, or holds an invalid protection value. Its protection would
    * replace this host's legacy set as soon as it became usable, so the host
-   * keeps its legacy settings and runs the check again later.
+   * keeps its legacy settings and runs the check again later. Also used
+   * when a concurrent file change prevents confirming a completed import.
    */
   | 'retry'
-  /** Writing the stricter legacy values failed or raced a protection change. */
+  /** Writing the stricter legacy values failed. */
   | 'refused'
   /** This host's legacy store could not be read, so its protection is unknown. */
   | 'unknown'
+
+class StaleSettingsImportPlan extends SettingsRefusal {
+  constructor() {
+    super('settings-busy', 'Protection changed before import')
+  }
+}
 
 /**
  * The one check a host passes before it starts using a settings file it did
@@ -211,9 +217,8 @@ export async function importSettingsHostStore(
         fileLevels: generation.fileLevels,
       })
     : { keys: [], edits: [] }
-  // Only a failed write refuses adoption. Resolution belongs to common-auth,
-  // so a changed protection field retries later instead of applying an
-  // import computed from an older validated generation.
+  // Compare again under the settings writer lock so a changed protection
+  // field never receives an import computed from an older generation.
   if (plan.keys.length) {
     const expected = generation.source?.trim()
       ? parse(generation.source.replace(/^\uFEFF/, ''), [], {
@@ -233,17 +238,44 @@ export async function importSettingsHostStore(
                 ),
             )
           )
-            throw new SettingsRefusal(
-              'settings-busy',
-              'Protection changed before import',
-            )
+            throw new StaleSettingsImportPlan()
           return plan.edits
         },
         host,
         // The import check runs before this host adopts the file.
         { importing: true },
       )
-    } catch {
+    } catch (error) {
+      if (error instanceof StaleSettingsImportPlan) {
+        try {
+          // The import record is published only after the file write commits.
+          // No writer lock is needed to confirm that another start finished;
+          // this check writes neither the file nor the record.
+          if (
+            await hasSettingsImportRecord(paths, host, {
+              ...authority,
+              useBesideIfStateFolderUnavailable: true,
+            })
+          ) {
+            await service.refresh()
+            const current = service.snapshot()
+            // A save in progress can leave the previous ready snapshot visible
+            // during a brief deletion. Confirm the validated bytes still exist.
+            if (
+              current.status === 'ready' &&
+              current.protection[host].usable &&
+              (await readFile(paths.target, 'utf8')) === current.source
+            )
+              return 'adopt'
+          }
+        } catch {
+          // An unavailable recheck cannot confirm adoption.
+        }
+        warn(
+          `Settings file ${paths.target} is not used by ${host} yet: it changed during the legacy protection import. ${host} keeps its legacy settings and checks again ${retry}.`,
+        )
+        return 'retry'
+      }
       warn(
         `Settings file ${paths.target} is not used by ${host}: writing its legacy protection for ${plan.keys.join(', ')} failed. ${host} keeps its legacy settings and will retry the import ${retry}.`,
       )

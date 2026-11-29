@@ -1760,8 +1760,8 @@ function buildNativeAccountRuntime(
         // Adopt the user file, then write there; the legacy store is untouched.
         await runtimeSettings.prepareAction()
         if (!(await runtimeSettings.prepareWrite()))
-          // The file is in charge, but this host's import check has not
-          // passed yet: neither source may take the write.
+          // The file is in charge, but the runtime cannot write to it:
+          // neither source may take the write.
           return {
             settings: runtimeSettings.resolve(result.settings),
             outcome: 'refused',

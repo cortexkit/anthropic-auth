@@ -20,6 +20,7 @@ import {
   SETTINGS_WRITE_FAILURES,
   setLogLevel,
   settingsDefinition,
+  startSettings,
 } from '@cortexkit/anthropic-auth-core'
 import {
   openSettings,
@@ -30,6 +31,7 @@ import { parse } from 'jsonc-parser'
 import { nativeAccountSettings } from '../../../core/src/native-account-view.ts'
 import { nativeQuotaCodec } from '../../../core/src/native-quota-codec.ts'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
+import { settingsCheckPendingText } from '../../../core/src/settings-definition.ts'
 import { writeSettingsProtectionCopy } from '../../../core/src/settings-protection-copy.ts'
 import { legacySettingsProtection } from '../../../core/src/settings-protection-legacy.ts'
 import { settingsTestPaths } from '../../../core/src/tests/settings-record-paths-fixture.ts'
@@ -371,6 +373,71 @@ for (const mode of ['user-file', 'legacy', 'separate'] as const)
         else expect(await fs.exists(file)).toBe(false)
       }
     })
+
+test('Pi refuses a killswitch menu edit after its service-less start loses legacy authority', async () => {
+  await writeFile()
+  const paths = await resolveNativePoolPaths(storagePath)
+  const store = createNativePoolStore({ paths, quota: nativeQuotaCodec })
+  try {
+    await store.updateSettings((settings) => ({
+      ...settings,
+      quota: { minimumRemaining: { five_hour: 10 } },
+    }))
+  } finally {
+    await store.close()
+  }
+  const { records } = await settingsTestPaths(file, { home, env: process.env })
+  const interceptor = await openSettingsService({
+    file,
+    records,
+    dependencies: {
+      open: (options) => {
+        const handle = openSettings<typeof settingsDefinition.settings>(
+          settingsDefinition,
+          options,
+        )
+        return {
+          ...handle,
+          watch: () => () => {},
+          update: async (plan, context) => {
+            await fs.writeFile(file, '{malformed')
+            return handle.update(plan, context)
+          },
+        }
+      },
+    },
+  })
+  const pi = await (async () => {
+    try {
+      return await controller()
+    } finally {
+      await interceptor?.dispose()
+    }
+  })()
+  expect(await pi.runtime.getSettingsPath()).toBe(paths.config)
+  expect(await fs.exists(records.beside.imports.pi)).toBe(false)
+
+  await writeFile()
+  const imported = await startSettings({
+    host: 'pi',
+    env: process.env,
+    home,
+    ownPoolPaths: paths,
+    initializeVaultSettings: async () => {},
+    fence: { registration: undefined },
+  })
+  await imported.service?.dispose()
+  expect(imported.mode).toBe('user-file')
+  expect(await fs.exists(records.beside.imports.pi)).toBe(true)
+  const beforeStore = await fs.readFile(paths.config, 'utf8')
+  const beforeFile = await fs.readFile(file, 'utf8')
+  expect(await pi.execute({ action: 'killswitch-on' })).toEqual({
+    ok: false,
+    text: settingsCheckPendingText(file),
+  })
+  expect(await fs.readFile(paths.config, 'utf8')).toBe(beforeStore)
+  expect(await fs.readFile(file, 'utf8')).toBe(beforeFile)
+})
 
 for (const setting of actions)
   test(`malformed file refuses ${setting.request.action} without success text`, async () => {

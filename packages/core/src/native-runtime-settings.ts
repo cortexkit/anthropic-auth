@@ -27,6 +27,7 @@ import {
 } from './settings-definition.ts'
 import {
   getSettingsAdoptionCheck,
+  hasSettingsImportRecord,
   isSettingsImportPending,
   resolveSettingsMode,
   type SettingsMode,
@@ -103,6 +104,7 @@ export function createNativeRuntimeSettings(
   options: NativeRuntimeSettingsOptions & {
     host: SettingsHost
     env?: NodeJS.ProcessEnv
+    settingsFile?: string
   },
 ) {
   const env = options.env ?? process.env
@@ -427,7 +429,7 @@ export function createNativeRuntimeSettings(
      * legacy store) clears by itself.
      */
     checkingRefusal(): string {
-      const file = service?.file
+      const file = service?.file ?? (options.settingsFile || undefined)
       const current = service?.snapshot()
       const problem =
         current && current.status !== 'missing'
@@ -446,18 +448,31 @@ export function createNativeRuntimeSettings(
      * the write waited; that counts as lost too.
      */
     async legacyAuthorityLost() {
-      if (!service || mode() === 'separate') return false
-      if (userAuthority) return true
-      return (
+      if (mode() === 'separate') return false
+      if (service && userAuthority) return true
+      const target = service?.file ?? options.settingsFile
+      const records = service?.records ?? diagnostic?.records
+      if (!target || !records) return false
+      const authority = options.settingsAuthority?.options
+      const fileInCharge = async () =>
         (await resolveSettingsMode(
-          {
-            target: service.file,
-            records: service.records,
-            separate: mode() === 'separate',
-          },
-          options.settingsAuthority?.options,
+          { target, records, separate: false },
+          authority,
         )) === 'user-file'
-      )
+      if (service) return fileInCharge()
+      // A refused import can leave the runtime without a service. Only a
+      // completed import for this host plus file authority rules out legacy.
+      try {
+        return (
+          (await hasSettingsImportRecord(
+            { records },
+            options.host,
+            authority,
+          )) && (await fileInCharge())
+        )
+      } catch {
+        return false
+      }
     },
     /** Recheck authority on the menu path before choosing a write target. */
     async prepareWrite() {
