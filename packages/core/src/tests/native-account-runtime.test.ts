@@ -1,9 +1,14 @@
 import { expect, spyOn } from 'bun:test'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import * as filesystem from 'node:fs/promises'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { disconnectClaustrumEnrollment } from '@cortexkit/common-auth/claustrum'
-import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
+import * as lockFs from '@cortexkit/common-auth/fs'
+import {
+  acquireRefreshFileLock,
+  LockContentionError,
+} from '@cortexkit/common-auth/fs'
 import { ClaudeOAuthRefreshError } from '../auth.ts'
 import {
   type ProviderAccountUuid,
@@ -2275,6 +2280,254 @@ test('OAuth login stores only the token fields under the oauth type', async () =
     [f.paths.config, f.paths.state].map((path) => readFile(path, 'utf8')),
   )
   expect(files.join('\n')).not.toContain('exchange-result-extra-field')
+})
+
+async function pendingCredentialEpochRepair() {
+  const f = await fixture()
+  const binding = (await f.runtime.read()).accounts.find(
+    (row) => row.id === 'main',
+  )?.binding
+  if (!binding) throw new Error('Fixture has no local account binding')
+  await runtimeWriter.updateNativeRuntime(
+    f.paths.runtime,
+    f.paths.storageId,
+    (current) => {
+      current.accounts[binding.rowId] = { binding }
+      return current
+    },
+  )
+  const pool = await f.store.read()
+  const credential =
+    pool.status === 'ready'
+      ? pool.rows.find((row) => row.id === binding.rowId)?.credential
+      : undefined
+  if (credential?.type !== 'oauth')
+    throw new Error('Fixture has no OAuth credential')
+
+  // Stop at the same point as a login interrupted after the pool commit.
+  const replacement = await f.store.replace(
+    binding.rowId,
+    {
+      ...credential,
+      access: `${credential.access}-replacement`,
+      refresh: 'replacement-refresh',
+    },
+    { identity: uuid },
+    {
+      attribution: { credentialEpoch: binding.credentialEpoch, identity: uuid },
+    },
+  )
+  expect(replacement.credentialEpoch).toBe(binding.credentialEpoch + 1)
+  const options = {
+    paths: f.paths,
+    host: 'opencode' as const,
+    vault: { env: f.env },
+    local: {
+      now: () => now,
+      resolveIdentity: async () => ({
+        accountUuid: uuid,
+        deviceId: 'repair-device',
+        sessionId: 'repair-session',
+      }),
+      refreshToken: async () => {
+        throw new Error('The replacement access token is not expired')
+      },
+    },
+  }
+  return { f, binding, replacement, options }
+}
+
+test('concurrent local authorizations publish a pending credential epoch repair once', async () => {
+  const { f, binding, replacement, options } =
+    await pendingCredentialEpochRepair()
+  const a = acquireNativeAccountRuntime(options)
+  const b = acquireNativeAccountRuntime(options)
+  deferCleanup(() => a.close())
+  deferCleanup(() => b.close())
+
+  const scope = new AsyncLocalStorage<{ reads: number }>()
+  const bothRead = gate()
+  const repairPublished = gate()
+  const waiterFinished = gate()
+  const expiringRequest = { reads: 0 }
+  const [config] = nativePoolStoreLocks(f.paths)
+  let timedOut = false
+  const withLock = lockFs.withLock
+  const lock = spyOn(lockFs, 'withLock').mockImplementation(
+    async (path, options, run) => {
+      if (
+        path !== config.path ||
+        scope.getStore() !== expiringRequest ||
+        timedOut
+      )
+        return withLock(path, options, run)
+      await repairPublished.wait
+      try {
+        return await withLock(path, { ...options, timeoutMs: 1 }, run)
+      } catch (error) {
+        timedOut = error instanceof LockContentionError
+        throw error
+      } finally {
+        waiterFinished.open()
+      }
+    },
+  )
+  const observedEpochs: (number | undefined)[] = []
+  const read = runtimeWriter.readNativeRuntime
+  const reader = spyOn(runtimeWriter, 'readNativeRuntime').mockImplementation(
+    async (...[path, storageId]: Parameters<typeof read>) => {
+      const request = scope.getStore()
+      const repairRead =
+        request && path === f.paths.runtime && ++request.reads === 2
+      const metadata = await read(path, storageId)
+      // Hold both after the read that follows each account snapshot. Neither
+      // authorization can publish until the other has read the old epoch.
+      if (repairRead) {
+        const previous =
+          metadata.status === 'ready'
+            ? metadata.state.accounts[binding.rowId]?.binding
+            : undefined
+        observedEpochs.push(
+          previous?.kind === 'local' ? previous.credentialEpoch : undefined,
+        )
+        if (observedEpochs.length === 3) bothRead.open()
+        await bothRead.wait
+      }
+      return metadata
+    },
+  )
+  let repairs = 0
+  const update = runtimeWriter.updateNativeRuntime
+  const writer = spyOn(runtimeWriter, 'updateNativeRuntime').mockImplementation(
+    (...[path, storageId, change, hooks]: Parameters<typeof update>) =>
+      update(path, storageId, change, {
+        ...hooks,
+        afterRename: async () => {
+          await hooks?.afterRename?.()
+          if (path === f.paths.runtime && scope.getStore() && ++repairs === 1) {
+            repairPublished.open()
+            await waiterFinished.wait
+          }
+        },
+      }),
+  )
+  deferCleanup(() => reader.mockRestore())
+  deferCleanup(() => writer.mockRestore())
+  deferCleanup(() => lock.mockRestore())
+
+  const results = await Promise.allSettled([
+    scope.run({ reads: 0 }, () => a.authorizeLocal('main')),
+    scope.run({ reads: 0 }, () => b.authorizeLocal('main')),
+    scope.run(expiringRequest, () => b.authorizeLocal('main')),
+  ])
+  expect(timedOut).toBe(true)
+  expect(observedEpochs).toEqual([
+    binding.credentialEpoch,
+    binding.credentialEpoch,
+    binding.credentialEpoch,
+  ])
+  const admissions = results.map((result) => {
+    if (result.status === 'rejected') throw result.reason
+    const { value } = result
+    return value.status === 'usable'
+      ? { status: value.status, epoch: value.binding.credentialEpoch }
+      : { status: value.status }
+  })
+  expect(admissions).toEqual([
+    { status: 'usable', epoch: replacement.credentialEpoch },
+    { status: 'usable', epoch: replacement.credentialEpoch },
+    { status: 'usable', epoch: replacement.credentialEpoch },
+  ])
+  expect(repairs).toBe(1)
+})
+
+test('local authorization uses a published repair after a native-runtime lock timeout without staging', async () => {
+  const { f, binding, options } = await pendingCredentialEpochRepair()
+  const runtime = acquireNativeAccountRuntime(options)
+  deferCleanup(() => runtime.close())
+  const repaired = { ...binding, credentialEpoch: binding.credentialEpoch + 1 }
+  const repair = new AsyncLocalStorage<boolean>()
+  const published = gate()
+  const release = gate()
+  const update = runtimeWriter.updateNativeRuntime
+  const writer = spyOn(runtimeWriter, 'updateNativeRuntime').mockImplementation(
+    (...args) => repair.run(true, () => update(...args)),
+  )
+  const open = filesystem.open
+  let repairStages = 0
+  let holderStages = 0
+  const staging = spyOn(filesystem, 'open').mockImplementation(
+    (path, flags, mode) => {
+      if (
+        typeof path === 'string' &&
+        dirname(path) === dirname(f.paths.runtime) &&
+        runtimeWriter.isNativeRuntimeStagingName(
+          f.paths.runtime,
+          basename(path),
+        )
+      ) {
+        const isRepair = repair.getStore()
+        if (isRepair === true) repairStages++
+        if (isRepair === false) holderStages++
+      }
+      return open(path, flags, mode)
+    },
+  )
+  const withLock = lockFs.withLock
+  let intercepted = false
+  let timedOut = false
+  const lock = spyOn(lockFs, 'withLock').mockImplementation(
+    async (path, options, run) => {
+      if (intercepted || !repair.getStore() || path !== f.paths.runtime)
+        return withLock(path, options, run)
+      intercepted = true
+      const holder = repair.run(false, () =>
+        update(
+          f.paths.runtime,
+          f.paths.storageId,
+          (current) => {
+            current.accounts[binding.rowId] = { binding: repaired }
+            return current
+          },
+          {
+            afterRename: async () => {
+              published.open()
+              await release.wait
+            },
+          },
+        ),
+      )
+      try {
+        await Promise.race([published.wait, holder])
+        const saved = await readNativeRuntime(
+          f.paths.runtime,
+          f.paths.storageId,
+        )
+        expect(saved).toMatchObject({
+          status: 'ready',
+          state: { accounts: { [binding.rowId]: { binding: repaired } } },
+        })
+        try {
+          return await withLock(path, { ...options, timeoutMs: 1 }, run)
+        } catch (error) {
+          timedOut = error instanceof LockContentionError
+          throw error
+        }
+      } finally {
+        release.open()
+        await holder
+      }
+    },
+  )
+  deferCleanup(() => lock.mockRestore())
+  deferCleanup(() => staging.mockRestore())
+  deferCleanup(() => writer.mockRestore())
+
+  const admission = await runtime.authorizeLocal('main')
+  expect(timedOut).toBe(true)
+  expect(admission).toMatchObject({ status: 'usable', binding: repaired })
+  expect(holderStages).toBe(1)
+  expect(repairStages).toBe(0)
 })
 
 async function loginStoredBytes(
