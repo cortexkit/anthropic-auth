@@ -903,6 +903,44 @@ test.each([
       ).toBe(true)
       expect(plan()).toHaveProperty('sourceCacheMarkerRestored', true)
 
+      if (scenario === 'relay without request-id') {
+        let pulls = 0
+        const cancellations: unknown[] = []
+        const frame = sse('message_start', {
+          type: 'message_start',
+          message: { model: FALLBACK_SOURCE },
+        })
+        const upstream = new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                pulls++
+                controller.enqueue(new TextEncoder().encode(frame))
+              },
+              cancel(reason) {
+                cancellations.push(reason)
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { headers: { 'content-type': 'text/event-stream' } },
+        )
+        const rewritten = await rewrite(await prepare(), upstream)
+        const reader = rewritten.body?.getReader()
+        if (!reader) throw new Error('Missing response reader')
+        try {
+          expect(pulls).toBe(0)
+          const chunk = await reader.read()
+          expect(new TextDecoder().decode(chunk.value)).toBe(frame)
+          expect(pulls).toBe(1)
+        } finally {
+          await reader.cancel('host stopped reading the reply')
+          reader.releaseLock()
+        }
+        expect(cancellations).toEqual(['host stopped reading the reply'])
+        expect(plan()).toHaveProperty('sourceCacheMarkerRestored', true)
+      }
+
       const complete = () =>
         scenario === 'JSON'
           ? Response.json({
@@ -1814,6 +1852,139 @@ function sseResponse(text: string, onCancel?: (reason: unknown) => void) {
     },
   })
 }
+
+const sharedSseFrames = [
+  ...PREFIXED_STREAM.slice(0, 2),
+  sse('content_block_start', {
+    type: 'content_block_start',
+    index: 0,
+    content_block: { type: 'thinking', thinking: '', signature: '' },
+  }),
+  sse('content_block_delta', {
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'thinking_delta', thinking: 'Check stream stages.' },
+  }),
+  sse('content_block_delta', {
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'signature_delta', signature: 'fixture-signature' },
+  }),
+  sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+  sse('content_block_start', {
+    type: 'content_block_start',
+    index: 1,
+    content_block: { type: 'text', text: '' },
+  }),
+  sse('content_block_delta', {
+    type: 'content_block_delta',
+    index: 1,
+    delta: { type: 'text_delta', text: 'Résumé of the stream.' },
+  }),
+  sse('content_block_stop', { type: 'content_block_stop', index: 1 }),
+  ...PREFIXED_STREAM.slice(2).map((frame) =>
+    frame.replace('"index":0', '"index":2'),
+  ),
+].map((frame) =>
+  frame.replace('"model":"claude-sonnet-5"', '"model":"claude-fable-5"'),
+)
+
+async function prepareSharedSse() {
+  delete globals[routingKey]
+  const billed = Promise.withResolvers<void>()
+  const wire = createNativeWirePolicy()
+  const { source } = makeSource({
+    requestOptions: (input) =>
+      wire.requestOptions(input, {
+        policyStorage: {},
+        refusalFallbackMode: 'server',
+      } as core.NativeAccountSnapshot),
+    responseOptions: wire.responseOptions,
+    billingRequest: (input) => ({
+      sessionId: input.sessionID,
+      credentialId: input.provenance.receipt,
+      accountId: ACCOUNT_UUID,
+      model: input.modelID,
+      requestKind: input.kind,
+      onReport: () => billed.resolve(),
+    }),
+  })
+  const native = createNativeAnthropicAdapter({ source })
+  try {
+    const { attempt, final } = await new Host(native.adapter).run(
+      scopeOf({ modelID: 'claude-fable-5' }),
+      hostRequest({ ...sonnetPayload(), model: 'claude-fable-5' }),
+    )
+    return {
+      dispose: () => native.dispose(),
+      async reply(response: Response) {
+        const rewritten = await native.adapter.rewriteResponse?.({
+          ...attempt,
+          attempt,
+          request: final,
+          response,
+        })
+        if (!rewritten) throw new Error('Missing rewritten response')
+        const bytes = new Uint8Array(await rewritten.arrayBuffer())
+        await billed.promise
+        return bytes
+      },
+    }
+  } catch (error) {
+    native.dispose()
+    throw error
+  }
+}
+
+test('OpenCode 2 parses each distinct streamed SSE frame once across response stages', async () => {
+  const input = sharedSseFrames.join('')
+  const rewrittenTool = sharedSseFrames
+    .find((frame) => frame.includes('"name":"mcp_Bash"'))
+    ?.replace('"name":"mcp_Bash"', '"name":"bash"')
+  if (!rewrittenTool) throw new Error('Missing tool frame')
+  const data = [...sharedSseFrames, rewrittenTool].map((frame) =>
+    frame.split('\n')[1]?.slice('data: '.length),
+  )
+  expect(new Set(data).size).toBe(15)
+  const pipeline = await prepareSharedSse()
+  const parse = spyOn(JSON, 'parse')
+  try {
+    await pipeline.reply(sseResponse(input))
+    const counts = data.map(
+      (payload) => parse.mock.calls.filter(([text]) => text === payload).length,
+    )
+    // The tool-name edit is the last stage. No stage parses its output.
+    expect(counts).toEqual([...Array<number>(14).fill(1), 0])
+  } finally {
+    parse.mockRestore()
+    pipeline.dispose()
+  }
+})
+
+test.each(['LF', 'mixed CRLF and LF'] as const)(
+  'OpenCode 2 preserves streamed SSE output bytes with %s',
+  async (lineEndings) => {
+    const input = sharedSseFrames
+      .map((frame, index) =>
+        lineEndings !== 'LF' && index % 2 === 0
+          ? frame.replaceAll('\n', '\r\n')
+          : frame,
+      )
+      .join('')
+    const expected = new TextEncoder().encode(
+      input.replace('"name":"mcp_Bash"', '"name":"bash"'),
+    )
+    const pipeline = await prepareSharedSse()
+    try {
+      const chunked = sseResponse(input)
+      const response =
+        lineEndings === 'LF' ? new Response(input, chunked) : chunked
+      expect(await pipeline.reply(response)).toEqual(expected)
+    } finally {
+      pipeline.dispose()
+    }
+  },
+)
 
 test.each(['completed', 'cut', 'failed', 'transport'] as const)(
   'bills the physical OpenCode 2 attempt: %s',

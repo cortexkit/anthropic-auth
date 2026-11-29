@@ -10,7 +10,7 @@ import {
   type RefusalFallbackStreamRetry,
 } from '../refusal-fallback-stream.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from '../server-fallback-usage.ts'
-import { createSseFramer, parseSseFrame } from '../sse.ts'
+import { createSseFramer, parseSseFrame, sseParseCacheFor } from '../sse.ts'
 
 type Payload = { type: string; [key: string]: unknown }
 const encoder = new TextEncoder()
@@ -83,6 +83,25 @@ const error: Payload = {
 function response(...frames: Payload[]) {
   return new Response(frames.map(wire).join(''), { headers })
 }
+
+test('a joined retry has a cache separate from both physical responses', async () => {
+  const primary = response(start(sourceModel), refused(), stop)
+  const retry = response(start(targetModel), endTurn, stop)
+  const primaryCache = sseParseCacheFor(primary)
+  const retryCache = sseParseCacheFor(retry)
+  const primaryParse = primaryCache.json(JSON.stringify(refused()))
+  const retryParse = retryCache.json(JSON.stringify(endTurn))
+  const joined = joinRefusalFallbackStream(primary, {
+    ...baseOptions,
+    retry: async () => ({ kind: 'retry', response: retry }),
+  })
+  const joinedCache = sseParseCacheFor(joined)
+  expect(joinedCache).not.toBe(primaryCache)
+  expect(joinedCache).not.toBe(retryCache)
+  expect(await joined.text()).toContain('end_turn')
+  expect(primaryCache.json(JSON.stringify(refused()))).not.toBe(primaryParse)
+  expect(retryCache.json(JSON.stringify(endTurn))).not.toBe(retryParse)
+})
 
 async function events(output: Response): Promise<Payload[]> {
   return createSseFramer()
