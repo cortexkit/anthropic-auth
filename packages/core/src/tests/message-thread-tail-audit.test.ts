@@ -1,5 +1,9 @@
 import { describe, expect, spyOn, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import * as filesystem from 'node:fs/promises'
 import {
+  mkdir,
   mkdtemp,
   readdir,
   readFile,
@@ -11,7 +15,10 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { logger } from '../logger.ts'
-import { MessageThreadTailStore } from '../message-thread-tail-store.ts'
+import {
+  type FullCacheTail,
+  MessageThreadTailStore,
+} from '../message-thread-tail-store.ts'
 import {
   type MessageThreadInput,
   MessageThreadTracker,
@@ -25,6 +32,14 @@ type Message = { role: string; content: Block[] }
 const long = { type: 'ephemeral', ttl: '1h' }
 const short = { type: 'ephemeral' }
 const reply = { role: 'assistant', content: 'answer' }
+const tail: FullCacheTail = {
+  identity: 'a'.repeat(64),
+  prefix: 'b'.repeat(64),
+  messageIndex: 0,
+  blockPath: [0],
+  control: { type: 'ephemeral' },
+  acceptedAt: 0,
+}
 const text = (value: string, control?: Block): Block => ({
   type: 'text',
   text: value,
@@ -37,6 +52,10 @@ const complete = (prepared: ReturnType<MessageThreadTracker['prepare']>) =>
     stopReason: 'end_turn',
     reply,
   })
+
+function tailFileName(session: string): string {
+  return `${createHash('sha256').update(session).digest('hex')}.json`
+}
 
 function initial(): MessageThreadInput {
   return {
@@ -161,6 +180,171 @@ async function restartFixture(acceptContinuation = true) {
       }),
   }
 }
+
+test('the tail store coalesces queued updates to the same session', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-coalescing-'))
+  let writes = 0
+  const store = new MessageThreadTailStore('opencode2', root, () => {
+    writes++
+    return 100
+  })
+  try {
+    for (let acceptedAt = 0; acceptedAt < 10; acceptedAt++) {
+      store.changed('session', { ...tail, acceptedAt }, true)
+    }
+    await store.drain()
+
+    const [name] = await readdir(store.directory)
+    const saved = JSON.parse(
+      await readFile(join(store.directory, name!), 'utf8'),
+    )
+    expect(saved).toMatchObject({ tail: { acceptedAt: 9 } })
+    expect(writes).toBeLessThanOrEqual(2)
+  } finally {
+    await store.drain()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('the tail store applies the newest pending replacement or deletion after the active write', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-order-'))
+  let now = 100
+  const clock = () => now
+  const store = new MessageThreadTailStore('opencode2', root, clock)
+  const deleted = join(store.directory, tailFileName('delete'))
+  const replaced = join(store.directory, tailFileName('replace'))
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const publications: string[] = []
+  const originalRename = filesystem.rename
+  const rename = spyOn(filesystem, 'rename').mockImplementation(
+    async (from, to) => {
+      if (to === deleted || to === replaced) {
+        publications.push(to)
+        if (to === deleted && publications.length === 1) {
+          entered.resolve()
+          await resume.promise
+        }
+      }
+      await originalRename(from, to)
+    },
+  )
+  try {
+    store.changed('delete', tail, true)
+    const activeWrite = store.drain()
+    await Promise.race([
+      entered.promise,
+      activeWrite.then(() => {
+        throw new Error('The active tail write did not reach publication')
+      }),
+    ])
+    now += 100
+    store.changed('delete', { ...tail, acceptedAt: 1 }, true)
+    store.changed('delete', undefined, false)
+    store.changed('replace', undefined, false)
+    store.changed('replace', { ...tail, acceptedAt: 2 }, true)
+    resume.resolve()
+    await activeWrite
+    await store.drain()
+
+    expect(await readdir(store.directory)).toEqual([tailFileName('replace')])
+    const saved = JSON.parse(await readFile(replaced, 'utf8'))
+    expect(saved).toMatchObject({ tail: { acceptedAt: 2 } })
+    expect(publications).toEqual([deleted, replaced])
+  } finally {
+    resume.resolve()
+    await store.drain()
+    rename.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode2 trackers for one directory share the tail store', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-shared-'))
+  const dataHome = process.env.XDG_DATA_HOME
+  const stores: MessageThreadTailStore[] = []
+  const original = MessageThreadTailStore.prototype.changed
+  const changed = spyOn(
+    MessageThreadTailStore.prototype,
+    'changed',
+  ).mockImplementation(function (
+    this: MessageThreadTailStore,
+    ...args: Parameters<typeof original>
+  ) {
+    stores.push(this)
+    return original.call(this, ...args)
+  })
+  try {
+    process.env.XDG_DATA_HOME = root
+    const first = MessageThreadTracker.withTailPersistence('opencode2')
+    const second = MessageThreadTracker.withTailPersistence('opencode2')
+    first.forget('session')
+    second.forget('session')
+
+    expect(stores).toHaveLength(2)
+    expect(stores[0]?.directory).toBe(stores[1]?.directory)
+    expect(stores[0]).toBe(stores[1])
+  } finally {
+    changed.mockRestore()
+    if (dataHome === undefined) delete process.env.XDG_DATA_HOME
+    else process.env.XDG_DATA_HOME = dataHome
+    await Promise.all(stores.map((store) => store.drain()))
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test.skipIf(process.platform === 'win32')(
+  'tail pruning uses the newest submission order for interleaved sessions',
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-prune-order-'))
+    let now = 1_000
+    const clock = () => now
+    const store = new MessageThreadTailStore('opencode2', root, clock)
+    const a = join(store.directory, tailFileName('a'))
+    const b = join(store.directory, tailFileName('b'))
+    const publications: string[] = []
+    const originalRename = filesystem.rename
+    const rename = spyOn(filesystem, 'rename').mockImplementation(
+      async (from, to) => {
+        await originalRename(from, to)
+        if (to === a || to === b) {
+          now += 1_000
+          await utimes(to, now / 1_000, now / 1_000)
+          publications.push(to)
+        }
+      },
+    )
+    try {
+      await mkdir(store.directory, { recursive: true, mode: 0o700 })
+      const raw = JSON.stringify({ v: 1, continued: true, tail })
+      const newer = now / 1_000 + 60
+      for (let i = 0; i < 1023; i += 32) {
+        await Promise.all(
+          Array.from({ length: Math.min(32, 1023 - i) }, async (_, offset) => {
+            const name = (i + offset).toString(16).padStart(64, '0')
+            const file = join(store.directory, `${name}.json`)
+            await writeFile(file, raw, { mode: 0o600 })
+            await utimes(file, newer, newer)
+          }),
+        )
+      }
+
+      store.changed('a', tail, true)
+      store.changed('b', tail, true)
+      store.changed('a', { ...tail, acceptedAt: 1 }, true)
+      await store.drain()
+
+      expect(publications).toEqual([b, a])
+      expect(await readdir(store.directory)).toHaveLength(1024)
+      expect(existsSync(a)).toBe(true)
+      expect(existsSync(b)).toBe(false)
+    } finally {
+      await store.drain()
+      rename.mockRestore()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
 
 describe('full tails across a host restart', () => {
   test('the first create reuses the accepted full prefix without storing message text', async () => {
