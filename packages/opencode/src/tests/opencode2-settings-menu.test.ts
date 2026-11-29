@@ -13,7 +13,7 @@ import { nativeQuotaCodec } from '../../../core/src/native-quota-codec'
 import { initializeNativeTestAuthority } from '../../../core/src/tests/native-authority-fixture'
 import { settingsTestPaths } from '../../../core/src/tests/settings-record-paths-fixture.ts'
 import { createNativeMenuCapabilities } from '../v2/menu'
-import type { NativeSource } from '../v2/source'
+import { NATIVE_MENU_RPC } from '../v2/rpc'
 
 const cleanups: (() => unknown | Promise<unknown>)[] = []
 afterEach(async () => {
@@ -115,7 +115,16 @@ async function fixture(
   cleanups.push(() => runtime.close())
   const menu = createNativeMenuCapabilities({
     runtime,
-    source: {} as NativeSource,
+    source: {
+      chooseAccount: () => undefined,
+      authorizeAccount: async () => undefined,
+      close: async () => {},
+      drainRoutingPublications: async () => {},
+      resetRouting: async () => {},
+      servedAccount: () => undefined,
+      primeEvidence: async () => undefined,
+      recordPrime: async () => false,
+    },
     start: async () => {},
   })
   cleanups.push(() => menu.close())
@@ -500,6 +509,9 @@ test('OC2 status uses every no-model value and lists model row values and file d
   expect(status).toContain('gateway: null')
   expect(status).not.toContain('gateway_headers')
   expect(status).toContain('Invalid setting: prime_enabled')
+  expect((await f.menu.readSidebar('settings-menu')).quotaNotices).toContain(
+    'Invalid setting: prime_enabled',
+  )
   expect(status).toContain('Ignored model key: claude_cache_enabled.not-a-row')
   expect(status).toContain('Duplicate setting: dump_enabled')
 })
@@ -518,6 +530,30 @@ test('OC2 status names a missing file and its recreation by a menu write', async
   const recreated = await f.menu.readStatus('routing')
   expect(recreated).toContain('Settings file was recreated by a menu write.')
   expect(recreated).not.toContain('Settings file is missing;')
+})
+
+test('OC2 sidebar RPC keeps unrecognized setting paths out of quota notices', async () => {
+  const accountId = 'acct_fixture_71d4a934'
+  const unknownPath = `prime_enabled.${accountId}`
+  const f = await fixture({
+    source: JSON.stringify({
+      schema_version: 1,
+      prime_enabled: 'invalid',
+      [unknownPath]: true,
+      another_unknown_setting: true,
+    }),
+  })
+  const status = await f.menu.readStatus('quota')
+  expect(status).toContain(`Invalid setting: ${unknownPath}`)
+  const validate = NATIVE_MENU_RPC.methods.sidebar.output['~standard'].validate
+  const rpc = await validate(await f.menu.readSidebar('settings-menu'))
+  if (rpc.issues) throw new Error('Sidebar output did not validate')
+
+  expect(JSON.stringify(rpc.value)).not.toContain(accountId)
+  expect(rpc.value.quotaNotices).toEqual([
+    'Invalid setting: prime_enabled',
+    'A settings file has 2 keys that need review; open Routing status for details',
+  ])
 })
 
 test('OC2 longest-wait menu label and string choices write the canonical file values', async () => {

@@ -55,7 +55,7 @@ const rgba = (hex: string) => {
 }
 
 // The quota summary Core writes for the five sidebar accounts, Markdown and all.
-function quotaSummary(): string {
+function quotaSummary(error?: string): string {
   const state = fiveAccountSidebarState()
   return buildClaudeQuotaSummary({
     accounts: [
@@ -64,6 +64,7 @@ function quotaSummary(): string {
         role: 'main',
         tierLabel: 'Max 20x',
         quota: state.main.quota as never,
+        ...(error === undefined ? {} : { error }),
       },
       ...state.fallbacks.map((account) => ({
         name: account.label,
@@ -110,6 +111,8 @@ async function runStatus(options: {
   width: number
   wanted: string[]
   sidebar?: unknown
+  quotaError?: string
+  invalidSetting?: string
   theme?: typeof DARK_THEME
 }): Promise<Run> {
   const fixture = await mkdtemp(join(tmpdir(), 'anthropic-oc2-menu-status-'))
@@ -141,7 +144,12 @@ async function runStatus(options: {
         id: 'Quota',
         slot: 'quota',
         title: 'Quota',
-        lines: [quotaSummary()],
+        lines: [
+          quotaSummary(options.quotaError),
+          ...(options.invalidSetting
+            ? [`Invalid setting: ${options.invalidSetting}`]
+            : []),
+        ],
         items: [],
         actions: [{ id: 'refresh', label: 'Refresh quota', knobs: [] }],
       },
@@ -432,6 +440,67 @@ for (const width of DIALOG_WIDTHS) {
     SUBPROCESS_TIMEOUT_MS,
   )
 }
+
+test(
+  'OpenCode 2 Quota status keeps the refresh error and invalid setting visible with sidebar account blocks',
+  async () => {
+    const notices = [
+      'Quota endpoint unavailable',
+      'Invalid setting: prime_enabled',
+    ]
+    const options = {
+      section: 'Quota',
+      width: DIALOG_WIDTHS[0],
+      quotaError: 'Quota endpoint unavailable',
+      invalidSetting: 'prime_enabled',
+    }
+    const [fallback, blocks] = await Promise.all([
+      runStatus({
+        ...options,
+        wanted: ['Claude Quotas', 'backup (fallback)', 'Press Esc to close.'],
+      }),
+      runStatus({
+        ...options,
+        sidebar: { ...fiveAccountSidebarState(), quotaNotices: notices },
+        wanted: ['Quota status', 'backup', 'Press Esc to close.'],
+      }),
+    ])
+    expect(fallback.sidebarCalls).toBe(1)
+    expect(notices.filter((notice) => fallback.frame.includes(notice))).toEqual(
+      notices,
+    )
+    expect(blocks.sidebarCalls).toBe(1)
+    expect(blocks.frame).toMatch(/\d+% left/)
+    expect(blocks.frame).not.toContain('Claude Quotas')
+    expect(notices.filter((notice) => blocks.frame.includes(notice))).toEqual(
+      notices,
+    )
+  },
+  SUBPROCESS_TIMEOUT_MS,
+)
+
+test(
+  'OpenCode 2 Quota status shows every line of a refresh error with sidebar account blocks',
+  async () => {
+    const quotaError = 'Quota endpoint unavailable\nThe request timed out'
+    const run = await runStatus({
+      section: 'Quota',
+      width: DIALOG_WIDTHS[0],
+      quotaError,
+      sidebar: {
+        ...fiveAccountSidebarState(),
+        quotaNotices: [`Error: ${quotaError}`],
+      },
+      wanted: ['Quota status', 'backup', 'Press Esc to close.'],
+    })
+    expect(run.sidebarCalls).toBe(1)
+    expect(run.frame).toMatch(/\d+% left/)
+    expect(run.frame).toMatch(
+      /Error: Quota endpoint unavailable *\n *The request timed out/,
+    )
+  },
+  SUBPROCESS_TIMEOUT_MS,
+)
 
 test(
   'OpenCode 2 status view takes its colors from a light host theme',
