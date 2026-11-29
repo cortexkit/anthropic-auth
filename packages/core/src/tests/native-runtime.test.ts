@@ -1,8 +1,10 @@
 import { expect, spyOn } from 'bun:test'
+import { randomUUID } from 'node:crypto'
 import * as fsPromises from 'node:fs/promises'
 import {
   chmod,
   lstat,
+  lutimes,
   mkdir,
   mkdtemp,
   readdir,
@@ -10,6 +12,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -1044,6 +1047,38 @@ test('runtime refuses profileToken even when it resembles a known fingerprint', 
       ),
     ).toThrow()
   }
+})
+
+test('runtime writes reclaim only stale regular staging files for their state path', async () => {
+  const path = await fixture()
+  const directory = dirname(path)
+  await mkdir(directory, { mode: 0o700 })
+  const stale = `${path}.native-runtime.${randomUUID()}.partial`
+  const fresh = `${path}.native-runtime.${randomUUID()}.partial`
+  const unrelated = join(
+    directory,
+    `other-state.json.native-runtime.${randomUUID()}.partial`,
+  )
+  const link = `${path}.native-runtime.${randomUUID()}.partial`
+  const old = new Date('2020-01-01T00:00:00Z')
+  await writeFile(stale, 'stale stage', { mode: 0o600 })
+  await utimes(stale, old, old)
+  await writeFile(unrelated, 'unrelated stage', { mode: 0o600 })
+  await utimes(unrelated, old, old)
+  await symlink(unrelated, link)
+  await lutimes(link, old, old)
+  await writeFile(fresh, 'fresh stage', { mode: 0o600 })
+
+  await updateNativeRuntime(path, storageId, () => state())
+
+  expect<unknown>(await readNativeRuntime(path, storageId)).toEqual({
+    status: 'ready',
+    state: full,
+  })
+  expect(await readFile(fresh, 'utf8')).toBe('fresh stage')
+  expect(await readFile(unrelated, 'utf8')).toBe('unrelated stage')
+  expect((await lstat(link)).isSymbolicLink()).toBe(true)
+  await expect(lstat(stale)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
 test('runtime stage ownership control preserves an existing collision sentinel', async () => {
