@@ -460,6 +460,69 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
   expect(price()).toEqual(listPrice)
 })
 
+test('OpenCode 2 pricing watcher ignores events of other types', async () => {
+  const f = await fixture()
+  await put(f.target, {})
+  type Connection = Awaited<
+    ReturnType<Plugin.Context['integration']['connection']['active']>
+  >
+  let reads = 0
+  const activeConnection = {
+    type: 'credential',
+    id: 'pool',
+    label: 'pool',
+    method: 'oauth',
+  } as Connection
+  const publishers: ((event: unknown) => void)[] = []
+  const publish = (event: unknown) => {
+    for (const send of publishers) send(event)
+  }
+  const registration = { dispose: async () => {} }
+  const host = {
+    model: {
+      transform: async () => registration,
+      reload: async () => {},
+    },
+    integration: {
+      transform: async () => registration,
+      connection: {
+        active: () => {
+          reads++
+          return Promise.resolve(activeConnection)
+        },
+      },
+    },
+    event: {
+      // Older hosts ignore the requested types and deliver every event.
+      subscribe: ({ signal }: { signal: AbortSignal; types?: string[] }) =>
+        new ReadableStream({
+          start(controller) {
+            publishers.push((event) => controller.enqueue(event))
+            signal.addEventListener('abort', () => controller.close(), {
+              once: true,
+            })
+          },
+        }),
+    },
+  } as unknown as Partial<Plugin.Context>
+  await f.start(undefined, host)
+
+  expect(reads).toBe(1)
+  await Bun.sleep(10)
+  const baseline = reads
+  publish({ type: 'session.updated', data: {} })
+  await Bun.sleep(10)
+  publish({ type: 'message.updated', data: {} })
+  await Bun.sleep(10)
+  expect(reads).toBe(baseline)
+  publish({ type: 'credential.updated', data: {} })
+  for (let attempt = 0; attempt < 100 && reads !== baseline + 1; attempt++)
+    await Bun.sleep(5)
+  expect(reads).toBe(baseline + 1)
+  await Bun.sleep(10)
+  expect(reads).toBe(baseline + 1)
+})
+
 test('OpenCode 2 starts opted-in Prime before any model request', async () => {
   const f = await fixture()
   await put(f.target, { prime_enabled: true })
