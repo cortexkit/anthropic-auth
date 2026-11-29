@@ -15,10 +15,18 @@ import { openSettings } from '@cortexkit/common-auth/settings'
 import { parse } from 'jsonc-parser'
 
 import { getHostClaustrumEnrollmentPaths } from '../claustrum-enrollment.ts'
-import { __setLogTestSink, type LogTestRecord } from '../logger.ts'
+import {
+  __setLogTestSink,
+  getLogLevel,
+  type LogTestRecord,
+  setLogLevel,
+} from '../logger.ts'
+import { acquireNativeAccountRuntime } from '../native-account-runtime.ts'
+import { nativeQuotaCodec } from '../native-quota-codec.ts'
 import { createNativeRuntimeSettings } from '../native-runtime-settings.ts'
 import { beginNativeEmptyInit } from '../pool-authority.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
+import { createNativePoolStore } from '../pool-store.ts'
 import { settingsDefinition } from '../settings-definition.ts'
 import {
   __waitForSettingsRecordMirrorsForTest,
@@ -43,6 +51,9 @@ import {
   startSettings,
 } from '../settings-start.ts'
 import { settingsTestPaths } from './settings-record-paths-fixture.ts'
+import { createTestLifetimeSuite } from './test-lifetime.ts'
+
+const { test: lifetimeTest, deferCleanup, gate } = createTestLifetimeSuite()
 
 const cleanup: (() => unknown)[] = []
 afterEach(async () => {
@@ -627,6 +638,179 @@ test('startSettings runs the real move: the legacy store is published and the se
   await lstat(paths.records.beside.moved)
   await lstat(paths.records.beside.imports.opencode)
 })
+
+lifetimeTest(
+  'an OpenCode startup that loses the settings import race still saves edits to the shared file',
+  async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'settings-race-')))
+    deferCleanup(async () => {
+      await __waitForSettingsRecordMirrorsForTest()
+      await rm(root, { recursive: true, force: true })
+    })
+    const target = join(root, 'settings.jsonc')
+    const env = {
+      HOME: root,
+      XDG_STATE_HOME: join(root, 'state'),
+      OPENCODE_ANTHROPIC_AUTH_FILE: join(root, 'separate', 'accounts.json'),
+      OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE: join(
+        root,
+        'enrollment.json',
+      ),
+    }
+    const separate = await resolveSettingsPaths('opencode', { home: root, env })
+    expect(separate.separate).toBe(true)
+    const settingsEnv = { ...env, ANTHROPIC_AUTH_SETTINGS_FILE: target }
+    const paths = await resolveSettingsPaths('opencode', {
+      home: root,
+      env: settingsEnv,
+    })
+    expect(paths).toMatchObject({ separate: false, sourceRule: 'own' })
+    const ownPoolPaths = await resolveNativePoolPaths(
+      paths.own.account,
+      paths.own.state,
+      { kind: 'legacy' },
+    )
+    await mkdir(dirname(ownPoolPaths.journal), { recursive: true })
+    await beginNativeEmptyInit(ownPoolPaths)
+    const store = createNativePoolStore({
+      paths: ownPoolPaths,
+      quota: nativeQuotaCodec,
+    })
+    try {
+      await store.initialize()
+      await store.updateSettings((settings) => {
+        settings.killswitch = { enabled: true }
+        settings.logging = { level: 'info' }
+      })
+    } finally {
+      await store.close()
+    }
+    await writeFile(
+      target,
+      '{"schema_version":1,"log_level":{"opencode":"warn"}}',
+    )
+    expect(await exists(paths.records.beside.imports.opencode)).toBe(false)
+
+    const winnerPlanned = gate()
+    const loserPlanned = gate()
+    const writeWinner = gate()
+    const writeLoser = gate()
+    const winnerWrote = gate()
+    const finishWinner = gate()
+    let writes = 0
+    const interceptor = await openSettingsService({
+      file: target,
+      records: paths.records,
+      dependencies: {
+        open: (config) => {
+          const handle = openSettings(settingsDefinition, config)
+          return {
+            ...handle,
+            update: async (plan, context) => {
+              switch (++writes) {
+                case 1: {
+                  winnerPlanned.open()
+                  await writeWinner.wait
+                  const result = await handle.update(plan, context)
+                  winnerWrote.open()
+                  await finishWinner.wait
+                  return result
+                }
+                case 2:
+                  loserPlanned.open()
+                  await writeLoser.wait
+                  break
+              }
+              return handle.update(plan, context)
+            },
+          }
+        },
+      },
+    })
+    const options: StartSettingsOptions = {
+      host: 'opencode',
+      home: root,
+      env: settingsEnv,
+      paths,
+      ownPoolPaths,
+      initializeVaultSettings: async () => {},
+      fence: { registration: undefined },
+    }
+    const instances: (() => Promise<void>)[] = []
+    const start = async () => {
+      const settings = await startSettings(options)
+      const runtime = acquireNativeAccountRuntime({
+        host: 'opencode',
+        paths: ownPoolPaths,
+        vault: { env },
+        settingsService: settings.service,
+        settingsFile: settings.file,
+        settingsMode: () => settings.mode,
+        settingsDiagnostic: settings.diagnostic,
+        settingsFallback: settings.fallback,
+        settingsReopen: settings.reopen,
+        settingsAuthority: { options: { env: settingsEnv } },
+      })
+      instances.push(async () => {
+        await runtime.close()
+        await settings.service?.dispose()
+      })
+      await runtime.prepareSettingsAction?.()
+      return runtime
+    }
+    const logLevel = getLogLevel()
+    const pending: ReturnType<typeof start>[] = []
+    try {
+      const winner = start()
+      pending.push(winner)
+      await Promise.race([winnerPlanned.wait, winner])
+      const loser = start()
+      pending.push(loser)
+      // The losing plan uses the old snapshot. Let it read the winner's new disk bytes.
+      await Promise.race([loserPlanned.wait, loser])
+      writeWinner.open()
+      await Promise.race([winnerWrote.wait, winner])
+      writeLoser.open()
+      const losingRuntime = await loser
+      const peer = start()
+      pending.push(peer)
+      finishWinner.open()
+      await Promise.all([winner, peer])
+      await lstat(paths.records.beside.imports.opencode)
+      expect(parse(await readFile(target, 'utf8')).killswitch_enabled).toEqual({
+        opencode: true,
+      })
+      await losingRuntime.setLoggingLevel('debug')
+      const shared = parse(await readFile(target, 'utf8')).log_level.opencode
+      const legacy = JSON.parse(await readFile(ownPoolPaths.config, 'utf8'))
+        .logging.level
+
+      for (const close of instances.splice(0)) await close()
+      await interceptor?.dispose()
+      const restarted = await start()
+      expect({
+        shared,
+        legacy,
+        afterRestart: restarted.getSettingsStatus?.()?.values.log_level,
+      }).toEqual({
+        shared: 'debug',
+        legacy: 'info',
+        afterRestart: 'debug',
+      })
+    } finally {
+      writeWinner.open()
+      writeLoser.open()
+      finishWinner.open()
+      await Promise.allSettled(pending)
+      try {
+        for (const close of instances.splice(0)) await close()
+        await interceptor?.dispose()
+      } finally {
+        setLogLevel(logLevel)
+      }
+    }
+  },
+)
 
 function timer() {
   const ticks: (() => Promise<void>)[] = []
