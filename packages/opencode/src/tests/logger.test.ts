@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   buildLoggingStatusSummary,
   executeLoggingCommand,
@@ -437,6 +440,50 @@ describe('formatLogLine', () => {
     expect(line).toContain('msg')
     expect(line).toContain('"pid"')
   })
+})
+
+test('removes a NUL tail before appending a complete log line', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'anthropic-auth-logger-'))
+  const logPath = join(root, 'auth.log')
+  const oldLines = [
+    '[2026-01-01T00:00:00.000Z] ERROR [fixture] first record {"pid":1}',
+    '[2026-01-01T00:00:01.000Z] ERROR [fixture] second record {"pid":1}',
+  ]
+  try {
+    await writeFile(logPath, `${oldLines.join('\n')}\n${'\0'.repeat(4096)}`)
+    const loggerUrl = new URL('../../../core/src/logger.ts', import.meta.url)
+    const child = Bun.spawnSync(
+      [
+        process.execPath,
+        '-e',
+        `import { logger } from ${JSON.stringify(loggerUrl.href)};
+         logger.error('fixture', 'new record');
+         process.exit(0);`,
+      ],
+      {
+        env: {
+          ...process.env,
+          NODE_ENV: 'production',
+          OPENCODE_ANTHROPIC_AUTH_LOG_FILE: logPath,
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    )
+    expect(child.exitCode, child.stderr.toString()).toBe(0)
+
+    const contents = await readFile(logPath, 'utf8')
+    expect(contents.replaceAll('\0', '').split('\n')).toEqual([
+      ...oldLines,
+      expect.stringMatching(
+        /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\] ERROR \[fixture\] new record \{"pid":\d+\}$/,
+      ),
+      '',
+    ])
+    expect(contents.includes('\0')).toBe(false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 // -- parseLoggingCommandAction ----------------------------------------------
