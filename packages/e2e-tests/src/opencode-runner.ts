@@ -306,7 +306,7 @@ export function waitForOpencodeListening(
   })
 }
 
-export function createIsolatedEnv(root = tmpdir()): IsolatedEnv {
+export function createIsolatedEnv(root = tmpdir()) {
   const base = join(
     root,
     `${E2E_TEMP_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -316,7 +316,9 @@ export function createIsolatedEnv(root = tmpdir()): IsolatedEnv {
     homeDir: join(base, 'home'),
     configDir: join(base, 'config'),
     dataDir: join(base, 'data'),
+    stateDir: join(base, 'state'),
     cacheDir: join(base, 'cache'),
+    childTmpDir: join(base, 'tmp'),
     workdir: join(base, 'work'),
   }
   try {
@@ -332,6 +334,22 @@ export function createIsolatedEnv(root = tmpdir()): IsolatedEnv {
     }
     throw error
   }
+}
+
+export function hostPlatformEnv(home: string, temp: string) {
+  // Windows resolves TEMP or TMP before TMPDIR and uses its own home aliases.
+  const env: Record<string, string> = {
+    USERPROFILE: home,
+    TEMP: temp,
+    TMP: temp,
+  }
+  if (process.platform === 'win32') {
+    env.APPDATA = join(home, 'AppData', 'Roaming')
+    env.LOCALAPPDATA = join(home, 'AppData', 'Local')
+    mkdirSync(env.APPDATA, { recursive: true })
+    mkdirSync(env.LOCALAPPDATA, { recursive: true })
+  }
+  return env
 }
 
 /**
@@ -1046,22 +1064,6 @@ export async function spawnOpencode(
       )
       childEnv.ANTHROPIC_AUTH_SETTINGS_FILE = settingsFile
     }
-    // XDG isolation alone is insufficient: OpenCode also reads ~/.opencode
-    // and ~/.claude/skills during lazy project bootstrap. Keep those reads
-    // inside the test run, away from the operator's live configuration.
-    childEnv.HOME = env.homeDir
-    childEnv.USERPROFILE = env.homeDir
-    childEnv.XDG_CONFIG_HOME = env.configDir
-    childEnv.XDG_DATA_HOME = env.dataDir
-    childEnv.XDG_CACHE_HOME = env.cacheDir
-    if (options.childTmpDir) {
-      // Cover all platform temp-dir aliases: POSIX reads TMPDIR; Windows
-      // resolves TEMP/TMP first, so leaving them inherited would let the
-      // child escape the fake temp root there.
-      childEnv.TMPDIR = options.childTmpDir
-      childEnv.TEMP = options.childTmpDir
-      childEnv.TMP = options.childTmpDir
-    }
     childEnv.OPENCODE_AUTH_CONTENT = JSON.stringify({
       anthropic: {
         type: 'oauth',
@@ -1101,6 +1103,18 @@ export async function spawnOpencode(
       if (value === undefined) delete childEnv[key]
       else childEnv[key] = value
     }
+    // Apply the sandbox after inheriting environment and fixture overrides.
+    // OpenCode also reads ~/.opencode and ~/.claude/skills at project startup.
+    const childTmpDir = options.childTmpDir ?? env.childTmpDir
+    Object.assign(childEnv, {
+      HOME: env.homeDir,
+      XDG_CONFIG_HOME: env.configDir,
+      XDG_DATA_HOME: env.dataDir,
+      XDG_STATE_HOME: env.stateDir,
+      XDG_CACHE_HOME: env.cacheDir,
+      TMPDIR: childTmpDir,
+      ...hostPlatformEnv(env.homeDir, childTmpDir),
+    })
     // Prepare the local OAuth pool or discover the enrolled vault accounts before
     // starting the child. Use its final environment to resolve the same paths.
     // Only local OAuth fixtures migrate; vault discovery leaves local files alone.

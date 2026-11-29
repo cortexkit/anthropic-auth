@@ -170,6 +170,11 @@ describe('native process fixture preparation', () => {
       expect(child.USERPROFILE).toBe(run.env.homeDir)
       expect(child.XDG_CONFIG_HOME).toBe(run.env.configDir)
       expect(child.XDG_DATA_HOME).toBe(run.env.dataDir)
+      expect(child.XDG_STATE_HOME).toBe(join(run.env.tempDir, 'state'))
+      expect(child.XDG_CACHE_HOME).toBe(run.env.cacheDir)
+      expect(child.TMPDIR).toBe(join(run.env.tempDir, 'tmp'))
+      expect(child.TEMP).toBe(child.TMPDIR)
+      expect(child.TMP).toBe(child.TMPDIR)
       expect(child.OPENCODE_ANTHROPIC_AUTH_FILE).toBe(
         join(run.env.configDir, 'anthropic-auth.json'),
       )
