@@ -1251,7 +1251,7 @@ test('later-host import compares effective values: implicit killswitch floors 5/
   })
 })
 
-test('later-host import retries a concurrent protection change without writing or adopting', async () => {
+test('later-host import refuses a stale protection plan without writing or adopting', async () => {
   const f = await fixture()
   f.options.env = {
     ...f.options.env,
@@ -1286,15 +1286,16 @@ test('later-host import retries a concurrent protection change without writing o
   cleanup.push(() => interceptor?.dispose())
   expect(await f.start()).toMatchObject({
     mode: 'legacy',
-    outcome: 'import-pending',
-    mayOpenService: true,
+    outcome: 'import-refused',
+    mayOpenService: false,
+    importRaceLost: true,
   })
   expect(raced).toBe(true)
   expect(await io.readFile(moved.paths.target, 'utf8')).toBe(tightened)
   expect(await absent(moved.paths.records.beside.imports.pi)).toBe(true)
   expect(
     f.messages.filter((message) =>
-      message.includes('changed during the legacy protection import'),
+      message.includes('writing its legacy protection'),
     ),
   ).toHaveLength(1)
   await interceptor?.dispose()
@@ -1302,7 +1303,7 @@ test('later-host import retries a concurrent protection change without writing o
   expect(await absent(moved.paths.records.beside.imports.pi)).toBe(false)
 })
 
-test('stale import stays pending when a recorded winner’s file disappears before the recheck', async () => {
+test('stale import remains refused when the recorded winner’s file disappears', async () => {
   const f = await fixture()
   await put(f.stores.opencode.config, {
     quota: { minimumRemaining: { five_hour: 10 } },
@@ -1337,8 +1338,9 @@ test('stale import stays pending when a recorded winner’s file disappears befo
   cleanup.push(() => interceptor?.dispose())
   expect(await f.start()).toMatchObject({
     mode: 'legacy',
-    outcome: 'import-pending',
-    mayOpenService: true,
+    outcome: 'import-refused',
+    mayOpenService: false,
+    importRaceLost: true,
   })
   expect(removed).toBe(true)
   // A deletion grace period keeps the winner's snapshot ready while the

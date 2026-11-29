@@ -10,6 +10,7 @@ import { parse } from 'jsonc-parser'
 import { nativeAccountSettings } from '../../../core/src/native-account-view'
 import { nativeQuotaCodec } from '../../../core/src/native-quota-codec'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths'
+import { writeSettingsImportRecord } from '../../../core/src/settings-mode'
 import { settingsTestPaths } from '../../../core/src/tests/settings-record-paths-fixture.ts'
 import {
   CLAUDE_POOL_LOGIN_METHOD_ID,
@@ -74,7 +75,6 @@ async function put(file: string, value: unknown) {
 async function fixture(
   mode: 'local' | 'claustrum' = 'local',
   separate = false,
-  afterSettingsStartup?: (started: core.StartedSettings) => Promise<void>,
 ) {
   const root = await fs.realpath(
     await fs.mkdtemp(join(tmpdir(), 'opencode2-settings-')),
@@ -219,7 +219,6 @@ async function fixture(
         },
       })
       starts.push(started)
-      await afterSettingsStartup?.(started)
       return started
     },
   )
@@ -516,6 +515,7 @@ async function interceptImport(
     file: f.target,
     records: paths.records,
     dependencies: {
+      schedule: () => () => {},
       open: (options) => {
         const handle = openSettings<typeof core.settingsDefinition.settings>(
           core.settingsDefinition,
@@ -531,28 +531,33 @@ async function interceptImport(
     },
   })
   cleanups.push(() => lease?.dispose())
-  return { paths, dispose: () => lease?.dispose() }
+  return { paths, lease, dispose: () => lease?.dispose() }
 }
 
-test('OC2 settings import race preserves all menu edits and quota protection after restart', async () => {
+const restartText =
+  'Settings were not changed: restart the plugin to use the settings file, then try again.'
+
+test('OC2 import loser keeps legacy protection and refuses menu edits until restart', async () => {
   const firstPlanned = Promise.withResolvers<void>()
   const secondPlanned = Promise.withResolvers<void>()
-  const winnerImported = Promise.withResolvers<void>()
-  const loserStarted = Promise.withResolvers<void>()
-  let starts = 0
-  const f = await fixture('local', false, async () => {
-    if (++starts !== 1) return
-    // Let the losing start acquire the shared runtime first.
-    winnerImported.resolve()
-    await loserStarted.promise
-  })
+  const winnerStarted = Promise.withResolvers<void>()
+  const f = await fixture()
   await seedLegacyRequest(f)
   await f.store.updateSettings((settings) => ({
     ...settings,
     logging: { level: 'info' },
-    quota: { enabled: false, minimumRemaining: { five_hour: 10 } },
+    quota: {
+      enabled: true,
+      failClosedOnUnknownQuota: true,
+      minimumRemaining: { five_hour: 10 },
+    },
+    killswitch: { enabled: true, main: { five_hour: 80, seven_day: 0 } },
   }))
-  await put(f.target, { log_level: 'warn' })
+  await put(f.target, {
+    log_level: 'warn',
+    killswitch_enabled: { opencode: false },
+    quota_fail_closed_on_unknown_quota: { opencode: 'off' },
+  })
   let attempts = 0
   const interceptor = await interceptImport(f, async (write) => {
     if (++attempts === 1) {
@@ -560,17 +565,34 @@ test('OC2 settings import race preserves all menu edits and quota protection aft
       await secondPlanned.promise
     } else if (attempts === 2) {
       secondPlanned.resolve()
-      await winnerImported.promise
+      await winnerStarted.promise
     }
     return write()
   })
   const first = f.start()
+  void first.then(() => winnerStarted.resolve(), winnerStarted.reject)
   await firstPlanned.promise
   const second = f.start()
-  const releaseWinner = () => loserStarted.resolve()
-  void second.then(releaseWinner, releaseWinner)
   const [winner, loser] = await Promise.all([first, second])
   expect(attempts).toBe(2)
+  const credential = await winner.runtime.authorizeLocal('main')
+  if (credential.status !== 'usable')
+    throw new Error('Test credential unavailable')
+  const window = {
+    remainingPercent: 50,
+    usedPercent: 50,
+    checkedAt: Date.now(),
+  }
+  await winner.runtime.publishLocal(credential.subject, {
+    quota: {
+      five_hour: window,
+      seven_day: window,
+      accountIdentity: '11111111-2222-4333-8444-555555555555',
+    },
+  })
+
+  const beforeStore = await fs.readFile(f.paths.config, 'utf8')
+  const beforeFile = await fs.readFile(f.target, 'utf8')
 
   const menu = createNativeMenuCapabilities({
     runtime: loser.runtime,
@@ -586,7 +608,7 @@ test('OC2 settings import race preserves all menu edits and quota protection aft
       },
       {},
     ),
-    await menu.dispatch({ action: 'killswitch-on', values: {} }, {}),
+    await menu.dispatch({ action: 'killswitch-off', values: {} }, {}),
     await menu.dispatch(
       {
         action: 'killswitch-set',
@@ -595,54 +617,130 @@ test('OC2 settings import race preserves all menu edits and quota protection aft
       {},
     ),
   ]
+  for (const response of responses)
+    expect(response).toMatchObject({ ok: false, text: restartText })
+  expect(await fs.readFile(f.paths.config, 'utf8')).toBe(beforeStore)
+  expect(await fs.readFile(f.target, 'utf8')).toBe(beforeFile)
+  expect(f.starts.map((started) => [started.mode, !!started.service])).toEqual([
+    ['user-file', true],
+    ['legacy', false],
+  ])
+  const legacy = (await loser.runtime.read()).policyStorage
+  expect(legacy.logging?.level).toBe('info')
+  expect(core.isKillswitchEnabled(legacy)).toBe(true)
+  expect(core.getKillswitchThresholdsForAccount(legacy).five_hour).toBe(80)
+  await expect(loser.live()).rejects.toThrow()
+  expect((await winner.live()).headers.get('authorization')).toBe(
+    'Bearer sk-ant-oat01-settings-legacy',
+  )
 
   await menu.close()
   await winner.dispose()
   await loser.dispose()
   await interceptor.dispose()
   const fresh = await f.start()
-  const snapshot = await fresh.runtime.read()
-  const window = {
-    remainingPercent: 30,
-    usedPercent: 70,
-    checkedAt: Date.now(),
-  }
-  const account = {
-    ...snapshot.accounts[0]!,
-    quota: { five_hour: window, seven_day: window },
-  }
-  expect({
-    starts: f.starts
-      .slice(0, 2)
-      .map((started) => [started.mode, !!started.service]),
-    menu: responses.map((response) => response.ok),
-    level: snapshot.policyStorage.logging?.level,
-    killswitch: core.isKillswitchEnabled(snapshot.policyStorage),
-    floor: core.getKillswitchThresholdsForAccount(snapshot.policyStorage)
-      .five_hour,
-    policy: core.nativeAccountPolicy(account, snapshot),
-  }).toEqual({
-    starts: [
-      ['user-file', true],
-      ['user-file', true],
-    ],
-    menu: [true, true, true],
-    level: 'debug',
-    killswitch: true,
-    floor: 60,
-    policy: {
-      status: 'blocked',
-      reason: 'quota-ineligible',
-      quotaPolicyLimits: ['killswitch'],
-    },
-  })
+  const policy = (await fresh.runtime.read()).policyStorage
+  expect(policy.logging?.level).toBe('warn')
+  expect(core.isKillswitchEnabled(policy)).toBe(false)
+  expect((await fresh.live()).headers.get('authorization')).toBe(
+    'Bearer sk-ant-oat01-settings-legacy',
+  )
 })
 
-for (const [replacement, outcome, opensService] of [
-  ['{"quota_minimum_remaining_five_hour":42}', 'import-pending', true],
-  ['{malformed', 'import-refused', false],
+test('OC2 import loser does not adopt the pre-import snapshot during deletion grace', async () => {
+  const f = await fixture()
+  await f.store.updateSettings(() => ({ killswitch: { enabled: true } }))
+  await put(f.target, { log_level: 'warn' })
+  const firstPlanned = Promise.withResolvers<void>()
+  const secondPlanned = Promise.withResolvers<void>()
+  const committed = Promise.withResolvers<void>()
+  const removed = Promise.withResolvers<void>()
+  const recorded = Promise.withResolvers<void>()
+  let attempts = 0
+  const interceptor = await interceptImport(f, async (write) => {
+    if (++attempts === 1) {
+      firstPlanned.resolve()
+      await secondPlanned.promise
+      const result = await write()
+      committed.resolve()
+      await removed.promise
+      return result
+    }
+    if (attempts !== 2) return write()
+    secondPlanned.resolve()
+    await committed.promise
+    try {
+      return await write()
+    } catch (error) {
+      // The loser saw the winner's changes under the lock. The path then
+      // disappears before the winner's service refresh can publish them.
+      await fs.unlink(f.target)
+      removed.resolve()
+      await recorded.promise
+      throw error
+    }
+  })
+  const before = interceptor.lease!.snapshot()
+  expect(before.protection.opencode.values.killswitch_enabled).toBe(false)
+  const first = f.start()
+  void first.then(() => recorded.resolve(), recorded.reject)
+  await firstPlanned.promise
+  const [, loser] = await Promise.all([first, f.start()])
+  expect(attempts).toBe(2)
+  expect(
+    await fs.exists(interceptor.paths.records.beside.imports.opencode),
+  ).toBe(true)
+  expect(await fs.exists(f.target)).toBe(false)
+  expect(interceptor.lease!.snapshot()).toBe(before)
+  expect(
+    core.isKillswitchEnabled((await loser.runtime.read()).policyStorage),
+  ).toBe(true)
+  expect(f.starts[1]?.service).toBeUndefined()
+})
+
+test('OC2 import loser saves store-only edits after the import record appears', async () => {
+  const f = await fixture()
+  await f.store.updateSettings(() => ({
+    quota: { minimumRemaining: { five_hour: 10 } },
+    nativeAccountOrder: ['old'],
+  }))
+  await put(f.target, { log_level: 'warn' })
+  const replacement = { quota_minimum_remaining_five_hour: 42 }
+  const interceptor = await interceptImport(f, async (write) => {
+    await put(f.target, replacement)
+    return write()
+  })
+  // The write behavior is independent of whether a settings service could
+  // open. Keep the runtime without one even if startup asks to open it.
+  spyOn(core, 'openSettingsService').mockImplementation(async (options) =>
+    options.host === 'opencode' ? undefined : f.openSettings(options),
+  )
+  const loser = await f.start()
+  const enable = await loser.runtime.updateSettings((settings) => {
+    settings.killswitch = { enabled: true }
+  })
+  expect(enable.outcome).toBe('updated')
+  await writeSettingsImportRecord(interceptor.paths, 'opencode')
+  const order = await loser.runtime.updateSettings((settings) => {
+    settings.nativeAccountOrder = ['new']
+  })
+  expect(order.outcome).toBe('updated')
+  const mixed = await loser.runtime.updateSettings((settings) => {
+    settings.nativeAccountOrder = ['discarded']
+    settings.killswitch = { enabled: false }
+  })
+  expect(mixed).toMatchObject({ outcome: 'refused', reason: restartText })
+  expect(await f.store.readSettings()).toMatchObject({
+    settings: { nativeAccountOrder: ['new'], killswitch: { enabled: true } },
+  })
+  expect(parse(await fs.readFile(f.target, 'utf8'))).toEqual(replacement)
+})
+
+for (const [replacement, raced] of [
+  ['{"quota_minimum_remaining_five_hour":42}', true],
+  ['{malformed', false],
 ] as const) {
-  test(`OC2 settings startup handles ${outcome} without overwriting a concurrent file change`, async () => {
+  test(`OC2 settings startup refuses a ${raced ? 'stale import plan' : 'malformed file'} without overwriting it`, async () => {
     const f = await fixture()
     await f.store.updateSettings(() => ({
       quota: { minimumRemaining: { five_hour: 10 } },
@@ -659,8 +757,8 @@ for (const [replacement, outcome, opensService] of [
     await f.start()
     expect(replaced).toBe(true)
     expect(f.starts[0]?.mode).toBe('legacy')
-    expect(f.starts[0]?.diagnostic?.outcome).toBe(outcome)
-    expect(!!f.starts[0]?.service).toBe(opensService)
+    expect(f.starts[0]?.diagnostic?.outcome).toBe('import-refused')
+    expect(f.starts[0]?.service).toBeUndefined()
     expect(await fs.readFile(f.target, 'utf8')).toBe(replacement)
   })
 }

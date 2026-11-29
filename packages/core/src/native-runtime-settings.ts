@@ -54,13 +54,17 @@ import {
 import type {
   SettingsProtectionFallback,
   SettingsReopen,
+  StartedSettings,
 } from './settings-start.ts'
+
+export const settingsImportRestartText =
+  'Settings were not changed: restart the plugin to use the settings file, then try again.'
 
 export interface NativeRuntimeSettingsOptions {
   settingsService?: SettingsService
   /** Return the cached settings mode; this callback must not read the filesystem. */
   settingsMode?: () => SettingsMode
-  settingsDiagnostic?: SettingsMoveDiagnostic
+  settingsDiagnostic?: StartedSettings['diagnostic']
   settingsAuthority?: {
     options?: SettingsModeOptions
     /** Schedule a background authority check and return its cancellation function. */
@@ -429,7 +433,7 @@ export function createNativeRuntimeSettings(
      * legacy store) clears by itself.
      */
     checkingRefusal(): string {
-      const file = service?.file ?? (options.settingsFile || undefined)
+      const file = service?.file
       const current = service?.snapshot()
       const problem =
         current && current.status !== 'missing'
@@ -448,27 +452,36 @@ export function createNativeRuntimeSettings(
      * the write waited; that counts as lost too.
      */
     async legacyAuthorityLost() {
-      if (mode() === 'separate') return false
-      if (service && userAuthority) return true
-      const target = service?.file ?? options.settingsFile
-      const records = service?.records ?? diagnostic?.records
+      if (!service || mode() === 'separate') return false
+      if (userAuthority) return true
+      return (
+        (await resolveSettingsMode(
+          { target: service.file, records: service.records, separate: false },
+          options.settingsAuthority?.options,
+        )) === 'user-file'
+      )
+    },
+    /** Under the store lock: would a file-held edit be ignored after restart? */
+    async racedImportBlocksFileWrite() {
+      const startup = options.settingsDiagnostic
+      if (!startup?.importRaceLost) return false
+      const target = options.settingsFile
+      const records = startup.records
       if (!target || !records) return false
       const authority = options.settingsAuthority?.options
-      const fileInCharge = async () =>
-        (await resolveSettingsMode(
-          { target, records, separate: false },
-          authority,
-        )) === 'user-file'
-      if (service) return fileInCharge()
-      // A refused import can leave the runtime without a service. Only a
-      // completed import for this host plus file authority rules out legacy.
       try {
+        // Before the import is recorded a restart still reads the legacy
+        // edits. Once recorded, only store-held edits survive the restart.
         return (
           (await hasSettingsImportRecord(
             { records },
             options.host,
             authority,
-          )) && (await fileInCharge())
+          )) &&
+          (await resolveSettingsMode(
+            { target, records, separate: false },
+            authority,
+          )) === 'user-file'
         )
       } catch {
         return false

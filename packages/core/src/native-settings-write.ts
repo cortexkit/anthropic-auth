@@ -189,13 +189,7 @@ function accountFloors(settings: Settings) {
   )
 }
 
-/** Plan the whole menu transaction before either the file or the legacy store changes. */
-export function planNativeSettingsWrite(
-  before: Settings,
-  after: Settings,
-  generation: SettingsGeneration,
-  host: SettingsHost,
-) {
+function diffNativeFileSettings(before: Settings, after: Settings) {
   const left = flat(before)
   const right = flat(after)
   const edits: SettingsEdit[] = []
@@ -207,7 +201,6 @@ export function planNativeSettingsWrite(
         : { setting: key, value: right[key] },
     )
   }
-  const storeChanges = changes(storeHeld(before), storeHeld(after))
   const previousAccounts = accountFloors(before)
   const nextAccounts = accountFloors(after)
   const accounts = [
@@ -219,13 +212,34 @@ export function planNativeSettingsWrite(
         nextAccounts.get(account),
       ),
   )
+  const floorChanges = new Map(
+    accounts.map((account) => [account, nextAccounts.get(account)]),
+  )
+  return { edits, floorChanges }
+}
+
+/** Whether the change touches a field routed to the file rather than the store. */
+export function changesNativeFileSettings(before: Settings, after: Settings) {
+  const { edits, floorChanges } = diffNativeFileSettings(before, after)
+  return edits.length > 0 || floorChanges.size > 0
+}
+
+/** Plan the whole menu transaction before either the file or the legacy store changes. */
+export function planNativeSettingsWrite(
+  before: Settings,
+  after: Settings,
+  generation: SettingsGeneration,
+  host: SettingsHost,
+) {
+  const { edits, floorChanges } = diffNativeFileSettings(before, after)
+  const storeChanges = changes(storeHeld(before), storeHeld(after))
   const plan = {
     edits,
     storeChanges,
     refusal: undefined as string | undefined,
     update: undefined as SettingsUpdatePlan | undefined,
   }
-  if (!edits.length && !accounts.length && !storeChanges.length) return plan
+  if (!edits.length && !floorChanges.size && !storeChanges.length) return plan
   // A watch's save grace period can retain old provenance after the user deletes the file.
   const present = existsSync(generation.file)
   if (
@@ -241,7 +255,7 @@ export function planNativeSettingsWrite(
   if (
     present &&
     generation.status === 'unreadable' &&
-    (accounts.length || edits.some((edit) => edit.remove))
+    (floorChanges.size || edits.some((edit) => edit.remove))
   ) {
     plan.refusal = SETTINGS_WRITE_FAILURES['settings-unavailable'].text(
       generation.file,
@@ -260,15 +274,12 @@ export function planNativeSettingsWrite(
     if (!levels.includes(host) && !levels.includes('default'))
       edits.splice(index, 1)
   }
-  if (!accounts.length) return plan
+  if (!floorChanges.size) return plan
   const key = 'killswitch_account_floors'
   if (present && generation.report.some((entry) => entry.keyPath[0] === key)) {
     plan.refusal = invalidSettingsWriteText(key, generation.file)
     return plan
   }
-  const floorChanges = new Map(
-    accounts.map((account) => [account, nextAccounts.get(account)]),
-  )
   plan.update = (current, carry) => {
     const carried = carry?.find((edit) => edit.setting === key)?.value
     const edit = planSettingsAccountFloors(
