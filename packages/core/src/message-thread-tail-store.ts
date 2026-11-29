@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, type Stats } from 'node:fs'
 import { lstat, mkdir, open, readdir, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { getHostDataHome } from './host-paths.ts'
 import {
   createWindowsOwnerOnly,
@@ -19,6 +19,9 @@ const MAX_SESSIONS = 1024
 const READ_TIMEOUT_MS = 50
 const SWEEP_INTERVAL_MS = 60_000
 const LONG_LIFETIME_MS = 3_600_000
+const SHARED_TAIL_STORES = Symbol.for(
+  'cortexkit.anthropic-auth.thread-tail-stores.v1',
+)
 
 export type MessageThreadTailHost = 'opencode1' | 'opencode2' | 'pi'
 
@@ -34,6 +37,10 @@ export interface FullCacheTail {
 interface Entry {
   continued: boolean
   tail: FullCacheTail
+}
+
+function tailDirectory(host: MessageThreadTailHost, root: string): string {
+  return resolve(root, 'cortexkit', 'anthropic-auth', 'thread-tails', host)
 }
 
 export function fullCacheTailExpired(
@@ -95,7 +102,8 @@ function entryFromBytes(bytes: Buffer): Entry | undefined {
 /** Saves where each accepted full request marked its prefix, without saving the request. */
 export class MessageThreadTailStore {
   readonly directory: string
-  private writes: Promise<void> = Promise.resolve()
+  private writes?: Promise<void>
+  private readonly pending = new Map<string | symbol, () => Promise<void>>()
   private nextSweep = 0
 
   constructor(
@@ -103,13 +111,23 @@ export class MessageThreadTailStore {
     root = getHostDataHome(),
     private readonly now = Date.now,
   ) {
-    this.directory = join(
-      root,
-      'cortexkit',
-      'anthropic-auth',
-      'thread-tails',
-      host,
-    )
+    this.directory = tailDirectory(host, root)
+  }
+
+  static shared(host: MessageThreadTailHost): MessageThreadTailStore {
+    const root = getHostDataHome()
+    const directory = tailDirectory(host, root)
+    const scope = globalThis as typeof globalThis & {
+      [SHARED_TAIL_STORES]?: Map<string, MessageThreadTailStore>
+    }
+    scope[SHARED_TAIL_STORES] ??= new Map()
+    const stores = scope[SHARED_TAIL_STORES]
+    let store = stores.get(directory)
+    if (!store) {
+      store = new MessageThreadTailStore(host, root)
+      stores.set(directory, store)
+    }
+    return store
   }
 
   private pathFor(session: string): string {
@@ -193,8 +211,25 @@ export class MessageThreadTailStore {
     }
   }
 
-  private enqueue(action: () => Promise<void>): void {
-    this.writes = this.writes.then(action).catch(() => {})
+  private enqueue(
+    action: () => Promise<void>,
+    key: string | symbol = Symbol(),
+  ): void {
+    // Move a replacement to the end so pruning sees the latest submission order.
+    this.pending.delete(key)
+    this.pending.set(key, action)
+    this.writes ??= Promise.resolve().then(async () => {
+      for (;;) {
+        const next = this.pending.entries().next()
+        if (next.done) {
+          this.writes = undefined
+          return
+        }
+        const [nextKey, nextAction] = next.value
+        this.pending.delete(nextKey)
+        await nextAction().catch(() => {})
+      }
+    })
   }
 
   changed(
@@ -203,7 +238,7 @@ export class MessageThreadTailStore {
     continued: boolean,
   ) {
     const path = this.pathFor(session)
-    this.enqueue(async () => {
+    const update = async () => {
       if (!(await this.directoryReady(Boolean(tail)))) return
       const now = this.now()
       if (tail && !fullCacheTailExpired(tail, now)) {
@@ -213,7 +248,8 @@ export class MessageThreadTailStore {
         else await rm(path, { force: true })
       } else await rm(path, { force: true })
       await this.prune(now)
-    })
+    }
+    this.enqueue(update, path)
   }
 
   private async publish(path: string, data: string): Promise<void> {

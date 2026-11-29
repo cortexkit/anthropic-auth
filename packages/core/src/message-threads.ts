@@ -947,7 +947,7 @@ export class MessageThreadTracker {
       MAX_SESSIONS,
       Date.now,
       MAX_MESSAGE_HASHES,
-      new MessageThreadTailStore(host),
+      MessageThreadTailStore.shared(host),
     )
   }
 
