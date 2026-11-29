@@ -35,6 +35,7 @@ import {
   canonicalRuntimeMetadataPath,
   runtimeMetadataStagePrefix,
   sweepNativeRuntimeMetadataStages,
+  sweepNativeRuntimeStages,
 } from './native-runtime-metadata-staging.ts'
 import { assertHostAuthorityStable } from './native-vault-host.ts'
 import {
@@ -1155,8 +1156,14 @@ async function writeNativeRuntimeOutcome(
         )
         assertTransitions(current, next, firstIdentity)
         const bytes = `${JSON.stringify(next, null, 2)}\n`
+        const dir = dirname(path)
+        // Reap copies left by interrupted writes while holding the same lease
+        // that other locked writers need to stage their replacement.
+        await sweepNativeRuntimeStages(dir, (name) =>
+          isNativeRuntimeStagingName(path, name),
+        )
         const stage = join(
-          dirname(path),
+          dir,
           `${basename(path)}.native-runtime.${randomUUID()}.partial`,
         )
         let ownsStage = false

@@ -24,20 +24,23 @@ export function runtimeMetadataStagePrefix(path: string) {
   return `${basename(path)}.native-runtime-metadata.`
 }
 
-export async function sweepNativeRuntimeMetadataStages(
+export function sweepNativeRuntimeMetadataStages(dir: string, prefix: string) {
+  return sweepNativeRuntimeStages(
+    dir,
+    (name) =>
+      name.startsWith(prefix) &&
+      /^\d+\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.partial$/.test(
+        name.slice(prefix.length),
+      ),
+  )
+}
+
+export async function sweepNativeRuntimeStages(
   dir: string,
-  prefix: string,
+  matches: (name: string) => boolean,
 ) {
   const names = await readdir(dir).catch(() => [])
-  const candidates = names
-    .filter(
-      (name) =>
-        name.startsWith(prefix) &&
-        /^\d+\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.partial$/.test(
-          name.slice(prefix.length),
-        ),
-    )
-    .slice(0, STAGE_SWEEP_LIMIT)
+  const candidates = names.filter(matches).slice(0, STAGE_SWEEP_LIMIT)
   const cutoff = Date.now() - MIN_STAGE_AGE_MS
   for (const name of candidates) {
     const stage = join(dir, name)

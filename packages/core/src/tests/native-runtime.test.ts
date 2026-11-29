@@ -3,6 +3,7 @@ import * as fsPromises from 'node:fs/promises'
 import {
   chmod,
   lstat,
+  lutimes,
   mkdir,
   mkdtemp,
   readdir,
@@ -10,6 +11,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -1622,6 +1624,46 @@ test('runtime staging predicate matches only its own exact partial filename shap
     '.DS_Store',
   ])
     expect(isNativeRuntimeStagingName(path, name)).toBe(false)
+})
+
+test('locked runtime write sweeps only old regular stages for its state file', async () => {
+  const path = await fixture()
+  await updateNativeRuntime(path, storageId, () => state())
+  const now = Date.now()
+  const old = new Date(now - 11 * 60_000)
+  const recent = new Date(now - 9 * 60_000)
+  const orphan = `${path}.native-runtime.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
+  const fresh = `${path}.native-runtime.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeef.partial`
+  const directory = `${path}.native-runtime.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee0.partial`
+  const link = `${path}.native-runtime.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1.partial`
+  const nonMatching = `${path}.native-runtime.not-a-uuid.partial`
+  const other = join(
+    dirname(path),
+    'other-state.json.native-runtime.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial',
+  )
+  const metadata = `${path}.native-runtime-metadata.1.0.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
+  for (const file of [orphan, nonMatching, other, metadata]) {
+    await writeFile(file, 'staged state', { mode: 0o600 })
+    await utimes(file, old, old)
+  }
+  await writeFile(fresh, 'staged state', { mode: 0o600 })
+  await utimes(fresh, recent, recent)
+  await mkdir(directory)
+  await utimes(directory, old, old)
+  await symlink(nonMatching, link)
+  await lutimes(link, old, old)
+  await utimes(path, old, old)
+
+  await updateNativeRuntime(path, storageId, (current) => {
+    expect(current).toEqual(state())
+    return current
+  })
+
+  await expect(lstat(orphan)).rejects.toHaveProperty('code', 'ENOENT')
+  for (const file of [fresh, nonMatching, other, metadata])
+    expect(await readFile(file, 'utf8')).toBe('staged state')
+  expect((await lstat(directory)).isDirectory()).toBe(true)
+  expect((await lstat(link)).isSymbolicLink()).toBe(true)
 })
 
 test('runtime custody versions and quota/profile observation clocks cannot regress', async () => {
