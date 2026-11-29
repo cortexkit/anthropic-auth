@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import { type BigIntStats, constants } from 'node:fs'
-import { lstat, mkdir, open, rename, rm } from 'node:fs/promises'
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  rename,
+  rm,
+  unlink,
+} from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { types as utilTypes } from 'node:util'
 import { withLock as acquireLock } from '@cortexkit/common-auth/fs'
@@ -718,6 +726,34 @@ export function isNativeRuntimeStagingName(
   )
 }
 
+// The lock protects live writers. This margin is much longer than the 10-second
+// lease and the 15-second wait for the lock.
+const NATIVE_RUNTIME_STAGING_STALE_MS = 10 * 60_000
+const sweptNativeRuntimePaths = new Set<string>()
+
+async function sweepNativeRuntimeStagingFiles(
+  path: string,
+  lock: { assertOwned(): Promise<void> },
+): Promise<void> {
+  if (sweptNativeRuntimePaths.has(path)) return
+  sweptNativeRuntimePaths.add(path)
+  const directory = dirname(path)
+  try {
+    if (!(await lstat(directory)).isDirectory()) return
+    const cutoff = Date.now() - NATIVE_RUNTIME_STAGING_STALE_MS
+    for (const name of await readdir(directory)) {
+      if (!isNativeRuntimeStagingName(path, name)) continue
+      const stage = join(directory, name)
+      const info = await lstat(stage).catch(() => undefined)
+      if (!info?.isFile() || info.mtimeMs >= cutoff) continue
+      await lock.assertOwned()
+      await unlink(stage).catch(() => {})
+    }
+  } catch {
+    // Cleanup failures must not stop the write.
+  }
+}
+
 interface LocalValidationPublication {
   readonly context: NativeRefreshContext
   readonly proof: NativeLocalCredentialValidation
@@ -970,6 +1006,7 @@ async function writeNativeRuntimeOutcome(
           storageId,
         )
         assertTransitions(current, next, firstIdentity)
+        await sweepNativeRuntimeStagingFiles(path, lock)
         const bytes = `${JSON.stringify(next, null, 2)}\n`
         const stage = join(
           dirname(path),
