@@ -608,9 +608,9 @@ async function instrumented(
     join(directory, 'controls.ts'),
     `
 import * as fs from 'node:fs/promises';
-import { withLock as realLock } from ${JSON.stringify(import.meta.resolve('@cortexkit/common-auth/fs'))};
+import { LockContentionError, withLock as realLock } from ${JSON.stringify(import.meta.resolve('@cortexkit/common-auth/fs'))};
 import { createNativePoolStore as realStore, nativePoolStoreLocks } from ${JSON.stringify(storeUrl)};
-export { nativePoolStoreLocks };
+export { LockContentionError, nativePoolStoreLocks };
 export const events = []; export const held = new Set(); export const heldAtRenames = [];
 export let reads = 0; export let renames = 0; export let forbidden = 0;
 export const control = { afterSync: async () => {}, afterRename: async () => {}, afterAcquire: async () => {} };

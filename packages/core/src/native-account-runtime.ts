@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
-import { withLock as acquireLock } from '@cortexkit/common-auth/fs'
+import {
+  withLock as acquireLock,
+  LockContentionError,
+} from '@cortexkit/common-auth/fs'
 import { SettingsRefusal } from '@cortexkit/common-auth/settings'
 import {
   fingerprintOf,
@@ -81,6 +84,7 @@ import {
   NativeRuntimeError,
   type NativeRuntimeState,
   readNativeRuntime,
+  sameLocalBinding,
   updateNativeRuntime,
 } from './native-runtime.ts'
 import {
@@ -710,6 +714,14 @@ function buildNativeAccountRuntime(
         nativeLocalCredentialValidationMatches(subject, binding, row.credential)
       )
     }
+    const bindingIsCurrent = async () => {
+      const read = await readNativeRuntime(paths.runtime, paths.storageId)
+      const current =
+        read.status === 'ready'
+          ? read.state.accounts[binding.rowId]?.binding
+          : undefined
+      return current?.kind === 'local' && sameLocalBinding(current, binding)
+    }
     const [config, state] = nativePoolStoreLocks(paths)
     try {
       return await withLock(
@@ -729,6 +741,10 @@ function buildNativeAccountRuntime(
             },
             async (stateLease) => {
               if (!(await matches())) return false
+              if (exactAccess === 'binding' && (await bindingIsCurrent())) {
+                await localAuthority()
+                return true
+              }
               await updateNativeRuntime(
                 paths.runtime,
                 paths.storageId,
@@ -737,9 +753,7 @@ function buildNativeAccountRuntime(
                   const previous = old?.binding
                   const same =
                     previous?.kind === 'local' &&
-                    previous.rowId === binding.rowId &&
-                    previous.identity === binding.identity &&
-                    previous.credentialEpoch === binding.credentialEpoch
+                    sameLocalBinding(previous, binding)
                   current.accounts[binding.rowId] = change(
                     same && old ? old : { binding },
                     old,
@@ -764,6 +778,16 @@ function buildNativeAccountRuntime(
           ),
       )
     } catch (error) {
+      if (
+        exactAccess === 'binding' &&
+        (error instanceof LockContentionError ||
+          (error instanceof NativeRuntimeError &&
+            error.cause instanceof LockContentionError)) &&
+        (await bindingIsCurrent().catch(() => false)) &&
+        (await matches().catch(() => false)) &&
+        (await authority().catch(() => undefined)) === 'local'
+      )
+        return true
       if (
         (error instanceof NativeRuntimeError &&
           error.code === 'runtime-conflict') ||
@@ -884,11 +908,7 @@ function buildNativeAccountRuntime(
       subject,
       (entry, previous) => {
         const old = previous?.binding
-        if (
-          old?.kind === 'local' &&
-          old.credentialEpoch === binding.credentialEpoch &&
-          old.identity === binding.identity
-        )
+        if (old?.kind === 'local' && sameLocalBinding(old, binding))
           return entry
         // A new credentialEpoch identifies replacement credentials, not an ordinary
         // token refresh. Discard old identity validation and token backoff. Give OAuth

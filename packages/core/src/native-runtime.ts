@@ -3,7 +3,10 @@ import { type BigIntStats, constants } from 'node:fs'
 import { lstat, mkdir, open, rename, rm } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { types as utilTypes } from 'node:util'
-import { withLock as acquireLock } from '@cortexkit/common-auth/fs'
+import {
+  withLock as acquireLock,
+  LockContentionError,
+} from '@cortexkit/common-auth/fs'
 import { fingerprintOf, POOL_LOCK_DEFAULTS } from '@cortexkit/common-auth/store'
 import type {
   AccountOperationError,
@@ -191,6 +194,7 @@ export class NativeRuntimeError extends Error {
       | 'relay-inconsistent'
       | 'relay-not-default-location'
       | 'relay-account-home-unknown',
+    options?: ErrorOptions,
   ) {
     super(
       {
@@ -206,6 +210,7 @@ export class NativeRuntimeError extends Error {
         'relay-not-default-location': RELAY_SAVE_REFUSAL,
         'relay-account-home-unknown': RELAY_SAVE_HOME_UNKNOWN_REFUSAL,
       }[code],
+      options,
     )
     this.name = 'NativeRuntimeError'
     if (code === 'relay-inconsistent') {
@@ -727,7 +732,7 @@ interface FirstIdentityPublication extends LocalValidationPublication {
   readonly predecessor: NativeLocalPoolBinding
 }
 
-function sameLocalBinding(
+export function sameLocalBinding(
   a: NativeLocalPoolBinding,
   b: NativeLocalPoolBinding,
 ) {
@@ -1054,6 +1059,8 @@ async function writeNativeRuntimeOutcome(
   } catch (error) {
     if (hooks.signal?.aborted && error === hooks.signal.reason) throw error
     if (error instanceof NativeRuntimeError) throw error
+    if (error instanceof LockContentionError)
+      throw new NativeRuntimeError('runtime-io', { cause: error })
     throw new NativeRuntimeError('runtime-io')
   }
 }
