@@ -285,6 +285,17 @@ export async function startSettings(
       if (!started.mayOpenService)
         return { mode: started.mode, file, diagnostic }
       const service = track(await open(serviceOptions(paths)))
+      if (
+        started.mode === 'legacy' &&
+        (started.outcome === 'busy' || started.outcome === 'import-pending')
+      )
+        return {
+          mode: 'legacy',
+          file,
+          service,
+          reopen: reopenLegacy,
+          diagnostic,
+        }
       if (!service) return { mode: started.mode, file, diagnostic }
       if (started.importPending) markSettingsImportPending(service)
       return { mode: started.mode, file, service, diagnostic }
@@ -298,7 +309,7 @@ export async function startSettings(
       }
     }
   }
-  const openService = async () => {
+  async function openService() {
     if (!file) return undefined
     try {
       return track(await open(serviceOptions(await resolvePaths())))
@@ -312,7 +323,7 @@ export async function startSettings(
     return resolveSettingsMode(resolved, { ...options, ...options.authority })
   }
   /** Off the request path, for a runtime in legacy mode: watch for a move. */
-  const reopenLegacy = async () => {
+  async function reopenLegacy() {
     try {
       await passPreflight()
     } catch {

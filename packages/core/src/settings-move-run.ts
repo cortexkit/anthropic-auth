@@ -132,7 +132,7 @@ export type SettingsHostImportOutcome =
    * keeps its legacy settings and runs the check again later.
    */
   | 'retry'
-  /** Writing the stricter legacy values failed or raced a protection change. */
+  /** Writing the stricter legacy values failed. */
   | 'refused'
   /** This host's legacy store could not be read, so its protection is unknown. */
   | 'unknown'
@@ -243,7 +243,24 @@ export async function importSettingsHostStore(
         // The import check runs before this host adopts the file.
         { importing: true },
       )
-    } catch {
+    } catch (error) {
+      if (error instanceof SettingsRefusal && error.code === 'settings-busy') {
+        await service.refresh()
+        const current = service.snapshot()
+        if (
+          current.status === 'ready' &&
+          current.protection[host].usable &&
+          (await hasSettingsImportRecord(paths, host, {
+            ...authority,
+            useBesideIfStateFolderUnavailable: true,
+          }))
+        )
+          return 'adopt'
+        warn(
+          `Settings file ${paths.target} changed or was busy while ${host} was writing its legacy protection. ${host} keeps its legacy settings and checks again later.`,
+        )
+        return 'retry'
+      }
       warn(
         `Settings file ${paths.target} is not used by ${host}: writing its legacy protection for ${plan.keys.join(', ')} failed. ${host} keeps its legacy settings and will retry the import ${retry}.`,
       )

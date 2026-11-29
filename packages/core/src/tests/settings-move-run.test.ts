@@ -1285,8 +1285,8 @@ test('later-host import refuses a concurrent protection change without writing o
   cleanup.push(() => interceptor?.dispose())
   expect(await f.start()).toMatchObject({
     mode: 'legacy',
-    outcome: 'import-refused',
-    mayOpenService: false,
+    outcome: 'import-pending',
+    mayOpenService: true,
   })
   expect(raced).toBe(true)
   expect(await io.readFile(moved.paths.target, 'utf8')).toBe(tightened)
