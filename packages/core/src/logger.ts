@@ -56,23 +56,53 @@ export function getLogFilePath(): string {
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024 // 5 MB
 const MAX_GENERATIONS = 3
+const MAX_TAIL_BYTES = 4 * 1024
+const checkedLogPaths = new Set<string>()
 
-async function rotateLogFile(): Promise<void> {
+async function hasNulTail(logFile: string): Promise<boolean> {
   try {
-    if ((await fs.promises.stat(LOG_FILE)).size < MAX_FILE_SIZE) return
+    const file = await fs.promises.open(logFile, 'r')
+    try {
+      const { size } = await file.stat()
+      if (!size) return false
+      const tail = Buffer.alloc(Math.min(size, MAX_TAIL_BYTES))
+      const { bytesRead } = await file.read(
+        tail,
+        0,
+        tail.length,
+        size - tail.length,
+      )
+      return bytesRead === tail.length && tail[bytesRead - 1] === 0
+    } finally {
+      await file.close()
+    }
+  } catch {
+    return false
+  }
+}
+
+async function rotateLogFile(logFile: string): Promise<void> {
+  const checkTail = !checkedLogPaths.has(logFile)
+  if (checkTail) checkedLogPaths.add(logFile)
+  let stats: fs.Stats
+  try {
+    stats = await fs.promises.stat(logFile)
   } catch {
     return
   }
+  const damaged = checkTail && stats.isFile() && (await hasNulTail(logFile))
+  if (!damaged && stats.size < MAX_FILE_SIZE) return
+  // Never truncate a damaged file: another process may have appended to it.
   try {
-    await fs.promises.unlink(`${LOG_FILE}.${MAX_GENERATIONS}`)
+    await fs.promises.unlink(`${logFile}.${MAX_GENERATIONS}`)
   } catch {
     // The oldest generation might not exist.
   }
   for (let i = MAX_GENERATIONS; i >= 1; i--) {
     try {
       await fs.promises.rename(
-        i === 1 ? LOG_FILE : `${LOG_FILE}.${i - 1}`,
-        `${LOG_FILE}.${i}`,
+        i === 1 ? logFile : `${logFile}.${i - 1}`,
+        `${logFile}.${i}`,
       )
     } catch {
       // Rotation is best-effort and must not prevent the append.
@@ -338,7 +368,7 @@ async function writeBatch(
   dropSnapshot: number,
 ): Promise<void> {
   try {
-    await rotateLogFile()
+    await rotateLogFile(LOG_FILE)
     await fs.promises.appendFile(LOG_FILE, formatBatch(batch, dropSnapshot))
     droppedLines -= dropSnapshot
     retryDelayMs = 0

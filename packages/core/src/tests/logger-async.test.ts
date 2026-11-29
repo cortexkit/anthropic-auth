@@ -53,6 +53,14 @@ test('exit flushes pending lines synchronously when idle', async () => {
   expect(await readFile(logPath, 'utf8')).toContain(' row-0 ')
 })
 
+test('the synchronous exit flush does not rotate a NUL tail', async () => {
+  const logPath = await run('exitDamaged')
+  expect(await Bun.file(`${logPath}.1`).exists()).toBeFalse()
+  const data = await readFile(logPath, 'utf8')
+  expect(data).toContain(`${'\0'.repeat(4096)}[`)
+  expect(data).toContain(' row-2 ')
+})
+
 test('exit does not append when a write is in flight or the sink is in backoff', async () => {
   expect(await Bun.file(await run('exitBusy')).exists()).toBeFalse()
   expect(await Bun.file(await run('exitBackoff')).exists()).toBeFalse()
@@ -68,4 +76,24 @@ test('drain times out even without a signal when an append stalls', async () => 
 
 test('rotation at 5 MiB and the next append both wait for the previous append', async () => {
   await run('rotation')
+})
+
+test('the first async append rotates a NUL tail into the next generation', async () => {
+  await run('damagedTail')
+})
+
+test('the first async append does not rotate a clean log', async () => {
+  await run('cleanTail')
+})
+
+test('the logger checks the tail only once across two async appends', async () => {
+  await run('tailCheckedOnce')
+})
+
+test('a failed tail read still allows the append', async () => {
+  await run('tailReadFailed')
+})
+
+test('a short tail read still allows the append without rotation', async () => {
+  await run('tailReadShort')
 })

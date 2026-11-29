@@ -7,6 +7,8 @@ const { drainLogger, getLogFilePath, logger } = await import('../../logger.ts')
 const logPath = getLogFilePath()
 const realAppend = fs.appendFile
 const realSetTimeout = globalThis.setTimeout
+const seededRows = 'old row-0 \nold row-1 \n'
+const damagedLog = seededRows + '\0'.repeat(4096)
 
 function write(i: number, suffix = '') {
   logger.info('test', `row-${i}${suffix} `)
@@ -29,6 +31,42 @@ function assertNotice(data: string, drops: number) {
     `logger: dropped ${drops} lines while log writes were slow or failing`,
   )
   assert.equal(data.match(/^logger: dropped /gm)?.length, 1)
+}
+
+function observeTailReads(fault?: 'failed' | 'short') {
+  const open = fs.open
+  let reads = 0
+  fs.open = async (...args) => {
+    const file = await open(...args)
+    file.read = new Proxy(file.read, {
+      async apply(read, receiver, args) {
+        reads++
+        if (fault === 'failed') throw new Error('injected tail read failure')
+        const result = await Reflect.apply(read, receiver, args)
+        return fault === 'short'
+          ? { ...result, bytesRead: result.bytesRead - 1 }
+          : result
+      },
+    })
+    return file
+  }
+  return () => reads
+}
+
+async function assertAppendWithoutRotation(seed: string, lastRow = 2) {
+  assert.ok(!existsSync(`${logPath}.1`))
+  const data = await fs.readFile(logPath, 'utf8')
+  assert.ok(data.startsWith(seed))
+  assertRows(data, 0, lastRow + 1)
+}
+
+async function unreadableTail(fault: 'failed' | 'short') {
+  await fs.writeFile(logPath, damagedLog)
+  const reads = observeTailReads(fault)
+  write(2)
+  assert.equal(await drainLogger(), true)
+  await assertAppendWithoutRotation(damagedLog)
+  assert.equal(reads(), 1)
 }
 
 function controlAppends() {
@@ -194,6 +232,11 @@ const scenarios = {
     write(0)
   },
 
+  async exitDamaged() {
+    await fs.writeFile(logPath, damagedLog)
+    write(2)
+  },
+
   async exitBusy() {
     const {
       attempts: [first],
@@ -264,7 +307,8 @@ const scenarios = {
   async rotation() {
     const maxFileSize = 5 * 1024 * 1024
     await fs.writeFile(logPath, '')
-    await fs.truncate(logPath, maxFileSize - 1)
+    await fs.truncate(logPath, maxFileSize - 2)
+    await realAppend(logPath, '\n')
     await fs.writeFile(`${logPath}.1`, 'older')
     await fs.writeFile(`${logPath}.2`, 'oldest')
     await fs.writeFile(`${logPath}.3`, 'expire me')
@@ -299,6 +343,43 @@ const scenarios = {
     second.release.resolve()
     assert.equal(await drainLogger(), true)
     assertRows(await fs.readFile(logPath, 'utf8'), 50, 100)
+  },
+
+  async damagedTail() {
+    await fs.writeFile(logPath, damagedLog)
+    write(2)
+    assert.equal(await drainLogger(), true)
+    const data = await fs.readFile(logPath, 'utf8')
+    assert.ok(!data.includes('\0'), 'new records must start in a clean file')
+    assertRows(data, 2, 3)
+    assert.equal(await fs.readFile(`${logPath}.1`, 'utf8'), damagedLog)
+  },
+
+  async cleanTail() {
+    await fs.writeFile(logPath, seededRows)
+    write(2)
+    assert.equal(await drainLogger(), true)
+    await assertAppendWithoutRotation(seededRows)
+  },
+
+  async tailCheckedOnce() {
+    await fs.writeFile(logPath, seededRows)
+    const reads = observeTailReads()
+    write(2)
+    assert.equal(await drainLogger(), true)
+    assert.equal(reads(), 1)
+    write(3)
+    assert.equal(await drainLogger(), true)
+    assert.equal(reads(), 1, 'a second append must not read the tail again')
+    await assertAppendWithoutRotation(seededRows, 3)
+  },
+
+  async tailReadFailed() {
+    await unreadableTail('failed')
+  },
+
+  async tailReadShort() {
+    await unreadableTail('short')
   },
 }
 
