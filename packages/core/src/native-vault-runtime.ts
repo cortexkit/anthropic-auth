@@ -382,6 +382,7 @@ export async function publishNativeVaultRuntimeSeed(
 }
 
 const NATIVE_VAULT_CONNECT_TIMEOUT_MS = 2_000
+export const NATIVE_VAULT_REQUEST_DEADLINE_MS = 2_000
 const ROSTER_SHUTDOWN_GRACE_MS = 1_000
 
 /**
@@ -839,8 +840,9 @@ export function createNativeVaultRuntime(
         ),
       )
       if (shutdown.signal.aborted || !allowed.some(Boolean)) return
-      const roster = await runtime.refresh(shutdown.signal)
+      const roster = await refreshDiscovery('poll')
       if (shutdown.signal.aborted) return store.close()
+      if (roster === null) return
       // Watch while vault custody is active; a refresh outside it (the host
       // left the vault) returns no roster, and the watch is closed.
       if (roster) openRosterWatch()
@@ -939,6 +941,60 @@ export function createNativeVaultRuntime(
       })
     const attempt = { foreground, work }
     return attempt
+  }
+
+  async function refreshDiscovery(
+    caller: 'cold' | 'ready' | 'authorize' | 'explicit' | 'poll',
+    signal?: AbortSignal,
+  ) {
+    const combined = signalFor(signal)
+    if (!(await waitFor(active(), combined))) return undefined
+    const foreground = caller !== 'explicit' && caller !== 'poll'
+    for (;;) {
+      await waitFor(observeEnrollment(combined), combined)
+      check(combined)
+      let attempt = refreshing
+      const coolingDown = foregroundRetryAt > clock()
+      // A skipped tick must leave the current watch and observers alone.
+      if (!attempt && caller === 'poll' && coolingDown) return null
+      if (
+        !attempt &&
+        (caller === 'cold' || caller === 'authorize' || coolingDown)
+      ) {
+        const wake = foregroundWake.signal
+        const roster = await waitFor(readVaultRoster(paths.roster), combined)
+        check(combined)
+        // A discovery that started during the read may already have written
+        // the roster, but it still needs to publish the primary pin.
+        attempt = refreshing
+        if (!attempt) {
+          retainRoster(roster)
+          if (roster?.view) return roster
+          // In-process publication wakes us immediately. Re-read occasionally
+          // for a peer process's publication or an enrollment replacement.
+          const ms = Math.min(100, foregroundRetryAt - clock())
+          if (ms > 0) {
+            await sleep(ms, undefined, {
+              signal: AbortSignal.any([wake, combined]),
+            }).catch(() => check(combined))
+            continue
+          }
+        }
+      }
+      // Abort only this caller's wait; shared discovery may still be needed by
+      // another request or the background watcher.
+      if (!attempt) {
+        attempt = startDiscovery(foreground)
+        refreshing = attempt
+      }
+      if (foreground) attempt.foreground = true
+      try {
+        return await waitFor(attempt.work, combined)
+      } catch (error) {
+        if (caller !== 'cold' || combined.aborted || !foregroundDelay)
+          throw error
+      }
+    }
   }
 
   function signalFor(signal?: AbortSignal) {
@@ -1114,48 +1170,23 @@ export function createNativeVaultRuntime(
       return roster
     },
     async refresh(signal, admission) {
-      const combined = signalFor(signal)
-      if (!(await waitFor(active(), combined))) return undefined
-      for (;;) {
-        if (admission) await waitFor(observeEnrollment(combined), combined)
-        check(combined)
-        if (
-          admission === 'cold' ||
-          (admission && foregroundRetryAt > clock())
-        ) {
-          const wake = foregroundWake.signal
-          const roster = await waitFor(readVaultRoster(paths.roster), combined)
-          retainRoster(roster)
-          if (roster?.view) return roster
-          // In-process publication wakes us immediately. Re-read occasionally
-          // for a peer process's publication or an enrollment replacement.
-          const ms = Math.min(100, foregroundRetryAt - clock())
-          if (ms > 0) {
-            await sleep(ms, undefined, {
-              signal: AbortSignal.any([wake, combined]),
-            }).catch(() => check(combined))
-            continue
-          }
-        }
-        // Abort only this caller's wait; the shared discovery may still be
-        // needed by another request or the background watcher.
-        refreshing ??= startDiscovery(Boolean(admission))
-        const attempt = refreshing
-        if (admission) attempt.foreground = true
-        try {
-          return await waitFor(attempt.work, combined)
-        } catch (error) {
-          if (admission !== 'cold' || combined.aborted || !foregroundDelay)
-            throw error
-        }
-      }
+      return (
+        (await refreshDiscovery(admission ?? 'explicit', signal)) ?? undefined
+      )
     },
     async authorize(logicalId, signal) {
       const combined = signalFor(signal)
       await requireActive(combined)
       const roster =
         (await readVaultRoster(paths.roster)) ??
-        (await runtime.refresh(combined))
+        (await refreshDiscovery(
+          'authorize',
+          AbortSignal.any([
+            combined,
+            AbortSignal.timeout(NATIVE_VAULT_REQUEST_DEADLINE_MS),
+          ]),
+        )) ??
+        undefined
       retainRoster(roster)
       const row = await rowFor(roster, logicalId)
       if (row?.credentialType !== 'oauth' || !row.accountIdentity)

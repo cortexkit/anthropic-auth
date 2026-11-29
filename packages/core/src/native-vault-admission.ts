@@ -1,6 +1,7 @@
 import type { NativeAccountRuntime } from './native-account-runtime.ts'
 import type { NativeAccountSnapshot } from './native-account-view.ts'
 import { nativeAccountCanServe } from './native-account-view.ts'
+import { NATIVE_VAULT_REQUEST_DEADLINE_MS } from './native-vault-runtime.ts'
 
 export const NATIVE_VAULT_NO_ACCOUNT_MESSAGE =
   'No vault account can serve this request. Open /claude to see which account needs signing in again.'
@@ -61,7 +62,10 @@ async function refreshForRequest(
   signal?: AbortSignal,
 ): Promise<NativeAccountSnapshot> {
   const deadline = new AbortController()
-  const timer = setTimeout(() => deadline.abort(), 2000)
+  const timer = setTimeout(
+    () => deadline.abort(),
+    NATIVE_VAULT_REQUEST_DEADLINE_MS,
+  )
   const combined = signal
     ? AbortSignal.any([deadline.signal, signal])
     : deadline.signal
