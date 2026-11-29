@@ -1371,6 +1371,81 @@ test('authorization recovers an interrupted replacement epoch without reusing ol
   expect((await f.runtime.read()).accounts[0]?.prime?.count).toBe(1)
 })
 
+test('two authorizations that see the stale epoch publish only one repair', async () => {
+  const firstRename = gate()
+  const bothRepairs = gate()
+  let observeRepairs = false
+  let repairs = 0
+  const f = await fixture({
+    onLockEvent(event) {
+      if (
+        observeRepairs &&
+        event.type === 'acquiring' &&
+        event.name === 'pool-config'
+      ) {
+        if (++repairs === 2) bothRepairs.open()
+      }
+    },
+  })
+  const previous = await localSubject(f)
+  await f.store.replace(
+    'imported-main',
+    {
+      type: 'oauth',
+      access: 'sk-ant-oat01-synthetic-replaced-access',
+      refresh: 'synthetic-replaced-refresh',
+      expires: now + 4_000_000,
+    },
+    { identity: uuid },
+  )
+
+  const rename = filesystem.rename
+  let renames = 0
+  const writer = spyOn(filesystem, 'rename').mockImplementation(
+    async (from, to) => {
+      if (to !== f.paths.runtime) return rename(from, to)
+      if (renames === 0) {
+        // Both callers must decide to repair before the new epoch reaches disk.
+        firstRename.open()
+        await bothRepairs.wait
+      }
+      await rename(from, to)
+      renames++
+    },
+  )
+  deferCleanup(() => writer.mockRestore())
+  // Block serving after the repair so validation writes cannot affect the count.
+  const authorize = () =>
+    f.runtime.authorizeLocal('main', {
+      policy: () => ({ status: 'blocked', reason: 'quota-ineligible' }),
+    })
+  observeRepairs = true
+  const first = authorize()
+  trackDetached(first)
+  await Promise.race([firstRename.wait, first])
+  const second = authorize()
+  trackDetached(second)
+  const refused = {
+    status: 'refused',
+    reason: 'quota-ineligible',
+    persisted: false,
+  } as const
+  expect(await Promise.all([first, second])).toEqual([refused, refused])
+  expect(repairs).toBe(2)
+  expect(renames).toBe(1)
+  writer.mockRestore()
+
+  const next = await f.runtime.authorizeLocal('main')
+  expect(next).toMatchObject({
+    status: 'usable',
+    binding: {
+      credentialEpoch: previous.binding.credentialEpoch + 1,
+      identity: uuid,
+    },
+  })
+  expect(f.counts).toEqual({ lookups: 2, refresh: 0 })
+})
+
 test('private relay access and mutation require current native authority', async () => {
   const f = await fixture()
   await f.runtime.updateRelay({

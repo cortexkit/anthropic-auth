@@ -3,8 +3,16 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildClaudeQuotaSummary } from '@cortexkit/anthropic-auth-core'
+import {
+  buildClaudeQuotaSummary,
+  createNativeUi,
+  type MenuSection,
+  type NativeAccountRuntime,
+  type NativeAccountSnapshot,
+} from '@cortexkit/anthropic-auth-core'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
+import { createNativeMenuCapabilities } from '../v2/menu'
+import type { NativeSource } from '../v2/source'
 import { fiveAccountSidebarState } from './fixtures/sidebar-five-accounts'
 
 const lifetimes = createTestLifetimeSuite()
@@ -111,6 +119,7 @@ async function runStatus(options: {
   wanted: string[]
   sidebar?: unknown
   theme?: typeof DARK_THEME
+  quotaSection?: MenuSection
 }): Promise<Run> {
   const fixture = await mkdtemp(join(tmpdir(), 'anthropic-oc2-menu-status-'))
   lifetimes.deferCleanup(() => rm(fixture, { recursive: true, force: true }))
@@ -137,7 +146,7 @@ async function runStatus(options: {
           },
         ],
       },
-      {
+      options.quotaSection ?? {
         id: 'Quota',
         slot: 'quota',
         title: 'Quota',
@@ -432,6 +441,110 @@ for (const width of DIALOG_WIDTHS) {
     SUBPROCESS_TIMEOUT_MS,
   )
 }
+
+test(
+  'OpenCode 2 Quota displays refresh errors and settings diagnostics with quota blocks or the text fallback',
+  async () => {
+    const sidebar = fiveAccountSidebarState()
+    const mainError = 'Quota endpoint unavailable'
+    const workError = 'Quota check was rate limited'
+    const diagnostics = [
+      'Invalid setting: prime_enabled',
+      'Ignored model key: claude_cache_enabled.not-a-row',
+      'Duplicate setting: dump_enabled',
+    ]
+    const snapshot: NativeAccountSnapshot = {
+      mode: 'local',
+      settings: {},
+      policyStorage: { version: 1, accounts: [] },
+      accounts: [
+        { id: 'main', quota: sidebar.main.quota, error: mainError },
+        ...sidebar.fallbacks.map(({ id, quota }) => ({
+          id,
+          quota,
+          error: id === 'work' ? workError : undefined,
+        })),
+      ].map(({ id, quota, error }) => ({
+        id,
+        type: 'oauth',
+        source: 'local',
+        enabled: true,
+        quota: quota as NativeAccountSnapshot['accounts'][number]['quota'],
+        ...(error && {
+          lastQuotaRefreshError: { message: error, checkedAt: Date.now() },
+        }),
+      })),
+    }
+    const capabilities = createNativeMenuCapabilities({
+      runtime: {
+        read: async () => snapshot,
+        getSettingsStatus: () => ({
+          file: {
+            file: '/synthetic/settings.jsonc',
+            state: 'ready',
+            invalidKeys: ['prime_enabled'],
+            ignoredModelKeys: [
+              { setting: 'claude_cache_enabled', model: 'not-a-row' },
+            ],
+            duplicateKeys: ['dump_enabled'],
+          },
+          values: { prime_enabled: false },
+          modelOverrides: {},
+        }),
+      } as unknown as NativeAccountRuntime,
+      source: {} as NativeSource,
+      start: async () => {},
+    })
+    let quotaSection: MenuSection | undefined
+    try {
+      const command = createNativeUi({
+        host: 'opencode',
+        dispatch: capabilities.dispatch,
+        readMode: async () => 'local',
+        disconnectVault: async () => {
+          throw new Error('Unexpected disconnect')
+        },
+        interactive: true,
+        readStatus: capabilities.readMenuStatus,
+      })
+      const { menu } = await command.open({ sessionId: 'ses_oc2', notify() {} })
+      quotaSection = menu.sections.find((section) => section.slot === 'quota')
+    } finally {
+      capabilities.close()
+    }
+    if (!quotaSection) throw new Error('Missing Quota section')
+
+    const fallback = await runStatus({
+      section: 'Quota',
+      width: 88,
+      wanted: ['Claude Quotas', 'Press Esc to close.'],
+      quotaSection,
+    })
+    expect(fallback.sidebarCalls).toBe(1)
+    expect(fallback.frame).toContain('work (fallback)')
+    expect(fallback.frame).toContain('Settings (no model):')
+    for (const notice of [mainError, workError, ...diagnostics])
+      expect(fallback.frame.split(notice)).toHaveLength(2)
+
+    const rich = await runStatus({
+      section: 'Quota',
+      width: 88,
+      wanted: ['backup', '% left', 'Press Esc to close.'],
+      quotaSection,
+      sidebar,
+    })
+    expect(rich.sidebarCalls).toBe(1)
+    expect(rich.frame).not.toContain('Claude Quotas')
+    expect(rich.frame).not.toContain('Settings (no model):')
+    for (const notice of [
+      `main: ${mainError}`,
+      `work: ${workError}`,
+      ...diagnostics,
+    ])
+      expect(rich.frame.split(notice)).toHaveLength(2)
+  },
+  SUBPROCESS_TIMEOUT_MS,
+)
 
 test(
   'OpenCode 2 status view takes its colors from a light host theme',

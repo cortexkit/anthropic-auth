@@ -41,6 +41,7 @@ export type ShowMenuStatus = (
   view: {
     readonly title: string
     readonly lines: readonly string[]
+    readonly notices?: readonly string[]
     readonly readQuota?: (signal: AbortSignal) => Promise<SidebarState>
   },
   signal: AbortSignal,
@@ -236,7 +237,10 @@ export async function setupAnthropicTui(
       message: `${SIGN_IN_FALLBACK_INSTRUCTIONS}\n\n${url}\n`,
     })
   }
-  async function showStatus(sessionId: string, section: MenuSection) {
+  async function showStatus(
+    sessionId: string,
+    section: MenuSection & { readonly notices?: unknown },
+  ) {
     const title = `${section.title} status`
     if (options.showStatus) {
       try {
@@ -246,6 +250,9 @@ export async function setupAnthropicTui(
             title,
             lines: section.lines,
             ...(section.slot === 'quota' && {
+              notices: Array.isArray(section.notices)
+                ? section.notices.filter((line) => typeof line === 'string')
+                : [],
               readQuota: (signal: AbortSignal) =>
                 rpc.sidebar({ sessionId }, { signal, location: ctx.location }),
             }),

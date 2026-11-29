@@ -731,7 +731,7 @@ export async function setupAnthropicAuth(
     const ui: NativeUiOptions = {
       host: 'opencode',
       dispatch: capabilities.dispatch,
-      readStatus: (command) => capabilities.readStatus(command),
+      readStatus: capabilities.readMenuStatus,
       readAccounts: async () => {
         await runtime.prepareSettingsAction?.()
         return runtime.read()
