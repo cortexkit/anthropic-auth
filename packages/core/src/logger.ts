@@ -57,35 +57,49 @@ export function getLogFilePath(): string {
 const MAX_FILE_SIZE = 5 * 1024 * 1024 // 5 MB
 const MAX_GENERATIONS = 3
 
-function rotateLogFile(): void {
+async function rotateLogFile(): Promise<void> {
   try {
-    if (!fs.existsSync(LOG_FILE)) return
-    const stat = fs.statSync(LOG_FILE)
-    if (stat.size < MAX_FILE_SIZE) return
+    if ((await fs.promises.stat(LOG_FILE)).size < MAX_FILE_SIZE) return
   } catch {
     return
   }
   try {
-    for (let i = MAX_GENERATIONS; i >= 1; i--) {
-      const oldPath = i === 1 ? LOG_FILE : `${LOG_FILE}.${i - 1}`
-      const newPath = `${LOG_FILE}.${i}`
-      try {
-        if (i === MAX_GENERATIONS) {
-          try {
-            fs.unlinkSync(newPath)
-          } catch {
-            // .3 might not exist
-          }
-        }
-        if (fs.existsSync(oldPath)) {
-          fs.renameSync(oldPath, newPath)
-        }
-      } catch {
-        // Rotation best-effort — never throw
-      }
-    }
+    await fs.promises.unlink(`${LOG_FILE}.${MAX_GENERATIONS}`)
   } catch {
-    // Rotation must never throw
+    // The oldest generation might not exist.
+  }
+  for (let i = MAX_GENERATIONS; i >= 1; i--) {
+    try {
+      await fs.promises.rename(
+        i === 1 ? LOG_FILE : `${LOG_FILE}.${i - 1}`,
+        `${LOG_FILE}.${i}`,
+      )
+    } catch {
+      // Rotation is best-effort and must not prevent the append.
+    }
+  }
+}
+
+function rotateLogFileSync(): void {
+  try {
+    if (fs.statSync(LOG_FILE).size < MAX_FILE_SIZE) return
+  } catch {
+    return
+  }
+  try {
+    fs.unlinkSync(`${LOG_FILE}.${MAX_GENERATIONS}`)
+  } catch {
+    // The oldest generation might not exist.
+  }
+  for (let i = MAX_GENERATIONS; i >= 1; i--) {
+    try {
+      fs.renameSync(
+        i === 1 ? LOG_FILE : `${LOG_FILE}.${i - 1}`,
+        `${LOG_FILE}.${i}`,
+      )
+    } catch {
+      // Rotation is best-effort and must not prevent the append.
+    }
   }
 }
 
@@ -215,9 +229,9 @@ function emit(
     const bytes = Buffer.byteLength(line, 'utf8')
     buffer.push({ line, bytes })
     bufferedBytes += bytes
-    if (retryDelayMs) {
-      trimFailedBuffer()
-    } else if (buffer.length >= BUFFER_SIZE_LIMIT) {
+    trimBuffer()
+    if (retryDelayMs && !inFlight) return
+    if (buffer.length >= BUFFER_SIZE_LIMIT) {
       flush()
     } else {
       scheduleFlush()
@@ -250,22 +264,30 @@ export const logger = {
 const isTestEnv = process.env.NODE_ENV === 'test'
 const FLUSH_INTERVAL_MS = 500
 const BUFFER_SIZE_LIMIT = 50
-const FAILED_BUFFER_LINE_LIMIT = 1000
-const FAILED_BUFFER_BYTE_LIMIT = 1024 * 1024
+const PENDING_LINE_LIMIT = 1000
+const PENDING_BYTE_LIMIT = 1024 * 1024
 const MAX_FLUSH_RETRY_MS = 30_000
+const DRAIN_TIMEOUT_MS = 1000
 
-let buffer: { line: string; bytes: number }[] = []
+type LogEntry = { line: string; bytes: number }
+
+// At most two bounded batches are retained: the immutable in-flight batch
+// and the pending queue, which evicts its oldest entries as needed.
+let buffer: LogEntry[] = []
 let bufferedBytes = 0
 let droppedLines = 0
 let retryDelayMs = 0
+let inFlight = false
+let flushRequested = false
 let flushTimer: ReturnType<typeof setTimeout> | null = null
+const drainWaiters = new Set<() => void>()
 
-function trimFailedBuffer(): void {
+function trimBuffer(): void {
   let count = 0
   for (const entry of buffer) {
     if (
-      buffer.length - count <= FAILED_BUFFER_LINE_LIMIT &&
-      bufferedBytes <= FAILED_BUFFER_BYTE_LIMIT
+      buffer.length - count <= PENDING_LINE_LIMIT &&
+      bufferedBytes <= PENDING_BYTE_LIMIT
     )
       break
     bufferedBytes -= entry.bytes
@@ -277,44 +299,109 @@ function trimFailedBuffer(): void {
   }
 }
 
-function flush(): void {
+function cancelFlushTimer(): void {
   if (flushTimer) {
     clearTimeout(flushTimer)
     flushTimer = null
   }
-  if (buffer.length === 0 && droppedLines === 0) return
+}
+
+function hasPending(): boolean {
+  return buffer.length > 0 || droppedLines > 0
+}
+
+function formatBatch(batch: readonly LogEntry[], drops: number): string {
+  const notice = drops
+    ? `logger: dropped ${drops} lines while log writes were slow or failing\n`
+    : ''
+  return notice + batch.map((entry) => entry.line).join('')
+}
+
+function flush(): void {
+  cancelFlushTimer()
+  if (inFlight) {
+    flushRequested = true
+    return
+  }
+  if (!hasPending()) return
+  const batch = buffer
+  const bytes = bufferedBytes
+  buffer = []
+  bufferedBytes = 0
+  inFlight = true
+  void writeBatch(batch, bytes, droppedLines)
+}
+
+async function writeBatch(
+  batch: readonly LogEntry[],
+  bytes: number,
+  dropSnapshot: number,
+): Promise<void> {
   try {
-    const notice = droppedLines
-      ? `logger: dropped ${droppedLines} lines after write failures\n`
-      : ''
-    rotateLogFile()
-    fs.appendFileSync(
-      LOG_FILE,
-      notice + buffer.map((entry) => entry.line).join(''),
-    )
-    buffer = []
-    bufferedBytes = 0
-    droppedLines = 0
+    await rotateLogFile()
+    await fs.promises.appendFile(LOG_FILE, formatBatch(batch, dropSnapshot))
+    droppedLines -= dropSnapshot
     retryDelayMs = 0
   } catch {
-    // Keep the failed batch ahead of later records until the next timed write.
-    trimFailedBuffer()
+    // Restore the failed batch ahead of newer lines before evicting the oldest.
+    buffer = [...batch, ...buffer]
+    bufferedBytes += bytes
+    trimBuffer()
     retryDelayMs = Math.min(
       retryDelayMs ? retryDelayMs * 2 : FLUSH_INTERVAL_MS,
       MAX_FLUSH_RETRY_MS,
     )
-    scheduleFlush()
   }
+  inFlight = false
+  const requested = flushRequested
+  flushRequested = false
+  if (retryDelayMs) {
+    cancelFlushTimer()
+    scheduleFlush(retryDelayMs)
+  } else if (requested) {
+    flush()
+  }
+  for (const advance of drainWaiters) advance()
 }
 
-function scheduleFlush(): void {
+function scheduleFlush(retryDelay = 0): void {
   if (flushTimer) return
   flushTimer = setTimeout(() => {
     flushTimer = null
     flush()
-  }, retryDelayMs || FLUSH_INTERVAL_MS)
+  }, retryDelay || FLUSH_INTERVAL_MS)
   // A permanently unwritable log must not keep the host process alive.
-  if (retryDelayMs) flushTimer.unref?.()
+  if (retryDelay) flushTimer.unref?.()
+}
+
+/** Flush queued records without waiting through retry backoff or a stalled sink. */
+export function drainLogger(options?: {
+  signal?: AbortSignal
+}): Promise<boolean> {
+  const signal = options?.signal
+  if (signal?.aborted || (retryDelayMs && !inFlight))
+    return Promise.resolve(false)
+  if (!inFlight && !hasPending()) return Promise.resolve(true)
+
+  return new Promise((resolve) => {
+    const finish = (written: boolean) => {
+      clearTimeout(deadline)
+      signal?.removeEventListener('abort', abort)
+      drainWaiters.delete(advance)
+      resolve(written)
+    }
+    const abort = () => finish(false)
+    const advance = () => {
+      if (inFlight) return
+      if (retryDelayMs) finish(false)
+      else if (hasPending()) flush()
+      else finish(true)
+    }
+    const deadline = setTimeout(abort, DRAIN_TIMEOUT_MS)
+    signal?.addEventListener('abort', abort, { once: true })
+    drainWaiters.add(advance)
+    advance()
+  })
 }
 
 // -- Back-compat shims ----------------------------------------------------
@@ -371,6 +458,16 @@ export function relayLog(message: string, data?: unknown): void {
 
 if (!isTestEnv) {
   process.on('exit', () => {
-    if (!retryDelayMs) flush()
+    if (inFlight || retryDelayMs || !hasPending()) return
+    cancelFlushTimer()
+    try {
+      rotateLogFileSync()
+      fs.appendFileSync(LOG_FILE, formatBatch(buffer, droppedLines))
+      buffer = []
+      bufferedBytes = 0
+      droppedLines = 0
+    } catch {
+      // Exit cannot retry a failed append.
+    }
   })
 }

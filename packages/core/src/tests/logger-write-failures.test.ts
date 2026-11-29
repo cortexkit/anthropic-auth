@@ -17,11 +17,12 @@ async function recoverAfterDirectoryFailure(script: string) {
       '-e',
       `
         import { existsSync, mkdirSync, rmdirSync } from 'node:fs';
-        import { getLogFilePath, logger } from ${JSON.stringify(loggerUrl)};
+        import { drainLogger, getLogFilePath, logger } from ${JSON.stringify(loggerUrl)};
         const logPath = getLogFilePath();
         const write = (i, suffix = '') => logger.info('test', 'row-' + i + suffix);
         mkdirSync(logPath);
         for (let i = 0; i < 50; i++) write(i);
+        if (await drainLogger()) throw new Error('append should fail while the log path is a directory');
         ${script}
         await Bun.sleep(600);
       `,
@@ -56,7 +57,9 @@ test('logger reports lines evicted by the line and UTF-8 byte bounds', async () 
     for (let i = 50; i < 1005; i++) write(i);
     rmdirSync(logPath);
   `)
-  expect(lines[0]).toBe('logger: dropped 5 lines after write failures')
+  expect(lines[0]).toBe(
+    'logger: dropped 5 lines while log writes were slow or failing',
+  )
   expect(lines.slice(1).map((line) => / row-(\d+) /.exec(line)?.[1])).toEqual(
     Array.from({ length: 1000 }, (_, i) => String(i + 5)),
   )
@@ -66,7 +69,9 @@ test('logger reports lines evicted by the line and UTF-8 byte bounds', async () 
     for (let i = 50; i < 53; i++) write(i, suffix);
     rmdirSync(logPath);
   `)
-  expect(largeLines[0]).toBe('logger: dropped 51 lines after write failures')
+  expect(largeLines[0]).toBe(
+    'logger: dropped 51 lines while log writes were slow or failing',
+  )
   expect(
     largeLines.slice(1).map((line) => / row-(\d+)/.exec(line)?.[1]),
   ).toEqual(['51', '52'])
