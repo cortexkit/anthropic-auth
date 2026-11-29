@@ -230,9 +230,12 @@ export function createRoutingRelay(
         capacityWait !== 'wait' && capacityWait.stopWithinBudget === true
       const hasAskWindow = (time: number) =>
         waitUntil === undefined || time + ROUTING_ASK_WINDOW_MS <= waitUntil
-      const capacityRefusal = (resetsAtMs: number, now: number) =>
+      const capacityRefusal = (resetsAtMs: number | undefined, now: number) =>
         new RoutingRefusalError(
-          { code: 'concurrency_full', resetsAtMs },
+          {
+            code: 'concurrency_full',
+            ...(resetsAtMs === undefined ? {} : { resetsAtMs }),
+          },
           now,
           stopWithinBudget,
         )
@@ -266,24 +269,30 @@ export function createRoutingRelay(
             !onCapacityWait &&
             clock === routingWaitClock
               ? undefined
-              : async (ms) => {
+              : async (
+                  ms,
+                  _signal,
+                  details?: { reason: 'capacity' | 'no_answer' },
+                ) => {
                   signal?.throwIfAborted()
                   const now = clock.now()
-                  // The sleep callback receives only a delay, so compute the reset time here to carry it in the refusal.
-                  const resetsAtMs = now + ms
-                  lastCapacityReset = resetsAtMs
+                  const sleepUntil = now + ms
+                  // Common-auth 0.59 passes no reason and waits only for capacity.
+                  const reason = details?.reason
+                  if (reason === undefined || reason === 'capacity')
+                    lastCapacityReset = sleepUntil
                   if (
                     (waitUntil !== undefined &&
-                      (now >= waitUntil || resetsAtMs > waitUntil)) ||
-                    (stopWithinBudget && !hasAskWindow(resetsAtMs))
+                      (now >= waitUntil || sleepUntil > waitUntil)) ||
+                    (stopWithinBudget && !hasAskWindow(sleepUntil))
                   )
-                    throw capacityRefusal(resetsAtMs, now)
+                    throw capacityRefusal(lastCapacityReset, now)
                   clearWait ??= onCapacityWait?.()
                   await clock.sleep(ms, signal)
                   signal?.throwIfAborted()
                   const wokeAt = clock.now()
                   if (stopWithinBudget && !hasAskWindow(wokeAt))
-                    throw capacityRefusal(resetsAtMs, wokeAt)
+                    throw capacityRefusal(lastCapacityReset, wokeAt)
                 },
         },
       ).finally(() => clearWait?.())
