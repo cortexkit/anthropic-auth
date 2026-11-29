@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type { ClaustrumClientOptions } from '@cortexkit/claustrum-client'
 import {
   acceptAccount,
@@ -378,6 +379,7 @@ export async function publishNativeVaultRuntimeSeed(
 
 const NATIVE_VAULT_CONNECT_TIMEOUT_MS = 2_000
 const ROSTER_SHUTDOWN_GRACE_MS = 1_000
+const RECEIPT_RECENCY_WINDOW_MS = 1_000
 
 /**
  * The vault list timer's period. Without an open vault watch it is the
@@ -1179,22 +1181,35 @@ export function createNativeVaultRuntime(
     },
     publish(receipt, rawPatch, signal) {
       const patch = captureNativeMetadataPatch(rawPatch)
+      const recency = recencyOnly(patch)
+      const change = (old: NativeRuntimeEntry) => {
+        if (
+          patch.quota &&
+          patch.quota.source !== 'headers' &&
+          old.quota &&
+          quotaSnapshotCheckedAt(fromNativeQuotaMap(old.quota)) >
+            quotaSnapshotCheckedAt(patch.quota)
+        )
+          throw new NativeRuntimeError('runtime-conflict')
+        return applyNativeMetadataPatch(old, patch)
+      }
       const write = (publicationSignal: AbortSignal) =>
         mutateReceipt(
           receipt,
-          (old) => {
-            if (
-              patch.quota &&
-              patch.quota.source !== 'headers' &&
-              old.quota &&
-              quotaSnapshotCheckedAt(fromNativeQuotaMap(old.quota)) >
-                quotaSnapshotCheckedAt(patch.quota)
-            )
-              throw new NativeRuntimeError('runtime-conflict')
-            return applyNativeMetadataPatch(old, patch)
-          },
-          recencyOnly(patch) ? 'skip' : 'refuse',
+          change,
+          recency ? 'skip' : 'refuse',
           publicationSignal,
+          (old) => {
+            const next = change(old)
+            if (
+              recency &&
+              old.lastUsed !== undefined &&
+              next.lastUsed !== undefined &&
+              next.lastUsed - old.lastUsed < RECEIPT_RECENCY_WINDOW_MS
+            )
+              next.lastUsed = old.lastUsed
+            return isDeepStrictEqual(old, next)
+          },
         )
       return signal ? write(signal) : quotaObservations.trackPublication(write)
     },
@@ -1573,12 +1588,14 @@ export function createNativeVaultRuntime(
    * version of the receipt's credential while the write is staged: 'refuse'
    * fails the write, 'skip' resolves false without writing. Account, custody
    * and lease checks refuse the write in both cases.
+   * `canSkip` must not change the frozen entry or produce side effects.
    */
   async function mutateReceipt(
     receipt: NativeCustodyReceipt,
     change: (old: NativeRuntimeEntry) => NativeRuntimeEntry,
     onSuperseded: 'refuse' | 'skip' = 'refuse',
     signal?: AbortSignal,
+    canSkip?: (old: NativeRuntimeEntry) => boolean,
   ): Promise<boolean> {
     const route = requireIssued(receipt)
     await requireActive()
@@ -1601,8 +1618,64 @@ export function createNativeVaultRuntime(
     )
       return false
     const accountIdentity = row.accountIdentity
+    const isUnchanged = canSkip
+      ? (current: NativeRuntimeState) => {
+          const old = current.accounts[route.routeId]
+          const binding = old?.binding
+          return (
+            old !== undefined &&
+            binding?.kind === 'custody' &&
+            binding.storageId === paths.storageId &&
+            binding.routeId === route.routeId &&
+            binding.credentialId === receipt.credentialId &&
+            binding.accountIdentity === accountIdentity &&
+            binding.recordVersion === receipt.recordVersion &&
+            canSkip(old)
+          )
+        }
+      : undefined
+    const beforeRename = async (): Promise<'publish' | 'skip'> => {
+      await requireActive()
+      const pinned = await rowFor(
+        await readVaultRoster(paths.roster),
+        route.logicalId,
+      )
+      if (
+        !pinned ||
+        pinned.routeId !== route.routeId ||
+        pinned.accountIdentity !== receipt.assertedAccountIdentity ||
+        (pinned.credentialId !== receipt.credentialId &&
+          !pinned.aliases?.includes(receipt.credentialId))
+      )
+        throw new NativeRuntimeError('publication-refused')
+      const superseded = (versions.get(key) ?? 0) > receipt.recordVersion
+      if (superseded && onSuperseded === 'refuse')
+        throw new NativeRuntimeError('runtime-conflict')
+      assertCustodyOwner(route.owner, route.generation)
+      return superseded ? 'skip' : 'publish'
+    }
     let kept = false
     try {
+      if (isUnchanged) {
+        let decision: 'publish' | 'skip' | undefined
+        try {
+          const read = await readNativeRuntime(paths.runtime, paths.storageId)
+          if (read.status === 'ready' && isUnchanged(read.state)) {
+            decision = await beforeRename()
+            assertCustodyOwner(route.owner, route.generation)
+          }
+        } catch {
+          // Only the locked path can decide if a write must fail.
+          decision = undefined
+        }
+        if (decision !== undefined) {
+          check(signal)
+          return (
+            decision === 'publish' &&
+            (versions.get(key) ?? 0) <= receipt.recordVersion
+          )
+        }
+      }
       const outcome = await updateNativeRuntimeOptional(
         paths.runtime,
         paths.storageId,
@@ -1639,29 +1712,12 @@ export function createNativeVaultRuntime(
           onLockEvent: options.onLockEvent,
           signal,
           beforeCommit: () => assertCustodyOwner(route.owner, route.generation),
-          beforeRename: async () => {
-            await requireActive()
-            const pinned = await rowFor(
-              await readVaultRoster(paths.roster),
-              route.logicalId,
-            )
-            if (
-              !pinned ||
-              pinned.routeId !== route.routeId ||
-              pinned.accountIdentity !== receipt.assertedAccountIdentity ||
-              (pinned.credentialId !== receipt.credentialId &&
-                !pinned.aliases?.includes(receipt.credentialId))
-            )
-              throw new NativeRuntimeError('publication-refused')
-            const superseded = (versions.get(key) ?? 0) > receipt.recordVersion
-            if (superseded && onSuperseded === 'refuse')
-              throw new NativeRuntimeError('runtime-conflict')
-            assertCustodyOwner(route.owner, route.generation)
-            return superseded ? 'skip' : 'publish'
-          },
+          isUnchanged: onSuperseded === 'skip' ? isUnchanged : undefined,
+          beforeRename,
         },
       )
       if (outcome.status === 'skipped') return false
+      if (outcome.status === 'unchanged') return true
     } catch (error) {
       if (
         error instanceof NativeRuntimeError &&

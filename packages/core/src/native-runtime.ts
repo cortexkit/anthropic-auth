@@ -844,11 +844,12 @@ export async function updateNativeRuntime(
 }
 
 /**
- * Result of a write whose final check may withdraw it. `skipped` means the
- * staged file was discarded and the runtime file was left as it was.
+ * `unchanged` accepts the current state. `skipped` withdraws the update.
+ * Neither result replaces the runtime file.
  */
 export type NativeRuntimeOptionalPublication =
   | { status: 'published'; state: NativeRuntimeState }
+  | { status: 'unchanged' }
   | { status: 'skipped' }
 
 export interface NativeRuntimeOptionalWriteHooks {
@@ -856,10 +857,11 @@ export interface NativeRuntimeOptionalWriteHooks {
   beforeCommit?: () => void
   onLockEvent?: (event: NativeLockEvent) => void
   publication?: PublicationOptions
+  /** Use the frozen state under the lock to detect a no-op before staging. */
+  isUnchanged?: (current: NativeRuntimeState) => boolean
   /**
-   * Same checks as NativeRuntimeWriteHooks.beforeRename, run at the same
-   * point. Resolve 'skip' to discard the staged write without an error; throw
-   * to refuse it exactly as a strict write would.
+   * Check authority before replacement or before acceptance of a no-op.
+   * Return 'skip' to withdraw the update, or throw to refuse it.
    */
   beforeRename: () => Promise<'publish' | 'skip'>
 }
@@ -882,6 +884,7 @@ export async function updateNativeRuntimeOptional(
     beforeCommit: hooks.beforeCommit,
     beforeRename: hooks.beforeRename,
     publication: hooks.publication,
+    isUnchanged: hooks.isUnchanged,
     onLockEvent: hooks.onLockEvent,
     signal: hooks.signal,
   })
@@ -938,13 +941,16 @@ async function writeNativeRuntimeOutcome(
 ): Promise<NativeRuntimeOptionalPublication> {
   checkPath(path)
   const publication = capturePublicationOptions(hooks.publication)
-  const commitRename = (from: string, to: string): Promise<void> => {
+  const assertCommit = () => {
     try {
       assertHostAuthorityStable()
       hooks.beforeCommit?.()
     } catch {
       throw new NativeRuntimeError('publication-refused')
     }
+  }
+  const commitRename = (from: string, to: string): Promise<void> => {
+    assertCommit()
     return (publication.rename ?? rename)(from, to)
   }
   try {
@@ -961,6 +967,17 @@ async function writeNativeRuntimeOutcome(
       },
       async (lock) => {
         const read = await readNativeRuntime(path, storageId)
+        if (read.status === 'ready' && hooks.isUnchanged?.(read.state)) {
+          try {
+            const decision = await hooks.beforeRename()
+            await lock.assertOwned()
+            if (decision === 'skip') return { status: 'skipped' }
+            assertCommit()
+            return { status: 'unchanged' }
+          } catch {
+            throw new NativeRuntimeError('publication-refused')
+          }
+        }
         const current: NativeRuntimeState =
           read.status === 'ready'
             ? read.state
