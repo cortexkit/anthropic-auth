@@ -397,9 +397,6 @@ export function acquireNativeAccountRuntime(
       paths: options.paths,
       host: options.host,
     }),
-    // A raced start must keep its legacy policy even when a sibling start
-    // using the same store has already acquired a file-backed runtime.
-    options.settingsDiagnostic?.importRaceLost === true,
     ...[
       options.beforePoolWrite,
       options.local?.refreshToken,

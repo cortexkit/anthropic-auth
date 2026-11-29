@@ -537,15 +537,17 @@ async function interceptImport(
 const restartText =
   'Settings were not changed: restart the plugin to use the settings file, then try again.'
 
-test('OC2 import loser keeps legacy protection and refuses menu edits until restart', async () => {
+async function startImportRace(firstAcquirer: 'winner' | 'loser') {
   const firstPlanned = Promise.withResolvers<void>()
   const secondPlanned = Promise.withResolvers<void>()
-  const winnerStarted = Promise.withResolvers<void>()
+  const allowStaleWrite = Promise.withResolvers<void>()
+  const loserStarted = Promise.withResolvers<void>()
   const f = await fixture()
   await seedLegacyRequest(f)
   await f.store.updateSettings((settings) => ({
     ...settings,
     logging: { level: 'info' },
+    cacheKeep: { enabled: true, always: true },
     quota: {
       enabled: true,
       failClosedOnUnknownQuota: true,
@@ -555,6 +557,7 @@ test('OC2 import loser keeps legacy protection and refuses menu edits until rest
   }))
   await put(f.target, {
     log_level: 'warn',
+    cache_keep_enabled: false,
     killswitch_enabled: { opencode: false },
     quota_fail_closed_on_unknown_quota: { opencode: 'off' },
   })
@@ -563,19 +566,71 @@ test('OC2 import loser keeps legacy protection and refuses menu edits until rest
     if (++attempts === 1) {
       firstPlanned.resolve()
       await secondPlanned.promise
+      const committed = await write()
+      if (firstAcquirer === 'loser') {
+        // The first write won. Let the second start fail its stale plan and
+        // acquire the runtime before the first start records its import.
+        allowStaleWrite.resolve()
+        await loserStarted.promise
+      }
+      return committed
     } else if (attempts === 2) {
       secondPlanned.resolve()
-      await winnerStarted.promise
+      await allowStaleWrite.promise
     }
     return write()
   })
   const first = f.start()
-  void first.then(() => winnerStarted.resolve(), winnerStarted.reject)
+  void first.then(() => allowStaleWrite.resolve(), allowStaleWrite.reject)
   await firstPlanned.promise
   const second = f.start()
+  if (firstAcquirer === 'loser')
+    void second.then(() => loserStarted.resolve(), loserStarted.reject)
   const [winner, loser] = await Promise.all([first, second])
   expect(attempts).toBe(2)
-  const credential = await winner.runtime.authorizeLocal('main')
+  type Startup = [core.StartedSettings['mode'], boolean, boolean]
+  const winnerStartup: Startup = ['user-file', true, false]
+  const loserStartup: Startup = ['legacy', false, true]
+  expect(
+    f.starts.map((started) => [
+      started.mode,
+      !!started.service,
+      started.diagnostic?.importRaceLost === true,
+    ]),
+  ).toEqual(
+    firstAcquirer === 'winner'
+      ? [winnerStartup, loserStartup]
+      : [loserStartup, winnerStartup],
+  )
+
+  // Each setup gets its own lease wrapper around the same runtime.
+  expect(loser.runtime.drainRoutingPublications).toBe(
+    winner.runtime.drainRoutingPublications,
+  )
+  type Keeper = {
+    manager: { options: ConstructorParameters<typeof core.CacheKeepManager>[0] }
+  }
+  const keepers = Reflect.get(
+    globalThis,
+    Symbol.for('cortexkit.anthropic-auth.opencode2.cachekeep.v3'),
+  ) as Map<string, Map<symbol, Keeper>>
+  const copies = keepers.get(f.paths.storageId)
+  expect(copies?.size).toBe(1)
+  const { manager } = [...copies!.values()][0]!
+  expect((await manager.options.loadStorage())?.cacheKeep?.enabled).toBe(
+    firstAcquirer === 'loser',
+  )
+  const readLegacySettings = async () => {
+    const stored = await f.store.readSettings()
+    if (stored.status !== 'ready')
+      throw new Error('Legacy settings unavailable')
+    return stored.settings
+  }
+  return { f, winner, loser, interceptor, readLegacySettings }
+}
+
+async function publishRaceQuota(runtime: core.NativeAccountRuntime) {
+  const credential = await runtime.authorizeLocal('main')
   if (credential.status !== 'usable')
     throw new Error('Test credential unavailable')
   const window = {
@@ -583,32 +638,36 @@ test('OC2 import loser keeps legacy protection and refuses menu edits until rest
     usedPercent: 50,
     checkedAt: Date.now(),
   }
-  await winner.runtime.publishLocal(credential.subject, {
+  await runtime.publishLocal(credential.subject, {
     quota: {
       five_hour: window,
       seven_day: window,
       accountIdentity: '11111111-2222-4333-8444-555555555555',
     },
   })
+}
 
-  const beforeStore = await fs.readFile(f.paths.config, 'utf8')
+test('OC2 import race shares the winner-first runtime and persists an edit from the loser', async () => {
+  const { f, winner, loser, interceptor, readLegacySettings } =
+    await startImportRace('winner')
+  await publishRaceQuota(winner.runtime)
+  const beforeStore = await readLegacySettings()
   const beforeFile = await fs.readFile(f.target, 'utf8')
-
   const menu = createNativeMenuCapabilities({
     runtime: loser.runtime,
     source: loser.source,
     start: async () => {},
   })
   cleanups.push(() => menu.close())
-  const responses = [
-    await menu.dispatch(
-      {
-        action: 'logging-level',
-        values: { level: 'debug' },
-      },
-      {},
-    ),
-    await menu.dispatch({ action: 'killswitch-off', values: {} }, {}),
+  for (const plugin of [winner, loser]) {
+    const filePolicy = (await plugin.runtime.read()).policyStorage
+    expect(filePolicy.logging?.level).toBe('warn')
+    expect(core.isKillswitchEnabled(filePolicy)).toBe(false)
+    expect((await plugin.live()).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-settings-legacy',
+    )
+  }
+  expect(
     await menu.dispatch(
       {
         action: 'killswitch-set',
@@ -616,23 +675,9 @@ test('OC2 import loser keeps legacy protection and refuses menu edits until rest
       },
       {},
     ),
-  ]
-  for (const response of responses)
-    expect(response).toMatchObject({ ok: false, text: restartText })
-  expect(await fs.readFile(f.paths.config, 'utf8')).toBe(beforeStore)
-  expect(await fs.readFile(f.target, 'utf8')).toBe(beforeFile)
-  expect(f.starts.map((started) => [started.mode, !!started.service])).toEqual([
-    ['user-file', true],
-    ['legacy', false],
-  ])
-  const legacy = (await loser.runtime.read()).policyStorage
-  expect(legacy.logging?.level).toBe('info')
-  expect(core.isKillswitchEnabled(legacy)).toBe(true)
-  expect(core.getKillswitchThresholdsForAccount(legacy).five_hour).toBe(80)
-  await expect(loser.live()).rejects.toThrow()
-  expect((await winner.live()).headers.get('authorization')).toBe(
-    'Bearer sk-ant-oat01-settings-legacy',
-  )
+  ).toMatchObject({ ok: true })
+  expect(await readLegacySettings()).toEqual(beforeStore)
+  expect(await fs.readFile(f.target, 'utf8')).not.toBe(beforeFile)
 
   await menu.close()
   await winner.dispose()
@@ -642,20 +687,73 @@ test('OC2 import loser keeps legacy protection and refuses menu edits until rest
   const policy = (await fresh.runtime.read()).policyStorage
   expect(policy.logging?.level).toBe('warn')
   expect(core.isKillswitchEnabled(policy)).toBe(false)
+  expect(core.getKillswitchThresholdsForAccount(policy)).toMatchObject({
+    five_hour: 60,
+    seven_day: 10,
+  })
   expect((await fresh.live()).headers.get('authorization')).toBe(
     'Bearer sk-ant-oat01-settings-legacy',
   )
 })
 
-test('OC2 import loser does not adopt the pre-import snapshot during deletion grace', async () => {
+test('OC2 import race shares the loser-first runtime and refuses file-held edits after import', async () => {
+  const { f, winner, loser, interceptor, readLegacySettings } =
+    await startImportRace('loser')
+  expect(
+    await fs.exists(interceptor.paths.records.beside.imports.opencode),
+  ).toBe(true)
+  await publishRaceQuota(loser.runtime)
+  const beforeStore = await readLegacySettings()
+  const beforeFile = await fs.readFile(f.target, 'utf8')
+  for (const plugin of [loser, winner]) {
+    const legacy = (await plugin.runtime.read()).policyStorage
+    expect(legacy.logging?.level).toBe('info')
+    expect(core.isKillswitchEnabled(legacy)).toBe(true)
+    expect(core.getKillswitchThresholdsForAccount(legacy).five_hour).toBe(80)
+    await expect(plugin.live()).rejects.toThrow()
+
+    const menu = createNativeMenuCapabilities({
+      runtime: plugin.runtime,
+      source: plugin.source,
+      start: async () => {},
+    })
+    cleanups.push(() => menu.close())
+    const requests: Parameters<typeof menu.dispatch>[0][] = [
+      { action: 'logging-level', values: { level: 'debug' } },
+      { action: 'killswitch-off', values: {} },
+      {
+        action: 'killswitch-set',
+        values: { entries: [{ account: 'main', fh: 60, sd: 10 }] },
+      },
+    ]
+    for (const request of requests) {
+      expect(await menu.dispatch(request, {})).toMatchObject({
+        ok: false,
+        text: restartText,
+      })
+    }
+  }
+  expect(await readLegacySettings()).toEqual(beforeStore)
+  expect(await fs.readFile(f.target, 'utf8')).toBe(beforeFile)
+
+  const order = await winner.runtime.updateSettings((settings) => {
+    settings.nativeAccountOrder = ['legacy']
+  })
+  expect(order.outcome).toBe('updated')
+  expect(await f.store.readSettings()).toMatchObject({
+    settings: { nativeAccountOrder: ['legacy'] },
+  })
+  expect(await fs.readFile(f.target, 'utf8')).toBe(beforeFile)
+})
+
+test('OC2 loser-first runtime does not adopt the pre-import snapshot during deletion grace', async () => {
   const f = await fixture()
   await f.store.updateSettings(() => ({ killswitch: { enabled: true } }))
   await put(f.target, { log_level: 'warn' })
   const firstPlanned = Promise.withResolvers<void>()
   const secondPlanned = Promise.withResolvers<void>()
   const committed = Promise.withResolvers<void>()
-  const removed = Promise.withResolvers<void>()
-  const recorded = Promise.withResolvers<void>()
+  const loserStarted = Promise.withResolvers<void>()
   let attempts = 0
   const interceptor = await interceptImport(f, async (write) => {
     if (++attempts === 1) {
@@ -663,7 +761,7 @@ test('OC2 import loser does not adopt the pre-import snapshot during deletion gr
       await secondPlanned.promise
       const result = await write()
       committed.resolve()
-      await removed.promise
+      await loserStarted.promise
       return result
     }
     if (attempts !== 2) return write()
@@ -675,17 +773,16 @@ test('OC2 import loser does not adopt the pre-import snapshot during deletion gr
       // The loser saw the winner's changes under the lock. The path then
       // disappears before the winner's service refresh can publish them.
       await fs.unlink(f.target)
-      removed.resolve()
-      await recorded.promise
       throw error
     }
   })
   const before = interceptor.lease!.snapshot()
   expect(before.protection.opencode.values.killswitch_enabled).toBe(false)
   const first = f.start()
-  void first.then(() => recorded.resolve(), recorded.reject)
   await firstPlanned.promise
-  const [, loser] = await Promise.all([first, f.start()])
+  const second = f.start()
+  void second.then(() => loserStarted.resolve(), loserStarted.reject)
+  const [, loser] = await Promise.all([first, second])
   expect(attempts).toBe(2)
   expect(
     await fs.exists(interceptor.paths.records.beside.imports.opencode),
@@ -695,7 +792,8 @@ test('OC2 import loser does not adopt the pre-import snapshot during deletion gr
   expect(
     core.isKillswitchEnabled((await loser.runtime.read()).policyStorage),
   ).toBe(true)
-  expect(f.starts[1]?.service).toBeUndefined()
+  expect(f.starts[0]?.service).toBeUndefined()
+  expect(f.starts[0]?.diagnostic?.importRaceLost).toBe(true)
 })
 
 test('OC2 import loser saves store-only edits after the import record appears', async () => {

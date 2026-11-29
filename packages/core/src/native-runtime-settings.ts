@@ -461,7 +461,7 @@ export function createNativeRuntimeSettings(
         )) === 'user-file'
       )
     },
-    /** Under the store lock: would a file-held edit be ignored after restart? */
+    /** Under the store lock: would restart ignore a file-held edit saved to the legacy store? */
     async racedImportBlocksFileWrite() {
       const startup = options.settingsDiagnostic
       if (!startup?.importRaceLost) return false
@@ -470,8 +470,10 @@ export function createNativeRuntimeSettings(
       if (!target || !records) return false
       const authority = options.settingsAuthority?.options
       try {
-        // Before the import is recorded a restart still reads the legacy
-        // edits. Once recorded, only store-held edits survive the restart.
+        // Before the import is recorded, a restart imports only stricter
+        // protection values the file does not set for this host. Once the
+        // record exists and the file is in charge, a restart ignores all
+        // legacy edits to file-held settings.
         return (
           (await hasSettingsImportRecord(
             { records },
