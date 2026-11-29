@@ -37,6 +37,17 @@ const cache = { type: 'ephemeral', ttl: '1h' }
 const encoder = new TextEncoder()
 const root = resolve(import.meta.dir, '..')
 
+// Name the measured tree by its commit so results from different checkouts are not confused.
+function checkedOutCommit(): string {
+  const result = Bun.spawnSync(['git', 'rev-parse', '--short=12', 'HEAD'], {
+    cwd: root,
+    stdout: 'pipe',
+    stderr: 'ignore',
+  })
+  const commit = result.success ? result.stdout.toString().trim() : ''
+  return commit || 'unknown'
+}
+
 type Block = { type: string; [key: string]: unknown }
 type Message = { role: 'assistant' | 'user'; content: Block[] }
 
@@ -499,7 +510,6 @@ try {
   const { createNativeWirePolicy } = await import(
     '../packages/opencode/src/v2/wire'
   )
-  const main = Object.hasOwn(core, 'RefusalFallbackRoundEngine')
   const hooks = new Hooks()
   const wire = createNativeWirePolicy()
   const unavailable = (): never => {
@@ -593,9 +603,7 @@ try {
       }
     },
     async onRequestPrepared(input) {
-      const bodyText = main
-        ? await core.signRequestBody(input.bodyText)
-        : input.bodyText
+      const bodyText = await core.signRequestBody(input.bodyText)
       template = {
         sessionId: input.sessionID,
         url: input.url,
@@ -810,15 +818,13 @@ try {
     assert(lower !== undefined && upper !== undefined, 'No CPU samples')
     const [sha1, sha21] = results[0]?.hashes ?? []
     assert(sha1 && sha21)
-    if (main) {
-      const profile = new Profile(await coreSourceMap(scratch), scratch)
-      jsc.startSamplingProfiler()
-      await runSession('ses_bench_profile', turns, profile)
-      await writeFile(join(root, 'request-cpu-profile.md'), profile.table())
-    }
+    const profile = new Profile(await coreSourceMap(scratch), scratch)
+    jsc.startSamplingProfiler()
+    await runSession('ses_bench_profile', turns, profile)
+    await writeFile(join(root, 'request-cpu-profile.md'), profile.table())
     console.log(
       JSON.stringify({
-        version: main ? 'main@1e4a9bbe' : 'v2.17.1',
+        version: checkedOutCommit(),
         sessions,
         turns,
         cpuMsPerRequest: {
