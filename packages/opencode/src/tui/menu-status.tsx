@@ -257,6 +257,7 @@ export function showMenuStatusDialog(
       const current = quota()
       return current.kind === 'ready' ? current : undefined
     }
+    const quotaNotices = () => ready()?.state.quotaNotices ?? []
     const theme = () => sidebarThemeFromHost(host.theme)
     host.ui.dialog.show(
       () => (
@@ -270,6 +271,17 @@ export function showMenuStatusDialog(
             when={readQuota && quota().kind !== 'failed'}
             fallback={<StatusText lines={view.lines} theme={theme()} />}
           >
+            <Show when={quotaNotices().length > 0}>
+              <box flexDirection='column' paddingBottom={1}>
+                <For each={quotaNotices()}>
+                  {(notice) => (
+                    <text fg={theme().text} wrapMode='word'>
+                      {notice}
+                    </text>
+                  )}
+                </For>
+              </box>
+            </Show>
             <Show
               when={ready()}
               fallback={
