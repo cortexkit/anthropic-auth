@@ -2,13 +2,15 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   createNativeAccountRuntime,
   createNativePoolStore,
   getHostClaustrumEnrollmentPaths,
+  getKillswitchThresholdsForAccount,
   getLogLevel,
   getNativeMenuModel,
+  isKillswitchEnabled,
   malformedSettingsText,
   type NativeAccountRuntimeOptions,
   type NativeMenuDispatchRequest,
@@ -20,6 +22,7 @@ import {
   SETTINGS_WRITE_FAILURES,
   setLogLevel,
   settingsDefinition,
+  startSettings,
 } from '@cortexkit/anthropic-auth-core'
 import {
   openSettings,
@@ -127,6 +130,7 @@ async function controller(
   refusal?: SettingsRefusalCode | 'error',
   legacy = false,
   local?: NativeAccountRuntimeOptions['local'],
+  readMode?: () => Promise<'local'>,
 ) {
   const failure =
     refusal && refusal !== 'error' ? await handleRefusal(refusal) : undefined
@@ -135,7 +139,10 @@ async function controller(
     local,
     settings: {
       home,
-      startup: legacy ? { fence: { registration: undefined } } : undefined,
+      startup: {
+        ...(legacy && { fence: { registration: undefined } }),
+        readMode,
+      },
       service: {
         dependencies: {
           writeAppliedCopy: async () => {},
@@ -167,6 +174,7 @@ async function controller(
   const runtime = await native.service()
   const backend = createPiNativeCommands(storagePath)
   return {
+    native,
     runtime,
     backend,
     confirmMissing: async () => {
@@ -371,6 +379,137 @@ for (const mode of ['user-file', 'legacy', 'separate'] as const)
         else expect(await fs.exists(file)).toBe(false)
       }
     })
+
+test('Pi import loser keeps stricter protection from its own store until restart', async () => {
+  const winnerPath = storagePath
+  await saveNativePiFixture(
+    {
+      version: 1,
+      accounts: [],
+      quota: { minimumRemaining: { seven_day: 25 } },
+    },
+    winnerPath,
+  )
+  const winnerPaths = await resolveNativePoolPaths(winnerPath)
+  storagePath = join(home, 'private', 'anthropic-auth.json')
+  process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
+  process.env.ANTHROPIC_AUTH_SETTINGS_FILE = file
+  await saveNativePiFixture(
+    {
+      version: 1,
+      accounts: [],
+      killswitch: { enabled: true, main: { five_hour: 80, seven_day: 0 } },
+    },
+    storagePath,
+  )
+  await writeFile({ log_level: 'warn' })
+  const { records } = await settingsTestPaths(file, { home, env: process.env })
+  let attempts = 0
+  const interceptor = await openSettingsService({
+    file,
+    records,
+    dependencies: {
+      open: (options) => {
+        const handle = openSettings<typeof settingsDefinition.settings>(
+          settingsDefinition,
+          options,
+        )
+        return {
+          ...handle,
+          watch: () => () => {},
+          update: async (plan, context) => {
+            if (++attempts === 1) {
+              // The other store's import commits before the pending writer
+              // enters the lock, invalidating the pending protection plan.
+              const winner = await startSettings({
+                host: 'pi',
+                env: { ...process.env, PI_ANTHROPIC_AUTH_FILE: winnerPath },
+                home,
+                ownPoolPaths: winnerPaths,
+                initializeVaultSettings: async () => {},
+                fence: { registration: undefined },
+              })
+              await winner.service?.dispose()
+            }
+            return handle.update(plan, context)
+          },
+        }
+      },
+    },
+  })
+  const pi = await (async () => {
+    try {
+      return await controller()
+    } finally {
+      await interceptor?.dispose()
+    }
+  })()
+  expect(attempts).toBe(2)
+  const paths = await resolveNativePoolPaths(storagePath)
+  expect(await pi.runtime.getSettingsPath()).toBe(paths.config)
+  expect(await fs.exists(records.beside.imports.pi)).toBe(true)
+  const beforeStore = await fs.readFile(paths.config, 'utf8')
+  const beforeFile = await fs.readFile(file, 'utf8')
+  for (const request of [
+    { action: 'killswitch-off' },
+    {
+      action: 'killswitch-set',
+      values: { entries: [{ account: 'main', fh: 60, sd: 10 }] },
+    },
+    { action: 'logging-level', values: { level: 'debug' } },
+  ] satisfies NativeMenuRequest[]) {
+    expect(await pi.execute(request)).toEqual({
+      ok: false,
+      text: 'Settings were not changed: restart the plugin to use the settings file, then try again.',
+    })
+  }
+  expect(await fs.readFile(paths.config, 'utf8')).toBe(beforeStore)
+  expect(await fs.readFile(file, 'utf8')).toBe(beforeFile)
+  const legacy = (await pi.native.requestView()).policyStorage
+  expect(isKillswitchEnabled(legacy)).toBe(true)
+  expect(getKillswitchThresholdsForAccount(legacy).five_hour).toBe(80)
+
+  await closePiNativeRuntime(storagePath)
+  const restarted = await controller()
+  expect(await restarted.runtime.getSettingsPath()).toBe(file)
+  const policy = (await restarted.native.requestView()).policyStorage
+  expect(isKillswitchEnabled(policy)).toBe(false)
+  expect(policy.quota?.minimumRemaining?.seven_day).toBe(25)
+})
+
+test('Pi private pool accepts a menu edit after preflight recovers without a resolvable default pool', async () => {
+  await writeFile()
+  const started = await startSettings({
+    host: 'pi',
+    home,
+    env: process.env,
+    ownPoolPaths: await resolveNativePoolPaths(storagePath),
+    initializeVaultSettings: async () => {},
+    fence: { registration: undefined },
+  })
+  await started.service?.dispose()
+  expect(await fs.exists(`${file}.moved.pi`)).toBe(true)
+  const sharedBefore = await fs.readFile(file, 'utf8')
+
+  const defaultDir = dirname(storagePath)
+  storagePath = join(home, 'private', 'anthropic-auth.json')
+  process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
+  await saveNativePiFixture({ version: 1, accounts: [] }, storagePath)
+  await fs.rename(defaultDir, join(home, 'old-default'))
+  await fs.writeFile(defaultDir, 'not a directory')
+  let preflights = 0
+  const pi = await controller(undefined, false, undefined, async () => {
+    if (++preflights === 1) throw new Error('preflight not ready')
+    return 'local'
+  })
+  expect((await pi.execute({ action: 'killswitch-on' })).ok).toBe(true)
+  expect(preflights).toBeGreaterThan(1)
+  const paths = await resolveNativePoolPaths(storagePath)
+  expect(
+    parse(await fs.readFile(paths.config, 'utf8')).killswitch.enabled,
+  ).toBe(true)
+  expect(await fs.readFile(file, 'utf8')).toBe(sharedBefore)
+})
 
 for (const setting of actions)
   test(`malformed file refuses ${setting.request.action} without success text`, async () => {

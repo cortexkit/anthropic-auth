@@ -91,9 +91,11 @@ import {
   createNativeRuntimeSettings,
   type NativeRuntimeSettingsOptions,
   type NativeRuntimeSettingsStatus,
+  settingsImportRestartText,
 } from './native-runtime-settings.ts'
 import {
   applyNativeStoreSettingsChanges,
+  changesNativeFileSettings,
   legacyNativeSettings,
   planNativeSettingsWrite,
 } from './native-settings-write.ts'
@@ -1746,6 +1748,7 @@ function buildNativeAccountRuntime(
       // after the legacy store commits a change.
       const captured: { before?: NativeSettingsEffectFields } = {}
       let redirected = false
+      let restartRequired = false
       const result = await selected.store.updateSettings(async (settings) => {
         // A startup move may have published the user file while this write
         // waited for the store locks; the legacy store is then no longer read.
@@ -1754,8 +1757,26 @@ function buildNativeAccountRuntime(
           return settings
         }
         captured.before = captureNativeSettingsEffectFields(settings)
-        return legacyNativeSettings(await mutate(settings))
+        if (!options.settingsDiagnostic?.importRaceLost)
+          return legacyNativeSettings(await mutate(settings))
+        // Keep the original intact until we know none of the changed fields
+        // will be ignored after the next start adopts the settings file.
+        const next = await mutate(structuredClone(settings))
+        if (
+          changesNativeFileSettings(settings, next) &&
+          (await runtimeSettings.racedImportBlocksFileWrite())
+        ) {
+          restartRequired = true
+          return settings
+        }
+        return legacyNativeSettings(next)
       })
+      if (restartRequired)
+        return {
+          settings: runtimeSettings.resolve(result.settings),
+          outcome: 'refused',
+          reason: settingsImportRestartText,
+        }
       if (redirected) {
         // Adopt the user file, then write there; the legacy store is untouched.
         await runtimeSettings.prepareAction()

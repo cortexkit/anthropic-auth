@@ -95,15 +95,16 @@ export interface SettingsMoveStartupResult {
      */
     | 'import-unknown'
     /**
-     * The file is in charge, but this host's legacy store was never imported
-     * and the file can't be checked against it yet: it is empty, unparseable,
-     * unreadable, or holds an invalid protection value. The host stays
-     * legacy, and its runtime runs the import check again.
+     * The file is in charge, but this host can't confirm its import: the file
+     * is unusable or changed during the check. The host stays legacy, and
+     * its runtime checks again.
      */
     | 'import-pending'
   move?: MoveResult
   blockers?: SettingsMoveBlockerIdentity[]
   sourceReason?: SettingsMoveDiagnostic['sourceReason']
+  /** The file changed under the writer lock; this start kept its legacy store. */
+  importRaceLost?: true
   /**
    * In user-file mode: the file is missing and this host's legacy store was
    * never imported. The host uses the file (its protection comes from this
@@ -137,6 +138,12 @@ export type SettingsHostImportOutcome =
   /** This host's legacy store could not be read, so its protection is unknown. */
   | 'unknown'
 
+class StaleSettingsImportPlan extends SettingsRefusal {
+  constructor() {
+    super('settings-busy', 'Protection changed before import')
+  }
+}
+
 /**
  * The one check a host passes before it starts using a settings file it did
  * not move itself, at startup and when a running legacy host notices the
@@ -153,6 +160,7 @@ export async function importSettingsHostStore(
   options: SettingsMoveSourcesOptions & {
     paths: SettingsPaths
     authority?: SettingsMoveStartupOptions['authority']
+    onStalePlan?: () => void
   },
   service: SettingsService,
   warn: (message: string) => void,
@@ -211,9 +219,8 @@ export async function importSettingsHostStore(
         fileLevels: generation.fileLevels,
       })
     : { keys: [], edits: [] }
-  // Only a failed write refuses adoption. Resolution belongs to common-auth,
-  // so a changed protection field retries later instead of applying an
-  // import computed from an older validated generation.
+  // Compare again under the settings writer lock so a changed protection
+  // field never receives an import computed from an older generation.
   if (plan.keys.length) {
     const expected = generation.source?.trim()
       ? parse(generation.source.replace(/^\uFEFF/, ''), [], {
@@ -233,17 +240,15 @@ export async function importSettingsHostStore(
                 ),
             )
           )
-            throw new SettingsRefusal(
-              'settings-busy',
-              'Protection changed before import',
-            )
+            throw new StaleSettingsImportPlan()
           return plan.edits
         },
         host,
         // The import check runs before this host adopts the file.
         { importing: true },
       )
-    } catch {
+    } catch (error) {
+      if (error instanceof StaleSettingsImportPlan) options.onStalePlan?.()
       warn(
         `Settings file ${paths.target} is not used by ${host}: writing its legacy protection for ${plan.keys.join(', ')} failed. ${host} keeps its legacy settings and will retry the import ${retry}.`,
       )
@@ -358,13 +363,26 @@ async function runSettingsMove(
           )
         }
       }
+      let importRaceLost = false
       const imported = await importSettingsHostStore(
-        { ...options, paths },
+        {
+          ...options,
+          paths,
+          onStalePlan: () => {
+            importRaceLost = true
+          },
+        },
         service,
         warn,
         'at the next start',
       )
-      if (imported === 'refused') return result('legacy', 'import-refused')
+      if (imported === 'refused') {
+        // An import record for this host need not represent this start's
+        // legacy store. Keep serving that store until the next start.
+        const refused = result('legacy', 'import-refused')
+        if (importRaceLost) refused.importRaceLost = true
+        return refused
+      }
       // The runtime keeps its service in legacy mode and checks again off the
       // request path, so a store that becomes readable is imported then.
       if (imported === 'unknown') return result('legacy', 'import-unknown')

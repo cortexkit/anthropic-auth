@@ -27,6 +27,7 @@ import {
 } from './settings-definition.ts'
 import {
   getSettingsAdoptionCheck,
+  hasSettingsImportRecord,
   isSettingsImportPending,
   resolveSettingsMode,
   type SettingsMode,
@@ -53,13 +54,17 @@ import {
 import type {
   SettingsProtectionFallback,
   SettingsReopen,
+  StartedSettings,
 } from './settings-start.ts'
+
+export const settingsImportRestartText =
+  'Settings were not changed: restart the plugin to use the settings file, then try again.'
 
 export interface NativeRuntimeSettingsOptions {
   settingsService?: SettingsService
   /** Return the cached settings mode; this callback must not read the filesystem. */
   settingsMode?: () => SettingsMode
-  settingsDiagnostic?: SettingsMoveDiagnostic
+  settingsDiagnostic?: StartedSettings['diagnostic']
   settingsAuthority?: {
     options?: SettingsModeOptions
     /** Schedule a background authority check and return its cancellation function. */
@@ -103,6 +108,7 @@ export function createNativeRuntimeSettings(
   options: NativeRuntimeSettingsOptions & {
     host: SettingsHost
     env?: NodeJS.ProcessEnv
+    settingsFile?: string
   },
 ) {
   const env = options.env ?? process.env
@@ -450,14 +456,38 @@ export function createNativeRuntimeSettings(
       if (userAuthority) return true
       return (
         (await resolveSettingsMode(
-          {
-            target: service.file,
-            records: service.records,
-            separate: mode() === 'separate',
-          },
+          { target: service.file, records: service.records, separate: false },
           options.settingsAuthority?.options,
         )) === 'user-file'
       )
+    },
+    /** Under the store lock: would restart ignore a file-held edit saved to the legacy store? */
+    async racedImportBlocksFileWrite() {
+      const startup = options.settingsDiagnostic
+      if (!startup?.importRaceLost) return false
+      const target = options.settingsFile
+      const records = startup.records
+      if (!target || !records) return false
+      const authority = options.settingsAuthority?.options
+      try {
+        // Before the import is recorded, a restart imports only stricter
+        // protection values the file does not set for this host. Once the
+        // record exists and the file is in charge, a restart ignores all
+        // legacy edits to file-held settings.
+        return (
+          (await hasSettingsImportRecord(
+            { records },
+            options.host,
+            authority,
+          )) &&
+          (await resolveSettingsMode(
+            { target, records, separate: false },
+            authority,
+          )) === 'user-file'
+        )
+      } catch {
+        return false
+      }
     },
     /** Recheck authority on the menu path before choosing a write target. */
     async prepareWrite() {
