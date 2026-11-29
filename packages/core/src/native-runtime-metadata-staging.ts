@@ -2,8 +2,27 @@ import { lstat, readdir, realpath, unlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { canonicalFilePath } from '@cortexkit/common-auth/fs'
 
-const MIN_STAGE_AGE_MS = 10 * 60_000
+export const MIN_STAGE_AGE_MS = 10 * 60_000
 const STAGE_SWEEP_LIMIT = 256
+
+// Throttle staging sweeps: orphaned copies come only from a process that was
+// killed mid-write, and a copy cannot be old enough to remove until it is
+// MIN_STAGE_AGE_MS old. Re-reading the state folder on every write would cost
+// a readdir for no new result, so each folder and name rule sweeps at most
+// once per interval within this process. The locked runtime writer and the
+// runtime metadata writer have separate rules, as does each state file.
+let stageSweepNow: () => number = () => Date.now()
+
+export function __setStageSweepClockForTest(clock: () => number): void {
+  stageSweepNow = clock
+}
+
+export function __resetStageSweepsForTest(): void {
+  lastStageSweepAtByKey.clear()
+  stageSweepNow = () => Date.now()
+}
+
+const lastStageSweepAtByKey = new Map<string, number>()
 
 export function canonicalRuntimeMetadataPath(
   path: string,
@@ -32,16 +51,26 @@ export function sweepNativeRuntimeMetadataStages(dir: string, prefix: string) {
       /^\d+\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.partial$/.test(
         name.slice(prefix.length),
       ),
+    `metadata:${dir}\0${prefix}`,
   )
 }
 
 export async function sweepNativeRuntimeStages(
   dir: string,
   matches: (name: string) => boolean,
+  sweepKey?: string,
 ) {
+  let sweepNow: number | undefined
+  if (sweepKey !== undefined) {
+    sweepNow = stageSweepNow()
+    const last = lastStageSweepAtByKey.get(sweepKey)
+    if (last !== undefined && sweepNow - last < MIN_STAGE_AGE_MS) return
+    // Record when the sweep starts so concurrent writers do not both sweep.
+    lastStageSweepAtByKey.set(sweepKey, sweepNow)
+  }
   const names = await readdir(dir).catch(() => [])
   const candidates = names.filter(matches).slice(0, STAGE_SWEEP_LIMIT)
-  const cutoff = Date.now() - MIN_STAGE_AGE_MS
+  const cutoff = (sweepNow ?? stageSweepNow()) - MIN_STAGE_AGE_MS
   for (const name of candidates) {
     const stage = join(dir, name)
     try {

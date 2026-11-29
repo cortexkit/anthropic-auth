@@ -27,7 +27,13 @@ import {
   type NativeRuntimeState,
   readNativeRuntime,
   updateNativeRuntime,
+  updateNativeRuntimeMetadata,
 } from '../native-runtime.ts'
+import {
+  __resetStageSweepsForTest,
+  __setStageSweepClockForTest,
+  MIN_STAGE_AGE_MS,
+} from '../native-runtime-metadata-staging.ts'
 import { tokenFingerprint } from '../token-fingerprint.ts'
 import { createTestLifetimeSuite, TestLifetime } from './test-lifetime.ts'
 
@@ -1654,6 +1660,10 @@ test('locked runtime write sweeps only old regular stages for its state file', a
   await lutimes(link, old, old)
   await utimes(path, old, old)
 
+  // The fixture write above already swept this state file, and sweeps run at
+  // most once per interval. Clear that record so this write sweeps again and
+  // the assertions below check the sweep filter itself.
+  __resetStageSweepsForTest()
   await updateNativeRuntime(path, storageId, (current) => {
     expect(current).toEqual(state())
     return current
@@ -1664,6 +1674,71 @@ test('locked runtime write sweeps only old regular stages for its state file', a
     expect(await readFile(file, 'utf8')).toBe('staged state')
   expect((await lstat(directory)).isDirectory()).toBe(true)
   expect((await lstat(link)).isSymbolicLink()).toBe(true)
+})
+
+test('locked runtime writes sweep the state folder at most once per interval', async () => {
+  // A second write without an intervening sweep leaves an old orphan behind;
+  // reading the folder again would have found and removed it. Advancing the
+  // sweep clock past the interval makes the next write sweep again.
+  __resetStageSweepsForTest()
+  let now = Date.now()
+  __setStageSweepClockForTest(() => now)
+  deferCleanup(() => __resetStageSweepsForTest())
+  const path = await fixture()
+  await updateNativeRuntime(path, storageId, () => state())
+  const orphan = `${path}.native-runtime.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
+  const old = new Date(now - 11 * 60_000)
+  await writeFile(orphan, 'staged state', { mode: 0o600 })
+  await utimes(orphan, old, old)
+  await updateNativeRuntime(path, storageId, (current) => current)
+  expect(await readFile(orphan, 'utf8')).toBe('staged state')
+  now += MIN_STAGE_AGE_MS + 1_000
+  await updateNativeRuntime(path, storageId, (current) => current)
+  await expect(lstat(orphan)).rejects.toHaveProperty('code', 'ENOENT')
+})
+
+test('locked, metadata and per-file sweeps keep separate schedules', async () => {
+  // Each folder and name rule sweeps on its own clock: the locked writer and
+  // the metadata writer track the same state file separately, as does each
+  // state file. A sweep for one must not suppress a sweep for another, while
+  // a repeat sweep for the same pair stays throttled until the interval ends.
+  __resetStageSweepsForTest()
+  let now = Date.now()
+  __setStageSweepClockForTest(() => now)
+  deferCleanup(() => __resetStageSweepsForTest())
+  const first = await fixture()
+  const dir = dirname(first)
+  const second = join(dir, 'other-state.json')
+  await updateNativeRuntime(first, storageId, () => state())
+  await updateNativeRuntime(second, storageId, () => state())
+  // Start the schedule checks with no sweep record, keeping the state files.
+  __resetStageSweepsForTest()
+  __setStageSweepClockForTest(() => now)
+  const old = new Date(now - 11 * 60_000)
+  const lockedFirst = `${first}.native-runtime.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
+  const lockedSecond = `${second}.native-runtime.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
+  const metadataFirst = `${first}.native-runtime-metadata.1.0.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
+  for (const file of [lockedFirst, lockedSecond, metadataFirst]) {
+    await writeFile(file, 'staged state', { mode: 0o600 })
+    await utimes(file, old, old)
+  }
+  await updateNativeRuntime(first, storageId, (current) => current)
+  await expect(lstat(lockedFirst)).rejects.toHaveProperty('code', 'ENOENT')
+  expect(await readFile(lockedSecond, 'utf8')).toBe('staged state')
+  expect(await readFile(metadataFirst, 'utf8')).toBe('staged state')
+  const lockedFirstAgain = `${first}.native-runtime.bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
+  await writeFile(lockedFirstAgain, 'staged state', { mode: 0o600 })
+  await utimes(lockedFirstAgain, old, old)
+  await updateNativeRuntime(first, storageId, (current) => current)
+  expect(await readFile(lockedFirstAgain, 'utf8')).toBe('staged state')
+  await updateNativeRuntime(second, storageId, (current) => current)
+  await expect(lstat(lockedSecond)).rejects.toHaveProperty('code', 'ENOENT')
+  await updateNativeRuntimeMetadata(first, storageId, (current) => current)
+  await expect(lstat(metadataFirst)).rejects.toHaveProperty('code', 'ENOENT')
+  expect(await readFile(lockedFirstAgain, 'utf8')).toBe('staged state')
+  now += MIN_STAGE_AGE_MS + 1_000
+  await updateNativeRuntime(first, storageId, (current) => current)
+  await expect(lstat(lockedFirstAgain)).rejects.toHaveProperty('code', 'ENOENT')
 })
 
 test('runtime custody versions and quota/profile observation clocks cannot regress', async () => {

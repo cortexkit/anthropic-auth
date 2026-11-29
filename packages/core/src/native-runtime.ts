@@ -1159,8 +1159,10 @@ async function writeNativeRuntimeOutcome(
         const dir = dirname(path)
         // Reap copies left by interrupted writes while holding the same lease
         // that other locked writers need to stage their replacement.
-        await sweepNativeRuntimeStages(dir, (name) =>
-          isNativeRuntimeStagingName(path, name),
+        await sweepNativeRuntimeStages(
+          dir,
+          (name) => isNativeRuntimeStagingName(path, name),
+          `native-runtime:${dir}\0${path}`,
         )
         const stage = join(
           dir,
