@@ -612,9 +612,11 @@ for (const host of Object.keys(launch) as Host[]) {
           async (session, mock, directory) => {
             // The stock prompt loop waits for this turn to finish. Send the new
             // turn through the same provider callback while the mock holds it.
-            const beginNewer = async () => {
+            const beginNewer = async (afterText?: string) => {
               const newer = await session.newerPrimary!(
                 'Newer primary while the original is held.',
+                undefined,
+                afterText,
               )
               expect(JSON.stringify(newer)).toContain(
                 'Newer callback completed.',
@@ -659,8 +661,12 @@ for (const host of Object.keys(launch) as Host[]) {
                     credited: true,
                     beforeContent:
                       phase === 'retry first content' ? beginNewer : undefined,
+                    // Enqueuing the retry tail doesn't mean the join committed
+                    // it. Wait for the host to see it while the terminal waits.
                     beforeStop:
-                      phase === 'retry after content' ? beginNewer : undefined,
+                      phase === 'retry after content'
+                        ? () => beginNewer(tail.block.text)
+                        : undefined,
                   }),
                 )
                 break
