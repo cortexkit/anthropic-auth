@@ -349,7 +349,7 @@ const headerLines = (headers: Headers) =>
  * body, as a classifier may.
  */
 async function primeFixture(
-  provider: ReturnType<typeof startProvider>,
+  provider: Pick<ReturnType<typeof startProvider>, 'fetch' | 'drain'>,
   readBody: boolean,
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'oc2-prime-boundary-'))
@@ -1017,6 +1017,63 @@ test('OC2 Prime records one successful send usage and keeps no credential afterw
   })
   expect(account?.quota?.five_hour?.remainingPercent).toBe(75)
   expectNoCredential(fixture.seen)
+})
+
+test('OC2 Prime aborts a stalled success body at the physical send deadline without resending', async () => {
+  const deadline = new AbortController()
+  const reachedBody = Promise.withResolvers<AbortSignal>()
+  let closeBody: (() => void) | undefined
+  let sends = 0
+  const provider = {
+    fetch: Object.assign(
+      async (input: Parameters<typeof fetch>[0]) => {
+        if (!(input instanceof Request)) throw new Error('Expected a request')
+        sends++
+        const { signal } = input
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode('{"usage":'))
+              const abort = () => controller.error(signal.reason)
+              signal.addEventListener('abort', abort, { once: true })
+              closeBody = () => {
+                signal.removeEventListener('abort', abort)
+                if (!signal.aborted) controller.close()
+              }
+            },
+            pull() {
+              reachedBody.resolve(signal)
+            },
+          }),
+          { headers: { 'request-id': 'req_prime_stalled' } },
+        )
+      },
+      {
+        preconnect() {
+          throw new Error('Prime tests never preconnect')
+        },
+      },
+    ),
+    drain: async () => {},
+  }
+  const fixture = await primeFixture(provider, true)
+  const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
+  const outcome = fixture.send()
+  try {
+    const signal = await reachedBody.promise
+    expect(timeout).toHaveBeenCalledWith(30_000)
+    expect(signal.aborted).toBe(false)
+    deadline.abort(new DOMException('Deadline', 'TimeoutError'))
+    expect(signal.aborted).toBe(true)
+    expect(await outcome).toMatchObject({ ok: false, dispatched: true })
+    expect(sends).toBe(1)
+    expect(fixture.outcomes).toEqual([{ status: 200, reason: 'failed' }])
+    expect(fixture.held()).toBe(0)
+  } finally {
+    timeout.mockRestore()
+    closeBody?.()
+    await outcome
+  }
 })
 
 for (const status of [200, 429]) {

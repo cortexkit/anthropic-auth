@@ -796,6 +796,50 @@ test.each(['complete', 'cut', 'refusal', 'fallback', 'error'])(
   },
 )
 
+test('a final CR-terminated message_stop completes the thread without changing bytes', async () => {
+  const request = input()
+  const events = [
+    {
+      type: 'message_start',
+      message: {
+        id: 'msg_stream',
+        content: [{ type: 'text', text: 'answer' }],
+      },
+    },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
+    { type: 'message_stop' },
+  ]
+  const lf = await sse(events).text()
+  const cr = lf.replaceAll('\n', '\r')
+  const observe = async (stream: string) => {
+    const tracker = new MessageThreadTracker()
+    const prepare = (turn: MessageThreadInput) =>
+      prepareMessageThreadRequest(tracker, {
+        ...turn,
+        headers: new Headers(),
+        bodyText: JSON.stringify(turn.body),
+      })
+    const first = await prepare(request)
+    const bytes = new TextEncoder().encode(stream)
+    const response = first.observe(
+      new Response(bytes, {
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    )
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes)
+    return { first, next: await prepare(advance(request)) }
+  }
+
+  const control = await observe(lf)
+  const terminated = await observe(cr)
+  const unterminated = await observe(cr.slice(0, -1))
+  expect(JSON.parse(control.next.bodyText).thread.type).toBe('continue')
+  expect(JSON.parse(unterminated.next.bodyText).thread.type).toBe('create')
+  expect(JSON.parse(terminated.next.bodyText).thread.type).toBe('continue')
+  expect(terminated.first.bodyText).toBe(control.first.bodyText)
+  expect(terminated.next.bodyText).toBe(control.next.bodyText)
+})
+
 test('response cancellation clears the anchor', async () => {
   const tracker = new MessageThreadTracker()
   const request = input()

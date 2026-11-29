@@ -207,3 +207,55 @@ test('a read still in flight when the sidebar stops starts no new timer', async 
   await run.timers.advance(60_000)
   expect(run.reads).toEqual([0])
 })
+
+test.each([250, 30_000])(
+  'a stalled sidebar read times out and cannot overwrite a newer answer (cap: %s)',
+  async (retryMaxMs) => {
+    const timers = fakeTimers()
+    const signals: AbortSignal[] = []
+    const shown: string[] = []
+    const held = Promise.withResolvers<void>()
+    const schedule = createSidebarSchedule({
+      sessionId: 'ses_oc2',
+      pollRate: () => ({ pollMs: 100, retryMaxMs }),
+      onState: (state) => shown.push(state.route),
+      setTimeoutImpl: timers.setTimeoutImpl,
+      clearTimeoutImpl: timers.clearTimeoutImpl,
+      read: async (_sessionId, signal) => {
+        const index = signals.push(signal)
+        if (index === 2) await held.promise
+        return {
+          main: { quota: null },
+          fallbacks: [],
+          route: `account-${index}`,
+          relay: null,
+          fastMode: false,
+          lastUpdated: timers.now(),
+        }
+      },
+    })
+    schedule.start()
+    try {
+      const deadline = Math.min(300, retryMaxMs)
+      await timers.settle()
+      await timers.advance(100 + deadline - 1)
+      expect(signals).toHaveLength(2)
+      expect(signals[1]?.aborted).toBe(false)
+      await timers.advance(1)
+      expect(signals[1]?.aborted).toBe(true)
+      await timers.advance(199)
+      expect(signals).toHaveLength(2)
+      await timers.advance(1)
+      expect(shown).toEqual(['account-1', 'account-3'])
+      expect(signals[2]?.aborted).toBe(false)
+      held.resolve()
+      await timers.settle()
+      expect(shown).toEqual(['account-1', 'account-3'])
+      await timers.advance(100)
+      expect(shown).toEqual(['account-1', 'account-3', 'account-4'])
+    } finally {
+      schedule.stop()
+      held.resolve()
+    }
+  },
+)

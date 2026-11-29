@@ -7,7 +7,7 @@ import { createRecoveryThinkingObserver } from './refusal-fallback-thinking.ts'
 import {
   createSseFramer,
   DEFAULT_SSE_MAX_FRAME_BYTES,
-  isTerminatedSseFrame,
+  finishSseFrame,
   parseSseFrame,
   type SseEvent,
   SseFrameTooLargeError,
@@ -205,8 +205,8 @@ async function* readFrames(
       for (const bytes of framer.push(next.value)) yield decode(bytes)
     }
     eof = true
-    const tail = framer.finish()
-    if (tail && isTerminatedSseFrame(tail)) yield decode(tail)
+    const tail = finishSseFrame(framer)
+    if (tail) yield decode(tail)
   } catch (error) {
     if (error instanceof SseFrameTooLargeError)
       throw new FallbackCreditResponseTooLargeError('frame', maxBytes)

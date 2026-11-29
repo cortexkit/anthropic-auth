@@ -3,6 +3,7 @@ import {
   type AccountStorage,
   type AnthropicBillingRequest,
   type ApiKeyAccount,
+  AUXILIARY_REQUEST_TIMEOUT_MS,
   applyAnthropicApiBaseUrl,
   applyClaudeCodeHeaders,
   applyClaudeCodeMetadata,
@@ -2415,6 +2416,8 @@ async function sendAnthropicRequestAttempt(
       )
       physical.scope = scope
       let raw: Response
+      let deadline: AbortSignal | undefined
+      let primeSignal: AbortSignal | undefined
       try {
         request.signal?.throwIfAborted()
         assertHostAuthorityStable()
@@ -2426,9 +2429,25 @@ async function sendAnthropicRequestAttempt(
             lifecycle,
           }
         markRoundSent(attempt)
-        raw = await fetchResponse(destination, request)
-        options.prime?.onDispatched?.()
+        if (options.prime) {
+          deadline = AbortSignal.timeout(AUXILIARY_REQUEST_TIMEOUT_MS)
+          primeSignal = request.signal
+            ? AbortSignal.any([request.signal, deadline])
+            : deadline
+        }
+        raw = await fetchResponse(
+          destination,
+          primeSignal ? { ...request, signal: primeSignal } : request,
+        )
+        if (primeSignal) options.prime?.onDispatched?.(primeSignal)
       } catch (error) {
+        // A response can time out before headers even if the provider got it.
+        if (
+          primeSignal &&
+          deadline?.aborted &&
+          primeSignal.reason === deadline.reason
+        )
+          options.prime?.onDispatched?.(primeSignal)
         if (error === replanPiRound) throw error
         if (billing) reportAnthropicBillingFailure(billing)
         throw error

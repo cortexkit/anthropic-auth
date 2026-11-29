@@ -14,7 +14,12 @@ import {
 import type { NativeLocalPoolBinding } from './pool-binding.ts'
 import { raceWithSignal } from './request-abort.ts'
 import { isServerFallbackUsageMarker } from './server-fallback-usage.ts'
-import { createSseFramer, decodeSseFrame, parseSseFrame } from './sse.ts'
+import {
+  createSseFramer,
+  decodeSseFrame,
+  finishSseFrame,
+  parseSseFrame,
+} from './sse.ts'
 import { copyStreamResponseTiming } from './stream-completion.ts'
 
 export const MESSAGE_THREADS_BETA = 'message-threads-2026-08-12'
@@ -1558,9 +1563,22 @@ export function observeMessageThreadResponse(
           async pull(controller) {
             try {
               const chunk = await reader.read()
+              if (inspecting) {
+                try {
+                  if (chunk.done) {
+                    const tail = finishSseFrame(framer, () => {
+                      facts.rewritten = true
+                    })
+                    if (tail) parse(tail)
+                  } else {
+                    for (const frame of framer.push(chunk.value)) parse(frame)
+                  }
+                } catch {
+                  inspecting = false
+                  prepared.fail('response_rewritten')
+                }
+              }
               if (chunk.done) {
-                // An unterminated EOF tail is not a completed SSE event.
-                if (inspecting && framer.finish()) facts.rewritten = true
                 if (inspecting) {
                   prepared.complete({
                     ...facts,
@@ -1570,14 +1588,6 @@ export function observeMessageThreadResponse(
                 }
                 controller.close()
                 return
-              }
-              if (inspecting) {
-                try {
-                  for (const frame of framer.push(chunk.value)) parse(frame)
-                } catch {
-                  inspecting = false
-                  prepared.fail('response_rewritten')
-                }
               }
               controller.enqueue(chunk.value)
             } catch (error) {
