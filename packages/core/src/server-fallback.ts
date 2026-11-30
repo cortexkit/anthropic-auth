@@ -359,6 +359,7 @@ export function createServerSideFallbackStreamRewriter(options: {
   sseParseCache?: SseParseCache
 }) {
   const cache = options.sseParseCache ?? createSseParseCache()
+  const release = options.sseParseCache ? () => {} : cache.retain()
   let pending = ''
   let pendingBytes = 0
   let resync = false
@@ -518,6 +519,8 @@ export function createServerSideFallbackStreamRewriter(options: {
   }
 
   return {
+    /** Release a private cache if the stream ends without a flush. */
+    release,
     pendingLength() {
       return pendingBytes
     },
@@ -564,16 +567,20 @@ export function createServerSideFallbackStreamRewriter(options: {
       return output
     },
     flush() {
-      if (resync) {
-        resyncCarry = ''
-        return ''
+      try {
+        if (resync) {
+          resyncCarry = ''
+          return ''
+        }
+        const output = drain()
+        if (!pending) return output
+        const tail = rewriteEvent(pending, '')
+        pending = ''
+        pendingBytes = 0
+        return output + tail
+      } finally {
+        release()
       }
-      const output = drain()
-      if (!pending) return output
-      const tail = rewriteEvent(pending, '')
-      pending = ''
-      pendingBytes = 0
-      return output + tail
     },
   }
 }

@@ -141,6 +141,7 @@ export function createAnthropicStreamCompletion(response: Response) {
   // Body-rewriting wrappers remove Content-Length; keep only its validated original count.
   if (contentLength !== undefined) headers['content-length'] = contentLength
   const headersAt = timing?.headers ?? performance.now()
+  const release = cache.retain()
   let bytes = 0
   let events = 0
   let stopped = false
@@ -161,12 +162,18 @@ export function createAnthropicStreamCompletion(response: Response) {
   const end = () => {
     if (eofAt !== undefined) return
     eofAt = performance.now()
-    const tail = framer.finish()
-    // A final CR blank line is complete even though the framer waits for a possible LF.
-    if (tail && isTerminatedSseFrame(tail)) inspect(tail)
+    try {
+      const tail = framer.finish()
+      // A final CR blank line is complete even though the framer waits for a possible LF.
+      if (tail && isTerminatedSseFrame(tail)) inspect(tail)
+    } finally {
+      release()
+    }
   }
   return {
     end,
+    /** Release the cache on error or cancel, without finishing the stream. */
+    release,
     push(chunk: Uint8Array) {
       bytes += chunk.byteLength
       for (const frame of framer.push(chunk)) inspect(frame)
@@ -211,9 +218,8 @@ export function guardAnthropicStreamResponse(
   ) => void | Promise<void>,
 ): Response {
   if (!response.ok) return response
-  const completion = createAnthropicStreamCompletion(response)
   const reader = response.body?.getReader()
-  const releaseCache = sseParseCacheFor(response).retain()
+  const completion = createAnthropicStreamCompletion(response)
   return copyStreamResponseTiming(
     response,
     new Response(
@@ -223,9 +229,7 @@ export function guardAnthropicStreamResponse(
             try {
               const chunk = await reader?.read()
               if (!chunk || chunk.done) {
-                completion.end()
                 const error = completion.finish()
-                releaseCache()
                 reader?.releaseLock()
                 if (error) {
                   await onIncomplete?.(error.diagnostics)
@@ -236,14 +240,14 @@ export function guardAnthropicStreamResponse(
               completion.push(chunk.value)
               controller.enqueue(chunk.value)
             } catch (error) {
-              releaseCache()
+              completion.release()
               controller.error(error)
               await reader?.cancel(error).catch(() => {})
               reader?.releaseLock()
             }
           },
           async cancel(reason) {
-            releaseCache()
+            completion.release()
             try {
               await reader?.cancel(reason)
             } finally {

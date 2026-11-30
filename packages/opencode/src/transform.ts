@@ -2478,11 +2478,9 @@ export function createStrippedStream(
     laneStartOAuthServed?: boolean
   } = {},
 ): Response {
-  const completion =
+  const requireCompletion =
     options.requireMessageStop && response.ok && options.responseMode !== 'json'
-      ? createAnthropicStreamCompletion(response)
-      : undefined
-  if (!response.body && !completion) return response
+  if (!response.body && !requireCompletion) return response
 
   const cache = sseParseCacheFor(response)
 
@@ -2601,8 +2599,12 @@ export function createStrippedStream(
   })
 
   const releaseParseCache = jsonMode ? undefined : cache.retain()
+  const completion = requireCompletion
+    ? createAnthropicStreamCompletion(response)
+    : undefined
   const releaseCache = () => {
     if (sseDiagnostics) sseDiagnostics.last = undefined
+    completion?.release()
     releaseParseCache?.()
   }
   const stream = new ReadableStream({
