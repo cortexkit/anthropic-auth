@@ -80,9 +80,14 @@ export interface SettingsProtectionFallback {
   resolveAuthority?(): Promise<SettingsMode>
 }
 
+interface SettingsStartupDiagnostic extends SettingsMoveDiagnostic {
+  /** This start refused a stale import plan and must keep serving legacy settings. */
+  importRaceLost?: true
+}
+
 export interface StartedSettings {
   mode: SettingsMode
-  diagnostic?: SettingsMoveDiagnostic
+  diagnostic?: SettingsStartupDiagnostic
   /**
    * The settings file; empty only when no path could be resolved, which the
    * shared-runtime key treats as "no settings file".
@@ -175,7 +180,7 @@ export async function startSettings(
   }
   const move = options.start?.move ?? runSettingsMoveAtStartup
   const open = options.start?.open ?? openSettingsService
-  const diagnostic: SettingsMoveDiagnostic = {
+  const diagnostic: SettingsStartupDiagnostic = {
     outcome: refused ? 'authority-refused' : 'startup-failed',
   }
 
@@ -278,6 +283,7 @@ export async function startSettings(
       diagnostic.outcome = started.outcome
       diagnostic.blockers = started.blockers
       diagnostic.sourceReason = started.sourceReason
+      if (started.importRaceLost) diagnostic.importRaceLost = true
       moved = started.mode === 'user-file'
       // The startup move already ran the import check before choosing the
       // file, unless the file is missing and this host's import is pending.

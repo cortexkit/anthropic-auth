@@ -168,7 +168,13 @@ ${newer?.source ?? ''}
    let onResponse;
    const original = ctx.session.hook.bind(ctx.session);
    const wrapped = { ...ctx, session: { ...ctx.session, hook(name, handler, options) {
-     if (name === 'http.response') onResponse = handler;
+      if (name === 'http.response') {
+        onResponse = handler;
+        return original(name, async draft => {
+          await handler(draft);
+          draft.response = observeResponseText(draft.response);
+        }, options);
+      }
      if (name === 'http.request') {
        return original(name, async draft => {
          if (draft.kind === 'primary') {
@@ -478,18 +484,26 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
   ${
     newer
       ? `await auth(new Proxy(pi, { get(target, key) {
-    if (key !== 'registerProvider') return target[key];
-    return (provider) => target.registerProvider({ ...provider, streamSimple(model, context, options, origin) {
-      if (options?.sessionId && origin !== 'direct') {
+     if (key !== 'registerProvider') return target[key];
+     return (provider) => target.registerProvider({ ...provider, streamSimple(model, context, options, origin) {
+       const stream = provider.streamSimple(model, context, options, origin);
+       if (options?.sessionId && origin !== 'direct') {
         sendNewer = async (text, edit) => {
           const history = editHistory(context.messages, edit);
           const messages = [...history, { role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() }];
           const events = [];
           for await (const event of provider.streamSimple(model, { ...context, messages }, options, 'agent-loop')) events.push(event);
-          return events;
-        };
-      }
-      return provider.streamSimple(model, context, options, origin);
+           return events;
+         };
+         const events = stream[Symbol.asyncIterator].bind(stream);
+         stream[Symbol.asyncIterator] = async function* () {
+           for await (const event of { [Symbol.asyncIterator]: events }) {
+             if (event.type === 'text_delta') receivedText.add(event.delta);
+             yield event;
+           }
+         };
+       }
+       return stream;
     } });
   } }));`
       : ''

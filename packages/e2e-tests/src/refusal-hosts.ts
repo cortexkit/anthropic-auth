@@ -275,6 +275,7 @@ export const FixtureAnthropicPlugin = async (input) => {
             const response = await auth.fetch(url, { ...init, body: JSON.stringify(next) });
             return { status: response.status, stream: await response.text() };
           };
+          return Promise.resolve(auth.fetch(url, init)).then(observeResponseText);
         }
       }
       return auth.fetch(url, init);
