@@ -266,13 +266,24 @@ test('capacity wait beyond the in-request budget returns the refusal with its re
   }
 })
 
-test.each([
+const capacityWaitCases: [
+  string,
+  {
+    budgetMs: number
+    capacitySleeps?: number[]
+    noAnswerSleeps: number[]
+    stopWithinBudget?: boolean
+    overshootMs?: number
+    expectedSleeps: number[]
+    expectedReasks?: number
+    expectedResetDelayMs?: number
+  },
+][] = [
   [
     'the next retry leaves no ask window',
     {
       budgetMs: 6_000,
-      noAnswers: 3,
-      overshootMs: 0,
+      noAnswerSleeps: [1_000, 1_000, 1_000],
       expectedSleeps: [1_000, 1_000, 1_000],
     },
   ],
@@ -280,33 +291,65 @@ test.each([
     'the budget ends during a no-answer sleep',
     {
       budgetMs: 6_000,
-      noAnswers: 1,
+      noAnswerSleeps: [1_000],
       overshootMs: 4_000,
       expectedSleeps: [1_000, 1_000],
+    },
+  ],
+  [
+    'a late wake leaves no ask window before the deadline',
+    {
+      budgetMs: 6_000,
+      noAnswerSleeps: [1_000],
+      overshootMs: 2_000,
+      expectedSleeps: [1_000, 1_000],
+    },
+  ],
+  [
+    'a no-answer sleep would cross the hard deadline without an ask window check',
+    {
+      budgetMs: 2_400,
+      noAnswerSleeps: [1_500],
+      stopWithinBudget: false,
+      expectedSleeps: [1_000],
+    },
+  ],
+  [
+    'a second capacity refusal gives a later reset',
+    {
+      budgetMs: 6_000,
+      capacitySleeps: [1_000, 2_000],
+      noAnswerSleeps: [1_000],
+      expectedSleeps: [1_000, 2_000],
+      expectedResetDelayMs: 3_000,
     },
   ],
   [
     'the next answer arrives at the budget deadline',
     {
       budgetMs: 5_500,
-      noAnswers: 2,
-      overshootMs: 0,
+      noAnswerSleeps: [1_000, 1_000],
       expectedSleeps: [1_000, 1_000, 1_000],
+      expectedReasks: 1,
     },
   ],
-] satisfies [
-  string,
-  {
-    budgetMs: number
-    noAnswers: number
-    overshootMs: number
-    expectedSleeps: number[]
-  },
-][])(
+]
+
+test.each(capacityWaitCases)(
   'capacity wait retains the router reset when %s',
-  async (_name, { budgetMs, noAnswers, overshootMs, expectedSleeps }) => {
+  async (_name, {
+    budgetMs,
+    capacitySleeps = [1_000],
+    noAnswerSleeps,
+    stopWithinBudget = true,
+    overshootMs = 0,
+    expectedSleeps,
+    expectedReasks = 0,
+    expectedResetDelayMs = 1_000,
+  }) => {
     let now = 1_800_000_000_000
-    const resetsAtMs = 1_800_000_001_000
+    const resetsAtMs = now + expectedResetDelayMs
+    let reasks = 0
     const controller = new AbortController()
     const sleeps: number[] = []
     const notices: string[] = []
@@ -315,7 +358,8 @@ test.each([
       sleep: async (ms, signal) => {
         expect(signal).toBe(controller.signal)
         sleeps.push(ms)
-        now += ms + (sleeps.length === 2 ? overshootMs : 0)
+        now +=
+          ms + (sleeps.length === capacitySleeps.length + 1 ? overshootMs : 0)
       },
     })
     const ask = spyOn(routingAccessor, 'askRoutingUntilCapacity')
@@ -326,16 +370,23 @@ test.each([
         signal: AbortSignal | undefined,
         details: { reason: 'capacity' | 'no_answer' },
       ) => Promise<void> = sleep
-      await sleepWithReason(resetsAtMs - now, signal, { reason: 'capacity' })
-      for (let i = 0; i < noAnswers; i++)
-        await sleepWithReason(1_000, signal, { reason: 'no_answer' })
+      for (const ms of capacitySleeps)
+        await sleepWithReason(ms, signal, { reason: 'capacity' })
+      for (const ms of noAnswerSleeps)
+        await sleepWithReason(ms, signal, { reason: 'no_answer' })
+      reasks++
+      if (!stopWithinBudget)
+        return { refused: { code: 'concurrency_full', resetsAtMs } }
       now += 2_500
       return { refused: { code: 'account_selection_final' } }
     })
     try {
       await expect(
         relay.accountFor('session', 'model', [capacityAccount], {
-          capacityWait: { maxInRequestMs: budgetMs, stopWithinBudget: true },
+          capacityWait: {
+            maxInRequestMs: budgetMs,
+            ...(stopWithinBudget ? { stopWithinBudget: true as const } : {}),
+          },
           signal: controller.signal,
           onCapacityWait: () => {
             notices.push('started')
@@ -344,6 +395,7 @@ test.each([
         }),
       ).rejects.toMatchObject({ code: 'concurrency_full', resetsAtMs })
       expect(sleeps).toEqual(expectedSleeps)
+      expect(reasks).toBe(expectedReasks)
       expect(notices).toEqual(['started', 'ended'])
       expect(relay.admitted('session', capacityAccount)).toBe(false)
     } finally {
