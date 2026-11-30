@@ -476,12 +476,8 @@ export function createNativeVaultRuntime(
       setTimeout: options.setTimeout,
       clearTimeout: options.clearTimeout,
       logger: {
-        warn: (message, data) =>
-          logger.warn(
-            'claustrum',
-            message,
-            data && typeof data === 'object' ? { ...data } : undefined,
-          ),
+        warn: (message, data) => logger.warn('claustrum', message, data),
+        info: (message, data) => logger.info('claustrum', message, data),
         debug: (message) => {
           if (isVaultHosted()) logger.debug('claustrum', message)
         },

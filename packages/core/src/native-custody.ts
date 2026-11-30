@@ -168,7 +168,8 @@ export type NativeCustodyReporterSource =
   | 'relay_message_parse'
 
 export interface NativeCustodyLogger {
-  warn: (message: string, data?: unknown) => void
+  warn: (message: string, data?: { class: 'vault-unreachable' }) => void
+  info?: (message: string, data: { downMs: number }) => void
   debug: (message: string, data?: unknown) => void
 }
 
@@ -299,7 +300,11 @@ export class NativeCustodyError extends Error {
 
   constructor(code: NativeCustodyErrorCode) {
     const safeCode = nativeCode(code)
-    super(`Native custody refused: ${safeCode}`)
+    super(
+      safeCode === 'vault-unreachable'
+        ? 'The vault could not be reached. Claude requests fail until it answers again.'
+        : `Native custody refused: ${safeCode}`,
+    )
     this.name = 'NativeCustodyError'
     this.code = safeCode
   }
@@ -362,10 +367,11 @@ export function createNativeCustody(
   const hosted = isVaultHosted()
   const connect = options.connect
   const logger = options.logger
+  const now = options.now ?? Date.now
   let closed = false
   let authorityChanged = false
   let revoked = false
-  let vaultFailureWarned = false
+  let vaultDownSince: number | undefined
   let client: NativeCustodyClient | undefined
   let connecting: Promise<NativeCustodyClient> | undefined
   const onClose = new Set<() => void>()
@@ -649,10 +655,13 @@ export function createNativeCustody(
       // Only the fixed messages below reach the caller; record details never do.
       logger: {
         warn: (message) => {
-          if (message === 'skipped malformed vault record')
+          if (message === 'serving kept vault receipt') vaultLost()
+          else if (message === 'skipped malformed vault record')
             logger?.warn('Native custody inventory record skipped')
         },
-        info: () => {},
+        info: (message) => {
+          if (message === 'vault receipt serving resumed') vaultRecovered()
+        },
         debug: () => logger?.debug('Native custody failure reported'),
       },
     })
@@ -671,12 +680,21 @@ export function createNativeCustody(
   }
   if (!hosted) primitive = makePrimitive()
 
+  function vaultLost() {
+    if (vaultDownSince !== undefined) return
+    vaultDownSince = now()
+    setImmediate(() =>
+      logger?.warn('vault unreachable; Claude requests fail until it answers', {
+        class: 'vault-unreachable',
+      }),
+    )
+  }
+
   function vaultRecovered() {
-    if (!vaultFailureWarned) return
-    vaultFailureWarned = false
-    logger?.warn('Native custody vault reachable again', {
-      class: 'vault-unreachable',
-    })
+    if (vaultDownSince === undefined) return
+    const downMs = Math.max(0, now() - vaultDownSince)
+    vaultDownSince = undefined
+    setImmediate(() => logger?.info?.('vault reachable again', { downMs }))
   }
 
   async function run<T>(
@@ -710,14 +728,12 @@ export function createNativeCustody(
           error instanceof ClaustrumCredentialError &&
           classifyVaultFailure(error) === 'unreachable')
       ) {
-        if (!vaultFailureWarned) {
-          vaultFailureWarned = true
-          logger?.warn('Native custody vault unreachable', {
-            class: 'vault-unreachable',
-          })
-        }
+        // Only handle failures before common-auth owns a client here. An
+        // authorization can still refuse after a concurrent probe recovered.
+        if (!primitive) vaultLost()
         throw new NativeCustodyError('vault-unreachable')
       }
+      if (error instanceof ClaustrumCredentialError) vaultRecovered()
       // Copy no vault error details into public errors. Map only common-auth's
       // closed error kind; discard code, message, cause and data.
       throw new NativeCustodyError(

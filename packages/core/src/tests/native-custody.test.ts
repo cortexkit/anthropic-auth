@@ -741,40 +741,85 @@ describe('closed redacted error and logger boundary', () => {
     }
   })
 
-  test('warns once for failed vault authorization and once after recovery', async () => {
+  test('logs vault loss at warn and recovery at info once across several failed turns', async () => {
     const clock = vaultOutageClock(1_000)
-    const warnings: unknown[][] = []
+    const records: unknown[][] = []
     const f = fixture({
       now: clock.now,
       setTimeout: clock.setTimeout,
       clearTimeout: clock.clearTimeout,
-      logger: { warn: (...args) => warnings.push(args), debug: () => {} },
+      logger: {
+        warn: (...args) => records.push(['warn', ...args]),
+        info: (...args) => records.push(['info', ...args]),
+        debug: () => {},
+      },
     })
     const getScoped = f.client.getScoped
-    f.client.getScoped = async () => {
+    const listScoped = f.client.listScoped
+    const unreachable = async () => {
       throw Object.assign(new Error(`Vault detail ${enrollmentToken}`), {
         code: 'ECONNREFUSED',
       })
     }
+    f.client.getScoped = unreachable
+    f.client.listScoped = unreachable
+    const loss = [
+      'warn',
+      'vault unreachable; Claude requests fail until it answers',
+      { class: 'vault-unreachable' },
+    ]
     try {
-      const first = clock.finish(f.custody.authorize(identity))
-      await expect(first).rejects.toBeInstanceOf(NativeCustodyError)
-      const second = clock.finish(f.custody.authorize(identity))
-      await expect(second).rejects.toBeInstanceOf(NativeCustodyError)
-      expect(warnings).toEqual([
-        ['Native custody vault unreachable', { class: 'vault-unreachable' }],
-      ])
+      for (let turn = 0; turn < 3; turn++) {
+        await expect(
+          clock.finish(f.custody.authorize(identity)),
+        ).rejects.toMatchObject({
+          code: 'vault-unreachable',
+        })
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(records).toEqual([loss])
 
+      clock.set(21_000)
       f.client.getScoped = getScoped
+      f.client.listScoped = listScoped
       await clock.finish(f.custody.authorize(identity))
       await clock.finish(f.custody.authorize(identity))
-      expect(warnings).toEqual([
-        ['Native custody vault unreachable', { class: 'vault-unreachable' }],
-        [
-          'Native custody vault reachable again',
-          { class: 'vault-unreachable' },
-        ],
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(records).toEqual([
+        loss,
+        ['info', 'vault reachable again', { downMs: 20_000 }],
       ])
+    } finally {
+      f.custody.close()
+    }
+  })
+
+  test('a stale authorization refusal does not reopen a recovered outage', async () => {
+    const clock = vaultOutageClock(1_000)
+    const levels: string[] = []
+    const f = fixture({
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      logger: {
+        warn: () => levels.push('warn'),
+        info: () => levels.push('info'),
+        debug: () => {},
+      },
+    })
+    let gets = 0
+    f.client.getScoped = async () => {
+      if (++gets === 1)
+        throw Object.assign(new Error(), { code: 'ECONNREFUSED' })
+      // The authorize retry never answers, but the probe's listScoped does.
+      return new Promise(() => {})
+    }
+    try {
+      await expect(
+        clock.finish(f.custody.authorize(identity)),
+      ).rejects.toMatchObject({ code: 'vault-unreachable' })
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(levels).toEqual(['warn', 'info'])
     } finally {
       f.custody.close()
     }

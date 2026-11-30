@@ -226,7 +226,8 @@ test('cold authorization reports vault-unreachable after the ten-second young-ou
     expect(error).toBeInstanceOf(NativeCustodyError)
     expect(error).toMatchObject({
       code: 'vault-unreachable',
-      message: 'Native custody refused: vault-unreachable',
+      message:
+        'The vault could not be reached. Claude requests fail until it answers again.',
     })
     expect(error).not.toHaveProperty('cause')
     expect(clock.now()).toBe(10_000)

@@ -2112,18 +2112,33 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 test('during a vault outage a second request serves the kept receipt without a vault read', async () => {
   const f = await fixture()
+  const records: LogTestRecord[] = []
+  const previousLevel = getLogLevel()
+  setLogLevel('debug')
+  __setLogTestSink((record) => {
+    if (record.channel === 'claustrum') records.push(record)
+  })
+  deferCleanup(() => {
+    __setLogTestSink(null)
+    setLogLevel(previousLevel)
+  })
+  f.rows([listed, { ...listed, id: 'private-skipped-record', accountId: '' }])
   await f.runtime.refresh()
+  f.rows([listed])
   const first = await f.runtime.authorize('main')
   f.failure(unreachable())
   // Hold the background probe's listing open, so the sends below can be seen
   // to complete without waiting for it.
   const probeEntered = gate()
   const probeRelease = gate()
-  f.client.listScoped = async () => {
-    f.counts.lists++
+  const probeAnswered = gate()
+  const listScoped = f.client.listScoped
+  f.client.listScoped = async (token) => {
+    const answer = await listScoped(token)
     probeEntered.open()
     await probeRelease.wait
-    throw unreachable()
+    probeAnswered.open()
+    return answer
   }
   // The send that finds the vault unreachable asks it once, then serves the kept receipt.
   const discovered = await f.runtime.authorize('main')
@@ -2147,10 +2162,39 @@ test('during a vault outage a second request serves the kept receipt without a v
   // While that probe runs (and within a second of it) no other probe starts.
   const third = await f.runtime.authorize('main')
   expect(third.fromKeptReceipt).toBe(true)
-  await settle()
+  await new Promise<void>((resolve) => setImmediate(resolve))
   expect(f.counts.gets).toBe(2)
   expect(f.counts.lists).toBe(lists + 1)
+  const beforeRecovery: LogTestRecord[] = [
+    {
+      level: 'warn',
+      channel: 'claustrum',
+      message: 'Native custody inventory record skipped',
+      payload: undefined,
+    },
+    {
+      level: 'warn',
+      channel: 'claustrum',
+      message: 'vault unreachable; Claude requests fail until it answers',
+      payload: { class: 'vault-unreachable' },
+    },
+  ]
+  expect(records).toEqual(beforeRecovery)
+  f.clock(now + 4_500)
   probeRelease.open()
+  await probeAnswered.wait
+  await settle()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  expect(f.counts.lists).toBe(lists + 1)
+  expect(records).toEqual([
+    ...beforeRecovery,
+    {
+      level: 'info',
+      channel: 'claustrum',
+      message: 'vault reachable again',
+      payload: { downMs: 4_500 },
+    },
+  ])
 })
 
 test('our own closed refusal is not a vault outage, so another account still reads the vault', async () => {

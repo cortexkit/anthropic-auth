@@ -2496,6 +2496,30 @@ test('Pi sends using scoped credentials without host auth, and never bootstraps 
   )
 })
 
+test('Pi shows the vault outage message without sending a request', async () => {
+  const f = await fixture()
+  let sends = 0
+  globalThis.fetch = Object.assign(
+    async () => {
+      sends++
+      return success()
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const service = await f.native.service()
+  const authorize = spyOn(service, 'authorizeVault').mockRejectedValue(
+    new NativeCustodyError('vault-unreachable'),
+  )
+  deferCleanup(() => authorize.mockRestore())
+  const result = await streamCortexKitAnthropic(model, context).result()
+  expect(authorize).toHaveBeenCalled()
+  expect(result.stopReason).toBe('error')
+  expect(result.errorMessage).toBe(
+    'The vault could not be reached. Claude requests fail until it answers again.',
+  )
+  expect(sends).toBe(0)
+})
+
 test('a revoked scoped credential never falls back to local auth or a paid API route', async () => {
   const f = await fixture()
   let sends = 0
