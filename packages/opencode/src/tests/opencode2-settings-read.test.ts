@@ -595,7 +595,7 @@ async function startImportRace(firstAcquirer: 'winner' | 'loser') {
     f.starts.map((started) => [
       started.mode,
       !!started.service,
-      started.diagnostic?.importRaceLost === true,
+      started.diagnostic?.importRefused === true,
     ]),
   ).toEqual(
     firstAcquirer === 'winner'
@@ -907,7 +907,7 @@ test('OC2 loser-first runtime does not adopt the pre-import snapshot during dele
     core.isKillswitchEnabled((await loser.runtime.read()).policyStorage),
   ).toBe(true)
   expect(f.starts[0]?.service).toBeUndefined()
-  expect(f.starts[0]?.diagnostic?.importRaceLost).toBe(true)
+  expect(f.starts[0]?.diagnostic?.importRefused).toBe(true)
 })
 
 test('OC2 import loser saves store-only edits after the import record appears', async () => {
@@ -915,6 +915,7 @@ test('OC2 import loser saves store-only edits after the import record appears', 
   await f.store.updateSettings(() => ({
     quota: { minimumRemaining: { five_hour: 10 } },
     nativeAccountOrder: ['old'],
+    killswitch: { enabled: false },
   }))
   await put(f.target, { log_level: 'warn' })
   const replacement = { quota_minimum_remaining_five_hour: 42 }
@@ -931,7 +932,7 @@ test('OC2 import loser saves store-only edits after the import record appears', 
   const enable = await loser.runtime.updateSettings((settings) => {
     settings.killswitch = { enabled: true }
   })
-  expect(enable.outcome).toBe('updated')
+  expect(enable).toMatchObject({ outcome: 'refused', reason: restartText })
   await writeSettingsImportRecord(interceptor.paths, 'opencode')
   const order = await loser.runtime.updateSettings((settings) => {
     settings.nativeAccountOrder = ['new']
@@ -939,11 +940,11 @@ test('OC2 import loser saves store-only edits after the import record appears', 
   expect(order.outcome).toBe('updated')
   const mixed = await loser.runtime.updateSettings((settings) => {
     settings.nativeAccountOrder = ['discarded']
-    settings.killswitch = { enabled: false }
+    settings.killswitch = { enabled: true }
   })
   expect(mixed).toMatchObject({ outcome: 'refused', reason: restartText })
   expect(await f.store.readSettings()).toMatchObject({
-    settings: { nativeAccountOrder: ['new'], killswitch: { enabled: true } },
+    settings: { nativeAccountOrder: ['new'], killswitch: { enabled: false } },
   })
   expect(parse(await fs.readFile(f.target, 'utf8'))).toEqual(replacement)
 })

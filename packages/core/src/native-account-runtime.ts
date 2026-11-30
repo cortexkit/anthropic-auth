@@ -1636,7 +1636,11 @@ function buildNativeAccountRuntime(
       const selected = await selectedStorage()
       const service = await runtimeSettings.prepareWrite()
       const fallbackFile = runtimeSettings.fallbackFile()
-      if (!service && fallbackFile !== undefined) {
+      if (
+        !service &&
+        fallbackFile !== undefined &&
+        !runtimeSettings.legacyImportRefused()
+      ) {
         // The settings file is in charge but unavailable; a legacy write would be lost.
         const stored = await selected.store.readSettings()
         return {
@@ -1757,16 +1761,17 @@ function buildNativeAccountRuntime(
           return settings
         }
         captured.before = captureNativeSettingsEffectFields(settings)
-        if (!options.settingsDiagnostic?.importRaceLost)
-          return legacyNativeSettings(await mutate(settings))
-        // Keep the original intact until we know none of the changed fields
-        // will be ignored after the next start adopts the settings file.
+        // Keep the original intact: the import can fail while the mutator
+        // runs. A file-managed edit to the legacy store would be lost on
+        // adoption, even if the import record has not been written yet.
         const next = await mutate(structuredClone(settings))
         if (
-          changesNativeFileSettings(settings, next) &&
-          (await runtimeSettings.racedImportBlocksFileWrite())
+          options.settingsDiagnostic?.importRefused &&
+          changesNativeFileSettings(settings, next)
         ) {
-          restartRequired = true
+          restartRequired = runtimeSettings.legacyImportRefused()
+          // An in-process import may have succeeded while the mutator ran.
+          redirected = !restartRequired
           return settings
         }
         return legacyNativeSettings(next)
@@ -1780,7 +1785,10 @@ function buildNativeAccountRuntime(
       if (redirected) {
         // Adopt the user file, then write there; the legacy store is untouched.
         await runtimeSettings.prepareAction()
-        if (!(await runtimeSettings.prepareWrite()))
+        if (
+          !(await runtimeSettings.prepareWrite()) &&
+          !runtimeSettings.legacyImportRefused()
+        )
           // The file is in charge, but this host's import check has not
           // passed yet: neither source may take the write.
           return {
