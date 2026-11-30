@@ -1991,7 +1991,9 @@ test('OpenCode 2 can inspect the last SSE frames after the rewritten body reache
         ({ data }) => parse.mock.calls.filter(([text]) => text === data).length,
       )
     const inspect = (shared?: boolean) =>
-      events.map(({ event, data }) => pipeline.inspectEvent(event, data, shared))
+      events.map(({ event, data }) =>
+        pipeline.inspectEvent(event, data, shared),
+      )
     expect(counts()).toEqual([1, 1, 1, 1])
     expect(inspect()).toEqual(expected)
     expect(counts()).toEqual([2, 2, 2, 2])

@@ -2857,13 +2857,16 @@ async function sendAnthropicRequestAttempt(
               const { done, value } = await reader.read()
               if (cancelled) return
               if (done) {
-                const output = rewriter.push(decoder.decode()) + rewriter.flush()
+                const output =
+                  rewriter.push(decoder.decode()) + rewriter.flush()
                 if (output) controller.enqueue(encoder.encode(output))
                 reader.releaseLock()
                 controller.close()
                 return
               }
-              const output = rewriter.push(decoder.decode(value, { stream: true }))
+              const output = rewriter.push(
+                decoder.decode(value, { stream: true }),
+              )
               if (output) {
                 controller.enqueue(encoder.encode(output))
                 return

@@ -1086,7 +1086,9 @@ test.each(['flush', 'error', 'cancel'] as const)(
         expect((await reader.read()).done).toBe(true)
       } else if (termination === 'error') {
         upstream.error(reason)
-        await expect(reader.read()).rejects.toThrow('Could not read fallback response')
+        await expect(reader.read()).rejects.toThrow(
+          'Could not read fallback response',
+        )
       } else {
         await reader.cancel(reason)
         expect(cancel).toHaveBeenCalledWith(reason)
