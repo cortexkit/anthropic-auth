@@ -1049,36 +1049,146 @@ test('runtime refuses profileToken even when it resembles a known fingerprint', 
   }
 })
 
+const oldStageTime = new Date('2020-01-01T00:00:00Z')
+
 test('runtime writes reclaim only stale regular staging files for their state path', async () => {
   const path = await fixture()
   const directory = dirname(path)
   await mkdir(directory, { mode: 0o700 })
   const stale = `${path}.native-runtime.${randomUUID()}.partial`
   const fresh = `${path}.native-runtime.${randomUUID()}.partial`
+  // A version-1 shape: the sweep accepts only the version-4 names it creates.
+  const malformed = `${path}.native-runtime.${randomUUID().replace(/^(.{14})4/, '$11')}.partial`
   const unrelated = join(
     directory,
     `other-state.json.native-runtime.${randomUUID()}.partial`,
   )
   const link = `${path}.native-runtime.${randomUUID()}.partial`
-  const old = new Date('2020-01-01T00:00:00Z')
+  const now = 1_800_000_000_000
+  const justStale = new Date(now - (10 * 60_000 + 1_000))
+  const stillFresh = new Date(now - (10 * 60_000 - 1_000))
   await writeFile(stale, 'stale stage', { mode: 0o600 })
-  await utimes(stale, old, old)
+  await utimes(stale, justStale, justStale)
+  await writeFile(malformed, 'malformed stage name', { mode: 0o600 })
+  await utimes(malformed, oldStageTime, oldStageTime)
   await writeFile(unrelated, 'unrelated stage', { mode: 0o600 })
-  await utimes(unrelated, old, old)
+  await utimes(unrelated, oldStageTime, oldStageTime)
   await symlink(unrelated, link)
-  await lutimes(link, old, old)
+  await lutimes(link, oldStageTime, oldStageTime)
   await writeFile(fresh, 'fresh stage', { mode: 0o600 })
+  await utimes(fresh, stillFresh, stillFresh)
 
-  await updateNativeRuntime(path, storageId, () => state())
+  const clock = spyOn(Date, 'now').mockReturnValue(now)
+  try {
+    await updateNativeRuntime(path, storageId, () => state())
+  } finally {
+    clock.mockRestore()
+  }
 
   expect<unknown>(await readNativeRuntime(path, storageId)).toEqual({
     status: 'ready',
     state: full,
   })
   expect(await readFile(fresh, 'utf8')).toBe('fresh stage')
+  expect(await readFile(malformed, 'utf8')).toBe('malformed stage name')
   expect(await readFile(unrelated, 'utf8')).toBe('unrelated stage')
   expect((await lstat(link)).isSymbolicLink()).toBe(true)
   await expect(lstat(stale)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+test('runtime staging sweep does not unlink a stale file after losing its lock', async () => {
+  const path = await fixture()
+  await mkdir(dirname(path), { mode: 0o700 })
+  const stage = `${path}.native-runtime.${randomUUID()}.partial`
+  await writeFile(stage, 'stale stage', { mode: 0o600 })
+  await utimes(stage, oldStageTime, oldStageTime)
+
+  let lockMoved = false
+  const statWithLockLoss = new Proxy(fsPromises.lstat, {
+    async apply(realLstat, receiver, args) {
+      const info: unknown = await Reflect.apply(realLstat, receiver, args)
+      if (args[0] === stage && !lockMoved) {
+        await fsPromises.rename(
+          `${path}.native-runtime.lock`,
+          `${path}.fixture-lost-lock`,
+        )
+        lockMoved = true
+      }
+      return info
+    },
+  })
+  const stats = spyOn(fsPromises, 'lstat').mockImplementation(statWithLockLoss)
+  const unlinks = spyOn(fsPromises, 'unlink')
+  try {
+    await expect(
+      updateNativeRuntime(path, storageId, () => state()),
+    ).rejects.toMatchObject({ code: 'publication-refused' })
+    expect(lockMoved).toBe(true)
+    expect(unlinks).not.toHaveBeenCalledWith(stage)
+  } finally {
+    unlinks.mockRestore()
+    stats.mockRestore()
+  }
+  expect(await readFile(stage, 'utf8')).toBe('stale stage')
+})
+
+test('runtime staging sweep continues after the first stale unlink fails', async () => {
+  const path = await fixture()
+  await mkdir(dirname(path), { mode: 0o700 })
+  const stages = Array.from(
+    { length: 2 },
+    () => `${path}.native-runtime.${randomUUID()}.partial`,
+  )
+  for (const stage of stages) {
+    await writeFile(stage, 'stale stage', { mode: 0o600 })
+    await utimes(stage, oldStageTime, oldStageTime)
+  }
+
+  const attempts: string[] = []
+  const realUnlink = fsPromises.unlink
+  const unlinks = spyOn(fsPromises, 'unlink').mockImplementation(
+    async (candidate) => {
+      if (typeof candidate === 'string' && stages.includes(candidate)) {
+        attempts.push(candidate)
+        if (attempts.length === 1)
+          throw Object.assign(new Error('synthetic unlink refusal'), {
+            code: 'EACCES',
+          })
+      }
+      await realUnlink(candidate)
+    },
+  )
+  try {
+    await updateNativeRuntime(path, storageId, () => state())
+  } finally {
+    unlinks.mockRestore()
+  }
+
+  expect<unknown>(await readNativeRuntime(path, storageId)).toEqual({
+    status: 'ready',
+    state: full,
+  })
+  expect(attempts).toHaveLength(2)
+  expect(await readFile(attempts[0]!, 'utf8')).toBe('stale stage')
+  await expect(lstat(attempts[1]!)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+test('runtime staging sweep runs only once per state path', async () => {
+  const path = await fixture()
+  await updateNativeRuntime(path, storageId, () => state())
+  const stage = `${path}.native-runtime.${randomUUID()}.partial`
+  await writeFile(stage, 'late stale stage', { mode: 0o600 })
+  await utimes(stage, oldStageTime, oldStageTime)
+
+  const next = state()
+  next.accounts['local-row']!.lastUsed = 222
+  await updateNativeRuntime(path, storageId, () => next)
+
+  expect<unknown>(await readNativeRuntime(path, storageId)).toEqual({
+    status: 'ready',
+    state: next,
+  })
+  expect(await readFile(stage, 'utf8')).toBe('late stale stage')
 })
 
 test('runtime stage ownership control preserves an existing collision sentinel', async () => {
