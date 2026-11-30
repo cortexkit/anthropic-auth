@@ -232,6 +232,11 @@ test('OC2 ignores unrelated events when the host does not filter by type', async
           { type: 'session.deleted', data: { sessionID: 'ses_models' } },
           { type: 'message.updated', data: { messageID: 'msg_models' } },
           { type: 'credential.updated', data: {} },
+          {
+            type: 'credential.switched',
+            data: { integrationID: 'anthropic' },
+          },
+          { type: 'credential.switched', data: { integrationID: 'other' } },
         ]) {
           yield event
           readsAfterEachEvent.push(reads)
@@ -241,5 +246,5 @@ test('OC2 ignores unrelated events when the host does not filter by type', async
   } as never)
   expect(reads).toBe(1)
   await watcher.dispose()
-  expect(readsAfterEachEvent).toEqual([1, 1, 2])
+  expect(readsAfterEachEvent).toEqual([1, 1, 2, 3, 3])
 })
