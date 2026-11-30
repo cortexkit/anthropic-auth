@@ -746,6 +746,120 @@ test('OC2 import race shares the loser-first runtime and refuses file-held edits
   expect(await fs.readFile(f.target, 'utf8')).toBe(beforeFile)
 })
 
+async function dispatchDebugLogging(plugin: {
+  runtime: core.NativeAccountRuntime
+  source: sourceFactory.NativeSource
+}) {
+  const menu = createNativeMenuCapabilities({
+    runtime: plugin.runtime,
+    source: plugin.source,
+    start: async () => {},
+  })
+  try {
+    return await menu.dispatch(
+      { action: 'logging-level', values: { level: 'debug' } },
+      {},
+    )
+  } finally {
+    await menu.close()
+  }
+}
+
+test('OC2 does not lose a logging edit acknowledged before the import record', async () => {
+  const f = await fixture()
+  await f.store.updateSettings(() => ({
+    logging: { level: 'info' },
+    killswitch: { enabled: true },
+  }))
+  await put(f.target, { log_level: 'warn' })
+  const firstPlanned = Promise.withResolvers<void>()
+  const secondPlanned = Promise.withResolvers<void>()
+  const published = Promise.withResolvers<void>()
+  const allowRecord = Promise.withResolvers<void>()
+  let attempts = 0
+  const interceptor = await interceptImport(f, async (write) => {
+    if (++attempts === 1) {
+      firstPlanned.resolve()
+      await secondPlanned.promise
+      const result = await write()
+      published.resolve()
+      await allowRecord.promise
+      return result
+    }
+    secondPlanned.resolve()
+    await published.promise
+    return write()
+  })
+  const record = interceptor.paths.records.beside.imports.opencode
+  const winner = f.start()
+  const winnerFinishedEarly = winner.then(() => {
+    throw new Error('Winner finished before the import record gate opened')
+  })
+  let loser: ReturnType<typeof f.start> | undefined
+  const edit = await (async () => {
+    try {
+      await Promise.race([firstPlanned.promise, winnerFinishedEarly])
+      loser = f.start()
+      const plugin = await Promise.race([loser, winnerFinishedEarly])
+      expect(attempts).toBe(2)
+      expect(parse(await fs.readFile(f.target, 'utf8'))).toMatchObject({
+        killswitch_enabled: { opencode: true },
+      })
+      expect(await fs.exists(record)).toBe(false)
+      return await dispatchDebugLogging(plugin)
+    } finally {
+      secondPlanned.resolve()
+      published.resolve()
+      allowRecord.resolve()
+      await Promise.allSettled([winner, loser])
+    }
+  })()
+  expect(await fs.exists(record)).toBe(true)
+  await (await winner).dispose()
+  await (await loser)?.dispose()
+  await interceptor.dispose()
+
+  const fresh = await f.start()
+  expect(f.starts.at(-1)?.mode).toBe('user-file')
+  expect((await fresh.runtime.read()).policyStorage.logging?.level).toBe(
+    edit.ok ? 'debug' : 'warn',
+  )
+})
+
+test('OC2 does not lose a logging edit acknowledged after a non-stale import failure', async () => {
+  const f = await fixture()
+  await f.store.updateSettings(() => ({
+    logging: { level: 'info' },
+    killswitch: { enabled: true },
+  }))
+  await put(f.target, { log_level: 'warn' })
+  let attempts = 0
+  const interceptor = await interceptImport(f, async (write) => {
+    if (++attempts === 1) throw new Error('Settings writer unavailable')
+    return write()
+  })
+  const record = interceptor.paths.records.beside.imports.opencode
+  const loser = await f.start()
+  expect(attempts).toBe(1)
+  expect(await fs.exists(record)).toBe(false)
+  const winner = await f.start()
+  expect(attempts).toBe(2)
+  expect(await fs.exists(record)).toBe(true)
+  expect(loser.runtime.drainRoutingPublications).toBe(
+    winner.runtime.drainRoutingPublications,
+  )
+  const edit = await dispatchDebugLogging(loser)
+  await winner.dispose()
+  await loser.dispose()
+  await interceptor.dispose()
+
+  const fresh = await f.start()
+  expect(f.starts.at(-1)?.mode).toBe('user-file')
+  expect((await fresh.runtime.read()).policyStorage.logging?.level).toBe(
+    edit.ok ? 'debug' : 'warn',
+  )
+})
+
 test('OC2 loser-first runtime does not adopt the pre-import snapshot during deletion grace', async () => {
   const f = await fixture()
   await f.store.updateSettings(() => ({ killswitch: { enabled: true } }))
