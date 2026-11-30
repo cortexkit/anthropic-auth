@@ -109,7 +109,7 @@ async function events(output: Response): Promise<Payload[]> {
     .map((bytes) => JSON.parse(parseSseFrame(bytes).data ?? 'null'))
 }
 
-function feed() {
+function feed(onCancel?: (reason: unknown) => void) {
   let controller!: ReadableStreamDefaultController<Uint8Array>
   let cancelled = false
   const response = new Response(
@@ -117,8 +117,9 @@ function feed() {
       start(value) {
         controller = value
       },
-      cancel() {
+      cancel(reason) {
         cancelled = true
+        onCancel?.(reason)
       },
     }),
     { headers },
@@ -171,6 +172,25 @@ async function readChunk(
 function joinedRetry(stream: Response): RefusalFallbackStreamRetry {
   return { kind: 'retry', response: stream }
 }
+
+test('cancels the active upstream reader with the joined reader reason', async () => {
+  const cancel = mock((_reason: unknown) => {})
+  const upstream = feed(cancel)
+  const reader = joinRefusalFallbackStream(
+    upstream.response,
+    baseOptions,
+  ).body!.getReader()
+  const first = start(sourceModel)
+  const reason = new Error('host cancelled the joined stream')
+  try {
+    upstream.push(first)
+    expect(await readChunk(reader)).toBe(wire(first))
+  } finally {
+    await reader.cancel(reason)
+  }
+  expect(cancel).toHaveBeenCalledTimes(1)
+  expect(cancel.mock.calls[0]?.[0]).toBe(reason)
+})
 
 test('forwards thinking and text as they arrive but releases a completed tool in one chunk', async () => {
   const upstream = feed()
