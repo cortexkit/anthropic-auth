@@ -46,7 +46,10 @@ type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
 // Keep these dependencies in tests, outside Core's public type declarations.
 export type ClientParity = Assert<Same<NativeCustodyClient, CommonAuthClient>>
 export type ErrorParity = Assert<
-  Same<NativeCustodyErrorCode, ClaustrumConsumerFailureKind | 'vault-unreachable'>
+  Same<
+    NativeCustodyErrorCode,
+    ClaustrumConsumerFailureKind | 'vault-unreachable'
+  >
 >
 export type InventoryParity = Assert<
   Same<NativeCustodyInventory, VaultInventory>
@@ -767,7 +770,10 @@ describe('closed redacted error and logger boundary', () => {
       await clock.finish(f.custody.authorize(identity))
       expect(warnings).toEqual([
         ['Native custody vault unreachable', { class: 'vault-unreachable' }],
-        ['Native custody vault reachable again', { class: 'vault-unreachable' }],
+        [
+          'Native custody vault reachable again',
+          { class: 'vault-unreachable' },
+        ],
       ])
     } finally {
       f.custody.close()
