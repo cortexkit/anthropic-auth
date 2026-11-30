@@ -204,9 +204,9 @@ test('cold authorization reports vault-unreachable after the ten-second young-ou
         clock.setTimeout(() => {
           durations.push(clock.now() - started)
           reject(
-             Object.assign(new Error('Private vault endpoint detail'), {
-               code: 'ECONNREFUSED',
-               cause: new Error('Private transport detail'),
+            Object.assign(new Error('Private vault endpoint detail'), {
+              code: 'ECONNREFUSED',
+              cause: new Error('Private transport detail'),
             }),
           )
         }, 2_000)
