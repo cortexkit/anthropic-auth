@@ -370,7 +370,7 @@ for (const failure of ['absent', 'throws'] as const) {
       }),
     ).toBe('claustrum')
     await expect(f.runtime.vault.refresh()).rejects.toMatchObject({
-      code: 'unavailable',
+      code: 'vault-unreachable',
     })
     expect(await f.runtime.authorizeLocal('main')).toEqual({
       status: 'refused',
@@ -1380,7 +1380,7 @@ test('client replacement preserves retain changes made while its roster proof aw
   await expect(
     timers.finish(custody.authorize(identity)),
   ).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 

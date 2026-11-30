@@ -46,7 +46,7 @@ type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
 // Keep these dependencies in tests, outside Core's public type declarations.
 export type ClientParity = Assert<Same<NativeCustodyClient, CommonAuthClient>>
 export type ErrorParity = Assert<
-  Same<NativeCustodyErrorCode, ClaustrumConsumerFailureKind>
+  Same<NativeCustodyErrorCode, ClaustrumConsumerFailureKind | 'vault-unreachable'>
 >
 export type InventoryParity = Assert<
   Same<NativeCustodyInventory, VaultInventory>
@@ -663,7 +663,7 @@ const consumerKinds = [
 ] as const satisfies readonly ClaustrumConsumerFailureKind[]
 
 export type ErrorTestCoverage = Assert<
-  Same<(typeof consumerKinds)[number], NativeCustodyErrorCode>
+  Same<(typeof consumerKinds)[number], ClaustrumConsumerFailureKind>
 >
 
 describe('closed redacted error and logger boundary', () => {

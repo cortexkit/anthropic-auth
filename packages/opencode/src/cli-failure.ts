@@ -135,6 +135,7 @@ const CUSTODY_CODES = everyCode<NativeCustodyErrorCode>()([
   'not-enrolled',
   'invalid-token',
   'unavailable',
+  'vault-unreachable',
   'identity-changed',
   'identity-unasserted',
   'insufficient-validity',

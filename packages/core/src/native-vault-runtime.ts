@@ -475,12 +475,17 @@ export function createNativeVaultRuntime(
       env,
       setTimeout: options.setTimeout,
       clearTimeout: options.clearTimeout,
-      logger: isVaultHosted()
-        ? {
-            warn: (message) => logger.warn('claustrum', message),
-            debug: (message) => logger.debug('claustrum', message),
-          }
-        : undefined,
+      logger: {
+        warn: (message, data) =>
+          logger.warn(
+            'claustrum',
+            message,
+            data && typeof data === 'object' ? { ...data } : undefined,
+          ),
+        debug: (message) => {
+          if (isVaultHosted()) logger.debug('claustrum', message)
+        },
+      },
       onConnectionChanged: () => {
         insulaTransportEpoch++
         insula?.release()
