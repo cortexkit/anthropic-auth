@@ -1001,7 +1001,9 @@ export async function* parseSse(
   }
   const dumpObserver = dumpResponseObservers.get(response)
   let cacheDiagnosticsObserver = cacheDiagnosticsObservers.get(response)
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  // Only the lock release is needed after the loop. A structural type avoids
+  // the clash between the global and node:stream/web reader declarations.
+  let reader: { releaseLock(): void } | undefined
   // Core's byte framer ends frames at blank lines with CRLF, LF or CR line
   // endings and keeps a multibyte character split across reads in one frame,
   // so each frame is decoded once, whole. A frame without its closing blank
@@ -1012,9 +1014,10 @@ export async function* parseSse(
   let streamStart = true
 
   try {
-    reader = response.body.getReader()
+    const bodyReader = response.body.getReader()
+    reader = bodyReader
     while (true) {
-      const { done, value } = await reader.read()
+      const { done, value } = await bodyReader.read()
       if (done) {
         completion?.end()
         break
