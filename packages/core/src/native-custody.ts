@@ -247,6 +247,7 @@ export type NativeCustodyErrorCode =
   | 'not-enrolled'
   | 'invalid-token'
   | 'unavailable'
+  | 'vault-unreachable'
   | 'identity-changed'
   | 'identity-unasserted'
   | 'insufficient-validity'
@@ -270,6 +271,7 @@ function nativeCode(value: unknown): NativeCustodyErrorCode {
     case 'not-enrolled':
     case 'invalid-token':
     case 'unavailable':
+    case 'vault-unreachable':
     case 'identity-changed':
     case 'identity-unasserted':
     case 'insufficient-validity':
@@ -363,6 +365,7 @@ export function createNativeCustody(
   let closed = false
   let authorityChanged = false
   let revoked = false
+  let vaultFailureWarned = false
   let client: NativeCustodyClient | undefined
   let connecting: Promise<NativeCustodyClient> | undefined
   const onClose = new Set<() => void>()
@@ -423,7 +426,7 @@ export function createNativeCustody(
       // Local shutdown and adapter validation are not evidence of a vault outage.
       if (error instanceof NativeCustodyError)
         throw new ClaustrumConsumerError(
-          error.code,
+          error.code === 'vault-unreachable' ? 'unavailable' : error.code,
           'Native custody operation refused',
         )
       if (classifyVaultFailure(error) === 'unreachable')
@@ -645,7 +648,11 @@ export function createNativeCustody(
       // Supply logger callbacks so common-auth cannot select its default logger.
       // Only the fixed messages below reach the caller; record details never do.
       logger: {
-        warn: () => logger?.warn('Native custody inventory record skipped'),
+        warn: (message) => {
+          if (message === 'skipped malformed vault record')
+            logger?.warn('Native custody inventory record skipped')
+        },
+        info: () => {},
         debug: () => logger?.debug('Native custody failure reported'),
       },
     })
@@ -663,6 +670,14 @@ export function createNativeCustody(
     return primitive
   }
   if (!hosted) primitive = makePrimitive()
+
+  function vaultRecovered() {
+    if (!vaultFailureWarned) return
+    vaultFailureWarned = false
+    logger?.warn('Native custody vault reachable again', {
+      class: 'vault-unreachable',
+    })
+  }
 
   async function run<T>(
     operation: () => Promise<T>,
@@ -689,6 +704,20 @@ export function createNativeCustody(
       )
         revoked = true
       check(signal)
+      if (
+        error instanceof ClaustrumUnreachableError ||
+        (hosted &&
+          error instanceof ClaustrumCredentialError &&
+          classifyVaultFailure(error) === 'unreachable')
+      ) {
+        if (!vaultFailureWarned) {
+          vaultFailureWarned = true
+          logger?.warn('Native custody vault unreachable', {
+            class: 'vault-unreachable',
+          })
+        }
+        throw new NativeCustodyError('vault-unreachable')
+      }
       // Copy no vault error details into public errors. Map only common-auth's
       // closed error kind; discard code, message, cause and data.
       throw new NativeCustodyError(
@@ -727,6 +756,8 @@ export function createNativeCustody(
         check(signal)
         const owner = currentPrimitive()
         const inventory = await owner.discover(signal)
+        check(signal)
+        vaultRecovered()
         return inventory
       }, signal),
     authorize: (identity, signal) =>
@@ -756,6 +787,7 @@ export function createNativeCustody(
           signal,
         )
         check(signal)
+        if (!receipt.fromKeptReceipt) vaultRecovered()
         receipts.set(receipt, generation)
         // Fixed OAuth input narrows common-auth's two-credential-type declaration.
         // Return the original object, preserving its non-enumerable accessToken.
