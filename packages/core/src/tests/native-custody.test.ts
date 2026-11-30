@@ -34,6 +34,7 @@ import {
   type NativeCustodyOptions,
   type NativeCustodyReceipt,
 } from '../native-custody.ts'
+import { vaultOutageClock } from './vault-outage-clock.ts'
 
 type Assert<T extends true> = T
 type CommonAuthClient = Pick<
@@ -734,6 +735,42 @@ describe('closed redacted error and logger boundary', () => {
       expect(error).not.toHaveProperty('class')
       expect(JSON.stringify(error)).not.toContain(enrollmentToken)
       expect(String(error)).not.toContain(bearer)
+    }
+  })
+
+  test('warns once for failed vault authorization and once after recovery', async () => {
+    const clock = vaultOutageClock(1_000)
+    const warnings: unknown[][] = []
+    const f = fixture({
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      logger: { warn: (...args) => warnings.push(args), debug: () => {} },
+    })
+    const getScoped = f.client.getScoped
+    f.client.getScoped = async () => {
+      throw Object.assign(new Error(`Vault detail ${enrollmentToken}`), {
+        code: 'ECONNREFUSED',
+      })
+    }
+    try {
+      const first = clock.finish(f.custody.authorize(identity))
+      await expect(first).rejects.toBeInstanceOf(NativeCustodyError)
+      const second = clock.finish(f.custody.authorize(identity))
+      await expect(second).rejects.toBeInstanceOf(NativeCustodyError)
+      expect(warnings).toEqual([
+        ['Native custody vault unreachable', { class: 'vault-unreachable' }],
+      ])
+
+      f.client.getScoped = getScoped
+      await clock.finish(f.custody.authorize(identity))
+      await clock.finish(f.custody.authorize(identity))
+      expect(warnings).toEqual([
+        ['Native custody vault unreachable', { class: 'vault-unreachable' }],
+        ['Native custody vault reachable again', { class: 'vault-unreachable' }],
+      ])
+    } finally {
+      f.custody.close()
     }
   })
 
