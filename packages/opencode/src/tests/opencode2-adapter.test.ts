@@ -1917,6 +1917,14 @@ async function prepareSharedSse() {
     )
     return {
       dispose: () => native.dispose(),
+      inspectEvent(event: string, data: string, shared = true) {
+        return native.adapter.inspectEvent?.({
+          transport: 'http',
+          event,
+          data,
+          attempt: shared ? attempt : { ...attempt, data: undefined },
+        })
+      },
       async reply(response: Response) {
         const rewritten = await native.adapter.rewriteResponse?.({
           ...attempt,
@@ -1955,6 +1963,41 @@ test('OpenCode 2 parses each distinct streamed SSE frame once across response st
     )
     // The tool-name edit is the last stage. No stage parses its output.
     expect(counts).toEqual([...Array<number>(14).fill(1), 0])
+  } finally {
+    parse.mockRestore()
+    pipeline.dispose()
+  }
+})
+
+test('OpenCode 2 can inspect the last SSE frames after the rewritten body reaches EOF', async () => {
+  const pipeline = await prepareSharedSse()
+  const parse = spyOn(JSON, 'parse')
+  try {
+    const bytes = await pipeline.reply(sseResponse(sharedSseFrames.join('')))
+    const frames = core.createSseFramer().push(bytes).slice(-4)
+    const expected = [
+      { outputStarted: true },
+      undefined,
+      undefined,
+      { done: true },
+    ]
+    const events = frames.map((frame) => {
+      const { event, data } = core.parseSseFrame(core.decodeSseFrame(frame))
+      if (!data) throw new Error('Missing SSE payload')
+      return { event: event || 'message', data }
+    })
+    const counts = () =>
+      events.map(
+        ({ data }) => parse.mock.calls.filter(([text]) => text === data).length,
+      )
+    const inspect = (shared?: boolean) =>
+      events.map(({ event, data }) => pipeline.inspectEvent(event, data, shared))
+    expect(counts()).toEqual([1, 1, 1, 1])
+    expect(inspect()).toEqual(expected)
+    expect(counts()).toEqual([2, 2, 2, 2])
+    expect(inspect()).toEqual(expected)
+    expect(counts()).toEqual([3, 3, 3, 3])
+    expect(inspect(false)).toEqual(expected)
   } finally {
     parse.mockRestore()
     pipeline.dispose()

@@ -1,5 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { __setLogTestSink, type LogTestRecord } from '../logger.ts'
+import { createServerSideFallbackStreamRewriter } from '../server-fallback.ts'
+import { sseParseCacheFor } from '../sse.ts'
 import {
   copyStreamResponseTiming,
   createAnthropicStreamCompletion,
@@ -7,6 +9,26 @@ import {
 } from '../stream-completion.ts'
 
 afterEach(() => __setLogTestSink(null))
+
+test('completion and fallback flush leave the caller’s SSE lease live', () => {
+  const response = new Response()
+  const payload = '{"type":"message_stop"}'
+  const frame = `data: ${payload}\n\n`
+  const cache = sseParseCacheFor(response)
+  const release = cache.retain()
+  const completion = createAnthropicStreamCompletion(response)
+  const fallback = createServerSideFallbackStreamRewriter({
+    requestedModel: 'claude-fable-5',
+    sseParseCache: cache,
+  })
+  completion.push(new TextEncoder().encode(frame))
+  const cached = cache.json(payload)
+  expect(completion.finish()).toBeUndefined()
+  expect(fallback.push(frame) + fallback.flush()).toBe(frame)
+  expect(cache.json(payload)).toBe(cached)
+  release()
+  expect(cache.json(payload)).not.toBe(cached)
+})
 
 test('physical Content-Length survives wrappers that remove the body length header', () => {
   const source = new Response('', { headers: { 'content-length': '0' } })
