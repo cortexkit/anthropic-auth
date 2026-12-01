@@ -33,6 +33,7 @@ import {
   getWaitForReset,
   isDumpEnabled,
   type LogTestRecord,
+  MAX_HOST_RETRY_MS,
   type NativeAccountRuntime,
   type NativeCustodyClient,
   type NativePoolPaths,
@@ -454,6 +455,7 @@ describe('OC2 shared routing relay', () => {
 
   async function provedRetry({
     mode = 'sticky-balanced',
+    maxSameAccountWait,
     spare = false,
     single = false,
     unavailableSpare = false,
@@ -461,6 +463,7 @@ describe('OC2 shared routing relay', () => {
     quotaFor,
   }: {
     mode?: 'sticky-balanced' | 'main-first'
+    maxSameAccountWait?: 'max'
     spare?: boolean
     single?: boolean
     unavailableSpare?: boolean
@@ -476,6 +479,11 @@ describe('OC2 shared routing relay', () => {
       mode,
       spare: spare || unavailableSpare,
     })
+    if (maxSameAccountWait)
+      await fixture.runtime.updateSettings((settings) => ({
+        ...settings,
+        routing: { mode, maxSameAccountWait },
+      }))
     if (single || unavailableSpare) {
       fixture.setState(
         (single ? workLogin : spareLogin).credential_id,
@@ -574,8 +582,8 @@ describe('OC2 shared routing relay', () => {
     expect(first.headers.get('authorization')).toBe(
       'Bearer sk-ant-oat01-oauth:anthropic',
     )
-    const warm = () =>
-      sessionCacheActivity.record(input.sessionID, 'main', 300_000, now)
+    const warm = (ttl = 300_000) =>
+      sessionCacheActivity.record(input.sessionID, 'main', ttl, now)
     return {
       now,
       clock,
@@ -595,6 +603,13 @@ describe('OC2 shared routing relay', () => {
       script(answer: unknown) {
         scripted = () => answer
       },
+      scriptRemovedLogin(login: RoutingLogin) {
+        scripted = async () => {
+          fixture.removeCredential(login.credential_id)
+          await fixture.runtime.vault.refresh()
+          return login
+        }
+      },
       scriptSpareAfterItSignsIn() {
         scripted = async () => {
           fixture.setState(spareLogin.credential_id, 'active')
@@ -608,13 +623,18 @@ describe('OC2 shared routing relay', () => {
           return undefined
         }
       },
+      advance(ms: number) {
+        clock.advance(ms)
+        setSystemTime(new Date(Date.now() + ms))
+      },
       overrides: () =>
         debug.mock.calls.filter(
           ([area, message]) =>
             area === 'routing-relay' &&
             message === 'Using local account choice',
         ),
-      retry: () => host.retry(false, input),
+      retry: (attempt?: number) =>
+        host.retry(false, input, undefined, undefined, attempt),
       send: () => host.send(input),
       account: () =>
         host.installation.installation.accountFor(input.sessionID, 'primary'),
@@ -656,6 +676,178 @@ describe('OC2 shared routing relay', () => {
     })
     expect(f.clock.sleep).not.toHaveBeenCalled()
   }
+
+  function expectOrdinaryRetry(request: Record<string, unknown> | undefined) {
+    const offered = offeredAccounts(request)
+    expect(offered).toHaveLength(2)
+    expect(offered).toEqual(expect.arrayContaining([defaultLogin, workLogin]))
+    expect(request?.mode).not.toBe('continue')
+    expect(request?.warm_credential).toBe(defaultLogin.credential_id)
+    expect(request?.exhausted).toBeUndefined()
+  }
+
+  test('row B #1 and #2 sticky-balanced accepts the run login and reports the served retry', async () => {
+    const f = await provedRetry()
+    let request = f.first
+    for (const [index, delayMs] of [2_314, 3_271].entries()) {
+      await f.host.response(request, 429, f.input, {
+        'retry-after-ms': String(delayMs),
+      })
+      expect(await f.retry(index + 1)).toEqual({ retry: true, delay: delayMs })
+      expect(f.asks).toHaveLength(index + 2)
+      expectOrdinaryRetry(f.asks[index + 1])
+      expect(f.relay.shouldReport(f.input.sessionID)).toBe(true)
+      f.advance(delayMs)
+      request = await f.send()
+      expect(request.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-oauth:anthropic',
+      )
+    }
+    await f.host.response(request, 200, f.input)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(f.overrides()).toEqual([])
+    expect(f.reports).toContainEqual(
+      expect.objectContaining({ outcome: 'served', ...defaultLogin }),
+    )
+    expect(
+      f.reports.filter(
+        (report) => (report as { phase?: string }).phase === 'start',
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        kind: 'wait',
+        reason: 'rate_limited',
+        attempt: 1,
+        next_ms: f.now + 2_314,
+      }),
+      expect.objectContaining({
+        kind: 'wait',
+        reason: 'rate_limited',
+        attempt: 2,
+        next_ms: f.now + 2_314 + 3_271,
+      }),
+    ])
+  })
+
+  test.each(['another login', 'explicit hold', 'no answer'] as const)(
+    'row B #1 sticky-balanced handles an ordinary retain ask with %s',
+    async (variant) => {
+      const f = await provedRetry()
+      if (variant === 'another login') f.script(workLogin)
+      else if (variant === 'explicit hold')
+        f.script({ ...defaultLogin, hold: { retry_after_ms: 2_799 } })
+      else f.noAnswer()
+      await f.host.response(f.first, 429, f.input, { 'retry-after-ms': '4200' })
+      const delay = {
+        'another login': 0,
+        'explicit hold': 2_799,
+        'no answer': 4_200,
+      }
+      expect(await f.retry()).toEqual({ retry: true, delay: delay[variant] })
+      expect(f.asks).toHaveLength(2)
+      expectOrdinaryRetry(f.asks[1])
+      expect(f.relay.shouldReport(f.input.sessionID)).toBe(true)
+      expect(f.overrides()).toHaveLength(variant === 'no answer' ? 1 : 0)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(
+        f.reports.filter(
+          (report) => (report as { phase?: string }).phase === 'start',
+        ),
+      ).toEqual(
+        variant === 'another login'
+          ? []
+          : [
+              expect.objectContaining({
+                kind: 'wait',
+                reason:
+                  variant === 'explicit hold' ? 'routing_hold' : 'rate_limited',
+                next_ms: f.now + delay[variant],
+              }),
+            ],
+      )
+      f.advance(delay[variant])
+      const request = await f.send()
+      const login = variant === 'another login' ? workLogin : defaultLogin
+      expect(request.headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${login.credential_id}`,
+      )
+    },
+  )
+
+  test('row B revalidation sticky-balanced rejects an offered login removed during the ask', async () => {
+    const f = await provedRetry()
+    f.scriptRemovedLogin(workLogin)
+    await f.host.response(f.first, 429, f.input, { 'retry-after-ms': '4200' })
+    expect(await f.retry()).toEqual({ retry: true, delay: 4_200 })
+    expect(f.asks).toHaveLength(2)
+    expectOrdinaryRetry(f.asks[1])
+    expect(f.overrides()).toHaveLength(1)
+    expect(f.relay.shouldReport(f.input.sessionID)).toBe(false)
+    expect(
+      f.relay.admitted(f.input.sessionID, {
+        accountIdentity: workLogin.account_id,
+        credentialId: workLogin.credential_id,
+      }),
+    ).toBe(false)
+    f.advance(4_200)
+    expect((await f.send()).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic',
+    )
+  })
+
+  test('row A held login sticky-balanced skips continue at cap re-entry and asks after expiry', async () => {
+    const f = await provedRetry({ maxSameAccountWait: 'max' })
+    f.warm(3_600_000)
+    f.script(defaultLogin)
+    const reset = f.now + MAX_HOST_RETRY_MS + 10_000
+    const holdMs = stickyRetryAfterWithJitter(f.input.sessionID, 910) * 1000
+    const admitted = () =>
+      f.relay.admitted(f.input.sessionID, {
+        accountIdentity: defaultLogin.account_id,
+        credentialId: defaultLogin.credential_id,
+      })
+    await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+    expect(await f.retry()).toEqual({ retry: true, delay: MAX_HOST_RETRY_MS })
+    expectContinue(f, { limit_window: 'five_hour', resets_at_ms: reset })
+    expect(admitted()).toBe(true)
+
+    f.advance(MAX_HOST_RETRY_MS)
+    const retry = await f.send()
+    expect(retry.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic',
+    )
+    await f.host.response(retry, 429, f.input, fiveHourRefusal(reset))
+    expect(f.asks).toHaveLength(2)
+    expect(await f.retry(2)).toEqual({
+      retry: true,
+      delay: holdMs - MAX_HOST_RETRY_MS,
+    })
+    expect(f.asks).toHaveLength(2)
+    expect(f.overrides()).toEqual([])
+    expect(admitted()).toBe(true)
+    expect(f.relay.shouldReport(f.input.sessionID)).toBe(true)
+
+    f.advance(holdMs - MAX_HOST_RETRY_MS + 1)
+    const afterExpiry = await f.send()
+    expect(afterExpiry.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic',
+    )
+    const nextReset = Date.now() + 5_000
+    await f.host.response(afterExpiry, 429, f.input, fiveHourRefusal(nextReset))
+    expect(await f.retry(3)).toEqual({ retry: true, delay: 0 })
+    expect(f.asks).toHaveLength(3)
+    expect(f.asks[2]?.mode).toBe('continue')
+    expect(f.asks[2]?.exhausted).toMatchObject({
+      account: defaultLogin.account_id,
+      credential_id: defaultLogin.credential_id,
+      resets_at_ms: nextReset,
+    })
+    expect(f.overrides()).toEqual([])
+    expect(f.relay.shouldReport(f.input.sessionID)).toBe(true)
+    expect((await f.send()).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic:work',
+    )
+  })
 
   test.each(['hold', 'migrate'] as const)(
     'row A sticky-balanced takes another login from continue instead of local %s',
@@ -3181,6 +3373,7 @@ async function vaultWithFallback(
     discoveries: () => discoveries,
     setState: (credentialId: string, state: string) =>
       states.set(credentialId, state),
+    removeCredential: (credentialId: string) => identities.delete(credentialId),
     setDefaultIdentity: (next: string) => {
       identities.set('oauth:anthropic', next)
     },

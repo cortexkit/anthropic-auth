@@ -267,6 +267,27 @@ function startAccountLimitHold(sessionId: string, holdMs: number): RetryHold {
   return { hold: { delayMs } }
 }
 
+function retainDelayMs(headers?: Headers) {
+  return Number(
+    stickyRetainRetryHeaders(headers ?? new Headers()).get('retry-after-ms'),
+  )
+}
+
+function startRateLimitHold(
+  sessionId: string,
+  delayMs: number,
+  counter: StickyQuotaRetryCounter,
+): RetryHold {
+  startRoutingWait({
+    sessionId,
+    reason: 'rate_limited',
+    delayMs,
+    nextMs: Date.now() + delayMs,
+    attempt: counter.attempt(sessionId),
+  })
+  return { hold: { delayMs } }
+}
+
 function hasSharedRouting() {
   try {
     return (
@@ -327,25 +348,12 @@ function stickyHold(
       accountId: account.id,
     },
   )
-  if (decision.action === 'retain') {
-    const result = {
-      hold: {
-        delayMs: Number(
-          stickyRetainRetryHeaders(responseHeaders ?? new Headers()).get(
-            'retry-after-ms',
-          ),
-        ),
-      },
-    }
-    startRoutingWait({
-      sessionId: input.sessionID,
-      reason: 'rate_limited',
-      delayMs: result.hold.delayMs,
-      nextMs: Date.now() + result.hold.delayMs,
-      attempt: counter.attempt(input.sessionID),
-    })
-    return result
-  }
+  if (decision.action === 'retain')
+    return startRateLimitHold(
+      input.sessionID,
+      retainDelayMs(responseHeaders),
+      counter,
+    )
   if (holdMs === undefined) return undefined
   grant(account.id, Date.now() + holdMs)
   return startAccountLimitHold(input.sessionID, holdMs)
@@ -474,7 +482,13 @@ export function createNativeAnthropicSource(
   // forgetSession, which also bounds the map.
   const grantedHolds = new Map<
     string,
-    { accountId: string; untilMs: number; login?: string; admissionOnly?: true }
+    {
+      accountId: string
+      accountIdentity?: string
+      untilMs: number
+      login?: string
+      admissionOnly?: true
+    }
   >()
   const turnIds = new Map<string, string>()
   // Vault mode keeps session affinity in its own file, named by the snapshot,
@@ -736,16 +750,13 @@ export function createNativeAnthropicSource(
     return undefined
   }
 
-  const provedQuotaFailure = (
+  const sharedQuotaFailure = (
     input: ChooseAccountInput,
     snapshot: NativeAccountSnapshot,
     modelID: string,
+    chargeUnconfirmedRetry = false,
   ) => {
-    if (
-      input.phase !== 'retry' ||
-      input.rerouteFrom?.limit.status !== 429 ||
-      !hasSharedRouting()
-    )
+    if (input.phase !== 'retry' || input.rerouteFrom?.limit.status !== 429)
       return undefined
     // Confirmed exhaustion is evidence about the refused login, not a local
     // eligibility check. The login may already be below the user's minimum
@@ -761,14 +772,36 @@ export function createNativeAnthropicSource(
       Date.now(),
       false,
     )
+    const unconfirmedRetry =
+      chargeUnconfirmedRetry &&
+      getRoutingMode(snapshot.policyStorage) === 'sticky-balanced' &&
+      eligible(account, snapshot, modelID, input.sessionID)
+        ? {
+            counter: stickyQuotaRetries,
+            sessionId: input.sessionID,
+            turnId: turnIds.get(input.sessionID) ?? input.kind,
+            accountId: account.id,
+          }
+        : undefined
     const { decision, holdMs, quota, now } = quotaFailureDecision(
       input,
       snapshot,
       account,
       modelID,
       responseHeaders,
+      unconfirmedRetry,
     )
-    if (decision.action === 'retain') return undefined
+    if (decision.action === 'retain')
+      return {
+        kind: 'unconfirmed' as const,
+        account,
+        delayMs: unconfirmedRetry ? retainDelayMs(responseHeaders) : undefined,
+      }
+    if (
+      decision.action === 'migrate' &&
+      decision.reason === 'unconfirmed-retry-limit'
+    )
+      return { kind: 'unconfirmed' as const, account, delayMs: undefined }
     const exhausted = chooseExhaustedWindow(
       provedLimitWindows(responseHeaders ?? new Headers(), quota, modelID, now),
       now,
@@ -777,7 +810,13 @@ export function createNativeAnthropicSource(
       key({ ...input, modelID }, account.id),
     )?.receivedAt
     const holdUntilMs = holdMs === undefined ? undefined : now + holdMs
-    return { account, holdUntilMs, exhausted, observedAtMs }
+    return {
+      kind: 'proved' as const,
+      account,
+      holdUntilMs,
+      exhausted,
+      observedAtMs,
+    }
   }
 
   const hasGrantedHold = (
@@ -822,6 +861,7 @@ export function createNativeAnthropicSource(
     if (holdUntil !== undefined) {
       grantedHolds.set(scope.sessionID, {
         accountId: account.id,
+        accountIdentity: account.accountIdentity,
         login: confirmedRefusalLogin(account),
         untilMs: holdUntil,
       })
@@ -831,6 +871,7 @@ export function createNativeAnthropicSource(
     if (blocker)
       grantedHolds.set(scope.sessionID, {
         accountId: account.id,
+        accountIdentity: account.accountIdentity,
         login: confirmedRefusalLogin(account),
         untilMs: blocker.resetAt,
         admissionOnly: true,
@@ -1068,6 +1109,33 @@ export function createNativeAnthropicSource(
     account.source === expected.source &&
     account.accountIdentity === expected.accountIdentity &&
     account.credentialId === expected.credentialId
+  const heldRetryUntil = (
+    input: ChooseAccountInput,
+    snapshot: NativeAccountSnapshot,
+    modelID: string,
+  ) => {
+    const refused = input.rerouteFrom
+    const held = grantedHolds.get(input.sessionID)
+    if (
+      input.phase !== 'retry' ||
+      refused?.limit.status !== 429 ||
+      held?.accountId !== refused.accountId ||
+      held.untilMs <= Date.now()
+    )
+      return undefined
+    const served = servedAccounts.get(
+      key({ ...input, modelID }, held.accountId),
+    )
+    const account = snapshot.accounts.find((row) => row.id === held.accountId)
+    if (
+      account &&
+      nativeAccountCanServe(account) &&
+      account.accountIdentity === held.accountIdentity &&
+      confirmedRefusalLogin(account) === held.login &&
+      (!served || sameAccount(account, served.account))
+    )
+      return held.untilMs
+  }
   const recordServed = (scope: RequestScope, account: NativeAccountView) => {
     servedBy.set(scope.sessionID, account.id)
     const servedKey = key(scope, account.id)
@@ -1451,7 +1519,25 @@ export function createNativeAnthropicSource(
         return undefined
       if (input.phase === 'request') servedTurns.delete(input.sessionID)
       const lastRefuser = input.rerouteFrom?.accountId
-      const proved = provedQuotaFailure(input, snapshot, modelID)
+      const sharedRouting = hasSharedRouting()
+      const heldUntil = sharedRouting
+        ? heldRetryUntil(input, snapshot, modelID)
+        : undefined
+      // Wait only until the original hold expires. Asking again would clear
+      // the routing admission that lets the refused login retry.
+      if (heldUntil !== undefined)
+        return startAccountLimitHold(
+          input.sessionID,
+          Math.max(0, heldUntil - Date.now()),
+        )
+      const failure = sharedRouting
+        ? sharedQuotaFailure(input, snapshot, modelID, true)
+        : undefined
+      const proved = failure?.kind === 'proved' ? failure : undefined
+      const retainDelay = (account: NativeAccountView) =>
+        failure?.kind === 'unconfirmed' && sameAccount(account, failure.account)
+          ? failure.delayMs
+          : undefined
       const localLimitHold = (
         account: NativeAccountView,
         holdUntilMs: number,
@@ -1627,12 +1713,16 @@ export function createNativeAnthropicSource(
           routingChoiceMatches(advice, continueFrom)
             ? proved?.holdUntilMs
             : undefined
+        const retainMs =
+          account && account.id === lastRefuser
+            ? retainDelay(account)
+            : undefined
         const acceptsRoutingPick = (pick: NativeAccountView) => {
           if (confirmedBlocker(input, pick, modelID, true)) {
             refusedRoutingPick = true
             return false
           }
-          if (pick.id === lastRefuser) return false
+          if (pick.id === lastRefuser && retainMs === undefined) return false
           return input.phase !== 'retry' || !blockerFor(pick)
         }
         if (
@@ -1667,12 +1757,14 @@ export function createNativeAnthropicSource(
               preferWarmRetryAccount:
                 input.phase === 'retry' &&
                 !advice.hold &&
-                implicitHoldUntil === undefined,
+                implicitHoldUntil === undefined &&
+                retainMs === undefined,
               retryPool: retryPool([account]),
             }),
           )
           active.signal.throwIfAborted()
-          if (selected?.migrated) stickyQuotaRetries.clear(input.sessionID)
+          if (selected?.migrated && retainMs === undefined)
+            stickyQuotaRetries.clear(input.sessionID)
           if (selected) {
             if (implicitHoldUntil !== undefined)
               return localLimitHold(account, implicitHoldUntil)
@@ -1686,6 +1778,12 @@ export function createNativeAnthropicSource(
               })
               return { hold: { delayMs: advice.hold.retry_after_ms } }
             }
+            if (retainMs !== undefined)
+              return startRateLimitHold(
+                input.sessionID,
+                retainMs,
+                stickyQuotaRetries,
+              )
             return selected.accountId
           }
         }
@@ -1727,6 +1825,10 @@ export function createNativeAnthropicSource(
         if (account && nativeAccountCanServe(account))
           return localLimitHold(account, proved.holdUntilMs)
       }
+      const refused = oauth.find((row) => row.id === lastRefuser)
+      const retainMs = refused && retainDelay(refused)
+      if (retainMs !== undefined)
+        return startRateLimitHold(input.sessionID, retainMs, stickyQuotaRetries)
       const terminal = await terminalPoolDecision(
         input,
         snapshot,
@@ -1751,7 +1853,7 @@ export function createNativeAnthropicSource(
         })
         return hold
       }
-      const hold = proved
+      const hold = sharedRouting
         ? undefined
         : stickyHold(
             input,
@@ -1764,6 +1866,7 @@ export function createNativeAnthropicSource(
               const account = oauth.find((row) => row.id === accountId)
               grantedHolds.set(input.sessionID, {
                 accountId,
+                accountIdentity: account?.accountIdentity,
                 untilMs,
                 login: account && confirmedRefusalLogin(account),
               })
@@ -2463,8 +2566,23 @@ export function createNativeAnthropicSource(
           limit: { status: 429, reason: 'provider-429' },
         },
       }
-      const proved = provedQuotaFailure(retry, snapshot, modelID)
+      const sharedRouting = hasSharedRouting()
+      if (
+        sharedRouting &&
+        heldRetryUntil(retry, snapshot, modelID) !== undefined
+      )
+        return undefined
+      const failure = sharedRouting
+        ? sharedQuotaFailure(retry, snapshot, modelID)
+        : undefined
+      const proved = failure?.kind === 'proved' ? failure : undefined
       if (proved?.holdUntilMs !== undefined) return undefined
+      // Only the retry hook counts a same-login retry and acts on the answer.
+      if (
+        failure?.kind === 'unconfirmed' &&
+        getRoutingMode(snapshot.policyStorage) === 'sticky-balanced'
+      )
+        return undefined
       // The response-text probe must not replace the retry hook's continue
       // with an ordinary ask or clear the login's admission before it.
       const advice = proved
