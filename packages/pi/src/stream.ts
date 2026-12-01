@@ -3135,6 +3135,8 @@ export async function firstStreamingError(
 // able to hand it back without treating a skipped lane start as a refusal.
 const skippedPaidLaneStart = new Response(null, { status: 204 })
 
+const ROUTING_NO_ANSWER_WAIT_MS = 240_000
+
 async function executeWithFallback(options: {
   model: Model<Api>
   context: Context
@@ -3604,6 +3606,7 @@ async function executeWithFallback(options: {
           routingCandidates(snapshot.accounts),
           {
             capacityWait: 'wait',
+            maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
             signal,
             onCapacityWait: options.onCapacityWait,
             warmCredentialId: routingWarmCredential(
@@ -3708,6 +3711,7 @@ async function executeWithFallback(options: {
         routingCandidates(snapshot.accounts),
         {
           capacityWait: 'wait',
+          maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
           signal: options.streamOptions?.signal,
           onCapacityWait: options.onCapacityWait,
           warmCredentialId: routingWarmCredential(

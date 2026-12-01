@@ -2,6 +2,7 @@ import { afterEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as timers from 'node:timers/promises'
 import { gunzipSync } from 'node:zlib'
 import * as core from '@cortexkit/anthropic-auth-core'
 import {
@@ -1638,7 +1639,7 @@ describe('Pi shared routing relay', () => {
         undefined,
         wait,
       )
-    return { send, sends, bodies }
+    return { send, sends, bodies, storagePath }
   }
 
   test.each(['sticky-balanced', 'main-first'] as const)(
@@ -1747,6 +1748,97 @@ describe('Pi shared routing relay', () => {
         expect(result.stopReason).toBe('stop')
         expect(asks).toBe(2)
         expect(f.sends).toEqual(['Bearer sk-ant-oat01-fallback-access'])
+      }
+    },
+  )
+
+  test.each(['injected clock', 'default clock without a wait observer'])(
+    'Pi stops after four minutes of unanswered capacity re-asks with the %s',
+    async (clock) => {
+      const { storagePath, sends } = await fixture()
+      let now = Date.now()
+      const start = now
+      const firstReset = start + 300_000
+      const nextCapacityAsk = firstReset + 180_000
+      const lastReset = nextCapacityAsk + 330_000
+      const deadline = lastReset + 240_000
+      const asks: number[] = []
+      const realSetTimeout = globalThis.setTimeout
+      const fakeNow =
+        clock === 'injected clock' ? undefined : spyOn(Date, 'now')
+      const fakeTimer = fakeNow ? spyOn(globalThis, 'setTimeout') : undefined
+      const fakeSleep = fakeNow ? spyOn(timers, 'setTimeout') : undefined
+      fakeNow?.mockImplementation(() => now)
+      // Move the wall clock only for timers that fire. The router's answer
+      // clears each ask's timer before it can fire.
+      const accelerateTimer = <Args extends unknown[]>(
+        callback: (...args: Args) => void,
+        ms = 0,
+        ...args: Args
+      ) =>
+        realSetTimeout(() => {
+          now += ms
+          callback(...args)
+        }, 0)
+      fakeTimer?.mockImplementation(
+        Object.assign(accelerateTimer, {
+          __promisify__: realSetTimeout.__promisify__,
+        }),
+      )
+      fakeSleep?.mockImplementation(
+        (ms, value) => new Promise((resolve) => setTimeout(resolve, ms, value)),
+      )
+      const relay =
+        clock === 'injected clock'
+          ? core.createRoutingRelay(undefined, {
+              now: () => now,
+              sleep: async (ms) => {
+                now += ms
+              },
+            })
+          : undefined
+      globals[routingKey] = () => ({
+        accountFor: async () => {
+          asks.push(now)
+          if (asks.length === 1 || now === nextCapacityAsk)
+            return {
+              refused: {
+                code: 'concurrency_full',
+                resets_at_ms: asks.length === 1 ? firstReset : lastReset,
+              },
+            }
+          // A different refusal ends the test if Pi fails to enforce its bound.
+          if (now >= deadline)
+            return { refused: { code: 'account_selection_final' } }
+        },
+      })
+      try {
+        await expect(
+          __executePiWithFallbackForTest({
+            model: anthropicModel,
+            context: anthropicContext,
+            storagePath,
+            streamOptions: { sessionId: 'ses_pi_routing_relay' },
+            ...(relay ? { routingState: { relay } } : {}),
+          }),
+        ).rejects.toMatchObject({
+          name: 'RoutingRefusalError',
+          code: 'concurrency_full',
+          status: 429,
+          reason: 'no_answer',
+          resetsAtMs: lastReset,
+          message:
+            'Every Claude account is at its concurrent-request limit. Send the message again in a few minutes.',
+        })
+        expect(asks.slice(0, 2)).toEqual([start, firstReset])
+        expect(asks[asks.indexOf(nextCapacityAsk) + 1]).toBe(lastReset)
+        expect(asks.at(-1)).toBeLessThan(deadline)
+        expect(now).toBe(deadline)
+        expect(sends).toEqual([])
+      } finally {
+        fakeSleep?.mockRestore()
+        fakeTimer?.mockRestore()
+        fakeNow?.mockRestore()
       }
     },
   )

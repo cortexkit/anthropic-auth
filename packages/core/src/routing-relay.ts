@@ -30,6 +30,7 @@ export type RoutingChoice = {
 type RoutingSubject = { accountIdentity?: string; credentialId?: string }
 type RoutingAskOptions = {
   capacityWait: 'wait' | { maxInRequestMs: number; stopWithinBudget?: true }
+  maxNoAnswerWaitMs?: number
   signal?: AbortSignal
   warmCredentialId?: string
   onCapacityWait?: () => () => void
@@ -82,6 +83,7 @@ const CAPACITY_STOP_MESSAGE =
 /** Fixed text avoids exposing router internals. */
 export class RoutingRefusalError extends Error {
   readonly code: RoutingRefusal['refused']['code']
+  readonly reason?: 'no_answer'
   readonly retryAfterSecs?: number
   readonly resetsAtMs?: number
   readonly status: number
@@ -90,6 +92,7 @@ export class RoutingRefusalError extends Error {
     refusal: RoutingRefusal['refused'],
     now = Date.now(),
     manualCapacityRetry = false,
+    reason?: RoutingRefusalError['reason'],
   ) {
     super(
       refusal.code === 'account_selection_final'
@@ -102,6 +105,7 @@ export class RoutingRefusalError extends Error {
     )
     this.name = 'RoutingRefusalError'
     this.code = refusal.code
+    this.reason = reason
     this.resetsAtMs = refusal.resetsAtMs
     this.status = refusal.code === 'account_selection_final' ? 403 : 429
     this.retryAfterSecs =
@@ -215,6 +219,7 @@ export function createRoutingRelay(
       candidates: readonly RoutingSubject[],
       {
         capacityWait,
+        maxNoAnswerWaitMs,
         signal,
         warmCredentialId,
         onCapacityWait,
@@ -230,16 +235,22 @@ export function createRoutingRelay(
         capacityWait !== 'wait' && capacityWait.stopWithinBudget === true
       const hasAskWindow = (time: number) =>
         waitUntil === undefined || time + ROUTING_ASK_WINDOW_MS <= waitUntil
-      const capacityRefusal = (resetsAtMs: number | undefined, now: number) =>
+      const capacityRefusal = (
+        resetsAtMs: number | undefined,
+        now: number,
+        reason?: RoutingRefusalError['reason'],
+      ) =>
         new RoutingRefusalError(
           {
             code: 'concurrency_full',
             ...(resetsAtMs === undefined ? {} : { resetsAtMs }),
           },
           now,
-          stopWithinBudget,
+          stopWithinBudget || reason === 'no_answer',
+          reason,
         )
       let lastCapacityReset: number | undefined
+      let noAnswerUntil: number | undefined
       let clearWait: (() => void) | undefined
       signal?.throwIfAborted()
       const result = await askRoutingUntilCapacity(
@@ -266,21 +277,25 @@ export function createRoutingRelay(
           now: clock.now,
           sleep:
             waitUntil === undefined &&
+            maxNoAnswerWaitMs === undefined &&
             !onCapacityWait &&
             clock === routingWaitClock
               ? undefined
-              : async (
-                  ms,
-                  _signal,
-                  details?: { reason: 'capacity' | 'no_answer' },
-                ) => {
+              : async (ms, _, { reason }) => {
                   signal?.throwIfAborted()
                   const now = clock.now()
+                  if (noAnswerUntil !== undefined && now >= noAnswerUntil)
+                    throw capacityRefusal(lastCapacityReset, now, 'no_answer')
                   const sleepUntil = now + ms
-                  // Common-auth 0.59 passes no reason and waits only for capacity.
-                  const reason = details?.reason
-                  if (reason === undefined || reason === 'capacity')
+                  if (reason === 'capacity') {
                     lastCapacityReset = sleepUntil
+                    noAnswerUntil = undefined
+                  } else if (
+                    reason === 'no_answer' &&
+                    maxNoAnswerWaitMs !== undefined
+                  ) {
+                    noAnswerUntil ??= now + maxNoAnswerWaitMs
+                  }
                   if (
                     (waitUntil !== undefined &&
                       (now >= waitUntil || sleepUntil > waitUntil)) ||
@@ -288,9 +303,29 @@ export function createRoutingRelay(
                   )
                     throw capacityRefusal(lastCapacityReset, now)
                   clearWait ??= onCapacityWait?.()
-                  await clock.sleep(ms, signal)
+                  // If a retry can't finish by the deadline, wait out the
+                  // remaining budget without starting another routing ask.
+                  const wakeAt =
+                    noAnswerUntil !== undefined &&
+                    sleepUntil + ROUTING_ASK_WINDOW_MS > noAnswerUntil
+                      ? noAnswerUntil
+                      : sleepUntil
+                  await clock.sleep(wakeAt - now, signal)
                   signal?.throwIfAborted()
                   const wokeAt = clock.now()
+                  if (
+                    noAnswerUntil !== undefined &&
+                    wokeAt + ROUTING_ASK_WINDOW_MS > noAnswerUntil
+                  ) {
+                    if (wokeAt < noAnswerUntil)
+                      await clock.sleep(noAnswerUntil - wokeAt, signal)
+                    signal?.throwIfAborted()
+                    throw capacityRefusal(
+                      lastCapacityReset,
+                      clock.now(),
+                      'no_answer',
+                    )
+                  }
                   if (stopWithinBudget && !hasAskWindow(wokeAt))
                     throw capacityRefusal(lastCapacityReset, wokeAt)
                 },
@@ -298,6 +333,8 @@ export function createRoutingRelay(
       ).finally(() => clearWait?.())
       signal?.throwIfAborted()
       const now = clock.now()
+      if (noAnswerUntil !== undefined && now >= noAnswerUntil)
+        throw capacityRefusal(lastCapacityReset, now, 'no_answer')
       if (
         stopWithinBudget &&
         waitUntil !== undefined &&

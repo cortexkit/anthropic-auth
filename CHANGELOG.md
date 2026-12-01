@@ -4,6 +4,8 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- Shared routing keeps the last reported time an account slot may free up, even if a later check gets no answer. Addresses #962.
+- Pi stops waiting after four minutes without a shared routing answer and asks you to resend instead of waiting indefinitely. It still waits when shared routing confirms all account slots are full, and you can cancel with Esc. Addresses #962.
 - A late sign-in error for a vault credential used during an outage no longer discards a newer credential. The failed request is not replayed, and the next request can use the newer credential if the vault is still unreachable.
 - On OpenCode 2, cancelling a request or reloading the plugin stops waiting on old request and retry work without skipping cleanup for the abandoned Claude attempt.
 - OpenCode and Pi use common-auth 0.62.1 with updated vault clients. If an OpenCode 2 reply arrives after the plugin that sent it closes, the host gets a retryable response instead of a closed-authentication error.
