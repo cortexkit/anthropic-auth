@@ -565,6 +565,13 @@ export interface NativeAnthropicSource<Q, P> {
   readonly forgetSession?: (sessionID: string) => void
   /** Drop the retry budget when the host finishes the user turn, not an HTTP attempt. */
   readonly forgetTurn?: (sessionID: string) => void
+  /**
+   * The host will not send this request again: its last attempt ended with
+   * no retry scheduled, a new request took its place, or the run that owned
+   * it stopped. Drops what only its retries could use (removed logins and a
+   * routing hold).
+   */
+  readonly endRequest?: (sessionID: string, hostRequestId: string) => void
 }
 
 export interface NativeAnthropicAdapterLogger {
@@ -2341,9 +2348,18 @@ export function createNativeAnthropicAdapter<Q, P>(
     ) {
       if (!data || !send?.oauth) return undefined
       const extraSend = { kind, credentialId: send.oauth.credentialId }
+      // The resend belongs to the request that made the refused send, so it
+      // answers to that request's removed logins and no other request's.
+      const requestId = hostAttempts.get(data)?.id
       return runWithRequestSignal(signal, async () => {
         const authorized = await source.authorizeAccount(
-          { ...input, modelID, extraSend, signal },
+          {
+            ...input,
+            ...(requestId !== undefined && { hostRequestId: requestId }),
+            modelID,
+            extraSend,
+            signal,
+          },
           input.accountId,
         )
         signal.throwIfAborted()

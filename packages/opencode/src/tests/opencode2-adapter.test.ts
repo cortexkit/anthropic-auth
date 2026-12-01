@@ -1408,6 +1408,48 @@ test.each([
   },
 )
 
+test('OpenCode 2 client fallback authorizes its resend for the request that made the refused send', async () => {
+  const scopes: Array<{ extraSend?: unknown; hostRequestId?: string }> = []
+  const { source } = makeSource({
+    authorizeAccount(input) {
+      scopes.push(input)
+      return oauth(
+        input.extraSend ? 'retry-oauth-bearer' : 'origin-oauth-bearer',
+        { custody: 'local', receipt: 'local:1' },
+      )
+    },
+  })
+  const native = createNativeAnthropicAdapter({
+    source,
+    fetch: (async (_url, _init) =>
+      fallbackReply(FALLBACK_TARGET)) as typeof fetch,
+  })
+  try {
+    const { attempt, final } = await new Host(native.adapter).run(
+      scopeOf({ modelID: FALLBACK_SOURCE }),
+      hostRequest({ ...sonnetPayload(), model: FALLBACK_SOURCE, stream: true }),
+    )
+    // The installer names the request this send belongs to.
+    native.bindHostAttempt(attempt, 1, 'request-b')
+    const response = await native.adapter.rewriteResponse?.({
+      ...attempt,
+      attempt,
+      request: final,
+      response: fallbackReply(FALLBACK_SOURCE, true),
+    })
+    expect(await response?.text()).toContain('the retry answered')
+    // The resend answers to its own request's removed logins, not to the
+    // removals of every request in the session.
+    expect(
+      scopes
+        .filter((scope) => scope.extraSend)
+        .map((scope) => scope.hostRequestId),
+    ).toEqual(['request-b'])
+  } finally {
+    native.dispose()
+  }
+})
+
 test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
   'OpenCode 2 client fallback: %s',
   async (scenario) => {

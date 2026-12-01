@@ -73,11 +73,31 @@ export async function installNativeAnthropic<Q, P>(
       input.model.providerID,
       input.model.id,
     ])
-  const nextHostAttempts = new Map<
-    string,
-    { sessionID: string; attempt: number; hostRequestId: string }
-  >()
-  const hostRequests = new Map<string, { sessionID: string; id: string }>()
+  // A request's identity, kept per retry scope so the host's retries of it
+  // reuse its id. `kind` is the host's request kind: only a primary request
+  // belongs to the run whose end the session's idle status reports.
+  type HostRequest = { sessionID: string; id: string; kind: string }
+  const nextHostAttempts = new Map<string, HostRequest & { attempt: number }>()
+  const hostRequests = new Map<string, HostRequest>()
+  // The host will not send these requests again, so the source drops the
+  // removed logins and routing hold that only their retries could use.
+  const endRequests = (
+    sessionID: string,
+    ends: (request: HostRequest) => boolean,
+  ) => {
+    const ended = new Set<string>()
+    for (const [key, next] of nextHostAttempts)
+      if (next.sessionID === sessionID && ends(next)) {
+        nextHostAttempts.delete(key)
+        ended.add(next.id)
+      }
+    for (const [key, request] of hostRequests)
+      if (request.sessionID === sessionID && ends(request)) {
+        hostRequests.delete(key)
+        ended.add(request.id)
+      }
+    for (const id of ended) deps.source.endRequest?.(sessionID, id)
+  }
   const forgetHostAttempts = (sessionID: string) => {
     for (const [key, next] of nextHostAttempts)
       if (next.sessionID === sessionID) nextHostAttempts.delete(key)
@@ -210,8 +230,9 @@ export async function installNativeAnthropic<Q, P>(
         if (name === 'retry') {
           const previous = 'decision' in draft ? draft.decision : undefined
           const key = 'decision' in draft ? retryScopeKey(draft) : undefined
+          const request = key ? hostRequests.get(key) : undefined
           const wait: NonNullable<ReturnType<typeof retryWait.getStore>> = {
-            hostRequestId: (key && hostRequests.get(key)?.id) || randomUUID(),
+            hostRequestId: request?.id || randomUUID(),
           }
           const result = await retryWait.run(wait, () => callback(draft))
           if ('decision' in draft) {
@@ -227,12 +248,17 @@ export async function installNativeAnthropic<Q, P>(
               nextHostAttempts.set(key, {
                 sessionID: draft.sessionID,
                 attempt: draft.attempt,
-                hostRequestId: wait.hostRequestId,
+                id: wait.hostRequestId,
+                kind: request?.kind ?? 'primary',
               })
               while (nextHostAttempts.size > 512) {
                 const first = nextHostAttempts.keys().next().value
                 if (first !== undefined) nextHostAttempts.delete(first)
               }
+            } else if (request && hostRequests.get(key) === request) {
+              // The host sends this request no more.
+              hostRequests.delete(key)
+              deps.source.endRequest?.(draft.sessionID, request.id)
             }
           }
           if (wait.refusal) throw wait.refusal
@@ -278,11 +304,21 @@ export async function installNativeAnthropic<Q, P>(
         const key = retryScopeKey(input)
         const next = nextHostAttempts.get(key)
         const hostAttempt = next?.attempt ?? 1
-        const hostRequestId = next?.hostRequestId ?? randomUUID()
+        const hostRequestId = next?.id ?? randomUUID()
         nextHostAttempts.delete(key)
+        // A new request in this retry scope replaces the one before it, which
+        // the host can no longer retry.
+        const replaced = hostRequests.get(key)
+        if (replaced && replaced.id !== hostRequestId)
+          deps.source.endRequest?.(replaced.sessionID, replaced.id)
         // Account selection and its eventual HTTP send share the same id;
         // the retry hook keeps it when the host asks to send the request again.
-        hostRequests.set(key, { sessionID: input.sessionID, id: hostRequestId })
+        hostRequests.delete(key)
+        hostRequests.set(key, {
+          sessionID: input.sessionID,
+          id: hostRequestId,
+          kind: input.kind,
+        })
         if (hostRequests.size > 512) {
           const oldest = hostRequests.keys().next()
           if (!oldest.done) hostRequests.delete(oldest.value)
@@ -362,7 +398,12 @@ export async function installNativeAnthropic<Q, P>(
         try {
           for await (const event of events.subscribe({
             signal: abort.signal,
-            types: ['session.deleted', 'session.idle', 'session.status'],
+            types: [
+              'session.deleted',
+              'session.idle',
+              'session.status',
+              'session.execution.interrupted',
+            ],
           })) {
             if (event.type === 'session.deleted') {
               forgetSession(event.data.sessionID)
@@ -373,9 +414,20 @@ export async function installNativeAnthropic<Q, P>(
               (event.type === 'session.status' &&
                 event.data.status.type === 'idle')
             ) {
-              forgetHostAttempts(event.data.sessionID)
+              // Idle reports that the session's own run ended, so none of its
+              // primary requests has a retry left. An auxiliary request, such
+              // as a title, can still be waiting to retry and keeps its id,
+              // removed logins and routing hold.
+              endRequests(
+                event.data.sessionID,
+                (request) => request.kind === 'primary',
+              )
               deps.source.forgetTurn?.(event.data.sessionID)
             }
+            // An interrupted run abandons every retry the host scheduled for
+            // the session, whatever the request's kind.
+            if (event.type === 'session.execution.interrupted')
+              endRequests(event.data.sessionID, () => true)
           }
         } catch (error) {
           if (!abort.signal.aborted)

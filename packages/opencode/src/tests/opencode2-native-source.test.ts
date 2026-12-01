@@ -862,7 +862,11 @@ describe('OC2 shared routing relay', () => {
     expect(await f.retry(2)).toEqual({ retry: false })
     expect(f.asks).toHaveLength(2)
     expect(f.authorize).toHaveBeenCalledTimes(2)
-    expect(await f.native.authorizeAccount(f.input, 'main')).toBeUndefined()
+    // A send that names no request, such as a keep-warm, is never refused a
+    // login because some request's retries removed it.
+    expect((await f.native.authorizeAccount(f.input, 'main'))?.route).toBe(
+      'oauth',
+    )
     await expect(
       f.native.admitRequest?.(context(firstAuthorization.provenance)),
     ).rejects.toThrow('policy changed before dispatch')
@@ -1481,6 +1485,103 @@ describe('OC2 shared routing relay', () => {
       expect(f.asks).toHaveLength(3)
     },
   )
+
+  test('a send that names no request is not refused a login a request removed', async () => {
+    const f = await provedRetry({ fallbackOn: [503] })
+    await f.host.response(f.first, 503, f.input)
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    expectOffers(f.asks[1], [workLogin])
+    // A keep-warm or Prime send names no request. The retry's removal of
+    // main belongs to that retry alone.
+    expect((await f.native.authorizeAccount(f.input, 'main'))?.route).toBe(
+      'oauth',
+    )
+  })
+
+  test('a title request keeps its removed logins when the session goes idle before its retry', async () => {
+    const f = await provedRetry({ fallbackOn: [503] })
+    const title = titleInput(f.input)
+    const first = await f.host.send(title)
+    expect(first.headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+    )
+    await f.host.response(first, 503, title)
+    expect(await f.host.retry(false, title)).toEqual({ retry: true, delay: 0 })
+    const asks = f.asks.length
+    // The session's own run ends while the title request waits to retry.
+    f.host.idle()
+    await new Promise((resolve) => setImmediate(resolve))
+    const work = await f.host.send(title)
+    expect(work.headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+    )
+    // The retry still avoids main, so with work refused too nothing is left.
+    await f.host.response(work, 503, title)
+    expect(await f.host.retry(false, title, undefined, undefined, 2)).toEqual({
+      retry: false,
+    })
+    expect(f.asks).toHaveLength(asks)
+  })
+
+  test('a title request keeps its routing hold when the session goes idle before its retry', async () => {
+    const f = await provedRetry()
+    const title = titleInput(f.input)
+    const first = await f.host.send(title)
+    await f.host.response(first, 429, title, fiveHourRefusal(f.now + 3_600_000))
+    const delay = 2_000
+    f.script({ ...defaultLogin, hold: { retry_after_ms: delay } })
+    expect(await f.host.retry(false, title)).toEqual({ retry: true, delay })
+    f.host.idle()
+    await new Promise((resolve) => setImmediate(resolve))
+    f.advance(delay + 1)
+    expect((await f.host.send(title)).headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+    )
+  })
+
+  test('the relay direct resend of a reserved send is admitted under its hold, and the hold ends with it', async () => {
+    const f = await heldRoutingRetry()
+    await f.fixture.runtime.updateRelay({
+      enabled: true,
+      transport: 'http',
+      url: 'https://relay.invalid',
+      fallbackToDirect: true,
+      token: 'synthetic-relay-token',
+    })
+    const admit = spyOn(f.native, 'admitRequest')
+    f.advance(f.delay + 1)
+    await f.send()
+    const relayed = admit.mock.calls.at(-1)?.[0]
+    if (!relayed) throw new Error('The reserved send was not admitted')
+    expect(relayed.dispatch).toBe('http-relay')
+    const resendScope = { ...f.input, hostRequestId: relayed.hostRequestId }
+    expect(resendScope.hostRequestId).toEqual(expect.any(String))
+
+    // The relay fails before Anthropic answers; its attempt ends and the
+    // relay's direct resend is scheduled on the same account.
+    const limit = await f.native.limitFromRelayFailure?.({
+      ...relayed,
+      status: 502,
+    })
+    if (!limit) throw new Error('Direct fallback was not offered')
+    await f.native.onAttemptEnd?.(relayed, { outputStarted: false })
+    expect(
+      await f.native.retrySameAccount?.(sameAccountInput(limit, f.input)),
+    ).toEqual({ accountId: 'main' })
+    const direct = await f.native.authorizeAccount(resendScope, 'main')
+    expect(direct?.dispatch?.kind).toBe('direct')
+    if (!direct) throw new Error('The direct resend was refused')
+    const resend = {
+      ...context(direct.provenance, 'direct-resend'),
+      ...resendScope,
+    }
+    await f.native.admitRequest?.(resend)
+    f.native.commitRequest?.(resend)
+    await f.native.onAttemptEnd?.(resend, { status: 429, outputStarted: false })
+
+    // The hold ended with the resend's attempt.
+    expect(await f.native.authorizeAccount(resendScope, 'main')).toBeUndefined()
+  })
   test('a short routing hold admits one send and a fresh 429 asks again before the provider reset', async () => {
     const f = await provedRetry()
     const delay = 2_000
@@ -4639,6 +4740,54 @@ test('a successful direct vault send builds six full account views', async () =>
   expect(read).toHaveBeenCalledTimes(6)
 })
 
+test('the installer ends a request only when the host will not send it again', async () => {
+  const f = await vault([7])
+  const native = source(f.runtime, f.paths)
+  const ended = spyOn(native, 'endRequest')
+  const authorize = spyOn(native, 'authorizeAccount')
+  const host = await retryHost(native)
+  const endedIds = () => ended.mock.calls.map(([, id]) => id)
+  const lastId = () => {
+    const id = authorize.mock.calls.at(-1)?.[0].hostRequestId
+    if (id === undefined) throw new Error('The send named no request')
+    return id
+  }
+  const title = {
+    ...scope,
+    kind: 'title',
+    agent: 'title',
+  } as unknown as typeof scope
+  const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+  // A new request in the same retry scope replaces the one before it.
+  await host.response(await host.send(), 200)
+  const first = lastId()
+  await host.send()
+  const second = lastId()
+  expect(second).not.toBe(first)
+  expect(endedIds()).toEqual([first])
+  // A retry decision the host declines ends the request.
+  expect(await host.retry(false)).toEqual({ retry: false })
+  expect(endedIds()).toEqual([first, second])
+
+  // Idle ends the session's primary requests; a title request may still
+  // retry after it.
+  await host.send()
+  const third = lastId()
+  await host.send(title)
+  const titled = lastId()
+  host.idle()
+  await settle()
+  expect(endedIds()).toEqual([first, second, third])
+  // An interrupted run abandons the retries of every request kind.
+  host.interruptRun()
+  await settle()
+  expect(endedIds()).toEqual([first, second, third, titled])
+  expect(
+    ended.mock.calls.every(([session]) => session === scope.sessionID),
+  ).toBe(true)
+})
+
 test.each([
   ['disabled', false, false],
   ['unreadable settings', false, true],
@@ -7685,6 +7834,74 @@ describe('OC2 source over actual native services', () => {
     expect((await afterRestart.authorizeAccount(scope, 'paid'))?.route).toBe(
       'api',
     )
+  })
+
+  test('OpenCode 2 chooses main again when its one poll after a restart disproves a saved header zero', async () => {
+    const fixture = await local()
+    const now = Date.now()
+    setSystemTime(new Date(now))
+    cleanups.push(() => {
+      setSystemTime()
+    })
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const native = source(fixture.runtime, fixture.paths)
+    const auth = await native.authorizeAccount(scope, 'main')
+    if (auth?.route !== 'oauth')
+      throw new Error('Native OAuth was not admitted')
+    const attempt = context(auth.provenance)
+    // 0.996 utilization is display-rounded to a saved 0% remaining.
+    native.quotaFromHeaders?.(
+      new Headers({
+        'anthropic-ratelimit-unified-5h-utilization': '0.996',
+        'anthropic-ratelimit-unified-7d-utilization': '0.5',
+      }),
+      { ...attempt, status: 200 },
+    )
+    await native.onAttemptEnd?.(attempt, { status: 200, outputStarted: true })
+    await native.close()
+    await fixture.runtime.close()
+
+    const restarted = createNativeAccountRuntime({
+      paths: fixture.paths,
+      host: 'opencode',
+      vault: { env: fixture.env },
+    })
+    cleanups.push(() => restarted.close())
+    const main = (await restarted.read()).accounts.find(
+      ({ id }) => id === 'main',
+    )
+    expect(main?.quota?.five_hour?.remainingPercent).toBe(0)
+    let polls = 0
+    const afterRestart = createNativeAnthropicSource({
+      runtime: restarted,
+      paths: fixture.paths,
+      requestOptions: () => ({}),
+      fetch: Object.assign(
+        async () => {
+          polls++
+          return Response.json({
+            five_hour: { utilization: 50 },
+            seven_day: { utilization: 50 },
+          })
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    cleanups.push(() => afterRestart.close())
+    // The quota floor leaves main out on the saved zero. The chooser's own
+    // poll shows half of the window left, so the floor no longer applies.
+    await fixture.store.updateSettings((settings) => ({
+      ...settings,
+      quota: { enabled: true, minimumRemaining: { five_hour: 1 } },
+    }))
+    setSystemTime(new Date(now + 1000))
+    expect(await afterRestart.chooseAccount(scope)).toBe('main')
+    expect(polls).toBe(1)
   })
 
   test('local serving uses positive native proof and never the poisoned legacy credentials', async () => {

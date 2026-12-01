@@ -162,6 +162,7 @@ describe('OpenCode 2 published installation contract', () => {
       'session.deleted',
       'session.idle',
       'session.status',
+      'session.execution.interrupted',
     ])
     expect(deleted).toEqual(['ses_deleted'])
     expect(idle).toEqual(['ses_legacy', 'ses_idle'])
