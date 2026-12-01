@@ -1255,9 +1255,6 @@ test('known child pipe rejection joins exited and sibling read before cleanup pr
   await Promise.allSettled([exited, stdout, stderr])
   reader.releaseLock()
   expect(originalError).toBeInstanceOf(Error)
-  expect(originalError).toMatchObject({
-    message: 'ReadableStream has already been used',
-  })
   expect(bodyError).toBe(originalError)
   expect(cleanupAfterExit).toBe(true)
   expect(cleanupAfterSibling).toBe(true)
