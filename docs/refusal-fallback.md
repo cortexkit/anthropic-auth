@@ -13,6 +13,8 @@ Set `refusal_fallback` in your [shared user settings file](settings-file.md), `a
 }
 ```
 
+An install that keeps its accounts outside the default folders (a [separate install](settings-file.md#separate-installs)) doesn't read the shared file, so it always uses `client`. To choose another value there, set `ANTHROPIC_AUTH_SETTINGS_FILE` to the absolute path of a settings file for that install.
+
 | Value | Behavior on eligible subscription requests |
 | --- | --- |
 | `client` (default) | The plugin handles eligible refusals. It can retry the refused step in place and then continue on the serving model for a limited number of responses. It does not ask Anthropic to do server-side fallback. |
