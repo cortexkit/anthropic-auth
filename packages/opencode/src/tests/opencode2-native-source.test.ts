@@ -6883,6 +6883,130 @@ test('OpenCode 2 serves through a vault outage with the original receipt', async
   ).rejects.toThrow()
 })
 
+test('OpenCode 2 reports a late kept v1 401 before refusing retry and preserves kept v2', async () => {
+  const clock = vaultOutageClock(Date.now())
+  const coldBackoff = Promise.withResolvers<void>()
+  const f = await vault([1, 2], undefined, undefined, undefined, {
+    ...clock,
+    setTimeout: ((fn: () => void, ms = 0) => {
+      const handle = clock.setTimeout(fn, ms)
+      if (ms === 250) coldBackoff.resolve()
+      return handle
+    }) as typeof setTimeout,
+    install() {},
+  })
+  const native = source(f.runtime, f.paths)
+  const managed = createNativeAnthropicAdapter({ source: native })
+  cleanups.push(() => managed.dispose())
+  const { adapter } = managed
+  const send = async (label: string) => {
+    const input = {
+      ...scope,
+      sessionID: `ses_kept_${label}`,
+      accountId: 'main',
+    }
+    const headers = await adapter.accountHeaders(input)
+    if (!headers.attempt || typeof headers.attempt !== 'object')
+      throw new Error('No attempt provenance')
+    const attempt = {
+      ...input,
+      attemptId: label,
+      transport: 'http' as const,
+      data: headers.attempt,
+    }
+    const request = await adapter.rewriteRequest!({
+      ...attempt,
+      attempt,
+      request: new Request('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        body: JSON.stringify({
+          model: scope.modelID,
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+      }),
+    })
+    if (!(request instanceof Request)) throw new Error('No admitted request')
+    return { attempt, authorization: request.headers.get('authorization') }
+  }
+  const get = f.client.getScoped
+  let down = false
+  let expectNoRead = false
+  let attemptedGets = 0
+  f.client.getScoped = async (input) => {
+    attemptedGets++
+    if (expectNoRead) throw new Error('Unexpected vault read after kept 401')
+    if (down) throw Object.assign(new Error('Outage'), { code: 'ECONNRESET' })
+    return get(input)
+  }
+  expect((await send('fresh_v1')).authorization).toBe(
+    'Bearer sk-ant-oat01-vault-1',
+  )
+  down = true
+  const old = await send('kept_v1')
+  expect(old.authorization).toBe('Bearer sk-ant-oat01-vault-1')
+  await f.runtime.vault.refresh()
+  down = false
+  expect(await f.runtime.vault.authorize('main')).toMatchObject({
+    recordVersion: 2,
+  })
+  down = true
+  expect(await f.runtime.vault.authorize('main')).toMatchObject({
+    recordVersion: 2,
+    fromKeptReceipt: true,
+  })
+  expectNoRead = true
+  expect(attemptedGets).toBe(4)
+
+  const operations: string[] = []
+  const reportFailure = f.runtime.vault.reportFailure
+  const prepareRetry = f.runtime.vault.prepareRetry
+  const report = spyOn(f.runtime.vault, 'reportFailure').mockImplementation(
+    (...args) => {
+      operations.push('report')
+      return reportFailure(...args)
+    },
+  )
+  const retry = spyOn(f.runtime.vault, 'prepareRetry').mockImplementation(
+    (...args) => {
+      operations.push('prepare')
+      return prepareRetry(...args)
+    },
+  )
+  cleanups.push(
+    () => report.mockRestore(),
+    () => retry.mockRestore(),
+  )
+  expect(
+    await adapter.limitFromResponse?.({
+      status: 401,
+      headers: new Headers(),
+      body: async () => '{}',
+      attempt: old.attempt,
+    }),
+  ).toBeUndefined()
+  await adapter.onAttemptEnd?.(old.attempt, {
+    status: 401,
+    outputStarted: false,
+  })
+  expect(operations).toEqual(['report', 'prepare'])
+  const served = report.mock.calls[0]?.[0]
+  expect(served).toMatchObject({ recordVersion: 1, fromKeptReceipt: true })
+  expect(retry.mock.calls[0]?.[0]).toBe(served)
+  expect(f.reports).toEqual([])
+
+  const next = send('next')
+  const cold = await Promise.race([
+    coldBackoff.promise.then(() => true),
+    next.then(
+      () => false,
+      () => false,
+    ),
+  ])
+  if (cold) clock.run(250)
+  expect((await next).authorization).toBe('Bearer sk-ant-oat01-vault-2')
+  expect(attemptedGets).toBe(4)
+})
+
 test('audit OC2 configured 400 policy reaches the installed retry hook and can move accounts', async () => {
   const fixture = await vaultWithFallback()
   await fixture.runtime.updateSettings((settings) => ({

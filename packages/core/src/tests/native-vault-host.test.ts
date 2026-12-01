@@ -917,6 +917,78 @@ function hostCustody(
 
 const identity = { credentialId, accountIdentity: accountId }
 
+for (const rotate of [true, false]) {
+  test(`hosted kept v1 401 ${rotate ? 'preserves v2' : 'evicts v1'}`, async () => {
+    const relay = outageClient()
+    let version = 1
+    const get = relay.owned.getScoped
+    const read = mock(async (...args: Parameters<typeof get>) => ({
+      ...(await get(...args)),
+      recordVersion: version,
+    }))
+    relay.owned.getScoped = read
+    host(relay.owned)
+    const custody = hostCustody()
+    const prototype = claustrum.ClaustrumScopedCustody.prototype
+    const authorize = prototype.authorize
+    let primitive: claustrum.ClaustrumScopedCustody | undefined
+    const authorizeSpy = spyOn(prototype, 'authorize').mockImplementation(
+      function (this: claustrum.ClaustrumScopedCustody, ...args) {
+        primitive = this
+        return authorize.apply(this, args)
+      },
+    )
+    cleanup.push(() => authorizeSpy.mockRestore())
+    expect(await custody.authorize(identity)).toMatchObject({
+      recordVersion: 1,
+    })
+    relay.fail()
+    const served = await custody.authorize(identity)
+    expect(served).toMatchObject({ recordVersion: 1, fromKeptReceipt: true })
+    if (!primitive) throw new Error('Missing hosted primitive')
+    if (rotate) {
+      primitive.reachable()
+      relay.recover()
+      version = 2
+      expect(
+        await primitive.authorize({ ...identity, credentialType: 'oauth' }),
+      ).toMatchObject({ recordVersion: 2 })
+      relay.fail()
+      primitive.transportLost()
+    }
+    const report = spyOn(primitive, 'reportFailure')
+    const forget = spyOn(primitive, 'forget')
+    cleanup.push(
+      () => report.mockRestore(),
+      () => forget.mockRestore(),
+    )
+    const gets = read.mock.calls.length
+
+    expect(await custody.prepareRetry(served)).toEqual({
+      retry: false,
+      reason: 'reauthorize-failed',
+    })
+    expect(await custody.prepareRetry(served)).toEqual({
+      retry: false,
+      reason: 'version-not-newer',
+    })
+    expect(read).toHaveBeenCalledTimes(gets)
+    expect(relay.owned.reportAuthFailureScoped).not.toHaveBeenCalled()
+    expect(forget.mock.calls).toEqual(rotate ? [] : [[credentialId]])
+    expect(report.mock.calls).toEqual([[served, 401, 'direct']])
+
+    if (rotate) {
+      expect(await custody.authorize(identity)).toMatchObject({
+        recordVersion: 2,
+        fromKeptReceipt: true,
+      })
+      expect(read).toHaveBeenCalledTimes(gets)
+    } else {
+      expect(custody.keptReceiptState()).toEqual({ active: false, since: null })
+    }
+  })
+}
+
 test('an outage serves kept receipts and a proven same-authority reconnect preserves receipts', async () => {
   const timers = manualTimers()
   const old = outageClient()

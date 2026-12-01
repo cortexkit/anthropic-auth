@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import * as vaultRoster from '@cortexkit/common-auth/claustrum'
 import {
   ClaustrumCredentialError,
+  ClaustrumScopedCustody,
+  ClaustrumUnreachableError,
   mutateVaultRoster,
   projectVaultRoster,
   readVaultRoster,
@@ -25,6 +27,7 @@ import {
 } from '../native-custody.ts'
 import { nativeQuotaCodec } from '../native-quota-codec.ts'
 import { readNativeRuntime, updateNativeRuntime } from '../native-runtime.ts'
+import { createNativeUsagePublisher } from '../native-usage-publication.ts'
 import { readNativeAccountsForRequest } from '../native-vault-admission.ts'
 import { disconnectNativeVaultForHost } from '../native-vault-connection.ts'
 import { nativeVaultPaths } from '../native-vault-paths.ts'
@@ -2134,7 +2137,10 @@ test('vault kept receipt 401 neither retries nor reports and drops the receipt',
   const kept = await f.runtime.authorize('main')
   expect(kept.fromKeptReceipt).toBe(true)
   const gets = f.counts.gets
-  expect(await f.runtime.prepareRetry(kept)).toMatchObject({ retry: false })
+  expect(await f.runtime.prepareRetry(kept)).toEqual({
+    retry: false,
+    reason: 'reauthorize-failed',
+  })
   await f.runtime.reportFailure(kept, 401, 'direct')
   expect(f.counts.gets).toBe(gets)
   expect(f.reports).toHaveLength(0)
@@ -2142,6 +2148,69 @@ test('vault kept receipt 401 neither retries nor reports and drops the receipt',
     code: 'unavailable',
   })
 })
+
+for (const [order, installedVersion] of [
+  ['prepare then report', 2],
+  ['report then prepare', 2],
+  ['prepare then report', 0],
+] as const) {
+  test(`late kept v1 401 preserves kept v${installedVersion} (${order})`, async () => {
+    const f = await fixture(true)
+    let primitive: ClaustrumScopedCustody | undefined
+    const authorize = ClaustrumScopedCustody.prototype.authorize
+    const spy = spyOn(
+      ClaustrumScopedCustody.prototype,
+      'authorize',
+    ).mockImplementation(function (this: ClaustrumScopedCustody, ...args) {
+      primitive = this
+      return authorize.apply(this, args)
+    })
+    deferCleanup(() => spy.mockRestore())
+    await f.runtime.refresh()
+    f.version(1)
+    expect(await f.runtime.authorize('main')).toMatchObject({
+      recordVersion: 1,
+    })
+    f.failure(new ClaustrumUnreachableError())
+    const served = await f.runtime.authorize('main')
+    expect(served).toMatchObject({ recordVersion: 1, fromKeptReceipt: true })
+    if (!primitive) throw new Error('Missing custody primitive')
+
+    // Install the replacement directly, with no runtime-issued receipt for it.
+    primitive.reachable()
+    f.failure(undefined)
+    f.version(installedVersion)
+    expect(
+      await primitive.authorize({
+        credentialId: id,
+        accountIdentity: uuid,
+        credentialType: 'oauth',
+      }),
+    ).toMatchObject({ recordVersion: installedVersion })
+    f.failure(new ClaustrumUnreachableError())
+    primitive.transportLost()
+    const forget = spyOn(primitive, 'forget')
+    deferCleanup(() => forget.mockRestore())
+    const gets = f.counts.gets
+    const result = { retry: false, reason: 'reauthorize-failed' } as const
+    if (order === 'report then prepare')
+      await f.runtime.reportFailure(served, 401, 'direct')
+    expect(await f.runtime.prepareRetry(served)).toEqual(result)
+    expect(forget).not.toHaveBeenCalled()
+    if (order === 'prepare then report')
+      await f.runtime.reportFailure(served, 401, 'direct')
+    expect(await f.runtime.prepareRetry(served)).toEqual(result)
+    expect(forget).not.toHaveBeenCalled()
+    expect(f.counts.gets).toBe(gets)
+    expect(f.reports).toEqual([])
+
+    expect(await f.runtime.authorize('main')).toMatchObject({
+      recordVersion: installedVersion,
+      fromKeptReceipt: true,
+    })
+    expect(f.counts.gets).toBe(gets)
+  })
+}
 
 for (const failedReport of [false, true]) {
   test(`vault reported fresh 401 cannot be kept after outage (report fails=${failedReport})`, async () => {
@@ -2350,6 +2419,187 @@ const unreachable = () =>
 
 /** Let the settled vault call's continuations run (all microtasks drain before a timer). */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+type OutageFixture = Awaited<ReturnType<typeof fixture>>
+
+function outageAccountRuntime(f: OutageFixture, onBackoff: () => void) {
+  const runtime = createNativeAccountRuntime({
+    paths: f.paths,
+    host: 'opencode',
+    vault: {
+      ...f.options,
+      setTimeout: ((fn: () => void, ms = 0) => {
+        const timer = f.options.setTimeout!(fn, ms)
+        if (ms === 250) onBackoff()
+        return timer
+      }) as typeof setTimeout,
+    },
+  })
+  deferCleanup(() => runtime.close())
+  return runtime
+}
+
+const authorizationResult = <T>(pending: Promise<T>) =>
+  pending.then(
+    (receipt) => ({ receipt }),
+    (error: unknown) => ({
+      code: error instanceof NativeCustodyError ? error.code : String(error),
+    }),
+  )
+
+for (const snapshot of ['absent', 'v1'] as const) {
+  test(`a timed-out ${snapshot} custody snapshot cannot forget v2`, async () => {
+    const f = await fixture(true)
+    const cold = gate()
+    const runtime = outageAccountRuntime(f, cold.open)
+    await runtime.vault.refresh()
+    if (snapshot === 'v1') {
+      f.version(1)
+      expect((await runtime.authorizeVault('main')).recordVersion).toBe(1)
+    }
+    f.version(2)
+    const entered = gate()
+    const release = gate()
+    const get = f.client.getScoped
+    let gets = 0
+    f.client.getScoped = async (input) => {
+      if (++gets === 1) {
+        entered.open()
+        await release.wait
+        throw new ClaustrumUnreachableError()
+      }
+      if (gets === 2) return get(input)
+      throw new ClaustrumUnreachableError()
+    }
+    f.client.listScoped = async () => {
+      throw new ClaustrumUnreachableError()
+    }
+
+    const stale = authorizationResult(runtime.authorizeVault('main'))
+    await entered.wait
+    f.clock(now + 100)
+    const v2 = await runtime.authorizeVault('main')
+    expect(v2.recordVersion).toBe(2)
+    expect(v2.fromKeptReceipt).toBeUndefined()
+
+    const publishGate = gate()
+    const usage = createNativeUsagePublisher('timeout-snapshot')
+    const publication = publishGate.wait.then(() =>
+      runtime.vault.publish(v2, { lastUsed: now + 100 }),
+    )
+    usage.observe(publication)
+    expect(usage.hasPending()).toBe(true)
+
+    f.runTimer(9_900)
+    expect(await stale).toEqual({ code: 'unavailable' })
+    release.open()
+    publishGate.open()
+    await usage.drain()
+    expect(await publication).toBe(true)
+    const written = await readNativeRuntime(
+      f.vaultPaths.runtime,
+      f.vaultPaths.storageId,
+    )
+    expect(written.status).toBe('ready')
+    if (written.status !== 'ready') throw new Error('Missing published binding')
+    expect(written.state.accounts[f.primaryRouteId]).toMatchObject({
+      lastUsed: now + 100,
+      binding: { recordVersion: 2 },
+    })
+
+    const next = authorizationResult(runtime.authorizeVault('main'))
+    if (
+      await Promise.race([cold.wait.then(() => true), next.then(() => false)])
+    )
+      f.runTimer(10_000)
+    expect(gets).toBe(3)
+    expect(await next).toMatchObject({
+      receipt: { recordVersion: 2, fromKeptReceipt: true },
+    })
+  })
+}
+
+test('a second custody outage owns its one attempt despite the first deadline', async () => {
+  const f = await fixture(true)
+  const firstBackoff = gate()
+  const secondBackoff = gate()
+  const extraBackoff = gate()
+  const backoffs = [firstBackoff, secondBackoff, extraBackoff]
+  const runtime = outageAccountRuntime(f, () => backoffs.shift()?.open())
+  await runtime.vault.refresh()
+  const firstRead = gate()
+  const releaseFirst = gate()
+  const secondRead = gate()
+  const releaseSecond = gate()
+  const recovered = gate()
+  const list = f.client.listScoped
+  const get = f.client.getScoped
+  let gets = 0
+  let idleLists = 0
+  f.version(2)
+  f.client.listScoped = async (token) => {
+    if (++idleLists !== 1) throw new ClaustrumUnreachableError()
+    const result = await list(token)
+    recovered.open()
+    return result
+  }
+  f.client.getScoped = async (input) => {
+    switch (++gets) {
+      case 2:
+        firstRead.open()
+        await releaseFirst.wait
+        throw new ClaustrumUnreachableError()
+      case 4:
+        secondRead.open()
+        await releaseSecond.wait
+        return get(input)
+      default:
+        throw new ClaustrumUnreachableError()
+    }
+  }
+
+  const first = authorizationResult(runtime.authorizeVault('main'))
+  expect(
+    await Promise.race([firstBackoff.wait.then(() => 'backoff'), first]),
+  ).toBe('backoff')
+  f.runTimer(250)
+  expect(await Promise.race([firstRead.wait.then(() => 'read'), first])).toBe(
+    'read',
+  )
+  f.runTimer(1_750)
+  await recovered.wait
+  await settle()
+
+  const second = authorizationResult(runtime.authorizeVault('main'))
+  const scheduled = await Promise.race([
+    secondBackoff.wait.then(() => true),
+    second.then(() => false),
+  ])
+  if (scheduled) {
+    f.runTimer(250)
+    expect(
+      await Promise.race([secondRead.wait.then(() => 'read'), second]),
+    ).toBe('read')
+  }
+  f.runTimer(scheduled ? 7_750 : 8_000)
+  expect(await first).toEqual({ code: 'unavailable' })
+  releaseFirst.open()
+  expect(scheduled).toBe(true)
+
+  const controller = new AbortController()
+  const follower = authorizationResult(
+    runtime.authorizeVault('main', controller.signal),
+  )
+  const followerResult = await Promise.race([
+    extraBackoff.wait.then(() => 'backoff'),
+    follower,
+  ])
+  if (followerResult === 'backoff') controller.abort()
+  releaseSecond.open()
+  expect(await second).toMatchObject({ receipt: { recordVersion: 2 } })
+  expect(followerResult).toEqual({ code: 'unavailable' })
+  expect(gets).toBe(4)
+})
 
 test('during a vault outage a second request serves the kept receipt without a vault read', async () => {
   const f = await fixture()

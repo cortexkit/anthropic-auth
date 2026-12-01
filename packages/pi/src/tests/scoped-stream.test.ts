@@ -3487,6 +3487,75 @@ test('Pi CacheKeep retains only closed authorization, send and response diagnost
   })
 })
 
+test('Pi reports before preparing a kept 401 without replaying or discarding v2', async () => {
+  const f = await fixture()
+  const { vault } = await f.native.service()
+  const report = spyOn(vault, 'reportFailure')
+  const prepareRetry = vault.prepareRetry
+  const reportsAtPrepare: number[] = []
+  const retry = spyOn(vault, 'prepareRetry').mockImplementation((...args) => {
+    reportsAtPrepare.push(report.mock.calls.length)
+    return prepareRetry(...args)
+  })
+  deferCleanup(() => report.mockRestore())
+  deferCleanup(() => retry.mockRestore())
+  let down = false
+  let expectNoRead = false
+  let version = 1
+  f.client.getScoped = async ({ credentialId }) => {
+    if (expectNoRead) throw new Error('Unexpected vault read after kept 401')
+    if (down) throw Object.assign(new Error('Outage'), { code: 'ECONNRESET' })
+    return {
+      credentialId,
+      accountId: fixtureAccountIdentity('main'),
+      material: `kept-pi-${version}`,
+      recordVersion: version,
+      expiresAtMs: Date.now() + 600_000,
+    }
+  }
+  const sent: (string | null)[] = []
+  globalThis.fetch = Object.assign(
+    async (
+      input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1],
+    ) => {
+      if (!String(input).includes('/v1/messages'))
+        throw new Error('unexpected upstream request')
+      sent.push(new Headers(init?.headers).get('authorization'))
+      if (sent.length !== 2) return success()
+      await vault.refresh()
+      down = false
+      version = 2
+      expect(await vault.authorize('main')).toMatchObject({
+        recordVersion: 2,
+      })
+      down = true
+      expect(await vault.authorize('main')).toMatchObject({
+        recordVersion: 2,
+        fromKeptReceipt: true,
+      })
+      expectNoRead = true
+      return new Response('rejected kept credential', { status: 401 })
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const run = (sessionId: string) =>
+    streamCortexKitAnthropic(model, context, { sessionId }).result()
+  expect((await run('pi-kept-fresh')).stopReason).toBe('stop')
+  down = true
+  expect((await run('pi-kept-rejected')).stopReason).toBe('error')
+  expect(sent).toEqual(['Bearer kept-pi-1', 'Bearer kept-pi-1'])
+  expect(reportsAtPrepare).toEqual([1])
+  const served = retry.mock.calls[0]?.[0]
+  expect(served).toMatchObject({ recordVersion: 1, fromKeptReceipt: true })
+  expect(report.mock.calls[0]?.[0]).toBe(served)
+  expect(f.reports).toEqual([])
+
+  expect((await run('pi-kept-next')).stopReason).toBe('stop')
+  expect(sent[2]).toBe('Bearer kept-pi-2')
+  expect(sent).toHaveLength(3)
+})
+
 registerTest.each([200, 401])(
   'Pi retries in-flight scoped 401 once and fences final status %i',
   wrapBody(async (finalStatus) => {

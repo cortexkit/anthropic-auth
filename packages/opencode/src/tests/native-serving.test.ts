@@ -3306,6 +3306,70 @@ async function tickPrime(plugin: PluginHooks) {
   }
 }
 
+test('OpenCode 1 prepares then reports a kept 401 without replaying or discarding v2', async () => {
+  const fixture = await migrateServingFixture('claustrum')
+  const plugin = await createPlugin({
+    claustrumScopedConnect: async () => fixture.scopedClient,
+  })
+  const vault = getPluginTestHandles(plugin).nativeAccounts.vault
+  const prepare = spyOn(vault, 'prepareRetry')
+  const reportFailure = vault.reportFailure
+  const preparesAtReport: number[] = []
+  const report = spyOn(vault, 'reportFailure').mockImplementation((...args) => {
+    preparesAtReport.push(prepare.mock.calls.length)
+    return reportFailure(...args)
+  })
+  lifetimes.deferCleanup(() => prepare.mockRestore())
+  lifetimes.deferCleanup(() => report.mockRestore())
+  const get = fixture.scopedClient.getScoped
+  let down = false
+  let expectNoRead = false
+  fixture.scopedClient.getScoped = async (input) => {
+    if (expectNoRead) throw new Error('Unexpected vault read after kept 401')
+    if (down) throw Object.assign(new Error('Outage'), { code: 'ECONNRESET' })
+    return get(input)
+  }
+  const sent: (string | null)[] = []
+  network.mockImplementation(async (input, init) => {
+    const url = input instanceof Request ? input.url : input.toString()
+    if (url.includes('/v1/messages')) {
+      sent.push(new Headers(init?.headers).get('authorization'))
+      if (sent.length === 2) {
+        await vault.refresh()
+        down = false
+        fixture.rotateVault()
+        expect(await vault.authorize('main')).toMatchObject({
+          recordVersion: 2,
+        })
+        down = true
+        expect(await vault.authorize('main')).toMatchObject({
+          recordVersion: 2,
+          fromKeptReceipt: true,
+        })
+        expectNoRead = true
+        return new Response('rejected kept credential', { status: 401 })
+      }
+    }
+    return fixture.fetchProvider(input, init)
+  })
+  expect((await sendNative(plugin)).status).toBe(200)
+  down = true
+  expect((await sendNative(plugin)).status).toBe(401)
+  expect(sent).toEqual([
+    'Bearer sk-ant-oat01-vault-main-v1',
+    'Bearer sk-ant-oat01-vault-main-v1',
+  ])
+  expect(preparesAtReport).toEqual([1])
+  const served = report.mock.calls[0]?.[0]
+  expect(served).toMatchObject({ recordVersion: 1, fromKeptReceipt: true })
+  expect(prepare.mock.calls[0]?.[0]).toBe(served)
+  expect(fixture.scopedReports).toEqual([])
+
+  expect((await sendNative(plugin)).status).toBe(200)
+  expect(sent).toHaveLength(3)
+  expect(sent[2]).toBe('Bearer sk-ant-oat01-vault-main-v2')
+})
+
 for (const scenario of final401Cases) {
   test(`vault direct model 401 reports only the final record when the ${scenario.outcome}`, async () => {
     const fixture = await migrateServingFixture('claustrum')

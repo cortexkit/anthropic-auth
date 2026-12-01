@@ -1246,7 +1246,9 @@ export function createNativeVaultRuntime(
     async prepareRetry(served, signal, site) {
       const route = requireIssued(served)
       if (served.fromKeptReceipt) {
-        custody.forget(served.credentialId)
+        // Handle rejection of a receipt reused during an outage even if the
+        // caller has not reported it yet. Do not reauthorize or replay the send.
+        await custody.reportFailure(served, 401, 'direct')
         return { retry: false, reason: 'reauthorize-failed' }
       }
       // Return the retry decision with any fresh receipt, including a refused

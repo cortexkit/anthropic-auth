@@ -767,6 +767,11 @@ export function createNativeCustody(
         await ready()
         check()
         requireReceipt(receipt)
+        // For a receipt reused during an outage, common-auth handles a 401
+        // locally: it evicts only the exact served version, synchronously.
+        // A newer entry survives, as does an older entry left by an out-of-order
+        // fresh read: the primitive replaces the entry on every completed read
+        // and does not expose the kept version.
         await currentPrimitive().reportFailure(receipt, status, reporterSource)
       }),
     prepareRetry: async (served, signal) => {
@@ -778,7 +783,7 @@ export function createNativeCustody(
         retryUsed.add(served)
       }
       if (served.fromKeptReceipt) {
-        primitive?.forget(served.credentialId)
+        await custody.reportFailure(served, 401, 'direct')
         return { retry: false, reason: 'reauthorize-failed' }
       }
       if (served.assertedAccountIdentity === undefined) {
