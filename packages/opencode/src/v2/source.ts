@@ -55,6 +55,7 @@ import {
   primeAccountEvidence,
   provedLimitWindows,
   quotaExhaustionFromHeaders,
+  quotaFieldSource,
   quotaRefusalDetails,
   quotaRefusalTiming,
   quotaSnapshotCheckedAt,
@@ -166,11 +167,17 @@ type Retry = {
   readonly retry: boolean
 }
 
-// Only the general OAuth windows can authorize paid API fallback. A model's
-// scoped exhaustion alone must not open a paid route.
-const quotaSnapshotIsExhausted = (quota: OAuthQuotaSnapshot | undefined) =>
+// Scoped quota cannot authorize paid fallback, and stored header percentages
+// are rounded for display, so zero in a header reading is not proof.
+const hasFreshGeneralExhaustion = (
+  quota: OAuthQuotaSnapshot | undefined,
+  storage: NativeAccountSnapshot['policyStorage'],
+) =>
+  stickyQuotaSnapshotIsFresh(quota, storage) &&
   (['five_hour', 'seven_day'] as const).some(
-    (window) => (quota?.[window]?.remainingPercent ?? 1) <= 0,
+    (window) =>
+      quotaFieldSource(quota, window) !== 'headers' &&
+      (quota?.[window]?.remainingPercent ?? 1) <= 0,
   )
 
 // Match common-auth: the ten retry labels are 2 through 11, inclusive.
@@ -1058,7 +1065,8 @@ export function createNativeAnthropicSource(
       }
     }
     active.signal.throwIfAborted()
-    if (!quotaSnapshotIsExhausted(quota)) return undefined
+    if (!hasFreshGeneralExhaustion(quota, snapshot.policyStorage))
+      return undefined
     return snapshot.accounts.find(
       (account) =>
         account.type === 'api' &&
@@ -1206,13 +1214,7 @@ export function createNativeAnthropicSource(
       const main = current.accounts.find(
         (row) => row.id === 'main' && row.type === 'oauth',
       )
-      if (
-        !(
-          !!main &&
-          stickyQuotaSnapshotIsFresh(main.quota, current.policyStorage) &&
-          quotaSnapshotIsExhausted(main.quota)
-        )
-      )
+      if (!hasFreshGeneralExhaustion(main?.quota, current.policyStorage))
         return false
     }
     return { snapshot: current, account }
@@ -2306,11 +2308,7 @@ export function createNativeAnthropicSource(
         const main = snapshot.accounts.find(
           (row) => row.id === 'main' && row.type === 'oauth',
         )
-        if (
-          !main ||
-          !stickyQuotaSnapshotIsFresh(main.quota, snapshot.policyStorage) ||
-          !quotaSnapshotIsExhausted(main.quota)
-        )
+        if (!hasFreshGeneralExhaustion(main?.quota, snapshot.policyStorage))
           return undefined
         const material = await raceWithSignal(signal, () =>
           runtime.authorizeApi(accountId, signal),

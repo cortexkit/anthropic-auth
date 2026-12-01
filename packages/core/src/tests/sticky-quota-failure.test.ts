@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { OAuthQuotaSnapshot } from '../accounts.ts'
+import { provedLimitWindows } from '../routing-reports.ts'
 import { SessionCacheActivity } from '../session-cache-activity.ts'
 import {
   decideStickyQuotaFailure,
@@ -171,6 +172,53 @@ describe('sticky quota hold', () => {
         now: NOW,
       }).action,
     ).toBe('retain')
+  })
+
+  test('an unnamed weekly rejection proves only the Fable scoped window', () => {
+    const reset = NOW + 60_000
+    const responseHeaders = new Headers({
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-5h-status': 'allowed',
+      'anthropic-ratelimit-unified-7d-status': 'allowed',
+      'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_oi-reset': String(reset / 1000),
+    })
+    const input = { quota: undefined, responseHeaders, now: NOW }
+    const modelId = 'claude-fable-5-2'
+    expect(decideStickyQuotaFailure({ ...input, modelId })).toEqual({
+      action: 'migrate',
+      reason: 'model-scoped',
+    })
+    expect(
+      provedLimitWindows(responseHeaders, undefined, modelId, NOW),
+    ).toEqual({
+      windows: [{ window: 'scoped', pool: 'fable', resetsAtMs: reset }],
+    })
+    const stored: OAuthQuotaSnapshot = {
+      source: 'poll',
+      scoped: [
+        {
+          id: 'claude-weekly-scoped-fable-alias',
+          title: 'Fable weekly',
+          modelName: 'Fable',
+          modelId: 'claude-fable-alias',
+          usedPercent: 100,
+          remainingPercent: 0,
+          checkedAt: NOW,
+        },
+      ],
+    }
+    expect(provedLimitWindows(responseHeaders, stored, modelId, NOW)).toEqual({
+      windows: [{ window: 'scoped', pool: 'fable', resetsAtMs: reset }],
+    })
+    expect(
+      decideStickyQuotaFailure({ ...input, modelId: 'claude-sonnet-4-6' })
+        .action,
+    ).toBe('retain')
+    responseHeaders.set('anthropic-ratelimit-unified-status', 'allowed')
+    expect(decideStickyQuotaFailure({ ...input, modelId }).action).toBe(
+      'retain',
+    )
   })
 
   test('429 headers override a non-exhausted probe and preserve the latest blocking reset', () => {

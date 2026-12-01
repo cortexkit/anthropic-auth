@@ -8,11 +8,10 @@ import {
   quotaFieldSource,
 } from './accounts.ts'
 import { logger } from './logger.ts'
-import { resolveClaudeModelCapabilities } from './model-capabilities.ts'
 import {
   hasScopedQuotaExhaustionHeaders,
-  latestRejectedScopedQuotaWindow,
   quotaExhaustionFromHeaders,
+  unnamedRejectedScopedQuotaWindow,
 } from './quota-headers.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
 import type { QuotaState } from './sticky-routing.ts'
@@ -147,15 +146,13 @@ export function reportRoutingResponse(
       if (!scopedHeaders.length) {
         if (quota.five_hour || quota.seven_day || !upstreamHttp429 || !modelId)
           return
-        // With the general windows ruled out, a rejected scoped window
-        // explains the unified rejection even if its suffix isn't a model name.
-        const rejected =
-          headers.get('anthropic-ratelimit-unified-status') === 'rejected'
-            ? latestRejectedScopedQuotaWindow(headers)
-            : undefined
+        const rejected = unnamedRejectedScopedQuotaWindow(
+          headers,
+          modelId,
+          quota,
+        )
         if (rejected) {
-          const family = resolveClaudeModelCapabilities(modelId)?.family
-          if (family !== FABLE_POOL) {
+          if (!rejected.pool) {
             noReportReason = 'unnamed_scope_no_pool'
             unnamedScope = rejected.id
             return
@@ -164,7 +161,7 @@ export function reportRoutingResponse(
             ...identity,
             outcome: 'exhausted',
             window: '7d',
-            pool: FABLE_POOL,
+            pool: rejected.pool,
             ...(rejected.resetsAt !== undefined && {
               resetsAt: rejected.resetsAt,
             }),
@@ -319,34 +316,18 @@ export function provedLimitWindows(
       windows.push({ window: key, ...resetMs(evidence[key]) })
   }
   const scoped = getScopedQuotaWindowForModel(evidence, modelId)
-  if (scoped && blocks(scoped)) {
+  const unnamed = unnamedRejectedScopedQuotaWindow(headers, modelId, confirmed)
+  if (unnamed?.pool) {
+    windows.push({
+      window: 'scoped',
+      pool: unnamed.pool,
+      ...(unnamed.resetsAt !== undefined && { resetsAtMs: unnamed.resetsAt }),
+    })
+  } else if (scoped && blocks(scoped)) {
     const pool =
       storedRoutingPool(storedScopedWindow(stored, modelId)) ??
       headerScopePool(scoped.id)
     if (pool) windows.push({ window: 'scoped', pool, ...resetMs(scoped) })
-  } else if (
-    modelId &&
-    !confirmed.five_hour &&
-    !confirmed.seven_day &&
-    !confirmed.scoped?.length &&
-    headers.get('anthropic-ratelimit-unified-status') === 'rejected'
-  ) {
-    // As in the exhausted report: with the general windows ruled out, a
-    // rejected scoped window explains the refusal, but only the Fable family
-    // has a pool name for a scope its model id does not spell out.
-    const rejected = latestRejectedScopedQuotaWindow(headers)
-    if (
-      rejected &&
-      resolveClaudeModelCapabilities(modelId)?.family === FABLE_POOL
-    )
-      windows.push({
-        window: 'scoped',
-        pool: FABLE_POOL,
-        ...(rejected.resetsAt !== undefined &&
-          Number.isFinite(rejected.resetsAt) && {
-            resetsAtMs: rejected.resetsAt,
-          }),
-      })
   }
   const retryAfterS = retryAfterSeconds(headers, now)
   return { windows, ...(retryAfterS !== undefined && { retryAfterS }) }

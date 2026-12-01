@@ -9,6 +9,7 @@ import {
   quotaFieldSource,
   quotaSnapshotOmitsFiveHour,
 } from './accounts.ts'
+import { resolveClaudeModelCapabilities } from './model-capabilities.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
 
 const PREFIX = 'anthropic-ratelimit-unified-'
@@ -98,6 +99,31 @@ export function latestRejectedScopedQuotaWindow(headers: Headers) {
       latest = { id, resetsAt }
   }
   return latest
+}
+
+/** Without a general or model-named rejection, an unnamed weekly rejection can identify Fable's pool. */
+export function unnamedRejectedScopedQuotaWindow(
+  headers: Headers,
+  modelId: string | undefined,
+  confirmed: OAuthQuotaSnapshot,
+) {
+  if (
+    !modelId ||
+    confirmed.five_hour ||
+    confirmed.seven_day ||
+    confirmed.scoped?.length ||
+    headers.get(`${PREFIX}status`) !== 'rejected'
+  )
+    return undefined
+  const rejected = latestRejectedScopedQuotaWindow(headers)
+  if (!rejected) return undefined
+  return {
+    ...rejected,
+    pool:
+      resolveClaudeModelCapabilities(modelId)?.family === 'fable'
+        ? ('fable' as const)
+        : undefined,
+  }
 }
 
 /** Only a rejected status or raw utilization at least one confirms a 429's limit. */

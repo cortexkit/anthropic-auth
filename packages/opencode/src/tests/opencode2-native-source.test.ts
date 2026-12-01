@@ -1329,6 +1329,43 @@ describe('OC2 shared routing relay', () => {
     },
   )
 
+  test('OpenCode 2 reports an unnamed Fable weekly limit before exactly one Fable continue', async () => {
+    const f = await provedRetry({ modelID: 'claude-fable-5-2' })
+    f.warm()
+    const reset = f.now + 3_600_000
+    await f.host.response(f.first, 429, f.input, {
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_oi-reset': String(reset / 1000),
+    })
+    await f.retry()
+    expect(
+      f.reports.filter(
+        (report) => (report as { outcome?: string }).outcome === 'exhausted',
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        credential_id: defaultLogin.credential_id,
+        window: '7d',
+        pool: 'fable',
+      }),
+    ])
+    expectContinue(f, {
+      limit_window: 'seven_day',
+      pool: 'fable',
+      resets_at_ms: reset,
+    })
+    expect(
+      f.order.filter(
+        (event) =>
+          event === 'wire.report:exhausted' || event === 'ask:continue',
+      ),
+    ).toEqual(['wire.report:exhausted', 'ask:continue'])
+    expect((await f.send()).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic:work',
+    )
+  })
+
   test.each(['sticky-balanced', 'main-first'] as const)(
     'row A %s holds a scripted failed login without an explicit hold when its reset fits',
     async (mode) => {
@@ -7277,6 +7314,37 @@ describe('OC2 source over actual native services', () => {
       throw new Error('Confirmed exhaustion did not admit API route')
     expect(api.headers['x-api-key']).toBe('synthetic-api-key')
   })
+  test('OpenCode 2 rejects a paid API key when fresh OAuth headers rounded 0.996 to full', async () => {
+    const fixture = await local()
+    const now = Date.now()
+    setSystemTime(new Date(now))
+    cleanups.push(() => {
+      setSystemTime()
+    })
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const authorized = await fixture.runtime.authorizeLocal('main')
+    if (authorized.status !== 'usable')
+      throw new Error('Native proof was not admitted')
+    const quota = core.normalizeQuotaHeaders(
+      new Headers({
+        'anthropic-ratelimit-unified-5h-utilization': '0.996',
+        'anthropic-ratelimit-unified-7d-utilization': '0.5',
+      }),
+      now,
+    )
+    expect(quota.five_hour?.remainingPercent).toBe(0)
+    await fixture.runtime.publishLocal(authorized.subject, {
+      quota: { ...quota, accountIdentity: identity },
+    })
+    const native = source(fixture.runtime, fixture.paths)
+    expect(await native.authorizeAccount(scope, 'paid')).toBeUndefined()
+  })
+
   test('local serving uses positive native proof and never the poisoned legacy credentials', async () => {
     const fixture = await local()
     const native = source(fixture.runtime, fixture.paths)

@@ -2124,6 +2124,7 @@ async function stickyContinueFixture({
   route = true,
   rotate = false,
   scoped = false,
+  unnamedScope = false,
   storedScope = false,
   quotaFloor = false,
   local = false,
@@ -2138,6 +2139,7 @@ async function stickyContinueFixture({
   route?: boolean
   rotate?: boolean
   scoped?: boolean
+  unnamedScope?: boolean
   storedScope?: boolean
   quotaFloor?: boolean
   local?: boolean
@@ -2265,7 +2267,7 @@ async function stickyContinueFixture({
       sends.push(payer)
       const status = replies[sends.length - 1]
       if (status === 'proved-limit') {
-        const window = scoped ? '7d_fable' : '5h'
+        const window = unnamedScope ? '7d_oi' : scoped ? '7d_fable' : '5h'
         return new Response(
           new ReadableStream({
             start(controller) {
@@ -2316,7 +2318,7 @@ async function stickyContinueFixture({
   ) => {
     const abort = new AbortController()
     return streamCortexKitAnthropic(
-      model,
+      unnamedScope ? { ...model, id: 'claude-fable-5-2' } : model,
       {
         ...context,
         messages: [{ role: 'user', content: 'Hello', timestamp: turnId }],
@@ -2420,6 +2422,44 @@ test('Pi sticky-balanced routing Row A continues before a fitting hold and sends
         credential_id: routingWork.credential_id,
       }),
     },
+  ])
+})
+
+test('Pi reports an unnamed Fable weekly limit before exactly one Fable continue', async () => {
+  const f = await stickyContinueFixture({ unnamedScope: true })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  const result = await f.run()
+  expect(
+    f.routing.log.filter((entry) =>
+      'report' in entry
+        ? entry.report.outcome === 'exhausted'
+        : entry.ask.mode === 'continue',
+    ),
+  ).toEqual([
+    {
+      report: expect.objectContaining({
+        outcome: 'exhausted',
+        credential_id: routingMain.credential_id,
+        window: '7d',
+        pool: 'fable',
+      }),
+    },
+    {
+      ask: expect.objectContaining({
+        mode: 'continue',
+        exhausted: expect.objectContaining({
+          credential_id: routingMain.credential_id,
+          limit_window: 'seven_day',
+          pool: 'fable',
+          resets_at_ms: f.reset,
+        }),
+      }),
+    },
+  ])
+  expect(result.stopReason).toBe('stop')
+  expect(f.sends).toEqual([
+    routingMain.credential_id,
+    routingWork.credential_id,
   ])
 })
 
