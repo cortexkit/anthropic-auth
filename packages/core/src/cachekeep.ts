@@ -757,6 +757,11 @@ export class CacheKeepManager {
         attempt: CacheKeepPrewarmAttempt,
       ) => AnthropicBillingRequest | undefined
       now?: () => number
+      /**
+       * Names the keeper on each prewarm timing line, so a warm can be traced
+       * to the plugin copy that sent it when several share one process.
+       */
+      prewarmTimingKeeperId?: string
       prewarmTimeoutMs?: number
       setIntervalImpl?: typeof globalThis.setInterval
       clearIntervalImpl?: typeof globalThis.clearInterval
@@ -2742,8 +2747,10 @@ export class CacheKeepManager {
     } finally {
       this.warmControllers.delete(controller)
       try {
+        const keeperId = this.options.prewarmTimingKeeperId
         logger.info('cachekeep', 'prewarm timing', {
           session: target.id,
+          ...(keeperId ? { keeperId } : {}),
           stage,
           headersMs,
           totalMs: (this.options.now?.() ?? Date.now()) - startedAt,

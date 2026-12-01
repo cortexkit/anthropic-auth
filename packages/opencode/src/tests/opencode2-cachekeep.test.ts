@@ -1725,10 +1725,10 @@ test.each(['delete', 'turn'])(
     const releasing = spyOn(
       owner.persistence,
       'releaseClaims',
-    ).mockImplementation(async (filter) => {
+    ).mockImplementation(async (...args) => {
       entered.resolve()
       await resume.promise
-      await release(filter)
+      return release(...args)
     })
     const create = cacheKeepFactory.createNativeCacheKeep
     let next: ReturnType<typeof create> | undefined
@@ -4766,6 +4766,103 @@ test('OC2 reload keeps a live old folder working and rescans when its replacemen
   expect(replacement.sent).toHaveLength(2)
 })
 
+test.each(['before due', 'overdue'] as const)(
+  'OC2 hands off a committed target on normal last-lease close (%s)',
+  async (when) => {
+    const lines = captureStartupLogs()
+    const f = await fixture(false, false, 'debug')
+    const first = await f.start()
+    const previous = sharedKeeper(f)
+    const id = 'ses_normal_handoff'
+    await first.live(undefined, {}, id)
+    await previous.persistence.drain()
+    expect(previous.persistence.isCommitted(id)).toBe(true)
+    const targetFor = (manager: CacheKeepManager) =>
+      (Reflect.get(manager, 'targets') as Map<string, CacheKeepTarget>).get(id)
+    const target = targetFor(previous.manager)!
+    const { nextPrewarmAt, cacheExpiresAt } = target
+    expect(target.ttlMs).toBe(CACHE_KEEP_TTL_MS)
+    const budget = {
+      lastRealRequestAt: target.policyState!.lastRealRequestAt,
+      warmsSinceLastRealRequest: 2,
+      warmCostSoFar: 1,
+      hasWarmed: true,
+    }
+    Object.assign(target.policyState!, budget)
+    expect(await previous.persistence.reserveWarm(target)).toBe(true)
+
+    const next = await f.reload()
+    const current = sharedKeeper(f)
+    expect(current.manager).not.toBe(previous.manager)
+    expect(current.manager.trackedCount()).toBe(0)
+    expect(next.sent).toHaveLength(0)
+    if (when === 'overdue') f.advance(nextPrewarmAt - f.now() + 1000)
+    const scanning = spyOn(current.persistence, 'load')
+    cleanups.push(() => scanning.mockRestore())
+    await first.dispose()
+    await keeperFor(f.paths.storageId)?.loading
+    expect(current.manager.trackedSessions()).toEqual([
+      {
+        id,
+        cacheExpiresAt,
+        nextPrewarmAt: when === 'overdue' ? f.now() : nextPrewarmAt,
+      },
+    ])
+    expect(targetFor(current.manager)?.policyState).toMatchObject(budget)
+    expect(previous.manager.trackedCount()).toBe(0)
+    expect(next.sent).toHaveLength(0)
+
+    if (when === 'before due') {
+      await f.timers.advanceTo(nextPrewarmAt - 1, f.advance)
+      expect(next.sent).toHaveLength(0)
+    }
+    let sentAt: number | undefined
+    next.setSend(async () => {
+      sentAt = f.now()
+      return Response.json({ usage: { cache_read_input_tokens: 1 } })
+    })
+    await f.timers.advanceTo(Math.max(nextPrewarmAt, f.now() + 1), f.advance)
+    expect(next.sent).toHaveLength(1)
+    if (when === 'before due') expect(sentAt).toBe(nextPrewarmAt)
+    expect(sentAt!).toBeLessThan(cacheExpiresAt)
+    expect(first.sent).toHaveLength(0)
+    expect(f.sent).toHaveLength(0)
+    expect(targetFor(current.manager)?.policyState).toMatchObject({
+      lastRealRequestAt: budget.lastRealRequestAt,
+      warmsSinceLastRealRequest: budget.warmsSinceLastRealRequest + 1,
+    })
+    expect(scanning).toHaveBeenCalledTimes(1)
+    expect(
+      lines.filter((line) => line.includes('stopped warming session')),
+    ).toEqual([])
+
+    const [skipped] = lines.filter((line) =>
+      line.includes('cachekeep restore skipped'),
+    )
+    const [released] = lines.filter((line) =>
+      line.includes('cachekeep claims released'),
+    )
+    const timing = lines.filter((line) => line.includes('prewarm timing'))
+    const hash = createHash('sha256').update(id).digest('hex')
+    const currentKeeper = skipped?.match(/"keeperId":"([^"]+)"/)?.[1]
+    const previousKeeper = released?.match(/"keeperId":"([^"]+)"/)?.[1]
+    expect(skipped).toContain('DEBUG')
+    expect(skipped).toContain(`"session":"${hash}"`)
+    expect(skipped).toContain('"reason":"claimed_elsewhere"')
+    expect(released).toContain('DEBUG')
+    expect(released).toContain('"count":1')
+    expect(released).toContain('"notified":true')
+    expect(previousKeeper).toBeTruthy()
+    expect(currentKeeper).toBeTruthy()
+    expect(previousKeeper).not.toBe(currentKeeper)
+    expect(timing).toHaveLength(1)
+    expect(timing[0]).toContain('INFO')
+    expect(timing[0]).toContain(`"keeperId":"${currentKeeper}"`)
+    expect(timing[0]).toContain(`"session":"${id}"`)
+    expect([skipped, released].join('\n')).not.toContain(id)
+  },
+)
+
 test('a retried claim release prompts one rescan by a live OC2 keeper', async () => {
   const f = await fixture()
   await f.live()
@@ -4779,8 +4876,9 @@ test('a retried claim release prompts one rescan by a live OC2 keeper', async ()
     .mockRejectedValueOnce(new Error('Temporary claim release failure'))
     .mockImplementationOnce(async function (this: CacheKeepClaim) {
       await resume.promise
-      await release.call(this)
+      const result = await release.call(this)
       released.resolve()
+      return result
     })
   try {
     await f.reload()
@@ -4802,7 +4900,9 @@ test('a retried claim release prompts one rescan by a live OC2 keeper', async ()
       await previous.persistence.drain()
       expect(previous.persistence.isCommitted(normal)).toBe(true)
       await peer.dispose()
-      expect(scanning).toHaveBeenCalledTimes(1)
+      await keeperFor(f.paths.storageId)?.loading
+      expect(current.manager.trackedRequest(normal)).toBeDefined()
+      expect(scanning).toHaveBeenCalledTimes(2)
     } finally {
       scanning.mockRestore()
     }
@@ -5586,7 +5686,9 @@ async function seedPeer(f: Awaited<ReturnType<typeof fixture>>) {
   await f.dispose()
   peer.changed(tracked)
   await peer.drain()
-  cleanups.push(() => peer.releaseClaims(() => true))
+  cleanups.push(async () => {
+    await peer.releaseClaims(() => true)
+  })
   expect(peer.isCommitted(id)).toBe(true)
   return { id, peer, record, claim, tracked }
 }
@@ -5816,7 +5918,7 @@ test('OpenCode 2 persists a successor acceptance during release of an earlier cl
       entered.resolve()
       await resume.promise
     }
-    await release.call(this)
+    return release.call(this)
   })
   const stopping = f.dispose()
   try {
