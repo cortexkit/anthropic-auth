@@ -1692,10 +1692,13 @@ test('client replacement preserves retain changes made while its roster proof aw
   release.open()
   await timers.finish(swapped.wait)
   fresh.fail()
-  await expect(
+  // Drive the injected timers to completion before matching the rejection.
+  const [result] = await Promise.allSettled([
     timers.finish(custody.authorize(identity)),
-  ).rejects.toMatchObject({
-    code: 'vault-unreachable',
+  ])
+  expect(result).toMatchObject({
+    status: 'rejected',
+    reason: { code: 'vault-unreachable' },
   })
 })
 
