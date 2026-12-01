@@ -151,6 +151,44 @@ test('clear removes records and claims owned by the calling store', async () => 
   }
 })
 
+test('a durable claim handoff wakes a scan once and temporary releases stay silent', async () => {
+  const { root, store, makeStore, target, claims } = await storeFixture()
+  const scanning = makeStore()
+  const seen: string[] = []
+  const scan = () =>
+    scanning.load(Date.now(), (entry) => {
+      seen.push(entry.id)
+      return undefined
+    })
+  let notifications = 0
+  let rescanning: Promise<void> | undefined
+  const unsubscribe = scanning.onClaimAvailable(() => {
+    notifications++
+    rescanning ??= scan()
+  })
+  try {
+    store.changed(target)
+    store.changed({ ...target, id: 'another-session' })
+    await store.drain()
+    await scan()
+    expect(seen).toEqual([])
+    expect(notifications).toBe(0)
+
+    await store.releaseClaims(
+      () => true,
+      () => true,
+    )
+    await rescanning
+    expect(seen.sort()).toEqual(['another-session', session])
+    expect(await readdir(claims)).toEqual([])
+    expect(notifications).toBe(1)
+  } finally {
+    unsubscribe()
+    await store.releaseClaims(() => true)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('a scan restores a record committed and released after the scan began', async () => {
   const { root, store, makeStore, target } = await storeFixture()
   const start = Date.now()
