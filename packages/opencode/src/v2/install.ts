@@ -4,6 +4,7 @@ import {
   type CacheKeepRealTurn,
   clampHostRetryMs,
   hostRetryResponse,
+  type RoutingRefusalError,
   runWithRequestSignal,
   withCacheKeepRealTurn,
   withSessionCacheReportHandoff,
@@ -21,7 +22,7 @@ import {
   type NativeAnthropicAdapterDeps,
   type NativeAnthropicAttemptData,
 } from './adapter'
-import { isTerminalPoolHold } from './source'
+import { isContinueRefusal, isTerminalPoolHold } from './source'
 
 export interface NativeAnthropicInstallation<Q, P> {
   readonly installation: OpenCode2AuthInstallation<
@@ -59,6 +60,7 @@ export async function installNativeAnthropic<Q, P>(
   const retryWait = new AsyncLocalStorage<{
     hostRequestId: string
     terminalDelay?: number
+    refusal?: RoutingRefusalError
   }>()
   const retryScopeKey = (input: {
     sessionID: string
@@ -88,13 +90,21 @@ export async function installNativeAnthropic<Q, P>(
     ...native.adapter,
     async chooseAccount(input) {
       const retry = retryWait.getStore()
-      const choice = await native.adapter.chooseAccount(
-        input,
-        requestFinisher.getStore()?.hostRequestId ?? retry?.hostRequestId,
-      )
-      if (retry && isTerminalPoolHold(choice))
-        retry.terminalDelay = choice.hold.delayMs
-      return choice
+      try {
+        const choice = await native.adapter.chooseAccount(
+          input,
+          requestFinisher.getStore()?.hostRequestId ?? retry?.hostRequestId,
+        )
+        if (retry && isTerminalPoolHold(choice))
+          retry.terminalDelay = choice.hold.delayMs
+        return choice
+      } catch (error) {
+        if (!retry || !isContinueRefusal(error)) throw error
+        // Common-auth catches chooser errors in retry hooks and leaves the
+        // host's retry in place. Stop it, then surface the routing refusal.
+        retry.refusal = error
+        return { hostRetry: 'veto' }
+      }
     },
     rewriteRequest(input) {
       const request = requestFinisher.getStore()
@@ -192,7 +202,7 @@ export async function installNativeAnthropic<Q, P>(
         if (name === 'retry') {
           const previous = 'decision' in draft ? draft.decision : undefined
           const key = 'decision' in draft ? retryScopeKey(draft) : undefined
-          const wait: { hostRequestId: string; terminalDelay?: number } = {
+          const wait: NonNullable<ReturnType<typeof retryWait.getStore>> = {
             hostRequestId: (key && hostRequests.get(key)?.id) || randomUUID(),
           }
           const result = await retryWait.run(wait, () => callback(draft))
@@ -217,6 +227,7 @@ export async function installNativeAnthropic<Q, P>(
               }
             }
           }
+          if (wait.refusal) throw wait.refusal
           return result
         }
         if (name !== 'http.request') return callback(draft)

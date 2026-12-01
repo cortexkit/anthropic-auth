@@ -437,6 +437,524 @@ describe('OC2 shared routing relay', () => {
       advance,
     }
   }
+
+  type RoutingLogin = { account_id: string; credential_id: string }
+  const defaultLogin = {
+    account_id: identity,
+    credential_id: 'oauth:anthropic',
+  }
+  const workLogin = {
+    account_id: fallbackIdentity,
+    credential_id: 'oauth:anthropic:work',
+  }
+  const spareLogin = {
+    account_id: changedIdentity,
+    credential_id: 'oauth:anthropic:spare',
+  }
+
+  async function provedRetry({
+    mode = 'sticky-balanced',
+    spare = false,
+    single = false,
+    unavailableSpare = false,
+    modelID = scope.modelID,
+    quotaFor,
+  }: {
+    mode?: 'sticky-balanced' | 'main-first'
+    spare?: boolean
+    single?: boolean
+    unavailableSpare?: boolean
+    modelID?: string
+    quotaFor?: (id: string, now: number) => core.OAuthQuotaSnapshot | undefined
+  } = {}) {
+    const now = Math.floor(Date.now() / 1000) * 1000
+    setSystemTime(new Date(now))
+    cleanups.push(() => {
+      setSystemTime()
+    })
+    const fixture = await vaultWithFallback(false, {
+      mode,
+      spare: spare || unavailableSpare,
+    })
+    if (single || unavailableSpare) {
+      fixture.setState(
+        (single ? workLogin : spareLogin).credential_id,
+        'needs_reauth',
+      )
+      await fixture.runtime.vault.refresh()
+    }
+    let quotaRead = false
+    const runtime: NativeAccountRuntime = {
+      ...fixture.runtime,
+      async read(model) {
+        const snapshot = await fixture.runtime.read(model)
+        return quotaRead && quotaFor
+          ? {
+              ...snapshot,
+              accounts: snapshot.accounts.map((account) => ({
+                ...account,
+                quota: quotaFor(account.id, now) ?? account.quota,
+              })),
+            }
+          : snapshot
+      },
+    }
+    const clock = capacityClock()
+    const order: string[] = []
+    const createRelay = core.createRoutingRelay
+    const relay = createRelay(
+      async (subject) =>
+        (await runtime.read()).accounts.find(
+          (row) =>
+            row.accountIdentity === subject.accountIdentity &&
+            row.credentialId === subject.credentialId,
+        )?.quota,
+      clock,
+    )
+    const report = relay.report
+    relay.report = (...args) => {
+      order.push(`relay.report:${args[3]}`)
+      report(...args)
+    }
+    const create = spyOn(core, 'createRoutingRelay').mockReturnValue(relay)
+    cleanups.push(() => {
+      create.mockRestore()
+    })
+    const debug = spyOn(core.logger, 'debug')
+    cleanups.push(() => {
+      debug.mockRestore()
+    })
+    const native = source(runtime, fixture.paths, cleanups, clock)
+    const host = await retryHost(native)
+    const authorize = spyOn(native, 'authorizeAccount')
+    const input = { ...scope, modelID }
+    const asks: Record<string, unknown>[] = []
+    const reports: unknown[] = []
+    let scripted: (() => unknown) | undefined
+    const runs = new Map<string, RoutingLogin>()
+    const sameLogin = (a: RoutingLogin, b?: RoutingLogin) =>
+      a.account_id === b?.account_id && a.credential_id === b.credential_id
+    bridge(
+      async (request, _options, sessionId) => {
+        order.push(`ask:${request.mode ?? 'ordinary'}`)
+        asks.push(request)
+        const candidates = offeredAccounts(request) ?? []
+        const run = runs.get(sessionId)
+        const exhausted = request.exhausted as
+          | { account: string; credential_id: string }
+          | undefined
+        const answer = scripted
+          ? await scripted()
+          : request.mode === 'continue'
+            ? (candidates.find(
+                (candidate) =>
+                  !sameLogin(
+                    candidate,
+                    exhausted && {
+                      account_id: exhausted.account,
+                      credential_id: exhausted.credential_id,
+                    },
+                  ),
+              ) ?? candidates[0])
+            : (candidates.find((candidate) => sameLogin(candidate, run)) ??
+              candidates[0])
+        scripted = undefined
+        if (answer && typeof answer === 'object' && 'account_id' in answer)
+          runs.set(sessionId, answer as RoutingLogin)
+        return answer
+      },
+      (value) => {
+        reports.push(value)
+        const wire = value as { outcome?: string; kind?: string }
+        order.push(`wire.report:${wire.outcome ?? wire.kind}`)
+      },
+    )
+
+    const first = await host.send(input)
+    expect(first.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic',
+    )
+    const warm = () =>
+      sessionCacheActivity.record(input.sessionID, 'main', 300_000, now)
+    return {
+      now,
+      clock,
+      relay,
+      order,
+      native,
+      host,
+      authorize,
+      input,
+      asks,
+      reports,
+      first,
+      warm,
+      readQuota() {
+        quotaRead = true
+      },
+      script(answer: unknown) {
+        scripted = () => answer
+      },
+      scriptSpareAfterItSignsIn() {
+        scripted = async () => {
+          fixture.setState(spareLogin.credential_id, 'active')
+          await fixture.runtime.vault.refresh()
+          return spareLogin
+        }
+      },
+      noAnswer() {
+        scripted = () => {
+          clock.advance(2_000)
+          return undefined
+        }
+      },
+      overrides: () =>
+        debug.mock.calls.filter(
+          ([area, message]) =>
+            area === 'routing-relay' &&
+            message === 'Using local account choice',
+        ),
+      retry: () => host.retry(false, input),
+      send: () => host.send(input),
+      account: () =>
+        host.installation.installation.accountFor(input.sessionID, 'primary'),
+    }
+  }
+
+  const fiveHourRefusal = (reset?: number) => ({
+    'anthropic-ratelimit-unified-5h-status': 'rejected',
+    ...(reset !== undefined && {
+      'anthropic-ratelimit-unified-5h-reset': String(reset / 1000),
+    }),
+  })
+
+  const offeredAccounts = (request?: Record<string, unknown>) =>
+    (request?.candidates as { accounts: RoutingLogin[] } | undefined)?.accounts
+
+  function expectContinue(
+    f: Awaited<ReturnType<typeof provedRetry>>,
+    exhausted: Record<string, unknown>,
+    candidates = [defaultLogin, workLogin],
+  ) {
+    expect(f.asks).toHaveLength(2)
+    expect(f.asks[0]?.mode).not.toBe('continue')
+    const offered = offeredAccounts(f.asks[1])
+    expect(offered).toHaveLength(candidates.length)
+    expect(offered).toEqual(expect.arrayContaining(candidates))
+    expect(f.asks[1]?.request_id).not.toBe(f.asks[0]?.request_id)
+    expect(f.asks[1]).toMatchObject({
+      mode: 'continue',
+      request_id: expect.any(String),
+      warm_credential: defaultLogin.credential_id,
+      exhausted: {
+        account: defaultLogin.account_id,
+        credential_id: defaultLogin.credential_id,
+        observed_at_ms: f.now,
+        ...exhausted,
+      },
+      waits_for_capacity: true,
+    })
+    expect(f.clock.sleep).not.toHaveBeenCalled()
+  }
+
+  test.each(['hold', 'migrate'] as const)(
+    'row A sticky-balanced takes another login from continue instead of local %s',
+    async (localDecision) => {
+      const f = await provedRetry({ modelID: 'claude-fable-5' })
+      if (localDecision === 'hold') f.warm()
+      const reset = f.now + 5_000
+      await f.host.response(f.first, 429, f.input, {
+        ...fiveHourRefusal(f.now + 2_000),
+        'anthropic-ratelimit-unified-status': 'rejected',
+        'anthropic-ratelimit-unified-7d_fable-status': 'rejected',
+        'anthropic-ratelimit-unified-7d_fable-reset': String(reset / 1000),
+        'retry-after': '5',
+      })
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      expectContinue(f, {
+        limit_window: 'seven_day',
+        pool: 'fable',
+        resets_at_ms: reset,
+        retry_after_s: 5,
+      })
+      expect(
+        f.order.filter((event) => !event.startsWith('wire.report:')),
+      ).toEqual(['ask:ordinary', 'relay.report:429', 'ask:continue'])
+      expect(f.overrides()).toEqual([])
+      expect(f.relay.shouldReport(f.input.sessionID)).toBe(true)
+      // The refused login would authorize here if an account-limit grant had leaked.
+      expect(await f.native.authorizeAccount(f.input, 'main')).toBeUndefined()
+      const next = await f.send()
+      expect(next.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-oauth:anthropic:work',
+      )
+      await f.host.response(next, 200, f.input)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(f.reports).toContainEqual(
+        expect.objectContaining({ outcome: 'exhausted', pool: 'fable' }),
+      )
+      expect(f.reports).toContainEqual(
+        expect.objectContaining({ outcome: 'served', ...workLogin }),
+      )
+      expect(f.reports).not.toContainEqual(
+        expect.objectContaining({ kind: 'wait', reason: 'account_limit' }),
+      )
+    },
+  )
+
+  test.each(['sticky-balanced', 'main-first'] as const)(
+    'row A %s holds a scripted failed login without an explicit hold when its reset fits',
+    async (mode) => {
+      const f = await provedRetry({ mode })
+      f.warm()
+      f.script(defaultLogin)
+      const reset = f.now + 5_000
+      await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+      expect(await f.retry()).toEqual({
+        retry: true,
+        delay: stickyRetryAfterWithJitter(f.input.sessionID, 5) * 1000,
+      })
+      expectContinue(f, { limit_window: 'five_hour', resets_at_ms: reset })
+      expect(f.overrides()).toEqual([])
+      expect(f.relay.shouldReport(f.input.sessionID)).toBe(true)
+      expect(f.account()).toBe('main')
+      expect(f.authorize).toHaveBeenCalledTimes(1)
+      // The grant admits the same-account host retry through the blocker.
+      expect((await f.send()).headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-oauth:anthropic',
+      )
+    },
+  )
+
+  test.each([
+    ['unknown reset', undefined],
+    ['reset past budget', 3_600_000],
+  ] as const)(
+    'row A sticky-balanced overrides a scripted failed login with %s',
+    async (_label, interval) => {
+      const f = await provedRetry()
+      f.warm()
+      f.script(defaultLogin)
+      const reset = interval === undefined ? undefined : f.now + interval
+      await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      expectContinue(f, {
+        limit_window: 'five_hour',
+        ...(reset !== undefined && { resets_at_ms: reset }),
+      })
+      expect(f.asks[1]?.exhausted).toEqual({
+        account: defaultLogin.account_id,
+        credential_id: defaultLogin.credential_id,
+        limit_window: 'five_hour',
+        observed_at_ms: f.now,
+        ...(reset !== undefined && { resets_at_ms: reset }),
+      })
+      expect(f.overrides()).toHaveLength(1)
+      expect(f.relay.shouldReport(f.input.sessionID)).toBe(false)
+      expect((await f.send()).headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-oauth:anthropic:work',
+      )
+    },
+  )
+
+  test('row A sticky-balanced holds locally with no continue answer and leaves reports on', async () => {
+    const f = await provedRetry()
+    f.warm()
+    f.noAnswer()
+    const reset = f.now + 5_000
+    await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+    expect(await f.retry()).toEqual({
+      retry: true,
+      delay: stickyRetryAfterWithJitter(f.input.sessionID, 5) * 1000,
+    })
+    expectContinue(f, { limit_window: 'five_hour', resets_at_ms: reset })
+    expect(f.overrides()).toHaveLength(1)
+    expect(f.relay.shouldReport(f.input.sessionID)).toBe(true)
+    expect(f.account()).toBe('main')
+    expect(f.authorize).toHaveBeenCalledTimes(1)
+  })
+
+  test('row A sticky-balanced preserves the provider refusal when the scripted failed login is the only offer', async () => {
+    const f = await provedRetry({ single: true })
+    f.script(defaultLogin)
+    const response = await f.host.response(
+      f.first,
+      429,
+      f.input,
+      fiveHourRefusal(),
+    )
+    expect(await f.retry()).toEqual({ retry: false })
+    expect(response.status).toBe(429)
+    expectContinue(f, { limit_window: 'five_hour' }, [defaultLogin])
+    expect(f.overrides()).toHaveLength(1)
+    expect(f.relay.shouldReport(f.input.sessionID)).toBe(false)
+    expect(f.authorize).toHaveBeenCalledTimes(1)
+  })
+
+  test.each(['hold', 'migrate'] as const)(
+    'row A main-first with an unnamed scope takes the local %s path without continue',
+    async (localDecision) => {
+      const interval = localDecision === 'hold' ? 5_000 : 3_600_000
+      const f = await provedRetry({
+        mode: 'main-first',
+        quotaFor: (id, now) =>
+          id === 'main'
+            ? {
+                checkedAt: now,
+                scoped: [
+                  {
+                    id: 'claude-weekly-scoped-unmapped',
+                    modelId: 'claude/sonnet/5',
+                    modelName: 'Claude Sonnet 5',
+                    title: 'Weekly quota',
+                    usedPercent: 100,
+                    remainingPercent: 0,
+                    checkedAt: now,
+                    resetsAt: new Date(now + interval).toISOString(),
+                  },
+                ],
+              }
+            : undefined,
+      })
+      f.warm()
+      f.readQuota()
+      await f.host.response(f.first, 429, f.input)
+      expect(await f.retry()).toEqual({
+        retry: true,
+        delay:
+          localDecision === 'hold'
+            ? stickyRetryAfterWithJitter(f.input.sessionID, 5) * 1000
+            : 0,
+      })
+      expect(f.asks).toHaveLength(localDecision === 'hold' ? 1 : 2)
+      if (localDecision === 'hold') {
+        expect(f.account()).toBe('main')
+        expect(f.authorize).toHaveBeenCalledTimes(1)
+      } else {
+        expect(f.asks[1]?.mode).not.toBe('continue')
+        expect(f.asks[1]?.candidates).toMatchObject({ accounts: [workLogin] })
+        expect(f.asks[1]?.warm_credential).toBeUndefined()
+        expect((await f.send()).headers.get('authorization')).toBe(
+          'Bearer sk-ant-oat01-oauth:anthropic:work',
+        )
+      }
+    },
+  )
+
+  test.each([
+    'unoffered',
+    'confirmedBlocker',
+    'blockerFor',
+    'hold on another login',
+  ] as const)(
+    'row A sticky-balanced rejects a continue answer for %s',
+    async (reason) => {
+      const f = await provedRetry({
+        unavailableSpare: reason === 'unoffered',
+        quotaFor:
+          reason === 'blockerFor'
+            ? (id, now) =>
+                id !== 'main'
+                  ? {
+                      checkedAt: now,
+                      five_hour: {
+                        usedPercent: 100,
+                        remainingPercent: 0,
+                        checkedAt: now,
+                      },
+                      seven_day: {
+                        usedPercent: 0,
+                        remainingPercent: 100,
+                        checkedAt: now,
+                      },
+                    }
+                  : undefined
+            : undefined,
+      })
+      if (reason === 'confirmedBlocker') {
+        const other = { ...f.input, sessionID: 'ses_other_routing_refusal' }
+        f.script(workLogin)
+        const prior = await f.host.send(other)
+        await f.host.response(
+          prior,
+          429,
+          other,
+          fiveHourRefusal(f.now + 30_000),
+        )
+        f.asks.splice(1)
+      }
+      f.warm()
+      f.readQuota()
+      if (reason === 'unoffered') f.scriptSpareAfterItSignsIn()
+      else
+        f.script(
+          reason === 'hold on another login'
+            ? { ...workLogin, hold: { retry_after_ms: 500 } }
+            : workLogin,
+        )
+      const reset = f.now + 5_000
+      await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+      expect(await f.retry()).toEqual({
+        retry: true,
+        delay: stickyRetryAfterWithJitter(f.input.sessionID, 5) * 1000,
+      })
+      expectContinue(f, { limit_window: 'five_hour', resets_at_ms: reset })
+      expect(f.overrides()).toHaveLength(1)
+      // The wire decoder rejects an unoffered pair before the relay can admit it.
+      expect(f.relay.shouldReport(f.input.sessionID)).toBe(
+        reason === 'unoffered',
+      )
+      expect(
+        f.relay.admitted(f.input.sessionID, {
+          accountIdentity:
+            reason === 'unoffered' ? changedIdentity : fallbackIdentity,
+          credentialId:
+            reason === 'unoffered'
+              ? spareLogin.credential_id
+              : workLogin.credential_id,
+        }),
+      ).toBe(false)
+      expect(f.account()).toBe('main')
+      expect((await f.send()).headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-oauth:anthropic',
+      )
+    },
+  )
+
+  test('row A main-first accepts an offered login the host previously refused', async () => {
+    const f = await provedRetry({ mode: 'main-first', spare: true })
+    const reset = f.now + 5_000
+    f.script(workLogin)
+    await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    const next = await f.send()
+    expect(next.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic:work',
+    )
+    setSystemTime(reset + 1_000)
+    f.clock.advance(6_000)
+    f.script(defaultLogin)
+    await f.host.response(next, 429, f.input, fiveHourRefusal())
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    expect(f.asks).toHaveLength(3)
+    expect(f.asks[2]).toMatchObject({
+      mode: 'continue',
+      candidates: {
+        accounts: expect.arrayContaining([defaultLogin, workLogin, spareLogin]),
+      },
+      warm_credential: workLogin.credential_id,
+      exhausted: {
+        account: workLogin.account_id,
+        credential_id: workLogin.credential_id,
+        limit_window: 'five_hour',
+      },
+    })
+    expect(f.overrides()).toEqual([])
+    expect(f.relay.shouldReport(f.input.sessionID)).toBe(true)
+    expect((await f.send()).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic',
+    )
+  })
   function capacityFull(resetsAtMs: number) {
     return { refused: { code: 'concurrency_full', resets_at_ms: resetsAtMs } }
   }
@@ -762,44 +1280,40 @@ describe('OC2 shared routing relay', () => {
     },
   )
 
-  test('OC2 capacity refusal does not wait or rewrite the provider 429 stop text', async () => {
-    const f = await vaultWithFallback()
-    const native = source(f.runtime, f.paths)
-    const stopMessage = spyOn(native, 'quotaStopMessage')
-    const host = await retryHost(native)
-    const requests: Record<string, unknown>[] = []
-    bridge((request) => {
-      requests.push(request)
-      if (requests.length === 1) return null
-      return request.waits_for_capacity
-        ? {
-            refused: {
-              code: 'concurrency_full',
-              resets_at_ms: Date.now() + 60_000,
-            },
-          }
-        : { refused: { code: 'account_selection_final' } }
-    })
-    const request = await host.send()
+  test('row A sticky-balanced surfaces continue capacity refusal without waiting or rewriting the provider 429', async () => {
+    const f = await provedRetry()
+    f.script(capacityFull(f.now + 60_000))
     const before = JSON.stringify({
       type: 'error',
       error: { type: 'rate_limit_error', message: 'Provider quota exceeded' },
     })
-    const response = await host.response(
-      request,
+    const response = await f.host.response(
+      f.first,
       429,
-      scope,
+      f.input,
       {
         'content-type': 'application/json',
-        'anthropic-ratelimit-unified-5h-status': 'rejected',
+        ...fiveHourRefusal(),
       },
       before,
     )
-    expect(stopMessage).toHaveBeenCalledTimes(1)
     expect(response.status).toBe(429)
-    expect(host.body(response)).toBe(before)
-    expect(requests).toHaveLength(2)
-    expect(requests[1]?.waits_for_capacity).toBe(true)
+    expect(f.host.body(response)).toBe(before)
+    const refused = await f.host
+      .retry(true, f.input)
+      .catch((error: unknown) => error)
+    expect(refused).toBeInstanceOf(core.RoutingRefusalError)
+    if (!(refused instanceof core.RoutingRefusalError))
+      throw new Error('Missing routing refusal')
+    const routingResponse = refused.response()
+    expect(routingResponse.status).toBe(429)
+    expect(await routingResponse.json()).toMatchObject({
+      error: { code: 'concurrency_full' },
+    })
+    expectContinue(f, { limit_window: 'five_hour' })
+    expect(f.overrides()).toEqual([])
+    expect(f.account()).toBe('main')
+    expect(f.authorize).toHaveBeenCalledTimes(1)
   })
 
   test.each(['different account', 'different credential', 'unsupported hold'])(
@@ -913,16 +1427,17 @@ describe('OC2 shared routing relay', () => {
     accountFor: (
       request: Record<string, unknown>,
       options: { deadlineMs: number; signal?: AbortSignal },
+      sessionId: string,
     ) => unknown,
     report: (value: unknown) => unknown = () => {},
   ) {
     const globals = globalThis as Record<symbol, unknown>
     const key = Symbol.for('cortexkit.routing')
-    globals[key] = () => ({
+    globals[key] = (sessionId: string) => ({
       accountFor: async (
         request: Record<string, unknown>,
         options: { deadlineMs: number; signal?: AbortSignal },
-      ) => accountFor(request, options),
+      ) => accountFor(request, options, sessionId),
       report,
     })
     cleanups.push(() => {
@@ -5081,30 +5596,6 @@ describe('OC2 installed quota reroutes', () => {
     const retry = await host.send(fable)
     expect(retry.headers.get('authorization')).toBe(`Bearer ${access[2]}`)
     await host.response(retry, 200, fable)
-  })
-
-  test('vault: a retry uses excluded shared routing advice only after trying the other routes', async () => {
-    const fixture = await vaultRetryPool('main-first')
-    const host = await retryHost(source(fixture.runtime, fixture.paths))
-    const first = await host.send()
-    expect(first.headers.get('authorization')).toBe(vaultBearer(main))
-    await host.response(first, 429)
-    expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
-    const second = await host.send()
-    expect(second.headers.get('authorization')).toBe(vaultBearer(work))
-    await host.response(second, 429)
-    let advice = { account_id: identity, credential_id: main }
-    waitRecorder(() => advice)
-    expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
-    const third = await host.send()
-    expect(third.headers.get('authorization')).toBe(vaultBearer(spare))
-    await host.response(third, 429)
-    // With no untried account left, accept the advice rather than use main-first order.
-    advice = { account_id: fallbackIdentity, credential_id: work }
-    expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
-    const fourth = await host.send()
-    expect(fourth.headers.get('authorization')).toBe(vaultBearer(work))
-    await host.response(fourth, 200)
   })
 
   test.each([false, true])(
