@@ -16,6 +16,11 @@ export const hosts = {
   oc2: { pkg: '@opencode/cli', version: '2.3.2', bin: 'opencode' },
   pi: { pkg: '@earendil-works/pi-coding-agent', version: '1.6.0', bin: 'pi' },
 } as const
+// npm resolves each host's dependencies from packages published before this
+// time. Without it, a dependency published minutes before a run can be picked
+// while its tarball is not yet downloadable, and the install fails with a 404.
+// Move it forward when a host version above is raised past it.
+const RESOLVE_BEFORE = '2026-11-21T00:00:00Z'
 export type Host = keyof typeof hosts
 export type Env = Record<string, string>
 
@@ -74,7 +79,14 @@ export async function installHost(host: Host, root: string) {
   const env = await hostEnv(dir)
   await writeFile(join(dir, 'package.json'), JSON.stringify({ private: true }))
   await mustRun(
-    ['npm', 'install', '--no-audit', '--no-fund', `${pkg}@${version}`],
+    [
+      'npm',
+      'install',
+      '--no-audit',
+      '--no-fund',
+      `--before=${RESOLVE_BEFORE}`,
+      `${pkg}@${version}`,
+    ],
     dir,
     env,
     120_000,
@@ -97,7 +109,14 @@ export async function installHost(host: Host, root: string) {
       }),
     )
     await mustRun(
-      ['npm', 'install', '--no-audit', '--no-fund', '--ignore-scripts'],
+      [
+        'npm',
+        'install',
+        '--no-audit',
+        '--no-fund',
+        '--ignore-scripts',
+        `--before=${RESOLVE_BEFORE}`,
+      ],
       configDependencies,
       env,
     )
