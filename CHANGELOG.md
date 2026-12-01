@@ -16,6 +16,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - A credential repair that changes nothing no longer rewrites the account state file (#945).
 - On OpenCode 2 before 2.2.0, the pricing watcher no longer re-reads the Anthropic connection on every unrelated event (#959).
 - The two rarer orderings of the protection-settings import race are fixed too: whenever a start's import is refused for any reason, it refuses changes to settings the settings file controls until you restart (#944).
+- Billing reports to Thalamus (CortexKit's runner for third-party harnesses) now say when a step was served by a fallback model: which attempt was refused, which model answered, whether a retry used a fallback credit, and how many round steps remain. Each request still has its own billing row, and the rows for one host request share an ID, so Thalamus can group them into one step.
 - OpenCode 1, OpenCode 2 and Pi now say when Claude requests fail because the vault can't be reached. Addresses #964.
 - The plugin logs one warning when the vault becomes unreachable and one recovery notice when it answers again. Addresses #964.
 - OpenCode and Pi read quota reset times without a time zone as UTC, so retry waits and displayed reset times don't shift with your local time zone.

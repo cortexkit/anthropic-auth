@@ -402,6 +402,8 @@ test('refused continuation sends full source shape as a target create', async ()
 
 test('wrong-model credit error moves to the next target under fresh authority', async () => {
   const { options, sends, admissions, replies, reports } = await setup()
+  options.hostRequestId = 'host-request'
+  options.billing.attemptId = 'origin-attempt'
   replies.push(
     () =>
       Response.json(
@@ -444,11 +446,44 @@ test('wrong-model credit error moves to the next target under fresh authority', 
   expect(errorBody).toContain(FALLBACK_CREDIT_PLACEHOLDER)
   expect(errorBody).not.toContain(credit)
   await Bun.sleep(10)
-  expect(reports.map(([report]) => [report.model, report.outcome])).toEqual([
-    [fable, 'completed'],
-    [opus48, 'failed'],
-    [opus5, 'completed'],
-  ])
+  const rows = reports.map(([report]) => report)
+  expect(reports).toHaveLength(1 + sends.length)
+  const refused = rows.find((row) => row.model === fable)
+  const rejected = rows.find((row) => row.model === opus48)
+  const answered = rows.find((row) => row.model === opus5)
+  expect(refused).toMatchObject({
+    attemptId: 'origin-attempt',
+    model: fable,
+    outcome: 'completed',
+    fallback: {
+      hostRequestId: 'host-request',
+      requestedModel: fable,
+      role: 'refused',
+      by: 'client',
+      category: 'cyber',
+    },
+  })
+  expect(rejected).toMatchObject({
+    attemptId: expect.any(String),
+    model: opus48,
+    outcome: 'failed',
+  })
+  expect(rejected).not.toHaveProperty('fallback')
+  expect(answered).toMatchObject({
+    attemptId: expect.any(String),
+    model: opus5,
+    outcome: 'completed',
+    fallback: {
+      hostRequestId: 'host-request',
+      requestedModel: fable,
+      role: 'answer',
+      by: 'client',
+      cause: 'refused_here',
+      category: 'cyber',
+      credited: true,
+    },
+  })
+  expect(new Set(rows.map((row) => row.attemptId)).size).toBe(3)
 })
 
 test('exhausted unchanged targets get one folded retry on the first unused model', async () => {
