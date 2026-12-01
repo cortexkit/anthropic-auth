@@ -3350,6 +3350,20 @@ async function executeWithFallback(options: {
   const wasRemoved = (account: NativeAccountView) =>
     sharedRouting &&
     piRemovedLoginKeys(retryKey, turnId)?.has(piRoutingLoginKey(account))
+  const vaultRefusalSnapshot = async () => {
+    const current = await native.view(
+      options.streamOptions?.signal,
+      options.model.id,
+    )
+    return {
+      ...current,
+      // Quota on a removed login cannot explain why the remaining routes fail.
+      // Keep accounts that actually need sign-in so that message still wins.
+      accounts: current.accounts.filter(
+        (account) => account.state === 'needs_reauth' || !wasRemoved(account),
+      ),
+    }
+  }
   const accountView = (id: string) =>
     snapshot.accounts.find((account) => account.id === id)
   const vaultAccountIdentities = () => {
@@ -4032,10 +4046,7 @@ async function executeWithFallback(options: {
     const noRouteResponse = async () => {
       if (snapshot.mode === 'claustrum')
         return createNativeVaultNoRouteResponse({
-          snapshot: await native.view(
-            options.streamOptions?.signal,
-            options.model.id,
-          ),
+          snapshot: await vaultRefusalSnapshot(),
           modelId: options.model.id,
           sticky: true,
           sessionId,
@@ -4604,10 +4615,7 @@ async function executeWithFallback(options: {
     }
     if (snapshot.mode === 'claustrum')
       return createNativeVaultNoRouteResponse({
-        snapshot: await native.view(
-          options.streamOptions?.signal,
-          options.model.id,
-        ),
+        snapshot: await vaultRefusalSnapshot(),
         modelId: options.model.id,
         sessionId: options.streamOptions?.sessionId,
         providerBlockers: [...providerBlockers.values()],

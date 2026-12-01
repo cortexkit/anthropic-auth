@@ -2132,6 +2132,7 @@ async function stickyContinueFixture({
   fallbackOn,
   replies = ['proved-limit', ...(rotate ? [401] : [])],
   spare = false,
+  supersedeQuotaPoll = false,
 }: {
   alternative?: boolean
   shortReset?: boolean
@@ -2147,6 +2148,7 @@ async function stickyContinueFixture({
   fallbackOn?: number[]
   replies?: readonly (number | 'proved-limit')[]
   spare?: boolean
+  supersedeQuotaPoll?: boolean
 } = {}) {
   const f = await fixture(mode, false, local)
   const main = local ? { ...routingMain, credential_id: 'local' } : routingMain
@@ -2243,6 +2245,8 @@ async function stickyContinueFixture({
           ? main.credential_id
           : f.gets[index]?.credentialId
       if (url.pathname === '/api/oauth/usage') {
+        // A newer vault receipt makes the pending poll receipt ineligible to save.
+        if (supersedeQuotaPoll) await runtime.authorizeVault('main')
         return Response.json({
           five_hour: {
             utilization:
@@ -2814,26 +2818,43 @@ test('Pi sticky-balanced routing removal offers and sends a login below the loca
   ])
 })
 
-test('Pi sticky-balanced routing removal overrides without asking when no offer remains', async () => {
-  const f = await stickyContinueFixture({
-    alternative: false,
-    replies: [403, 'proved-limit'],
-    shortReset: false,
-  })
-  if (!f.routing) throw new Error('Missing fixture routing')
-  expect((await f.run()).errorMessage).toContain('HTTP 403')
-  expect(f.routing.asks()).toHaveLength(1)
-  expect(f.overrides()).toHaveLength(1)
-  expect(f.sends).toEqual([routingMain.credential_id])
+for (const quotaPoll of ['saved', 'superseded'] as const) {
+  test(`Pi sticky-balanced routing removal overrides without asking when no offer remains (quota poll ${quotaPoll})`, async () => {
+    const f = await stickyContinueFixture({
+      alternative: false,
+      replies: [403, 'proved-limit'],
+      shortReset: false,
+      supersedeQuotaPoll: quotaPoll === 'superseded',
+    })
+    if (!f.routing) throw new Error('Missing fixture routing')
+    const runtime = await f.native.service()
+    if (quotaPoll === 'saved')
+      f.authorize.mockImplementation(async (...args) => {
+        // Save the poll before model authorization acquires a newer receipt.
+        await runtime.quotaObservations.drain()
+        return PiNativeRuntime.prototype.authorize.call(f.native, ...args)
+      })
 
-  const hostRetry = await f.run()
-  expect(hostRetry.stopReason).toBe('error')
-  expect(hostRetry.errorMessage).toBe(
-    'No vault account can serve this request. Open /claude to see which account needs signing in again.',
-  )
-  expect(f.routing.asks()).toHaveLength(1)
-  expect(f.sends).toEqual([routingMain.credential_id])
-})
+    expect((await f.run()).errorMessage).toContain('HTTP 403')
+    expect(f.routing.asks()).toHaveLength(1)
+    expect(f.overrides()).toHaveLength(1)
+    expect(f.sends).toEqual([routingMain.credential_id])
+    const main = (await runtime.read(model.id)).accounts.find(
+      (account) => account.id === 'main',
+    )
+    expect(main?.quota?.five_hour?.remainingPercent).toBe(
+      quotaPoll === 'saved' ? 100 : undefined,
+    )
+
+    const hostRetry = await f.run()
+    expect(hostRetry.stopReason).toBe('error')
+    expect(f.routing.asks()).toHaveLength(1)
+    expect(f.sends).toEqual([routingMain.credential_id])
+    expect(hostRetry.errorMessage).toBe(
+      'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+    )
+  })
+}
 
 for (const mode of ['sticky-balanced', 'main-first'] as const) {
   test(`Pi host retry never sends on either login removed for a configured 503 (${mode})`, async () => {
