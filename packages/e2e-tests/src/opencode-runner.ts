@@ -1029,6 +1029,11 @@ export async function spawnOpencode(
       'opencode-anthropic-auth.log',
     )
     childEnv.OPENCODE_ANTHROPIC_AUTH_DISABLE_PROFILE_HYDRATION = '1'
+    // Use the model catalog built into the pinned OpenCode binary, not the
+    // live one. The live catalog can drop the harness's default model, and
+    // OpenCode then lowers an image part to text because the bare model
+    // declares no image input.
+    childEnv.OPENCODE_DISABLE_MODELS_FETCH = '1'
     if (options.refusalFallbackMode) {
       const settingsFile = join(env.configDir, 'anthropic-auth-settings.jsonc')
       writeFileSync(
