@@ -16,7 +16,7 @@ afterEach(async () => {
 async function instance(
   key: string,
   label: string,
-  end: () => Promise<void> = async () => {},
+  end: (signal?: AbortSignal) => Promise<void> = async () => {},
   compatibility: {
     version?: string
     before?: ReadonlyArray<keyof SessionHooks>
@@ -36,7 +36,18 @@ async function instance(
   )
   let closed = false
   const events: string[] = []
+  let finishedTurns = 0
   const source: NativeAnthropicSource<never, string> = {
+    beginRealTurn: () => ({
+      active: true,
+      excludeWarms() {},
+      allowWarms() {},
+      track: () => ({ tracked: true }),
+      finish() {
+        finishedTurns++
+      },
+      pause() {},
+    }),
     chooseAccount() {
       events.push('choose')
       return 'main'
@@ -67,7 +78,7 @@ async function instance(
       events.push(
         `end:${input.provenance}:${outcome.error?.reason ?? 'complete'}`,
       )
-      await end()
+      await end(input.signal)
     },
   }
   const extraHooks = async (names: ReadonlyArray<keyof SessionHooks> = []) => {
@@ -131,7 +142,14 @@ async function instance(
     await run('http.response', answered)
     return answered.response
   }
-  return { events, dispose, prepare, respond, run }
+  return {
+    events,
+    dispose,
+    prepare,
+    respond,
+    run,
+    finishedTurns: () => finishedTurns,
+  }
 }
 
 test('forwarded request response and attempt end use the successor source', async () => {
@@ -166,24 +184,25 @@ test('forwarded request response and attempt end use the successor source', asyn
 
 test('dispose joins abandonment on A and a late response never reaches B', async () => {
   const key = crypto.randomUUID()
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
+  const gate = Promise.withResolvers<void>()
+  let endSignal: AbortSignal | undefined
+  const a = await instance(key, 'A', (signal) => {
+    endSignal = signal
+    return gate.promise
   })
-  const a = await instance(key, 'A', () => gate)
   const request = await a.prepare()
   const b = await instance(key, 'B')
-  let disposed = false
-  const cleanup = a.dispose().then(() => {
-    disposed = true
-  })
-  // Abandonment starts synchronously in common-auth's dispose.
-  expect(a.events).toContain('end:A:abandoned')
-  await Promise.resolve()
-  expect(disposed).toBe(false)
-  release()
-  await cleanup
-  expect(disposed).toBe(true)
+  const cleanup = a.dispose()
+  try {
+    expect(a.events).toContain('end:A:abandoned')
+    expect(endSignal?.aborted).toBe(true)
+    // The local finisher must run while the optional observer is still stalled.
+    await cleanup
+    expect(a.finishedTurns()).toBe(1)
+  } finally {
+    gate.resolve()
+    await cleanup
+  }
   const late = await a.respond(request)
   expect(late.status).toBe(503)
   expect(late.headers.get('retry-after')).toBe('0')

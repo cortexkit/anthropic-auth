@@ -61,6 +61,7 @@ import {
   RELAY_PROXY_REFUSAL,
   type RetryAccountCandidate,
   type RoutingWaitClock,
+  raceWithSignal,
   readNativeAccountsForRequest,
   readSessionCachePolicy,
   readThreeWayBoolean,
@@ -69,6 +70,7 @@ import {
   reportSessionCacheTouch,
   requestCacheLifetimeMs,
   requestSignal,
+  runWithChildRequestSignal,
   type StickyQuotaBlocker,
   StickyQuotaRetryCounter,
   StickySessionRouter,
@@ -357,7 +359,7 @@ export interface NativeSourceOptions {
   readonly fetch?: typeof fetch
   readonly routingWaitClock?: RoutingWaitClock
   /** Resolve a host model alias to the upstream ID before request-local policy. */
-  readonly resolveModelId?: (scope: RequestScope) => Promise<string>
+  readonly resolveModelId?: (scope: NativeAnthropicSendScope) => Promise<string>
 }
 
 export interface NativeSource
@@ -496,9 +498,11 @@ export function createNativeAnthropicSource(
       setDumpEnabled(isDumpPersistentlyEnabled(snapshot.policyStorage))
     } catch {}
   }
-  const readDumpEnabled = async (): Promise<boolean> => {
+  const readDumpEnabled = async (signal?: AbortSignal): Promise<boolean> => {
     try {
-      const enabled = await runtime.readDumpEnabled()
+      const enabled = await raceWithSignal(signal, () =>
+        runtime.readDumpEnabled(),
+      )
       try {
         setDumpEnabled(enabled)
       } catch {}
@@ -524,7 +528,7 @@ export function createNativeAnthropicSource(
       scope.agent,
       accountId,
     ])
-  const controller = (scope: RequestScope) => {
+  const controller = (scope: NativeAnthropicSendScope) => {
     if (closed) throw new Error('Native Anthropic source is closed')
     let current = sessions.get(scope.sessionID)
     if (!current) {
@@ -535,7 +539,7 @@ export function createNativeAnthropicSource(
         if (!first.done) source.forgetSession?.(first.value)
       }
     }
-    const signal = requestSignal()
+    const signal = scope.signal ?? requestSignal()
     return signal
       ? {
           signal: AbortSignal.any([current.signal, signal]),
@@ -543,6 +547,20 @@ export function createNativeAnthropicSource(
         }
       : current
   }
+  const readSnapshot = (signal: AbortSignal, modelID?: string) =>
+    raceWithSignal(signal, () => runtime.read(modelID))
+  const resolveModel = (scope: NativeAnthropicSendScope, signal: AbortSignal) =>
+    raceWithSignal(signal, async () =>
+      remapModelId(
+        (await options.resolveModelId?.({ ...scope, signal })) ?? scope.modelID,
+      ),
+    )
+  // Response hooks have their own installer lifetime, but still stop when the
+  // session or the request that served the credential is cancelled.
+  const responseSignal = (state: State, signal?: AbortSignal) =>
+    signal
+      ? AbortSignal.any([state.active.signal, signal])
+      : state.active.signal
   const eligible = (
     account: NativeAccountView,
     snapshot: NativeAccountSnapshot,
@@ -823,11 +841,13 @@ export function createNativeAnthropicSource(
       if (policy.status !== 'allowed') continue
       if (account.source === 'local') {
         // Do not count a local credential whose refresh cannot serve a request.
-        const admission = await runtime.authorizeLocal(account.id, {
-          signal: active.signal,
-          policy: (row, view) =>
-            routingRelay.policy(input.sessionID, row, view, modelID),
-        })
+        const admission = await raceWithSignal(active.signal, () =>
+          runtime.authorizeLocal(account.id, {
+            signal: active.signal,
+            policy: (row, view) =>
+              routingRelay.policy(input.sessionID, row, view, modelID),
+          }),
+        )
         active.signal.throwIfAborted()
         if (admission.status !== 'usable') {
           if (
@@ -860,8 +880,11 @@ export function createNativeAnthropicSource(
       !stickyQuotaSnapshotIsFresh(quota, snapshot.policyStorage)
     ) {
       try {
-        quota = await runtime.fetchQuota('main', options.fetch, active.signal)
+        quota = await raceWithSignal(active.signal, () =>
+          runtime.fetchQuota('main', options.fetch, active.signal),
+        )
       } catch {
+        active.signal.throwIfAborted()
         return undefined
       }
     }
@@ -950,14 +973,14 @@ export function createNativeAnthropicSource(
     accountId: string,
     modelID: string,
     route: 'oauth' | 'api',
-    active: AbortController,
+    active: { signal: AbortSignal },
     scope: NativeAnthropicSendScope,
     onRefusal?: (reason: NativeAccountRefusalReason) => void,
     login?: string,
   ) => {
-    const current = await runtime.read(modelID)
-    syncDumpEnabled(current)
+    const current = await readSnapshot(active.signal, modelID)
     active.signal.throwIfAborted()
+    syncDumpEnabled(current)
     assertTransport(current, route === 'oauth' ? gateway() : undefined)
     const account = current.accounts.find((row) => row.id === accountId)
     if (
@@ -1025,6 +1048,7 @@ export function createNativeAnthropicSource(
     snapshot: NativeAccountSnapshot,
     direct: boolean,
     route: 'oauth' | 'api',
+    signal: AbortSignal,
   ) => {
     // The gateway is read once per authorization; the adapter uses this
     // value for the send. The URL is not known yet, so the dispatch below is
@@ -1057,7 +1081,7 @@ export function createNativeAnthropicSource(
       }
     // Account and status data exclude the relay secret. Obtain it through the
     // private transport accessor immediately before preparing the send.
-    const relay = await runtime.getRelayConfig()
+    const relay = await raceWithSignal(signal, () => runtime.getRelayConfig())
     if (!relay)
       throw new Error(
         'request refused: native HTTP relay configuration is unavailable',
@@ -1178,7 +1202,8 @@ export function createNativeAnthropicSource(
     async allowsDirectRefusalRetry(input) {
       return (
         states.get(input.provenance)?.relayFallback === true &&
-        (await runtime.getRelayConfig())?.fallbackToDirect === true
+        (await raceWithSignal(input.signal, () => runtime.getRelayConfig()))
+          ?.fallbackToDirect === true
       )
     },
     isRefusalFallbackCurrent(input) {
@@ -1243,18 +1268,20 @@ export function createNativeAnthropicSource(
       // an account. Returning undefined must not consume a pending retry,
       // queue an account choice, or create, move or delete a session pin.
       const active = controller(input)
+      const { signal } = active
+      signal.throwIfAborted()
       options.onOwnedRequest?.()
-      const modelID = remapModelId(
-        (await options.resolveModelId?.(input)) ?? input.modelID,
-      )
-      let snapshot = await runtime.read(modelID)
+      const modelID = await resolveModel(input, signal)
+      let snapshot = await readSnapshot(signal, modelID)
+      signal.throwIfAborted()
       syncDumpEnabled(snapshot)
-      active.signal.throwIfAborted()
       // Account selection rejects a WebSocket relay before any OAuth token
       // refresh or retrieval starts.
       assertTransport(snapshot, gateway())
       if (snapshot.mode === 'claustrum') {
-        snapshot = await readNativeAccountsForRequest(runtime, active.signal)
+        snapshot = await raceWithSignal(signal, () =>
+          readNativeAccountsForRequest(runtime, signal),
+        )
         snapshot = {
           ...snapshot,
           policyStorage:
@@ -1287,19 +1314,21 @@ export function createNativeAnthropicSource(
             // Admission: for a vault account the runtime may answer from its
             // cached insula reading (the vault daemon's quota monitor), then
             // polls on a miss; it never refreshes that cache here.
-            await runtime.fetchQuota(
-              account.id,
-              options.fetch,
-              active.signal,
-              undefined,
-              'admission',
+            await raceWithSignal(signal, () =>
+              runtime.fetchQuota(
+                account.id,
+                options.fetch,
+                active.signal,
+                undefined,
+                'admission',
+              ),
             )
             refreshed = true
           } catch {
             active.signal.throwIfAborted()
           }
         }
-        if (refreshed) snapshot = await runtime.read(modelID)
+        if (refreshed) snapshot = await readSnapshot(signal, modelID)
         active.signal.throwIfAborted()
       }
       if (
@@ -1310,36 +1339,38 @@ export function createNativeAnthropicSource(
       )
         return undefined
       if (input.phase === 'request') servedTurns.delete(input.sessionID)
-      const assignment = await routerFor(snapshot).readAssignment(
-        input.sessionID,
+      const assignment = await raceWithSignal(signal, () =>
+        routerFor(snapshot).readAssignment(input.sessionID),
       )
       active.signal.throwIfAborted()
-      const advice = await routingRelay.accountFor(
-        input.sessionID,
-        modelID,
-        routingCandidates(snapshot.accounts),
-        {
-          // OpenCode times this middleware without aborting it and offers no
-          // pre-send retry. Waiting longer leaves the routing wait running
-          // after the host returns a generic header timeout.
-          capacityWait:
-            input.phase === 'retry'
-              ? { maxInRequestMs: 0 }
-              : {
-                  maxInRequestMs: CAPACITY_WAIT_BUDGET_MS,
-                  stopWithinBudget: true,
-                },
-          signal: active.signal,
-          warmCredentialId: routingWarmCredential(
-            snapshot.accounts,
-            assignment,
-            input.sessionID,
-          ),
-        },
+      const advice = await raceWithSignal(signal, () =>
+        routingRelay.accountFor(
+          input.sessionID,
+          modelID,
+          routingCandidates(snapshot.accounts),
+          {
+            // OpenCode times this middleware without aborting it and offers no
+            // pre-send retry. Waiting longer leaves the routing wait running
+            // after the host returns a generic header timeout.
+            capacityWait:
+              input.phase === 'retry'
+                ? { maxInRequestMs: 0 }
+                : {
+                    maxInRequestMs: CAPACITY_WAIT_BUDGET_MS,
+                    stopWithinBudget: true,
+                  },
+            signal: active.signal,
+            warmCredentialId: routingWarmCredential(
+              snapshot.accounts,
+              assignment,
+              input.sessionID,
+            ),
+          },
+        ),
       )
       active.signal.throwIfAborted()
       if (advice) {
-        snapshot = await runtime.read(modelID)
+        snapshot = await readSnapshot(signal, modelID)
         active.signal.throwIfAborted()
         assertTransport(snapshot, gateway())
       }
@@ -1442,27 +1473,31 @@ export function createNativeAnthropicSource(
           supportedHold &&
           (advice.hold || acceptsRoutingPick(account))
         ) {
-          const selected = await routerFor(snapshot).resolve({
-            sessionId: input.sessionID,
-            family: stickyRouteFamilyForModel(modelID),
-            modelId: modelID,
-            affinityModelId: input.modelID,
-            candidates: candidates.filter(
-              (row) => row.accountId === account.id,
-            ),
-            retainAccountIds: new Set([account.id]),
-            ...(snapshot.mode === 'claustrum'
-              ? {
-                  accountIdentities: new Map([[account.id, advice.account_id]]),
-                }
-              : {}),
-            storage: snapshot.policyStorage,
-            inputBytes: 1,
-            preserveOnNoCandidate: true,
-            routingAccountId: account.id,
-            preferWarmRetryAccount: input.phase === 'retry' && !advice.hold,
-            retryPool: retryPool([account]),
-          })
+          const selected = await runWithChildRequestSignal(signal, () =>
+            routerFor(snapshot).resolve({
+              sessionId: input.sessionID,
+              family: stickyRouteFamilyForModel(modelID),
+              modelId: modelID,
+              affinityModelId: input.modelID,
+              candidates: candidates.filter(
+                (row) => row.accountId === account.id,
+              ),
+              retainAccountIds: new Set([account.id]),
+              ...(snapshot.mode === 'claustrum'
+                ? {
+                    accountIdentities: new Map([
+                      [account.id, advice.account_id],
+                    ]),
+                  }
+                : {}),
+              storage: snapshot.policyStorage,
+              inputBytes: 1,
+              preserveOnNoCandidate: true,
+              routingAccountId: account.id,
+              preferWarmRetryAccount: input.phase === 'retry' && !advice.hold,
+              retryPool: retryPool([account]),
+            }),
+          )
           active.signal.throwIfAborted()
           if (selected?.migrated) stickyQuotaRetries.clear(input.sessionID)
           if (selected) {
@@ -1605,7 +1640,9 @@ export function createNativeAnthropicSource(
             Date.now(),
             { retry: 'manual', providerLimitNames: details.providerLimitNames },
           )
-        return await NativeVaultQuotaPolicyError.fromResponse(response)
+        return await raceWithSignal(signal, () =>
+          NativeVaultQuotaPolicyError.fromResponse(response),
+        )
       }
       // The sticky deadline decides when to move, not when to stop a turn
       // whose entire eligible pool is exhausted. With no alternate route,
@@ -1635,38 +1672,40 @@ export function createNativeAnthropicSource(
           order,
           quota: account.quota ?? { kind: 'unknown' as const },
         }))
-        const selected = await routerFor(snapshot).resolve({
-          sessionId: input.sessionID,
-          family: stickyRouteFamilyForModel(modelID),
-          modelId: modelID,
-          affinityModelId: input.modelID,
-          candidates,
-          retainAccountIds: new Set(routes.map((account) => account.id)),
-          // Vault routes are bound to the verified account UUID they served,
-          // so a route whose UUID changed (a replaced vault default) is
-          // re-placed instead of keeping another account's session pin. List
-          // every vault account with a UUID, even ones quota excludes from
-          // `candidates`. Local routes omit the map and keep their old pins.
-          ...(snapshot.mode === 'claustrum'
-            ? {
-                accountIdentities: new Map(
-                  snapshot.accounts.flatMap((account) =>
-                    account.accountIdentity
-                      ? [[account.id, account.accountIdentity] as const]
-                      : [],
+        const selected = await runWithChildRequestSignal(signal, () =>
+          routerFor(snapshot).resolve({
+            sessionId: input.sessionID,
+            family: stickyRouteFamilyForModel(modelID),
+            modelId: modelID,
+            affinityModelId: input.modelID,
+            candidates,
+            retainAccountIds: new Set(routes.map((account) => account.id)),
+            // Vault routes are bound to the verified account UUID they served,
+            // so a route whose UUID changed (a replaced vault default) is
+            // re-placed instead of keeping another account's session pin. List
+            // every vault account with a UUID, even ones quota excludes from
+            // `candidates`. Local routes omit the map and keep their old pins.
+            ...(snapshot.mode === 'claustrum'
+              ? {
+                  accountIdentities: new Map(
+                    snapshot.accounts.flatMap((account) =>
+                      account.accountIdentity
+                        ? [[account.id, account.accountIdentity] as const]
+                        : [],
+                    ),
                   ),
-                ),
-              }
-            : {}),
-          storage: snapshot.policyStorage,
-          inputBytes: 1,
-          preferredAccountId: input.previousAccountId,
-          preferWarmRetryAccount: input.phase === 'retry',
-          retryPool: retryPool(routes),
-          rejectedRoutingAccountId: advisedAccountId,
-          // A refusal leaves the host in charge; it must not clear its route.
-          preserveOnNoCandidate: true,
-        })
+                }
+              : {}),
+            storage: snapshot.policyStorage,
+            inputBytes: 1,
+            preferredAccountId: input.previousAccountId,
+            preferWarmRetryAccount: input.phase === 'retry',
+            retryPool: retryPool(routes),
+            rejectedRoutingAccountId: advisedAccountId,
+            // A refusal leaves the host in charge; it must not clear its route.
+            preserveOnNoCandidate: true,
+          }),
+        )
         active.signal.throwIfAborted()
         if (selected) {
           if (
@@ -1790,10 +1829,8 @@ export function createNativeAnthropicSource(
         const served = servedAccounts.get(key(input, input.accountId))
         if (!served) return undefined
         const active = controller(input)
-        const modelID = remapModelId(
-          (await options.resolveModelId?.(input)) ?? input.modelID,
-        )
-        const snapshot = await runtime.read(modelID)
+        const modelID = await resolveModel(input, active.signal)
+        const snapshot = await readSnapshot(active.signal, modelID)
         active.signal.throwIfAborted()
         assertTransport(snapshot, gateway())
         const account = snapshot.accounts.find(
@@ -1816,10 +1853,8 @@ export function createNativeAnthropicSource(
       // on can never be handed to a later request.
       retries.delete(retry.reason)
       const active = controller(input)
-      const modelID = remapModelId(
-        (await options.resolveModelId?.(input)) ?? input.modelID,
-      )
-      const snapshot = await runtime.read(modelID)
+      const modelID = await resolveModel(input, active.signal)
+      const snapshot = await readSnapshot(active.signal, modelID)
       active.signal.throwIfAborted()
       assertTransport(snapshot, gateway())
       const account = snapshot.accounts.find(
@@ -1848,13 +1883,14 @@ export function createNativeAnthropicSource(
     },
     async authorizeAccount(scope, accountId, onRefusal) {
       const active = controller(scope)
+      const { signal } = active
       const { extraSend } = scope
       const modelID = extraSend
         ? scope.modelID
-        : remapModelId((await options.resolveModelId?.(scope)) ?? scope.modelID)
-      const snapshot = await runtime.read(modelID)
+        : await resolveModel(scope, signal)
+      const snapshot = await readSnapshot(signal, modelID)
+      signal.throwIfAborted()
       syncDumpEnabled(snapshot)
-      active.signal.throwIfAborted()
       assertTransport(snapshot, gateway())
       const account = snapshot.accounts.find((row) => row.id === accountId)
       if (
@@ -1887,6 +1923,7 @@ export function createNativeAnthropicSource(
           extraSend?.kind === 'refusal' ||
           choice?.direct === true,
         account.type,
+        signal,
       )
       const gatewayField = sendGateway ? { gateway: sendGateway } : {}
       active.signal.throwIfAborted()
@@ -1940,7 +1977,9 @@ export function createNativeAnthropicSource(
           !quotaSnapshotIsExhausted(main.quota)
         )
           return undefined
-        const material = await runtime.authorizeApi(accountId, active.signal)
+        const material = await raceWithSignal(signal, () =>
+          runtime.authorizeApi(accountId, signal),
+        )
         active.signal.throwIfAborted()
         if (!(await admitted(accountId, modelID, 'api', active, scope)))
           return undefined
@@ -1963,7 +2002,9 @@ export function createNativeAnthropicSource(
         }
       }
       if (account.source === 'vault') {
-        const receipt = await runtime.authorizeVault(accountId, active.signal)
+        const receipt = await raceWithSignal(signal, () =>
+          runtime.authorizeVault(accountId, signal),
+        )
         active.signal.throwIfAborted()
         if (
           (extraSend && receipt.credentialId !== extraSend.credentialId) ||
@@ -2009,19 +2050,21 @@ export function createNativeAnthropicSource(
           ),
         }
       }
-      const material = await runtime.authorizeLocal(accountId, {
-        signal: active.signal,
-        policy: (row, view) =>
-          extraSend
-            ? extraSendPolicy(
-                row,
-                view,
-                modelID,
-                scope.sessionID,
-                extraSend.kind,
-              )
-            : routingRelay.policy(scope.sessionID, row, view, modelID),
-      })
+      const material = await raceWithSignal(signal, () =>
+        runtime.authorizeLocal(accountId, {
+          signal: active.signal,
+          policy: (row, view) =>
+            extraSend
+              ? extraSendPolicy(
+                  row,
+                  view,
+                  modelID,
+                  scope.sessionID,
+                  extraSend.kind,
+                )
+              : routingRelay.policy(scope.sessionID, row, view, modelID),
+        }),
+      )
       active.signal.throwIfAborted()
       if (material.status !== 'usable') {
         const retryAt = nativeValidationRetryAt(material)
@@ -2059,9 +2102,9 @@ export function createNativeAnthropicSource(
     },
     async requestOptions(input, onRefusal) {
       const active = controller(input)
-      const snapshot = await runtime.read(input.modelID)
-      syncDumpEnabled(snapshot)
+      const snapshot = await readSnapshot(active.signal, input.modelID)
       active.signal.throwIfAborted()
+      syncDumpEnabled(snapshot)
       const account = snapshot.accounts.find(
         (row) => row.id === input.accountId,
       )
@@ -2100,7 +2143,7 @@ export function createNativeAnthropicSource(
           input.accountId,
           input.modelID,
           input.route,
-          state.active,
+          { signal: responseSignal(state, input.signal) },
           input,
           onRefusal,
           servingLogin(input.provenance),
@@ -2116,10 +2159,13 @@ export function createNativeAnthropicSource(
         scope: { ...state.scope, modelID: input.modelID },
       })
     },
-    isDumpEnabled: () => readDumpEnabled(),
+    isDumpEnabled: readDumpEnabled,
     onCompletedFallbackRequest: options.onCompletedFallbackRequest,
     onRequestPrepared: async (input) => {
-      const bodyText = await signRequestBody(input.bodyText)
+      const bodyText = await raceWithSignal(input.signal, () =>
+        signRequestBody(input.bodyText),
+      )
+      input.signal?.throwIfAborted()
       if (
         input.route === 'oauth' &&
         input.agent !== 'prime' &&
@@ -2142,13 +2188,15 @@ export function createNativeAnthropicSource(
         }
       }
       const state = states.get(input.provenance)
-      return options.onRequestPrepared?.({
-        ...input,
-        bodyText,
-        ...(state?.snapshot && {
-          admission: { snapshot: state.snapshot, account: state.account },
+      return raceWithSignal(input.signal, async () =>
+        options.onRequestPrepared?.({
+          ...input,
+          bodyText,
+          ...(state?.snapshot && {
+            admission: { snapshot: state.snapshot, account: state.account },
+          }),
         }),
-      })
+      )
     },
     onFinalRequestPrepared(input) {
       const cached = cacheAttempts.get(input.attemptId)
@@ -2217,25 +2265,29 @@ export function createNativeAnthropicSource(
       const state = states.get(input.provenance)
       if (!state || state.active.signal.aborted || input.route !== 'oauth')
         return undefined
+      const signal = responseSignal(state, input.signal)
+      const active = { signal }
       const modelID = state.scope.modelID
-      const snapshot = await runtime.read(modelID)
-      const assignment = await routerFor(snapshot).readAssignment(
-        input.sessionID,
+      const snapshot = await readSnapshot(signal, modelID)
+      const assignment = await raceWithSignal(signal, () =>
+        routerFor(snapshot).readAssignment(input.sessionID),
       )
-      const advice = await routingRelay.accountFor(
-        input.sessionID,
-        modelID,
-        routingCandidates(snapshot.accounts),
-        {
-          // This probe only decides the text of an existing 429 response.
-          capacityWait: { maxInRequestMs: 0 },
-          signal: state.active.signal,
-          warmCredentialId: routingWarmCredential(
-            snapshot.accounts,
-            assignment,
-            input.sessionID,
-          ),
-        },
+      const advice = await raceWithSignal(signal, () =>
+        routingRelay.accountFor(
+          input.sessionID,
+          modelID,
+          routingCandidates(snapshot.accounts),
+          {
+            // This probe only decides the text of an existing 429 response.
+            capacityWait: { maxInRequestMs: 0 },
+            signal,
+            warmCredentialId: routingWarmCredential(
+              snapshot.accounts,
+              assignment,
+              input.sessionID,
+            ),
+          },
+        ),
       )
       const retry: ChooseAccountInput = {
         ...input,
@@ -2252,17 +2304,19 @@ export function createNativeAnthropicSource(
         snapshot,
         modelID,
         advice,
-        state.active,
+        active,
       )
       if (terminal) {
         const waiting = createQuotaRefusalResponse(
           'No Claude account can take this request until a quota window resets.',
           terminal.timing,
         )
-        const body = (await waiting.json()) as { error: { message: string } }
+        const body = (await raceWithSignal(signal, () => waiting.json())) as {
+          error: { message: string }
+        }
         return body.error.message
       }
-      const { oauth } = await oauthPool(input, snapshot, modelID, state.active)
+      const { oauth } = await oauthPool(input, snapshot, modelID, active)
       const decision = poolDecision(retry, snapshot, oauth, modelID, advice)
       if (!decision || decision.delayMs !== undefined) return undefined
       if (
@@ -2270,7 +2324,7 @@ export function createNativeAnthropicSource(
         snapshot.accounts.some(
           (row) => row.type === 'api' && nativeAccountCanServe(row),
         ) &&
-        (await paidFallback(retry, snapshot, state.active))
+        (await paidFallback(retry, snapshot, active))
       )
         return undefined
       const refusal = createExhaustedNoRouteResponse({
@@ -2286,7 +2340,9 @@ export function createNativeAnthropicSource(
         Date.now(),
         { retry: 'manual' },
       )
-      const body = (await manual.json()) as { error: { message: string } }
+      const body = (await raceWithSignal(signal, () => manual.json())) as {
+        error: { message: string }
+      }
       return body.error.message
     },
     responseOptions(input) {
@@ -2449,22 +2505,25 @@ export function createNativeAnthropicSource(
     async limitFromResponse(input) {
       const state = states.get(input.provenance)
       if (!state) return undefined
-      if (input.status === 401 && state.receipt) {
-        if (!reported.has(state.receipt)) {
-          reported.add(state.receipt)
-          await runtime.vault.reportFailure(
-            state.receipt,
-            401,
-            input.dispatch === 'http-relay' ? 'relay_status_field' : 'direct',
-          )
+      const signal = responseSignal(state, input.signal)
+      if (signal.aborted) return undefined
+      const served = state.receipt
+      if (input.status === 401 && served) {
+        if (!reported.has(served)) {
+          await raceWithSignal(signal, () => {
+            reported.add(served)
+            return runtime.vault.reportFailure(
+              served,
+              401,
+              input.dispatch === 'http-relay' ? 'relay_status_field' : 'direct',
+            )
+          })
         }
-        if (state.retry || state.active.signal.aborted) return undefined
-        const active = state.active
-        const result = await runtime.vault.prepareRetry(
-          state.receipt,
-          active.signal,
+        if (state.retry || signal.aborted) return undefined
+        const result = await raceWithSignal(signal, () =>
+          runtime.vault.prepareRetry(served, signal),
         )
-        active.signal.throwIfAborted()
+        signal.throwIfAborted()
         if (!result.retry) return undefined
         const receipt = result.receipt
         const identity = receipt.assertedAccountIdentity
@@ -2502,20 +2561,20 @@ export function createNativeAnthropicSource(
         state.access &&
         !state.retry
       ) {
-        if (state.active.signal.aborted) return undefined
-        const active = state.active
-        const result = await runtime.authorizeLocal(input.accountId, {
-          rejectedAccessToken: state.access,
-          signal: active.signal,
-          policy: (account, snapshot) =>
-            routingRelay.policy(
-              input.sessionID,
-              account,
-              snapshot,
-              state.scope.modelID,
-            ),
-        })
-        active.signal.throwIfAborted()
+        const result = await raceWithSignal(signal, () =>
+          runtime.authorizeLocal(input.accountId, {
+            rejectedAccessToken: state.access,
+            signal,
+            policy: (account, snapshot) =>
+              routingRelay.policy(
+                input.sessionID,
+                account,
+                snapshot,
+                state.scope.modelID,
+              ),
+          }),
+        )
+        signal.throwIfAborted()
         if (result.status !== 'usable' || result.access === state.access)
           return undefined
         const provenance: NativeSourceProvenance = {
@@ -2545,7 +2604,7 @@ export function createNativeAnthropicSource(
         boundRetries()
         return { reason, status: 401 }
       }
-      const snapshot = await runtime.read()
+      const snapshot = await readSnapshot(signal)
       if (shouldFallbackStatus(input.status, snapshot.policyStorage))
         return { reason: `provider-${input.status}`, status: input.status }
       return undefined
@@ -2554,7 +2613,7 @@ export function createNativeAnthropicSource(
       const state = states.get(input.provenance)
       if (
         !state?.relayFallback ||
-        state.active.signal.aborted ||
+        responseSignal(state, input.signal).aborted ||
         !(input.status === 401 || input.status >= 500)
       )
         return undefined
@@ -2583,7 +2642,7 @@ export function createNativeAnthropicSource(
       if (
         input.dispatch === 'http-relay' &&
         state?.relayFallback &&
-        !state.active.signal.aborted &&
+        !responseSignal(state, input.signal).aborted &&
         error.status === undefined
       ) {
         const reason = `relay-direct:${input.attemptId}`
@@ -2605,28 +2664,29 @@ export function createNativeAnthropicSource(
       if (cached) cached.ended = true
       if (cached?.handedOff || outcome.status === undefined)
         cacheAttempts.delete(input.attemptId)
-      await options.onAttemptEnd?.(input, outcome)
       const state = states.get(input.provenance)
-      if (!state) return
-      try {
-        if (
-          outcome.status === 401 &&
-          state.receipt &&
-          !reported.has(state.receipt)
-        ) {
-          reported.add(state.receipt)
-          await runtime.vault.reportFailure(
-            state.receipt,
+      states.delete(input.provenance)
+      // The observer's synchronous work releases its attempt bookkeeping,
+      // even on abandonment. Only its asynchronous work is interruptible.
+      const observer = Promise.resolve(options.onAttemptEnd?.(input, outcome))
+      void observer.catch(() => {})
+      if (state && !outcome.localRefusal && outcome.status !== undefined)
+        usagePublications.publish(() =>
+          publish(input.provenance, state, { lastUsed: Date.now() }),
+        )
+      const signal = input.signal
+      if (signal?.aborted) return
+      await raceWithSignal(signal, () => observer)
+      const served = state?.receipt
+      if (outcome.status === 401 && served && !reported.has(served)) {
+        await raceWithSignal(signal, () => {
+          reported.add(served)
+          return runtime.vault.reportFailure(
+            served,
             401,
             input.dispatch === 'http-relay' ? 'relay_status_field' : 'direct',
           )
-        }
-        if (!outcome.localRefusal && outcome.status !== undefined)
-          usagePublications.publish(() =>
-            publish(input.provenance, state, { lastUsed: Date.now() }),
-          )
-      } finally {
-        states.delete(input.provenance)
+        })
       }
     },
     forgetTurn(sessionID) {

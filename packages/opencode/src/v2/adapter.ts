@@ -66,6 +66,7 @@ import {
   type RefusalFallbackRoundInput,
   type RefusalFallbackStreamOptions,
   type RequestGzipLatch,
+  raceWithSignal,
   relayProxyApplies,
   remapModelId,
   reportAnthropicBillingFailure,
@@ -274,7 +275,9 @@ export interface NativeAnthropicAttemptData<P> {
  * One send, as the source's response, error and end callbacks receive it:
  * the host's request scope, the attempt, and what the source authorized.
  */
-export interface NativeAnthropicSendScope extends RequestScope {
+type HookSignal = { readonly signal?: AbortSignal }
+
+export interface NativeAnthropicSendScope extends RequestScope, HookSignal {
   /** An extra send reuses the account's credential binding without waiting for quota. */
   readonly extraSend?: {
     readonly kind: 'refusal' | 'thread' | 'source-resend'
@@ -470,7 +473,6 @@ export interface NativeAnthropicSource<Q, P> {
     input: NativeAnthropicAttemptContext<P> & {
       readonly url: string
       readonly bodyText: string
-      readonly signal?: AbortSignal
     },
   ) => Promise<void> | void
   readonly onFinalRequestPrepared?: (input: {
@@ -540,7 +542,7 @@ export interface NativeAnthropicSource<Q, P> {
    * read `dump.enabled` from the current snapshot; synthetic test sources may
    * omit it, in which case the adapter falls back to the Core global flag.
    */
-  readonly isDumpEnabled?: () => Promise<boolean> | boolean
+  readonly isDumpEnabled?: (signal?: AbortSignal) => Promise<boolean> | boolean
   /**
    * Called by the adapter's `forgetSession`; drops whatever the source keeps
    * for the session.
@@ -780,16 +782,50 @@ function isRecoveryTransportFailure(error: unknown): boolean {
   return false
 }
 
-function inspectableThreadError(response: Response): Response {
+function inspectableThreadError(
+  response: Response,
+  signal?: AbortSignal,
+): Response {
   if ((response.status !== 400 && response.status !== 404) || !response.body)
     return response
   // Bun 1.3 can drain a cached native response body when both the thread and
   // gzip inspectors clone it. Own a JavaScript stream before those reads so
   // later error redaction receives all bytes.
   return new Response(
-    response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>()),
+    response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), {
+      signal,
+    }),
     response,
   )
+}
+
+// Request.text() and Response.text() do not cancel a stalled body reader.
+async function readBodyText(
+  message: Pick<Request, 'body' | 'text'>,
+  signal?: AbortSignal,
+) {
+  if (!signal || !message.body) return message.text()
+  signal.throwIfAborted()
+  const reader = message.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  try {
+    while (true) {
+      const { done, value } = await raceWithSignal(signal, () => reader.read())
+      if (done) return text + decoder.decode()
+      text += decoder.decode(value, { stream: true })
+    }
+  } finally {
+    // Cancelling one clone branch can wait for the other branch to finish.
+    if (signal.aborted) void reader.cancel(signal.reason).catch(() => {})
+    reader.releaseLock()
+  }
+}
+
+function combinedSignal(signal?: AbortSignal, other?: AbortSignal | null) {
+  return signal && other && signal !== other
+    ? AbortSignal.any([signal, other])
+    : (signal ?? other ?? undefined)
 }
 
 function parseJson(text: string): unknown {
@@ -947,12 +983,16 @@ function sendSecrets(send: PendingSend, physical: Headers): string[] {
 async function settleWithin(
   work: Promise<void> | void,
   ms: number,
+  signal?: AbortSignal,
 ): Promise<'settled' | 'timed-out'> {
   if (!(work instanceof Promise)) return 'settled'
+  // The cleanup has already started, even if the hook is already aborted.
+  void work.catch(() => {})
+  if (signal?.aborted) return 'settled'
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     return await Promise.race([
-      work.then(() => 'settled' as const),
+      raceWithSignal(signal, () => work).then(() => 'settled' as const),
       new Promise<'timed-out'>((resolve) => {
         timer = setTimeout(() => resolve('timed-out'), ms)
       }),
@@ -1034,7 +1074,7 @@ export function createNativeAnthropicAdapter<Q, P>(
     framing: ProviderResponseMode
     join?: RefusalFallbackStreamOptions
     fallback?: RefusalFallbackDispatchOptions
-    target400?: (response: Response) => Promise<Response>
+    target400?: (response: Response, signal?: AbortSignal) => Promise<Response>
     observeCompletion?: (response: Response) => Response
     settleSourceReturn?: () => void
   }
@@ -1177,10 +1217,13 @@ export function createNativeAnthropicAdapter<Q, P>(
   const dumpWrites = new WeakMap<Data, Promise<void>>()
   const isBackgroundDumpScope = (attempt: Attempt<Data>) =>
     attempt.agent === 'cachekeep' || attempt.agent === 'prime'
-  const dumpEnabledForSend = async (): Promise<boolean> => {
+  const dumpEnabledForSend = async (signal?: AbortSignal): Promise<boolean> => {
     try {
-      if (source.isDumpEnabled) return await source.isDumpEnabled()
+      signal?.throwIfAborted()
+      const read = source.isDumpEnabled
+      if (read) return await raceWithSignal(signal, async () => read(signal))
     } catch {
+      signal?.throwIfAborted()
       return false
     }
     try {
@@ -1192,6 +1235,15 @@ export function createNativeAnthropicAdapter<Q, P>(
   const dropDumpContext = (data: Data) => {
     dumpContexts.delete(data)
   }
+  const fetchDuring = (url: string, init: RequestInit, signal: AbortSignal) =>
+    raceWithSignal(signal, async () => {
+      const response = await (deps.fetch ?? globalThis.fetch)(url, {
+        ...init,
+        signal,
+      })
+      if (signal.aborted) void response.body?.cancel().catch(() => {})
+      return response
+    })
 
   // The headers object of each failed response this adapter rewrote, mapped
   // to its send. Holding no secret and only weak references, it lets the
@@ -1241,7 +1293,7 @@ export function createNativeAnthropicAdapter<Q, P>(
   const inProgress = new Map<string, Set<{ revoked: boolean }>>()
 
   const tracked = async <T>(
-    scope: RequestScope,
+    scope: NativeAnthropicSendScope,
     work: (ensureLive: () => void) => Promise<T>,
   ): Promise<T> => {
     if (disposed)
@@ -1253,13 +1305,15 @@ export function createNativeAnthropicAdapter<Q, P>(
       inProgress.set(scope.sessionID, operations)
     }
     operations.add(operation)
+    const signal = scope.signal ?? requestSignal()
     const ensureLive = () => {
-      requestSignal()?.throwIfAborted()
+      signal?.throwIfAborted()
       if (disposed || operation.revoked) {
         throw new NativeAnthropicRevokedError(scope.sessionID, scope.kind)
       }
     }
     try {
+      ensureLive()
       const result = await work(ensureLive)
       // Checked again once the work has settled: a session forgotten after
       // the work's last own check but before this point gets nothing back.
@@ -1288,6 +1342,7 @@ export function createNativeAnthropicAdapter<Q, P>(
   const contextOf = (
     attempt: Attempt<Data>,
     data: Data,
+    signal?: AbortSignal,
   ): NativeAnthropicAttemptContext<P> => ({
     providerID: attempt.providerID,
     modelID: attempt.modelID,
@@ -1300,16 +1355,23 @@ export function createNativeAnthropicAdapter<Q, P>(
     route: data.route,
     provenance: resendProvenance.get(data) ?? data.provenance,
     dispatch: dispatchOf(data),
+    ...(signal && { signal }),
   })
 
   const accountHeaders = (
-    request: AccountRequest,
+    request: AccountRequest & HookSignal,
   ): Promise<AccountHeadersResult<Data>> =>
     tracked(request, async (ensureLive) => {
       const { accountId, ...scope } = request
+      const signal = scope.signal ?? requestSignal() ?? undefined
       let auth: NativeAnthropicAuthorization<P> | undefined
       try {
-        auth = await source.authorizeAccount(scope, accountId)
+        auth = await raceWithSignal(signal, async () =>
+          source.authorizeAccount(
+            { ...scope, ...(signal && { signal }) },
+            accountId,
+          ),
+        )
       } catch (error) {
         const refusal = stateRefusalFrom(error)
         if (refusal) {
@@ -1418,9 +1480,9 @@ export function createNativeAnthropicAdapter<Q, P>(
     {
       thread: MessageThreadRequest
       beforeResend: (
-        response: Response,
+        signal?: AbortSignal,
       ) => Promise<false | { credential: string }>
-      resend: (body: string) => Promise<Response>
+      resend: (body: string, signal?: AbortSignal) => Promise<Response>
     }
   >()
   const resendProvenance = new WeakMap<Data, P>()
@@ -1434,21 +1496,29 @@ export function createNativeAnthropicAdapter<Q, P>(
   >()
   const classifiedForRetry = new WeakSet<Data>()
   const rewriteRequest = (
-    input: AccountRequest & {
-      readonly request: Request
-      readonly attempt: Attempt<Data>
-    },
+    input: AccountRequest &
+      HookSignal & {
+        readonly request: Request
+        readonly attempt: Attempt<Data>
+      },
   ): Promise<Request> =>
     tracked(input, (ensureLive) => rewriteSend(input, ensureLive))
 
   const rewriteSend = async (
-    input: AccountRequest & {
-      readonly request: Request
-      readonly attempt: Attempt<Data>
-    },
+    input: AccountRequest &
+      HookSignal & {
+        readonly request: Request
+        readonly attempt: Attempt<Data>
+      },
     ensureLive: () => void,
   ): Promise<Request> => {
     const { request, attempt } = input
+    const signal =
+      combinedSignal(
+        input.signal ?? requestSignal() ?? undefined,
+        request.signal,
+      ) ?? request.signal
+    const wait = <T>(work: () => Promise<T>) => raceWithSignal(signal, work)
     const data = attempt.data
     retryAttempts.set(retryKey(input), attempt)
     while (retryAttempts.size > maxPending) {
@@ -1474,7 +1544,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       correlation[LANE_START_REQUEST_HEADER] !== '1'
     const primaryMarker = {}
     const originalBody =
-      request.body === null ? undefined : await request.text()
+      request.body === null ? undefined : await readBodyText(request, signal)
     let body = originalBody
     let threadCacheSlot: Parameters<
       typeof prepareMessageThreadRequest
@@ -1541,7 +1611,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         let finalBody: Record<string, unknown> | null = null
         if (body !== undefined && messages) {
           const context: NativeAnthropicRequestContext<P> = {
-            ...contextOf(attempt, data),
+            ...contextOf(attempt, data, signal),
             modelID: (() => {
               const payload = parseJson(body)
               return remapModelId(
@@ -1554,7 +1624,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             correlation,
           }
           const { cacheDiagnosticsPreviousMessageReceivedAt, ...options } =
-            (await source.requestOptions?.(context)) ?? {}
+            (await wait(async () => source.requestOptions?.(context))) ?? {}
           refusalFallbackMode =
             options.refusalFallbackMode ??
             (options.serverSideFallbackEnabled
@@ -1575,21 +1645,26 @@ export function createNativeAnthropicAdapter<Q, P>(
                   cacheDiagnosticsPreviousMessageReceivedAt,
               }
             }
-            body = await rewriteRequestBody(body, {
-              ...options,
-              serverSideFallbackEnabled:
-                refusalFallbackMode === 'server' &&
-                options.serverSideFallbackEnabled === true,
-              deferSigning: true,
-              onThreadCacheSlot: (slot) => {
-                threadCacheSlot = slot
-              },
-              ...(identity ? { identity } : {}),
-              sessionId: input.sessionID,
-              modelId: input.modelID,
-              isOAuth: true,
-              onToolNameMap: (map) => responseToolNameMaps.set(data, map),
-            })
+            const text = body
+            body = await wait(() =>
+              rewriteRequestBody(text, {
+                ...options,
+                serverSideFallbackEnabled:
+                  refusalFallbackMode === 'server' &&
+                  options.serverSideFallbackEnabled === true,
+                deferSigning: true,
+                onThreadCacheSlot: (slot) => {
+                  threadCacheSlot = slot
+                },
+                ...(identity ? { identity } : {}),
+                sessionId: input.sessionID,
+                modelId: input.modelID,
+                isOAuth: true,
+                onToolNameMap: (map) => {
+                  if (!signal.aborted) responseToolNameMaps.set(data, map)
+                },
+              }),
+            )
           }
           const parsed = parseJson(body)
           finalBody = isRecord(parsed) ? parsed : null
@@ -1680,7 +1755,7 @@ export function createNativeAnthropicAdapter<Q, P>(
     const roundPlan =
       rounds && messages && sourceBody !== undefined && !isBackground
         ? await (async () => {
-            await rounds.loadThinking(input.sessionID)
+            await wait(() => rounds.loadThinking(input.sessionID))
             ensureLive()
             const plan: RefusalFallbackRoundInput = {
               sessionId: input.sessionID,
@@ -1710,14 +1785,16 @@ export function createNativeAnthropicAdapter<Q, P>(
       messageThreads.forget(input.sessionID, 'response_fallback')
     // The body may have changed length; let the runtime compute it.
     const finalPayload = body !== undefined ? parseJson(body) : undefined
-    await source.admitRequest?.({
-      ...contextOf(attempt, data),
-      modelID: remapModelId(
-        isRecord(finalPayload) && typeof finalPayload.model === 'string'
-          ? finalPayload.model
-          : input.modelID,
-      ),
-    })
+    await wait(async () =>
+      source.admitRequest?.({
+        ...contextOf(attempt, data, signal),
+        modelID: remapModelId(
+          isRecord(finalPayload) && typeof finalPayload.model === 'string'
+            ? finalPayload.model
+            : input.modelID,
+        ),
+      }),
+    )
     takeInternalHeaders(headers)
     if (body !== undefined) headers.delete('content-length')
     // Recheck session revocation after rewriting and signing before the
@@ -1771,12 +1848,15 @@ export function createNativeAnthropicAdapter<Q, P>(
       body !== undefined &&
       !deferredCache
     ) {
-      await source.onRequestPrepared?.({
-        ...contextOf(attempt, data),
-        url,
-        bodyText: await withoutFallbackCredit(body),
-        signal: request.signal,
-      })
+      const text = body
+      const bodyText = await wait(() => withoutFallbackCredit(text))
+      await wait(async () =>
+        source.onRequestPrepared?.({
+          ...contextOf(attempt, data, signal),
+          url,
+          bodyText,
+        }),
+      )
       ensureLive()
     }
     if (
@@ -1789,36 +1869,44 @@ export function createNativeAnthropicAdapter<Q, P>(
       // Gateways may refuse the thread route: send full requests.
       !gateway
     ) {
-      const expectedAccountUuid = send.oauth.identity?.accountUuid
+      const { identity, credentialId } = send.oauth
+      const expectedAccountUuid = identity?.accountUuid
       let resendAuthorization: NativeAnthropicAuthorization<P> | undefined
-      const thread = await prepareMessageThreadRequest(messageThreads, {
-        session: input.sessionID,
-        account: send.oauth.identity?.accountUuid ?? input.accountId,
-        credential: send.oauth.credentialId,
-        bodyText: body,
-        replyToolNames: responseToolNameMaps.get(data),
-        cacheSlot:
-          roundPlan?.kind === 'source' && roundPlan.sourceCacheMarkerRestored
-            ? undefined
-            : threadCacheSlot,
-        headers,
-        signal: request.signal,
+      const text = body
+      const thread = await wait(async () => {
+        const prepared = await prepareMessageThreadRequest(messageThreads, {
+          session: input.sessionID,
+          account: expectedAccountUuid ?? input.accountId,
+          credential: credentialId,
+          bodyText: text,
+          replyToolNames: responseToolNameMaps.get(data),
+          cacheSlot:
+            roundPlan?.kind === 'source' && roundPlan.sourceCacheMarkerRestored
+              ? undefined
+              : threadCacheSlot,
+          headers,
+          signal,
+        })
+        if (signal.aborted) prepared.fail()
+        return prepared
       })
       body = thread.bodyText
       threadRequests.set(data, {
         thread,
-        beforeResend: async () => {
+        beforeResend: async (responseSignal) => {
+          const recoverySignal =
+            combinedSignal(responseSignal, signal) ?? signal
           // common-auth's OpenCode 2 HTTP installer classifies errors before this rewrite.
           if (classifiedForRetry.has(data) || !owned.has(data)) return false
           ensureLive()
-          request.signal.throwIfAborted()
+          recoverySignal.throwIfAborted()
           const authorized = await authorizeResend(
             sentModel ?? input.modelID,
             'thread',
-            request.signal,
+            recoverySignal,
           )
           ensureLive()
-          request.signal.throwIfAborted()
+          recoverySignal.throwIfAborted()
           if (
             !owned.has(data) ||
             authorized?.route !== 'oauth' ||
@@ -1838,9 +1926,11 @@ export function createNativeAnthropicAdapter<Q, P>(
           resendAuthorization = authorized
           return { credential: authorized.credentialId }
         },
-        resend: async (createBody) => {
+        resend: async (createBody, responseSignal) => {
+          const recoverySignal =
+            combinedSignal(responseSignal, signal) ?? signal
           ensureLive()
-          request.signal.throwIfAborted()
+          recoverySignal.throwIfAborted()
           const authorized = resendAuthorization
           resendAuthorization = undefined
           if (!owned.has(data))
@@ -1869,14 +1959,17 @@ export function createNativeAnthropicAdapter<Q, P>(
             let billingSend: BillingSend | undefined
             try {
               assertHostAuthorityStable()
-              const cleanBody = await withoutFallbackCredit(createBody)
+              const cleanBody = await raceWithSignal(recoverySignal, () =>
+                withoutFallbackCredit(createBody),
+              )
+              recoverySignal.throwIfAborted()
               billingSend = observeFinalWire(cleanBody, parseJson(cleanBody))
               assertHostAuthorityStable()
               notifyFinal(retryHeaders, attempt.attemptId, cleanBody)
-              let received = await (deps.fetch ?? globalThis.fetch)(url, init)
-              if (request.signal.aborted) {
+              let received = await fetchDuring(url, init, recoverySignal)
+              if (recoverySignal.aborted) {
                 void received.body?.cancel().catch(() => {})
-                request.signal.throwIfAborted()
+                recoverySignal.throwIfAborted()
               }
               let credit: string | undefined
               received = protectFallbackCreditResponse(received, {
@@ -1923,7 +2016,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                   at: deps.now?.() ?? Date.now(),
                 })
                 source.quotaFromHeaders?.(received.headers, {
-                  ...contextOf(attempt, data),
+                  ...contextOf(attempt, data, recoverySignal),
                   provenance: authorized.provenance,
                   status: received.status,
                 })
@@ -1938,7 +2031,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 billingSend.received = true
                 reportAnthropicBillingFailure(billingSend.input)
               }
-              request.signal.throwIfAborted()
+              recoverySignal.throwIfAborted()
               if (!isRecoveryTransportFailure(error)) throw error
               // Return an HTTP failure instead of rejecting the response hook,
               // so OpenCode can classify it and retry before any output starts.
@@ -1996,7 +2089,6 @@ export function createNativeAnthropicAdapter<Q, P>(
                 'x-relay-token': dispatch.token,
               },
               body: JSON.stringify(envelope),
-              signal: request.signal,
               redirect: 'error',
             })
           } else {
@@ -2011,24 +2103,26 @@ export function createNativeAnthropicAdapter<Q, P>(
               headers: retryHeaders,
               dispatch: 'direct',
             })
-            response = await sendWithRequestGzip({
-              url,
-              body: createBody,
-              headers: retryHeaders,
-              latch: await gzipLatch(),
-              send: (wireBody, wireHeaders) => {
-                assertHostAuthorityStable()
-                return resendFetch(url, {
-                  method: request.method,
-                  body: wireBody,
-                  headers: wireHeaders,
-                  signal: request.signal,
-                  redirect: 'error',
-                })
-              },
-            })
+            const latch = await raceWithSignal(recoverySignal, gzipLatch)
+            response = await raceWithSignal(recoverySignal, () =>
+              sendWithRequestGzip({
+                url,
+                body: createBody,
+                headers: retryHeaders,
+                latch,
+                send: (wireBody, wireHeaders) => {
+                  assertHostAuthorityStable()
+                  return resendFetch(url, {
+                    method: request.method,
+                    body: wireBody,
+                    headers: wireHeaders,
+                    redirect: 'error',
+                  })
+                },
+              }),
+            )
           }
-          return inspectableThreadError(response)
+          return inspectableThreadError(response, recoverySignal)
         },
       })
       ensureLive()
@@ -2038,7 +2132,8 @@ export function createNativeAnthropicAdapter<Q, P>(
       body !== undefined &&
       (attempt.agent !== 'cachekeep' || cacheKeepBodyChanged)
     ) {
-      body = await signRequestBody(body)
+      const text = body
+      body = await wait(() => signRequestBody(text))
       ensureLive()
     }
     if (dispatch?.kind === 'http-relay') {
@@ -2103,7 +2198,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             : {}),
         },
         redirect: 'error',
-        signal: request.signal,
+        signal,
         body: JSON.stringify(envelope),
       })
       return await registerPhysical(relayRequest, headers, url)
@@ -2112,15 +2207,19 @@ export function createNativeAnthropicAdapter<Q, P>(
     // Claude Code compresses only to api.anthropic.com, so a gateway gets the
     // uncompressed body.
     if (data.route === 'oauth' && messages && body !== undefined && !gateway) {
-      const decision = await decideRequestGzip({
-        url,
-        body,
-        latch: await gzipLatch(),
-      })
+      const text = body
+      const latch = await wait(gzipLatch)
+      const decision = await wait(() =>
+        decideRequestGzip({
+          url,
+          body: text,
+          latch,
+        }),
+      )
       ensureLive()
       if (decision.gzip) {
         // `body` stays the signed identity text; only the wire bytes change.
-        wireBody = await encodeGzipRequestBody(body)
+        wireBody = await wait(() => encodeGzipRequestBody(text))
         headers.set('content-encoding', 'gzip')
         gzippedSends.add(data)
         ensureLive()
@@ -2156,7 +2255,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       headers,
       // An OAuth bearer must not follow a redirect to another host.
       redirect: data.route === 'oauth' ? 'error' : request.redirect,
-      signal: request.signal,
+      signal,
       ...(wireBody !== undefined ? { body: wireBody } : {}),
     })
     return await registerPhysical(
@@ -2191,7 +2290,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       const extraSend = { kind, credentialId: send.oauth.credentialId }
       return runWithRequestSignal(signal, async () => {
         const authorized = await source.authorizeAccount(
-          { ...input, modelID, extraSend },
+          { ...input, modelID, extraSend, signal },
           input.accountId,
         )
         signal.throwIfAborted()
@@ -2203,7 +2302,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         )
           return undefined
         await source.admitRequest?.({
-          ...contextOf(attempt, data),
+          ...contextOf(attempt, data, signal),
           modelID,
           extraSend,
           provenance: authorized.provenance,
@@ -2219,8 +2318,13 @@ export function createNativeAnthropicAdapter<Q, P>(
       destination: string,
     ): Promise<Request> {
       if (!data || !send) return prepared
+      const text = body
       const cleaned =
-        body === undefined ? undefined : await withoutFallbackCredit(body)
+        text === undefined
+          ? undefined
+          : await wait(() => withoutFallbackCredit(text))
+      ensureLive()
+      signal.throwIfAborted()
       // Threading, signing and credit removal can change the observed text.
       const billing = observeFinalWire(
         cleaned,
@@ -2230,8 +2334,6 @@ export function createNativeAnthropicAdapter<Q, P>(
             : parseJson(cleaned)
           : undefined,
       )
-      ensureLive()
-      request.signal.throwIfAborted()
       assertHostAuthorityStable()
       if (roundPlan?.request && !rounds?.markSent(roundPlan.request)) {
         // The plan changed during thread preparation or signing. Nothing was
@@ -2260,6 +2362,10 @@ export function createNativeAnthropicAdapter<Q, P>(
       const originHeaders = new Headers(upstreamHeaders)
       originHeaders.delete('content-length')
       const context = contextOf(attempt, data)
+      const allowsDirectRetry = (signal: AbortSignal) =>
+        raceWithSignal(signal, async () =>
+          source.allowsDirectRefusalRetry?.({ ...context, signal }),
+        )
       const relayOrigin = dispatch?.kind === 'http-relay' ? dispatch : undefined
       const physical: PhysicalSend = {
         headers: originHeaders,
@@ -2270,7 +2376,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       const credentialId = send.oauth.credentialId
       const isCurrent = (ignoreMode = false) =>
         !disposed &&
-        !request.signal.aborted &&
+        !signal.aborted &&
         (!primary || latestPrimary.get(input.sessionID) === primaryMarker) &&
         (source.isRefusalFallbackCurrent?.({
           ...context,
@@ -2309,7 +2415,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 ...served,
                 url,
                 bodyText: template,
-                signal: request.signal,
+                signal,
                 usage,
                 acceptedAt,
                 isFresh,
@@ -2318,7 +2424,6 @@ export function createNativeAnthropicAdapter<Q, P>(
             .catch(() => {})
         })
       }
-      const signal = request.signal
       const sourceModel = input.modelID
       // Thread preparation can change the beta list. Keep it, not the
       // gateway's transport headers, which the warmer must resolve anew.
@@ -2409,9 +2514,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           )
           if (!candidate || !fresh()) return { kind: 'denied' }
           const transportBlocked =
-            clientSource &&
-            relayOrigin &&
-            !(await source.allowsDirectRefusalRetry?.(context))
+            clientSource && relayOrigin && !(await allowsDirectRetry(signal))
           if (!fresh()) return { kind: 'denied' }
           const gateway = candidate.gateway
           const nextUrl = gateway && claudeGatewayModelUrl(url, gateway)
@@ -2472,7 +2575,6 @@ export function createNativeAnthropicAdapter<Q, P>(
           let envelope: Record<string, unknown> | undefined
           let status: number | undefined
           try {
-            const fetchImpl = deps.fetch ?? globalThis.fetch
             let response: Response | undefined
             let upstream = true
             if (relay) {
@@ -2498,22 +2600,24 @@ export function createNativeAnthropicAdapter<Q, P>(
                   throw new Error(RELAY_PROXY_REFUSAL)
                 usedRelay = true
                 const clientRequestId = headers.get('x-client-request-id')
-                response = await fetchImpl(relay.url, {
-                  method: 'POST',
-                  headers: {
-                    'content-type': 'application/json',
-                    'x-relay-token': relay.token,
-                    ...(clientRequestId
-                      ? { 'x-client-request-id': clientRequestId }
-                      : {}),
+                response = await fetchDuring(
+                  relay.url,
+                  {
+                    method: 'POST',
+                    headers: {
+                      'content-type': 'application/json',
+                      'x-relay-token': relay.token,
+                      ...(clientRequestId
+                        ? { 'x-client-request-id': clientRequestId }
+                        : {}),
+                    },
+                    body: JSON.stringify(envelope),
+                    redirect: 'error',
                   },
-                  body: JSON.stringify(envelope),
                   signal,
-                  redirect: 'error',
-                })
+                )
               } catch (error) {
-                if (!(await source.allowsDirectRefusalRetry?.(context)))
-                  throw error
+                if (!(await allowsDirectRetry(signal))) throw error
               }
               upstream =
                 !!response &&
@@ -2524,7 +2628,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 !response ||
                 (!upstream &&
                   (response.status === 401 || response.status >= 500) &&
-                  (await source.allowsDirectRefusalRetry?.(context)))
+                  (await allowsDirectRetry(signal)))
               ) {
                 void response?.body?.cancel().catch(() => {})
                 response = undefined
@@ -2554,14 +2658,18 @@ export function createNativeAnthropicAdapter<Q, P>(
             if (!response) {
               usedRelay = false
               upstream = true
-              response = await fetchImpl(url, {
-                method: prepared.method,
-                headers,
-                body: body as RequestInit['body'],
+              response = await fetchDuring(
+                url,
+                {
+                  method: prepared.method,
+                  headers,
+                  body: body as RequestInit['body'],
+                  redirect: 'error',
+                },
                 signal,
-                redirect: 'error',
-              })
+              )
             }
+            signal.throwIfAborted()
             retry = {
               context: {
                 ...context,
@@ -2585,34 +2693,40 @@ export function createNativeAnthropicAdapter<Q, P>(
               notifyFinal(
                 headers,
                 attemptId,
-                await withoutFallbackCredit(bodyText),
+                await raceWithSignal(signal, () =>
+                  withoutFallbackCredit(bodyText),
+                ),
               )
-              if (await dumpEnabledForSend()) {
+              if (await dumpEnabledForSend(signal)) {
                 setDumpEnabledCore(true)
                 if (usedRelay && envelope && status !== undefined)
-                  await dumpRelayRequest({
-                    affinity: input.sessionID,
-                    transport: 'http',
-                    protocol: 1,
-                    mode: 'full_sync',
-                    status,
-                    bodyText,
-                    payload: envelope,
-                    relayBytes: JSON.stringify(envelope).length,
-                  })
-                else if (!usedRelay)
-                  await dumpDirectRequest({
-                    affinity: input.sessionID,
-                    route: input.accountId,
-                    status,
-                    ...(status === undefined && {
-                      error: DUMP_PHYSICAL_SEND_FAILED,
+                  await raceWithSignal(signal, () =>
+                    dumpRelayRequest({
+                      affinity: input.sessionID,
+                      transport: 'http',
+                      protocol: 1,
+                      mode: 'full_sync',
+                      status,
+                      bodyText,
+                      payload: envelope,
+                      relayBytes: JSON.stringify(envelope).length,
                     }),
-                    bodyText,
-                    url,
-                    method: prepared.method,
-                    headers,
-                  })
+                  )
+                else if (!usedRelay)
+                  await raceWithSignal(signal, () =>
+                    dumpDirectRequest({
+                      affinity: input.sessionID,
+                      route: input.accountId,
+                      status,
+                      ...(status === undefined && {
+                        error: DUMP_PHYSICAL_SEND_FAILED,
+                      }),
+                      bodyText,
+                      url,
+                      method: prepared.method,
+                      headers,
+                    }),
+                  )
               }
             } catch {}
           }
@@ -2647,9 +2761,10 @@ export function createNativeAnthropicAdapter<Q, P>(
             model,
             cacheWarmingAfter: undefined,
           }
-        physical.target400 = (response) =>
+        physical.target400 = (response, responseSignal) =>
           rounds.handleTarget400(handle, response, {
             ...fallback,
+            signal: combinedSignal(responseSignal, signal),
             send(request) {
               realTurn?.excludeWarms()
               return fallback.send(request)
@@ -2741,7 +2856,10 @@ export function createNativeAnthropicAdapter<Q, P>(
     providerID: ANTHROPIC_PROVIDER_ID,
     chooseAccount: (input) =>
       tracked(input, async () => {
-        const choice = await source.chooseAccount(input)
+        const signal = input.signal ?? requestSignal() ?? undefined
+        const choice = await raceWithSignal(signal, async () =>
+          source.chooseAccount({ ...input, ...(signal && { signal }) }),
+        )
         // The installer honours a hold only while judging a retry.
         if (typeof choice === 'object' && input.phase === 'retry') return choice
         if (typeof choice !== 'string' || !choice) throw refuse(input)
@@ -2753,14 +2871,23 @@ export function createNativeAnthropicAdapter<Q, P>(
       const key = retryKey(input)
       const attempt = retryAttempts.get(key)
       retryAttempts.delete(key)
+      input.signal?.throwIfAborted()
       const limit =
         input.limit ??
-        (attempt ? adapter.limitFromError?.(input.error, attempt) : undefined)
-      return source.retrySameAccount({
-        ...input,
-        error: safeHostError(input.error),
-        ...(limit ? { limit } : {}),
-      })
+        (attempt
+          ? adapter.limitFromError?.(
+              input.error,
+              attempt,
+              input.signal ? { signal: input.signal } : undefined,
+            )
+          : undefined)
+      return raceWithSignal(input.signal, async () =>
+        source.retrySameAccount?.({
+          ...input,
+          error: safeHostError(input.error),
+          ...(limit ? { limit } : {}),
+        }),
+      )
     },
     dropSameAccountRetry: (input) =>
       source.dropSameAccountRetry?.({
@@ -2772,7 +2899,9 @@ export function createNativeAnthropicAdapter<Q, P>(
     rewriteHandshakeURL() {
       throw new NativeAnthropicTransportRefusal()
     },
-    async rewriteResponse({ response, attempt }) {
+    async rewriteResponse({ response, attempt, signal }) {
+      signal?.throwIfAborted()
+      const wait = <T>(work: () => Promise<T>) => raceWithSignal(signal, work)
       const data = attempt.data
       const quotaStopMessage = data ? quotaStopMessages.get(data) : undefined
       if (data) quotaStopMessages.delete(data)
@@ -2825,11 +2954,21 @@ export function createNativeAnthropicAdapter<Q, P>(
             response,
           )
         if (threaded && upstream) {
-          response = await threaded.thread.recover(
-            inspectableThreadError(response),
-            threaded.resend,
-            threaded.beforeResend,
-          )
+          try {
+            response = await wait(() =>
+              threaded.thread.recover(
+                inspectableThreadError(response, signal),
+                (body) => threaded.resend(body, signal),
+                () => threaded.beforeResend(signal),
+              ),
+            )
+          } catch (error) {
+            if (signal?.aborted) {
+              failThread?.()
+              if (data) release(data)
+            }
+            throw error
+          }
           const recovered = recoveredSource.get(response)
           if (recovered && physical?.fallback) {
             recoveredSource.delete(response)
@@ -2855,7 +2994,8 @@ export function createNativeAnthropicAdapter<Q, P>(
         } else threaded?.thread.fail()
         if (upstream && response.status === 400 && physical?.target400) {
           targetStatus = response.status
-          const resent = await physical.target400(response)
+          const target400 = physical.target400
+          const resent = await wait(() => target400(response, signal))
           terminalResend = resent !== response
           response = resent
         }
@@ -2890,19 +3030,19 @@ export function createNativeAnthropicAdapter<Q, P>(
       }
       if (data && gzippedSends.has(data)) {
         gzippedSends.delete(data)
-        // Classify before the body is scrubbed or read; a clone is read.
-        void classifyGzipRejection(response).then(
-          async (kind) => {
-            if (!kind) return
-            const latch = await gzipLatch()
+        // This probe does not hold the hook or change gzip policy after abort.
+        void wait(() => classifyGzipRejection(response))
+          .then(async (kind) => {
+            if (!kind || signal?.aborted) return
+            const latch = await wait(gzipLatch)
+            if (signal?.aborted) return
             latch.latchProcess()
             log?.warn(
               'gzipped request body rejected; later requests go uncompressed',
               { kind, status: response.status },
             )
-          },
-          () => {},
-        )
+          })
+          .catch(() => {})
       }
       // Write the request dump now that the status is known, as OpenCode 1
       // does after its fetch. Dumping never blocks or fails the request: any
@@ -2913,56 +3053,64 @@ export function createNativeAnthropicAdapter<Q, P>(
       let dumpHandle: DumpHandle | null = null
       const pendingDump = data ? dumpContexts.get(data) : undefined
       if (data && pendingDump) {
+        dropDumpContext(data)
         let enabled = false
         try {
-          enabled = await dumpEnabledForSend()
+          enabled = await dumpEnabledForSend(signal)
         } catch {
+          signal?.throwIfAborted()
           enabled = false
         }
-        if (!enabled) {
-          dropDumpContext(data)
-        } else {
+        if (enabled) {
           try {
             setDumpEnabledCore(true)
           } catch {}
           try {
             if (pendingDump.dispatch === 'http-relay') {
-              dumpHandle = await dumpRelayRequest({
-                affinity: pendingDump.affinity,
-                transport: 'http',
-                protocol: 1,
-                mode: 'full_sync',
-                status: targetStatus ?? response.status,
-                bodyText: pendingDump.bodyText,
-                payload: pendingDump.envelope ?? {},
-                relayBytes: pendingDump.relayBytes ?? 0,
-                ...(pendingDump.tag ? { tag: pendingDump.tag } : {}),
-              })
+              dumpHandle = await wait(() =>
+                dumpRelayRequest({
+                  affinity: pendingDump.affinity,
+                  transport: 'http',
+                  protocol: 1,
+                  mode: 'full_sync',
+                  status: targetStatus ?? response.status,
+                  bodyText: pendingDump.bodyText,
+                  payload: pendingDump.envelope ?? {},
+                  relayBytes: pendingDump.relayBytes ?? 0,
+                  ...(pendingDump.tag ? { tag: pendingDump.tag } : {}),
+                }),
+              )
             } else {
-              dumpHandle = await dumpDirectRequest({
-                affinity: pendingDump.affinity,
-                route: pendingDump.route,
-                status: targetStatus ?? response.status,
-                bodyText: pendingDump.bodyText,
-                url: pendingDump.url,
-                method: pendingDump.method,
-                headers: pendingDump.headers,
-                ...(pendingDump.tag ? { tag: pendingDump.tag } : {}),
-              })
+              dumpHandle = await wait(() =>
+                dumpDirectRequest({
+                  affinity: pendingDump.affinity,
+                  route: pendingDump.route,
+                  status: targetStatus ?? response.status,
+                  bodyText: pendingDump.bodyText,
+                  url: pendingDump.url,
+                  method: pendingDump.method,
+                  headers: pendingDump.headers,
+                  ...(pendingDump.tag ? { tag: pendingDump.tag } : {}),
+                }),
+              )
             }
           } catch {
             dumpHandle = null
           }
-          dropDumpContext(data)
+          signal?.throwIfAborted()
           if (dumpHandle) {
             dumpHandles.set(data, dumpHandle)
             try {
-              await dumpResponseArtifact(dumpHandle, {
-                status: response.status,
-                message: null,
-                complete: false,
-              })
+              const handle = dumpHandle
+              await wait(() =>
+                dumpResponseArtifact(handle, {
+                  status: response.status,
+                  message: null,
+                  complete: false,
+                }),
+              )
             } catch {}
+            signal?.throwIfAborted()
             dumpWrites.set(data, Promise.resolve())
           }
         }
@@ -2972,7 +3120,8 @@ export function createNativeAnthropicAdapter<Q, P>(
         response.status === 429 &&
         quotaStopMessage !== undefined
       ) {
-        const text = await response.clone().text()
+        const text = await readBodyText(response.clone(), signal)
+        signal?.throwIfAborted()
         const errors: ParseError[] = []
         const tree = parseTree(text, errors, {
           disallowComments: true,
@@ -2997,6 +3146,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           )
         }
       }
+      signal?.throwIfAborted()
       // Remove this send's secrets from provider errors before any other
       // reader; successful bytes pass through unchanged.
       let safe = fallback ? response : scrubResponse(data, response)
@@ -3185,9 +3335,10 @@ export function createNativeAnthropicAdapter<Q, P>(
         }),
       )
     },
-    quotaFromHeaders(headers, status, attempt) {
+    quotaFromHeaders(headers, status, attempt, hook) {
       const data = attempt.data
-      if (!data || !fromUpstream(headers, data)) return undefined
+      if (hook?.signal.aborted || !data || !fromUpstream(headers, data))
+        return undefined
       const billingSend = billingSends.get(data)
       if (status >= 400 && billingSend && !billingSend.received) {
         // common-auth ends HTTP errors before rewriteResponse. Capture the
@@ -3206,15 +3357,19 @@ export function createNativeAnthropicAdapter<Q, P>(
         status,
       })
     },
-    async limitFromResponse({ status, headers, body, attempt }) {
+    async limitFromResponse({ status, headers, body, attempt, signal }) {
+      signal?.throwIfAborted()
+      const wait = <T>(work: () => Promise<T>) => raceWithSignal(signal, work)
       const data = attempt.data
       if (!data || localRefusals.get(data) === 'response_tool_names')
         return undefined
       if (!fromUpstream(headers, data))
-        return source.limitFromRelayFailure?.({
-          ...contextOf(attempt, data),
-          status,
-        })
+        return wait(async () =>
+          source.limitFromRelayFailure?.({
+            ...contextOf(attempt, data, signal),
+            status,
+          }),
+        )
       safeSummaries.set(data, `provider responded with HTTP ${status}`)
       // A failed response this adapter rewrote is read through its own
       // response scope, which scrubbed it while the credentials were live.
@@ -3224,29 +3379,34 @@ export function createNativeAnthropicAdapter<Q, P>(
       const scrubber = scrubberFor(data)
       let limit: LimitSignal | undefined
       try {
-        limit = await source.limitFromResponse?.({
-          ...contextOf(attempt, data),
-          status,
-          headers,
-          body: async () => {
-            const text = await body()
-            if (rewritten) return text
-            const physical = physicalSends.get(data)
-            // The host can classify an HTTP error before rewriting it. Guard
-            // its clone so fallback credit tokens never reach the classifier.
-            const guarded = physical
-              ? await protectFallbackCreditResponse(
-                  new Response(text, { status, headers }),
-                  {
-                    requestHeaders: physical.headers,
-                    requestBodyText: physical.bodyText,
-                    framing: 'http',
-                  },
-                ).text()
-              : text
-            return scrubber.redactText(guarded)
-          },
-        })
+        limit = await wait(async () =>
+          source.limitFromResponse?.({
+            ...contextOf(attempt, data, signal),
+            status,
+            headers,
+            body: async () => {
+              const text = await wait(body)
+              if (rewritten) return text
+              const physical = physicalSends.get(data)
+              // The host can classify an HTTP error before rewriting it. Guard
+              // its clone so fallback credit tokens never reach the classifier.
+              const guarded = physical
+                ? await readBodyText(
+                    protectFallbackCreditResponse(
+                      new Response(text, { status, headers }),
+                      {
+                        requestHeaders: physical.headers,
+                        requestBodyText: physical.bodyText,
+                        framing: 'http',
+                      },
+                    ),
+                    signal,
+                  )
+                : text
+              return scrubber.redactText(guarded)
+            },
+          }),
+        )
       } catch (error) {
         if (!isNativeTransientAccountError(error) || !error.poolRead)
           throw error
@@ -3262,15 +3422,14 @@ export function createNativeAnthropicAdapter<Q, P>(
       ) {
         // common-auth ends HTTP errors before rewriteResponse. Decide while
         // provenance is live; retain only the final text for that body's rewrite.
-        const message = await Promise.resolve()
-          .then(() =>
-            source.quotaStopMessage?.({
-              ...contextOf(attempt, data),
-              status,
-              hostAttempt,
-            }),
-          )
-          .catch(() => undefined)
+        const message = await wait(async () =>
+          source.quotaStopMessage?.({
+            ...contextOf(attempt, data, signal),
+            status,
+            hostAttempt,
+          }),
+        ).catch(() => undefined)
+        signal?.throwIfAborted()
         if (message !== undefined && hostAttempts.has(data))
           quotaStopMessages.set(data, message)
       }
@@ -3332,7 +3491,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       if (data && verdict.error) safeSummaries.set(data, verdict.error)
       return verdict
     },
-    limitFromError(error, attempt) {
+    limitFromError(error, attempt, hook) {
       const data = attempt.data
       // A local refusal is about the request, not the account: answering it
       // with a limit would move the same broken request to another account.
@@ -3344,16 +3503,21 @@ export function createNativeAnthropicAdapter<Q, P>(
       // This hook has copied the failed send's classification into safe data.
       // It no longer needs the redactor's credentials to classify the error.
       release(data)
+      if (hook?.signal.aborted) return undefined
       if (
         dispatchOf(data) === 'http-relay' &&
         relayUpstream.get(data) === false
       )
         return undefined
-      return source.limitFromHostError?.(safe, contextOf(attempt, data))
+      return source.limitFromHostError?.(
+        safe,
+        contextOf(attempt, data, hook?.signal),
+      )
     },
-    async onAttemptEnd(attempt, outcome) {
+    async onAttemptEnd(attempt, outcome, hook) {
       const data = attempt.data
       if (!data) return
+      const signal = hook?.signal
       hostAttempts.delete(data)
       if (outcome.error || outcome.status !== 429)
         quotaStopMessages.delete(data)
@@ -3367,61 +3531,8 @@ export function createNativeAnthropicAdapter<Q, P>(
       )
         reportAnthropicBillingFailure(billingSend.input)
       pending.delete(data)
-      // A send that never reached `rewriteResponse` (the host's fetch threw,
-      // say) still writes its request dump with a fixed error label, as
-      // OpenCode 1 does. Sends that already dumped in `rewriteResponse` have
-      // no pending entry here, so each physical attempt writes at most once.
-      const pendingDump = dumpContexts.get(data)
-      if (pendingDump) {
-        dropDumpContext(data)
-        try {
-          const enabled = await dumpEnabledForSend()
-          if (enabled) {
-            try {
-              setDumpEnabledCore(true)
-            } catch {}
-            try {
-              if (pendingDump.dispatch === 'http-relay') {
-                // A relay send that never produced a response writes no relay
-                // dump, as on OpenCode 1: the host retries direct, and that
-                // direct attempt writes its own dump.
-                if (outcome.status !== undefined) {
-                  await dumpRelayRequest({
-                    affinity: pendingDump.affinity,
-                    transport: 'http',
-                    protocol: 1,
-                    mode: 'full_sync',
-                    status: outcome.status,
-                    bodyText: pendingDump.bodyText,
-                    payload: pendingDump.envelope ?? {},
-                    relayBytes: pendingDump.relayBytes ?? 0,
-                    ...(pendingDump.tag ? { tag: pendingDump.tag } : {}),
-                  })
-                }
-              } else {
-                await dumpDirectRequest({
-                  affinity: pendingDump.affinity,
-                  route: pendingDump.route,
-                  status: outcome.status,
-                  error:
-                    outcome.status === undefined
-                      ? DUMP_PHYSICAL_SEND_FAILED
-                      : undefined,
-                  bodyText: pendingDump.bodyText,
-                  url: pendingDump.url,
-                  method: pendingDump.method,
-                  headers: pendingDump.headers,
-                  ...(pendingDump.tag ? { tag: pendingDump.tag } : {}),
-                })
-              }
-            } catch {}
-          }
-        } catch {}
-      }
-      // A send that completed, was cancelled or can no longer be observed
-      // has no error left to read. An error status or a failed stream keeps
-      // its redactor: the host still reads that error after this call, and
-      // the retry hook judges it.
+      // Abandonment still retires credentials and source bookkeeping even when
+      // the installer passes an already-aborted signal.
       const reason = outcome.error?.reason
       if (
         reason === 'cancelled' ||
@@ -3432,7 +3543,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         release(data)
       const check = localRefusals.get(data)
       const { status, ...rest } = outcome
-      const ended = source.onAttemptEnd?.(contextOf(attempt, data), {
+      const ended = source.onAttemptEnd?.(contextOf(attempt, data, signal), {
         ...rest,
         ...(status !== undefined &&
         (dispatchOf(data) !== 'http-relay' || relayUpstream.get(data) === true)
@@ -3440,10 +3551,75 @@ export function createNativeAnthropicAdapter<Q, P>(
           : {}),
         ...(check !== undefined ? { localRefusal: { check } } : {}),
       })
-      if ((await settleWithin(ended, endTimeoutMs)) === 'timed-out') {
-        log?.warn('the account source did not finish recording a send', {
-          timeoutMs: endTimeoutMs,
-        })
+      const wait = <T>(work: () => Promise<T>) => raceWithSignal(signal, work)
+      const settle = settleWithin(ended, endTimeoutMs, signal).then(
+        (result) => {
+          if (result === 'timed-out')
+            log?.warn('the account source did not finish recording a send', {
+              timeoutMs: endTimeoutMs,
+            })
+        },
+      )
+      void settle.catch(() => {})
+      // A send that never reached `rewriteResponse` (the host's fetch threw,
+      // say) still writes its request dump with a fixed error label, as
+      // OpenCode 1 does. Sends that already dumped in `rewriteResponse` have
+      // no pending entry here, so each physical attempt writes at most once.
+      const pendingDump = dumpContexts.get(data)
+      if (pendingDump) {
+        dropDumpContext(data)
+        try {
+          const enabled = !signal?.aborted && (await dumpEnabledForSend(signal))
+          if (enabled) {
+            try {
+              setDumpEnabledCore(true)
+            } catch {}
+            try {
+              if (pendingDump.dispatch === 'http-relay') {
+                // A relay send that never produced a response writes no relay
+                // dump, as on OpenCode 1: the host retries direct, and that
+                // direct attempt writes its own dump.
+                if (outcome.status !== undefined) {
+                  await wait(() =>
+                    dumpRelayRequest({
+                      affinity: pendingDump.affinity,
+                      transport: 'http',
+                      protocol: 1,
+                      mode: 'full_sync',
+                      status: outcome.status,
+                      bodyText: pendingDump.bodyText,
+                      payload: pendingDump.envelope ?? {},
+                      relayBytes: pendingDump.relayBytes ?? 0,
+                      ...(pendingDump.tag ? { tag: pendingDump.tag } : {}),
+                    }),
+                  )
+                }
+              } else {
+                await wait(() =>
+                  dumpDirectRequest({
+                    affinity: pendingDump.affinity,
+                    route: pendingDump.route,
+                    status: outcome.status,
+                    error:
+                      outcome.status === undefined
+                        ? DUMP_PHYSICAL_SEND_FAILED
+                        : undefined,
+                    bodyText: pendingDump.bodyText,
+                    url: pendingDump.url,
+                    method: pendingDump.method,
+                    headers: pendingDump.headers,
+                    ...(pendingDump.tag ? { tag: pendingDump.tag } : {}),
+                  }),
+                )
+              }
+            } catch {}
+          }
+        } catch {}
+      }
+      try {
+        await settle
+      } catch (error) {
+        if (!signal?.aborted) throw error
       }
     },
   }

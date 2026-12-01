@@ -968,9 +968,12 @@ test.each([
   },
 )
 
-test.each([false, true])(
-  'OpenCode 2 sends round and routed title bodies with source headers and resends a target 400 once (source socket loss: %s)',
-  async (loseResend) => {
+test.each(['answer', 'socket loss', 'installer signal'] as const)(
+  'OpenCode 2 sends round and routed title bodies with source headers and resends a target 400 once: %s',
+  async (resend) => {
+    const loseResend = resend === 'socket loss'
+    const resendSignal = Promise.withResolvers<AbortSignal | null | undefined>()
+    const releaseResend = Promise.withResolvers<Response>()
     const events: core.RefusalFallbackRoundEvent[] = []
     const rounds = new core.RefusalFallbackRoundEngine((event) =>
       events.push(event),
@@ -1003,6 +1006,10 @@ test.each([false, true])(
         const model = JSON.parse(body).model
         if (loseResend && physicalExtras.length === 3)
           throw new Error('source socket closed before headers')
+        if (resend === 'installer signal' && physicalExtras.length === 3) {
+          resendSignal.resolve(init?.signal)
+          return releaseResend.promise
+        }
         return fallbackReply(model, model === FALLBACK_SOURCE)
       }) as typeof fetch,
     })
@@ -1020,12 +1027,14 @@ test.each([false, true])(
     const expose = (
       send: Awaited<ReturnType<typeof prepare>>,
       response: Response,
+      signal?: AbortSignal,
     ) =>
       native.adapter.rewriteResponse?.({
         ...send.attempt,
         attempt: send.attempt,
         request: send.final,
         response,
+        ...(signal && { signal }),
       })
     try {
       const original = await prepare(messages)
@@ -1073,6 +1082,27 @@ test.each([false, true])(
         'round_started',
         'step_served',
       ])
+      if (resend === 'installer signal') {
+        const abort = new AbortController()
+        const result = Promise.resolve(
+          expose(round, bad(), abort.signal),
+        ).catch((error: unknown) => error)
+        try {
+          const signal = await resendSignal.promise
+          expect(signal).toBeInstanceOf(AbortSignal)
+          const reason = new Error('response hook closed')
+          abort.abort(reason)
+          expect(signal?.aborted).toBe(true)
+          expect(
+            await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
+          ).toBe(reason)
+          expect(physicalExtras).toHaveLength(3)
+        } finally {
+          releaseResend.resolve(fallbackReply(FALLBACK_SOURCE, false))
+          await result
+        }
+        return
+      }
       const result = await expose(round, bad())
       expect(await result?.text()).toContain(
         loseResend ? 'invalid target request' : '"stop_reason":"refusal"',
@@ -3407,6 +3437,340 @@ describe('OpenCode 2 native Anthropic adapter: responses', () => {
 })
 
 describe('OpenCode 2 native Anthropic adapter: attempts and lifecycle', () => {
+  test.each(['chooseAccount', 'accountHeaders', 'retrySameAccount'] as const)(
+    'installer signal interrupts an uncooperative %s source',
+    async (hook) => {
+      const gate = Promise.withResolvers<void>()
+      const entered = Promise.withResolvers<AbortSignal | undefined>()
+      const wait = (signal?: AbortSignal) => {
+        entered.resolve(signal)
+        return gate.promise
+      }
+      const native = createNativeAnthropicAdapter({
+        source: makeSource({
+          chooseAccount: async ({ signal }) => {
+            await wait(signal)
+            return 'acct-local'
+          },
+          authorizeAccount: async ({ signal }) => {
+            await wait(signal)
+            return oauth('sk-ant-oat01-late', {
+              custody: 'local',
+              receipt: 'r',
+            })
+          },
+          retrySameAccount: async ({ signal }) => {
+            await wait(signal)
+            return { accountId: 'acct-local' }
+          },
+        }).source,
+      })
+      const abort = new AbortController()
+      const input = {
+        ...scopeOf(),
+        accountId: 'acct-local',
+        signal: abort.signal,
+      }
+      const stopped = new Error('installer ended the hook')
+      const result = Promise.resolve(
+        hook === 'chooseAccount'
+          ? native.adapter.chooseAccount({ ...input, phase: 'request' })
+          : hook === 'accountHeaders'
+            ? native.adapter.accountHeaders(input)
+            : native.adapter.retrySameAccount?.({
+                ...input,
+                attempt: 1,
+                error: { type: 'unknown', message: 'provider error' },
+              }),
+      ).catch((error: unknown) => error)
+      try {
+        expect(await entered.promise).toBe(abort.signal)
+        abort.abort(stopped)
+        expect(
+          await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
+        ).toBe(stopped)
+        expect(native.pendingSendCount).toBe(0)
+      } finally {
+        gate.resolve()
+        await result
+        native.dispose()
+      }
+    },
+  )
+
+  test('installer signal cancels the stalled rewriteRequest body reader', async () => {
+    const { source, seen } = makeSource()
+    const native = createNativeAnthropicAdapter({ source })
+    const host = new Host(native.adapter)
+    const { attempt } = await host.begin(scopeOf())
+    const pulled = Promise.withResolvers<void>()
+    const cancelled = Promise.withResolvers<unknown>()
+    const request = new Request(UPSTREAM, {
+      method: 'POST',
+      body: new ReadableStream<Uint8Array>({
+        pull() {
+          pulled.resolve()
+        },
+        cancel(reason) {
+          cancelled.resolve(reason)
+        },
+      }),
+      duplex: 'half',
+    } as RequestInit)
+    const controller = new AbortController()
+    const reason = new Error('request hook closed')
+    const work = native.adapter.rewriteRequest?.({
+      ...attempt,
+      request,
+      attempt,
+      signal: controller.signal,
+    })
+    const result = Promise.resolve(work).catch((error: unknown) => error)
+    try {
+      await pulled.promise
+      controller.abort(reason)
+      expect(
+        await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
+      ).toBe(reason)
+      expect(await cancelled.promise).toBe(reason)
+      expect(request.signal.aborted).toBe(false)
+      expect(seen.requestOptions).toHaveLength(0)
+    } finally {
+      native.dispose()
+    }
+  })
+
+  test.each([
+    'request preparation',
+    'failure body',
+    'quota stop',
+    'response dump',
+  ] as const)(
+    'installer signal interrupts %s without waiting for the source',
+    async (phase) => {
+      const gate = Promise.withResolvers<void>()
+      const entered = Promise.withResolvers<AbortSignal | undefined>()
+      const bodyError = Promise.withResolvers<unknown>()
+      const wait = (signal?: AbortSignal) => {
+        entered.resolve(signal)
+        return gate.promise
+      }
+      const native = createNativeAnthropicAdapter({
+        source: makeSource({
+          onRequestPrepared: ({ signal }) =>
+            phase === 'request preparation' ? wait(signal) : undefined,
+          isDumpEnabled: async (signal) => {
+            if (phase === 'response dump') await wait(signal)
+            return false
+          },
+          limitFromResponse: async (input) => {
+            if (phase === 'failure body') {
+              entered.resolve(input.signal)
+              try {
+                await input.body()
+              } catch (error) {
+                bodyError.resolve(error)
+                throw error
+              }
+            }
+            return undefined
+          },
+          quotaStopMessage: async ({ signal }) => {
+            await wait(signal)
+            return 'late stop message'
+          },
+        }).source,
+      })
+      const host = new Host(native.adapter)
+      const started = await host.begin(scopeOf())
+      const { attempt } = started
+      const request = hostRequest(sonnetPayload())
+      const abort = new AbortController()
+      let readingBody = false
+      if (phase !== 'request preparation') await host.send(started, request)
+      native.bindHostAttempt(attempt, 1)
+      const response = Response.json({}, { status: 429 })
+      const work =
+        phase === 'request preparation'
+          ? native.adapter.rewriteRequest?.({
+              ...attempt,
+              request,
+              attempt,
+              signal: abort.signal,
+            })
+          : phase === 'response dump'
+            ? native.adapter.rewriteResponse?.({
+                ...attempt,
+                request,
+                response,
+                attempt,
+                signal: abort.signal,
+              })
+            : native.adapter.limitFromResponse?.({
+                ...attempt,
+                status: response.status,
+                headers: response.headers,
+                attempt,
+                signal: abort.signal,
+                body: async () => {
+                  readingBody = true
+                  await gate.promise
+                  return '{}'
+                },
+              })
+      const result = Promise.resolve(work).catch((error: unknown) => error)
+      try {
+        const signal = await entered.promise
+        expect(signal).toBeInstanceOf(AbortSignal)
+        if (phase === 'failure body') await until(() => readingBody)
+        const reason = new Error('installer ended the hook')
+        abort.abort(reason)
+        expect(
+          await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
+        ).toBe(reason)
+        expect(signal?.aborted).toBe(true)
+        if (phase === 'failure body')
+          expect(
+            await Promise.race([
+              bodyError.promise,
+              Bun.sleep(200).then(() => 'waiting'),
+            ]),
+          ).toBe(reason)
+      } finally {
+        gate.resolve()
+        await result
+        native.dispose()
+      }
+    },
+  )
+
+  test('installer signal interrupts the eager 429 clone without draining the original body', async () => {
+    const native = createNativeAnthropicAdapter({
+      source: makeSource({ quotaStopMessage: () => 'quota stop' }).source,
+    })
+    const host = new Host(native.adapter)
+    const { attempt, final: request } = await host.run(
+      scopeOf(),
+      hostRequest(sonnetPayload()),
+    )
+    native.bindHostAttempt(attempt, 1)
+    const headers = new Headers()
+    await native.adapter.limitFromResponse?.({
+      ...attempt,
+      attempt,
+      headers,
+      status: 429,
+      body: async () => '{}',
+    })
+    const controller =
+      Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>()
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(stream) {
+          controller.resolve(stream)
+        },
+      }),
+      { status: 429, headers },
+    )
+    const abort = new AbortController()
+    const reason = new Error('response hook closed')
+    const done = Promise.resolve(
+      native.adapter.rewriteResponse?.({
+        ...attempt,
+        attempt,
+        request,
+        response,
+        signal: abort.signal,
+      }),
+    ).catch((error: unknown) => error)
+    try {
+      await Bun.sleep(0)
+      abort.abort(reason)
+      expect(
+        await Promise.race([done, Bun.sleep(200).then(() => 'waiting')]),
+      ).toBe(reason)
+      expect(response.bodyUsed).toBe(false)
+    } finally {
+      ;(await controller.promise).close()
+      await done
+      native.dispose()
+    }
+  })
+
+  test('installer signal reaches thread recovery authorization and the physical resend', async () => {
+    const entered = Promise.withResolvers<AbortSignal | null | undefined>()
+    const release = Promise.withResolvers<Response>()
+    let authorizationSignal: AbortSignal | undefined
+    const native = createNativeAnthropicAdapter({
+      source: makeSource({
+        authorizeAccount(scope) {
+          if (scope.extraSend) authorizationSignal = scope.signal
+          return oauth(
+            'sk-ant-oat01-recovery',
+            {
+              custody: 'local',
+              receipt: 'recovery',
+            },
+            {
+              identity: {
+                ...IDENTITY,
+                accountUuid:
+                  '6f1d1c2e-0000-4000-8000-00000000ab07' as ProviderAccountUuid,
+              },
+            },
+          )
+        },
+      }).source,
+      fetch: Object.assign(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          entered.resolve(init?.signal)
+          return release.promise
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    const host = new Host(native.adapter)
+    const { attempt, final: request } = await host.run(
+      scopeOf(),
+      hostRequest({
+        model: 'claude-sonnet-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'first' }],
+      }),
+    )
+    expect(JSON.parse(await request.clone().text()).thread.type).toBe('create')
+    const response = Response.json(
+      { error: { details: { error_code: 'thread_unsupported_request' } } },
+      { status: 400 },
+    )
+    const hook = new AbortController()
+    const done = Promise.resolve(
+      native.adapter.rewriteResponse?.({
+        ...attempt,
+        attempt,
+        request,
+        response,
+        signal: hook.signal,
+      }),
+    ).catch((error: unknown) => error)
+    try {
+      const fetchSignal = await entered.promise
+      expect(authorizationSignal).toBeInstanceOf(AbortSignal)
+      expect(fetchSignal).toBeInstanceOf(AbortSignal)
+      const reason = new Error('response hook closed')
+      hook.abort(reason)
+      expect(authorizationSignal?.aborted).toBe(true)
+      expect(fetchSignal?.aborted).toBe(true)
+      expect(
+        await Promise.race([done, Bun.sleep(200).then(() => 'waiting')]),
+      ).toBe(reason)
+      expect(native.heldRedactorCount).toBe(0)
+    } finally {
+      release.resolve(Response.json({}))
+      await done
+      native.dispose()
+    }
+  })
   test('each send keeps its own credential and provenance', async () => {
     let issued = 0
     const tokens: string[] = []

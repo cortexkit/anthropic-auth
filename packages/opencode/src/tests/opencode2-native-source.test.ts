@@ -2681,6 +2681,242 @@ function rawPin(text: string, sessionID: string) {
   return match[1]
 }
 
+test('installer signal defers the HTTP pin until authenticated preparation succeeds', async () => {
+  const { runtime, paths } = await local()
+  await runtime.updateSettings((settings) => {
+    settings.routing = { mode: 'sticky-balanced' }
+  })
+  const entered = Promise.withResolvers<AbortSignal | undefined>()
+  const release = Promise.withResolvers<void>()
+  let modelSignal: AbortSignal | undefined
+  const native = createNativeAnthropicSource({
+    runtime,
+    paths,
+    requestOptions: () => ({}),
+    resolveModelId: async (scope) => {
+      modelSignal = scope.signal
+      return scope.modelID
+    },
+    onRequestPrepared: ({ signal }) => {
+      entered.resolve(signal)
+      return release.promise
+    },
+  })
+  cleanups.push(() => native.close())
+  const authorize = spyOn(native, 'authorizeAccount')
+  const host = await retryHost(native)
+  const { routingPath } = await runtime.read()
+  if (!routingPath) throw new Error('Missing routing path')
+  const work = host.send()
+  try {
+    expect(await entered.promise).toBeInstanceOf(AbortSignal)
+    expect(modelSignal).toBeInstanceOf(AbortSignal)
+    expect(modelSignal).not.toBe(authorize.mock.calls[0]?.[0].signal)
+    await native.drainRoutingPublications()
+    await expect(access(routingPath)).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    release.resolve()
+    await work
+  }
+  await native.drainRoutingPublications()
+  expect(
+    rawPin(await readFile(routingPath, 'utf8'), scope.sessionID),
+  ).toContain('"main"')
+})
+
+test.each(['installer', 'session'] as const)(
+  'installer signal guards a deferred pin against %s abort and preserves retry publication',
+  async (owner) => {
+    const { runtime, paths } = await local()
+    await runtime.updateSettings((settings) => {
+      settings.routing = { mode: 'sticky-balanced' }
+    })
+    const native = source(runtime, paths)
+    const hook = new AbortController()
+    const caller = new AbortController()
+    await core.runWithRequestSignal(caller.signal, async () => {
+      expect(
+        await native.chooseAccount({ ...scope, signal: hook.signal }),
+      ).toBe('main')
+      if (owner === 'installer') hook.abort()
+      else native.forgetSession?.(scope.sessionID)
+    })
+    await native.drainRoutingPublications()
+    const { routingPath } = await runtime.read()
+    if (!routingPath) throw new Error('Missing routing path')
+    await expect(access(routingPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(
+      await native.chooseAccount({
+        ...scope,
+        phase: 'retry',
+        signal: new AbortController().signal,
+      }),
+    ).toBe('main')
+    await native.drainRoutingPublications()
+    expect(
+      rawPin(await readFile(routingPath, 'utf8'), scope.sessionID),
+    ).toContain('"main"')
+  },
+)
+
+test.each([
+  'choose',
+  'authorize',
+  'interrupted retry',
+  'prepared retry',
+] as const)(
+  'installer signal interrupts the production source model and snapshot reads for %s',
+  async (phase) => {
+    const { runtime, paths } = await vault([7, 8])
+    let pause = false
+    let modelSignal: AbortSignal | undefined
+    const native = createNativeAnthropicSource({
+      runtime,
+      paths,
+      requestOptions: () => ({}),
+      resolveModelId: async (input) => {
+        if (pause) modelSignal = input.signal
+        return input.modelID
+      },
+    })
+    cleanups.push(() => native.close())
+    let limit: LimitSignal | undefined
+    if (phase.endsWith('retry')) {
+      const serving = await native.authorizeAccount(scope, 'main')
+      if (!serving) throw new Error('Missing authorization for retry')
+      if (phase === 'prepared retry') {
+        limit = await native.limitFromResponse?.({
+          ...context(serving.provenance),
+          status: 401,
+          headers: new Headers(),
+          body: async () => '{}',
+        })
+        if (!limit?.reason) throw new Error('Missing prepared retry')
+      }
+    }
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const originalRead = runtime.read.bind(runtime)
+    const read = spyOn(runtime, 'read').mockImplementation(async (model) => {
+      entered.resolve()
+      await release.promise
+      return originalRead(model)
+    })
+    const abort = new AbortController()
+    const input = { ...scope, accountId: 'main', signal: abort.signal }
+    pause = true
+    const work =
+      phase === 'choose'
+        ? native.chooseAccount(input)
+        : phase === 'authorize'
+          ? native.authorizeAccount(input, 'main')
+          : native.retrySameAccount?.({
+              ...input,
+              attempt: 1,
+              error: { type: 'unknown', message: 'provider error' },
+              ...(phase === 'interrupted retry'
+                ? { continuation: 'interrupted-read' }
+                : { limit }),
+            })
+    const result = Promise.resolve(work).catch((error: unknown) => error)
+    try {
+      await entered.promise
+      expect(modelSignal).toBeInstanceOf(AbortSignal)
+      const reason = new Error('installer ended the hook')
+      abort.abort(reason)
+      expect(
+        await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
+      ).toBe(reason)
+      expect(modelSignal?.aborted).toBe(true)
+    } finally {
+      release.resolve()
+      await result
+      read.mockRestore()
+    }
+  },
+)
+
+test('installer signal interrupts vault failure reporting without preparing a late retry', async () => {
+  const { runtime, paths } = await vault([7, 8])
+  const native = source(runtime, paths)
+  const serving = await native.authorizeAccount(scope, 'main')
+  if (!serving) throw new Error('Missing authorization for 401')
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const report = spyOn(runtime.vault, 'reportFailure').mockImplementation(
+    () => {
+      entered.resolve()
+      return release.promise
+    },
+  )
+  const prepare = spyOn(runtime.vault, 'prepareRetry')
+  const abort = new AbortController()
+  const result = Promise.resolve(
+    native.limitFromResponse?.({
+      ...context(serving.provenance),
+      status: 401,
+      headers: new Headers(),
+      body: async () => '{}',
+      signal: abort.signal,
+    }),
+  ).catch((error: unknown) => error)
+  try {
+    await entered.promise
+    const reason = new Error('response hook closed')
+    abort.abort(reason)
+    expect(
+      await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
+    ).toBe(reason)
+  } finally {
+    release.resolve()
+    await result
+  }
+  await Bun.sleep(0)
+  expect(prepare).not.toHaveBeenCalled()
+  prepare.mockRestore()
+  report.mockRestore()
+})
+
+test('installer signal interrupts relay config before authorization can use a late credential', async () => {
+  const { runtime, paths } = await vault([7, 8])
+  await runtime.updateRelay({
+    enabled: true,
+    transport: 'http',
+    url: 'https://relay.invalid',
+    fallbackToDirect: true,
+    token: 'synthetic-relay-token',
+  })
+  const native = source(runtime, paths)
+  const config = await runtime.getRelayConfig()
+  if (!config) throw new Error('Missing relay configuration')
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<typeof config>()
+  const relay = spyOn(runtime, 'getRelayConfig').mockImplementation(() => {
+    entered.resolve()
+    return release.promise
+  })
+  const credential = spyOn(runtime, 'authorizeVault')
+  const abort = new AbortController()
+  const result = native
+    .authorizeAccount({ ...scope, signal: abort.signal }, 'main')
+    .catch((error: unknown) => error)
+  try {
+    await entered.promise
+    const reason = new Error('account headers hook closed')
+    abort.abort(reason)
+    expect(
+      await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
+    ).toBe(reason)
+  } finally {
+    release.resolve(config)
+    await result
+    await Bun.sleep(0)
+    expect(credential).not.toHaveBeenCalled()
+    credential.mockRestore()
+    relay.mockRestore()
+  }
+})
+
 /** Drives installNativeAnthropic's hooks with the real adapter and account runtime. */
 async function retryHost(
   native: ReturnType<typeof source>,

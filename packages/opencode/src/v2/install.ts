@@ -100,10 +100,10 @@ export async function installNativeAnthropic<Q, P>(
       }
       return native.adapter.rewriteRequest?.(input)
     },
-    onAttemptEnd(attempt, outcome) {
+    onAttemptEnd(attempt, outcome, hook) {
       const pending = (async () => {
         try {
-          await native.adapter.onAttemptEnd?.(attempt, outcome)
+          await native.adapter.onAttemptEnd?.(attempt, outcome, hook)
         } finally {
           const finish = attemptFinishers.get(attempt.attemptId)
           attemptFinishers.delete(attempt.attemptId)
@@ -127,9 +127,9 @@ export async function installNativeAnthropic<Q, P>(
       return pending
     },
   }
-  // common-auth starts abandonment callbacks during dispose without awaiting
-  // them. Keep the runtime lease until those callbacks finish recording usage
-  // and credential failures.
+  // Join local cleanup and real-turn finishers. The adapter stops waiting on
+  // optional diagnostics when the installer aborts; source publications drain
+  // separately from the hook.
   const drain = async () => {
     await Promise.allSettled([...endings])
   }

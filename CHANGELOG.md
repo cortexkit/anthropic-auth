@@ -4,6 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- On OpenCode 2, cancelling a request or reloading the plugin stops waiting on old request and retry work without skipping cleanup for the abandoned Claude attempt.
 - OpenCode and Pi use common-auth 0.62.1 with updated vault clients. If an OpenCode 2 reply arrives after the plugin that sent it closes, the host gets a retryable response instead of a closed-authentication error.
 - OpenCode and Pi read each set of shared preferences from one fresh snapshot, so a save during refresh can't mix values from before and after the save.
 - New default on OpenCode 1, OpenCode 2 and Pi: client refusal fallback. When Claude refuses a step for safety on Fable 5.x, Opus 5.5 or Opus 5, the plugin retries it on a supported fallback model (Opus 4.8 or Opus 5) inside the same reply. When Anthropic attaches a fallback credit to the refusal (a one-time token that lets the retry bill the cached prompt as a cache read), the retry uses it. The session then stays on that model for a short round (10, then 20, then 40 responses while refusals recur) and returns to the requested model. If the retry can't answer, the original refusal is shown. OpenCode 1 and 2 previously used Anthropic's server-side fallback by default (#861).
