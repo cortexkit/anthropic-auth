@@ -4,7 +4,7 @@ import {
   hasFallbackCreditInRequest,
   withoutFallbackCredit,
 } from './fallback-credit.ts'
-import { logger } from './logger.ts'
+import { logger, shouldEmit } from './logger.ts'
 import {
   type FullCacheTail,
   fullCacheTailExpired,
@@ -14,7 +14,12 @@ import {
 import type { NativeLocalPoolBinding } from './pool-binding.ts'
 import { raceWithSignal } from './request-abort.ts'
 import { isServerFallbackUsageMarker } from './server-fallback-usage.ts'
-import { createSseFramer, decodeSseFrame, parseSseFrame } from './sse.ts'
+import {
+  createSseFramer,
+  decodeSseFrame,
+  finishSseFrame,
+  parseSseFrame,
+} from './sse.ts'
 import { copyStreamResponseTiming } from './stream-completion.ts'
 
 export const MESSAGE_THREADS_BETA = 'message-threads-2026-08-12'
@@ -50,6 +55,7 @@ export interface MessageThreadAnchor extends MessageThreadSnapshot {
   messageId: string
   completedAt: number
   replyFingerprint: string
+  replySummary?: ReplySummary
   fixedCacheLayout?: FixedCacheLayout
 }
 export type MessageThreadDecision =
@@ -143,6 +149,65 @@ function replyToolNameResolver(
   }
 }
 
+type ReplyBlockType = 'text' | 'thinking' | 'redacted_thinking' | 'tool_use'
+
+interface ReplyBlockSummary {
+  type: ReplyBlockType
+  length: number
+  signatureLength?: number
+  hash: string
+  chunks?: Uint32Array
+}
+
+type ReplySummary = readonly ReplyBlockSummary[]
+
+const REPLY_CHUNK_CHARS = 64
+const MAX_REPLY_CHUNKS = 512
+
+class ReplyTextDigest {
+  private readonly full = createHash('sha256')
+  private readonly chunks: number[] = []
+  private chunk?: Hash
+  private length = 0
+
+  append(text: string): void {
+    // Hash code units so splitting a surrogate pair across deltas or chunks
+    // does not change the digest, without buffering any plaintext.
+    this.full.update(text, 'utf16le')
+    let position = this.length
+    this.length += text.length
+    for (
+      let i = 0;
+      i < text.length && this.chunks.length < MAX_REPLY_CHUNKS;
+    ) {
+      this.chunk ??= createHash('sha256')
+      const count = Math.min(
+        REPLY_CHUNK_CHARS - (position % REPLY_CHUNK_CHARS),
+        text.length - i,
+      )
+      this.chunk.update(text.slice(i, i + count), 'utf16le')
+      i += count
+      position += count
+      if (position % REPLY_CHUNK_CHARS === 0) this.finishChunk()
+    }
+  }
+
+  private finishChunk(): void {
+    // The first eight hex digits of SHA-256 fit in one unsigned 32-bit word.
+    if (this.chunk) this.chunks.push(this.chunk.digest().readUInt32BE(0))
+    this.chunk = undefined
+  }
+
+  finish(): { length: number; digest: string; chunks: Uint32Array } {
+    this.finishChunk()
+    return {
+      length: this.length,
+      digest: this.full.digest('hex'),
+      chunks: Uint32Array.from(this.chunks),
+    }
+  }
+}
+
 interface ReplyBlockState {
   type: string
   signature?: Hash
@@ -154,6 +219,7 @@ interface ReplyBlockState {
   textHasContent: boolean
   text?: Hash
   committedText?: Hash
+  diagnosticText?: ReplyTextDigest
 }
 
 const MAX_REPLY_INPUT_CHARS = 1_048_576
@@ -174,6 +240,7 @@ class ReplyFingerprint {
   private readonly layout = new Map<number, Body>()
   private readonly textBlocks = new Map<number, string>()
   private readonly signatures = new Map<number, [string, string]>()
+  private readonly summary = new Map<number, ReplyBlockSummary>()
   private readonly text = createHash('sha256')
   private committedText = this.text.copy()
   private hasText = false
@@ -182,7 +249,10 @@ class ReplyFingerprint {
   private inputChars = 0
   private invalid = false
 
-  constructor(private readonly normalizeToolName: ReplyToolName) {}
+  constructor(
+    private readonly normalizeToolName: ReplyToolName,
+    private readonly summarize = false,
+  ) {}
 
   private appendText(value: string): void {
     const part = this.hasText ? value : value.trimStart()
@@ -196,6 +266,7 @@ class ReplyFingerprint {
   }
 
   private appendBlockText(state: ReplyBlockState, value: string): void {
+    state.diagnosticText?.append(value)
     state.text ??= createHash('sha256')
     state.committedText ??= state.text.copy()
     const part = state.textHasContent ? value : value.trimStart()
@@ -238,6 +309,8 @@ class ReplyFingerprint {
       signatureLength: 0,
       textHasContent: false,
     }
+    if (this.summarize && (block.type === 'text' || block.type === 'thinking'))
+      state.diagnosticText = new ReplyTextDigest()
     if (
       !['text', 'tool_use', 'thinking', 'redacted_thinking'].includes(
         block.type,
@@ -260,6 +333,8 @@ class ReplyFingerprint {
       state.input = block.input
     }
     if (block.type === 'thinking' || block.type === 'redacted_thinking') {
+      if (typeof block.thinking === 'string')
+        state.diagnosticText?.append(block.thinking)
       state.signature = createHash('sha256')
       const signature =
         block.type === 'redacted_thinking' ? block.data : block.signature
@@ -298,6 +373,12 @@ class ReplyFingerprint {
         state.signatureLength += delta.signature.length
       }
     }
+    if (
+      state.type === 'thinking' &&
+      delta.type === 'thinking_delta' &&
+      typeof delta.thinking === 'string'
+    )
+      state.diagnosticText?.append(delta.thinking)
     if (delta.type === 'input_json_delta') {
       if (state.type !== 'tool_use' || typeof delta.partial_json !== 'string')
         this.invalid = true
@@ -334,10 +415,26 @@ class ReplyFingerprint {
       this.activeText = undefined
       if (state.committedText)
         this.textBlocks.set(index, state.committedText.digest('hex'))
+      this.summarizeText(index, 'text', state.diagnosticText)
     }
     if (state.signature) {
       if (!state.signatureLength) this.invalid = true
-      this.signatures.set(index, [state.type, state.signature.digest('hex')])
+      const signature = state.signature.digest('hex')
+      this.signatures.set(index, [state.type, signature])
+      if (state.type === 'thinking')
+        this.summarizeText(
+          index,
+          'thinking',
+          state.diagnosticText,
+          signature,
+          state.signatureLength,
+        )
+      else if (this.summarize)
+        this.summary.set(index, {
+          type: 'redacted_thinking',
+          length: state.signatureLength,
+          hash: hash(['redacted_thinking', signature]).slice(0, 12),
+        })
     }
     if (state.type === 'tool_use') {
       this.inputChars -= state.inputJson?.length ?? 0
@@ -346,16 +443,57 @@ class ReplyFingerprint {
           ? JSON.parse(state.inputJson)
           : state.input
         if (!state.id || !state.name || input === undefined) this.invalid = true
-        else
-          this.tools.set(index, [
+        else {
+          const serialized = JSON.stringify(canonicalValue(input))
+          const tool: [string, string, string] = [
             state.id,
             state.name,
-            hash(canonicalValue(input)),
-          ])
+            createHash('sha256').update(serialized).digest('hex'),
+          ]
+          this.tools.set(index, tool)
+          if (this.summarize)
+            this.summary.set(index, {
+              type: 'tool_use',
+              length: serialized.length,
+              hash: hash(['tool_use', ...tool]).slice(0, 12),
+            })
+        }
       } catch {
         this.invalid = true
       }
     }
+  }
+
+  // The block digest uses a fixed field order and hashes of streamed fields,
+  // so canonicalizing the block does not require assembling the full text.
+  private summarizeText(
+    index: number,
+    type: 'text' | 'thinking',
+    text: ReplyTextDigest | undefined,
+    signature?: string,
+    signatureLength?: number,
+  ): void {
+    if (!text) return
+    const { digest, length, chunks } = text.finish()
+    this.summary.set(index, {
+      type,
+      length,
+      ...(signatureLength === undefined ? {} : { signatureLength }),
+      hash: hash([
+        type,
+        digest,
+        ...(signature === undefined ? [] : [signature]),
+      ]).slice(0, 12),
+      chunks,
+    })
+  }
+
+  takeSummary(): ReplySummary {
+    const summary = [...this.summary]
+      .sort(([a], [b]) => a - b)
+      .map(([, block]) => block)
+    this.summary.clear()
+    return summary
   }
 
   digest(): string | undefined {
@@ -380,22 +518,89 @@ class ReplyFingerprint {
   }
 }
 
-function assistantReplyFingerprint(
+function assistantReply(
   message: unknown,
   normalizeToolName: ReplyToolName,
-): string | undefined {
+  summarize = false,
+): ReplyFingerprint | undefined {
   if (!isBody(message) || message.role !== 'assistant') return undefined
   const content =
     typeof message.content === 'string'
       ? [{ type: 'text', text: message.content }]
       : message.content
   if (!Array.isArray(content)) return undefined
-  const reply = new ReplyFingerprint(normalizeToolName)
+  const reply = new ReplyFingerprint(normalizeToolName, summarize)
   for (const [index, block] of content.entries()) {
     reply.start(index, block)
     reply.stop(index)
   }
-  return reply.digest()
+  return reply
+}
+
+function differingChunk(
+  recorded?: ReplyBlockSummary,
+  received?: ReplyBlockSummary,
+): [number, number] | null {
+  if (!recorded?.chunks || !received?.chunks || recorded.type !== received.type)
+    return null
+  const left = recorded.chunks
+  const right = received.chunks
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    if (left[i] !== right[i]) {
+      const start = i * REPLY_CHUNK_CHARS
+      return [start, start + REPLY_CHUNK_CHARS]
+    }
+  }
+  return null
+}
+
+function logReplyDiff(
+  recorded: ReplySummary | undefined,
+  received: ReplySummary,
+): void {
+  let index = 0
+  if (recorded) {
+    const shared = Math.min(recorded.length, received.length)
+    while (index < shared && recorded[index]?.hash === received[index]?.hash)
+      index++
+  }
+  let left = recorded?.[index]
+  let right = recorded ? received[index] : undefined
+  if (recorded && left && right) {
+    // A shifted but matching suffix identifies an omitted or inserted block,
+    // rather than a change to the block that now occupies the same position.
+    const extra = recorded.length - received.length
+    if (
+      extra > 0 &&
+      received
+        .slice(index)
+        .every((block, i) => block.hash === recorded[index + i + extra]?.hash)
+    )
+      right = undefined
+    if (
+      extra < 0 &&
+      recorded
+        .slice(index)
+        .every((block, i) => block.hash === received[index + i - extra]?.hash)
+    )
+      left = undefined
+  }
+  logger.debug('message-threads', 'message_thread_reply_diff', {
+    event: 'message_thread_reply_diff',
+    recorded_block_count: recorded?.length ?? null,
+    received_block_count: received.length,
+    block_index: left || right ? index : null,
+    recorded_type: left?.type ?? null,
+    received_type: right?.type ?? null,
+    recorded_length: left?.length ?? null,
+    received_length: right?.length ?? null,
+    recorded_signature_length: left?.signatureLength ?? null,
+    received_signature_length: right?.signatureLength ?? null,
+    recorded_hash: left?.hash ?? null,
+    received_hash: right?.hash ?? null,
+    diff_chunk: differingChunk(left, right),
+    only_on: left && !right ? 'recorded' : right && !left ? 'received' : null,
+  })
 }
 
 // Cache placement is transport-local and may move as the history grows.
@@ -657,10 +862,10 @@ function continuationBlocker(
       .some((message) => message?.role === 'assistant')
   )
     return 'extra_assistant'
-  const reply = assistantReplyFingerprint(
+  const reply = assistantReply(
     messages[anchor.messages.length],
     replyToolNameResolver(input),
-  )
+  )?.digest()
   if (!reply) return 'reply_invalid'
   if (reply !== anchor.replyFingerprint) return 'reply_changed'
 }
@@ -695,6 +900,7 @@ export interface MessageThreadCompletion {
   fallback?: boolean
   rewritten?: boolean
   replyFingerprint?: string
+  replySummary?: ReplySummary
   reply?: unknown
 }
 
@@ -1132,6 +1338,17 @@ export class MessageThreadTracker {
         input,
         now,
       )
+    if (reason === 'reply_changed' && anchor && shouldEmit('debug')) {
+      const messages = input.body.messages
+      if (Array.isArray(messages)) {
+        const reply = assistantReply(
+          messages[anchor.messages.length],
+          normalizeToolName,
+          true,
+        )
+        if (reply) logReplyDiff(anchor.replySummary, reply.takeSummary())
+      }
+    }
     const oldTail = this.fullTails.get(input.session)
     const tailResult: { body?: Body; reason: string } | undefined =
       decision.type === 'create'
@@ -1154,6 +1371,7 @@ export class MessageThreadTracker {
     const fail = this.failureFor(input.session, token)
     let accepted = false
     let body: Body | undefined
+    const previousFixedCacheLayout = anchor?.fixedCacheLayout
     const outgoingBody = (): Body => {
       if (continueBody) return continueBody
       if (body) return body
@@ -1201,9 +1419,11 @@ export class MessageThreadTracker {
           )
           return
         }
-        const replyFingerprint =
-          facts.replyFingerprint ??
-          assistantReplyFingerprint(facts.reply, normalizeToolName)
+        const reply =
+          facts.replyFingerprint == null
+            ? assistantReply(facts.reply, normalizeToolName, !input.stateless)
+            : undefined
+        const replyFingerprint = facts.replyFingerprint ?? reply?.digest()
         if (!replyFingerprint) {
           fail('invalid_reply')
           return
@@ -1250,11 +1470,12 @@ export class MessageThreadTracker {
             messageId: facts.messageId,
             completedAt,
             replyFingerprint,
+            replySummary: facts.replySummary ?? reply?.takeSummary(),
             ...(input.cacheSlot
               ? {
                   fixedCacheLayout:
                     decision.type === 'continue'
-                      ? anchor?.fixedCacheLayout
+                      ? previousFixedCacheLayout
                       : fixedCacheLayout(tailResult?.body ?? input.body),
                 }
               : {}),
@@ -1286,6 +1507,7 @@ export function observeMessageThreadResponse(
   const facts: MessageThreadCompletion = { stopped: false }
   const reply = new ReplyFingerprint(
     prepared.normalizeToolName ?? (() => undefined),
+    true,
   )
   let inspecting = true
   let streamStart = true
@@ -1341,23 +1563,31 @@ export function observeMessageThreadResponse(
           async pull(controller) {
             try {
               const chunk = await reader.read()
-              if (chunk.done) {
-                // An unterminated EOF tail is not a completed SSE event.
-                if (inspecting && framer.finish()) facts.rewritten = true
-                if (inspecting) {
-                  facts.replyFingerprint = reply.digest()
-                  prepared.complete(facts)
-                }
-                controller.close()
-                return
-              }
               if (inspecting) {
                 try {
-                  for (const frame of framer.push(chunk.value)) parse(frame)
+                  if (chunk.done) {
+                    const tail = finishSseFrame(framer, () => {
+                      facts.rewritten = true
+                    })
+                    if (tail) parse(tail)
+                  } else {
+                    for (const frame of framer.push(chunk.value)) parse(frame)
+                  }
                 } catch {
                   inspecting = false
                   prepared.fail('response_rewritten')
                 }
+              }
+              if (chunk.done) {
+                if (inspecting) {
+                  prepared.complete({
+                    ...facts,
+                    replyFingerprint: reply.digest(),
+                    replySummary: reply.takeSummary(),
+                  })
+                }
+                controller.close()
+                return
               }
               controller.enqueue(chunk.value)
             } catch (error) {

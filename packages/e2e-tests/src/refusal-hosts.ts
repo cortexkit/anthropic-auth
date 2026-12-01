@@ -6,7 +6,7 @@ import {
   packedHostNpmCache,
 } from '../../opencode/src/tests/support/packed-host-install'
 import { fixtureSource, toolChunkTimeoutMs } from './mock-refusal'
-import { spawnOpencode } from './opencode-runner'
+import { hostPlatformEnv, spawnOpencode } from './opencode-runner'
 import { fixturePolicy } from './refusal-fixture-policy'
 import { newerPrimaryControl } from './refusal-newer-primary'
 
@@ -30,12 +30,19 @@ export function requireHostEnv(env: Env, key: string) {
   return value
 }
 
-export function hostEnv(root: string) {
-  return isolatedPackedHostEnv(root, {
+export async function hostEnv(root: string) {
+  const env = await isolatedPackedHostEnv(root, {
     path: process.env.PATH ?? '/usr/bin:/bin',
     password: 'refusal-local-server-only',
     npmCache: packedHostNpmCache(repo),
   })
+  return {
+    ...env,
+    ...hostPlatformEnv(
+      requireHostEnv(env, 'HOME'),
+      requireHostEnv(env, 'TMPDIR'),
+    ),
+  }
 }
 
 export async function run(

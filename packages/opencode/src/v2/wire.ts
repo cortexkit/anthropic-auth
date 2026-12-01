@@ -54,32 +54,40 @@ export function createNativeWirePolicy(
   }
 
   return {
-    async install(ctx: Pick<Plugin.Context, 'session'>): Promise<Registration> {
+    async install(ctx: {
+      session: Pick<Plugin.Context['session'], 'hook'>
+    }): Promise<Registration> {
       const registrations: Registration[] = []
       try {
         registrations.push(
           await ctx.session.hook(
             'context',
             (draft) => {
-              const messages = draft.messages.map((message) => {
-                return {
+              const lastUser = draft.messages.findLast(
+                (message) => message.role === 'user',
+              )
+              if (lastUser) {
+                const message = {
                   info: {
-                    id: message.id,
+                    id: lastUser.id,
                     sessionID: draft.sessionID,
-                    role: message.role,
+                    role: lastUser.role,
                     agent: draft.agent,
                     model: {
                       providerID: draft.model.providerID,
                       modelID: draft.model.id,
                     },
                   },
-                  parts: message.content.map((part) => ({
+                  parts: lastUser.content.map((part) => ({
                     type: part.type,
                     ...(part.type === 'text' ? { text: part.text } : {}),
                   })),
                 }
-              })
-              billing.observeMessages(messages)
+                billing.observeMessages([message])
+              }
+              // Check the last user message that has an id for the lane-start
+              // text (the /claude command that warms the session's prompt
+              // cache). It need not be the user message observed for billing.
               const user = draft.messages.findLast(
                 (message) => message.role === 'user' && message.id,
               )

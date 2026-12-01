@@ -1198,67 +1198,89 @@ export function createSidebarSchedule(
     setTimeoutImpl = setTimeout,
     clearTimeoutImpl = clearTimeout as (handle: unknown) => void,
   } = options
-  const abort = new AbortController()
   // The timer waiting to run. Every schedule replaces it, so stopping always
   // clears the one that is actually queued.
   let timer: unknown
+  let readDeadline: unknown
   let running = false
-  let inFlight = false
+  let stopped = false
+  let inFlight: AbortController | undefined
+  let generation = 0
   let shown = ''
   let failures = 0
-  // `undefined` means the previous read was still running, which is not a
-  // failure: counting it as one would back off before the server answered.
-  const refresh = async (): Promise<boolean | undefined> => {
-    if (inFlight || abort.signal.aborted) return undefined
-    inFlight = true
+  const clearRead = () => {
+    generation++
+    if (readDeadline !== undefined) clearTimeoutImpl(readDeadline)
+    readDeadline = undefined
+    inFlight = undefined
+  }
+  const finishRead = (ok: boolean) => {
+    clearRead()
+    failures = ok ? 0 : failures + 1
+    schedule()
+  }
+  const refresh = async () => {
+    if (inFlight || !running) return
+    const abort = new AbortController()
+    inFlight = abort
+    const current = ++generation
+    const { pollMs, retryMaxMs } = pollRate()
+    readDeadline = setTimeoutImpl(
+      () => {
+        if (current !== generation) return
+        finishRead(false)
+        abort.abort()
+      },
+      Math.min(3 * pollMs, retryMaxMs),
+    )
     try {
       const next = await read(sessionId, abort.signal)
+      // Some transports can still answer after cancellation. Only the current
+      // read can replace the displayed state or change the retry delay.
+      if (current !== generation) return
       // Every answer is stamped by the server; redraw only when its content
       // changed. Countdowns and ages advance on the sidebar's own clock.
       const content = JSON.stringify({ ...next, lastUpdated: 0 })
-      if (!abort.signal.aborted && content !== shown) {
+      if (content !== shown) {
         shown = content
         onState(next)
       }
-      return true
+      if (current === generation) finishRead(true)
     } catch {
       // Keep the last state; an older server without `sidebar` keeps waiting.
-      return false
-    } finally {
-      inFlight = false
+      if (current === generation) finishRead(false)
     }
   }
   const schedule = () => {
     if (!running) return
+    if (timer !== undefined) clearTimeoutImpl(timer)
     const { pollMs, retryMaxMs } = pollRate()
     const wait = sidebarRetryDelay(pollMs, failures, retryMaxMs)
-    timer = setTimeoutImpl(async () => {
+    timer = setTimeoutImpl(() => {
       timer = undefined
       if (!running) return
-      const ok = await refresh()
-      if (!running) return
-      if (ok === true) failures = 0
-      else if (ok === false) failures += 1
       schedule()
+      void refresh()
     }, wait)
   }
   return {
     start() {
-      if (running || abort.signal.aborted) return
+      if (running || stopped) return
       running = true
       // The first read happens here rather than in the timer, so a caller that
       // starts before any draw still has an answer waiting for it. The loop
       // then continues on the retry timer below.
-      void refresh().then((ok) => {
-        if (running && ok === false) failures += 1
-      })
       schedule()
+      void refresh()
     },
     stop() {
       running = false
+      stopped = true
       if (timer !== undefined) clearTimeoutImpl(timer)
       timer = undefined
-      abort.abort()
+      const abort = inFlight
+      clearRead()
+      abort?.abort()
     },
   }
 }

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MockAnthropicServer } from '../src/mock-anthropic'
@@ -21,6 +21,7 @@ import {
   thinking,
   toolChunkTimeoutMs,
 } from '../src/mock-refusal'
+import { spawnOpencode } from '../src/opencode-runner'
 import { startOc2, startPi } from '../src/refusal-host-sessions'
 import {
   type Host,
@@ -75,6 +76,47 @@ const stops = {
   pi: { refusal: 'error', tool: 'toolUse', success: 'stop' },
 }
 
+async function expectNoWritesToParentHomes(start: () => Promise<void>) {
+  const root = await mkdtemp(join(tmpdir(), 'e2e-parent-homes-'))
+  const homes = {
+    XDG_STATE_HOME: join(root, 'state'),
+    XDG_DATA_HOME: join(root, 'data'),
+    XDG_CONFIG_HOME: join(root, 'config'),
+  }
+  const saved = Object.entries(homes).map(
+    ([key]) => [key, process.env[key]] as const,
+  )
+  try {
+    for (const directory of Object.values(homes)) await mkdir(directory)
+    Object.assign(process.env, homes)
+    await start()
+    const writes = await Promise.all(
+      Object.entries(homes).map(async ([key, directory]) => [
+        key,
+        (await readdir(directory, { recursive: true })).sort(),
+      ]),
+    )
+    expect(Object.fromEntries(writes)).toEqual({
+      XDG_STATE_HOME: [],
+      XDG_DATA_HOME: [],
+      XDG_CONFIG_HOME: [],
+    })
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+test('OpenCode 1 default startup leaves parent XDG homes untouched', async () => {
+  await expectNoWritesToParentHomes(async () => {
+    const host = await spawnOpencode({ anthropicBaseURL: 'http://127.0.0.1:9' })
+    await host.kill()
+  })
+}, 65_000)
+
 for (const host of Object.keys(launch) as Host[]) {
   describe.skipIf(process.platform !== 'linux')(`${host} joined reply`, () => {
     let root: string
@@ -88,6 +130,34 @@ for (const host of Object.keys(launch) as Host[]) {
     afterAll(async () => {
       if (root) await rm(root, { recursive: true, force: true })
     })
+
+    test('startup and prompt leave parent XDG homes untouched', async () => {
+      await expectNoWritesToParentHomes(async () => {
+        const directory = await mkdtemp(join(root, 'xdg-'))
+        const server = new MockAnthropicServer(new RefusalMock(() => ({})))
+        const { baseURL: origin, port } = await server.start()
+        let session: HostSession | undefined
+        try {
+          session = await launch[host]({
+            ...installed,
+            origin,
+            port,
+            fence,
+            directory,
+            env: offlineEnv(await hostEnv(directory)),
+            shortTimeout: false,
+            persistent: true,
+          })
+          await session.prompt(`${refusalMarker(1)} Reply in one short sentence.`)
+        } finally {
+          try {
+            await session?.close()
+          } finally {
+            await server.stop()
+          }
+        }
+      })
+    }, 90_000)
 
     for (const [point, name] of scenarios) {
       if ((point === 11 || point === 13) && host === 'pi') continue

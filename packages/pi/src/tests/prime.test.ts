@@ -50,7 +50,7 @@ let now: number
 let sends: Array<{ headers: Headers; text: string }>
 let polls: number
 let quotaResponse: () => Promise<Response>
-let messageResponse: () => Response
+let messageResponse: (signal: AbortSignal) => Response
 const intervals = new Set<ReturnType<typeof setInterval>>()
 const timeouts = new Map<
   ReturnType<typeof setTimeout>,
@@ -152,7 +152,7 @@ beforeEach(async () => {
           },
         )
       }
-      return messageResponse()
+      return messageResponse(request.signal)
     },
     { preconnect: originalFetch.preconnect },
   )
@@ -267,6 +267,47 @@ test('Pi Prime enabled with a due account fires once through the signed model tr
     (await native.view()).accounts.find((row) => row.id === 'main')?.prime,
   ).toMatchObject({ count: 1, inputTokens: 17, outputTokens: 1 })
   expect([...timeouts.values()].map((timer) => timer.ms)).toEqual([90_000])
+})
+
+test('Pi Prime aborts a stalled success body at the physical send deadline without resending', async () => {
+  const native = await fixture()
+  const manager = native.prime!.manager
+  const evidence = (await manager.options.getAccountEvidence('main'))!
+  const deadline = new AbortController()
+  const reachedBody = Promise.withResolvers<AbortSignal>()
+  let closeBody: (() => void) | undefined
+  messageResponse = (signal) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"usage":'))
+          const abort = () => controller.error(signal.reason)
+          signal.addEventListener('abort', abort, { once: true })
+          closeBody = () => {
+            signal.removeEventListener('abort', abort)
+            if (!signal.aborted) controller.close()
+          }
+        },
+        pull() {
+          reachedBody.resolve(signal)
+        },
+      }),
+    )
+  const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
+  const outcome = manager.options.sendPrime('main', evidence)
+  try {
+    const signal = await reachedBody.promise
+    expect(timeout).toHaveBeenCalledWith(30_000)
+    expect(signal.aborted).toBe(false)
+    deadline.abort(new DOMException('Deadline', 'TimeoutError'))
+    expect(signal.aborted).toBe(true)
+    expect(await outcome).toMatchObject({ ok: false, dispatched: true })
+    expect(sends).toHaveLength(1)
+  } finally {
+    timeout.mockRestore()
+    closeBody?.()
+    await outcome
+  }
 })
 
 for (const changed of [false, true]) {

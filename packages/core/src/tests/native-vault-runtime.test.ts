@@ -25,6 +25,7 @@ import {
 } from '../native-custody.ts'
 import { nativeQuotaCodec } from '../native-quota-codec.ts'
 import { readNativeRuntime, updateNativeRuntime } from '../native-runtime.ts'
+import { readNativeAccountsForRequest } from '../native-vault-admission.ts'
 import { disconnectNativeVaultForHost } from '../native-vault-connection.ts'
 import { nativeVaultPaths } from '../native-vault-paths.ts'
 import {
@@ -197,6 +198,246 @@ async function fixture(outageWait = false) {
     },
   }
 }
+
+test('cold vault admission shares foreground discovery cooldown across requests', async () => {
+  const f = await fixture()
+  let lists = 0
+  const runtime = createNativeAccountRuntime({
+    paths: f.paths,
+    host: 'opencode',
+    vault: {
+      env: f.env,
+      connect: async () => ({
+        ...f.client,
+        listScoped: async () => {
+          lists++
+          throw new Error('synthetic listing failure')
+        },
+      }),
+    },
+  })
+  deferCleanup(() => runtime.close())
+  const admit = () =>
+    readNativeAccountsForRequest(runtime).catch((error) => error)
+  const first = await Promise.all([admit(), admit()])
+  for (const result of [...first, await admit()])
+    expect(result).toMatchObject({
+      name: 'NativeVaultNoAccountError',
+    })
+  // Each admission waits at most two seconds. The cooldown (250 ms doubling)
+  // lets four attempts into the first admissions' two seconds (0, 250, 750,
+  // 1750 ms), and only one more before the third admission's two seconds end.
+  expect(lists).toBeGreaterThan(1)
+  expect(lists).toBeLessThanOrEqual(5)
+}, 8000)
+
+test('successful vault discovery resets foreground cooldown to 250 ms', async () => {
+  const f = await fixture()
+  let failing = true
+  let lists = 0
+  const list = f.client.listScoped
+  f.client.listScoped = async (...args) => {
+    lists++
+    if (failing) throw new Error('synthetic listing failure')
+    return list(...args)
+  }
+  const fail = async () => {
+    await expect(f.runtime.refresh(undefined, 'ready')).rejects.toThrow()
+  }
+
+  await fail()
+  f.clock(now + 250)
+  await fail()
+  failing = false
+  f.clock(now + 750)
+  expect((await f.runtime.refresh())?.view).toBeDefined()
+
+  failing = true
+  await fail()
+  expect(lists).toBe(4)
+  f.clock(now + 999)
+  expect((await f.runtime.refresh(undefined, 'ready'))?.view).toBeDefined()
+  expect(lists).toBe(4)
+  f.clock(now + 1000)
+  await fail()
+  expect(lists).toBe(5)
+})
+
+test('cold vault admission takes a published roster during cooldown without coupling cancellation', async () => {
+  const f = await fixture()
+  let failing = true
+  let lists = 0
+  const list = f.client.listScoped
+  f.client.listScoped = async (...args) => {
+    lists++
+    if (failing) throw new Error('synthetic listing failure')
+    return list(...args)
+  }
+  const runtime = createNativeAccountRuntime({
+    paths: f.paths,
+    host: 'opencode',
+    vault: f.options,
+  })
+  deferCleanup(() => runtime.close())
+  await expect(runtime.vault.refresh(undefined, 'ready')).rejects.toThrow()
+
+  const refresh = runtime.vault.refresh
+  const waiting = gate()
+  let waits = 0
+  runtime.vault.refresh = (signal, admission) => {
+    if (admission === 'cold' && ++waits === 2) waiting.open()
+    return refresh(signal, admission)
+  }
+  const caller = new AbortController()
+  const stopped = new Error('caller cancelled')
+  const abandoned = readNativeAccountsForRequest(runtime, caller.signal).catch(
+    (error) => error,
+  )
+  const admission = readNativeAccountsForRequest(runtime)
+  trackDetached(admission.catch(() => {}))
+  await waiting.wait
+  caller.abort(stopped)
+  expect(await abandoned).toBe(stopped)
+
+  failing = false
+  // The fixture's separate runtime can publish while this runtime cools down.
+  expect((await f.runtime.refresh())?.view).toBeDefined()
+  expect((await admission).accounts).toContainEqual(
+    expect.objectContaining({ source: 'vault', state: 'active' }),
+  )
+  expect(lists).toBe(2)
+})
+
+test('vault authorization does not restart failed discovery during admission cooldown', async () => {
+  const f = await fixture()
+  let lists = 0
+  f.client.listScoped = async () => {
+    lists++
+    throw new Error('synthetic listing failure')
+  }
+  await expect(f.runtime.refresh(undefined, 'ready')).rejects.toThrow()
+
+  const results = []
+  for (let i = 0; i < 3; i++) {
+    const signal = AbortSignal.timeout(150)
+    const result = await f.runtime.authorize('main', signal).catch((e) => e)
+    results.push({ result, signal })
+  }
+  expect(lists).toBe(1)
+  for (const { result, signal } of results) expect(result).toBe(signal.reason)
+})
+
+test('vault polling does not restart failed discovery during a five-second admission cooldown', async () => {
+  const f = await fixture()
+  let lists = 0
+  const list = f.client.listScoped
+  f.client.listScoped = async (...args) => {
+    if (++lists <= 6) throw new Error('synthetic listing failure')
+    return list(...args)
+  }
+  for (const elapsed of [0, 250, 750, 1750, 3750, 7750]) {
+    f.clock(now + elapsed)
+    await expect(f.runtime.refresh(undefined, 'ready')).rejects.toThrow()
+  }
+
+  let tick: (() => void) | undefined
+  const refreshed = gate()
+  f.clock(now + 12_000)
+  const watch = f.runtime.watch({
+    intervalMs: 60_000,
+    setInterval: ((fn: () => void, ms: number) => {
+      tick = fn
+      return setInterval(fn, ms)
+    }) as typeof setInterval,
+    onRefresh: refreshed.open,
+  })
+  deferCleanup(() => watch.close())
+  await watch.ready
+  expect(lists).toBe(6)
+
+  f.clock(now + 12_750)
+  if (!tick) throw new Error('Missing vault poll interval')
+  tick()
+  await refreshed.wait
+  expect(lists).toBe(7)
+  expect((await f.runtime.read())?.view).toBeDefined()
+})
+
+test('vault authorization fallback joins discovery through primary pin publication', async () => {
+  const f = await fixture()
+  f.rows([{ ...listed, accountId: uuid2 }])
+  const listing = gate()
+  const releaseList = gate()
+  const list = f.client.listScoped
+  f.client.listScoped = async (...args) => {
+    listing.open()
+    await releaseList.wait
+    return list(...args)
+  }
+  const pinWriting = gate()
+  const releasePin = gate()
+  const originalRename = filesystem.rename
+  const rename = spyOn(filesystem, 'rename').mockImplementation(
+    async (from, to) => {
+      if (to === f.vaultPaths.config) {
+        pinWriting.open()
+        await releasePin.wait
+      }
+      return originalRename(from, to)
+    },
+  )
+  deferCleanup(() => rename.mockRestore())
+
+  const discovery = f.runtime.refresh()
+  trackDetached(discovery)
+  await listing.wait
+  const rosterMissing = gate()
+  const releaseRead = gate()
+  let reads = 0
+  const originalRead = readVaultRoster
+  const readRoster = spyOn(vaultRoster, 'readVaultRoster').mockImplementation(
+    async (path) => {
+      const roster = await originalRead(path)
+      // Let both callers observe the missing file, but keep them from entering
+      // the fallback until discovery has published the roster without its pin.
+      if (path === f.vaultPaths.roster && !roster && ++reads <= 2) {
+        if (reads === 2) rosterMissing.open()
+        await releaseRead.wait
+      }
+      return roster
+    },
+  )
+  deferCleanup(() => readRoster.mockRestore())
+
+  const caller = new AbortController()
+  const cancelled = f.runtime.authorize('main', caller.signal).catch((e) => e)
+  const authorized = f.runtime.authorize('main').catch((e) => e)
+  trackDetached(Promise.all([cancelled, authorized]))
+  await rosterMissing.wait
+  releaseList.open()
+  await pinWriting.wait
+  try {
+    expect((await readVaultRoster(f.vaultPaths.roster))?.rows[0]).toMatchObject(
+      {
+        accountIdentity: uuid2,
+      },
+    )
+    releaseRead.open()
+    const stop = new Error('caller cancelled before the pin was ready')
+    const timer = setTimeout(() => caller.abort(stop), 150)
+    try {
+      expect(await cancelled).toBe(stop)
+      expect(f.counts.gets).toBe(0)
+    } finally {
+      clearTimeout(timer)
+    }
+  } finally {
+    releasePin.open()
+  }
+  expect(await authorized).toMatchObject({ accountIdentity: uuid2 })
+  expect(f.counts.lists).toBe(1)
+  expect(f.counts.gets).toBe(1)
+})
 
 test('delayed vault fallback GET rejects a newly expired or revoked roster row before HTTP dispatch', async () => {
   for (const state of ['expired', 'revoked']) {
