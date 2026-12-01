@@ -2062,7 +2062,7 @@ test.each(['completed', 'cut', 'failed', 'transport', 'off'] as const)(
   },
 )
 
-test('a same-login OpenCode 2 retry that prepares again reports the new tracker decision', async () => {
+test('a same-login OpenCode 2 retry that prepares again still reports the failed send history change', async () => {
   const sessionID = 'ses_billing_reprepared_retry'
   const scope = scopeOf({ sessionID, modelID: FALLBACK_SOURCE })
   const reports: BillingAccessorRow[] = []
@@ -2126,7 +2126,9 @@ test('a same-login OpenCode 2 retry that prepares again reports the new tracker 
     await consume(failed, Response.json({ type: 'error' }, { status: 503 }))
 
     // The failed full send consumed the previous anchor, so a fresh prepare
-    // has no anchor even though the body is unchanged.
+    // has no anchor even though the body is unchanged. The tracker remembers
+    // why the failed send could not continue, so the retry still reports the
+    // history change instead of a first request.
     const retry = await prepare(messages, 'retry')
     expect(retry.attempt.accountId).toBe(failed.attempt.accountId)
     expect(await retry.final.clone().text()).toBe(body)
@@ -2135,7 +2137,7 @@ test('a same-login OpenCode 2 retry that prepares again reports the new tracker 
     expect(reports.map(({ status, cache }) => [status, cache?.chain])).toEqual([
       [200, { continued: false, reason: 'first' }],
       [503, { continued: false, reason: 'history_changed' }],
-      [200, { continued: false, reason: 'first' }],
+      [200, { continued: false, reason: 'history_changed' }],
     ])
   } finally {
     native.dispose()

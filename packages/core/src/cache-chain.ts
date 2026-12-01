@@ -51,11 +51,31 @@ function createChainReason(
   }
 }
 
-/** Describe the initial body; recovery sends supply their own chain. */
+/**
+ * A failed send whose reason says the history, request or account moved
+ * must keep saying so on its retry. Reasons that read as `first` or
+ * `not_chained` already describe a retry that finds no anchor.
+ */
+export function chainReasonOutlivesFailedSend(
+  reason: MessageThreadCreateReason,
+): boolean {
+  const chain = createChainReason(reason)
+  return chain !== 'first' && chain !== 'not_chained'
+}
+
+/**
+ * Describe the initial body; recovery sends supply their own chain.
+ * `chainReason`, when present, is the create reason measured against the
+ * last accepted request, which can differ from `createReason` after a failed
+ * send consumed the anchor.
+ */
 export function messageThreadCacheChain(prepared: {
   createReason: MessageThreadCreateReason | undefined
+  chainReason?: MessageThreadCreateReason | undefined
 }): CacheChain {
-  return prepared.createReason === undefined
-    ? { continued: true }
-    : { continued: false, reason: createChainReason(prepared.createReason) }
+  if (prepared.createReason === undefined) return { continued: true }
+  return {
+    continued: false,
+    reason: createChainReason(prepared.chainReason ?? prepared.createReason),
+  }
 }

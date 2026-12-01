@@ -1,5 +1,8 @@
 import { createHash, type Hash, randomUUID } from 'node:crypto'
-import type { CacheChain } from './cache-chain.ts'
+import {
+  type CacheChain,
+  chainReasonOutlivesFailedSend,
+} from './cache-chain.ts'
 import { signRequestBody } from './cch.ts'
 import {
   hasFallbackCreditInRequest,
@@ -1139,6 +1142,13 @@ export class MessageThreadTracker {
   readonly #tailStore?: MessageThreadTailStore
   // One hash-only full-render boundary per session, independent of continue age.
   private readonly fullTails = new Map<string, FullTailHistory>()
+  // Why the last consumed anchor could not continue, kept until a reply is
+  // accepted, so a retry after a failed send reports that reason rather than
+  // `no_anchor`. Memory only: a restart reports the retry as `no_anchor`.
+  private readonly failedSendReasons = new Map<
+    string,
+    MessageThreadCreateReason
+  >()
 
   constructor(
     private readonly capacity = MAX_SESSIONS,
@@ -1191,12 +1201,33 @@ export class MessageThreadTracker {
     }
   }
 
+  private rememberFailedSendReason(
+    session: string,
+    reason: MessageThreadCreateReason,
+  ): void {
+    this.failedSendReasons.delete(session)
+    this.failedSendReasons.set(session, reason)
+    while (this.failedSendReasons.size > this.capacity) {
+      const oldest = this.failedSendReasons.keys().next().value
+      if (oldest === undefined) break
+      this.failedSendReasons.delete(oldest)
+    }
+  }
+
   forget(
     session: string,
     disposition: MessageThreadDisposition = 'session_deleted',
   ): void {
     if (disposition === 'session_deleted' || disposition === 'evicted')
       this.fullTails.delete(session)
+    // Send failures and supersession keep the reason for the retry; only the
+    // end of the session discards it.
+    if (
+      disposition === 'session_deleted' ||
+      disposition === 'session_closed' ||
+      disposition === 'evicted'
+    )
+      this.failedSendReasons.delete(session)
     if (disposition === 'session_deleted')
       this.#tailStore?.changed(session, undefined, false)
     this.messageHashes -=
@@ -1264,6 +1295,8 @@ export class MessageThreadTracker {
   prepare(input: MessageThreadInput): {
     decision: MessageThreadDecision
     createReason: MessageThreadCreateReason | undefined
+    // The create reason against the last accepted request, for the cache chain.
+    chainReason: MessageThreadCreateReason | undefined
     body: Body
     tailMarkerAdded: boolean
     normalizeToolName: ReplyToolName
@@ -1334,6 +1367,12 @@ export class MessageThreadTracker {
     }
     const createReason =
       decision.type === 'create' ? (reason ?? 'prefix_changed') : undefined
+    // A failed send may have consumed the anchor this request would have been
+    // compared with; report why that send could not continue instead.
+    const chainReason =
+      createReason === 'no_anchor'
+        ? (this.failedSendReasons.get(input.session) ?? createReason)
+        : createReason
     if (createReason)
       this.logCreate(input.session, createReason, anchor, input, now)
     if (reason === 'reply_changed' && anchor && shouldEmit('debug')) {
@@ -1364,6 +1403,8 @@ export class MessageThreadTracker {
       })
     const token = {}
     this.forget(input.session, 'superseded')
+    if (anchor && createReason && chainReasonOutlivesFailedSend(createReason))
+      this.rememberFailedSendReason(input.session, createReason)
     this.sessions.set(input.session, { token })
     this.prune()
     const fail = this.failureFor(input.session, token)
@@ -1384,6 +1425,7 @@ export class MessageThreadTracker {
     return {
       decision,
       createReason,
+      chainReason,
       tailMarkerAdded: Boolean(tailResult?.body),
       get body() {
         return outgoingBody()
@@ -1429,6 +1471,7 @@ export class MessageThreadTracker {
         }
         const completedAt = this.now()
         accepted = true
+        this.failedSendReasons.delete(input.session)
         const sentInput = { ...input, body: tailResult?.body ?? input.body }
         if (
           decision.type === 'continue' ||
@@ -1836,6 +1879,7 @@ export async function prepareMessageThreadRequest(
     : {
         decision: { type: 'create' },
         createReason: threading ? 'no_anchor' : 'stateless',
+        chainReason: threading ? 'no_anchor' : 'stateless',
         tailMarkerAdded: false,
         get body() {
           return threading
@@ -1900,6 +1944,7 @@ export async function prepareMessageThreadRequest(
   return {
     // The initial body's reason survives recovery; resends carry their own chain.
     createReason: prepared.createReason,
+    chainReason: prepared.chainReason,
     get bodyText() {
       return bodyText
     },

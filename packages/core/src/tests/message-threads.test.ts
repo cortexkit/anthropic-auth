@@ -3621,3 +3621,166 @@ test.each(['SSE error', 'aborted stream error'] as const)(
     }
   },
 )
+
+describe('cache chain after a failed full send', () => {
+  function send(tracker: MessageThreadTracker, request: MessageThreadInput) {
+    return prepareMessageThreadRequest(tracker, {
+      ...request,
+      bodyText: JSON.stringify(request.body),
+      headers: new Headers({ 'anthropic-beta': 'base' }),
+    })
+  }
+  // The bytes the same request sends from a tracker that never saw a failure.
+  async function unremembered(request: MessageThreadInput) {
+    return (await send(new MessageThreadTracker(), request)).bodyText
+  }
+  function acceptedReply(id: string) {
+    return sse([
+      {
+        type: 'message_start',
+        message: { id, content: [{ type: 'text', text: 'answer' }] },
+      },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
+      { type: 'message_stop' },
+    ])
+  }
+  function editedHistory(request: MessageThreadInput): MessageThreadInput {
+    const edited = advance(request)
+    ;(edited.body.messages as unknown[])[1] = {
+      role: 'assistant',
+      content: 'edited reply',
+    }
+    return edited
+  }
+
+  test('a retry reports the failed send account change until a reply is accepted', async () => {
+    const tracker = new MessageThreadTracker()
+    const original = anchor(tracker, { ...input(), account: 'chain-retry' })
+    const changed = { ...advance(original), credential: 'replacement-row' }
+    const failed = await send(tracker, changed)
+    expect(failed.createReason).toBe('identity_changed')
+    expect(messageThreadCacheChain(failed)).toEqual({
+      continued: false,
+      reason: 'account_changed',
+    })
+    failed.fail('stream_error')
+
+    const retry = await send(tracker, changed)
+    expect(retry.createReason).toBe('no_anchor')
+    expect(messageThreadCacheChain(retry)).toEqual({
+      continued: false,
+      reason: 'account_changed',
+    })
+    expect(retry.bodyText).toBe(failed.bodyText)
+    expect(retry.bodyText).toBe(await unremembered(changed))
+    await retry.observe(acceptedReply('msg_retry')).text()
+
+    // The accepted reply becomes the anchor and clears the remembered reason,
+    // so a later send that again finds no anchor is reported as first.
+    const following = advance(changed)
+    const continued = await send(tracker, following)
+    expect(messageThreadCacheChain(continued)).toEqual({ continued: true })
+    continued.fail('stream_error')
+    const later = await send(tracker, following)
+    expect(later.createReason).toBe('no_anchor')
+    expect(messageThreadCacheChain(later)).toEqual({
+      continued: false,
+      reason: 'first',
+    })
+    expect(later.bodyText).toBe(await unremembered(following))
+  })
+
+  test('a remembered reason stays with its own session', async () => {
+    const tracker = new MessageThreadTracker()
+    const original = anchor(tracker, { ...input(), account: 'chain-sessions' })
+    const edited = editedHistory(original)
+    const failed = await send(tracker, edited)
+    expect(messageThreadCacheChain(failed)).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+    failed.fail('stream_error')
+
+    const other = { ...edited, session: 'other-session' }
+    const elsewhere = await send(tracker, other)
+    expect(messageThreadCacheChain(elsewhere)).toEqual({
+      continued: false,
+      reason: 'first',
+    })
+    expect(elsewhere.bodyText).toBe(await unremembered(other))
+    const retry = await send(tracker, edited)
+    expect(messageThreadCacheChain(retry)).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+    expect(retry.bodyText).toBe(failed.bodyText)
+    expect(retry.bodyText).toBe(await unremembered(edited))
+  })
+
+  test('a failed stateless send remembers nothing while a threaded one does', () => {
+    const tracker = new MessageThreadTracker()
+    const sessions = { threaded: 'threaded', stateless: 'stateless' }
+    for (const session of Object.values(sessions)) {
+      const original = anchor(tracker, { ...input(), session })
+      const failed = tracker.prepare({
+        ...editedHistory(original),
+        stateless: session === sessions.stateless,
+      })
+      expect(messageThreadCacheChain(failed)).toEqual({
+        continued: false,
+        reason:
+          session === sessions.stateless ? 'not_chained' : 'history_changed',
+      })
+      failed.fail('stream_error')
+    }
+    for (const session of Object.values(sessions)) {
+      const request = editedHistory({ ...input(), session })
+      const retry = tracker.prepare(request)
+      expect(retry.createReason).toBe('no_anchor')
+      expect(messageThreadCacheChain(retry)).toEqual({
+        continued: false,
+        reason: session === sessions.stateless ? 'first' : 'history_changed',
+      })
+      expect(JSON.stringify(retry.body)).toBe(
+        JSON.stringify(new MessageThreadTracker().prepare(request).body),
+      )
+    }
+  })
+
+  test.each<MessageThreadDisposition>(['session_deleted', 'session_closed'])(
+    'forgetting a session as %s drops its remembered reason',
+    (disposition) => {
+      const tracker = new MessageThreadTracker()
+      const edited = editedHistory(anchor(tracker))
+      tracker.prepare(edited).fail('stream_error')
+      tracker.forget(edited.session, disposition)
+      expect(messageThreadCacheChain(tracker.prepare(edited))).toEqual({
+        continued: false,
+        reason: 'first',
+      })
+    },
+  )
+
+  test('remembered reasons stay within the session bound', () => {
+    const tracker = new MessageThreadTracker(2)
+    const sessions = ['first-session', 'second-session', 'third-session']
+    for (const session of sessions) {
+      const edited = editedHistory(anchor(tracker, { ...input(), session }))
+      tracker.prepare(edited).fail('stream_error')
+    }
+    expect(
+      (tracker as unknown as { failedSendReasons: Map<string, unknown> })
+        .failedSendReasons.size,
+    ).toBe(2)
+    const chains = sessions.map((session) =>
+      messageThreadCacheChain(
+        tracker.prepare(editedHistory({ ...input(), session })),
+      ),
+    )
+    expect(chains).toEqual([
+      { continued: false, reason: 'first' },
+      { continued: false, reason: 'history_changed' },
+      { continued: false, reason: 'history_changed' },
+    ])
+  })
+})
