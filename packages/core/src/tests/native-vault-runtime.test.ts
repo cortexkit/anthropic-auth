@@ -2511,9 +2511,13 @@ test('closing the runtime stops the outage probe and leaves no pending timer', a
   const before = timers.length
   expect((await runtime.authorize('main')).fromKeptReceipt).toBe(true)
 
-  // Outage mode scheduled exactly one probe, two seconds out, unref'd so it
-  // never keeps the process alive on its own.
-  const probes = timers.slice(before)
+  const outageTimers = timers.slice(before)
+  const cutoffs = outageTimers.filter((timer) => timer.ms === 10_000)
+  expect(cutoffs).toHaveLength(1)
+  expect(cutoffs[0]?.cleared).toBe(true)
+  // Only the idle probe is still pending. It is unref'd so it never keeps
+  // the process alive on its own.
+  const probes = outageTimers.filter((timer) => timer.ms !== 10_000)
   expect(probes).toHaveLength(1)
   expect(probes[0]?.ms).toBe(2_000)
   expect(probes[0]?.handle.hasRef()).toBe(false)

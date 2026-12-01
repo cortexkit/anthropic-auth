@@ -2770,6 +2770,12 @@ async function retryHost(
     await run('model.request', { ...hostScope(input), headers })
     return headers
   }
+  const emit = (event: HostEvent) => {
+    for (const listener of listeners) {
+      listener.events.push(event)
+      listener.changed.resolve()
+    }
+  }
   return {
     installation,
     modelHeaders,
@@ -2786,7 +2792,7 @@ async function retryHost(
       })
     },
     idle() {
-      const idle: HostEvent = {
+      emit({
         id: 'evt_native_idle' as HostEvent['id'],
         created: Date.now(),
         type: 'session.status',
@@ -2794,11 +2800,19 @@ async function retryHost(
           sessionID: scope.sessionID as SessionHooks['retry']['sessionID'],
           status: { type: 'idle' },
         },
-      }
-      for (const listener of listeners) {
-        listener.events.push(idle)
-        listener.changed.resolve()
-      }
+      })
+    },
+    interruptRun() {
+      emit({
+        id: 'evt_native_interrupted' as HostEvent['id'],
+        created: Date.now(),
+        type: 'session.execution.interrupted',
+        durable: { aggregateID: scope.sessionID, seq: 1, version: 1 },
+        data: {
+          sessionID: scope.sessionID as SessionHooks['retry']['sessionID'],
+          reason: 'user',
+        },
+      })
     },
     async send(
       input = scope,
@@ -3753,7 +3767,7 @@ describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
       decision: held,
     })
     expect((await fail(otherScope)).decision).toEqual({ retry: true, delay: 0 })
-    host.idle()
+    host.interruptRun()
     await new Promise((resolve) => setImmediate(resolve))
     expect((await fail()).decision).toEqual(held)
   })
@@ -3885,15 +3899,28 @@ describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
       const first = await host.send()
       await host.response(first, 401)
       expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
+      if (unused === 'shutdown') {
+        const gets = fixture.gets.length
+        expect(retry).toHaveBeenCalledTimes(1)
+        const closing = native.close()
+        await host.installation.dispose()
+        await closing
+        expect(drop).toHaveBeenCalledTimes(0)
+        expect(dropChoice).toHaveBeenCalledTimes(0)
+        await expect(native.authorizeAccount(scope, 'main')).rejects.toThrow(
+          'Native Anthropic source is closed',
+        )
+        expect(fixture.gets).toHaveLength(gets)
+        return
+      }
       const released = Promise.withResolvers<void>()
       drop.mockImplementation(async (input) => {
         await originalDrop?.(input)
         released.resolve()
       })
-      if (unused === 'host-declines') host.idle()
+      if (unused === 'host-declines') host.interruptRun()
       else if (unused === 'forgotten')
         host.installation.forgetSession(scope.sessionID)
-      else if (unused === 'shutdown') await host.installation.dispose()
       else
         await host.send({
           ...scope,
@@ -3905,12 +3932,10 @@ describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
       expect(drop).toHaveBeenCalledTimes(1)
       expect(drop.mock.calls[0]?.[0]).toEqual(retry.mock.calls[0]?.[0])
       expect(dropChoice).toHaveBeenCalledTimes(0)
-      if (unused !== 'shutdown') {
-        const next = await host.send()
-        expect(next.headers.get('authorization')).toBe(
-          `Bearer sk-ant-oat01-vault-${unused === 'model-change' || unused === 'agent-change' ? 10 : 9}`,
-        )
-      }
+      const next = await host.send()
+      expect(next.headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-vault-${unused === 'model-change' || unused === 'agent-change' ? 10 : 9}`,
+      )
       await host.installation.dispose()
       expect(drop).toHaveBeenCalledTimes(1)
     })

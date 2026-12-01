@@ -129,7 +129,7 @@ async function instance(
       response,
     }
     await run('http.response', answered)
-    return answered.response.text()
+    return answered.response
   }
   return { events, dispose, prepare, respond, run }
 }
@@ -184,10 +184,12 @@ test('dispose joins abandonment on A and a late response never reaches B', async
   release()
   await cleanup
   expect(disposed).toBe(true)
-  await expect(a.respond(request)).rejects.toThrow(
-    'Native custody refused: closed',
-  )
-  expect(a.events).toContain('rewriteResponse:A')
+  const late = await a.respond(request)
+  expect(late.status).toBe(503)
+  expect(late.headers.get('retry-after')).toBe('0')
+  expect(late.headers.get('content-type')).toBe('text/plain; charset=utf-8')
+  expect(await late.text()).toBe('The authentication installation has closed.')
+  expect(a.events).not.toContain('rewriteResponse:A')
   expect(a.events.filter((event) => event.startsWith('end:'))).toEqual([
     'end:A:abandoned',
   ])
@@ -200,7 +202,7 @@ test('forwarded provider errors are scrubbed by the successor redaction scope', 
   const b = await instance(key, 'B')
   await a.dispose()
   const request = await a.prepare()
-  const body = await a.respond(
+  const response = await a.respond(
     request,
     Response.json(
       {
@@ -210,7 +212,7 @@ test('forwarded provider errors are scrubbed by the successor redaction scope', 
       { status: 500 },
     ),
   )
-  expect(body).not.toContain('sk-ant-oat01-B')
+  expect(await response.text()).not.toContain('sk-ant-oat01-B')
   expect(b.events).toContain('rewriteResponse:B')
   expect(a.events).toEqual([])
 })

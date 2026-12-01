@@ -183,10 +183,12 @@ async function fixture(
             core.settingsDefinition,
             options,
           )
-          const get: typeof handle.get = (name, context) => {
-            settingsIO++
-            return handle.get(name, context)
-          }
+          const get = new Proxy(handle.get, {
+            apply(target, receiver, args) {
+              settingsIO++
+              return Reflect.apply(target, receiver, args)
+            },
+          })
           return {
             ...handle,
             get,

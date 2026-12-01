@@ -108,10 +108,12 @@ function settingsOptions(): PiSettingsOptions {
             settingsDefinition,
             options,
           )
-          const get: typeof handle.get = (name, context) => {
-            settingsReads++
-            return handle.get(name, context)
-          }
+          const get = new Proxy(handle.get, {
+            apply(target, receiver, args) {
+              settingsReads++
+              return Reflect.apply(target, receiver, args)
+            },
+          })
           return {
             ...handle,
             get,
