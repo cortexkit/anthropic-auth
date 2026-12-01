@@ -462,6 +462,7 @@ describe('OC2 shared routing relay', () => {
     modelID = scope.modelID,
     quotaFor,
     fallbackOn,
+    rounds,
   }: {
     mode?: 'sticky-balanced' | 'main-first'
     maxSameAccountWait?: 'max'
@@ -471,6 +472,7 @@ describe('OC2 shared routing relay', () => {
     modelID?: string
     quotaFor?: (id: string, now: number) => core.OAuthQuotaSnapshot | undefined
     fallbackOn?: number[]
+    rounds?: core.RefusalFallbackRoundEngine
   } = {}) {
     const now = Math.floor(Date.now() / 1000) * 1000
     setSystemTime(new Date(now))
@@ -543,7 +545,7 @@ describe('OC2 shared routing relay', () => {
     const classify = spyOn(native, 'limitFromResponse')
     const choose = spyOn(native, 'chooseAccount')
     const accountFor = spyOn(relay, 'accountFor')
-    const host = await retryHost(native)
+    const host = await retryHost(native, { rounds })
     const authorize = spyOn(native, 'authorizeAccount')
     const input = { ...scope, modelID }
     const asks: Record<string, unknown>[] = []
@@ -1333,6 +1335,152 @@ describe('OC2 shared routing relay', () => {
     )
   })
 
+  // A concurrent title request is the usual overlap inside one OpenCode
+  // session: it has its own kind and agent, so common-auth and the installer
+  // keep its retries apart from the primary request's.
+  const titleInput = (input: typeof scope) =>
+    ({ ...input, kind: 'title', agent: 'title' }) as unknown as typeof scope
+
+  async function heldRoutingRetry(
+    options: Parameters<typeof provedRetry>[0] = {},
+  ) {
+    const f = await provedRetry(options)
+    const delay = 2_000
+    await f.host.response(
+      f.first,
+      429,
+      f.input,
+      fiveHourRefusal(f.now + 3_600_000),
+    )
+    f.script({ ...defaultLogin, hold: { retry_after_ms: delay } })
+    expect(await f.retry()).toEqual({ retry: true, delay })
+    return { ...f, delay }
+  }
+
+  test('a reserved routing retry keeps its claim when a stale round plan is prepared again before sending', async () => {
+    const rounds = new core.RefusalFallbackRoundEngine()
+    const f = await heldRoutingRetry({ modelID: 'claude-opus-5', rounds })
+    const markSent = spyOn(rounds, 'markSent')
+    // The round plan changes while the held send is being prepared, so the
+    // adapter discards that preparation and prepares the same send again.
+    markSent.mockImplementationOnce(() => false)
+    const admit = spyOn(f.native, 'admitRequest')
+    f.advance(f.delay + 1)
+    const held = await f.host.send(f.input, undefined, { stream: true })
+    expect(held.headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+    )
+    expect(markSent).toHaveBeenCalledTimes(2)
+    expect(markSent.mock.results.map(({ value }) => value)).toEqual([
+      false,
+      true,
+    ])
+    expect(admit).toHaveBeenCalledTimes(2)
+    expect(
+      new Set(admit.mock.calls.map(([input]) => input.attemptId)).size,
+    ).toBe(1)
+  })
+
+  test('a reserved routing retry is admitted while a live fallback round serves another model', async () => {
+    const rounds = new core.RefusalFallbackRoundEngine()
+    const f = await heldRoutingRetry({ modelID: 'claude-opus-5', rounds })
+    const plan = rounds.plan.bind(rounds)
+    // Before planning the held send, start a client fallback round from the
+    // same request, as a refusal earlier in the turn would have. The held
+    // send then goes to the round's fallback model.
+    spyOn(rounds, 'plan').mockImplementationOnce((input) => {
+      const initial = plan(input).request
+      if (!initial) throw new Error('Expected a planned round request')
+      expect(rounds.markSent(initial)).toBe(true)
+      const lifecycle = rounds.lifecycle(initial, {
+        isFresh: () => true,
+        targetAllowed: () => true,
+      })
+      lifecycle?.onRefusal?.({ category: 'cyber', releasedTool: false })
+      lifecycle?.onRetryCompleted?.(
+        { stopReason: 'end_turn' },
+        { model: 'claude-opus-4-8', folded: false },
+      )
+      expect(rounds.hasRound(input.sessionId)).toBe(true)
+      return plan(input)
+    })
+    const admit = spyOn(f.native, 'admitRequest')
+
+    f.advance(f.delay + 1)
+    const held = await f.host.send(f.input, undefined, { stream: true })
+    expect(admit.mock.calls.map(([input]) => input.modelID)).toEqual([
+      'claude-opus-4-8',
+    ])
+    expect(held.headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+    )
+  })
+
+  test.each(['another agent', 'a new request'] as const)(
+    'a routing reservation stays with its retry when %s chooses in the same session',
+    async (sibling) => {
+      const f = await heldRoutingRetry()
+      f.script(workLogin)
+      if (sibling === 'another agent')
+        expect(
+          (await f.host.send(titleInput(f.input))).headers.get('authorization'),
+        ).toBe(`Bearer sk-ant-oat01-${workLogin.credential_id}`)
+      else await f.native.chooseAccount(f.input, 'new-request')
+      expect(f.asks).toHaveLength(3)
+
+      f.advance(f.delay + 1)
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+      )
+    },
+  )
+
+  test('another request with the same scope cannot spend a routing reservation', async () => {
+    const f = await heldRoutingRetry()
+    const peerScope = { ...f.input, hostRequestId: 'peer-request' }
+    const peer = await f.native.authorizeAccount(peerScope, 'main')
+    if (peer)
+      await Promise.resolve(
+        f.native.admitRequest?.({
+          ...context(peer.provenance, 'peer-attempt'),
+          ...peerScope,
+        }),
+      ).catch(() => {})
+
+    f.advance(f.delay + 1)
+    expect((await f.send()).headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+    )
+    expect(peer).toBeUndefined()
+  })
+
+  test.each(['another agent', 'a new request'] as const)(
+    'removed logins stay with the retry that removed them when %s starts in the same session',
+    async (sibling) => {
+      const f = await provedRetry({ fallbackOn: [503] })
+      await f.host.response(f.first, 503, f.input)
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      expectOffers(f.asks[1], [workLogin])
+      const work = await f.send()
+      expect(work.headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+
+      // The other request may use the login this retry removed.
+      f.script(defaultLogin)
+      if (sibling === 'another agent')
+        expect(
+          (await f.host.send(titleInput(f.input))).headers.get('authorization'),
+        ).toBe(`Bearer sk-ant-oat01-${defaultLogin.credential_id}`)
+      else await f.native.chooseAccount(f.input, 'new-request')
+      expectOffers(f.asks[2], [defaultLogin, workLogin])
+
+      // It must not give the removed login back to the retry either.
+      await f.host.response(work, 503, f.input)
+      expect(await f.retry(2)).toEqual({ retry: false })
+      expect(f.asks).toHaveLength(3)
+    },
+  )
   test('a short routing hold admits one send and a fresh 429 asks again before the provider reset', async () => {
     const f = await provedRetry()
     const delay = 2_000
@@ -4211,6 +4359,7 @@ async function retryHost(
   options: {
     wire?: ReturnType<typeof createNativeWirePolicy>
     fetch?: typeof fetch
+    rounds?: core.RefusalFallbackRoundEngine
   } = {},
 ) {
   const callbacks = new Map<string, Array<(input: unknown) => unknown>>()
@@ -4267,7 +4416,7 @@ async function retryHost(
   }
   const installation = await installNativeAnthropic(
     { session: { hook }, event },
-    { source: native, fetch: options.fetch },
+    { source: native, fetch: options.fetch, rounds: options.rounds },
     { credential: preparedAnthropicCredential },
   )
   cleanups.push(() => installation.dispose())
@@ -7464,7 +7613,7 @@ describe('OC2 source over actual native services', () => {
     expect(await native.authorizeAccount(scope, 'paid')).toBeUndefined()
   })
 
-  test('OpenCode 2 requires a poll after restarting with only persisted header exhaustion', async () => {
+  test('OpenCode 2 polls once by itself after restarting with only persisted header exhaustion', async () => {
     const fixture = await local()
     const now = Date.now()
     setSystemTime(new Date(now))
@@ -7505,21 +7654,34 @@ describe('OC2 source over actual native services', () => {
       ({ id }) => id === 'main',
     )
     expect(main?.quota?.five_hour?.remainingPercent).toBe(0)
-    const afterRestart = source(restarted, fixture.paths)
-    expect(await afterRestart.authorizeAccount(scope, 'paid')).toBeUndefined()
-
-    setSystemTime(new Date(now + 1000))
-    await restarted.fetchQuota(
-      'main',
-      Object.assign(
-        async () =>
-          Response.json({
+    let polls = 0
+    const afterRestart = createNativeAnthropicSource({
+      runtime: restarted,
+      paths: fixture.paths,
+      requestOptions: () => ({}),
+      fetch: Object.assign(
+        async () => {
+          polls++
+          return Response.json({
             five_hour: { utilization: 100 },
             seven_day: { utilization: 50 },
-          }),
+          })
+        },
         { preconnect: fetch.preconnect },
       ),
-    )
+    })
+    cleanups.push(() => afterRestart.close())
+    expect(await afterRestart.authorizeAccount(scope, 'paid')).toBeUndefined()
+
+    // The quota floor leaves main out without any 429 to prompt a poll, so
+    // only the chooser's own poll can confirm the saved zero.
+    await fixture.store.updateSettings((settings) => ({
+      ...settings,
+      quota: { enabled: true, minimumRemaining: { five_hour: 1 } },
+    }))
+    setSystemTime(new Date(now + 1000))
+    expect(await afterRestart.chooseAccount(scope)).toBe('paid')
+    expect(polls).toBe(1)
     expect((await afterRestart.authorizeAccount(scope, 'paid'))?.route).toBe(
       'api',
     )

@@ -281,6 +281,11 @@ export interface NativeAnthropicAttemptData<P> {
 type HookSignal = { readonly signal?: AbortSignal }
 
 export interface NativeAnthropicSendScope extends RequestScope, HookSignal {
+  /**
+   * The installer's id for the logical request: its first send and the host's
+   * retries of it share one id.
+   */
+  readonly hostRequestId?: string
   /** An extra send reuses the account's credential binding without waiting for quota. */
   readonly extraSend?: {
     readonly kind: 'refusal' | 'thread' | 'source-resend'
@@ -292,7 +297,6 @@ export interface NativeAnthropicAttemptContext<P>
   extends AccountRequest,
     NativeAnthropicSendScope {
   readonly attemptId: string
-  readonly hostRequestId?: string
   readonly transport: Transport | undefined
   readonly route: NativeAnthropicRoute
   readonly provenance: P
@@ -451,6 +455,12 @@ export interface NativeAnthropicSource<Q, P> {
   readonly admitRequest?: (
     input: NativeAnthropicAttemptContext<P>,
   ) => Promise<void> | void
+  /**
+   * Called once an admitted send is handed to the host and can no longer be
+   * prepared again. One-use admission granted for the send is spent here, not
+   * at `admitRequest`, which runs again if preparation has to start over.
+   */
+  readonly commitRequest?: (input: NativeAnthropicAttemptContext<P>) => void
   /** Memory-only check; dispatch still authorizes and admits against current policy. */
   readonly isRefusalFallbackCurrent?: (
     input: NativeAnthropicAttemptContext<P> & {
@@ -626,6 +636,10 @@ export interface NativeAnthropicAdapter<Q, P> {
       input: ChooseAccountInput,
       hostRequestId?: string,
     ) => Promise<ChooseAccountResult>
+    readonly accountHeaders: (
+      request: AccountRequest & HookSignal,
+      hostRequestId?: string,
+    ) => Promise<AccountHeadersResult<NativeAnthropicAttemptData<P>>>
     readonly dropChoice: (input: AccountRequest) => Promise<void> | void
   }
   /**
@@ -1376,6 +1390,7 @@ export function createNativeAnthropicAdapter<Q, P>(
 
   const accountHeaders = (
     request: AccountRequest & HookSignal,
+    hostRequestId?: string,
   ): Promise<AccountHeadersResult<Data>> =>
     tracked(request, async (ensureLive) => {
       const { accountId, ...scope } = request
@@ -1384,7 +1399,11 @@ export function createNativeAnthropicAdapter<Q, P>(
       try {
         auth = await raceWithSignal(signal, async () =>
           source.authorizeAccount(
-            { ...scope, ...(signal && { signal }) },
+            {
+              ...scope,
+              ...(signal && { signal }),
+              ...(hostRequestId !== undefined && { hostRequestId }),
+            },
             accountId,
           ),
         )
@@ -2382,6 +2401,9 @@ export function createNativeAnthropicAdapter<Q, P>(
           ensureLive,
         )
       }
+      // The plan is accepted and the request goes to the host next: nothing
+      // can prepare this send again, so its one-use admission is spent.
+      source.commitRequest?.(contextOf(attempt, data))
       const realTurn = currentCacheKeepRealTurn()
       if (roundPlan?.request) roundCacheSends.add(data)
       if (roundPlan?.request)

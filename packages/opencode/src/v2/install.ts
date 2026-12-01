@@ -106,6 +106,14 @@ export async function installNativeAnthropic<Q, P>(
         return { hostRetry: 'veto' }
       }
     },
+    // Credential lookup belongs to the same logical request as the choice, so
+    // the source applies that request's removed logins and routing hold.
+    accountHeaders: (request) =>
+      native.adapter.accountHeaders(
+        request,
+        requestFinisher.getStore()?.hostRequestId ??
+          retryWait.getStore()?.hostRequestId,
+      ),
     rewriteRequest(input) {
       const request = requestFinisher.getStore()
       if (request) {
