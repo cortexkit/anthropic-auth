@@ -658,7 +658,7 @@ async function startImportRace(firstAcquirer: 'winner' | 'loser') {
     f.starts.map((started) => [
       started.mode,
       !!started.service,
-      started.diagnostic?.importRaceLost === true,
+      started.diagnostic?.importRefused === true,
     ]),
   ).toEqual(
     firstAcquirer === 'winner'
@@ -809,6 +809,120 @@ test('OC2 import race shares the loser-first runtime and refuses file-held edits
   expect(await fs.readFile(f.target, 'utf8')).toBe(beforeFile)
 })
 
+async function dispatchDebugLogging(plugin: {
+  runtime: core.NativeAccountRuntime
+  source: sourceFactory.NativeSource
+}) {
+  const menu = createNativeMenuCapabilities({
+    runtime: plugin.runtime,
+    source: plugin.source,
+    start: async () => {},
+  })
+  try {
+    return await menu.dispatch(
+      { action: 'logging-level', values: { level: 'debug' } },
+      {},
+    )
+  } finally {
+    await menu.close()
+  }
+}
+
+test('OC2 does not lose a logging edit acknowledged before the import record', async () => {
+  const f = await fixture()
+  await f.store.updateSettings(() => ({
+    logging: { level: 'info' },
+    killswitch: { enabled: true },
+  }))
+  await put(f.target, { log_level: 'warn' })
+  const firstPlanned = Promise.withResolvers<void>()
+  const secondPlanned = Promise.withResolvers<void>()
+  const published = Promise.withResolvers<void>()
+  const allowRecord = Promise.withResolvers<void>()
+  let attempts = 0
+  const interceptor = await interceptImport(f, async (write) => {
+    if (++attempts === 1) {
+      firstPlanned.resolve()
+      await secondPlanned.promise
+      const result = await write()
+      published.resolve()
+      await allowRecord.promise
+      return result
+    }
+    secondPlanned.resolve()
+    await published.promise
+    return write()
+  })
+  const record = interceptor.paths.records.beside.imports.opencode
+  const winner = f.start()
+  const winnerFinishedEarly = winner.then(() => {
+    throw new Error('Winner finished before the import record gate opened')
+  })
+  let loser: ReturnType<typeof f.start> | undefined
+  const edit = await (async () => {
+    try {
+      await Promise.race([firstPlanned.promise, winnerFinishedEarly])
+      loser = f.start()
+      const plugin = await Promise.race([loser, winnerFinishedEarly])
+      expect(attempts).toBe(2)
+      expect(parse(await fs.readFile(f.target, 'utf8'))).toMatchObject({
+        killswitch_enabled: { opencode: true },
+      })
+      expect(await fs.exists(record)).toBe(false)
+      return await dispatchDebugLogging(plugin)
+    } finally {
+      secondPlanned.resolve()
+      published.resolve()
+      allowRecord.resolve()
+      await Promise.allSettled([winner, loser])
+    }
+  })()
+  expect(await fs.exists(record)).toBe(true)
+  await (await winner).dispose()
+  await (await loser)?.dispose()
+  await interceptor.dispose()
+
+  const fresh = await f.start()
+  expect(f.starts.at(-1)?.mode).toBe('user-file')
+  expect((await fresh.runtime.read()).policyStorage.logging?.level).toBe(
+    edit.ok ? 'debug' : 'warn',
+  )
+})
+
+test('OC2 does not lose a logging edit acknowledged after a non-stale import failure', async () => {
+  const f = await fixture()
+  await f.store.updateSettings(() => ({
+    logging: { level: 'info' },
+    killswitch: { enabled: true },
+  }))
+  await put(f.target, { log_level: 'warn' })
+  let attempts = 0
+  const interceptor = await interceptImport(f, async (write) => {
+    if (++attempts === 1) throw new Error('Settings writer unavailable')
+    return write()
+  })
+  const record = interceptor.paths.records.beside.imports.opencode
+  const loser = await f.start()
+  expect(attempts).toBe(1)
+  expect(await fs.exists(record)).toBe(false)
+  const winner = await f.start()
+  expect(attempts).toBe(2)
+  expect(await fs.exists(record)).toBe(true)
+  expect(loser.runtime.drainRoutingPublications).toBe(
+    winner.runtime.drainRoutingPublications,
+  )
+  const edit = await dispatchDebugLogging(loser)
+  await winner.dispose()
+  await loser.dispose()
+  await interceptor.dispose()
+
+  const fresh = await f.start()
+  expect(f.starts.at(-1)?.mode).toBe('user-file')
+  expect((await fresh.runtime.read()).policyStorage.logging?.level).toBe(
+    edit.ok ? 'debug' : 'warn',
+  )
+})
+
 test('OC2 loser-first runtime does not adopt the pre-import snapshot during deletion grace', async () => {
   const f = await fixture()
   await f.store.updateSettings(() => ({ killswitch: { enabled: true } }))
@@ -856,7 +970,7 @@ test('OC2 loser-first runtime does not adopt the pre-import snapshot during dele
     core.isKillswitchEnabled((await loser.runtime.read()).policyStorage),
   ).toBe(true)
   expect(f.starts[0]?.service).toBeUndefined()
-  expect(f.starts[0]?.diagnostic?.importRaceLost).toBe(true)
+  expect(f.starts[0]?.diagnostic?.importRefused).toBe(true)
 })
 
 test('OC2 import loser saves store-only edits after the import record appears', async () => {
@@ -864,6 +978,7 @@ test('OC2 import loser saves store-only edits after the import record appears', 
   await f.store.updateSettings(() => ({
     quota: { minimumRemaining: { five_hour: 10 } },
     nativeAccountOrder: ['old'],
+    killswitch: { enabled: false },
   }))
   await put(f.target, { log_level: 'warn' })
   const replacement = { quota_minimum_remaining_five_hour: 42 }
@@ -880,7 +995,7 @@ test('OC2 import loser saves store-only edits after the import record appears', 
   const enable = await loser.runtime.updateSettings((settings) => {
     settings.killswitch = { enabled: true }
   })
-  expect(enable.outcome).toBe('updated')
+  expect(enable).toMatchObject({ outcome: 'refused', reason: restartText })
   await writeSettingsImportRecord(interceptor.paths, 'opencode')
   const order = await loser.runtime.updateSettings((settings) => {
     settings.nativeAccountOrder = ['new']
@@ -888,11 +1003,11 @@ test('OC2 import loser saves store-only edits after the import record appears', 
   expect(order.outcome).toBe('updated')
   const mixed = await loser.runtime.updateSettings((settings) => {
     settings.nativeAccountOrder = ['discarded']
-    settings.killswitch = { enabled: false }
+    settings.killswitch = { enabled: true }
   })
   expect(mixed).toMatchObject({ outcome: 'refused', reason: restartText })
   expect(await f.store.readSettings()).toMatchObject({
-    settings: { nativeAccountOrder: ['new'], killswitch: { enabled: true } },
+    settings: { nativeAccountOrder: ['new'], killswitch: { enabled: false } },
   })
   expect(parse(await fs.readFile(f.target, 'utf8'))).toEqual(replacement)
 })
