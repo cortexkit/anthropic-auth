@@ -8,6 +8,7 @@ import {
   hasValidRequestBodySignature,
   logger,
   MESSAGE_THREADS_BETA,
+  type ProviderAccountUuid,
   RecoveryThinkingStore,
   SERVER_FALLBACK_SIGNATURE_PREFIX,
   SERVER_SIDE_FALLBACK_BETA,
@@ -483,110 +484,235 @@ describe('auth.loader', () => {
     )
   })
 
-  test('client retry 429 ends the host stream with the original refusal after two sends', async () => {
-    await useTempAccountFile(
-      createFallbackStorage({ accounts: [], quota: { enabled: false } }),
-    )
-    await setUserRefusalFallbackMode(testContext, 'client')
-    const credit = 'credit_only_for_this_retry_987'
-    const sends: Array<{ body: string; headers: Headers }> = []
-    const refusal = [
-      {
-        type: 'message_start',
-        message: {
-          id: 'msg_source',
-          model: 'claude-fable-5-2',
-          usage: { input_tokens: 12 },
+  test.each([
+    'first',
+    'stateless',
+    'auxiliary',
+    'auxiliary with cache',
+    'off',
+  ] as const)(
+    'client refusal retry bills each cache chain: %s',
+    async (scenario) => {
+      const stateless = scenario === 'stateless'
+      const auxiliary = scenario.startsWith('auxiliary')
+      const cachedExtra = scenario === 'auxiliary with cache'
+      await useTempAccountFile(
+        createFallbackStorage({
+          ...(stateless && {
+            main: {
+              type: 'opencode',
+              provider: 'anthropic',
+              profile: {
+                tier: 'default_claude_max_20x',
+                orgType: 'claude_max',
+                checkedAt: Date.now(),
+                providerAccountUuid:
+                  '9e28294f-fff0-4b08-88ad-a189812c7c40' as ProviderAccountUuid,
+              },
+            },
+          }),
+          accounts: [],
+          quota: { enabled: false },
+        }),
+      )
+      await setUserRefusalFallbackMode(testContext, 'client')
+      const credit = 'credit_only_for_this_retry_987'
+      const sends: Array<{ body: string; headers: Headers }> = []
+      const reports: Record<string, unknown>[] = []
+      const routingKey = Symbol.for('cortexkit.routing')
+      const globals = globalThis as Record<symbol, unknown>
+      const previousRouting = globals[routingKey]
+      globals[routingKey] = () => ({
+        report: (row: Record<string, unknown>) => {
+          if (row.kind === 'billing') reports.push(row)
         },
-      },
-      {
-        type: 'message_delta',
-        delta: {
-          stop_reason: 'refusal',
-          stop_details: {
-            type: 'refusal',
-            category: 'cyber',
-            fallback_credit_token: credit,
+      })
+      getBodyLifetime(testContext).deferCleanup(() => {
+        if (previousRouting === undefined) delete globals[routingKey]
+        else globals[routingKey] = previousRouting
+      })
+      const refusal = [
+        {
+          type: 'message_start',
+          message: {
+            id: 'msg_source',
+            model: 'claude-fable-5-2',
+            usage: { input_tokens: 12 },
           },
         },
-        usage: { output_tokens: 1 },
-      },
-      { type: 'message_stop' },
-    ]
-      .map(
-        (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
-      )
-      .join('')
-    globalThis.fetch = mock(
-      withNativeAdmission(
-        (input: string | URL | Request, init?: RequestInit) => {
-          const url = extractUrl(input)
-          if (url.includes('/api/oauth/usage'))
-            return Response.json({
-              five_hour: { utilization: 0 },
-              seven_day: { utilization: 0 },
-            })
-          if (!url.includes('/v1/messages')) return Response.json({})
-          const body = String(init?.body)
-          if (JSON.parse(body).max_tokens === 0) return Response.json({})
-          sends.push({ body, headers: new Headers(init?.headers) })
-          return sends.length === 1
-            ? new Response(refusal, {
-                headers: {
-                  'content-type': 'text/event-stream',
-                  'anthropic-ratelimit-unified-5h-utilization': '0',
-                  'anthropic-ratelimit-unified-7d-utilization': '0',
-                },
+        {
+          type: 'message_delta',
+          delta: {
+            stop_reason: 'refusal',
+            stop_details: {
+              type: 'refusal',
+              category: 'cyber',
+              fallback_credit_token: credit,
+            },
+          },
+          usage: { output_tokens: 1 },
+        },
+        { type: 'message_stop' },
+      ]
+        .map(
+          (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+        )
+        .join('')
+      globalThis.fetch = mock(
+        withNativeAdmission(
+          (input: string | URL | Request, init?: RequestInit) => {
+            const url = extractUrl(input)
+            if (url.includes('/api/oauth/usage'))
+              return Response.json({
+                five_hour: { utilization: 0 },
+                seven_day: { utilization: 0 },
               })
-            : Response.json(
+            if (!url.includes('/v1/messages')) return Response.json({})
+            const body = String(init?.body)
+            if (JSON.parse(body).max_tokens === 0) return Response.json({})
+            sends.push({ body, headers: new Headers(init?.headers) })
+            if (stateless && sends.length === 1)
+              return Response.json(
                 {
-                  type: 'error',
                   error: {
-                    type: 'rate_limit_error',
-                    message: `Rejected ${credit}`,
+                    type: 'invalid_request_error',
+                    details: { error_code: 'thread_unsupported_request' },
                   },
                 },
-                { status: 429 },
+                { status: 400 },
               )
-        },
-      ),
-    ) as unknown as typeof fetch
+            return sends.length === (stateless ? 2 : 1)
+              ? new Response(refusal, {
+                  headers: {
+                    'content-type': 'text/event-stream',
+                    'anthropic-ratelimit-unified-5h-utilization': '0',
+                    'anthropic-ratelimit-unified-7d-utilization': '0',
+                  },
+                })
+              : cachedExtra
+                ? refusalThinkingReply('claude-opus-4-8')
+                : Response.json(
+                    {
+                      type: 'error',
+                      error: {
+                        type: 'rate_limit_error',
+                        message: `Rejected ${credit}`,
+                      },
+                    },
+                    { status: 429 },
+                  )
+          },
+        ),
+      ) as unknown as typeof fetch
 
-    const plugin = await getPlugin()
-    const host = await plugin.auth.loader(
-      () => Promise.resolve({ type: 'oauth', ...syntheticMainHostAuth() }),
-      { models: {} },
-    )
-    const response: Response = await host.fetch(MESSAGES_URL, {
-      method: 'POST',
-      headers: { 'x-session-affinity': 'ses_client_retry_429' },
-      body: JSON.stringify({
-        model: 'claude-fable-5-2',
-        max_tokens: 128_000,
-        stream: true,
-        messages: [{ role: 'user', content: 'hello' }],
-      }),
-    })
-    expect(response.status).toBe(200)
-    const text = await response.text()
-    expect(text.match(/"stop_reason":"refusal"/g)).toHaveLength(1)
-    expect(text.match(/"type":"message_stop"/g)).toHaveLength(1)
-    expect(text).not.toContain('event: error')
-    expect(text).not.toContain(credit)
-    expect(sends).toHaveLength(2)
-    const [source, retry] = sends
-    expect(JSON.parse(source!.body)).not.toHaveProperty('fallback_credit_token')
-    expect(JSON.parse(retry!.body)).toMatchObject({
-      model: 'claude-opus-4-8',
-      fallback_credit_token: credit,
-    })
-    expect(await hasValidRequestBodySignature(retry!.body)).toBe(true)
-    const sourceHeaders = new Headers(source!.headers)
-    sourceHeaders.delete('authorization')
-    const retryHeaders = new Headers(retry!.headers)
-    retryHeaders.delete('authorization')
-    expect([...retryHeaders]).toEqual([...sourceHeaders])
-  })
+      const runtimeOverrides = { publishCacheChain: scenario !== 'off' }
+      const plugin = await getPlugin(undefined, undefined, {
+        now: () => Date.now(),
+        ...runtimeOverrides,
+      })
+      const host = await plugin.auth.loader(
+        () => Promise.resolve({ type: 'oauth', ...syntheticMainHostAuth() }),
+        { models: {} },
+      )
+      const response: Response = await host.fetch(MESSAGES_URL, {
+        method: 'POST',
+        headers: {
+          'x-session-affinity': `ses_client_retry_429_${scenario}`,
+          ...(auxiliary && {
+            'x-parent-session-id': 'ses_parent',
+          }),
+        },
+        body: JSON.stringify({
+          model: 'claude-fable-5-2',
+          max_tokens: 128_000,
+          stream: true,
+          messages: [
+            {
+              role: 'user',
+              content: cachedExtra
+                ? [
+                    {
+                      type: 'text',
+                      text: 'hello',
+                      cache_control: { type: 'ephemeral' },
+                    },
+                  ]
+                : 'hello',
+            },
+          ],
+        }),
+      })
+      expect(response.status).toBe(200)
+      const text = await response.text()
+      if (cachedExtra) expect(text).toContain(TARGET_SIGNATURE)
+      else expect(text.match(/"stop_reason":"refusal"/g)).toHaveLength(1)
+      expect(text.match(/"type":"message_stop"/g)).toHaveLength(1)
+      expect(text).not.toContain('event: error')
+      expect(text).not.toContain(credit)
+      expect(sends).toHaveLength(stateless ? 3 : 2)
+      const [source, retry] = sends.slice(-2)
+      expect(JSON.parse(source!.body)).not.toHaveProperty(
+        'fallback_credit_token',
+      )
+      expect(JSON.parse(retry!.body)).toMatchObject({
+        model: 'claude-opus-4-8',
+        fallback_credit_token: credit,
+      })
+      expect(await hasValidRequestBodySignature(retry!.body)).toBe(true)
+      const sourceHeaders = new Headers(source!.headers)
+      sourceHeaders.delete('authorization')
+      const retryHeaders = new Headers(retry!.headers)
+      retryHeaders.delete('authorization')
+      expect([...retryHeaders]).toEqual([...sourceHeaders])
+      await Bun.sleep(10)
+      const first = { continued: false, reason: 'first' }
+      const rejected = { continued: false, reason: 'rejected' }
+      const notChained = { continued: false, reason: 'not_chained' }
+      expect(sends.map(({ body }) => JSON.parse(body).thread?.type)).toEqual(
+        stateless
+          ? ['create', undefined, undefined]
+          : auxiliary
+            ? [undefined, undefined]
+            : ['create', 'create'],
+      )
+      expect(
+        reports.map(({ status, cache }) => [
+          status,
+          (cache as { chain?: unknown } | undefined)?.chain,
+        ]),
+      ).toEqual(
+        stateless
+          ? [
+              [400, first],
+              [200, rejected],
+              [429, rejected],
+            ]
+          : auxiliary
+            ? cachedExtra
+              ? [
+                  [200, notChained],
+                  [200, notChained],
+                ]
+              : [
+                  [200, undefined],
+                  [429, undefined],
+                ]
+            : scenario === 'off'
+              ? [
+                  [200, undefined],
+                  [429, undefined],
+                ]
+              : [
+                  [200, first],
+                  [429, first],
+                ],
+      )
+      for (const row of reports) {
+        expect(row).not.toHaveProperty('cacheChain')
+        expect(row).not.toHaveProperty('publishCacheChain')
+      }
+    },
+  )
 
   test('a newer primary makes the older refusal stand without a retry', async () => {
     await useTempAccountFile(createFallbackStorage({ accounts: [] }))

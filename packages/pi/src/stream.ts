@@ -16,6 +16,7 @@ import {
   buildPrimeRequestBody,
   CACHE_DIAGNOSTICS_SESSION_LIMIT,
   CACHE_KEEP_EXTENDED_TTL_BETA,
+  type CacheChain,
   CacheDiagnosticsBetaTracker,
   CacheDiagnosticsTracker,
   type CacheKeepManager,
@@ -87,6 +88,7 @@ import {
   type MessageThreadRequest,
   MessageThreadTracker,
   mergeAnthropicBetas,
+  messageThreadCacheChain,
   NativeAccountRefusal,
   type NativeAccountSnapshot,
   type NativeAccountView,
@@ -1272,6 +1274,7 @@ async function sendAnthropicRequestAttempt(
     fetch?: typeof fetch
     cacheKeep?: CacheKeepManager
     native?: PiNativeRuntime
+    publishCacheChain?: boolean
   } = {},
 ): Promise<Response> {
   // Relay callbacks may run outside the request's async context. Keep the
@@ -1532,6 +1535,7 @@ async function sendAnthropicRequestAttempt(
     sentModel = physicalModel,
     after?: () => Promise<void> | undefined,
     refusalBilling?: AnthropicBillingRequest['refusalBilling'],
+    cacheChain?: CacheChain,
   ): Promise<AnthropicBillingRequest | undefined> => {
     // Prime (the five-hour window starter) has no session transcript, and
     // Thalamus bills a fork's answer itself from the answer's usage, so
@@ -1557,6 +1561,8 @@ async function sendAnthropicRequestAttempt(
       model: sentModel,
       requestKind: options.requestOrigin === 'direct' ? 'generate' : 'primary',
       chargeBasis: options.apiAccount ? 'metered_api' : 'subscription_included',
+      cacheChain,
+      publishCacheChain: deps.publishCacheChain,
       ...(serverSideFallbackSent && {
         serverFallbackBilling: {
           hostRequestId: options.hostRequestId,
@@ -1766,6 +1772,7 @@ async function sendAnthropicRequestAttempt(
     relayConfig = null
   }
   let threadRequest: MessageThreadRequest | undefined
+  let cacheChain: CacheChain | undefined
   // A human prompt can replace the session's turn while a lane start is routing.
   const primaryRequest =
     !options.laneStart &&
@@ -2005,6 +2012,7 @@ async function sendAnthropicRequestAttempt(
       signal: init.signal ?? undefined,
     })
     options.onThreadPrepared?.(threadRequest.fail)
+    cacheChain = messageThreadCacheChain(threadRequest)
     wireBodyText = threadRequest.bodyText
     init.body = wireBodyText
   } else if (!options.apiAccount) {
@@ -2432,6 +2440,7 @@ async function sendAnthropicRequestAttempt(
         physicalModel,
         lifecycle && (() => lifecycle.cacheKeepTemplateSettled),
         roundBilling,
+        cacheChain,
       )
       const scope = createProviderErrorResponseScope(
         [secret, ...claudeGatewayHeaderValues(gateway)],
@@ -2705,6 +2714,7 @@ async function sendAnthropicRequestAttempt(
           lifecycle && (() => lifecycle.cacheKeepTemplateSettled),
           roundBilling ??
             (clientSource ? createRefusalBillingFacts(true) : undefined),
+          cacheChain,
         )
         let credit: string | undefined
         if (clientSource && billing) {
@@ -2805,11 +2815,15 @@ async function sendAnthropicRequestAttempt(
   if (relay401Attempt && response.status === 401)
     await endIfCancelled(response, init.signal)
   if (threadRequest) {
-    response = await threadRequest.recover(response, async (createBody) => {
-      wireBodyText = createBody
-      init.body = createBody
-      return sendRelayAttempt()
-    })
+    response = await threadRequest.recover(
+      response,
+      async (createBody, resendChain) => {
+        cacheChain = resendChain
+        wireBodyText = createBody
+        init.body = createBody
+        return sendRelayAttempt()
+      },
+    )
   }
   let terminalResend = false
   if (targetPlan && roundRequest && physicalRound && response.status === 400) {
@@ -2828,17 +2842,25 @@ async function sendAnthropicRequestAttempt(
     const resent = await roundEngine.handleTarget400(roundRequest, response, {
       sourceModel: requestedModel,
       origin: { ...payer, url, headers: resendHeaders },
+      billing: {
+        chargeBasis: 'subscription_included',
+        cacheChain,
+      },
       signal: init.signal ?? undefined,
       isCurrentPrimary: () => currentPrimary(payer),
       authorize: extra.authorize,
       send: extra.send,
-      onResendFailure: () => {
-        if (sourceBilling) reportAnthropicBillingFailure(sourceBilling)
+      onResendFailure: (_model, chain) => {
+        if (sourceBilling)
+          reportAnthropicBillingFailure({ ...sourceBilling, cacheChain: chain })
       },
-      observeResendResponse: (guarded, model) => {
+      observeResendResponse: (guarded, model, chain) => {
         const observed = extra.observe(guarded, model)
         return sourceBilling
-          ? observeAnthropicBillingResponse(sourceBilling, observed)
+          ? observeAnthropicBillingResponse(
+              { ...sourceBilling, cacheChain: chain },
+              observed,
+            )
           : observed
       },
     })

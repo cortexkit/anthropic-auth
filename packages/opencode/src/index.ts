@@ -23,6 +23,7 @@ import {
   buildFallbackQuotaSummaries,
   buildPrimeRequestBody,
   CACHE_KEEP_EXTENDED_TTL_BETA,
+  type CacheChain,
   CacheKeepManager,
   CacheKeepSessionRegistry,
   CacheKeepWarmRefusal,
@@ -151,6 +152,7 @@ import {
   markResetWaitResponse,
   mergeAnthropicBetas,
   mergeHeaderQuotaForPersistence,
+  messageThreadCacheChain,
   NativeAccountRefusal,
   type NativeAccountRuntime,
   type NativeAccountRuntimeOptions,
@@ -1239,6 +1241,7 @@ type PluginRuntimeOverrides = Partial<{
   /** How long /claude waits for a TUI to take its menu; see CLAUDE_MENU_TUI_PICKUP_MS. */
   tuiPickupTimeoutMs: number
   beforeSidebarAccountReload: () => void | Promise<void>
+  publishCacheChain: boolean
 }>
 
 function getConfiguredClaustrumConnectionFile(): string | undefined {
@@ -1839,6 +1842,7 @@ const anthropicAuthPlugin = async (
     payer: Pick<AnthropicBillingRequest, 'accountId' | 'credentialId'>,
     requestKind: AnthropicBillingRequest['requestKind'],
     chargeBasis: AnthropicBillingRequest['chargeBasis'],
+    cacheChain?: CacheChain,
   ): AnthropicBillingRequest | undefined {
     if (!sessionId || typeof body !== 'string' || !hasSharedRouting()) return
     const model = parseRequestModel(body)
@@ -1850,6 +1854,8 @@ const anthropicAuthPlugin = async (
       model,
       requestKind,
       chargeBasis,
+      cacheChain,
+      publishCacheChain: runtimeOverrides.publishCacheChain,
       ...(ttlMs > 0 && { cache: { ttlMs } }),
     }
   }
@@ -7766,6 +7772,7 @@ const anthropicAuthPlugin = async (
             let lastSendRelayed = false
             let directAttempt = scopedAttempt
 
+            let cacheChain: CacheChain | undefined
             const billingFor = async (
               payer: NativeOAuthAuthorization,
               relayed = false,
@@ -7781,6 +7788,7 @@ const anthropicAuthPlugin = async (
                 },
                 billingRequestKind,
                 'subscription_included',
+                cacheChain,
               )
               if (billing) {
                 const refusalBilling =
@@ -8058,6 +8066,8 @@ const anthropicAuthPlugin = async (
                     primary?.sessionId ?? relayAffinity ?? 'session-unknown',
                   requestKind: billingRequestKind,
                   chargeBasis: 'subscription_included',
+                  cacheChain,
+                  publishCacheChain: runtimeOverrides.publishCacheChain,
                 },
                 authorize: async ({ model, signal }) => {
                   await requireCurrentNativeActivation(separateLocalLogin)
@@ -8410,6 +8420,7 @@ const anthropicAuthPlugin = async (
             const prepareRoundAndThread = async () => {
               lifecycleForPlan = undefined
               threadRequest = undefined
+              cacheChain = undefined
               body = sourceBodyText
               const model = parseRequestModel(body)
               if (
@@ -8487,6 +8498,7 @@ const anthropicAuthPlugin = async (
                   },
                 )
                 body = threadRequest.bodyText
+                cacheChain = messageThreadCacheChain(threadRequest)
               } else if (typeof body === 'string') {
                 body = await signRequestBody(body)
               }
@@ -8780,8 +8792,9 @@ const anthropicAuthPlugin = async (
               if (threadRequest) {
                 response = await threadRequest.recover(
                   response,
-                  async (createBody) => {
+                  async (createBody, resendChain) => {
                     body = createBody
+                    cacheChain = resendChain
                     return sendOnce()
                   },
                 )
@@ -8805,7 +8818,7 @@ const anthropicAuthPlugin = async (
                   // the resend's completion is reported by the round engine's
                   // lifecycle (handleTarget400), not by source retry dispatch.
                   roundLifecycle(payer)
-                  const resendBilling = (model: string) =>
+                  const resendBilling = (model: string, chain?: CacheChain) =>
                     modelBillingRequest(
                       relayAffinity,
                       JSON.stringify({ model }),
@@ -8815,6 +8828,7 @@ const anthropicAuthPlugin = async (
                       },
                       billingRequestKind,
                       'subscription_included',
+                      chain,
                     )
                   const resent = await rounds.handleTarget400(
                     handle,
@@ -8829,12 +8843,12 @@ const anthropicAuthPlugin = async (
                         return options.send(request)
                       },
                       isCurrentPrimary: () => isCurrentPrimary(payer),
-                      onResendFailure: (model) => {
-                        const billing = resendBilling(model)
+                      onResendFailure: (model, chain) => {
+                        const billing = resendBilling(model, chain)
                         if (billing) reportAnthropicBillingFailure(billing)
                       },
-                      observeResendResponse: (response, model) => {
-                        const billing = resendBilling(model)
+                      observeResendResponse: (response, model, chain) => {
+                        const billing = resendBilling(model, chain)
                         return billing
                           ? observeAnthropicBillingResponse(billing, response)
                           : response

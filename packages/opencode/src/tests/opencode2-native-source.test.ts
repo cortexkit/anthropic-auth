@@ -7229,7 +7229,13 @@ test('OC2 queued authorization survives a relay swap during its receipt-held adm
 
 test('real OC2 vault source bills recovery sends even when the host ends the original attempt during resend', async () => {
   const f = await vault([7, 8, 9, 10, 11])
-  const native = source(f.runtime, f.paths)
+  const native = createNativeAnthropicSource({
+    runtime: f.runtime,
+    paths: f.paths,
+    requestOptions: () => ({}),
+    publishCacheChain: true,
+  })
+  cleanups.push(() => native.close())
   const billingInputs = spyOn(native, 'billingRequest')
   const key = Symbol.for('cortexkit.routing')
   const globals = globalThis as Record<symbol, unknown>
@@ -7377,6 +7383,19 @@ test('real OC2 vault source bills recovery sends even when the host ends the ori
   ])
   expect(reports).toHaveLength(sent.length)
   expect(sessions).toEqual(Array(sent.length).fill(scope.sessionID))
+  const rejected = { continued: false, reason: 'rejected' }
+  expect(
+    reports.map(
+      ({ cache }) => (cache as { chain?: unknown } | undefined)?.chain,
+    ),
+  ).toEqual([
+    { continued: false, reason: 'first' },
+    { continued: true },
+    rejected,
+    { continued: true },
+    rejected,
+    rejected,
+  ])
   expect(new Set(reports.map((report) => report.attempt_id)).size).toBe(
     sent.length,
   )
@@ -7391,6 +7410,9 @@ test('real OC2 vault source bills recovery sends even when the host ends the ori
     expect(reports[index]).not.toHaveProperty('usage')
     expect(reports[index]).not.toHaveProperty('provider_response_id')
   }
+  expect(reports[1]?.cache).toEqual({ chain: { continued: true } })
+  expect(reports[3]?.cache).toEqual({ chain: { continued: true } })
+  expect(reports[4]?.cache).toEqual({ chain: rejected })
   expect([reports[1]?.status, reports[3]?.status, reports[4]?.status]).toEqual([
     404, 404, 400,
   ])

@@ -19,6 +19,7 @@ import {
   MessageThreadTracker,
   NativeCustodyError,
   PER_TURN_CONTROL_BETA,
+  resetBillingHeaderCCH,
   resolveNativePoolPaths,
   sessionCacheActivity,
   setLogLevel,
@@ -88,7 +89,7 @@ import { trackPiTestBody } from './setup.ts'
 const originalFetch = globalThis.fetch
 const lifetimes = createTestLifetimeSuite()
 const { deferCleanup } = lifetimes
-function captureBilling() {
+function captureBilling(onReport?: (count: number) => void) {
   const key = Symbol.for('cortexkit.routing')
   const globals = globalThis as Record<symbol, unknown>
   const previous = globals[key]
@@ -99,6 +100,7 @@ function captureBilling() {
       if (payload.kind !== 'billing') return
       sessions.push(sessionId)
       reports.push(payload)
+      onReport?.(reports.length)
     },
   })
   deferCleanup(() => {
@@ -3896,8 +3898,16 @@ test('Pi bills each failed and retried physical send with its actual vault payer
 for (const rejectGzip of [false, true]) {
   test(`Pi bills thread recovery and gzip recovery sends independently (gzip rejection: ${rejectGzip})`, async () => {
     const f = await fixture()
-    const billing = captureBilling()
-    const sent: Array<{ thread?: { type: string }; gzip: boolean }> = []
+    const allReports = lifetimes.gate()
+    const expectedCount = rejectGzip ? 4 : 3
+    const billing = captureBilling((count) => {
+      if (count === expectedCount) allReports.open()
+    })
+    const sent: Array<{
+      thread?: { type: string }
+      gzip: boolean
+      body: unknown
+    }> = []
     const fetchImpl = Object.assign(
       async (_input: unknown, init?: RequestInit) => {
         const gzip =
@@ -3907,7 +3917,7 @@ for (const rejectGzip of [false, true]) {
             ? gunzipSync(init.body).toString()
             : String(init?.body),
         )
-        sent.push({ thread: body.thread, gzip })
+        sent.push({ thread: body.thread, gzip, body })
         if (body.thread?.type === 'continue')
           return Response.json(
             {
@@ -3966,7 +3976,7 @@ for (const rejectGzip of [false, true]) {
             onProviderStreamEvent: () => {},
           },
         },
-        { native: f.native, fetch: fetchImpl },
+        { native: f.native, fetch: fetchImpl, publishCacheChain: true },
       )
       await response.text()
     }
@@ -4001,7 +4011,7 @@ for (const rejectGzip of [false, true]) {
         { role: 'user', content: 'Next', timestamp: 3 },
       ],
     })
-    await Bun.sleep(10)
+    await allReports.wait
     expect(sent.map((send) => send.thread?.type)).toEqual(
       rejectGzip
         ? ['create', 'continue', 'create', 'create']
@@ -4010,25 +4020,244 @@ for (const rejectGzip of [false, true]) {
     if (rejectGzip) {
       expect(sent[2]?.gzip).toBe(true)
       expect(sent[3]?.gzip).toBe(false)
+      expect(resetBillingHeaderCCH(JSON.stringify(sent[2]?.body))).toBe(
+        resetBillingHeaderCCH(JSON.stringify(sent[3]?.body)),
+      )
     }
     expect(billing.reports).toHaveLength(sent.length)
     expect(billing.sessions).toEqual(Array(sent.length).fill(sessionId))
     expect(
       new Set(billing.reports.map((report) => report.attempt_id)).size,
     ).toBe(sent.length)
-    expect(
-      billing.reports.slice(1, -1).map((report) => report.outcome),
-    ).toEqual(rejectGzip ? ['failed', 'failed'] : ['failed'])
-    for (const report of billing.reports.slice(1, -1)) {
+    const failed = billing.reports.filter(({ outcome }) => outcome === 'failed')
+    expect(failed.map(({ status }) => status).sort()).toEqual(
+      rejectGzip ? [404, 415] : [404],
+    )
+    for (const report of failed) {
       expect(report).not.toHaveProperty('usage')
       expect(report).not.toHaveProperty('provider_response_id')
     }
-    expect(billing.reports.at(-1)).toMatchObject({
+    const rejected = { continued: false, reason: 'rejected' }
+    const completed = billing.reports.filter(
+      ({ outcome }) => outcome === 'completed',
+    )
+    expect(
+      completed.map(({ provider_response_id }) => provider_response_id).sort(),
+    ).toEqual(['msg_pi_recovery_1', `msg_pi_recovery_${sent.length}`])
+    expect(
+      completed.find(
+        ({ provider_response_id }) =>
+          provider_response_id === 'msg_pi_recovery_1',
+      )?.cache,
+    ).toMatchObject({
+      chain: { continued: false, reason: 'first' },
+    })
+    expect(failed.find(({ status }) => status === 404)?.cache).toEqual({
+      chain: { continued: true },
+    })
+    if (rejectGzip)
+      expect(failed.find(({ status }) => status === 415)?.cache).toEqual({
+        chain: rejected,
+      })
+    expect(
+      completed.find(
+        ({ provider_response_id }) =>
+          provider_response_id === `msg_pi_recovery_${sent.length}`,
+      ),
+    ).toMatchObject({
       outcome: 'completed',
       credential_id: 'oauth:anthropic',
       provider_response_id: `msg_pi_recovery_${sent.length}`,
       usage: { input: 2, output: 391, cache_read: 509281, cache_write: 4531 },
+      cache: { chain: rejected },
     })
+  })
+}
+
+for (const scenario of [
+  'first',
+  'stateless',
+  'auxiliary',
+  'auxiliary without cache',
+  'metered',
+  'off',
+] as const) {
+  test(`Pi billing reports the physical refusal fallback cache chain: ${scenario}`, async () => {
+    const metered = scenario === 'metered'
+    const f = await fixture('main-first', false, metered)
+    const billing = captureBilling()
+    const runtime = await f.native.service()
+    await runtime.updateSettings((settings) => ({
+      ...settings,
+      quota: { enabled: false },
+    }))
+    const stateless = scenario === 'stateless'
+    if (stateless) {
+      f.rows[0] = row('oauth:anthropic', '04c0845c-5593-4f4a-ba51-24a709517193')
+      await runtime.vault.refresh()
+    }
+    const auxiliary = scenario.startsWith('auxiliary')
+    const noCache = scenario !== 'auxiliary'
+    const snapshot = await f.native.view()
+    const apiAccount = metered
+      ? snapshot.accounts.find(({ id }) => id === 'paid')
+      : undefined
+    if (metered) expect(apiAccount?.type).toBe('api')
+    const target = 'claude-opus-4-8'
+    const sent: { model: string; thread?: { type: string } }[] = []
+    const fetchImpl = Object.assign(
+      async (_input: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body))
+        sent.push(body)
+        if (stateless && sent.length === 1)
+          return Response.json(
+            {
+              error: {
+                type: 'invalid_request_error',
+                details: { error_code: 'thread_unsupported_request' },
+              },
+            },
+            { status: 400 },
+          )
+        const refused = !metered && body.model === model.id
+        const events = [
+          {
+            type: 'message_start',
+            message: {
+              id: `msg_pi_cache_chain_${sent.length}`,
+              model: body.model,
+              usage: { input_tokens: 8 },
+            },
+          },
+          ...(refused
+            ? []
+            : [
+                {
+                  type: 'content_block_start',
+                  index: 0,
+                  content_block: { type: 'text', text: '' },
+                },
+                {
+                  type: 'content_block_delta',
+                  index: 0,
+                  delta: { type: 'text_delta', text: 'fallback answer' },
+                },
+                { type: 'content_block_stop', index: 0 },
+              ]),
+          {
+            type: 'message_delta',
+            delta: refused
+              ? {
+                  stop_reason: 'refusal',
+                  stop_details: {
+                    type: 'refusal',
+                    category: 'cyber',
+                    fallback_credit_token: 'fixture-credit',
+                  },
+                }
+              : { stop_reason: 'end_turn' },
+            usage: { output_tokens: 1 },
+          },
+          { type: 'message_stop' },
+        ]
+        return new Response(
+          events
+            .map(
+              (event) =>
+                `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+            )
+            .join(''),
+          {
+            headers: { 'content-type': 'text/event-stream' },
+          },
+        )
+      },
+      { preconnect: originalFetch.preconnect },
+    ) as typeof fetch
+    const sessionId = `pi-refusal-cache-chain-${scenario.replaceAll(' ', '-')}`
+    beginPiPrimaryTurn(f.path, sessionId)
+    deferCleanup(() => {
+      endPiPrimaryTurn(f.path, sessionId)
+      forgetPiMessageThread(sessionId)
+    })
+    const response = await __sendPiAnthropicRequestForTest(
+      {
+        model,
+        context,
+        apiAccount,
+        storagePath: f.path,
+        requestOrigin: 'agent-loop',
+        streamOptions: {
+          sessionId,
+          cacheRetention: 'short',
+          onPayload: (payload) =>
+            noCache
+              ? JSON.parse(
+                  JSON.stringify(payload, (key, value) =>
+                    key === 'cache_control' ? undefined : value,
+                  ),
+                )
+              : payload,
+          ...(!auxiliary && {
+            onResponse: () => {},
+            onProviderStreamEvent: () => {},
+          }),
+        },
+      },
+      {
+        native: f.native,
+        fetch: fetchImpl,
+        publishCacheChain: scenario !== 'off',
+      },
+    )
+    expect(await response.text()).toContain('fallback answer')
+    await Bun.sleep(10)
+    expect(sent.map((body) => [body.model, body.thread?.type])).toEqual(
+      metered
+        ? [[model.id, undefined]]
+        : stateless
+          ? [
+              [model.id, 'create'],
+              [model.id, undefined],
+              [target, undefined],
+            ]
+          : auxiliary
+            ? [
+                [model.id, undefined],
+                [target, undefined],
+              ]
+            : [
+                [model.id, 'create'],
+                [target, 'create'],
+              ],
+    )
+    const first = { continued: false, reason: 'first' }
+    const rejected = { continued: false, reason: 'rejected' }
+    const notChained = { continued: false, reason: 'not_chained' }
+    const chains = metered
+      ? [undefined]
+      : stateless
+        ? [first, rejected, rejected]
+        : scenario === 'auxiliary'
+          ? [notChained, notChained]
+          : scenario === 'first'
+            ? [first, first]
+            : [undefined, undefined]
+    expect(
+      billing.reports.map(({ model, cache }) => [
+        model,
+        (cache as { chain?: unknown } | undefined)?.chain,
+      ]),
+    ).toEqual(sent.map((send, i) => [send.model, chains[i]]))
+    if (scenario === 'first')
+      for (const report of billing.reports)
+        expect(report.cache).not.toHaveProperty('ttl_ms')
+    if (metered)
+      expect(billing.reports[0]?.cache).toEqual({ warming: { on: false } })
+    for (const report of billing.reports) {
+      expect(report).not.toHaveProperty('cacheChain')
+      expect(report).not.toHaveProperty('publishCacheChain')
+    }
   })
 }
 

@@ -14,6 +14,7 @@ import {
   applyCustomHeaders,
   assertHostAuthorityStable,
   assertNotCustodyTombstone,
+  type CacheChain,
   type CacheDiagnosticsRequestContext,
   type CacheKeepRealTurn,
   type ClaudeCodeIdentity,
@@ -52,6 +53,7 @@ import {
   joinRefusalFallbackStream,
   type MessageThreadRequest,
   MessageThreadTracker,
+  messageThreadCacheChain,
   observeAnthropicBillingResponse,
   type ProviderErrorRedactor,
   type ProviderErrorResponseScope,
@@ -1496,7 +1498,11 @@ export function createNativeAnthropicAdapter<Q, P>(
       beforeResend: (
         signal?: AbortSignal,
       ) => Promise<false | { credential: string }>
-      resend: (body: string, signal?: AbortSignal) => Promise<Response>
+      resend: (
+        body: string,
+        cacheChain: CacheChain,
+        signal?: AbortSignal,
+      ) => Promise<Response>
     }
   >()
   const resendProvenance = new WeakMap<Data, P>()
@@ -1506,6 +1512,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       headers: Headers
       bodyText: string
       billing?: AnthropicBillingRequest
+      cacheChain: CacheChain
     }
   >()
   const classifiedForRetry = new WeakSet<Data>()
@@ -1561,6 +1568,7 @@ export function createNativeAnthropicAdapter<Q, P>(
     const originalBody =
       request.body === null ? undefined : await readBodyText(request, signal)
     let body = originalBody
+    let cacheChain: CacheChain | undefined
     let threadCacheSlot: Parameters<
       typeof prepareMessageThreadRequest
     >[1]['cacheSlot']
@@ -1906,6 +1914,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         return prepared
       })
       body = thread.bodyText
+      cacheChain = messageThreadCacheChain(thread)
       threadRequests.set(data, {
         thread,
         beforeResend: async (responseSignal) => {
@@ -1941,7 +1950,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           resendAuthorization = authorized
           return { credential: authorized.credentialId }
         },
-        resend: async (createBody, responseSignal) => {
+        resend: async (createBody, resendChain, responseSignal) => {
           const recoverySignal =
             combinedSignal(responseSignal, signal) ?? signal
           ensureLive()
@@ -1978,7 +1987,11 @@ export function createNativeAnthropicAdapter<Q, P>(
                 withoutFallbackCredit(createBody),
               )
               recoverySignal.throwIfAborted()
-              billingSend = observeFinalWire(cleanBody, parseJson(cleanBody))
+              billingSend = observeFinalWire(
+                cleanBody,
+                parseJson(cleanBody),
+                resendChain,
+              )
               if (billingSend && clientSource)
                 billingSend.input.refusalBilling =
                   createRefusalBillingFacts(true)
@@ -2023,6 +2036,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                         : new Headers(init.headers),
                     bodyText: createBody,
                     billing: billingSend?.input,
+                    cacheChain: resendChain,
                     protectedOrigin: {
                       takeRefusalCredit() {
                         const token = credit
@@ -2353,6 +2367,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             ? finalPayload
             : parseJson(cleaned)
           : undefined,
+        cacheChain,
       )
       assertHostAuthorityStable()
       if (roundPlan?.request && !rounds?.markSent(roundPlan.request)) {
@@ -2522,6 +2537,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           sessionId: context.sessionID,
           requestKind: context.kind,
           chargeBasis: 'subscription_included',
+          cacheChain,
         },
         onBillingReport: billing?.input.onReport,
         authorize: async ({ model, signal }) => {
@@ -2777,13 +2793,14 @@ export function createNativeAnthropicAdapter<Q, P>(
         rounds &&
         (roundPlan.kind === 'round' || roundPlan.kind === 'routed')
       ) {
-        const resendBilling = (model: string) =>
+        const resendBilling = (model: string, chain?: CacheChain) =>
           billing && {
             ...billing.input,
             attemptId: randomUUID(),
             model,
             cacheWarmingAfter: undefined,
             refusalBilling: undefined,
+            cacheChain: chain,
           }
         physical.target400 = (response, responseSignal) =>
           rounds.handleTarget400(handle, response, {
@@ -2794,11 +2811,11 @@ export function createNativeAnthropicAdapter<Q, P>(
               return fallback.send(request)
             },
             isCurrentPrimary: () => isCurrent(true),
-            onResendFailure: (model) => {
-              const input = resendBilling(model)
+            onResendFailure: (model, chain) => {
+              const input = resendBilling(model, chain)
               if (input) reportAnthropicBillingFailure(input)
             },
-            observeResendResponse: (response, model) => {
+            observeResendResponse: (response, model, chain) => {
               let safe =
                 fallback.observePhysicalResponse?.(response, {
                   model,
@@ -2807,7 +2824,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                   paysCacheWrite: false,
                   folded: false,
                 }) ?? response
-              const input = resendBilling(model)
+              const input = resendBilling(model, chain)
               if (input) safe = observeAnthropicBillingResponse(input, safe)
               return safe
             },
@@ -2816,7 +2833,11 @@ export function createNativeAnthropicAdapter<Q, P>(
       return prepared
     }
 
-    function observeFinalWire(bodyText: string | undefined, payload: unknown) {
+    function observeFinalWire(
+      bodyText: string | undefined,
+      payload: unknown,
+      cacheChain: CacheChain | undefined,
+    ) {
       let billingSend: BillingSend | undefined
       if (data && messages && bodyText !== undefined) {
         try {
@@ -2828,6 +2849,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             billingSend = {
               input: {
                 ...metadata,
+                cacheChain,
                 // The host's attempt id is a counter that restarts with each
                 // plugin load, so it repeats across server restarts. A billing
                 // report's id must be unique per provider attempt for good.
@@ -3001,7 +3023,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             response = await wait(() =>
               threaded.thread.recover(
                 inspectableThreadError(response, signal),
-                (body) => threaded.resend(body, signal),
+                (body, chain) => threaded.resend(body, chain, signal),
                 () => threaded.beforeResend(signal),
               ),
             )
@@ -3030,7 +3052,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                     cacheWarming: original.billing.cacheWarming,
                     cacheWarmingAfter: original.billing.cacheWarmingAfter,
                   }
-                : original.billing,
+                : { ...original.billing, cacheChain: recovered.cacheChain },
             }
             response = dispatchFallback(fallback)
           } else response = threaded.thread.observe(response)

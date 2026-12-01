@@ -38,6 +38,7 @@ import {
 import type {
   AccountHeadersResult,
   Attempt,
+  ChooseAccountInput,
   ChooseAccountResult,
   HeaderEdits,
   LimitSignal,
@@ -102,6 +103,17 @@ const ENV_KEYS = [
 ]
 const savedEnv = new Map<string, string | undefined>()
 const routingKey = Symbol.for('cortexkit.routing')
+type BillingAccessorRow = Pick<
+  core.AnthropicBillingReport,
+  'kind' | 'model' | 'status'
+> & {
+  attempt_id: string
+  cache?: {
+    ttl_ms?: number
+    warming?: { on: boolean }
+    chain?: core.CacheChain
+  }
+}
 const globals = globalThis as Record<symbol, unknown>
 const originalRouting = globals[routingKey]
 // Test-only OAuth loopback origin, read by oauth-destination.ts from this
@@ -269,8 +281,11 @@ class Host {
     readonly adapter: OpenCode2AuthAdapter<Quota, Data, ChooseAccountResult>,
   ) {}
 
-  async begin(scope: RequestScope) {
-    const input = { ...scope, phase: 'request' as const }
+  async begin(
+    scope: RequestScope,
+    phase: ChooseAccountInput['phase'] = 'request',
+  ) {
+    const input = { ...scope, phase }
     const accountId = await this.adapter.chooseAccount(input)
     // A hold is honoured only by the retry hook; a request needs an account.
     if (typeof accountId !== 'string') throw new Error('installer: no-account')
@@ -313,8 +328,12 @@ class Host {
     return final
   }
 
-  async run(scope: RequestScope, request: Request) {
-    const started = await this.begin(scope)
+  async run(
+    scope: RequestScope,
+    request: Request,
+    phase?: ChooseAccountInput['phase'],
+  ) {
+    const started = await this.begin(scope, phase)
     const final = await this.send(started, request)
     return { ...started, final }
   }
@@ -1138,107 +1157,181 @@ test.each(['answer', 'socket loss', 'installer signal'] as const)(
   },
 )
 
-test('OpenCode 2 joins a credited retry after a rejected continue recovers to a refusal', async () => {
-  const sent: Record<string, unknown>[] = []
-  const sentDigests: string[] = []
-  const reports: core.AnthropicBillingReport[] = []
-  const { source } = makeSource({
-    billingRequest: (input) => ({
-      sessionId: input.sessionID,
-      credentialId: 'synthetic-credential-row',
-      requestKind: input.kind,
-      model: input.modelID,
-      onReport: (report) => reports.push(report),
-    }),
-  })
-  const native = createNativeAnthropicAdapter({
-    source,
-    fetch: (async (_url, init) => {
-      const text = String(init?.body)
-      sentDigests.push(wireDigest(text))
-      const body = JSON.parse(text)
-      sent.push(body)
-      return fallbackReply(body.model, body.model === FALLBACK_SOURCE)
-    }) as typeof fetch,
-  })
-  const host = new Host(native.adapter)
-  const scope = scopeOf({
-    modelID: FALLBACK_SOURCE,
-    sessionID: 'ses_credited_recovery_wire',
-  })
-  const messages = [{ role: 'user', content: 'first' }]
-  const payload = { model: FALLBACK_SOURCE, stream: true, max_tokens: 100 }
-  const prepare = (history: typeof messages) =>
-    host.run(scope, hostRequest({ ...payload, messages: history }))
-  const expose = (
-    { attempt, final }: Awaited<ReturnType<typeof prepare>>,
-    response: Response,
-  ) =>
-    native.adapter.rewriteResponse?.({
-      ...attempt,
-      attempt,
-      request: final,
-      response,
+test.each(['continue', 'recovery create', 'recovery stateless'] as const)(
+  'OpenCode 2 bills a credited retry from %s',
+  async (origin) => {
+    const sent: Record<string, unknown>[] = []
+    const sentDigests: string[] = []
+    const reports: BillingAccessorRow[] = []
+    globals[routingKey] = () => ({
+      report: (report: BillingAccessorRow) => {
+        if (report.kind === 'billing') reports.push(report)
+      },
     })
-  try {
-    await (
-      await expose(await prepare(messages), fallbackReply(FALLBACK_SOURCE))
-    )?.text()
-    const next = [
-      ...messages,
-      { role: 'assistant', content: 'the retry answered' },
-      { role: 'user', content: 'second' },
-    ]
-    const continued = await prepare(next)
-    const continuation = await continued.final.clone().text()
-    expect(JSON.parse(continuation).thread).toMatchObject({ type: 'continue' })
-    const response = await expose(
-      continued,
-      Response.json(
-        {
-          type: 'error',
-          error: {
-            type: 'not_found_error',
-            details: { error_code: 'thread_not_found' },
-          },
-        },
-        { status: 404 },
-      ),
-    )
-    const text = await response?.text()
-    expect(sent[0]).toMatchObject({
-      model: FALLBACK_SOURCE,
-      thread: { type: 'create' },
-      messages: next,
+    const { source } = makeSource({
+      ...(origin === 'recovery stateless' && {
+        authorizeAccount: () =>
+          oauth(
+            'sk-ant-oat01-stateless-recovery-token',
+            { custody: 'local', receipt: 'local:stateless' },
+            {
+              identity: {
+                ...IDENTITY,
+                accountUuid:
+                  '698c5039-170b-4dd7-acf5-93b1ad59cf44' as ProviderAccountUuid,
+              },
+            },
+          ),
+      }),
+      billingRequest: (input) => ({
+        sessionId: input.sessionID,
+        credentialId: 'synthetic-credential-row',
+        requestKind: input.kind,
+        model: input.modelID,
+        chargeBasis: 'subscription_included',
+        publishCacheChain: true,
+      }),
     })
-    expect(text).toContain('the retry answered')
-    expect(text).not.toContain(PRIVATE_CREDIT)
-    expect(text).not.toContain('"stop_reason":"refusal"')
-    expect(sent).toHaveLength(2)
-    expect(sent[1]).toMatchObject({
-      model: FALLBACK_TARGET,
-      thread: { type: 'create' },
-      messages: next,
-      fallback_credit_token: PRIVATE_CREDIT,
+    const native = createNativeAnthropicAdapter({
+      source,
+      fetch: (async (_url, init) => {
+        const text = String(init?.body)
+        sentDigests.push(wireDigest(text))
+        const body = JSON.parse(text)
+        sent.push(body)
+        if (origin === 'recovery stateless' && sent.length === 1)
+          return Response.json(
+            {
+              error: {
+                type: 'invalid_request_error',
+                details: { error_code: 'thread_unsupported_request' },
+              },
+            },
+            { status: 400 },
+          )
+        return fallbackReply(body.model, body.model === FALLBACK_SOURCE)
+      }) as typeof fetch,
     })
-    // Pin the signed bytes of the continuation, recovery create and credited
-    // retry. Parsed JSON checks would miss changes to property order.
-    expect([wireDigest(continuation), ...sentDigests]).toEqual([
-      'f9d508b2c5c08c4130ec429a1b7280a2a67ec8f8433d77ef06c5edf4239b7296',
-      '1cf02a9338da5602814d5730ec0ca78ea9a50091b66f5ab96d8b3e5c122d6bb9',
-      '43fb87cb79707bab6a68c18d70d3bdb532e6a18b75cb38a28480f48fe8cccf20',
-    ])
-    await until(() => reports.length >= 4)
-    expect(reports.map(({ model, status }) => [model, status])).toEqual([
-      [FALLBACK_SOURCE, 200],
-      [FALLBACK_SOURCE, 404],
-      [FALLBACK_SOURCE, 200],
-      [FALLBACK_TARGET, 200],
-    ])
-  } finally {
-    native.dispose()
-  }
-})
+    const host = new Host(native.adapter)
+    const scope = scopeOf({
+      modelID: FALLBACK_SOURCE,
+      sessionID:
+        origin === 'recovery create'
+          ? 'ses_credited_recovery_wire'
+          : `ses_credited_recovery_wire_${origin.replaceAll(' ', '_')}`,
+    })
+    const messages = [{ role: 'user', content: 'first' }]
+    const payload = { model: FALLBACK_SOURCE, stream: true, max_tokens: 100 }
+    const prepare = (history: typeof messages) =>
+      host.run(scope, hostRequest({ ...payload, messages: history }))
+    const expose = (
+      { attempt, final }: Awaited<ReturnType<typeof prepare>>,
+      response: Response,
+    ) =>
+      native.adapter.rewriteResponse?.({
+        ...attempt,
+        attempt,
+        request: final,
+        response,
+      })
+    try {
+      await (
+        await expose(await prepare(messages), fallbackReply(FALLBACK_SOURCE))
+      )?.text()
+      const next = [
+        ...messages,
+        { role: 'assistant', content: 'the retry answered' },
+        { role: 'user', content: 'second' },
+      ]
+      const continued = await prepare(next)
+      const continuation = await continued.final.clone().text()
+      expect(JSON.parse(continuation).thread).toMatchObject({
+        type: 'continue',
+      })
+      const response = await expose(
+        continued,
+        origin === 'continue'
+          ? fallbackReply(FALLBACK_SOURCE, true)
+          : Response.json(
+              {
+                type: 'error',
+                error: {
+                  type: 'not_found_error',
+                  details: { error_code: 'thread_not_found' },
+                },
+              },
+              { status: 404 },
+            ),
+      )
+      const text = await response?.text()
+      if (origin !== 'continue')
+        expect(sent[0]).toMatchObject({
+          model: FALLBACK_SOURCE,
+          thread: { type: 'create' },
+          messages: next,
+        })
+      expect(text).toContain('the retry answered')
+      expect(text).not.toContain(PRIVATE_CREDIT)
+      expect(text).not.toContain('"stop_reason":"refusal"')
+      expect(sent).toHaveLength(
+        origin === 'continue' ? 1 : origin === 'recovery create' ? 2 : 3,
+      )
+      expect(sent.at(-1)).toMatchObject({
+        model: FALLBACK_TARGET,
+        messages: next,
+        fallback_credit_token: PRIVATE_CREDIT,
+      })
+      if (origin === 'recovery stateless') {
+        expect(sent[1]).not.toHaveProperty('thread')
+        expect(sent[2]).not.toHaveProperty('thread')
+      } else expect(sent.at(-1)?.thread).toEqual({ type: 'create' })
+      // Pin the signed bytes of the continuation, recovery create and credited
+      // retry. Parsed JSON checks would miss changes to property order.
+      if (origin === 'recovery create')
+        expect([wireDigest(continuation), ...sentDigests]).toEqual([
+          'f9d508b2c5c08c4130ec429a1b7280a2a67ec8f8433d77ef06c5edf4239b7296',
+          '1cf02a9338da5602814d5730ec0ca78ea9a50091b66f5ab96d8b3e5c122d6bb9',
+          '43fb87cb79707bab6a68c18d70d3bdb532e6a18b75cb38a28480f48fe8cccf20',
+        ])
+      await until(() => reports.length >= sent.length + 2)
+      const first = { continued: false, reason: 'first' } as const
+      const rejected = { continued: false, reason: 'rejected' } as const
+      expect(
+        reports.map(({ model, status, cache }) => [
+          model,
+          status,
+          cache?.chain,
+        ]),
+      ).toEqual([
+        [FALLBACK_SOURCE, 200, first],
+        [
+          FALLBACK_SOURCE,
+          origin === 'continue' ? 200 : 404,
+          { continued: true },
+        ],
+        ...(origin === 'recovery stateless'
+          ? [[FALLBACK_SOURCE, 400, rejected]]
+          : []),
+        ...(origin !== 'continue' ? [[FALLBACK_SOURCE, 200, rejected]] : []),
+        [
+          FALLBACK_TARGET,
+          200,
+          origin === 'continue'
+            ? { continued: false, reason: 'request_changed' }
+            : rejected,
+        ],
+      ])
+      expect(new Set(reports.map(({ attempt_id }) => attempt_id)).size).toBe(
+        reports.length,
+      )
+      expect(
+        reports.every(({ attempt_id }) => typeof attempt_id === 'string'),
+      ).toBe(true)
+    } finally {
+      native.dispose()
+    }
+  },
+)
 
 test.each([
   [false, 'http-relay'],
@@ -1324,7 +1417,12 @@ test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
     }
     const authModels: string[] = []
     const admittedModels: string[] = []
-    const reports: core.AnthropicBillingReport[] = []
+    const reports: BillingAccessorRow[] = []
+    globals[routingKey] = () => ({
+      report: (report: BillingAccessorRow) => {
+        if (report.kind === 'billing') reports.push(report)
+      },
+    })
     const prepared = spyOn(
       { record: (_input: { bodyText: string }) => {} },
       'record',
@@ -1352,7 +1450,9 @@ test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
         credentialId: 'synthetic-credential-row',
         requestKind: input.kind,
         model: input.modelID,
-        onReport: (report) => reports.push(report),
+        chargeBasis: 'subscription_included',
+        publishCacheChain: true,
+        cacheWarming: () => (scenario === 'answer' ? { on: true } : undefined),
       }),
     })
     const native = createNativeAnthropicAdapter({
@@ -1413,6 +1513,7 @@ test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
         fallback_credit_token: PRIVATE_CREDIT,
       })
       expect(await core.hasValidRequestBodySignature(physical)).toBe(true)
+      expect(JSON.parse(physical)).not.toHaveProperty('thread')
       const original = await final.clone().text()
       const sameHeaders = (request: Request) =>
         [...request.headers].filter(([name]) => name !== 'authorization')
@@ -1435,11 +1536,17 @@ test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
       ])
       expect(JSON.stringify(reports)).not.toContain(PRIVATE_CREDIT)
       if (scenario === 'answer') {
+        expect(reports[1]?.cache).toEqual({
+          ttl_ms: 300_000,
+          warming: { on: true },
+          chain: { continued: false, reason: 'not_chained' },
+        })
         expect(text).toContain('the retry answered')
         expect(text).toContain('"input_tokens":25')
         expect(text).not.toContain('"stop_reason":"refusal"')
         expect(completed).toEqual([])
       } else {
+        expect(reports[1]?.cache).toBeUndefined()
         expect(text).toContain('"stop_reason":"refusal"')
         expect(text).not.toContain('the retry answered')
         expect(completed).toEqual([])
@@ -1845,12 +1952,17 @@ function sseResponse(text: string, onCancel?: (reason: unknown) => void) {
   })
 }
 
-test.each(['completed', 'cut', 'failed', 'transport'] as const)(
-  'bills the physical OpenCode 2 attempt: %s',
+test.each(['completed', 'cut', 'failed', 'transport', 'off'] as const)(
+  'bills the physical OpenCode 2 attempt, including cache chain: %s',
   async (outcome) => {
+    const completed = outcome === 'completed' || outcome === 'off'
     const reports: Record<string, unknown>[] = []
-    globals[routingKey] = () => ({
-      report: (payload: Record<string, unknown>) => reports.push(payload),
+    const sessionID = `ses_physical_billing_${outcome}`
+    globals[routingKey] = (sessionId: string) => ({
+      report: (payload: Record<string, unknown>) => {
+        if (sessionId === sessionID && payload.kind === 'billing')
+          reports.push(payload)
+      },
     })
     const { source } = makeSource({
       billingRequest: (input) => ({
@@ -1859,13 +1971,15 @@ test.each(['completed', 'cut', 'failed', 'transport'] as const)(
         accountId: ACCOUNT_UUID,
         model: input.modelID,
         requestKind: input.kind,
+        chargeBasis: 'subscription_included',
+        publishCacheChain: outcome !== 'off',
       }),
     })
     const native = createNativeAnthropicAdapter({ source })
     try {
       const host = new Host(native.adapter)
       const { attempt, final } = await host.run(
-        scopeOf(),
+        scopeOf({ sessionID }),
         hostRequest(sonnetPayload()),
       )
       if (outcome !== 'transport') {
@@ -1905,7 +2019,7 @@ test.each(['completed', 'cut', 'failed', 'transport'] as const)(
         } else await response?.text()
       }
       await native.adapter.onAttemptEnd?.(attempt, {
-        outputStarted: outcome === 'completed',
+        outputStarted: completed,
       })
       await Bun.sleep(10)
       expect(reports).toHaveLength(1)
@@ -1916,9 +2030,24 @@ test.each(['completed', 'cut', 'failed', 'transport'] as const)(
         ),
         credential_id: 'local:acct-local',
         account_id: ACCOUNT_UUID,
-        outcome: outcome === 'transport' ? 'failed' : outcome,
+        outcome: completed
+          ? 'completed'
+          : outcome === 'transport'
+            ? 'failed'
+            : outcome,
+        ...(outcome !== 'off' && {
+          cache: { chain: { continued: false, reason: 'first' } },
+        }),
       })
-      if (outcome === 'completed')
+      if (outcome === 'off')
+        expect(reports[0]?.cache).not.toHaveProperty('chain')
+      expect(reports[0]).not.toHaveProperty('cacheChain')
+      expect(reports[0]).not.toHaveProperty('publishCacheChain')
+      if (outcome === 'failed' || outcome === 'transport')
+        expect(reports[0]?.cache).toEqual({
+          chain: { continued: false, reason: 'first' },
+        })
+      if (completed)
         expect(reports[0]).toMatchObject({
           provider_response_id: 'msg_01',
           provider_request_id: 'req_011CTestUpstream000000001',
@@ -1932,6 +2061,86 @@ test.each(['completed', 'cut', 'failed', 'transport'] as const)(
     }
   },
 )
+
+test('a same-login OpenCode 2 retry that prepares again reports the new tracker decision', async () => {
+  const sessionID = 'ses_billing_reprepared_retry'
+  const scope = scopeOf({ sessionID, modelID: FALLBACK_SOURCE })
+  const reports: BillingAccessorRow[] = []
+  globals[routingKey] = (sessionId: string) => ({
+    report: (report: BillingAccessorRow) => {
+      if (sessionId === sessionID && report.kind === 'billing')
+        reports.push(report)
+    },
+  })
+  const { source } = makeSource({
+    billingRequest: (input) => ({
+      sessionId: input.sessionID,
+      credentialId: input.provenance.receipt,
+      model: input.modelID,
+      requestKind: input.kind,
+      chargeBasis: 'subscription_included',
+      publishCacheChain: true,
+    }),
+  })
+  const native = createNativeAnthropicAdapter({ source })
+  const host = new Host(native.adapter)
+  const prepare = (
+    messages: { role: string; content: string }[],
+    phase?: ChooseAccountInput['phase'],
+  ) =>
+    host.run(
+      scope,
+      hostRequest({
+        model: FALLBACK_SOURCE,
+        stream: true,
+        max_tokens: 100,
+        messages,
+      }),
+      phase,
+    )
+  const consume = async (
+    { attempt, final }: Awaited<ReturnType<typeof prepare>>,
+    response: Response,
+  ) => {
+    const observed = await native.adapter.rewriteResponse?.({
+      ...attempt,
+      attempt,
+      request: final,
+      response,
+    })
+    await observed?.text()
+  }
+  try {
+    await consume(
+      await prepare([{ role: 'user', content: 'original' }]),
+      fallbackReply(FALLBACK_SOURCE),
+    )
+    const messages = [
+      { role: 'user', content: 'edited original' },
+      { role: 'assistant', content: 'the retry answered' },
+      { role: 'user', content: 'next' },
+    ]
+    const failed = await prepare(messages)
+    const body = await failed.final.clone().text()
+    expect(JSON.parse(body).thread).toEqual({ type: 'create' })
+    await consume(failed, Response.json({ type: 'error' }, { status: 503 }))
+
+    // The failed full send consumed the previous anchor, so a fresh prepare
+    // has no anchor even though the body is unchanged.
+    const retry = await prepare(messages, 'retry')
+    expect(retry.attempt.accountId).toBe(failed.attempt.accountId)
+    expect(await retry.final.clone().text()).toBe(body)
+    await consume(retry, fallbackReply(FALLBACK_SOURCE))
+    await until(() => reports.length >= 3)
+    expect(reports.map(({ status, cache }) => [status, cache?.chain])).toEqual([
+      [200, { continued: false, reason: 'first' }],
+      [503, { continued: false, reason: 'history_changed' }],
+      [200, { continued: false, reason: 'first' }],
+    ])
+  } finally {
+    native.dispose()
+  }
+})
 
 test('billing attempt ids never repeat across plugin loads', async () => {
   const reports: Record<string, unknown>[] = []
