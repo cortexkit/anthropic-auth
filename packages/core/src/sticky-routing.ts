@@ -46,6 +46,7 @@ import {
 import { quotaExhaustionFromHeaders } from './quota-headers.ts'
 import { createQuotaRefusalResponse } from './quota-refusal.ts'
 import { commitRequestChange, requestSignal } from './request-abort.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 import { sessionCacheActivity } from './session-cache-activity.ts'
 
 export const STICKY_ROUTING_MAIN_ACCOUNT_ID = 'main'
@@ -525,7 +526,7 @@ function sustainableWindowWeight(
   const spendable = Math.max(0, remainingPercent - reservePercent)
   if (spendable <= 0) return 0
   if (!resetsAt) return spendable
-  const resetAt = Date.parse(resetsAt)
+  const resetAt = parseQuotaResetTime(resetsAt)
   if (!Number.isFinite(resetAt) || resetAt <= now) return spendable
   const hoursUntilReset = Math.max((resetAt - now) / 3_600_000, 1 / 60)
   return spendable / hoursUntilReset
@@ -675,7 +676,7 @@ export function decideStickyQuotaFailure(input: {
       window.remainingPercent > 0
     )
       continue
-    const resetAt = window.resetsAt ? Date.parse(window.resetsAt) : NaN
+    const resetAt = window.resetsAt ? parseQuotaResetTime(window.resetsAt) : NaN
     if (!Number.isFinite(resetAt) || resetAt <= now)
       return { action: 'migrate', reason }
     // A request can resume only after every exhausted window blocking its model resets.
@@ -814,7 +815,7 @@ function quotaBlockerInForce(
       window.remainingPercent > 0
     )
       continue
-    const resetAt = window.resetsAt ? Date.parse(window.resetsAt) : NaN
+    const resetAt = window.resetsAt ? parseQuotaResetTime(window.resetsAt) : NaN
     if (!Number.isFinite(resetAt)) {
       if (includeUnknown) unknown = { reason, limitName }
       continue
@@ -885,7 +886,7 @@ export function stickyRetainRetryHeaders(upstream: Headers, now = Date.now()) {
     shorten(
       (Number.isFinite(Number(value))
         ? Number(value) * 1000
-        : Date.parse(value)) /
+        : parseQuotaResetTime(value)) /
         1000 -
         now / 1000,
     )

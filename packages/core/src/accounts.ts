@@ -20,6 +20,7 @@ import {
   resolvePathOptions,
 } from './path-options.ts'
 import { auxiliaryRequestSignal, raceWithSignal } from './request-abort.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 import { getMaxSameAccountWait, getWaitForReset } from './routing.ts'
 import {
   readThreeWayBoolean,
@@ -1416,7 +1417,7 @@ export function quotaWindowHasReset(
   window: AccountQuotaWindow | undefined,
   now = Date.now(),
 ) {
-  return Date.parse(window?.resetsAt ?? '') <= now
+  return parseQuotaResetTime(window?.resetsAt ?? '') <= now
 }
 
 export function quotaSnapshotPassesModelScope(
@@ -1676,7 +1677,7 @@ export function quotaRefusalTiming(input: {
     let usableAt: number | undefined
     let limitName = ''
     for (const { window, name } of blockers) {
-      const resetAt = Date.parse(window?.resetsAt ?? '')
+      const resetAt = parseQuotaResetTime(window?.resetsAt ?? '')
       if (!Number.isFinite(resetAt) || resetAt <= now) {
         unknown = true
         break
@@ -1817,7 +1818,9 @@ export function getQuotaNextRefreshAt(
     const window = quota?.[key]
     if (!window) return capAtOldestWindow(now + intervalMs)
     if (window.remainingPercent >= thresholds[key]) continue
-    const resetTime = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN
+    const resetTime = window.resetsAt
+      ? parseQuotaResetTime(window.resetsAt)
+      : Number.NaN
     if (!Number.isFinite(resetTime) || resetTime <= now) {
       return capAtOldestWindow(now + intervalMs)
     }

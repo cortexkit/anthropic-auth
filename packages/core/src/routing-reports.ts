@@ -14,6 +14,7 @@ import {
   latestRejectedScopedQuotaWindow,
   quotaExhaustionFromHeaders,
 } from './quota-headers.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 
 export type RoutingReportSubject = {
   accountIdentity?: string
@@ -109,7 +110,7 @@ export function reportRoutingResponse(
             outcome: 'exhausted',
             window,
             ...(reading.resetsAt
-              ? { resetsAt: Date.parse(reading.resetsAt) }
+              ? { resetsAt: parseQuotaResetTime(reading.resetsAt) }
               : {}),
           })
       }
@@ -170,7 +171,9 @@ export function reportRoutingResponse(
             noReportReason = 'no_stored_scoped_usage'
           return
         }
-        const resetsAt = scoped.resetsAt ? Date.parse(scoped.resetsAt) : NaN
+        const resetsAt = scoped.resetsAt
+          ? parseQuotaResetTime(scoped.resetsAt)
+          : NaN
         if (scoped.remainingPercent !== 0 || !(resetsAt > Date.now())) {
           noReportReason = 'stored_scoped_usage_not_full_with_future_reset'
           return
@@ -208,7 +211,7 @@ export function reportRoutingResponse(
           window: '7d',
           pool,
           ...(reading.resetsAt
-            ? { resetsAt: Date.parse(reading.resetsAt) }
+            ? { resetsAt: parseQuotaResetTime(reading.resetsAt) }
             : {}),
         })
       }

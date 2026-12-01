@@ -28,6 +28,7 @@ import {
   ensureHolderDirectory,
   ensureWindowsOwnerOnlyDirectory,
 } from './owner-only.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 import { tokenFingerprint } from './token-fingerprint.ts'
 
 // Re-export pricing for downstream packages that import it through core's
@@ -210,7 +211,7 @@ export function buildPrimeAccountStatuses(
 
 function primeNextDueAt(window?: AccountQuotaWindow): number | undefined {
   if (!window?.resetsAt) return undefined
-  const ms = Date.parse(window.resetsAt)
+  const ms = parseQuotaResetTime(window.resetsAt)
   if (!Number.isFinite(ms)) return undefined
   return ms + PRIME_DUE_OFFSET_MS
 }
@@ -595,7 +596,7 @@ function evaluateAccounts(storage: AccountStorage): AccountEvaluation[] {
 
 function storedResetMs(window?: AccountQuotaWindow): number | undefined {
   if (!window?.resetsAt) return undefined
-  const ms = Date.parse(window.resetsAt)
+  const ms = parseQuotaResetTime(window.resetsAt)
   return Number.isFinite(ms) ? ms : undefined
 }
 

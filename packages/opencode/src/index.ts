@@ -2262,7 +2262,7 @@ const anthropicAuthPlugin = async (
       error.nextRetryAt > now
     ) {
       return {
-        exhausted: false,
+        exhausted: false as const,
         message: formatQuotaBackoffMessage(error, now),
         retryAfter: Math.max(1, Math.ceil((error.nextRetryAt - now) / 1000)),
       }
@@ -2280,30 +2280,7 @@ const anthropicAuthPlugin = async (
       getQuotaNextRefreshAt(quota, storage, checkedAt) <= now
     )
       return undefined
-    const resetTimes = (['five_hour', 'seven_day'] as const).flatMap((key) => {
-      const window = quota[key]
-      const reset = window?.resetsAt ? Date.parse(window.resetsAt) : Number.NaN
-      return window &&
-        window.remainingPercent <= 0 &&
-        Number.isFinite(reset) &&
-        reset > now
-        ? [reset]
-        : []
-    })
-    return {
-      exhausted: true,
-      message: 'Claude OAuth quota is exhausted for this account.',
-      retryAfter: Math.max(
-        1,
-        Math.ceil(
-          ((resetTimes.length
-            ? Math.max(...resetTimes)
-            : now + getQuotaCheckIntervalMs(storage)) -
-            now) /
-            1000,
-        ),
-      ),
-    }
+    return { exhausted: true as const }
   }
   async function reconcileMainQuotaAccountIdentity(
     accessToken: string,

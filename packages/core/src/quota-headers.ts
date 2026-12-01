@@ -9,6 +9,7 @@ import {
   quotaFieldSource,
   quotaSnapshotOmitsFiveHour,
 } from './accounts.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 
 const PREFIX = 'anthropic-ratelimit-unified-'
 const WINDOW_KEYS: Record<string, QuotaWindowName> = {
@@ -87,7 +88,8 @@ export function latestRejectedScopedQuotaWindow(headers: Headers) {
     const id = SCOPED_WINDOW_HEADER.exec(name)?.[1]
     if (!id || headers.get(name) !== 'rejected') continue
     const reset = headerResetAt(headers, id)
-    const resetsAt = reset === undefined ? undefined : Date.parse(reset)
+    const resetsAt =
+      reset === undefined ? undefined : parseQuotaResetTime(reset)
     if (
       !latest ||
       (resetsAt !== undefined &&
