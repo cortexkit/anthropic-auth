@@ -432,6 +432,12 @@ under that home. An absolute `ANTHROPIC_AUTH_SETTINGS_FILE` explicitly opts into
 that target even alongside a store override, and its move reads only the acting
 host's resolved stores.
 
+Settings that exist only in the settings file don't reach a separate install.
+It always uses the default `client` refusal fallback and no gateway, whatever
+the shared file says. To choose `refusal_fallback`, `gateway_url` or
+`gateway_headers` for such an install, set `ANTHROPIC_AUTH_SETTINGS_FILE` to the
+absolute path of a settings file for it.
+
 ## Rollback
 
 Rolling back to the **last published release (2.11.4 at the time of writing)**
