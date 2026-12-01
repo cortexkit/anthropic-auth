@@ -815,12 +815,61 @@ describe('OC2 shared routing relay', () => {
     const f = await provedRetry()
     await f.host.response(f.first, 403, f.input)
     f.script(capacityFull(f.now + 10_000))
-    await expect(f.retry()).rejects.toMatchObject({ code: 'concurrency_full' })
+    await expect(f.retry()).rejects.toMatchObject({
+      code: 'concurrency_full',
+      message: capacityRefusalText,
+    })
     expect(f.asks).toHaveLength(2)
     expect(offeredAccounts(f.asks[1])).toEqual([workLogin])
     expect(f.clock.sleep).not.toHaveBeenCalled()
     expect(f.authorize).toHaveBeenCalledTimes(1)
     expect(f.overrides()).toEqual([])
+  })
+
+  test('an ordinary retry routing refusal vetoes the host retry without promising another try', async () => {
+    const f = await provedRetry()
+    f.warm()
+    await f.host.response(f.first, 429, f.input, { 'retry-after-ms': '2000' })
+    f.script(capacityFull(f.now + 10_000))
+    await expect(f.host.retry(true, f.input)).rejects.toMatchObject({
+      code: 'concurrency_full',
+      message: capacityRefusalText,
+    })
+    expect(f.asks).toHaveLength(2)
+    expectOrdinaryRetry(f.asks[1])
+    expect(f.clock.sleep).not.toHaveBeenCalled()
+    expect(f.authorize).toHaveBeenCalledTimes(1)
+    expect(f.overrides()).toEqual([])
+  })
+
+  test('removing both logins stops the retry instead of falling back to the first', async () => {
+    const f = await provedRetry({ fallbackOn: [503] })
+    const firstAuthorization = (await f.authorize.mock.results[0]
+      ?.value) as Awaited<ReturnType<typeof f.native.authorizeAccount>>
+    if (firstAuthorization?.route !== 'oauth')
+      throw new Error('Expected initial OAuth authorization')
+    await f.host.response(f.first, 503, f.input)
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    expectOffers(f.asks[1], [workLogin])
+    const work = await f.send()
+    expect(work.headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+    )
+
+    await f.host.response(work, 503, f.input)
+    expect(await f.retry(2)).toEqual({ retry: false })
+    expect(f.asks).toHaveLength(2)
+    expect(f.authorize).toHaveBeenCalledTimes(2)
+    expect(await f.native.authorizeAccount(f.input, 'main')).toBeUndefined()
+    await expect(
+      f.native.admitRequest?.(context(firstAuthorization.provenance)),
+    ).rejects.toThrow('policy changed before dispatch')
+
+    f.script(defaultLogin)
+    expect((await f.send()).headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+    )
+    expectOffers(f.asks[2], [defaultLogin, workLogin])
   })
 
   test('row D sticky-balanced keeps removals for the retry chain in only that session', async () => {
@@ -1282,6 +1331,79 @@ describe('OC2 shared routing relay', () => {
     expect((await f.send()).headers.get('authorization')).toBe(
       'Bearer sk-ant-oat01-oauth:anthropic:work',
     )
+  })
+
+  test('a short routing hold admits one send and a fresh 429 asks again before the provider reset', async () => {
+    const f = await provedRetry()
+    const delay = 2_000
+    const reset = f.now + 3_600_000
+    await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+    f.script({ ...defaultLogin, hold: { retry_after_ms: delay } })
+    expect(await f.retry()).toEqual({ retry: true, delay })
+    expectContinue(f, { limit_window: 'five_hour', resets_at_ms: reset })
+
+    f.advance(delay + 1)
+    const held = await f.send()
+    expect(held.headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+    )
+    const anotherAdmission = await f.native.authorizeAccount(f.input, 'main')
+    await f.host.response(held, 429, f.input, fiveHourRefusal(reset))
+    expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
+    expect(anotherAdmission).toBeUndefined()
+    expect(f.asks).toHaveLength(3)
+    expect(f.asks[2]).toMatchObject({
+      mode: 'continue',
+      exhausted: {
+        account: defaultLogin.account_id,
+        credential_id: defaultLogin.credential_id,
+        limit_window: 'five_hour',
+        resets_at_ms: reset,
+      },
+    })
+    expect((await f.send()).headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+    )
+  })
+
+  test('a 429 does not continue with a different login that now owns the default route', async () => {
+    const f = await provedRetry()
+    const reset = f.now + 3_600_000
+    await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+    f.fixture.setDefaultIdentity(changedIdentity)
+    await f.fixture.runtime.vault.refresh()
+
+    await f.retry()
+    expect(f.asks).toHaveLength(2)
+    expect(f.asks[1]?.mode).not.toBe('continue')
+    expect(f.asks[1]?.exhausted).toBeUndefined()
+    expectOffers(f.asks[1], [
+      { ...defaultLogin, account_id: changedIdentity },
+      workLogin,
+    ])
+  })
+
+  test('a continue ignores a stored weekly window that has already reset', async () => {
+    const f = await provedRetry({
+      quotaFor: (id, now) =>
+        id === 'main'
+          ? {
+              checkedAt: now,
+              source: 'poll',
+              seven_day: {
+                usedPercent: 100,
+                remainingPercent: 0,
+                checkedAt: now - 60_000,
+                resetsAt: new Date(now - 1_000).toISOString(),
+              },
+            }
+          : undefined,
+    })
+    f.readQuota()
+    const reset = f.now + 5_000
+    await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    expectContinue(f, { limit_window: 'five_hour', resets_at_ms: reset })
   })
 
   test.each(['hold', 'migrate'] as const)(

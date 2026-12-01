@@ -22,7 +22,7 @@ import {
   type NativeAnthropicAdapterDeps,
   type NativeAnthropicAttemptData,
 } from './adapter'
-import { isLimitRoutingRefusal, isTerminalPoolHold } from './source'
+import { isRetryRoutingRefusal, isTerminalPoolHold } from './source'
 
 export interface NativeAnthropicInstallation<Q, P> {
   readonly installation: OpenCode2AuthInstallation<
@@ -99,10 +99,9 @@ export async function installNativeAnthropic<Q, P>(
           retry.terminalDelay = choice.hold.delayMs
         return choice
       } catch (error) {
-        if (!retry || !isLimitRoutingRefusal(error)) throw error
+        if (!retry || !isRetryRoutingRefusal(error)) throw error
         // Common-auth catches chooser errors in retry hooks and leaves the
-        // host's retry in place. Stop it to surface a refusal from the
-        // continue or removal ask.
+        // host's retry in place. Stop it to surface the routing refusal.
         retry.refusal = error
         return { hostRetry: 'veto' }
       }

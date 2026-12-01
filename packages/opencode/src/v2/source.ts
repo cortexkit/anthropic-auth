@@ -181,12 +181,12 @@ function resetFitsRetryBudget(input: ChooseAccountInput, delayMs: number) {
 
 // Only this source may authorize the installer to bypass the ordinary cap.
 const terminalPoolHolds = new WeakSet<RetryHold>()
-const limitRoutingRefusals = new WeakSet<RoutingRefusalError>()
+const retryRoutingRefusals = new WeakSet<RoutingRefusalError>()
 
-export function isLimitRoutingRefusal(
+export function isRetryRoutingRefusal(
   error: unknown,
 ): error is RoutingRefusalError {
-  return error instanceof RoutingRefusalError && limitRoutingRefusals.has(error)
+  return error instanceof RoutingRefusalError && retryRoutingRefusals.has(error)
 }
 
 export function isTerminalPoolHold(
@@ -309,8 +309,22 @@ function isRemovalStatus(
 }
 
 // Match the pair sent to routing, not a local route id that can be reassigned.
-const routingLoginKey = (account: NativeAccountView) =>
+type RoutingLogin = Pick<NativeAccountView, 'accountIdentity' | 'credentialId'>
+const routingLoginKey = (account: RoutingLogin) =>
   JSON.stringify([account.accountIdentity, account.credentialId ?? 'local'])
+
+const servingRoutingLogin = (
+  state: State,
+  provenance: NativeSourceProvenance,
+) =>
+  provenance.kind === 'vault'
+    ? {
+        accountIdentity: state.receipt?.assertedAccountIdentity,
+        credentialId: provenance.credentialId,
+      }
+    : provenance.kind === 'local'
+      ? { accountIdentity: provenance.subject.binding.identity }
+      : state.account
 
 /**
  * An unconfirmed 429 gets at most two short same-account retries per turn.
@@ -490,19 +504,26 @@ export function createNativeAnthropicSource(
   }, options.routingWaitClock)
   const servedTurns = new Set<string>()
   const removedLogins = new Map<string, Set<string>>()
+  const isRemoved = (sessionID: string, account: RoutingLogin) =>
+    removedLogins.get(sessionID)?.has(routingLoginKey(account)) === true
   const stickyQuotaRetries = new StickyQuotaRetryCounter()
-  // The latest same-account hold granted for confirmed exhaustion, by session:
-  // the held account and when its reset, with jitter, ends. Entries leave with
-  // forgetSession, which also bounds the map.
+  // Local waits target the provider reset; an explicit routing hold sets its
+  // own wait deadline and reserves one send independently of the reset.
   const grantedHolds = new Map<
     string,
     {
       accountId: string
       accountIdentity?: string
-      untilMs: number
       login?: string
-      admissionOnly?: true
-    }
+    } & (
+      | {
+          routingWaitUntilMs: number
+          scopeKey: string
+          untilMs?: never
+          admissionOnly?: never
+        }
+      | { untilMs: number; admissionOnly?: true; routingWaitUntilMs?: never }
+    )
   >()
   const turnIds = new Map<string, string>()
   // Vault mode keeps session affinity in its own file, named by the snapshot,
@@ -552,7 +573,7 @@ export function createNativeAnthropicSource(
   const retries = new Map<string, Retry>()
   const refusalHeaders = new Map<
     string,
-    { sessionID: string; headers: Headers; receivedAt: number }
+    { sessionID: string; headers: Headers; receivedAt: number; login: string }
   >()
   const recoveries = new Map<string, Retry[]>()
   const sessions = new Map<string, AbortController>()
@@ -652,6 +673,7 @@ export function createNativeAnthropicSource(
     extraSend?: NativeAnthropicSendScope['extraSend'],
   ) =>
     nativeAccountCanServe(account) &&
+    !isRemoved(sessionID, account) &&
     (extraSend
       ? account.type === 'oauth' &&
         extraSendPolicy(account, snapshot, modelID, sessionID, extraSend.kind)
@@ -715,7 +737,8 @@ export function createNativeAnthropicSource(
   ) => {
     const refusalKey = key({ ...scope, modelID }, account.id)
     const refusal = refusalHeaders.get(refusalKey)
-    if (!refusal || !account.quota) return refusal?.headers
+    if (!refusal || refusal.login !== routingLoginKey(account)) return undefined
+    if (!account.quota) return refusal.headers
     const rejected = quotaExhaustionFromHeaders(
       refusal.headers,
       modelID,
@@ -778,7 +801,10 @@ export function createNativeAnthropicSource(
     const account = snapshot.accounts.find(
       (row) => row.id === input.rerouteFrom?.accountId && row.type === 'oauth',
     )
-    if (!account) return undefined
+    if (!account || isRemoved(input.sessionID, account)) return undefined
+    const refusal = refusalHeaders.get(key({ ...input, modelID }, account.id))
+    // The default route can be reassigned without changing its local id.
+    if (refusal && refusal.login !== routingLoginKey(account)) return undefined
     const responseHeaders = refusalInForce(
       input,
       account,
@@ -816,20 +842,29 @@ export function createNativeAnthropicSource(
       decision.reason === 'unconfirmed-retry-limit'
     )
       return { kind: 'unconfirmed' as const, account, delayMs: undefined }
-    const exhausted = chooseExhaustedWindow(
-      provedLimitWindows(responseHeaders ?? new Headers(), quota, modelID, now),
+    const proof = provedLimitWindows(
+      responseHeaders ?? new Headers(),
+      quota,
+      modelID,
       now,
     )
-    const observedAtMs = refusalHeaders.get(
-      key({ ...input, modelID }, account.id),
-    )?.receivedAt
+    // An expired reading is not an exhausted window with an unknown reset.
+    const exhausted = chooseExhaustedWindow(
+      {
+        ...proof,
+        windows: proof.windows.filter(
+          ({ resetsAtMs }) => resetsAtMs === undefined || resetsAtMs > now,
+        ),
+      },
+      now,
+    )
     const holdUntilMs = holdMs === undefined ? undefined : now + holdMs
     return {
       kind: 'proved' as const,
       account,
       holdUntilMs,
       exhausted,
-      observedAtMs,
+      observedAtMs: refusal?.receivedAt,
     }
   }
 
@@ -842,8 +877,23 @@ export function createNativeAnthropicSource(
     const held = grantedHolds.get(scope.sessionID)
     return (
       held?.accountId === account.id &&
+      held.untilMs !== undefined &&
       now < held.untilMs &&
       (forAdmission || !held.admissionOnly)
+    )
+  }
+  const hasRoutingReservation = (
+    scope: RequestScope,
+    account: NativeAccountView,
+    modelID: string,
+    login: string | undefined,
+  ) => {
+    const held = grantedHolds.get(scope.sessionID)
+    return (
+      held?.routingWaitUntilMs !== undefined &&
+      held.scopeKey === key({ ...scope, modelID }, account.id) &&
+      held.accountIdentity === account.accountIdentity &&
+      held.login === login
     )
   }
   const confirmedBlocker = (
@@ -855,8 +905,9 @@ export function createNativeAnthropicSource(
     login = confirmedRefusalLogin(account),
   ) =>
     !ignoreGrantedHold &&
-    grantedHolds.get(scope.sessionID)?.login === login &&
-    hasGrantedHold(scope, account, now, true)
+    (hasRoutingReservation(scope, account, modelID, login) ||
+      (grantedHolds.get(scope.sessionID)?.login === login &&
+        hasGrantedHold(scope, account, now, true)))
       ? undefined
       : confirmedRefusals.blocker(
           login,
@@ -994,7 +1045,8 @@ export function createNativeAnthropicSource(
       []
     const declines: NativeAccountView[] = []
     for (const account of snapshot.accounts) {
-      if (account.type !== 'oauth') continue
+      if (account.type !== 'oauth' || isRemoved(input.sessionID, account))
+        continue
       const policy = routingRelay.policy(
         input.sessionID,
         account,
@@ -1127,7 +1179,10 @@ export function createNativeAnthropicSource(
     // Include accounts blocked by a quota floor: they can be the first to
     // recover, but an unknown or stale blocker cannot justify a long wait.
     const eligible = snapshot.accounts.filter(
-      (row) => row.type === 'oauth' && nativeAccountCanServe(row),
+      (row) =>
+        row.type === 'oauth' &&
+        nativeAccountCanServe(row) &&
+        !isRemoved(input.sessionID, row),
     )
     if (!eligible.some((row) => row.id === input.rerouteFrom?.accountId))
       return undefined
@@ -1175,25 +1230,29 @@ export function createNativeAnthropicSource(
   ) => {
     const refused = input.rerouteFrom
     const held = grantedHolds.get(input.sessionID)
+    const waitUntil = held?.routingWaitUntilMs ?? held?.untilMs
     if (
       input.phase !== 'retry' ||
       refused?.limit.status !== 429 ||
       held?.accountId !== refused.accountId ||
-      held.untilMs <= Date.now()
+      waitUntil === undefined ||
+      waitUntil <= Date.now()
     )
       return undefined
-    const served = servedAccounts.get(
-      key({ ...input, modelID }, held.accountId),
-    )
+    const scopeKey = key({ ...input, modelID }, held.accountId)
+    if (held.routingWaitUntilMs !== undefined && held.scopeKey !== scopeKey)
+      return undefined
+    const served = servedAccounts.get(scopeKey)
     const account = snapshot.accounts.find((row) => row.id === held.accountId)
     if (
       account &&
       nativeAccountCanServe(account) &&
+      !isRemoved(input.sessionID, account) &&
       account.accountIdentity === held.accountIdentity &&
       confirmedRefusalLogin(account) === held.login &&
       (!served || sameAccount(account, served.account))
     )
-      return held.untilMs
+      return waitUntil
   }
   const recordServed = (scope: RequestScope, account: NativeAccountView) => {
     servedBy.set(scope.sessionID, account.id)
@@ -1212,24 +1271,29 @@ export function createNativeAnthropicSource(
     active: { signal: AbortSignal },
     scope: NativeAnthropicSendScope,
     onRefusal?: (reason: NativeAccountRefusalReason) => void,
-    login?: string,
+    send?: { login: string | undefined; routingLogin: RoutingLogin },
   ) => {
     const current = await readSnapshot(active.signal, modelID)
     active.signal.throwIfAborted()
     syncDumpEnabled(current)
     assertTransport(current, route === 'oauth' ? gateway() : undefined)
     const account = current.accounts.find((row) => row.id === accountId)
+    const sameLogin =
+      !send ||
+      (account &&
+        routingLoginKey(send.routingLogin) === routingLoginKey(account))
     if (
       !account ||
       account.type !== route ||
       !eligible(account, current, modelID, scope.sessionID, scope.extraSend) ||
+      (send && isRemoved(scope.sessionID, send.routingLogin)) ||
       confirmedBlocker(
         scope,
         account,
         modelID,
-        !!scope.extraSend,
+        !!scope.extraSend || !sameLogin,
         Date.now(),
-        login,
+        send?.login,
       ) ||
       (scope.extraSend &&
         (credentialFor(account) !== scope.extraSend.credentialId ||
@@ -1248,6 +1312,15 @@ export function createNativeAnthropicSource(
       )
       if (!hasFreshGeneralExhaustion(main, current.policyStorage)) return false
     }
+    // Both credential lookup and final admission need the reservation, but
+    // only the final check spends it. A second send must pass normal policy.
+    if (
+      send &&
+      !scope.extraSend &&
+      sameLogin &&
+      hasRoutingReservation(scope, account, modelID, send.login)
+    )
+      grantedHolds.delete(scope.sessionID)
     return { snapshot: current, account }
   }
 
@@ -1576,9 +1649,6 @@ export function createNativeAnthropicSource(
       }
       const lastRefuser = input.rerouteFrom?.accountId
       const sharedRouting = hasSharedRouting()
-      let removed = sharedRouting
-        ? removedLogins.get(input.sessionID)
-        : undefined
       const heldUntil = sharedRouting
         ? heldRetryUntil(input, snapshot, modelID)
         : undefined
@@ -1589,6 +1659,8 @@ export function createNativeAnthropicSource(
           input.sessionID,
           Math.max(0, heldUntil - Date.now()),
         )
+      if (grantedHolds.get(input.sessionID)?.routingWaitUntilMs !== undefined)
+        grantedHolds.delete(input.sessionID)
       const failure = sharedRouting
         ? sharedQuotaFailure(input, snapshot, modelID, true)
         : undefined
@@ -1615,7 +1687,7 @@ export function createNativeAnthropicSource(
         proved?.exhausted &&
         proved.account.accountIdentity &&
         nativeAccountCanServe(proved.account) &&
-        !removed?.has(routingLoginKey(proved.account))
+        !isRemoved(input.sessionID, proved.account)
           ? {
               ...proved.exhausted,
               accountIdentity: proved.account.accountIdentity,
@@ -1626,7 +1698,8 @@ export function createNativeAnthropicSource(
       if (
         proved?.holdUntilMs !== undefined &&
         !continueFrom &&
-        nativeAccountCanServe(proved.account)
+        nativeAccountCanServe(proved.account) &&
+        !isRemoved(input.sessionID, proved.account)
       )
         return localLimitHold(proved.account, proved.holdUntilMs)
       // An exhausted window with no routing pool name cannot go on the wire.
@@ -1644,15 +1717,16 @@ export function createNativeAnthropicSource(
             !continueFrom &&
             (failure?.kind !== 'unconfirmed' || failure.delayMs === undefined)))
       if (removal) {
+        let removed = removedLogins.get(input.sessionID)
         if (!removed) {
           removed = new Set()
           removedLogins.set(input.sessionID, removed)
         }
         removed.add(routingLoginKey(refusedLogin))
       }
-      const offerPool = removed
-        ? snapshot.accounts.filter((row) => !removed?.has(routingLoginKey(row)))
-        : snapshot.accounts
+      const offerPool = snapshot.accounts.filter(
+        (row) => !isRemoved(input.sessionID, row),
+      )
       const candidates = routingCandidates(offerPool)
       const askOptions = {
         // OpenCode times this middleware without aborting it and offers no
@@ -1673,7 +1747,7 @@ export function createNativeAnthropicSource(
         ),
       }
       const noOffer =
-        removed !== undefined &&
+        removedLogins.has(input.sessionID) &&
         !candidates.some((account) => account.accountIdentity)
       if (noOffer)
         routingRelay.override(input.sessionID, 'no remaining account to offer')
@@ -1701,11 +1775,27 @@ export function createNativeAnthropicSource(
               )
             } catch (error) {
               if (
-                (removal || continueFrom) &&
-                error instanceof RoutingRefusalError
+                input.phase !== 'retry' ||
+                !(error instanceof RoutingRefusalError)
               )
-                limitRoutingRefusals.add(error)
-              throw error
+                throw error
+              // The host will not retry a refused ask; capacity text must
+              // tell the user to retry manually rather than promise a retry.
+              const refusal =
+                error.code === 'concurrency_full'
+                  ? new RoutingRefusalError(
+                      {
+                        code: error.code,
+                        resetsAtMs: error.resetsAtMs,
+                        retryAfterSecs: error.retryAfterSecs,
+                      },
+                      Date.now(),
+                      true,
+                      error.reason,
+                    )
+                  : error
+              retryRoutingRefusals.add(refusal)
+              throw refusal
             }
           })
       active.signal.throwIfAborted()
@@ -1753,7 +1843,7 @@ export function createNativeAnthropicSource(
             const ineligibleReason: WarmRetryRejection | undefined =
               eligibleIds.has(id)
                 ? undefined
-                : id === lastRefuser
+                : id === lastRefuser || isRemoved(input.sessionID, account)
                   ? 'excluded'
                   : (limits?.[0] ??
                     (blocker
@@ -1851,12 +1941,19 @@ export function createNativeAnthropicSource(
             if (implicitHoldUntil !== undefined)
               return localLimitHold(account, implicitHoldUntil)
             if (advice.hold) {
-              permitHeldAdmission(input, account, modelID)
+              const routingWaitUntilMs = Date.now() + advice.hold.retry_after_ms
+              grantedHolds.set(input.sessionID, {
+                accountId: account.id,
+                accountIdentity: account.accountIdentity,
+                login: confirmedRefusalLogin(account),
+                routingWaitUntilMs,
+                scopeKey: key({ ...input, modelID }, account.id),
+              })
               startRoutingWait({
                 sessionId: input.sessionID,
                 reason: 'routing_hold',
                 delayMs: advice.hold.retry_after_ms,
-                nextMs: Date.now() + advice.hold.retry_after_ms,
+                nextMs: routingWaitUntilMs,
               })
               return { hold: { delayMs: advice.hold.retry_after_ms } }
             }
@@ -1904,7 +2001,11 @@ export function createNativeAnthropicSource(
         const account = snapshot.accounts.find(
           (row) => row.id === lastRefuser && sameAccount(row, proved.account),
         )
-        if (account && nativeAccountCanServe(account))
+        if (
+          account &&
+          nativeAccountCanServe(account) &&
+          !isRemoved(input.sessionID, account)
+        )
           return localLimitHold(account, proved.holdUntilMs)
       }
       const refused = oauth.find((row) => row.id === lastRefuser)
@@ -2511,7 +2612,10 @@ export function createNativeAnthropicSource(
           { signal: responseSignal(state, input.signal) },
           input,
           onRefusal,
-          servingLogin(input.provenance),
+          {
+            login: servingLogin(input.provenance),
+            routingLogin: servingRoutingLogin(state, input.provenance),
+          },
         ))
       if (!state || !admission)
         throw new Error(
@@ -2820,6 +2924,9 @@ export function createNativeAnthropicSource(
             sessionID: input.sessionID,
             headers,
             receivedAt,
+            login: routingLoginKey(
+              servingRoutingLogin(state, input.provenance),
+            ),
           })
           if (refusalHeaders.size > 512) {
             const oldest = refusalHeaders.keys().next().value
