@@ -3939,16 +3939,25 @@ describe('Pi API fallback routing helpers', () => {
     globalThis.fetch = mock(
       async (input: string | URL | Request, init?: RequestInit) => {
         const url = input instanceof Request ? input.url : input.toString()
+        const authorization =
+          new Headers(init?.headers).get('authorization') ?? ''
         if (url.includes('/api/oauth/usage')) {
           usageRequests.push(url)
           return Response.json({
-            five_hour: { utilization: 0 },
+            five_hour: {
+              // Keep the exhausted main out of the report-only routing test
+              // when the quota snapshot is refreshed between host retries.
+              utilization:
+                retryBudget &&
+                reporting === 'unconfirmed' &&
+                authorization === 'Bearer sk-ant-oat01-main-access'
+                  ? 100
+                  : 0,
+            },
             seven_day: { utilization: 10 },
           })
         }
         if (!url.includes('/v1/messages')) return Response.json({})
-        const authorization =
-          new Headers(init?.headers).get('authorization') ?? ''
         authorizations.push(authorization)
         if (retryBudget || authorization.includes('full-access'))
           return Response.json(
@@ -4047,11 +4056,18 @@ describe('Pi API fallback routing helpers', () => {
         throw new Error('Third refusal did not move to an account')
       expect(await send('pi-budget', 2)).toEqual([replacement])
       expect(await send('pi-budget', 2)).toEqual([replacement])
-      expect(await send('pi-budget', 2)).toEqual([replacement, initial])
+      expect(await send('pi-budget', 2)).toEqual(
+        reporting === 'unconfirmed' ? [replacement] : [replacement, initial],
+      )
       expect(await send('pi-other-budget', 1)).toEqual([other])
       expect(await send('pi-other-budget', 1)).toHaveLength(2)
       clearPiStickyQuotaRetries(storagePath, 'pi-budget')
-      expect(await send('pi-budget', 2)).toEqual([initial])
+      if (reporting === 'unconfirmed') {
+        expect(await send('pi-budget', 2)).toEqual([])
+        expect(await send('pi-budget', 3)).toEqual([initial])
+      } else {
+        expect(await send('pi-budget', 2)).toEqual([initial])
+      }
       expect(pluginWaits).toBe(0)
       if (reporting) {
         await Bun.sleep(10)

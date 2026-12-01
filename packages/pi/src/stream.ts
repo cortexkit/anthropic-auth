@@ -1318,6 +1318,7 @@ async function sendAnthropicRequestAttempt(
     storagePath: string
     oauthAccountId?: string
     routingChoice?: RoutingChoice
+    routingHoldAdmission?: { used: boolean }
     routingRelay?: ReturnType<typeof createRoutingRelay>
     onStoredRoutingScope?: (scope: OAuthQuotaSnapshot['scoped']) => void
     expectedAccountIdentity?: string
@@ -1358,6 +1359,26 @@ async function sendAnthropicRequestAttempt(
   const keep = deps.cacheKeep ?? cacheKeepManager
   const roundEngine = rounds
   const realSession = options.streamOptions?.sessionId
+  const retryKey =
+    realSession && piQuotaRetryKey(options.storagePath, realSession)
+  const turnId = realSession && piQuotaTurnId(options.context, realSession)
+  const removedLogin = (
+    account: Pick<NativeAccountView, 'accountIdentity' | 'credentialId'>,
+  ) =>
+    retryKey &&
+    turnId !== undefined &&
+    piHasRoutingAccessor() &&
+    piRemovedLoginKeys(retryKey, turnId)?.has(piRoutingLoginKey(account))
+  const attemptWasRemoved = (attempt: PiNativeAttempt) =>
+    removedLogin({
+      accountIdentity: attempt.accountIdentity,
+      credentialId:
+        attempt.source === 'vault' ? attempt.receipt.credentialId : undefined,
+    })
+  const checkRemovedLogin = (attempt: PiNativeAttempt) => {
+    if (attemptWasRemoved(attempt))
+      throw new Error('The selected OAuth login was removed for this turn.')
+  }
   const forkHead = piForkHeadSession(options.streamOptions)
   const primary =
     !options.prime && !forkHead
@@ -1428,6 +1449,8 @@ async function sendAnthropicRequestAttempt(
   setDumpEnabled(isDumpPersistentlyEnabled(storage))
   const routeId = options.oauthAccountId ?? STICKY_ROUTING_MAIN_ACCOUNT_ID
   const selected = snapshot.accounts.find((account) => account.id === routeId)
+  if (!options.apiAccount && selected && removedLogin(selected))
+    throw new Error('The selected OAuth login was removed for this turn.')
   let verifiedUuid = options.apiAccount ? undefined : selected?.accountIdentity
   if (
     options.expectedAccountIdentity &&
@@ -1792,18 +1815,25 @@ async function sendAnthropicRequestAttempt(
       native.markUsed(attempt, servingRuntime),
     )
   }
+  const heldAdmission = options.routingHoldAdmission
+  let heldAttempt: PiNativeAttempt | undefined
   const takeAttempt = async () => {
-    const attempt =
-      nextAttempt ??
-      (await native.authorize(
+    const resumeRoutingHold = heldAdmission && !heldAdmission.used
+    let attempt = nextAttempt
+    if (!attempt) {
+      attempt = await native.authorize(
         routeId,
         init.signal ?? undefined,
         targetPlan ? physicalModel : requestedModel,
         'serve',
         options.routingChoice,
-      ))
+        resumeRoutingHold,
+      )
+      if (resumeRoutingHold) heldAttempt = attempt
+    }
     nextAttempt = undefined
     await options.prime?.checkAccount(attempt)
+    checkRemovedLogin(attempt)
     if (attempt.accountIdentity !== verifiedUuid)
       throw new Error('Pi native OAuth route identity changed')
     if (
@@ -1826,6 +1856,11 @@ async function sendAnthropicRequestAttempt(
       forkCredential = credential
     }
     return attempt
+  }
+  const useHeldAdmission = (attempt: PiNativeAttempt) => {
+    // Preparatory authorization (such as building a message thread) is not
+    // a send. Spend the hold only once the authorized attempt is dispatched.
+    if (heldAdmission && attempt === heldAttempt) heldAdmission.used = true
   }
   let relayConfig = options.apiAccount
     ? null
@@ -2189,6 +2224,7 @@ async function sendAnthropicRequestAttempt(
         const payer = piBillingPayer(attempt)
         if (
           !targetAllowed(model, view, refusalRetry) ||
+          attemptWasRemoved(attempt) ||
           account?.accountIdentity !== payer.accountId ||
           piCredentialId(account) !== payer.credentialId
         )
@@ -2237,7 +2273,8 @@ async function sendAnthropicRequestAttempt(
       if (!refusalRetry && relayedOrigin) {
         const config = relayConfig
         if (!config || !candidate) throw new Error('Relay is unavailable')
-        const payer = piBillingPayer(candidate)
+        const relayedCandidate = candidate
+        const payer = piBillingPayer(relayedCandidate)
         const relayHeaders = new Headers(headers)
         relayHeaders.delete('content-length')
         relayHeaders.delete('content-encoding')
@@ -2253,6 +2290,7 @@ async function sendAnthropicRequestAttempt(
           authorizeAttempt: async () => {
             if (!currentPrimary(payer) || resolvedUrl() !== url)
               throw new Error('Source resend is stale')
+            checkRemovedLogin(relayedCandidate)
             assertHostAuthorityStable()
             return {
               headers: relayHeaders,
@@ -2296,6 +2334,7 @@ async function sendAnthropicRequestAttempt(
       return sendDirect()
 
       async function sendDirect() {
+        if (candidate) checkRemovedLogin(candidate)
         direct = true
         const response = await fetchResponse(url, {
           method: 'POST',
@@ -2496,6 +2535,14 @@ async function sendAnthropicRequestAttempt(
     }
     const physicalFetch = async (destination: URL, request: RequestInit) => {
       const requestHeaders = new Headers(request.headers)
+      // The gzip transport can retry with an uncompressed body. That is a
+      // second physical send and needs ordinary authorization after a hold.
+      if (heldAdmission?.used && attempt && attempt === heldAttempt) {
+        attempt = await takeAttempt()
+        secret = piAttemptAccessToken(attempt)
+        requestHeaders.set('authorization', `Bearer ${secret}`)
+        request = { ...request, headers: requestHeaders }
+      }
       const sentBody = wireBodyText
       const lifecycle = attempt && lifecycleFor(attempt)
       const billing = await billingInput(
@@ -2525,6 +2572,7 @@ async function sendAnthropicRequestAttempt(
             headers: requestHeaders,
             lifecycle,
           }
+        if (attempt) checkRemovedLogin(attempt)
         markRoundSent(attempt)
         if (roundRequest)
           roundEngine.reportRoundSend(roundRequest, options.hostRequestId)
@@ -2534,6 +2582,7 @@ async function sendAnthropicRequestAttempt(
             ? AbortSignal.any([request.signal, deadline])
             : deadline
         }
+        if (attempt) useHeldAdmission(attempt)
         raw = await fetchResponse(
           destination,
           primeSignal ? { ...request, signal: primeSignal } : request,
@@ -2802,9 +2851,11 @@ async function sendAnthropicRequestAttempt(
           headers: authorizedHeaders,
           lifecycle,
         }
+        checkRemovedLogin(attempt)
         markRoundSent(attempt)
         if (roundRequest)
           roundEngine.reportRoundSend(roundRequest, options.hostRequestId)
+        useHeldAdmission(attempt)
         return {
           headers: authorizedHeaders,
           billing,
@@ -3287,6 +3338,18 @@ async function executeWithFallback(options: {
     options.model.id,
   )
   let storage = snapshot.policyStorage
+  const routingRelay = routingState.relay
+  const routingSessionId = options.streamOptions?.sessionId
+  const retryKey = routingSessionId
+    ? piQuotaRetryKey(options.storagePath, routingSessionId)
+    : ''
+  const turnId = routingSessionId
+    ? piQuotaTurnId(options.context, routingSessionId)
+    : ''
+  const sharedRouting = !!routingSessionId && piHasRoutingAccessor()
+  const wasRemoved = (account: NativeAccountView) =>
+    sharedRouting &&
+    piRemovedLoginKeys(retryKey, turnId)?.has(piRoutingLoginKey(account))
   const accountView = (id: string) =>
     snapshot.accounts.find((account) => account.id === id)
   const vaultAccountIdentities = () => {
@@ -3308,7 +3371,11 @@ async function executeWithFallback(options: {
           (account.lastRefreshError?.nextRetryAt ?? 0) <= Date.now()),
     )
   }
-  const primaryAvailable = () => nativeReady(STICKY_ROUTING_MAIN_ACCOUNT_ID)
+  const routeReady = (id: string) => {
+    const account = accountView(id)
+    return account && !wasRemoved(account) && nativeReady(id)
+  }
+  const primaryAvailable = () => routeReady(STICKY_ROUTING_MAIN_ACCOUNT_ID)
   let { quotaManager, getUsableFallbackAccounts } = getPiRoutingServices(
     options.storagePath,
     snapshot,
@@ -3409,7 +3476,7 @@ async function executeWithFallback(options: {
       if (!nativeAccountCanServe(configured) || !isOAuthAccount(configured))
         continue
       const account = usableById.get(configured.id) ?? configured
-      if (!nativeReady(account.id)) continue
+      if (!routeReady(account.id)) continue
       let accountQuota =
         quotaManager.getFallback(account.id, account)?.quota ?? account.quota
       if (
@@ -3431,8 +3498,11 @@ async function executeWithFallback(options: {
         account,
       })
     }
+    // Both new placements and cached pins use this pool. A removal may have
+    // landed while a quota poll was in flight.
+    const availableRoutes = allRoutes.filter((route) => routeReady(route.id))
     const retainAccountIds = new Set(
-      allRoutes.flatMap((route) => {
+      availableRoutes.flatMap((route) => {
         const refreshError =
           route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
             ? storage?.refresh?.mainLastRefreshError
@@ -3481,46 +3551,53 @@ async function executeWithFallback(options: {
       }),
     )
     const usableIds = new Set(usableFallbacks.map((account) => account.id))
-    const candidates: StickyRouteCandidate[] = allRoutes.flatMap((route) => {
-      const quota = quotaSnapshotHasStandardWindows(route.quota)
-        ? route.quota
-        : undefined
-      const accountId =
-        route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID ? undefined : route.id
-      const quotaState: QuotaState = quota
-        ? { kind: 'known', quota }
-        : { kind: 'unknown' }
-      const passesKillswitch =
-        !isKillswitchEnabled(storage) ||
-        killswitchPassesPolicy(
-          quotaState.kind === 'known' ? quotaState.quota : undefined,
-          storage,
-          accountId,
-          modelId,
-        )
-      const passes =
-        passesKillswitch &&
-        (quotaState.kind === 'unknown' ||
-          (quotaSnapshotPassesPolicy(quotaState.quota, storage) &&
-            quotaSnapshotPassesModelScope(quotaState.quota, modelId, storage) &&
-            (route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID ||
-              usableIds.has(route.id))))
-      return passes
-        ? [
-            {
-              accountId: route.id,
-              quota: quotaState,
-              order: route.order,
-            },
-          ]
-        : []
-    })
-    return { allRoutes, candidates, retainAccountIds }
+    const candidates: StickyRouteCandidate[] = availableRoutes.flatMap(
+      (route) => {
+        const quota = quotaSnapshotHasStandardWindows(route.quota)
+          ? route.quota
+          : undefined
+        const accountId =
+          route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID ? undefined : route.id
+        const quotaState: QuotaState = quota
+          ? { kind: 'known', quota }
+          : { kind: 'unknown' }
+        const passesKillswitch =
+          !isKillswitchEnabled(storage) ||
+          killswitchPassesPolicy(
+            quotaState.kind === 'known' ? quotaState.quota : undefined,
+            storage,
+            accountId,
+            modelId,
+          )
+        const passes =
+          passesKillswitch &&
+          (quotaState.kind === 'unknown' ||
+            (quotaSnapshotPassesPolicy(quotaState.quota, storage) &&
+              quotaSnapshotPassesModelScope(
+                quotaState.quota,
+                modelId,
+                storage,
+              ) &&
+              (route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID ||
+                usableIds.has(route.id))))
+        return passes
+          ? [
+              {
+                accountId: route.id,
+                quota: quotaState,
+                order: route.order,
+              },
+            ]
+          : []
+      },
+    )
+    return { allRoutes: availableRoutes, candidates, retainAccountIds }
   }
 
   async function primaryQuotaRefreshConfirmsExhausted() {
     await refreshRoutingSnapshot()
-    if (!primaryAvailable() || !mainAccountId) return false
+    if (!nativeReady(STICKY_ROUTING_MAIN_ACCOUNT_ID) || !mainAccountId)
+      return false
     try {
       const quota = await quotaManager.refreshMain(mainAccountId, '')
       const entry = quotaManager.getMain(mainAccountId)
@@ -3612,7 +3689,7 @@ async function executeWithFallback(options: {
       usableOAuth.map((account) => [account.id, account]),
     )
     const oauthRoute = (configured: OAuthAccount) => {
-      if (routeOptions.apiOnly || !nativeReady(configured.id)) return undefined
+      if (routeOptions.apiOnly || !routeReady(configured.id)) return undefined
       const account = usableOAuthById.get(configured.id) ?? configured
       const quota = fallbackQuota(account)
       if (
@@ -3658,7 +3735,7 @@ async function executeWithFallback(options: {
           warm ? remainingOAuth.indexOf(warm) : 0,
           1,
         )
-        if (!account) continue
+        if (!account || !routeReady(account.id)) continue
         accountSent = account
         response = await sendAnthropicRequest({
           ...options,
@@ -3710,8 +3787,6 @@ async function executeWithFallback(options: {
     return sawPaidLaneRoute ? skippedPaidLaneStart : null
   }
 
-  const routingRelay = routingState.relay
-  const routingSessionId = options.streamOptions?.sessionId
   if (piForkHeadSession(options.streamOptions) && routingSessionId) {
     const signal = options.streamOptions?.signal
     // The account comes only from the shared routing answer for the fork's
@@ -3744,7 +3819,7 @@ async function executeWithFallback(options: {
     const account = snapshot.accounts.find((candidate) =>
       routingChoiceMatches(advice, candidate),
     )
-    if (!account || !nativeReady(account.id) || advice.hold)
+    if (!account || !routeReady(account.id) || advice.hold)
       throw new PiForkRefusal('account')
     try {
       const inspected = await raceWithSignal(signal, async () =>
@@ -3823,18 +3898,8 @@ async function executeWithFallback(options: {
       throw new PiForkRefusal('failed')
     }
   }
-  const retryKey = routingSessionId
-    ? piQuotaRetryKey(options.storagePath, routingSessionId)
-    : ''
-  const turnId = routingSessionId
-    ? piQuotaTurnId(options.context, routingSessionId)
-    : ''
-  const sharedRouting = !!routingSessionId && piHasRoutingAccessor()
   if (sharedRouting && piRemovedLogins.get(retryKey)?.turnId !== turnId)
     piRemovedLogins.delete(retryKey)
-  const wasRemoved = (account: NativeAccountView) =>
-    sharedRouting &&
-    piRemovedLoginKeys(retryKey, turnId)?.has(piRoutingLoginKey(account))
   const routingOffers = () =>
     routingCandidates(snapshot.accounts).filter(
       (account) => !wasRemoved(account),
@@ -3886,7 +3951,7 @@ async function executeWithFallback(options: {
   let advisedAccountId = advice
     ? snapshot.accounts.find(
         (account) =>
-          routingChoiceMatches(advice, account) && nativeReady(account.id),
+          routingChoiceMatches(advice, account) && routeReady(account.id),
       )?.id
     : undefined
   if (advice && !advisedAccountId)
@@ -4155,8 +4220,7 @@ async function executeWithFallback(options: {
           return (
             account &&
             routingChoiceMatches(answer, account) &&
-            nativeReady(candidate.id) &&
-            !wasRemoved(account)
+            routeReady(candidate.id)
           )
         })
       }
@@ -4166,6 +4230,7 @@ async function executeWithFallback(options: {
         retryAfterSeconds: number,
         upstream?: Headers,
         routingHold = false,
+        refusedLoginChoice?: RoutingChoice,
       ) => {
         const headers = new Headers(upstream)
         headers.set('content-type', 'application/json')
@@ -4192,8 +4257,12 @@ async function executeWithFallback(options: {
           {
             accountId: heldAccountId,
             accountIdentity: heldAccountIdentity,
-            resetAt: Date.now() + retryAfterSeconds * 1000,
+            resetAt:
+              Date.now() +
+              (refusedLoginChoice?.hold?.retry_after_ms ??
+                retryAfterSeconds * 1000),
             reason: routingHold ? 'routing_hold' : 'account_limit',
+            refusedLoginChoice,
           },
         )
       }
@@ -4316,6 +4385,7 @@ async function executeWithFallback(options: {
                     Math.ceil(answer.hold.retry_after_ms / 1000),
                     undefined,
                     true,
+                    answer,
                   )
                 if (decision.action === 'hold')
                   return holdResponse(
@@ -4787,11 +4857,13 @@ export function streamCortexKitAnthropic(
           resume: async (hold) => {
             const native = getPiNativeRuntime(storagePath)
             const before = await native.requestView(options?.signal, model.id)
+            const heldAccount =
+              hold &&
+              before.accounts.find((account) => account.id === hold.accountId)
             if (
               hold &&
               (!hold.accountIdentity ||
-                before.accounts.find((account) => account.id === hold.accountId)
-                  ?.accountIdentity !== hold.accountIdentity)
+                heldAccount?.accountIdentity !== hold.accountIdentity)
             )
               throw new Error(
                 'The selected OAuth account changed while waiting.',
@@ -4836,17 +4908,19 @@ export function streamCortexKitAnthropic(
             if (!hold) return executeWithFallback(request)
             const advice = await routingState.advice
             const sessionId = options?.sessionId
-            if (
-              advice &&
-              sessionId &&
-              piHasRoutingAccessor() &&
-              piRoutingChoiceWasRemoved(
-                advice,
-                piQuotaRetryKey(storagePath, sessionId),
-                piQuotaTurnId(context, sessionId),
+            if (sessionId && piHasRoutingAccessor()) {
+              const retryKey = piQuotaRetryKey(storagePath, sessionId)
+              const turnId = piQuotaTurnId(context, sessionId)
+              if (
+                (advice &&
+                  piRoutingChoiceWasRemoved(advice, retryKey, turnId)) ||
+                (heldAccount &&
+                  piRemovedLoginKeys(retryKey, turnId)?.has(
+                    piRoutingLoginKey(heldAccount),
+                  ))
               )
-            )
-              return executeWithFallback(request)
+                return executeWithFallback(request)
+            }
             const inspected = await firstStreamingError(
               await sendAnthropicRequest({
                 ...request,
@@ -4854,6 +4928,10 @@ export function streamCortexKitAnthropic(
                 expectedAccountIdentity: hold.accountIdentity,
                 routingRelay: routingState.relay,
                 routingChoice: advice,
+                routingHoldAdmission:
+                  advice && advice === hold.refusedLoginChoice
+                    ? { used: false }
+                    : undefined,
               }),
             )
             if (inspected.preflight instanceof Response) {

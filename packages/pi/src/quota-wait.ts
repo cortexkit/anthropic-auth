@@ -3,6 +3,7 @@ import {
   createQuotaRefusalResponse,
   hostRetryResponse,
   quotaRefusalDetails,
+  type RoutingChoice,
   resetWaitDelayMs,
   startRoutingWait,
 } from '@cortexkit/anthropic-auth-core'
@@ -19,6 +20,7 @@ export type PiAccountHold = {
   accountIdentity?: string
   resetAt: number
   reason?: 'account_limit' | 'routing_hold'
+  refusedLoginChoice?: RoutingChoice
 }
 
 const holds = new WeakMap<Response, PiAccountHold>()
@@ -97,7 +99,10 @@ export async function withPiQuotaWait(input: {
   )
     return response
   const options = input.wait ?? {}
-  const waitMs = resetWaitDelayMs(original) ?? clampHostRetryMs(delay)
+  const now = options.now?.() ?? Date.now()
+  const waitMs = hold?.refusedLoginChoice
+    ? Math.max(0, hold.resetAt - now)
+    : (resetWaitDelayMs(original) ?? clampHostRetryMs(delay))
   void response.body?.cancel().catch(() => {})
   input.signal?.throwIfAborted()
   // An unknown reset's retry hint is not evidence that waiting can help this request.
@@ -110,21 +115,28 @@ export async function withPiQuotaWait(input: {
     sessionId: input.sessionId,
     reason: hold?.reason ?? (hold ? 'account_limit' : 'account_free'),
     delayMs: waitMs,
-    nextMs: (options.now?.() ?? Date.now()) + waitMs,
+    nextMs: now + waitMs,
   })
   let outcome: 'resumed' | 'cancelled' | 'abandoned' = 'abandoned'
   try {
-    await waitForReset(
-      waitMs,
-      hold?.resetAt ?? refusal?.timing.resetAt,
-      input.signal,
-      options,
-    )
+    if (waitMs > 0)
+      await waitForReset(
+        waitMs,
+        hold?.resetAt ?? refusal?.timing.resetAt,
+        input.signal,
+        options,
+      )
     input.signal?.throwIfAborted()
     let next: Response | undefined
     try {
       next = await input.resume(hold)
-      if (next.ok || next.status === 401) {
+      // The routed wait is over. A new 429 from its reserved send belongs to
+      // the host's retry path, not to the previous account's reset deadline.
+      if (
+        next.ok ||
+        next.status === 401 ||
+        (hold?.refusedLoginChoice && next.status === 429)
+      ) {
         outcome = 'resumed'
         return hostRetryResponse(next, options.now?.() ?? Date.now())
       }

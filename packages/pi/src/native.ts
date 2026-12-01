@@ -96,6 +96,7 @@ function requestPolicy(
   modelId?: string,
   routingChoice?: RoutingChoice,
   confirmedRefusals?: ConfirmedRefusals,
+  heldChoice?: RoutingChoice,
 ) {
   return (
     account: NativeAccountSnapshot['accounts'][number],
@@ -105,7 +106,10 @@ function requestPolicy(
       return { status: 'blocked', reason: 'account-disabled' }
     if (account.source === 'local' && current.mode !== 'local')
       return { status: 'blocked', reason: 'local-mode-unavailable' }
+    if (heldChoice && !routingChoiceMatches(heldChoice, account))
+      return { status: 'blocked', reason: 'quota-ineligible' }
     if (
+      !heldChoice &&
       confirmedRefusals?.blocker(
         confirmedRefusalLogin(account),
         modelId,
@@ -478,8 +482,13 @@ export class PiNativeRuntime {
     modelId?: string,
     intent: 'serve' | 'cachekeep' = 'serve',
     routingChoice?: RoutingChoice,
+    resumeRoutingHold = false,
   ): Promise<PiNativeAttempt> {
     const background = intent === 'cachekeep'
+    const heldChoice =
+      !background && resumeRoutingHold && routingChoice?.hold
+        ? routingChoice
+        : undefined
     const runtime = await this.service()
     const snapshot = await runtime.read()
     const account = snapshot.accounts.find(
@@ -494,6 +503,7 @@ export class PiNativeRuntime {
       modelId,
       routingChoice,
       this.confirmedRefusals,
+      heldChoice,
     )
     if (policy(account, snapshot).status === 'blocked')
       throw background
@@ -520,13 +530,18 @@ export class PiNativeRuntime {
         !admitted ||
         current.mode !== 'claustrum' ||
         admitted.accountIdentity !== receipt.assertedAccountIdentity ||
-        this.confirmedRefusals.blocker(
-          receipt.credentialId,
-          modelId,
-          admitted.credentialId === receipt.credentialId
-            ? admitted.quota
-            : undefined,
-        ) ||
+        (heldChoice
+          ? !routingChoiceMatches(heldChoice, {
+              accountIdentity: receipt.assertedAccountIdentity,
+              credentialId: receipt.credentialId,
+            })
+          : this.confirmedRefusals.blocker(
+              receipt.credentialId,
+              modelId,
+              admitted.credentialId === receipt.credentialId
+                ? admitted.quota
+                : undefined,
+            )) ||
         policy(admitted, current).status === 'blocked'
       )
         throw background
@@ -561,6 +576,8 @@ export class PiNativeRuntime {
       throw background
         ? new NativeAccountRefusal('account-unavailable')
         : new Error('Pi native OAuth admission refused')
+    if (heldChoice && admission.binding.identity !== heldChoice.account_id)
+      throw new Error('Pi native OAuth admission refused')
     return {
       source: 'local',
       accountIdentity: admission.binding.identity,

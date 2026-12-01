@@ -2348,6 +2348,7 @@ async function stickyContinueFixture({
   }
   return {
     routing,
+    native: f.native,
     main,
     run,
     sends,
@@ -2512,6 +2513,54 @@ test('Pi sticky-balanced routing Row A resumes an accepted hold with its replace
   expect(f.retry.mock.calls.map((call) => call[4])).toEqual([hold])
   expect(f.overrides()).toEqual([])
 })
+
+for (const custody of ['local', 'vault'] as const) {
+  test(`Pi resumes a short routing hold despite a confirmed blocker only for the reserved send (${custody})`, async () => {
+    const f = await stickyContinueFixture({
+      alternative: false,
+      local: custody === 'local',
+      shortReset: false,
+      pollBlocked: true,
+      replies:
+        custody === 'vault'
+          ? ['proved-limit', 'proved-limit']
+          : ['proved-limit'],
+    })
+    if (!f.routing) throw new Error('Missing fixture routing')
+    const hold = { ...f.main, hold: { retry_after_ms: 1250 } }
+    f.routing.script.push(f.main, hold)
+
+    let unreservedFailure: unknown
+    const result = await f.run(true, 0, async () => {
+      if (custody === 'local') return
+      try {
+        await f.native.authorize('main', undefined, model.id, 'serve', hold)
+      } catch (error) {
+        unreservedFailure = error
+      }
+    })
+    expect(f.waits).toEqual([1250])
+    expect(f.sends).toEqual([f.main.credential_id, f.main.credential_id])
+    expect(f.routing.asks().map((ask) => ask.mode)).toEqual([
+      undefined,
+      'continue',
+    ])
+    expect(
+      f.authorize.mock.calls.filter((call) => call[5] === true),
+    ).toHaveLength(1)
+    if (custody === 'local') expect(result.stopReason).toBe('stop')
+    else {
+      expect(unreservedFailure).toMatchObject({
+        message: 'Pi native quota policy refused the OAuth route',
+      })
+      expect(result.errorMessage).toContain('HTTP 429')
+      expect(result.errorMessage).toContain('Fixture limit')
+      await expect(
+        f.native.authorize('main', undefined, model.id, 'serve', hold),
+      ).rejects.toThrow('Pi native quota policy refused the OAuth route')
+    }
+  })
+}
 
 for (const answer of [
   { name: 'failed login without a hold', choice: routingMain },
@@ -2777,11 +2826,82 @@ test('Pi sticky-balanced routing removal overrides without asking when no offer 
   expect(f.overrides()).toHaveLength(1)
   expect(f.sends).toEqual([routingMain.credential_id])
 
-  expect((await f.run()).stopReason).toBe('error')
+  const hostRetry = await f.run()
+  expect(hostRetry.stopReason).toBe('error')
+  expect(hostRetry.errorMessage).toBe(
+    'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+  )
   expect(f.routing.asks()).toHaveLength(1)
+  expect(f.sends).toEqual([routingMain.credential_id])
+})
+
+for (const mode of ['sticky-balanced', 'main-first'] as const) {
+  test(`Pi host retry never sends on either login removed for a configured 503 (${mode})`, async () => {
+    const f = await stickyContinueFixture({
+      mode,
+      replies: [503, 503],
+      fallbackOn: [503],
+    })
+    if (!f.routing) throw new Error('Missing fixture routing')
+    f.routing.script.push(routingMain, routingWork)
+    expect((await f.run()).errorMessage).toContain('HTTP 503')
+    expect(f.routing.asks()[1]?.candidates?.accounts).toEqual([routingWork])
+    f.warmWork()
+
+    const hostRetry = await f.run()
+    expect(f.sends).toEqual([
+      routingMain.credential_id,
+      routingWork.credential_id,
+    ])
+    expect(f.routing.asks()).toHaveLength(2)
+    expect(hostRetry.stopReason).toBe('error')
+    expect(hostRetry.errorMessage).toBe(
+      'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+    )
+
+    expect((await f.run(false, 1)).stopReason).toBe('stop')
+    expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([
+      routingMain,
+      routingWork,
+    ])
+  })
+}
+
+test('Pi refuses a send when its OAuth login is removed during authorization', async () => {
+  const f = await stickyContinueFixture({
+    replies: [503, 503],
+    fallbackOn: [503],
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingMain, routingMain, routingWork)
+  const authorized = Promise.withResolvers<void>()
+  const proceed = Promise.withResolvers<void>()
+  f.authorize.mockImplementationOnce(async (...args) => {
+    const attempt = await PiNativeRuntime.prototype.authorize.call(
+      f.native,
+      ...args,
+    )
+    authorized.resolve()
+    await proceed.promise
+    return attempt
+  })
+
+  const pending = f.run()
+  try {
+    expect(await Promise.race([authorized.promise, pending])).toBeUndefined()
+    expect(f.sends).toEqual([])
+    expect((await f.run()).errorMessage).toContain('HTTP 503')
+    expect(f.sends).toEqual([
+      routingMain.credential_id,
+      routingWork.credential_id,
+    ])
+  } finally {
+    proceed.resolve()
+  }
+  expect(await pending).toMatchObject({ stopReason: 'error' })
   expect(f.sends).toEqual([
     routingMain.credential_id,
-    routingMain.credential_id,
+    routingWork.credential_id,
   ])
 })
 
