@@ -30,6 +30,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - When a saved local Claude login can no longer be refreshed and no other login can serve, every host and routing mode now says to sign in again, instead of migration or quota advice, a backoff countdown, or a quota refusal. On OpenCode 1 in main-first routing, a dead main login now hands the request to your other Claude logins, as on OpenCode 2 and Pi; paid API-key routes stay closed (#916).
 - When two plugin starts race to import protection settings, the losing start refuses changes to those settings until you restart, instead of saving them to the old account store where the settings file would ignore them (#944).
 - Shared routing now hears when a Claude login has used up its Fable weekly limit even though Anthropic names that window `7d_oi`, so a Fable session moves off that login instead of hitting the limit again on every step. For other models, an unrecognised limit window is logged by name but not reported to routing as a limit.
+- OpenCode 2 keeps a session's cache warm across a plugin reload. When one copy of the plugin closes while another runs in the same process, the running copy now takes over its saved sessions with their schedule and warm budget; before, nobody warmed them and their cache expired.
 
 ## 2.17.1
 
