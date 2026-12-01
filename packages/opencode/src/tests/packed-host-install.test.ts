@@ -136,7 +136,7 @@ describe('packed host installation', () => {
     expect(steps[restore]?.uses).toStartWith('actions/cache/restore@')
     for (const step of [steps[restore], steps[install]])
       expect(step?.if).toBe(
-        "matrix.suite == 'opencode' && matrix.shard != 'miniflare'",
+        "matrix.lane.suite == 'opencode' && matrix.lane.shard != 'miniflare'",
       )
     expect(steps[install]?.['timeout-minutes']).toBe(5)
     expect(steps[install]?.run).toContain(

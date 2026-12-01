@@ -75,12 +75,13 @@ jobs:
       - run: bun run lint
 
   unit:
-    name: Unit (${{ matrix.suite }}, ${{ matrix.shard }})
+    name: Unit (${{ matrix.lane.suite }}, ${{ matrix.lane.shard }}${{ matrix.runtime == 'opencode-embedded' && ', OpenCode 2 Bun' || '' }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
+        runtime: [pinned, opencode-embedded]
+        lane:
           - suite: core
             shard: 1/1
           - suite: opencode
@@ -97,27 +98,38 @@ jobs:
             shard: 1/1
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v6
+      # Track the Bun version embedded by the OpenCode 2 host pinned for E2E.
+      - name: Select the embedded Bun version
+        if: matrix.runtime == 'opencode-embedded'
+        run: echo 'MISE_BUN_VERSION=1.4.4' >> "$GITHUB_ENV"
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5
         with:
           minimum_release_age: 0s
+          cache_key: "{{default}}${{ env.MISE_BUN_VERSION && format('-bun-{0}', env.MISE_BUN_VERSION) || '' }}"
+      - name: Verify the embedded Bun version
+        if: matrix.runtime == 'opencode-embedded'
+        run: |
+          actual="$(bun --version)"
+          echo "Bun $actual (expected $MISE_BUN_VERSION)"
+          test "$actual" = "$MISE_BUN_VERSION"
       - run: bun install --frozen-lockfile
       # Bun owns file sharding; the runner has no stable file-to-shard map.
       # Prepare hosts in every ordinary OpenCode shard, but not miniflare.
       - name: Read packed OpenCode host versions
-        if: matrix.suite == 'opencode' && matrix.shard != 'miniflare'
+        if: matrix.lane.suite == 'opencode' && matrix.lane.shard != 'miniflare'
         id: packed-host-versions
         run: |
           key=$(bun packages/opencode/scripts/install-packed-hosts.ts --version-key)
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - name: Restore packed OpenCode host npm downloads
-        if: matrix.suite == 'opencode' && matrix.shard != 'miniflare'
+        if: matrix.lane.suite == 'opencode' && matrix.lane.shard != 'miniflare'
         id: packed-host-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: node_modules/.cache/opencode-host-npm
           key: packed-opencode-npm-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.packed-host-versions.outputs.key }}
       - name: Install packed OpenCode hosts
-        if: matrix.suite == 'opencode' && matrix.shard != 'miniflare'
+        if: matrix.lane.suite == 'opencode' && matrix.lane.shard != 'miniflare'
         id: packed-host-install
         timeout-minutes: 5
         run: |
@@ -132,10 +144,15 @@ jobs:
           key: ${{ steps.packed-host-cache.outputs.cache-primary-key }}
       # A full rebuild takes 4-8s and avoids another job plus artifact transfer on every test's path.
       - run: bun run build
-      - run: bun scripts/ci-unit-tests.ts --suite '${{ matrix.suite }}' --shard '${{ matrix.shard }}' --output-dir unit-counts
+      - run: bun scripts/ci-unit-tests.ts --suite '${{ matrix.lane.suite }}' --shard '${{ matrix.lane.shard }}' --output-dir unit-counts
+      - name: Require a nonzero test count on the embedded Bun
+        if: matrix.runtime == 'opencode-embedded'
+        run: jq -e '.count > 0' unit-counts/*.json
+      # Only the repository-pinned Bun contributes to the test-count floors.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.runtime == 'pinned'
         with:
-          name: unit-count-${{ matrix.suite }}-${{ strategy.job-index }}
+          name: unit-count-${{ matrix.lane.suite }}-${{ strategy.job-index }}
           path: unit-counts/*.json
           if-no-files-found: error
 
