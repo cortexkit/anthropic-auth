@@ -4,6 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- On OpenCode 2 and Pi under Thalamus, the plugin and runner now coordinate Claude account switches after a confirmed quota limit or when a login can no longer serve the request.
 - A request that needs a fallback account no longer waits for a background quota save to finish writing to disk. On a slow disk that wait could take several seconds.
 - Old private copies of account state left behind by interrupted writes are removed automatically (#958).
 - When the vault is slow to list accounts, retries are spaced out, and every account lookup goes through one cooldown, so a cold start no longer floods the vault with lookups (#923).
