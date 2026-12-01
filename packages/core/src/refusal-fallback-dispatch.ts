@@ -7,12 +7,14 @@ import {
   observeAnthropicBillingResponse,
   reportAnthropicBillingFailure,
 } from './billing.ts'
+import type { CacheChain } from './cache-chain.ts'
 import { signRequestBody } from './cch.ts'
 import { protectFallbackCreditResponse } from './fallback-credit.ts'
 import {
   clientRefusalBilling,
   clientRetryBilling,
   createRefusalBillingFacts,
+  refusalFallbackCacheChain,
   reportClientFallbackAttempt,
 } from './refusal-fallback-billing.ts'
 import {
@@ -366,6 +368,10 @@ export function dispatchRefusalFallback(
       const retryFacts = createRefusalBillingFacts()
       const billing = {
         ...billingInput(attempt),
+        cacheChain: refusalFallbackCacheChain(
+          options.billing,
+          thread === 'continue' ? 'request_changed' : undefined,
+        ),
         refusalBilling: billingContext ? retryFacts : undefined,
       }
       if (!isFresh()) break
@@ -469,9 +475,14 @@ export type RefusalFallbackResendOptions = Pick<
   'sourceModel' | 'authorize' | 'send' | 'signal' | 'maxPendingBytes'
 > & {
   origin: RefusalFallbackBinding & { headers: Headers }
+  billing?: Pick<AnthropicBillingRequest, 'chargeBasis' | 'cacheChain'>
   /** Attach billing and diagnostics to guarded source bytes, without a thread anchor. */
-  observeResendResponse?: (response: Response, model: string) => Response
-  onResendFailure?: (model: string) => void
+  observeResendResponse?: (
+    response: Response,
+    model: string,
+    cacheChain: CacheChain | undefined,
+  ) => Response
+  onResendFailure?: (model: string, cacheChain: CacheChain | undefined) => void
 }
 
 /** Send the original source shape, not the target's folded or threaded body. */
@@ -534,11 +545,12 @@ export async function resendRefusalFallbackSource(
   settle400()
   if (!prepared || typeof model !== 'string' || signal.aborted || !isNewest())
     return response
+  const cacheChain = refusalFallbackCacheChain(options.billing, 'not_chained')
   let resent: Response
   try {
     resent = await options.send({ url, headers, ...prepared, signal })
   } catch {
-    options.onResendFailure?.(model)
+    options.onResendFailure?.(model, cacheChain)
     return response
   }
   void response.body?.cancel().catch(() => {})
@@ -548,7 +560,8 @@ export async function resendRefusalFallbackSource(
     framing: 'event-stream',
     maxPendingBytes: options.maxPendingBytes,
   })
-  const observed = options.observeResendResponse?.(guarded, model) ?? guarded
+  const observed =
+    options.observeResendResponse?.(guarded, model, cacheChain) ?? guarded
   const bodyText = prepared.bodyText
   const accepted = guarded.ok ? onSourceAccepted : undefined
   if (!eventStream(guarded)) {

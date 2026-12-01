@@ -3,8 +3,10 @@ import {
   type AnthropicBillingReport,
   type AnthropicBillingRequest,
   observeAnthropicBillingResponse,
+  reportAnthropicBillingFailure,
   withAnthropicBilling,
 } from '../billing.ts'
+import type { CacheChain } from '../cache-chain.ts'
 import { CacheKeepManager } from '../cachekeep.ts'
 import { protectFallbackCreditResponse } from '../fallback-credit.ts'
 import {
@@ -437,6 +439,153 @@ test('billing reports transport failures without changing the error', async () =
   expect(reports[0]).toMatchObject({ outcome: 'failed' })
   expect(reports[0]).not.toHaveProperty('status')
 })
+
+test('all conversation chain values reach the routing accessor unchanged', async () => {
+  const reports = capture()
+  const chains: CacheChain[] = [
+    { continued: true },
+    { continued: false, reason: 'first' },
+    { continued: false, reason: 'expired' },
+    { continued: false, reason: 'account_changed' },
+    { continued: false, reason: 'request_changed' },
+    { continued: false, reason: 'history_changed' },
+    { continued: false, reason: 'not_chained' },
+    { continued: false, reason: 'rejected' },
+  ]
+  for (const [index, cacheChain] of chains.entries()) {
+    const published = Promise.withResolvers<AnthropicBillingReport>()
+    const cache = index === 0 ? undefined : { ttlMs: 300_000 }
+    await observeAnthropicBillingResponse(
+      {
+        ...request,
+        attemptId: `chain-${index}`,
+        publishCacheChain: true,
+        cacheChain,
+        cache,
+        onReport: published.resolve,
+      },
+      Response.json({ usage: { output_tokens: 1 } }),
+    ).text()
+    const local = await published.promise
+    expect(local.cache).toEqual({ ...cache, chain: cacheChain })
+    expect(local).not.toHaveProperty('cacheChain')
+    expect(local).not.toHaveProperty('publishCacheChain')
+  }
+  expect(reports.map(({ attempt_id, cache }) => [attempt_id, cache])).toEqual(
+    chains.map((chain, index) => [
+      `chain-${index}`,
+      { ...(index > 0 && { ttl_ms: 300_000 }), chain },
+    ]),
+  )
+})
+
+test.each(['transport', 'HTTP', 'SSE'] as const)(
+  '%s billing failure can add only the chain, not TTL or warming',
+  async (kind) => {
+    const reports = capture()
+    const baseline = {
+      ...request,
+      attemptId: 'failed-attempt',
+      cache: { ttlMs: 300_000, warming: { on: true } },
+      cacheWarming: () => ({ on: true }),
+    }
+    const cacheChain: CacheChain = { continued: true }
+    const results: AnthropicBillingReport[] = []
+    for (const fields of [
+      {},
+      { cacheChain },
+      { cacheChain, publishCacheChain: true },
+    ]) {
+      const published = Promise.withResolvers<AnthropicBillingReport>()
+      const billing = { ...baseline, ...fields, onReport: published.resolve }
+      if (kind === 'transport') reportAnthropicBillingFailure(billing)
+      else
+        await observeAnthropicBillingResponse(
+          billing,
+          kind === 'HTTP'
+            ? new Response(null, { status: 500 })
+            : response([start, { type: 'error' }]),
+        ).text()
+      results.push(await published.promise)
+    }
+    const [parent, off, on] = reports
+    expect(parent?.outcome).toBe('failed')
+    expect(parent).not.toHaveProperty('cache')
+    expect(JSON.stringify(off)).toBe(JSON.stringify(parent))
+    expect(on).toEqual({ ...parent, cache: { chain: cacheChain } })
+    const [parentResult, offResult, onResult] = results
+    if (!parentResult) throw new Error('Missing baseline billing report')
+    expect(offResult).toEqual(parentResult)
+    expect(onResult).toEqual({ ...parentResult, cache: { chain: cacheChain } })
+  },
+)
+
+test.each([false, true])(
+  'deferred warming keeps its chain switch (%s) while another publisher reports',
+  async (publishCacheChain) => {
+    const reports = capture()
+    const warming = Promise.withResolvers<void>()
+    const lateReport = Promise.withResolvers<AnthropicBillingReport>()
+    const events = [
+      start,
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: { output_tokens: 4 },
+      },
+      { type: 'message_stop' },
+    ]
+    const billing: AnthropicBillingRequest = {
+      ...request,
+      requestKind: 'title',
+      attemptId: 'same-attempt',
+      cacheWarming: () => ({ on: true }),
+    }
+    await observeAnthropicBillingResponse(
+      {
+        ...billing,
+        publishCacheChain,
+        cacheWarmingAfter: () => warming.promise,
+        onReport: lateReport.resolve,
+      },
+      response(events),
+    ).text()
+
+    async function publish(fields: Partial<AnthropicBillingRequest>) {
+      const published = Promise.withResolvers<AnthropicBillingReport>()
+      await observeAnthropicBillingResponse(
+        { ...billing, ...fields, onReport: published.resolve },
+        response(events),
+      ).text()
+      return await published.promise
+    }
+
+    await publish({})
+    await publish({ publishCacheChain: !publishCacheChain })
+    expect(reports).toHaveLength(2)
+    warming.resolve()
+    await lateReport.promise
+
+    const [parent, immediate, deferred] = reports
+    const cache = { warming: { on: true } }
+    const chain = { continued: false, reason: 'not_chained' }
+    expect(parent?.cache).toEqual(cache)
+    const [off, on] = publishCacheChain
+      ? [immediate, deferred]
+      : [deferred, immediate]
+    expect(JSON.stringify(off)).toBe(JSON.stringify(parent))
+    expect(on).toEqual({ ...parent, cache: { ...cache, chain } })
+
+    await publish({ publishCacheChain: true, cacheWarming: undefined })
+    expect(reports[3]).not.toHaveProperty('cache')
+    await publish({
+      publishCacheChain: true,
+      chargeBasis: 'metered_api',
+      cacheChain: { continued: true },
+    })
+    expect(reports[4]?.cache).toEqual(cache)
+  },
+)
 
 test('no accessor leaves the response untouched and sends nothing', async () => {
   delete globals[key]

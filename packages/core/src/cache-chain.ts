@@ -1,6 +1,9 @@
 import type { ReportRoutingInput } from '@cortexkit/common-auth/routing-accessor'
 import type { MessageThreadCreateReason } from './message-threads.ts'
 
+// Older routing readers drop all cache facts when they see an unknown field.
+export const CACHE_CHAIN_PUBLISHED = false
+
 type BillingReport = Extract<ReportRoutingInput, { kind: 'billing' }>
 type ReportChain = NonNullable<NonNullable<BillingReport['cache']>['chain']>
 type CheckReportChain<T extends ReportChain> = T

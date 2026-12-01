@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { gunzipSync } from 'node:zlib'
+import type { CacheChain } from '../cache-chain.ts'
 import {
   extractBillingHeaderCCH,
   hasValidRequestBodySignature,
@@ -9,8 +10,13 @@ import { FALLBACK_CREDIT_PLACEHOLDER } from '../fallback-credit.ts'
 import {
   dispatchRefusalFallback,
   type RefusalFallbackDispatchOptions,
+  resendRefusalFallbackSource,
 } from '../refusal-fallback-dispatch.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from '../server-fallback-usage.ts'
+
+type ChargeBasis = NonNullable<
+  RefusalFallbackDispatchOptions['billing']['chargeBasis']
+>
 
 const fable = 'claude-fable-5-2'
 const opus5 = 'claude-opus-5'
@@ -104,6 +110,7 @@ async function setup(
   const reports: Parameters<
     NonNullable<RefusalFallbackDispatchOptions['onBillingReport']>
   >[] = []
+  const twoReports = Promise.withResolvers<void>()
   const options: RefusalFallbackDispatchOptions = {
     sourceModel: fable,
     origin: {
@@ -132,9 +139,19 @@ async function setup(
       sessionId: 'session',
       requestKind: 'primary',
     },
-    onBillingReport: (...report) => reports.push(report),
+    onBillingReport: (...report) => {
+      reports.push(report)
+      if (reports.length === 2) twoReports.resolve()
+    },
   }
-  return { options, sends, replies, admissions, reports }
+  return {
+    options,
+    sends,
+    replies,
+    admissions,
+    reports,
+    twoReports: twoReports.promise,
+  }
 }
 
 function at<T>(list: T[], index = 0): T {
@@ -381,10 +398,12 @@ test('refused continuation sends full source shape as a target create', async ()
       ...short.messages,
     ],
   }
-  const { options, sends } = await setup({
+  const { options, sends, reports, twoReports } = await setup({
     bodyText: await signRequestBody(JSON.stringify(short)),
     fullBodyText: JSON.stringify(full),
   })
+  options.billing.cacheChain = { continued: true }
+  options.billing.publishCacheChain = true
   await dispatchRefusalFallback(origin(), options).text()
   expect(sends).toHaveLength(1)
   const { system, ...rest } = JSON.parse(at(sends).bodyText)
@@ -398,7 +417,113 @@ test('refused continuation sends full source shape as a target create', async ()
   })
   expect(system[0].text).toStartWith('x-anthropic-billing-header:')
   expect(await hasValidRequestBodySignature(at(sends).bodyText)).toBe(true)
+  await twoReports
+  expect(
+    reports.find(([, attempt]) => !attempt.refusalRetry)?.[0].cache,
+  ).toEqual({
+    chain: { continued: true },
+  })
+  expect(
+    reports.find(([, attempt]) => attempt.refusalRetry)?.[0].cache,
+  ).toEqual({
+    chain: { continued: false, reason: 'request_changed' },
+  })
 })
+
+test.each([
+  [
+    'create',
+    'subscription_included',
+    { continued: false, reason: 'history_changed' },
+  ],
+  [
+    undefined,
+    'subscription_included',
+    { continued: false, reason: 'rejected' },
+  ],
+  ['create', 'subscription_included', undefined],
+  [undefined, 'metered_api', undefined],
+] satisfies [string | undefined, ChargeBasis, CacheChain | undefined][])(
+  'same-shape refusal retry (%s, %s, %j) only carries a source conversation chain',
+  async (thread, chargeBasis, cacheChain) => {
+    const body = { ...input, ...(thread && { thread: { type: thread } }) }
+    const { options, sends, reports, twoReports } = await setup({
+      bodyText: await signRequestBody(JSON.stringify(body)),
+    })
+    options.billing = {
+      ...options.billing,
+      chargeBasis,
+      cacheChain,
+      publishCacheChain: true,
+      cacheWarmingAfter: () => Promise.resolve(),
+      cacheWarming: () => ({ on: true }),
+    }
+    await dispatchRefusalFallback(origin(), options).text()
+    await twoReports
+    expect(sends).toHaveLength(1)
+    expect(JSON.parse(at(sends).bodyText).thread).toEqual(body.thread)
+    const refused = reports.find(([, attempt]) => !attempt.refusalRetry)?.[0]
+    const retried = reports.find(([, attempt]) => attempt.refusalRetry)?.[0]
+    expect(refused?.cache).toEqual(
+      cacheChain ? { chain: cacheChain } : undefined,
+    )
+    expect(retried?.cache).toEqual({
+      warming: { on: true },
+      ...(chargeBasis !== 'metered_api' && {
+        chain: cacheChain ?? { continued: false, reason: 'not_chained' },
+      }),
+    })
+  },
+)
+
+test.each([
+  ['success', { continued: false, reason: 'first' }, 'subscription_included'],
+  ['failure', { continued: true }, 'subscription_included'],
+  ['success', undefined, 'subscription_included'],
+  ['success', { continued: true }, 'metered_api'],
+] satisfies [string, CacheChain | undefined, ChargeBasis][])(
+  'threadless requested-model resend reports its own chain on %s (%j, %s)',
+  async (outcome, cacheChain, chargeBasis) => {
+    const { options, sends, replies } = await setup()
+    const callbacks: [string, string, CacheChain | undefined][] = []
+    const original = rejected('target rejected')
+    if (outcome === 'failure') {
+      replies.push(() => {
+        throw new Error('transport failed')
+      })
+    }
+    const resent = await resendRefusalFallbackSource(
+      original,
+      JSON.stringify({ ...input, thread: { type: 'create' } }),
+      {
+        ...options,
+        billing: { cacheChain, chargeBasis },
+        observeResendResponse(response, model, chain) {
+          callbacks.push(['success', model, chain])
+          return response
+        },
+        onResendFailure(model, chain) {
+          callbacks.push(['failure', model, chain])
+        },
+      },
+      () => true,
+      () => {},
+      () => true,
+    )
+    await resent.text()
+    expect(sends).toHaveLength(1)
+    expect(JSON.parse(at(sends).bodyText)).not.toHaveProperty('thread')
+    expect(callbacks).toEqual([
+      [
+        outcome,
+        fable,
+        cacheChain && chargeBasis !== 'metered_api'
+          ? { continued: false, reason: 'not_chained' }
+          : undefined,
+      ],
+    ])
+  },
+)
 
 test('wrong-model credit error moves to the next target under fresh authority', async () => {
   const { options, sends, admissions, replies, reports } = await setup()

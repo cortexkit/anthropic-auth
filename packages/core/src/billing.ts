@@ -4,6 +4,7 @@ import {
   type ReportRoutingInput,
   reportRouting,
 } from '@cortexkit/common-auth/routing-accessor'
+import { CACHE_CHAIN_PUBLISHED, type CacheChain } from './cache-chain.ts'
 import { logger } from './logger.ts'
 import type { createRefusalBillingFacts } from './refusal-fallback-billing.ts'
 import { createServerFallbackBilling } from './server-fallback.ts'
@@ -14,14 +15,14 @@ export type AnthropicBillingReport = Extract<
   { kind: 'billing' }
 >
 type BillingReport = AnthropicBillingReport
-export type AnthropicBillingWarming = NonNullable<
-  NonNullable<BillingReport['cache']>['warming']
->
+type BillingCache = NonNullable<BillingReport['cache']>
+export type AnthropicBillingWarming = NonNullable<BillingCache['warming']>
 export type AnthropicBillingRequest = Omit<
   BillingReport,
   | 'kind'
   | 'attemptId'
   | 'provider'
+  | 'cache'
   | 'outcome'
   | 'status'
   | 'providerRequestId'
@@ -30,6 +31,11 @@ export type AnthropicBillingRequest = Omit<
   | 'usageByModel'
 > & {
   attemptId?: string
+  cache?: Omit<BillingCache, 'chain'> & { chain?: never }
+  /** The chain of this physical request, set only for a prepared conversation. */
+  cacheChain?: CacheChain
+  /** Override the publication default for this publisher's requests. */
+  publishCacheChain?: boolean
   /**
    * Read once a completed response finishes, after the host has let CacheKeep
    * track or refuse it, so the report carries the keep-warm state that request
@@ -161,6 +167,8 @@ function detachReport(
 }
 
 function identity({
+  cacheChain: _chain,
+  publishCacheChain: _publishChain,
   cacheWarming: _,
   cacheWarmingAfter: _after,
   refusalBilling: _refusal,
@@ -176,9 +184,27 @@ function identity({
   }
 }
 
+function publishedCache(
+  cache: AnthropicBillingRequest['cache'],
+  {
+    cacheChain,
+    chargeBasis,
+    publishCacheChain = CACHE_CHAIN_PUBLISHED,
+  }: AnthropicBillingRequest,
+): BillingReport['cache'] {
+  if (!publishCacheChain || chargeBasis === 'metered_api') return cache
+  if (cacheChain) return { ...cache, chain: cacheChain }
+  if (cache)
+    return { ...cache, chain: { continued: false, reason: 'not_chained' } }
+}
+
 export function reportAnthropicBillingFailure(input: AnthropicBillingRequest) {
   detachReport(
-    { ...identity(input), cache: undefined, outcome: 'failed' },
+    {
+      ...identity(input),
+      cache: publishedCache(undefined, input),
+      outcome: 'failed',
+    },
     input.onReport,
   )
 }
@@ -229,7 +255,7 @@ export function createAnthropicBillingObserver(
       detachReport(
         {
           ...base,
-          cache,
+          cache: publishedCache(cache, input),
           providerResponseId,
           outcome,
           ...measured,

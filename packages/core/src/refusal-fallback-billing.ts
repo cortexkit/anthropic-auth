@@ -1,8 +1,23 @@
 import { reportRouting } from '@cortexkit/common-auth/routing-accessor'
-import type { AnthropicBillingReport } from './billing.ts'
+import type {
+  AnthropicBillingReport,
+  AnthropicBillingRequest,
+} from './billing.ts'
+import type { CacheChain } from './cache-chain.ts'
 
 type Fallback = NonNullable<AnthropicBillingReport['fallback']>
 type ReportContext = { hostRequestId: string; requestedModel: string }
+
+export function refusalFallbackCacheChain(
+  origin:
+    | Pick<AnthropicBillingRequest, 'chargeBasis' | 'cacheChain'>
+    | undefined,
+  rewrite?: 'request_changed' | 'not_chained',
+): CacheChain | undefined {
+  if (!origin?.cacheChain || origin.chargeBasis === 'metered_api')
+    return undefined
+  return rewrite ? { continued: false, reason: rewrite } : origin.cacheChain
+}
 
 export function createRefusalBillingFacts(
   refusalOnly = false,
