@@ -14,6 +14,7 @@ import {
   type QuotaMoney,
   quotaPollCheckedAt,
   quotaSnapshotCheckedAt,
+  quotaSnapshotIsHeaderOnly,
 } from './accounts.ts'
 
 type ScopedMetadata = {
@@ -474,11 +475,12 @@ export const nativeQuotaCodec: QuotaCodec = {
       incoming.source === 'poll' &&
       incoming.checkedAt !== undefined &&
       previous.source === 'headers' &&
-      previousPollAt > 0 &&
-      previousTime > incomingTime
+      (previousPollAt > 0 || quotaSnapshotIsHeaderOnly(previous)) &&
+      previousTime >= incomingTime
     )
-      // Keep newer header windows only when the stored poll clock proves the
-      // incoming poll is not older. Headers can cover all evidence of a poll.
+      // Keep newer header windows when the poll clock is known or the stored
+      // snapshot looks header-only. An overlay can hide all poll windows but
+      // still leave a top-level clock older than the newest header window.
       return toNativeQuotaMap(
         mergeHeaderQuotaForPersistence(incoming, {
           ...previous,
