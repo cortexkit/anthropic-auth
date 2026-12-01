@@ -139,7 +139,7 @@ Modes are `main-first` (default), `fallback-first` and `sticky-balanced` (`routi
 
 **Shared routing.** When Thalamus provides the `cortexkit.routing` accessor, all three hosts ask it for advice with a 2-second limit. OpenCode 1 asks in every routing mode, including account switches on retry. OpenCode 2 asks when choosing or retrying an account. Pi asks once per model request, including each step of a tool loop, and keeps the answer across that request's retries. The answer is only advice: the local rules above still apply. The plugin also sends detached `served` and `exhausted` reports. OpenCode reports when a host-owned routing or quota wait starts; Pi reports both ends of waits it owns and the start of host-owned retries.
 
-**Thalamus billing.** Ordinary model sends and CacheKeep warms report their payer, request kind and token usage on every host. Prime does not emit a session billing report. Agent Runner bills Pi fork answers itself.
+**Thalamus billing.** Ordinary model sends and CacheKeep warms report their payer, request kind and token usage on every host. Prime does not emit a session billing report. Thalamus bills Pi fork answers itself.
 
 ## Quota
 

@@ -1534,7 +1534,7 @@ async function sendAnthropicRequestAttempt(
     refusalBilling?: AnthropicBillingRequest['refusalBilling'],
   ): Promise<AnthropicBillingRequest | undefined> => {
     // Prime (the five-hour window starter) has no session transcript, and
-    // Agent Runner bills a fork's answer itself from the answer's usage, so
+    // Thalamus bills a fork's answer itself from the answer's usage, so
     // neither request may emit a session billing report here.
     if (
       options.prime ||
