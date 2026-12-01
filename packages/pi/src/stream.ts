@@ -209,7 +209,9 @@ import {
 import { getPiAccountStoragePath } from './paths.ts'
 import { type PiPrimeSendOptions, registerPiPrimeSender } from './prime.ts'
 import {
+  isPiSendFailure,
   markPiAccountHold,
+  markPiSendFailure,
   type PiQuotaWaitOptions,
   withPiQuotaWait,
 } from './quota-wait.ts'
@@ -476,6 +478,22 @@ function piRoutingChoiceWasRemoved(
 const piHasRoutingAccessor = () =>
   typeof Reflect.get(globalThis, Symbol.for('cortexkit.routing')) === 'function'
 
+// Turn ids are the timestamps of the turns' last user messages. Overlapping
+// turns of one session share its single removal entry, so an older turn's
+// late write or clear must not discard a newer turn's removals.
+function piTurnIsOlder(turnId: string, than: string) {
+  const turn = Number(turnId)
+  const other = Number(than)
+  return Number.isFinite(turn) && Number.isFinite(other) && turn < other
+}
+
+/** Drop the session's removals unless they belong to a turn newer than this one. */
+function clearPiRemovedLoginsBefore(key: string, turnId: string) {
+  const entry = piRemovedLogins.get(key)
+  if (entry && entry.turnId !== turnId && !piTurnIsOlder(turnId, entry.turnId))
+    piRemovedLogins.delete(key)
+}
+
 function removePiRoutingLogin(
   key: string,
   turnId: string,
@@ -483,6 +501,7 @@ function removePiRoutingLogin(
 ) {
   if (!account?.accountIdentity) return
   let entry = piRemovedLogins.get(key)
+  if (entry && piTurnIsOlder(turnId, entry.turnId)) return
   if (entry?.turnId !== turnId) {
     piRemovedLogins.delete(key)
     if (piRemovedLogins.size >= MAX_PI_REMOVED_LOGIN_SESSIONS) {
@@ -1816,22 +1835,33 @@ async function sendAnthropicRequestAttempt(
     )
   }
   const heldAdmission = options.routingHoldAdmission
+  // The one attempt authorized under the accepted routing hold. Only one
+  // authorization may claim the hold, so it never admits two sends at once;
+  // any other authorization in this request is ordinary.
   let heldAttempt: PiNativeAttempt | undefined
+  let heldClaimed = false
   const takeAttempt = async () => {
-    const resumeRoutingHold = heldAdmission && !heldAdmission.used
     let attempt = nextAttempt
+    nextAttempt = undefined
     if (!attempt) {
-      attempt = await native.authorize(
-        routeId,
-        init.signal ?? undefined,
-        targetPlan ? physicalModel : requestedModel,
-        'serve',
-        options.routingChoice,
-        resumeRoutingHold,
-      )
+      const resumeRoutingHold =
+        !!heldAdmission && !heldAdmission.used && !heldClaimed
+      if (resumeRoutingHold) heldClaimed = true
+      try {
+        attempt = await native.authorize(
+          routeId,
+          init.signal ?? undefined,
+          targetPlan ? physicalModel : requestedModel,
+          'serve',
+          options.routingChoice,
+          resumeRoutingHold,
+        )
+      } catch (error) {
+        if (resumeRoutingHold) heldClaimed = false
+        throw error
+      }
       if (resumeRoutingHold) heldAttempt = attempt
     }
-    nextAttempt = undefined
     await options.prime?.checkAccount(attempt)
     checkRemovedLogin(attempt)
     if (attempt.accountIdentity !== verifiedUuid)
@@ -1859,8 +1889,22 @@ async function sendAnthropicRequestAttempt(
   }
   const useHeldAdmission = (attempt: PiNativeAttempt) => {
     // Preparatory authorization (such as building a message thread) is not
-    // a send. Spend the hold only once the authorized attempt is dispatched.
+    // a send. Spend the hold only at the send that goes to Anthropic: a direct
+    // send when it is dispatched, a relayed one when Anthropic's status comes
+    // back through the relay.
     if (heldAdmission && attempt === heldAttempt) heldAdmission.used = true
+  }
+  // A relay attempt that ended before Anthropic answered leaves the hold
+  // unspent. Its attempt goes to the next send (the relay's own retry or the
+  // direct fallback), so the hold is still authorized only once.
+  const returnHeldAttempt = (attempt: PiNativeAttempt) => {
+    if (
+      heldAdmission &&
+      !heldAdmission.used &&
+      attempt === heldAttempt &&
+      !nextAttempt
+    )
+      nextAttempt = attempt
   }
   let relayConfig = options.apiAccount
     ? null
@@ -2560,29 +2604,32 @@ async function sendAnthropicRequestAttempt(
       )
       physical.scope = scope
       let raw: Response
-      let deadline: AbortSignal | undefined
-      let primeSignal: AbortSignal | undefined
-      try {
-        request.signal?.throwIfAborted()
-        assertHostAuthorityStable()
-        if (attempt)
-          physicalRound = {
-            attempt,
-            url: destination.toString(),
-            headers: requestHeaders,
-            lifecycle,
-          }
-        if (attempt) checkRemovedLogin(attempt)
-        markRoundSent(attempt)
-        if (roundRequest)
-          roundEngine.reportRoundSend(roundRequest, options.hostRequestId)
-        if (options.prime) {
-          deadline = AbortSignal.timeout(AUXILIARY_REQUEST_TIMEOUT_MS)
-          primeSignal = request.signal
-            ? AbortSignal.any([request.signal, deadline])
-            : deadline
+      // Checks that can still veto the send. A veto means nothing was sent,
+      // so it records no failed billing row; only a fetch that was actually
+      // invoked can fail as a physical send.
+      request.signal?.throwIfAborted()
+      assertHostAuthorityStable()
+      if (attempt)
+        physicalRound = {
+          attempt,
+          url: destination.toString(),
+          headers: requestHeaders,
+          lifecycle,
         }
-        if (attempt) useHeldAdmission(attempt)
+      // The login can be removed while billing input is prepared above.
+      if (attempt) checkRemovedLogin(attempt)
+      markRoundSent(attempt)
+      if (roundRequest)
+        roundEngine.reportRoundSend(roundRequest, options.hostRequestId)
+      const deadline = options.prime
+        ? AbortSignal.timeout(AUXILIARY_REQUEST_TIMEOUT_MS)
+        : undefined
+      const primeSignal =
+        deadline && request.signal
+          ? AbortSignal.any([request.signal, deadline])
+          : deadline
+      if (attempt) useHeldAdmission(attempt)
+      try {
         raw = await fetchResponse(
           destination,
           primeSignal ? { ...request, signal: primeSignal } : request,
@@ -2596,8 +2643,8 @@ async function sendAnthropicRequestAttempt(
           primeSignal.reason === deadline.reason
         )
           options.prime?.onDispatched?.(primeSignal)
-        if (error === replanPiRound) throw error
         if (billing) reportAnthropicBillingFailure(billing)
+        markPiSendFailure(error)
         throw error
       }
       if (clientSource && raw.ok && attempt && billing) {
@@ -2724,6 +2771,7 @@ async function sendAnthropicRequestAttempt(
       )
       const error = scope.redactError(caught)
       scope.dispose()
+      if (isPiSendFailure(caught)) markPiSendFailure(error)
       await dumpDirectRequest({
         affinity: relayAffinity,
         route:
@@ -2775,6 +2823,14 @@ async function sendAnthropicRequestAttempt(
   // scrubbed by directFetch.
   const sendRelayAttempt = async () => {
     let upstream: { attempt: PiNativeAttempt; status: number } | undefined
+    // The relay sends one physical attempt at a time. When it asks for another
+    // attempt or falls back to direct, the previous one has ended; if no
+    // Anthropic status came back for it, the hold it carried is unspent.
+    let unprovenAttempt: PiNativeAttempt | undefined
+    const endUnprovenAttempt = () => {
+      if (unprovenAttempt) returnHeldAttempt(unprovenAttempt)
+      unprovenAttempt = undefined
+    }
     let accepted: Promise<void> | undefined
     let clientRelay:
       | {
@@ -2786,13 +2842,23 @@ async function sendAnthropicRequestAttempt(
           lifecycle: ReturnType<typeof lifecycleFor>
         }
       | undefined
+    // Classify a relay failure for the routing-hold wait: a relay post that
+    // failed after its attempt was authorized is a send failure. A refusal
+    // while authorizing is local, and the direct fallback marks its own.
+    let relaySent = false
+    let directStarted = false
+    let authorizing = false
     const response = await sendViaRelay({
       config: relayConfig,
       input,
       init,
       headers,
       body: wireBodyText,
-      fallback: directFetch,
+      fallback: () => {
+        directStarted = true
+        endUnprovenAttempt()
+        return directFetch()
+      },
       affinity: relayAffinity,
       // Some relay streams start before the provider answers. Report the
       // provider's actual status and headers, not that early placeholder.
@@ -2809,6 +2875,8 @@ async function sendAnthropicRequestAttempt(
         dumpHandle = handle
       },
       authorizeAttempt: async () => {
+        endUnprovenAttempt()
+        authorizing = true
         const attempt = await takeAttempt()
         await options.prime?.beforeSend()
         init.signal?.throwIfAborted()
@@ -2855,7 +2923,9 @@ async function sendAnthropicRequestAttempt(
         markRoundSent(attempt)
         if (roundRequest)
           roundEngine.reportRoundSend(roundRequest, options.hostRequestId)
-        useHeldAdmission(attempt)
+        unprovenAttempt = attempt
+        relaySent = true
+        authorizing = false
         return {
           headers: authorizedHeaders,
           billing,
@@ -2866,6 +2936,15 @@ async function sendAnthropicRequestAttempt(
           }),
           errorSecrets: [access],
           onUpstreamStatus: (status) => {
+            // Anthropic's status is the proof that this attempt reached it, so
+            // the hold is spent here. A relay connection can also break after
+            // Anthropic received the request but before any status came back;
+            // the hold then stays unspent and the direct fallback sends under
+            // it once more. The relay's direct fallback already accepts that
+            // ambiguity (it runs at most once), and spending the hold earlier
+            // would refuse every fallback whose relay attempt failed locally.
+            if (unprovenAttempt === attempt) unprovenAttempt = undefined
+            useHeldAdmission(attempt)
             upstream = { attempt, status }
             if (!clientSource && trackOrdinary && status >= 200 && status < 300)
               accepted = trackAcceptedRequest(attempt, sentBody)
@@ -2877,6 +2956,9 @@ async function sendAnthropicRequestAttempt(
           },
         }
       },
+    }).catch((error) => {
+      if (relaySent && !directStarted && !authorizing) markPiSendFailure(error)
+      throw error
     })
     await accepted
     if (!response.ok || lastTransport !== 'relay' || !clientRelay)
@@ -3912,8 +3994,7 @@ async function executeWithFallback(options: {
       throw new PiForkRefusal('failed')
     }
   }
-  if (sharedRouting && piRemovedLogins.get(retryKey)?.turnId !== turnId)
-    piRemovedLogins.delete(retryKey)
+  if (sharedRouting) clearPiRemovedLoginsBefore(retryKey, turnId)
   const routingOffers = () =>
     routingCandidates(snapshot.accounts).filter(
       (account) => !wasRemoved(account),
@@ -4164,8 +4245,22 @@ async function executeWithFallback(options: {
           headerQuota.scoped?.length && storedRoutingScope
             ? { ...headerQuota, scoped: storedRoutingScope }
             : quota
+        const now = Date.now()
+        const proof = provedLimitWindows(
+          headers,
+          namingQuota,
+          options.model.id,
+          now,
+        )
+        // An expired reading is not an exhausted window with an unknown reset.
         return chooseExhaustedWindow(
-          provedLimitWindows(headers, namingQuota, options.model.id),
+          {
+            ...proof,
+            windows: proof.windows.filter(
+              ({ resetsAtMs }) => resetsAtMs === undefined || resetsAtMs > now,
+            ),
+          },
+          now,
         )
       }
       const recordReplacementFailure = async (
@@ -4282,6 +4377,7 @@ async function executeWithFallback(options: {
           Math.ceil(advice.hold.retry_after_ms / 1000),
           undefined,
           true,
+          advice,
         )
       const proactiveQuotaDecision =
         !advisedAccountId &&

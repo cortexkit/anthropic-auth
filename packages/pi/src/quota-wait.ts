@@ -30,6 +30,19 @@ export function markPiAccountHold(response: Response, hold: PiAccountHold) {
   return response
 }
 
+// Errors from a physical send that was actually attempted (a fetch or relay
+// post that failed in transport), as opposed to a local refusal before any
+// send. Only these belong to the host's retry path after a routing hold.
+const sendFailures = new WeakSet<object>()
+
+export function markPiSendFailure(error: unknown) {
+  if (typeof error === 'object' && error !== null) sendFailures.add(error)
+}
+
+export function isPiSendFailure(error: unknown) {
+  return typeof error === 'object' && error !== null && sendFailures.has(error)
+}
+
 export function formatPiQuotaTime(when: number): string {
   return new Date(when).toLocaleTimeString('en-GB', {
     hour: '2-digit',
@@ -130,18 +143,20 @@ export async function withPiQuotaWait(input: {
     let next: Response | undefined
     try {
       next = await input.resume(hold)
-      // The routed wait is over. A new 429 from its reserved send belongs to
-      // the host's retry path, not to the previous account's reset deadline.
-      if (
-        next.ok ||
-        next.status === 401 ||
-        (hold?.refusedLoginChoice && next.status === 429)
-      ) {
+      // The reserved send has its own outcome, independent of the hold that
+      // preceded it. Let the host handle it as it would any other send.
+      if (hold?.refusedLoginChoice || next.ok || next.status === 401) {
         outcome = 'resumed'
         return hostRetryResponse(next, options.now?.() ?? Date.now())
       }
     } catch (error) {
       if (input.signal?.aborted) throw error
+      // A reserved send that failed in transport goes to the host's retry
+      // path. A local refusal before any send keeps the manual refusal below.
+      if (hold?.refusedLoginChoice && isPiSendFailure(error)) {
+        outcome = 'resumed'
+        throw error
+      }
     }
     const latest = next && quotaRefusalDetails(next)
     void next?.body?.cancel().catch(() => {})
