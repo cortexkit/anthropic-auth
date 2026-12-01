@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test'
+import { type CacheChain, messageThreadCacheChain } from '../cache-chain.ts'
 import { buildCacheKeepPrewarmBody, CacheKeepManager } from '../cachekeep.ts'
 import { signRequestBody } from '../cch.ts'
 import {
@@ -13,7 +14,6 @@ import {
 import {
   localMessageThreadCredential,
   MESSAGE_THREADS_BETA,
-  type MessageThreadCreateReason,
   type MessageThreadDisposition,
   type MessageThreadInput,
   MessageThreadTracker,
@@ -2044,9 +2044,10 @@ test.each([
         { status: 400 },
       )
     let resends = 0
-    const resend = async (text: string) => {
+    const resend = async (text: string, chain: CacheChain) => {
       resends++
       expect(JSON.parse(text).thread).toBeUndefined()
+      expect(chain).toEqual({ continued: false, reason: 'rejected' })
       expect(JSON.parse(text).messages).toEqual(original.body.messages)
       expect(headers.get('anthropic-beta')).toBe('base')
       expect(headers.get('x-client-request-id')).toBe('create-fallback-id')
@@ -2171,6 +2172,7 @@ test.each(['accepted', 'downstream rejected'])(
       headers,
     })
     expect(JSON.parse(request.bodyText).thread.type).toBe('continue')
+    expect(messageThreadCacheChain(request)).toEqual({ continued: true })
     const rejection = Response.json(
       {
         type: 'error',
@@ -2182,9 +2184,10 @@ test.each(['accepted', 'downstream rejected'])(
       { status: 400 },
     )
     let sends = 0
-    const response = await request.recover(rejection, async (body) => {
+    const response = await request.recover(rejection, async (body, chain) => {
       sends++
       expect(JSON.parse(body).thread).toEqual({ type: 'create' })
+      expect(chain).toEqual({ continued: false, reason: 'rejected' })
       expect(JSON.parse(body).messages).toEqual(full.body.messages)
       expect(headers.get('x-client-request-id')).toBe('reanchor-id')
       return sse([
@@ -2199,6 +2202,7 @@ test.each(['accepted', 'downstream rejected'])(
         { type: 'message_stop' },
       ])
     })
+    expect(messageThreadCacheChain(request)).toEqual({ continued: true })
     await request.observe(response).text()
     if (outcome === 'downstream rejected') request.fail()
     expect(sends).toBe(1)
@@ -2242,6 +2246,7 @@ test.each([200, 400])(
       headers,
     })
     const modes = [JSON.parse(request.bodyText).thread?.type]
+    const chains = [messageThreadCacheChain(request)]
     const rejection = (status: number, code: string) =>
       Response.json(
         {
@@ -2253,9 +2258,10 @@ test.each([200, 400])(
         },
         { status },
       )
-    const send = async (text: string) => {
+    const send = async (text: string, chain: CacheChain) => {
       const mode = JSON.parse(text).thread?.type
       modes.push(mode)
+      chains.push(chain)
       expect(headers.get('x-client-request-id')).toBe('three-send-id')
       if (mode === 'create') return rejection(400, 'thread_unsupported_request')
       expect(mode).toBeUndefined()
@@ -2272,13 +2278,81 @@ test.each([200, 400])(
     expect(modes).toEqual(['continue', 'create', undefined])
     await request.recover(rejection(400, 'thread_unsupported_request'), send)
     expect(modes).toHaveLength(3)
+    expect(chains).toEqual([
+      { continued: true },
+      { continued: false, reason: 'rejected' },
+      { continued: false, reason: 'rejected' },
+    ])
     const later = await prepareMessageThreadRequest(
       new MessageThreadTracker(),
       { ...full, bodyText: JSON.stringify(full.body), headers },
     )
     expect(JSON.parse(later.bodyText).thread).toBeUndefined()
+    expect(messageThreadCacheChain(later)).toEqual({
+      continued: false,
+      reason: 'not_chained',
+    })
   },
 )
+
+test('a rejected in-flight continue carries rejected when its account now sends stateless', async () => {
+  const tracker = new MessageThreadTracker()
+  const original = anchor(tracker, {
+    ...input(),
+    account: 'chain-disabled-in-flight',
+    betas: ['base', MESSAGE_THREADS_BETA],
+  })
+  const prepare = (
+    tracker: MessageThreadTracker,
+    request: MessageThreadInput,
+  ) =>
+    prepareMessageThreadRequest(tracker, {
+      ...request,
+      bodyText: JSON.stringify(request.body),
+      headers: new Headers({ 'anthropic-beta': 'base' }),
+    })
+  const full = advance(original)
+  const pending = await prepare(tracker, full)
+  expect(JSON.parse(pending.bodyText).thread.type).toBe('continue')
+  expect(messageThreadCacheChain(pending)).toEqual({ continued: true })
+
+  const other = await prepare(new MessageThreadTracker(), original)
+  const unsupported = Response.json(
+    {
+      error: {
+        type: 'invalid_request_error',
+        details: { error_code: 'thread_unsupported_request' },
+      },
+    },
+    { status: 400 },
+  )
+  await other.recover(
+    unsupported,
+    async () => {
+      throw new Error('Vetoed resend must not be sent')
+    },
+    () => false,
+  )
+
+  const missing = Response.json(
+    {
+      error: {
+        type: 'not_found_error',
+        details: { error_code: 'thread_not_found' },
+      },
+    },
+    { status: 404 },
+  )
+  const sends: Array<[string, CacheChain]> = []
+  const response = await pending.recover(missing, async (body, chain) => {
+    sends.push([body, chain])
+    return new Response('ok')
+  })
+  expect(response.status).toBe(200)
+  expect(sends).toEqual([
+    [JSON.stringify(full.body), { continued: false, reason: 'rejected' }],
+  ])
+})
 
 test('audit resend authorization: refreshed credentials label the recovered anchor', async () => {
   const tracker = new MessageThreadTracker()
@@ -2369,12 +2443,27 @@ test('audit resend authorization: a declined create retry preserves the original
   expect(sent).toBe(false)
   expect(response).toBe(rejected)
   expect(await response.text()).toBe(expected)
-  const later = await prepareMessageThreadRequest(new MessageThreadTracker(), {
-    ...original,
-    bodyText: JSON.stringify(original.body),
-    headers,
+  for (const session of [original.session, undefined]) {
+    const later = await prepareMessageThreadRequest(
+      new MessageThreadTracker(),
+      {
+        ...original,
+        session,
+        bodyText: JSON.stringify(original.body),
+        headers,
+      },
+    )
+    expect(JSON.parse(later.bodyText).thread).toBeUndefined()
+    expect(later.createReason).toBe('stateless')
+    expect(messageThreadCacheChain(later)).toEqual({
+      continued: false,
+      reason: 'not_chained',
+    })
+  }
+  expect(messageThreadCacheChain(request)).toEqual({
+    continued: false,
+    reason: 'first',
   })
-  expect(JSON.parse(later.bodyText).thread).toBeUndefined()
 })
 
 test.each([
@@ -3253,7 +3342,9 @@ test.each(['citations', 'future_text_metadata'])(
 )
 
 describe('message thread create diagnostics', () => {
-  function capture(run: (records: LogTestRecord[]) => void) {
+  async function capture(
+    run: (records: LogTestRecord[]) => void | Promise<void>,
+  ) {
     const level = getLogLevel()
     const records: LogTestRecord[] = []
     setLogLevel('debug')
@@ -3261,59 +3352,94 @@ describe('message thread create diagnostics', () => {
       if (record.message === 'message_thread_create') records.push(record)
     })
     try {
-      run(records)
+      await run(records)
     } finally {
       __setLogTestSink(null)
       setLogLevel(level)
     }
   }
 
-  test.each<MessageThreadCreateReason>([
-    'no_anchor',
-    'clock_rollback',
-    'expired',
-    'identity_changed',
-    'too_few_messages',
-    'assistant_missing',
-    'extra_assistant',
-    'reply_invalid',
-    'reply_changed',
-    'fixed_changed',
-    'prefix_changed',
-  ])('explains %s with one debug line', (reason) => {
-    capture((records) => {
-      let now = 1_000
-      const tracker = new MessageThreadTracker(10, () => now)
-      const original = reason === 'no_anchor' ? input() : anchor(tracker)
-      const request = advance(original)
-      const messages = request.body.messages as unknown[]
-      records.length = 0
-      if (reason === 'clock_rollback') now = 999
-      if (reason === 'expired') now += 300_000
-      if (reason === 'identity_changed') request.credential = 'replacement-row'
-      if (reason === 'too_few_messages') messages.pop()
-      if (reason === 'assistant_missing') messages[1] = next
-      if (reason === 'extra_assistant') messages.push(assistant)
-      if (reason === 'reply_invalid')
-        messages[1] = { role: 'assistant', content: [{ type: 'unknown' }] }
-      if (reason === 'reply_changed')
-        messages[1] = { role: 'assistant', content: 'edited reply' }
-      if (reason === 'fixed_changed') request.body.model = 'another-model'
-      if (reason === 'prefix_changed') messages[0] = next
-      expect(tracker.prepare(request).decision.type).toBe('create')
-      expect(records).toHaveLength(1)
-      expect(records[0]?.level).toBe('debug')
-      expect(records[0]?.payload?.reason).toBe(reason)
-      expect(records[0]?.payload?.anchor_present).toBe(reason !== 'no_anchor')
-      expect(records[0]?.payload?.account_equal).toBe(reason !== 'no_anchor')
-      expect(records[0]?.payload?.credential_equal).toBe(
-        reason !== 'no_anchor' && reason !== 'identity_changed',
-      )
-    })
-  })
+  test.each([
+    ['no_anchor', 'first'],
+    ['clock_rollback', 'first'],
+    ['expired', 'expired'],
+    ['identity_changed', 'account_changed'],
+    ['too_few_messages', 'history_changed'],
+    ['assistant_missing', 'history_changed'],
+    ['extra_assistant', 'history_changed'],
+    ['reply_invalid', 'history_changed'],
+    ['reply_changed', 'history_changed'],
+    ['fixed_changed', 'request_changed'],
+    ['prefix_changed', 'history_changed'],
+    ['ttl_order', 'request_changed'],
+  ] as const)(
+    'explains %s with one debug line and carries it on the prepared request',
+    async (reason, chainReason) => {
+      await capture(async (records) => {
+        let now = 1_000
+        const tracker = new MessageThreadTracker(10, () => now)
+        const original = { ...input(), betas: ['base', MESSAGE_THREADS_BETA] }
+        if (reason === 'ttl_order')
+          original.body.system = [
+            {
+              type: 'text',
+              text: 'instructions',
+              cache_control: { type: 'ephemeral' },
+            },
+          ]
+        if (reason !== 'no_anchor') anchor(tracker, original)
+        const request = advance(original)
+        const messages = request.body.messages as unknown[]
+        records.length = 0
+        if (reason === 'clock_rollback') now = 999
+        if (reason === 'expired') now += 300_000
+        if (reason === 'identity_changed')
+          request.credential = 'replacement-row'
+        if (reason === 'too_few_messages') messages.pop()
+        if (reason === 'assistant_missing') messages[1] = next
+        if (reason === 'extra_assistant') messages.push(assistant)
+        if (reason === 'reply_invalid')
+          messages[1] = { role: 'assistant', content: [{ type: 'unknown' }] }
+        if (reason === 'reply_changed')
+          messages[1] = { role: 'assistant', content: 'edited reply' }
+        if (reason === 'fixed_changed') request.body.model = 'another-model'
+        if (reason === 'prefix_changed') messages[0] = next
+        if (reason === 'ttl_order')
+          messages[2] = {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: 'two',
+                cache_control: { type: 'ephemeral', ttl: '1h' },
+              },
+            ],
+          }
+        const prepared = await prepareMessageThreadRequest(tracker, {
+          ...request,
+          headers: new Headers({ 'anthropic-beta': 'base' }),
+          bodyText: JSON.stringify(request.body),
+        })
+        expect(JSON.parse(prepared.bodyText).thread).toEqual({ type: 'create' })
+        expect(prepared.createReason).toBe(reason)
+        expect(messageThreadCacheChain(prepared)).toEqual({
+          continued: false,
+          reason: chainReason,
+        })
+        expect(records).toHaveLength(1)
+        expect(records[0]?.level).toBe('debug')
+        expect(records[0]?.payload?.reason).toBe(reason)
+        expect(records[0]?.payload?.anchor_present).toBe(reason !== 'no_anchor')
+        expect(records[0]?.payload?.account_equal).toBe(reason !== 'no_anchor')
+        expect(records[0]?.payload?.credential_equal).toBe(
+          reason !== 'no_anchor' && reason !== 'identity_changed',
+        )
+      })
+    },
+  )
 
-  test('earlier checks take precedence over later mismatches', () => {
-    capture((records) => {
+  test('earlier checks take precedence over later mismatches', async () => {
+    await capture((records) => {
       let now = 1_000
       const tracker = new MessageThreadTracker(10, () => now)
       const request = advance(anchor(tracker))
@@ -3333,8 +3459,8 @@ describe('message thread create diagnostics', () => {
     })
   })
 
-  test('continues are silent, creates are debug-only and metadata cannot leak request contents', () => {
-    capture((records) => {
+  test('continues are silent, creates are debug-only and metadata cannot leak request contents', async () => {
+    await capture((records) => {
       const tracker = new MessageThreadTracker()
       const original = input()
       original.account = 'private-account-uuid'
@@ -3420,8 +3546,8 @@ describe('message thread create diagnostics', () => {
     'thread_rejected',
     'account_disabled',
     'session_deleted',
-  ])('no_anchor retains %s without an extra event', (disposition) => {
-    capture((records) => {
+  ])('no_anchor retains %s without an extra event', async (disposition) => {
+    await capture((records) => {
       const tracker = new MessageThreadTracker()
       const prepared = tracker.prepare(input())
       prepared.fail(disposition)
@@ -3431,8 +3557,8 @@ describe('message thread create diagnostics', () => {
     })
   })
 
-  test('tracks never seen, superseded and evicted sessions within the session bound', () => {
-    capture((records) => {
+  test('tracks never seen, superseded and evicted sessions within the session bound', async () => {
+    await capture((records) => {
       const tracker = new MessageThreadTracker(2)
       const first = tracker.prepare(input())
       expect(records.at(-1)?.payload?.last_anchor_disposition).toBe(

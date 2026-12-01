@@ -1,4 +1,5 @@
 import { createHash, type Hash, randomUUID } from 'node:crypto'
+import type { CacheChain } from './cache-chain.ts'
 import { signRequestBody } from './cch.ts'
 import {
   hasFallbackCreditInRequest,
@@ -1262,6 +1263,7 @@ export class MessageThreadTracker {
 
   prepare(input: MessageThreadInput): {
     decision: MessageThreadDecision
+    createReason: MessageThreadCreateReason | undefined
     body: Body
     tailMarkerAdded: boolean
     normalizeToolName: ReplyToolName
@@ -1330,14 +1332,10 @@ export class MessageThreadTracker {
         continueBody = undefined
       }
     }
-    if (decision.type === 'create')
-      this.logCreate(
-        input.session,
-        reason ?? 'prefix_changed',
-        anchor,
-        input,
-        now,
-      )
+    const createReason =
+      decision.type === 'create' ? (reason ?? 'prefix_changed') : undefined
+    if (createReason)
+      this.logCreate(input.session, createReason, anchor, input, now)
     if (reason === 'reply_changed' && anchor && shouldEmit('debug')) {
       const messages = input.body.messages
       if (Array.isArray(messages)) {
@@ -1385,6 +1383,7 @@ export class MessageThreadTracker {
     }
     return {
       decision,
+      createReason,
       tailMarkerAdded: Boolean(tailResult?.body),
       get body() {
         return outgoingBody()
@@ -1836,6 +1835,7 @@ export async function prepareMessageThreadRequest(
     ? prepareForSession(input.credential)
     : {
         decision: { type: 'create' },
+        createReason: threading ? 'no_anchor' : 'stateless',
         tailMarkerAdded: false,
         get body() {
           return threading
@@ -1898,6 +1898,8 @@ export async function prepareMessageThreadRequest(
     bodyText = await signRequestBody(fullOutgoing())
   }
   return {
+    // The initial body's reason survives recovery; resends carry their own chain.
+    createReason: prepared.createReason,
     get bodyText() {
       return bodyText
     },
@@ -1922,7 +1924,7 @@ export async function prepareMessageThreadRequest(
     },
     async recover(
       response: Response,
-      send: (body: string) => Promise<Response>,
+      send: (body: string, chain: CacheChain) => Promise<Response>,
       beforeResend?: (
         rejected: Response,
       ) =>
@@ -1949,16 +1951,18 @@ export async function prepareMessageThreadRequest(
       }
       prepared.fail('thread_rejected')
       void response.body?.cancel().catch(() => {})
+      const resend = () =>
+        send(bodyText, { continued: false, reason: 'rejected' })
       if (rejectedCreate || disabledThreadAccounts.has(accountKey)) {
         await prepareStateless()
-        return send(bodyText)
+        return resend()
       }
       if (input.session) {
         prepared = prepareForSession(credential)
         failure.replace(prepared.fail)
       }
       bodyText = await signRequestBody(fullOutgoing())
-      const created = await send(bodyText)
+      const created = await resend()
       // Only a rejected recovery create may add the final stateless attempt.
       if (await isThreadCreateRejection(created)) {
         if (!(await mayResend(created, beforeResend))) {
@@ -1968,7 +1972,7 @@ export async function prepareMessageThreadRequest(
         }
         void created.body?.cancel().catch(() => {})
         await prepareStateless()
-        return send(bodyText)
+        return resend()
       }
       return created
     },
