@@ -2716,6 +2716,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 attemptId,
                 provenance: authorization.provenance,
                 dispatch: usedRelay ? 'http-relay' : 'direct',
+                signal,
               },
               scope,
               upstream,
@@ -2784,6 +2785,18 @@ export function createNativeAnthropicAdapter<Q, P>(
                 reportRouting: false,
               })
           } catch {}
+          if (upstream && safe.status === 401) {
+            // The host attempt ends only the original send. Retire the
+            // rejected target's receipt without asking for another retry.
+            try {
+              void Promise.resolve(
+                source.onAttemptEnd?.(context, {
+                  status: 401,
+                  outputStarted: false,
+                }),
+              ).catch(() => {})
+            } catch {}
+          }
           return safe
         },
       }
@@ -2965,18 +2978,38 @@ export function createNativeAnthropicAdapter<Q, P>(
       throw new NativeAnthropicTransportRefusal()
     },
     async rewriteResponse({ response, attempt, signal }) {
+      const data = attempt.data
+      const upstream = data && fromUpstream(response.headers, data)
       signal?.throwIfAborted()
       const wait = <T>(work: () => Promise<T>) => raceWithSignal(signal, work)
-      const data = attempt.data
       const quotaStopMessage = data ? quotaStopMessages.get(data) : undefined
       if (data) quotaStopMessages.delete(data)
       const billingSend = data ? billingSends.get(data) : undefined
       const physical = data ? physicalSends.get(data) : undefined
       if (data) physicalSends.delete(data)
-      const upstream = data && fromUpstream(response.headers, data)
       const threaded = data ? threadRequests.get(data) : undefined
       const failThread = threaded?.thread.fail
       if (data) threadRequests.delete(data)
+      const rawResponse = response
+      let abandoned = false
+      const ensureResponseLive = () => {
+        if (!signal?.aborted) return
+        if (!abandoned) {
+          abandoned = true
+          // Only the hook owns wrappers it has not handed back to the host.
+          // Cancel the outermost one to settle billing and unlock its inputs.
+          if (response !== rawResponse)
+            void response.body?.cancel(signal.reason).catch(() => {})
+          failThread?.()
+          if (data) release(data)
+        }
+        signal.throwIfAborted()
+      }
+      const rewriteWait = <T>(work: () => Promise<T>) =>
+        wait(work).catch((error: unknown) => {
+          ensureResponseLive()
+          throw error
+        })
       let fallback = upstream && response.ok && physical?.fallback
       let joined = false
       let terminalResend = false
@@ -3019,21 +3052,13 @@ export function createNativeAnthropicAdapter<Q, P>(
             response,
           )
         if (threaded && upstream) {
-          try {
-            response = await wait(() =>
-              threaded.thread.recover(
-                inspectableThreadError(response, signal),
-                (body, chain) => threaded.resend(body, chain, signal),
-                () => threaded.beforeResend(signal),
-              ),
-            )
-          } catch (error) {
-            if (signal?.aborted) {
-              failThread?.()
-              if (data) release(data)
-            }
-            throw error
-          }
+          response = await rewriteWait(() =>
+            threaded.thread.recover(
+              inspectableThreadError(response, signal),
+              (body, chain) => threaded.resend(body, chain, signal),
+              () => threaded.beforeResend(signal),
+            ),
+          )
           const recovered = recoveredSource.get(response)
           if (recovered && physical?.fallback) {
             recoveredSource.delete(response)
@@ -3060,7 +3085,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         if (upstream && response.status === 400 && physical?.target400) {
           targetStatus = response.status
           const target400 = physical.target400
-          const resent = await wait(() => target400(response, signal))
+          const resent = await rewriteWait(() => target400(response, signal))
           terminalResend = resent !== response
           response = resent
         }
@@ -3123,7 +3148,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         try {
           enabled = await dumpEnabledForSend(signal)
         } catch {
-          signal?.throwIfAborted()
+          ensureResponseLive()
           enabled = false
         }
         if (enabled) {
@@ -3162,7 +3187,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           } catch {
             dumpHandle = null
           }
-          signal?.throwIfAborted()
+          ensureResponseLive()
           if (dumpHandle) {
             dumpHandles.set(data, dumpHandle)
             try {
@@ -3175,7 +3200,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 }),
               )
             } catch {}
-            signal?.throwIfAborted()
+            ensureResponseLive()
             dumpWrites.set(data, Promise.resolve())
           }
         }
@@ -3185,8 +3210,10 @@ export function createNativeAnthropicAdapter<Q, P>(
         response.status === 429 &&
         quotaStopMessage !== undefined
       ) {
-        const text = await readBodyText(response.clone(), signal)
-        signal?.throwIfAborted()
+        const text = await rewriteWait(() =>
+          readBodyText(response.clone(), signal),
+        )
+        ensureResponseLive()
         const errors: ParseError[] = []
         const tree = parseTree(text, errors, {
           disallowComments: true,
@@ -3211,7 +3238,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           )
         }
       }
-      signal?.throwIfAborted()
+      ensureResponseLive()
       // Remove this send's secrets from provider errors before any other
       // reader; successful bytes pass through unchanged.
       let safe = fallback ? response : scrubResponse(data, response)
@@ -3402,8 +3429,7 @@ export function createNativeAnthropicAdapter<Q, P>(
     },
     quotaFromHeaders(headers, status, attempt, hook) {
       const data = attempt.data
-      if (hook?.signal.aborted || !data || !fromUpstream(headers, data))
-        return undefined
+      if (!data || !fromUpstream(headers, data)) return undefined
       const billingSend = billingSends.get(data)
       if (status >= 400 && billingSend && !billingSend.received) {
         // common-auth ends HTTP errors before rewriteResponse. Capture the
@@ -3415,6 +3441,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           headers,
         ).finish()
       }
+      if (hook?.signal.aborted) return undefined
       if (data.route === 'oauth' && status >= 200 && status < 300)
         physicalAcceptances.set(data, { at: deps.now?.() ?? Date.now() })
       return source.quotaFromHeaders?.(headers, {
@@ -3592,7 +3619,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         billingSend &&
         !billingSend.received &&
         !localRefusals.has(data) &&
-        dispatchOf(data) === 'direct'
+        (dispatchOf(data) === 'direct' || relayUpstream.get(data) === true)
       )
         reportAnthropicBillingFailure(billingSend.input)
       pending.delete(data)

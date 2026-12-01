@@ -707,6 +707,23 @@ describe('auth.loader', () => {
                   [429, first],
                 ],
       )
+      if (!cachedExtra) {
+        const [refused, failed] = reports.slice(-2)
+        const facts = refused?.fallback as { host_request_id?: string }
+        expect(facts).toMatchObject({
+          host_request_id: expect.any(String),
+          role: 'refused',
+        })
+        expect(failed).toMatchObject({
+          outcome: 'failed',
+          fallback: {
+            host_request_id: facts.host_request_id,
+            role: 'answer',
+            cause: 'refused_here',
+          },
+        })
+        expect(JSON.stringify(reports)).not.toContain(credit)
+      }
       for (const row of reports) {
         expect(row).not.toHaveProperty('cacheChain')
         expect(row).not.toHaveProperty('publishCacheChain')

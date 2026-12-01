@@ -592,8 +592,16 @@ test('wrong-model credit error moves to the next target under fresh authority', 
     attemptId: expect.any(String),
     model: opus48,
     outcome: 'failed',
+    fallback: {
+      hostRequestId: 'host-request',
+      requestedModel: fable,
+      role: 'answer',
+      by: 'client',
+      cause: 'refused_here',
+      category: 'cyber',
+      credited: true,
+    },
   })
-  expect(rejected).not.toHaveProperty('fallback')
   expect(answered).toMatchObject({
     attemptId: expect.any(String),
     model: opus5,
@@ -609,6 +617,32 @@ test('wrong-model credit error moves to the next target under fresh authority', 
     },
   })
   expect(new Set(rows.map((row) => row.attemptId)).size).toBe(3)
+})
+
+test('a refused source and its send-error target share the host request id without credit bytes', async () => {
+  const { options, reports, replies, sends, twoReports } = await setup()
+  options.hostRequestId = 'host-request'
+  replies.push(() => {
+    throw new Error(`gateway echoed ${credit}`)
+  })
+  assertStandingRefusal(await dispatchRefusalFallback(origin(), options).text())
+  expect(JSON.parse(at(sends).bodyText).fallback_credit_token).toBe(credit)
+  await twoReports
+  const rows = reports.map(([row]) => row)
+  expect(rows.find((row) => row.model === fable)).toMatchObject({
+    outcome: 'completed',
+    fallback: { hostRequestId: 'host-request', role: 'refused' },
+  })
+  expect(rows.find((row) => row.model === opus48)).toMatchObject({
+    outcome: 'failed',
+    fallback: {
+      hostRequestId: 'host-request',
+      role: 'answer',
+      cause: 'refused_here',
+      credited: true,
+    },
+  })
+  expect(JSON.stringify(rows)).not.toContain(credit)
 })
 
 test('exhausted unchanged targets get one folded retry on the first unused model', async () => {

@@ -3209,19 +3209,28 @@ export function createNativeAnthropicSource(
           publish(input.provenance, state, { lastUsed: Date.now() }),
         )
       const signal = input.signal
-      if (signal?.aborted) return
-      await raceWithSignal(signal, () => observer)
       const served = state?.receipt
-      if (outcome.status === 401 && served && !reported.has(served)) {
-        await raceWithSignal(signal, () => {
+      let reportFailure: (() => Promise<void>) | undefined
+      if (outcome.status === 401 && served) {
+        reportFailure = async () => {
+          if (reported.has(served)) return
           reported.add(served)
           return runtime.vault.reportFailure(
             served,
             401,
             input.dispatch === 'http-relay' ? 'relay_status_field' : 'direct',
           )
-        })
+        }
       }
+      // When custody serves a cached receipt during an outage, reporting its
+      // rejection evicts that version locally without calling the vault.
+      // Start the eviction before any abortable observer wait.
+      const eviction = served?.fromKeptReceipt ? reportFailure?.() : undefined
+      void eviction?.catch(() => {})
+      if (signal?.aborted) return
+      await raceWithSignal(signal, () => observer)
+      if (eviction) await raceWithSignal(signal, () => eviction)
+      else if (reportFailure) await raceWithSignal(signal, reportFailure)
     },
     forgetTurn(sessionID) {
       stickyQuotaRetries.clear(sessionID)

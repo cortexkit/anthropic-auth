@@ -428,7 +428,11 @@ export function observeAnthropicBillingResponse(
       },
       cancel(reason) {
         observer.finish()
-        return reader.cancel(reason)
+        try {
+          return reader.cancel(reason)
+        } finally {
+          reader.releaseLock()
+        }
       },
     },
     { highWaterMark: 0 },

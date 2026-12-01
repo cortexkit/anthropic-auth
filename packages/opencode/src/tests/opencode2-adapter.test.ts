@@ -1547,6 +1547,21 @@ test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
         expect(completed).toEqual([])
       } else {
         expect(reports[1]?.cache).toBeUndefined()
+        const refused = reports[0] as BillingAccessorRow & {
+          fallback: { host_request_id: string }
+        }
+        expect(refused.fallback).toMatchObject({
+          host_request_id: expect.any(String),
+          role: 'refused',
+        })
+        expect(reports[1]).toMatchObject({
+          outcome: 'failed',
+          fallback: {
+            host_request_id: refused.fallback.host_request_id,
+            role: 'answer',
+            cause: 'refused_here',
+          },
+        })
         expect(text).toContain('"stop_reason":"refusal"')
         expect(text).not.toContain('the retry answered')
         expect(completed).toEqual([])
@@ -2187,6 +2202,66 @@ test('billing attempt ids never repeat across plugin loads', async () => {
   expect(reports).toHaveLength(2)
   expect(reports[0]?.attempt_id).not.toBe(reports[1]?.attempt_id)
 })
+
+test.each([
+  ['upstream success', 200, 'req_relaySuccess', undefined],
+  ['upstream rejection', 401, 'req_relayRejection', 401],
+  ['relay-local rejection', 401, null, null],
+] as const)(
+  'an abandoned relay response bills only a physical upstream send: %s',
+  async (_label, status, requestId, billedStatus) => {
+    const reports: Record<string, unknown>[] = []
+    globals[routingKey] = () => ({
+      report: (payload: Record<string, unknown>) => reports.push(payload),
+    })
+    const { source } = makeSource({
+      authorize: () =>
+        oauth(
+          'sk-ant-oat01-test-relay',
+          { custody: 'local', receipt: 'local:1' },
+          {
+            dispatch: {
+              kind: 'http-relay',
+              url: 'https://relay.example.test/send',
+              token: 'relay-secret',
+            },
+          },
+        ),
+      billingRequest: (input) => ({
+        sessionId: input.sessionID,
+        credentialId: input.provenance.receipt,
+        model: input.modelID,
+        requestKind: input.kind,
+      }),
+    })
+    const native = createNativeAnthropicAdapter({ source })
+    try {
+      const { attempt } = await new Host(native.adapter).run(
+        scopeOf(),
+        hostRequest(sonnetPayload()),
+      )
+      const hook = { signal: AbortSignal.abort() }
+      const headers = new Headers(requestId ? { 'request-id': requestId } : {})
+      native.adapter.quotaFromHeaders?.(headers, status, attempt, hook)
+      await native.adapter.onAttemptEnd?.(
+        attempt,
+        { status, outputStarted: false },
+        hook,
+      )
+      await Bun.sleep(10)
+      if (billedStatus === null) expect(reports).toEqual([])
+      else {
+        expect(reports).toHaveLength(1)
+        expect(reports[0]).toMatchObject({ kind: 'billing', outcome: 'failed' })
+        expect(reports[0]?.status).toBe(billedStatus)
+        if (billedStatus)
+          expect(reports[0]?.provider_request_id).toBe(requestId)
+      }
+    } finally {
+      native.dispose()
+    }
+  },
+)
 
 type InspectedBody = Record<string, unknown> & {
   tools: Array<{ name: string }>
@@ -3854,6 +3929,74 @@ describe('OpenCode 2 native Anthropic adapter: attempts and lifecycle', () => {
       }
     },
   )
+
+  test('aborting the dump setting check cancels the unsent reply and bills the physical send once', async () => {
+    const reports: Record<string, unknown>[] = []
+    globals[routingKey] = () => ({
+      report: (payload: Record<string, unknown>) => reports.push(payload),
+    })
+    const entered = Promise.withResolvers<void>()
+    const setting = Promise.withResolvers<boolean>()
+    const native = createNativeAnthropicAdapter({
+      source: makeSource({
+        isDumpEnabled() {
+          entered.resolve()
+          return setting.promise
+        },
+        billingRequest: (input) => ({
+          sessionId: input.sessionID,
+          credentialId: input.provenance.receipt,
+          model: input.modelID,
+          requestKind: input.kind,
+        }),
+      }).source,
+    })
+    try {
+      const { attempt, final: request } = await new Host(native.adapter).run(
+        scopeOf(),
+        hostRequest(sonnetPayload()),
+      )
+      const cancelled: unknown[] = []
+      const response = new Response(
+        new ReadableStream<Uint8Array>({
+          cancel(reason) {
+            cancelled.push(reason)
+          },
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      )
+      const abort = new AbortController()
+      const reason = new Error('installer abandoned the response')
+      const rewritten = native.adapter.rewriteResponse?.({
+        ...attempt,
+        attempt,
+        request,
+        response,
+        signal: abort.signal,
+      })
+      await entered.promise
+      abort.abort(reason)
+      await expect(rewritten).rejects.toBe(reason)
+      await native.adapter.onAttemptEnd?.(
+        attempt,
+        { status: 200, outputStarted: false },
+        { signal: abort.signal },
+      )
+      await Bun.sleep(10)
+      expect(reports).toEqual([
+        expect.objectContaining({
+          kind: 'billing',
+          outcome: 'cut',
+          status: 200,
+        }),
+      ])
+      expect(cancelled).toEqual([reason])
+      expect(response.body?.locked).toBe(false)
+    } finally {
+      setting.resolve(false)
+      native.dispose()
+    }
+  })
 
   test('installer signal interrupts the eager 429 clone without draining the original body', async () => {
     const native = createNativeAnthropicAdapter({

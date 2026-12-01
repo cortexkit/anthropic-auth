@@ -87,6 +87,7 @@ describe('Pi client refusal fallback', () => {
   test.each([
     'client',
     'client payload replacement',
+    'client send error',
     'off',
     'target exhausted',
     'relay denied',
@@ -135,6 +136,16 @@ describe('Pi client refusal fallback', () => {
             account_id: fixtureAccountIdentity('main'),
             credential_id: 'local',
           }),
+        })
+      const reports: Record<string, unknown>[] = []
+      const billed = Promise.withResolvers<void>()
+      if (scenario === 'client send error')
+        globals[routingKey] = () => ({
+          report: (row: Record<string, unknown>) => {
+            if (row.kind !== 'billing') return
+            reports.push(row)
+            if (reports.length === 2) billed.resolve()
+          },
         })
       const source = { ...anthropicModel, id: 'claude-fable-5-2' }
       const target = 'claude-opus-4-8'
@@ -262,6 +273,8 @@ describe('Pi client refusal fallback', () => {
             headers: new Headers(envelope?.upstream.headers ?? init?.headers),
           })
           const retry = body.model === target
+          if (retry && scenario === 'client send error')
+            throw new Error(`gateway echoed ${token}`)
           if (scenario === 'late mandatory relay' && sent.length === 1) {
             expect(url.split('?')[0]).toBe(
               'https://api.anthropic.com/v1/messages',
@@ -396,6 +409,29 @@ describe('Pi client refusal fallback', () => {
         }
         expect(sent[1]?.body.fallback_credit_token).toBe(token)
         expect(result.model).toBe(source.id)
+        if (scenario === 'client send error') {
+          expect(result.stopReason).toBe('error')
+          expect(result.errorMessage).toContain('stop_reason: refusal')
+          await billed.promise
+          const refused = reports.find((row) => row.model === source.id)
+          const fallback = refused?.fallback as
+            | { host_request_id?: string }
+            | undefined
+          expect(fallback).toMatchObject({
+            host_request_id: expect.any(String),
+            role: 'refused',
+          })
+          expect(reports.find((row) => row.model === target)).toMatchObject({
+            outcome: 'failed',
+            fallback: {
+              host_request_id: fallback?.host_request_id,
+              role: 'answer',
+              cause: 'refused_here',
+            },
+          })
+          expect(JSON.stringify(reports)).not.toContain(token)
+          return
+        }
         expect(result.stopReason).toBe('stop')
         expect(result.content).toEqual([
           { type: 'text', text: 'target answer' },

@@ -390,6 +390,7 @@ test('billing reports cancellation once and handles split UTF-8 stream frames', 
   const reader = sent.body.getReader()
   for (let i = 0; i < bytes.length; i++) await reader.read()
   await reader.cancel()
+  expect(upstream.body?.locked).toBe(false)
   await Bun.sleep(10)
   expect(reports).toHaveLength(1)
   expect(reports[0]).toMatchObject({

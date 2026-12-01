@@ -8236,6 +8236,116 @@ test('OpenCode 2 serves through a vault outage with the original receipt', async
   ).rejects.toThrow()
 })
 
+test('OpenCode 2 evicts a kept receipt when a 401 attempt ends with an aborted hook', async () => {
+  const clock = vaultOutageClock(Date.now())
+  const f = await vault(undefined, undefined, undefined, undefined, {
+    ...clock,
+    install() {},
+  })
+  const native = source(f.runtime, f.paths)
+  expect(await native.chooseAccount(scope)).toBe('main')
+  const first = await native.authorizeAccount(scope, 'main')
+  if (first?.route !== 'oauth') throw new Error('Missing vault authorization')
+  f.client.getScoped = async () => {
+    throw Object.assign(new Error('outage'), { code: 'ECONNREFUSED' })
+  }
+  const kept = await native.authorizeAccount(scope, 'main')
+  if (kept?.route !== 'oauth') throw new Error('Missing kept authorization')
+  expect(kept.accessToken).toBe(first.accessToken)
+  await native.onAttemptEnd?.(
+    { ...context(kept.provenance), signal: AbortSignal.abort() },
+    { status: 401, outputStarted: false },
+  )
+  await expect(
+    clock.finish(native.authorizeAccount(scope, 'main')),
+  ).rejects.toThrow()
+  expect(f.reports).toHaveLength(0)
+})
+
+test('OpenCode 2 evicts the kept receipt rejected by an in-stream client fallback target', async () => {
+  const clock = vaultOutageClock(Date.now())
+  const f = await vault(undefined, undefined, undefined, undefined, {
+    ...clock,
+    install() {},
+  })
+  const native = source(f.runtime, f.paths)
+  const authorizations: (string | null)[] = []
+  const managed = createNativeAnthropicAdapter({
+    source: native,
+    fetch: (async (_url, init) => {
+      authorizations.push(new Headers(init?.headers).get('authorization'))
+      return Response.json({}, { status: 401 })
+    }) as typeof fetch,
+  })
+  cleanups.push(() => managed.dispose())
+  const { adapter } = managed
+  const modelID = 'claude-fable-5-2'
+  const input = { ...scope, modelID, accountId: 'main' }
+  expect(await native.chooseAccount(input)).toBe('main')
+  const headers = await adapter.accountHeaders(input)
+  if (!headers.attempt || typeof headers.attempt !== 'object')
+    throw new Error('No attempt provenance')
+  const attempt = {
+    ...input,
+    attemptId: 'refused-source',
+    transport: 'http' as const,
+    data: headers.attempt,
+  }
+  const request = await adapter.rewriteRequest!({
+    ...attempt,
+    attempt,
+    request: new Request('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: modelID,
+        stream: true,
+        max_tokens: 100,
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    }),
+  })
+  if (!(request instanceof Request)) throw new Error('No admitted request')
+  f.client.getScoped = async () => {
+    throw Object.assign(new Error('outage'), { code: 'ECONNREFUSED' })
+  }
+  const sse = [
+    {
+      type: 'message_start',
+      message: {
+        id: 'msg_refused',
+        model: modelID,
+        usage: { input_tokens: 3 },
+      },
+    },
+    {
+      type: 'message_delta',
+      delta: {
+        stop_reason: 'refusal',
+        stop_details: { type: 'refusal', category: 'cyber' },
+      },
+      usage: { output_tokens: 1 },
+    },
+    { type: 'message_stop' },
+  ]
+    .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+    .join('')
+  const reply = await adapter.rewriteResponse!({
+    ...attempt,
+    attempt,
+    request,
+    response: new Response(sse, {
+      headers: { 'content-type': 'text/event-stream' },
+    }),
+  })
+  expect(await reply?.text()).toContain('"stop_reason":"refusal"')
+  expect(authorizations).toEqual(['Bearer sk-ant-oat01-vault-7'])
+  await expect(
+    clock.finish(f.runtime.vault.authorize('main')),
+  ).rejects.toThrow()
+  expect(f.reports).toHaveLength(0)
+})
+
 test('OpenCode 2 reports a late kept v1 401 before refusing retry and preserves kept v2', async () => {
   const clock = vaultOutageClock(Date.now())
   const coldBackoff = Promise.withResolvers<void>()
