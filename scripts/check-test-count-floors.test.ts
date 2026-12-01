@@ -976,9 +976,10 @@ test('CI fans out suites and E2E and makes every job required by the final check
         needs?: string[]
         strategy?: {
           'fail-fast': boolean
-          matrix: { include: typeof unitJobs }
+          matrix: { runtime: string[]; lane: typeof unitJobs }
         }
         steps: {
+          if?: string
           name?: string
           run?: string
           uses?: string
@@ -995,7 +996,10 @@ test('CI fans out suites and E2E and makes every job required by the final check
       .sort(),
   )
   expect(ci.jobs.unit?.strategy?.['fail-fast']).toBe(false)
-  expect(ci.jobs.unit?.strategy?.matrix.include).toEqual(unitJobs)
+  expect(ci.jobs.unit?.strategy?.matrix).toEqual({
+    runtime: ['pinned', 'opencode-embedded'],
+    lane: unitJobs,
+  })
   for (const name of ['unit', 'e2e', 'fast-checks']) {
     expect(ci.jobs[name]?.needs).toBeUndefined()
     expect(
@@ -1020,10 +1024,29 @@ test('CI fans out suites and E2E and makes every job required by the final check
   expect(
     unitSteps.filter((step) => step.run?.includes('scripts/ci-unit-tests.ts')),
   ).toHaveLength(1)
-  expect(
-    unitSteps.find((step) => step.uses?.startsWith('actions/upload-artifact@'))
-      ?.with?.['if-no-files-found'],
-  ).toBe('error')
+  const upload = unitSteps.find((step) =>
+    step.uses?.startsWith('actions/upload-artifact@'),
+  )
+  expect(upload?.if).toBe("matrix.runtime == 'pinned'")
+  expect(upload?.with?.['if-no-files-found']).toBe('error')
+  const countGuard = unitSteps.find(
+    (step) => step.name === 'Require a nonzero test count on the embedded Bun',
+  )
+  expect(countGuard?.if).toBe("matrix.runtime == 'opencode-embedded'")
+  const countCheck = countGuard?.run
+  if (!countCheck) throw new Error('Missing embedded Bun test count check')
+  const cwd = await mkdtemp(join(tmpdir(), 'ci-unit-counts-'))
+  workspaces.push(cwd)
+  const countDirectory = join(cwd, 'unit-counts')
+  await mkdir(countDirectory)
+  for (const count of [0, 1]) {
+    await writeFile(
+      join(countDirectory, reportName(unitJobs[0])),
+      JSON.stringify({ ...unitJobs[0], count }),
+    )
+    const result = Bun.spawnSync(['bash', '-c', countCheck], { cwd })
+    expect(result.exitCode).toBe(count === 0 ? 1 : 0)
+  }
   const finalSteps = ci.jobs.check?.steps ?? []
   expect(
     finalSteps.find((step) =>
