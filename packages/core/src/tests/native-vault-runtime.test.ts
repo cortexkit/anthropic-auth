@@ -2213,12 +2213,8 @@ test('vault kept receipt 401 neither retries nor reports and drops the receipt',
   })
 })
 
-for (const [order, installedVersion] of [
-  ['prepare then report', 2],
-  ['report then prepare', 2],
-  ['prepare then report', 0],
-] as const) {
-  test(`late kept v1 401 preserves kept v${installedVersion} (${order})`, async () => {
+for (const order of ['prepare then report', 'report then prepare'] as const) {
+  test(`late kept v1 401 preserves kept v2 (${order})`, async () => {
     const f = await fixture(true)
     let primitive: ClaustrumScopedCustody | undefined
     const authorize = ClaustrumScopedCustody.prototype.authorize
@@ -2243,14 +2239,14 @@ for (const [order, installedVersion] of [
     // Install the replacement directly, with no runtime-issued receipt for it.
     primitive.reachable()
     f.failure(undefined)
-    f.version(installedVersion)
+    f.version(2)
     expect(
       await primitive.authorize({
         credentialId: id,
         accountIdentity: uuid,
         credentialType: 'oauth',
       }),
-    ).toMatchObject({ recordVersion: installedVersion })
+    ).toMatchObject({ recordVersion: 2 })
     f.failure(new ClaustrumUnreachableError())
     primitive.transportLost()
     const forget = spyOn(primitive, 'forget')
@@ -2269,12 +2265,80 @@ for (const [order, installedVersion] of [
     expect(f.reports).toEqual([])
 
     expect(await f.runtime.authorize('main')).toMatchObject({
-      recordVersion: installedVersion,
+      recordVersion: 2,
       fromKeptReceipt: true,
     })
     expect(f.counts.gets).toBe(gets)
   })
 }
+
+test('late kept v1 401 evicts v1 after a fresh v0 was not kept', async () => {
+  const f = await fixture(true)
+  let primitive: ClaustrumScopedCustody | undefined
+  const authorize = ClaustrumScopedCustody.prototype.authorize
+  const spy = spyOn(
+    ClaustrumScopedCustody.prototype,
+    'authorize',
+  ).mockImplementation(function (this: ClaustrumScopedCustody, ...args) {
+    primitive = this
+    return authorize.apply(this, args)
+  })
+  deferCleanup(() => spy.mockRestore())
+  await f.runtime.refresh()
+  f.version(1)
+  expect(await f.runtime.authorize('main')).toMatchObject({
+    recordVersion: 1,
+  })
+  f.failure(new ClaustrumUnreachableError())
+  const served = await f.runtime.authorize('main')
+  expect(served).toMatchObject({ recordVersion: 1, fromKeptReceipt: true })
+  if (!primitive) throw new Error('Missing custody primitive')
+
+  // A fresh read of an older version serves its own caller but never replaces
+  // the newer kept entry, so the outage below still reuses v1.
+  primitive.reachable()
+  f.failure(undefined)
+  f.version(0)
+  expect(
+    await primitive.authorize({
+      credentialId: id,
+      accountIdentity: uuid,
+      credentialType: 'oauth',
+    }),
+  ).toMatchObject({ recordVersion: 0 })
+  f.failure(new ClaustrumUnreachableError())
+  primitive.transportLost()
+  expect(await f.runtime.authorize('main')).toMatchObject({
+    recordVersion: 1,
+    fromKeptReceipt: true,
+  })
+  const forget = spyOn(primitive, 'forget')
+  deferCleanup(() => forget.mockRestore())
+  const gets = f.counts.gets
+  const result = { retry: false, reason: 'reauthorize-failed' } as const
+  expect(await f.runtime.prepareRetry(served)).toEqual(result)
+  await f.runtime.reportFailure(served, 401, 'direct')
+  expect(await f.runtime.prepareRetry(served)).toEqual(result)
+  // The kept-receipt 401 evicts only the exact served version, exactly once.
+  expect(forget).toHaveBeenCalledTimes(1)
+  expect(f.counts.gets).toBe(gets)
+  expect(f.reports).toEqual([])
+
+  // The rejected v1 is never reused: the next authorization during the ongoing
+  // outage fails instead of serving the evicted receipt.
+  await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
+    code: 'vault-unreachable',
+  })
+  // After recovery, the next authorization fetches fresh.
+  primitive.reachable()
+  f.failure(undefined)
+  f.version(2)
+  const getsBeforeRecovery = f.counts.gets
+  expect(await f.runtime.authorize('main')).toMatchObject({
+    recordVersion: 2,
+  })
+  expect(f.counts.gets).toBe(getsBeforeRecovery + 1)
+})
 
 for (const failedReport of [false, true]) {
   test(`vault reported fresh 401 cannot be kept after outage (report fails=${failedReport})`, async () => {

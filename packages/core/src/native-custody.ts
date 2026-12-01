@@ -824,9 +824,8 @@ export function createNativeCustody(
         requireReceipt(receipt)
         // For a receipt reused during an outage, common-auth handles a 401
         // locally: it evicts only the exact served version, synchronously.
-        // A newer entry survives, as does an older entry left by an out-of-order
-        // fresh read: the primitive replaces the entry on every completed read
-        // and does not expose the kept version.
+        // Common-auth never lets an older read replace a newer kept entry,
+        // so a newer entry always survives.
         await currentPrimitive().reportFailure(receipt, status, reporterSource)
       }),
     prepareRetry: async (served, signal) => {
