@@ -88,7 +88,12 @@ export function runWithRequestSignal<T>(
   return runRequestScope(signal, operation)
 }
 
-/** Use a narrower signal without publishing changes before the enclosing request succeeds. */
+/**
+ * Run with a narrower abort signal inside an enclosing request scope. Changes
+ * deferred through commitRequestChange are handed to the enclosing scope, so
+ * they are still applied only after the enclosing request succeeds, and are
+ * dropped if this narrower signal aborts first.
+ */
 export function runWithChildRequestSignal<T>(
   signal: AbortSignal,
   operation: () => Promise<T>,
