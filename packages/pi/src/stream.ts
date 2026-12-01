@@ -434,12 +434,72 @@ let cacheKeepRegistry: CacheKeepSessionRegistry | undefined
 let cacheKeepRegistryDirectory: string | undefined
 const stickyRouters = new Map<string, StickySessionRouter>()
 const stickyQuotaRetries = new StickyQuotaRetryCounter()
+// Match the retry counter's bound. A host retry has a fresh routing relay,
+// but must not offer logins already left behind in the same turn.
+const MAX_PI_REMOVED_LOGIN_SESSIONS = 4_096
+const piRemovedLogins = new Map<
+  string,
+  { turnId: string; logins: Set<string> }
+>()
+
+const piQuotaRetryKey = (storagePath: string, sessionId: string) =>
+  JSON.stringify([storagePath, sessionId])
+
+const piQuotaTurnId = (context: Context, sessionId: string) =>
+  String(
+    context.messages.findLast((message) => message.role === 'user')
+      ?.timestamp ?? sessionId,
+  )
+
+const piRoutingLoginKey = (
+  account: Pick<NativeAccountView, 'accountIdentity' | 'credentialId'>,
+) => JSON.stringify([account.accountIdentity, account.credentialId ?? 'local'])
+
+function piRemovedLoginKeys(key: string, turnId: string) {
+  const entry = piRemovedLogins.get(key)
+  return entry?.turnId === turnId ? entry.logins : undefined
+}
+
+function piRoutingChoiceWasRemoved(
+  choice: RoutingChoice,
+  key: string,
+  turnId: string,
+) {
+  return piRemovedLoginKeys(key, turnId)?.has(
+    piRoutingLoginKey({
+      accountIdentity: choice.account_id,
+      credentialId: choice.credential_id,
+    }),
+  )
+}
+
+const piHasRoutingAccessor = () =>
+  typeof Reflect.get(globalThis, Symbol.for('cortexkit.routing')) === 'function'
+
+function removePiRoutingLogin(
+  key: string,
+  turnId: string,
+  account: NativeAccountView | undefined,
+) {
+  if (!account?.accountIdentity) return
+  let entry = piRemovedLogins.get(key)
+  if (entry?.turnId !== turnId) {
+    piRemovedLogins.delete(key)
+    if (piRemovedLogins.size >= MAX_PI_REMOVED_LOGIN_SESSIONS) {
+      const oldest = piRemovedLogins.keys().next().value
+      if (oldest !== undefined) piRemovedLogins.delete(oldest)
+    }
+    entry = { turnId, logins: new Set() }
+    piRemovedLogins.set(key, entry)
+  }
+  entry.logins.add(piRoutingLoginKey(account))
+}
 
 export function clearPiStickyQuotaRetries(
   storagePath: string,
   sessionId: string,
 ) {
-  stickyQuotaRetries.clear(JSON.stringify([storagePath, sessionId]))
+  stickyQuotaRetries.clear(piQuotaRetryKey(storagePath, sessionId))
 }
 const quotaManagers = new Map<
   string,
@@ -604,6 +664,7 @@ export async function clearPiStickyRoutingSession(
 ) {
   sessionCacheActivity.forget(sessionId)
   clearPiStickyQuotaRetries(storagePath, sessionId)
+  piRemovedLogins.delete(piQuotaRetryKey(storagePath, sessionId))
   await (await getPiStickyRouter(storagePath)).clear(sessionId)
 }
 
@@ -3196,6 +3257,7 @@ type PiRoutingState = {
   relay: ReturnType<typeof createRoutingRelay>
   advice?: Promise<RoutingChoice | undefined>
   askedInStream?: boolean
+  recordHeldFailure?: (response: Response) => Promise<void>
 }
 
 async function executeWithFallback(options: {
@@ -3761,14 +3823,41 @@ async function executeWithFallback(options: {
       throw new PiForkRefusal('failed')
     }
   }
+  const retryKey = routingSessionId
+    ? piQuotaRetryKey(options.storagePath, routingSessionId)
+    : ''
+  const turnId = routingSessionId
+    ? piQuotaTurnId(options.context, routingSessionId)
+    : ''
+  const sharedRouting = !!routingSessionId && piHasRoutingAccessor()
+  if (sharedRouting && piRemovedLogins.get(retryKey)?.turnId !== turnId)
+    piRemovedLogins.delete(retryKey)
+  const wasRemoved = (account: NativeAccountView) =>
+    sharedRouting &&
+    piRemovedLoginKeys(retryKey, turnId)?.has(piRoutingLoginKey(account))
+  const routingOffers = () =>
+    routingCandidates(snapshot.accounts).filter(
+      (account) => !wasRemoved(account),
+    )
   if (routingSessionId && !routingState.advice) {
     routingState.advice = (async () => {
       const router = await getPiStickyRouter(options.storagePath)
       const assignment = await router.readAssignment(routingSessionId)
+      const candidates = sharedRouting
+        ? routingOffers()
+        : routingCandidates(snapshot.accounts)
+      if (
+        sharedRouting &&
+        piRemovedLoginKeys(retryKey, turnId) &&
+        !candidates.some((account) => account.accountIdentity)
+      ) {
+        routingRelay.override(routingSessionId, 'no routing offers remain')
+        return undefined
+      }
       return routingRelay.accountFor(
         routingSessionId,
         options.model.id,
-        routingCandidates(snapshot.accounts),
+        candidates,
         {
           requestId: hostRequestId,
           capacityWait: 'wait',
@@ -3776,7 +3865,7 @@ async function executeWithFallback(options: {
           signal: options.streamOptions?.signal,
           onCapacityWait: options.onCapacityWait,
           warmCredentialId: routingWarmCredential(
-            snapshot.accounts,
+            candidates,
             assignment,
             routingSessionId,
           ),
@@ -3784,7 +3873,16 @@ async function executeWithFallback(options: {
       )
     })()
   }
-  const advice = await routingState.advice
+  const cachedAdvice = await routingState.advice
+  const removedAdvice =
+    sharedRouting &&
+    cachedAdvice &&
+    piRoutingChoiceWasRemoved(cachedAdvice, retryKey, turnId)
+  if (removedAdvice) {
+    routingRelay.override(routingSessionId ?? '', 'login was removed this turn')
+    routingState.advice = Promise.resolve(undefined)
+  }
+  const advice = removedAdvice ? undefined : cachedAdvice
   let advisedAccountId = advice
     ? snapshot.accounts.find(
         (account) =>
@@ -3793,24 +3891,34 @@ async function executeWithFallback(options: {
     : undefined
   if (advice && !advisedAccountId)
     routingRelay.override(routingSessionId ?? '', 'account unavailable')
+  const stickyRouter =
+    routingSessionId && (routingMode === 'sticky-balanced' || advisedAccountId)
+      ? await getPiStickyRouter(options.storagePath)
+      : undefined
+  const stickyRoutes = stickyRouter
+    ? await buildStickyRoutes(options.model.id)
+    : undefined
   if (
-    (routingMode === 'sticky-balanced' || advisedAccountId) &&
-    options.streamOptions?.sessionId
+    advisedAccountId &&
+    stickyRoutes &&
+    !stickyRoutes.allRoutes.some((route) => route.id === advisedAccountId)
   ) {
-    const sessionId = options.streamOptions.sessionId
-    const router = await getPiStickyRouter(options.storagePath)
+    routingRelay.override(routingSessionId ?? '', 'account unavailable')
+    advisedAccountId = undefined
+  }
+  if (
+    routingSessionId &&
+    stickyRouter &&
+    stickyRoutes &&
+    (routingMode === 'sticky-balanced' || advisedAccountId)
+  ) {
+    const sessionId = routingSessionId
+    const router = stickyRouter
+    let routes = stickyRoutes
     const initialInputBytes = Math.max(
       1,
       Buffer.byteLength(JSON.stringify(options.context)),
     )
-    let routes = await buildStickyRoutes(options.model.id)
-    if (
-      advisedAccountId &&
-      !routes.allRoutes.some((route) => route.id === advisedAccountId)
-    ) {
-      routingRelay.override(sessionId, 'account unavailable')
-      advisedAccountId = undefined
-    }
     const mainPermanentlyUnavailable = !primaryAvailable()
     const incompleteQuotaPool =
       (routes.allRoutes.length === 0 && !mainPermanentlyUnavailable) ||
@@ -3922,11 +4030,136 @@ async function executeWithFallback(options: {
           },
           route: `sticky:${selected.id}`,
         })
-      const completeRoute = async (
-        _selected: PiStickyRoute,
+      const removesStatus = (status: number) =>
+        status === 401 ||
+        status === 403 ||
+        (status >= 500 && storage.fallbackOn?.includes(status) === true)
+      const inspectQuotaFailure = async (
+        selected: PiStickyRoute,
+        responseHeaders: Headers,
+      ) => {
+        const modelId = options.model.id
+        const headerQuota = quotaExhaustionFromHeaders(responseHeaders, modelId)
+        let quota: OAuthQuotaSnapshot | undefined = headerQuota
+        // Do not extend the usage endpoint's own rate limit when the refusal
+        // already confirms exhaustion.
+        if (Object.keys(headerQuota).length === 0) {
+          try {
+            quota =
+              selected.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
+                ? await quotaManager.refreshMain(mainAccountId, '')
+                : await quotaManager.refreshFallback(
+                    selected.id,
+                    '',
+                    selected.account,
+                  )
+          } catch {
+            // Retain affinity when the quota probe itself is unavailable.
+            quota = undefined
+          }
+        }
+        const decision = decideStickyQuotaFailure({
+          quota,
+          modelId,
+          responseHeaders,
+          sessionId,
+          unconfirmedRetry: {
+            counter: stickyQuotaRetries,
+            sessionId: retryKey,
+            turnId,
+            accountId: selected.id,
+          },
+          holdUntil: sessionCacheActivity.holdUntil(
+            sessionId,
+            selected.id,
+            Date.now(),
+            getMaxSameAccountWait(storage),
+          ),
+        })
+        return { decision, headerQuota, quota }
+      }
+      const exhaustedWindow = (
+        headers: Headers,
+        { headerQuota, quota }: Awaited<ReturnType<typeof inspectQuotaFailure>>,
+      ) => {
+        // The rejected header can identify the window while the stored scope
+        // supplies its name. Use the same name the send reports to routing.
+        const namingQuota =
+          headerQuota.scoped?.length && storedRoutingScope
+            ? { ...headerQuota, scoped: storedRoutingScope }
+            : quota
+        return chooseExhaustedWindow(
+          provedLimitWindows(headers, namingQuota, options.model.id),
+        )
+      }
+      const recordReplacementFailure = async (
+        selected: PiStickyRoute,
+        account: NativeAccountView | undefined,
         response: Response,
-        _markUsed = true,
-      ) => hostRetryResponse(response)
+      ) => {
+        let remove = removesStatus(response.status)
+        if (response.status === 429) {
+          const failure = await inspectQuotaFailure(selected, response.headers)
+          remove =
+            failure.decision.action === 'migrate' &&
+            !exhaustedWindow(response.headers, failure)
+        }
+        if (remove && !options.streamOptions?.signal?.aborted)
+          removePiRoutingLogin(retryKey, turnId, account)
+      }
+      const sendReplacement = async (
+        answer: RoutingChoice,
+        selected: PiStickyRoute,
+        pending: Response,
+      ) => {
+        const replacement = await router.resolve({
+          sessionId,
+          family: stickyRouteFamilyForModel(options.model.id),
+          modelId: options.model.id,
+          affinityModelId: options.model.id,
+          candidates: [
+            {
+              accountId: selected.id,
+              order: selected.order,
+              quota: selected.quota ?? { kind: 'unknown' },
+            },
+          ],
+          retainAccountIds: new Set([selected.id]),
+          routingAccountId: selected.id,
+          accountIdentities: vaultAccountIdentities(),
+          storage,
+          inputBytes: initialInputBytes,
+        })
+        if (replacement?.accountId !== selected.id) return undefined
+        routingState.advice = Promise.resolve(answer)
+        void pending.body?.cancel().catch(() => {})
+        clearPiStickyQuotaRetries(options.storagePath, sessionId)
+        const account = accountView(selected.id)
+        const response = await sendRoute(selected, answer)
+        // A routed replacement uses the same return path as a local migration.
+        // Only record its failure for the host's next invocation.
+        await recordReplacementFailure(selected, account, response)
+        return hostRetryResponse(response)
+      }
+      const resolveInStreamAnswer = async (
+        answer: RoutingChoice,
+        candidates: NativeAccountView[],
+      ) => {
+        if (
+          !candidates.some((account) => routingChoiceMatches(answer, account))
+        )
+          return undefined
+        const refreshed = await buildStickyRoutes(options.model.id)
+        return refreshed.allRoutes.find((candidate) => {
+          const account = accountView(candidate.id)
+          return (
+            account &&
+            routingChoiceMatches(answer, account) &&
+            nativeReady(candidate.id) &&
+            !wasRemoved(account)
+          )
+        })
+      }
       const heldAccountId = route.id
       const heldAccountIdentity = accountView(route.id)?.accountIdentity
       const holdResponse = (
@@ -3997,189 +4230,113 @@ async function executeWithFallback(options: {
         await sendRoute(route),
       )
       if (preflight instanceof Response && preflight.ok) {
-        return completeRoute(route, preflight)
+        return hostRetryResponse(preflight)
       }
 
-      const permanentAuthFailure =
-        preflight instanceof Response && preflight.status === 401
-
       let retainedResponse: Response | undefined
+      let removalClass =
+        sharedRouting &&
+        preflight instanceof Response &&
+        removesStatus(preflight.status)
       let migrate =
-        (preflight instanceof Response && preflight.status === 403) ||
-        permanentAuthFailure
+        removalClass ||
+        (preflight instanceof Response &&
+          (preflight.status === 403 || preflight.status === 401))
+      const failed = accountView(route.id)
       if (primaryResponseAllowsApiFallback(preflight)) {
         const observedAtMs = Date.now()
         const responseHeaders =
           preflight instanceof Response ? preflight.headers : response.headers
-        const headerQuota = quotaExhaustionFromHeaders(
-          responseHeaders,
-          options.model.id,
-        )
-        let quota: OAuthQuotaSnapshot | undefined = headerQuota
-        // Do not extend the usage endpoint's own rate limit when the refusal
-        // already confirms exhaustion.
-        if (Object.keys(headerQuota).length === 0) {
-          try {
-            quota =
-              route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
-                ? await quotaManager.refreshMain(mainAccountId, '')
-                : await quotaManager.refreshFallback(
-                    route.id,
-                    '',
-                    route.account,
-                  )
-          } catch {
-            // Retain affinity when the quota probe itself is unavailable.
-            quota = undefined
-          }
-        }
-        const decision = decideStickyQuotaFailure({
-          quota,
-          modelId: options.model.id,
-          responseHeaders,
-          sessionId,
-          unconfirmedRetry: {
-            counter: stickyQuotaRetries,
-            sessionId: JSON.stringify([options.storagePath, sessionId]),
-            turnId: String(
-              options.context.messages.findLast(
-                (message) => message.role === 'user',
-              )?.timestamp ?? sessionId,
-            ),
-            accountId: route.id,
-          },
-          holdUntil: sessionCacheActivity.holdUntil(
-            sessionId,
-            route.id,
-            Date.now(),
-            getMaxSameAccountWait(storage),
-          ),
-        })
-        const failed = accountView(route.id)
+        const failure = await inspectQuotaFailure(route, responseHeaders)
+        const { decision } = failure
+        const exhausted =
+          sharedRouting &&
+          decision.action !== 'retain' &&
+          decision.reason !== 'unconfirmed-retry-limit'
+            ? exhaustedWindow(responseHeaders, failure)
+            : undefined
+        removalClass =
+          sharedRouting && decision.action === 'migrate' && !exhausted
         if (
+          exhausted &&
           preflight instanceof Response &&
           preflight.status === 429 &&
-          decision.action !== 'retain' &&
-          decision.reason !== 'unconfirmed-retry-limit' &&
           failed?.accountIdentity &&
-          !routingState.askedInStream &&
-          typeof Reflect.get(globalThis, Symbol.for('cortexkit.routing')) ===
-            'function'
+          !wasRemoved(failed) &&
+          !routingState.askedInStream
         ) {
-          // A scoped header supplies the blocking window, but the send's
-          // stored scope can supply its name, just as it does for the report.
-          const namingQuota =
-            headerQuota.scoped?.length && storedRoutingScope
-              ? { ...headerQuota, scoped: storedRoutingScope }
-              : quota
-          const exhausted = chooseExhaustedWindow(
-            provedLimitWindows(responseHeaders, namingQuota, options.model.id),
-          )
-          if (exhausted) {
-            // The send already scheduled its exhausted reports. Spend the ask
-            // before awaiting it so a resumed wait cannot make a second ask.
-            routingState.askedInStream = true
-            const candidates = routingCandidates(snapshot.accounts)
-            const signal = options.streamOptions?.signal
-            let answer: RoutingChoice | undefined
-            try {
-              answer = await routingRelay.continueAfterLimit(
-                sessionId,
-                options.model.id,
-                candidates,
-                {
-                  ...exhausted,
-                  accountIdentity: failed.accountIdentity,
-                  credentialId: failed.credentialId,
-                  observedAtMs,
-                },
-                {
-                  capacityWait: { maxInRequestMs: 0 },
-                  signal,
-                  warmCredentialId: routingWarmCredential(
-                    snapshot.accounts,
-                    resolution.assignment,
-                    sessionId,
-                  ),
-                },
-              )
-            } catch (error) {
-              void preflight.body?.cancel().catch(() => {})
-              if (error instanceof RoutingRefusalError) return error.response()
-              throw error
-            }
-            const answeredFailed =
-              answer && routingChoiceMatches(answer, failed)
-            if (
-              answer &&
-              candidates.some((candidate) =>
-                routingChoiceMatches(answer, candidate),
-              ) &&
-              (answeredFailed
-                ? !!answer.hold || decision.action === 'hold'
-                : !answer.hold)
-            ) {
-              const refreshed = await buildStickyRoutes(options.model.id)
-              const admitted = refreshed.allRoutes.find((candidate) => {
-                const account = accountView(candidate.id)
-                return (
-                  account &&
-                  routingChoiceMatches(answer, account) &&
-                  nativeReady(candidate.id)
+          // The send already scheduled reports for the exhausted windows.
+          // Spend the ask before awaiting it so a resumed wait can't ask again.
+          routingState.askedInStream = true
+          const candidates = routingOffers()
+          const signal = options.streamOptions?.signal
+          let answer: RoutingChoice | undefined
+          try {
+            answer = await routingRelay.continueAfterLimit(
+              sessionId,
+              options.model.id,
+              candidates,
+              {
+                ...exhausted,
+                accountIdentity: failed.accountIdentity,
+                credentialId: failed.credentialId,
+                observedAtMs,
+              },
+              {
+                capacityWait: { maxInRequestMs: 0 },
+                signal,
+                warmCredentialId: routingWarmCredential(
+                  candidates,
+                  resolution.assignment,
+                  sessionId,
+                ),
+              },
+            )
+          } catch (error) {
+            void preflight.body?.cancel().catch(() => {})
+            if (error instanceof RoutingRefusalError) return error.response()
+            throw error
+          }
+          const answeredFailed = answer && routingChoiceMatches(answer, failed)
+          if (
+            answer &&
+            (answeredFailed
+              ? !!answer.hold || decision.action === 'hold'
+              : !answer.hold)
+          ) {
+            const admitted = await resolveInStreamAnswer(answer, candidates)
+            if (admitted) {
+              if (answeredFailed) {
+                routingState.advice = Promise.resolve(answer)
+                routingState.recordHeldFailure = (response) =>
+                  recordReplacementFailure(admitted, failed, response)
+                void preflight.body?.cancel().catch(() => {})
+                if (answer.hold)
+                  return holdResponse(
+                    Math.ceil(answer.hold.retry_after_ms / 1000),
+                    undefined,
+                    true,
+                  )
+                if (decision.action === 'hold')
+                  return holdResponse(
+                    decision.retryAfterSeconds,
+                    responseHeaders,
+                  )
+              } else {
+                const replacement = await sendReplacement(
+                  answer,
+                  admitted,
+                  preflight,
                 )
-              })
-              if (admitted) {
-                if (answeredFailed) {
-                  routingState.advice = Promise.resolve(answer)
-                  void preflight.body?.cancel().catch(() => {})
-                  if (answer.hold)
-                    return holdResponse(
-                      Math.ceil(answer.hold.retry_after_ms / 1000),
-                      undefined,
-                      true,
-                    )
-                  if (decision.action === 'hold')
-                    return holdResponse(
-                      decision.retryAfterSeconds,
-                      responseHeaders,
-                    )
-                } else {
-                  const replacement = await router.resolve({
-                    sessionId,
-                    family: stickyRouteFamilyForModel(options.model.id),
-                    modelId: options.model.id,
-                    affinityModelId: options.model.id,
-                    candidates: [
-                      {
-                        accountId: admitted.id,
-                        order: admitted.order,
-                        quota: admitted.quota ?? { kind: 'unknown' },
-                      },
-                    ],
-                    retainAccountIds: new Set([admitted.id]),
-                    routingAccountId: admitted.id,
-                    accountIdentities: vaultAccountIdentities(),
-                    storage,
-                    inputBytes: initialInputBytes,
-                  })
-                  if (replacement?.accountId === admitted.id) {
-                    routingState.advice = Promise.resolve(answer)
-                    void preflight.body?.cancel().catch(() => {})
-                    clearPiStickyQuotaRetries(options.storagePath, sessionId)
-                    return completeRoute(
-                      admitted,
-                      await sendRoute(admitted, answer),
-                    )
-                  }
-                }
+                if (replacement) return replacement
               }
             }
-            if (answer)
-              routingRelay.override(sessionId, 'unusable continue answer')
-            // An unanswered ask already overrode the relay. Do not reuse the
-            // initial admission when a locally chosen hold resumes.
-            routingState.advice = Promise.resolve(undefined)
           }
+          if (answer)
+            routingRelay.override(sessionId, 'unusable continue answer')
+          // An unanswered ask already overrode the relay. Do not reuse the
+          // initial admission when a locally chosen hold resumes.
+          routingState.advice = Promise.resolve(undefined)
         }
         if (decision.action === 'hold') {
           void response.body?.cancel().catch(() => {})
@@ -4199,9 +4356,7 @@ async function executeWithFallback(options: {
             reason: 'rate_limited',
             delayMs,
             nextMs: now + delayMs,
-            attempt: stickyQuotaRetries.attempt(
-              JSON.stringify([options.storagePath, sessionId]),
-            ),
+            attempt: stickyQuotaRetries.attempt(retryKey),
           })
         }
         migrate = decision.action === 'migrate'
@@ -4209,10 +4364,58 @@ async function executeWithFallback(options: {
 
       if (migrate) {
         // A cancelled request must not move the session's account.
-        await endIfCancelled(
-          preflight instanceof Response ? preflight : response,
-          options.streamOptions?.signal,
-        )
+        const pending = preflight instanceof Response ? preflight : response
+        const signal = options.streamOptions?.signal
+        await endIfCancelled(pending, signal)
+        if (removalClass) {
+          removePiRoutingLogin(retryKey, turnId, failed)
+          if (!routingState.askedInStream) {
+            await refreshRoutingSnapshot()
+            const candidates = routingOffers()
+            if (candidates.some((account) => account.accountIdentity)) {
+              routingState.askedInStream = true
+              let answer: RoutingChoice | undefined
+              try {
+                answer = await routingRelay.accountFor(
+                  sessionId,
+                  options.model.id,
+                  candidates,
+                  {
+                    requestId: randomUUID(),
+                    capacityWait: { maxInRequestMs: 0 },
+                    signal,
+                    warmCredentialId: routingWarmCredential(
+                      candidates,
+                      resolution.assignment,
+                      sessionId,
+                    ),
+                  },
+                )
+              } catch (error) {
+                void pending.body?.cancel().catch(() => {})
+                if (error instanceof RoutingRefusalError)
+                  return error.response()
+                throw error
+              }
+              if (answer && !answer.hold) {
+                const admitted = await resolveInStreamAnswer(answer, candidates)
+                if (admitted) {
+                  const replacement = await sendReplacement(
+                    answer,
+                    admitted,
+                    pending,
+                  )
+                  if (replacement) return replacement
+                }
+              }
+              if (answer)
+                routingRelay.override(sessionId, 'unusable removal answer')
+            } else {
+              routingRelay.override(sessionId, 'no routing offers remain')
+            }
+            routingState.advice = Promise.resolve(undefined)
+          }
+        }
         const failedRouteId = route.id
         routes = await buildStickyRoutes(options.model.id)
         if (
@@ -4243,7 +4446,7 @@ async function executeWithFallback(options: {
           if (resolution && migrated) {
             clearPiStickyQuotaRetries(options.storagePath, sessionId)
             route = migrated
-            return completeRoute(route, await sendRoute(route))
+            return hostRetryResponse(await sendRoute(route))
           }
         }
         if (
@@ -4288,8 +4491,7 @@ async function executeWithFallback(options: {
           void preflight.body?.cancel().catch(() => {})
         return noRouteResponse()
       }
-      return completeRoute(
-        route,
+      return hostRetryResponse(
         retainedResponse ??
           (preflight instanceof Response ? preflight : response),
       )
@@ -4632,17 +4834,32 @@ export function streamCortexKitAnthropic(
                 'The selected OAuth account cannot serve this request.',
               )
             if (!hold) return executeWithFallback(request)
+            const advice = await routingState.advice
+            const sessionId = options?.sessionId
+            if (
+              advice &&
+              sessionId &&
+              piHasRoutingAccessor() &&
+              piRoutingChoiceWasRemoved(
+                advice,
+                piQuotaRetryKey(storagePath, sessionId),
+                piQuotaTurnId(context, sessionId),
+              )
+            )
+              return executeWithFallback(request)
             const inspected = await firstStreamingError(
               await sendAnthropicRequest({
                 ...request,
                 oauthAccountId: hold.accountId,
                 expectedAccountIdentity: hold.accountIdentity,
                 routingRelay: routingState.relay,
-                routingChoice: (await routingState.advice) ?? undefined,
+                routingChoice: advice,
               }),
             )
-            if (inspected.preflight instanceof Response)
+            if (inspected.preflight instanceof Response) {
+              await routingState.recordHeldFailure?.(inspected.preflight)
               return inspected.preflight
+            }
             void inspected.response.body?.cancel().catch(() => {})
             return new Response(null, { status: 429 })
           },
@@ -4876,6 +5093,12 @@ export function streamCortexKitAnthropic(
         throw incomplete
       }
       if (output.errorMessage) throw new Error(output.errorMessage)
+      const sessionId = options?.sessionId
+      if (sessionId && !piForkHeadSession(options) && piHasRoutingAccessor()) {
+        const key = piQuotaRetryKey(storagePath, sessionId)
+        if (piRemovedLoginKeys(key, piQuotaTurnId(context, sessionId)))
+          piRemovedLogins.delete(key)
+      }
       for (const block of output.content as Block[]) delete block.index
       stream.push({
         type: 'done',
