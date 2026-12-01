@@ -4,6 +4,18 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- A request that needs a fallback account no longer waits for a background quota save to finish writing to disk. On a slow disk that wait could take several seconds.
+- Old private copies of account state left behind by interrupted writes are removed automatically (#958).
+- When the vault is slow to list accounts, retries are spaced out, and every account lookup goes through one cooldown, so a cold start no longer floods the vault with lookups (#923).
+- A failed log write no longer drops the lines waiting to be written (#924), and log writes run in the background, in order, so a slow disk no longer stalls requests (#936). A log file that ends in empty bytes after a crash is set aside and a fresh one started (#939).
+- Importing an old account file keeps a saved refresh pause, for up to 24 hours from when the error was recorded (#925).
+- On OpenCode 2 and Pi, a confirmed rate limit from one session is shared with the other sessions in the same process, as on OpenCode 1 (#926).
+- Prime's tiny request on OpenCode 2 and Pi gives up after 30 seconds, a failed settings read no longer skips a five-hour window, the keep-warm session list is written atomically, a thread completes when its last event ends in an unusual line ending, and the OpenCode 2 sidebar asks again when keep-warm hours are left blank (#927, #928, #929, #930).
+- Each OpenCode 2 request reads the full account list fewer times, and request dumps depend only on the dump setting and the custody check, so an unrelated broken account file no longer turns dumps off (#934).
+- OpenCode 2's Quota status shows refresh errors and settings problems beside the bars (#943).
+- A credential repair that changes nothing no longer rewrites the account state file (#945).
+- On OpenCode 2 before 2.2.0, the pricing watcher no longer re-reads the Anthropic connection on every unrelated event (#959).
+- The two rarer orderings of the protection-settings import race are fixed too: whenever a start's import is refused for any reason, it refuses changes to settings the settings file controls until you restart (#944).
 - OpenCode 1, OpenCode 2 and Pi now say when Claude requests fail because the vault can't be reached. Addresses #964.
 - The plugin logs one warning when the vault becomes unreachable and one recovery notice when it answers again. Addresses #964.
 - OpenCode and Pi read quota reset times without a time zone as UTC, so retry waits and displayed reset times don't shift with your local time zone.
