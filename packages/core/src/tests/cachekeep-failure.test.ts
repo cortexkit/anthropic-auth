@@ -42,6 +42,7 @@ test.each([
 test('native custody and policy reasons have an authorization stage and no native error text', () => {
   for (const [original, failureClass] of [
     [new NativeCustodyError('route-declined'), 'route-declined'],
+    [new NativeCustodyError('vault-unreachable'), 'vault-unreachable'],
     [new NativeAccountRefusal('account-policy'), 'account-policy'],
   ] as const) {
     original.message = 'SECRET native credential'

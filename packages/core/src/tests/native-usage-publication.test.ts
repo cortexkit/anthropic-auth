@@ -234,6 +234,9 @@ test('every publication rejection is absorbed with one fixed closed diagnostic',
       name: 'LockContentionError',
     }),
     'credential secret',
+    Object.assign(new NativeCustodyError('vault-unreachable'), {
+      message: 'private vault detail',
+    }),
   ]
   for (const error of errors)
     publisher.publish(async () => {
@@ -251,6 +254,7 @@ test('every publication rejection is absorbed with one fixed closed diagnostic',
     'warn',
     'warn',
     'warn',
+    'error',
   ])
   for (const record of records) {
     expect(record.message).toBe('Account usage publication unavailable')
@@ -260,6 +264,10 @@ test('every publication rejection is absorbed with one fixed closed diagnostic',
   expect(records[7]?.payload).toEqual({
     name: 'LockContentionError',
     code: 'unknown',
+  })
+  expect(records.at(-1)?.payload).toEqual({
+    name: 'NativeCustodyError',
+    code: 'vault-unreachable',
   })
   expect(JSON.stringify(records)).not.toContain('private')
   expect(JSON.stringify(records)).not.toContain('secret')

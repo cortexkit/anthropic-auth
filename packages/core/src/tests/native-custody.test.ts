@@ -844,6 +844,91 @@ describe('closed redacted error and logger boundary', () => {
     }
   })
 
+  test('forwards one shared outage and recovery notice without vault details', async () => {
+    const clock = vaultOutageClock(1_000)
+    const notices: unknown[][] = []
+    const lateGet = deferred<void>()
+    const listEntered = deferred<void>()
+    const idleList = deferred<void>()
+    const recovered = deferred<void>()
+    const f = fixture({
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      logger: {
+        warn: (...args) => notices.push(['warn', ...args]),
+        info: (...args) => {
+          notices.push(['info', ...args])
+          recovered.resolve()
+        },
+        debug: () => {},
+      },
+    })
+    const getScoped = f.client.getScoped
+    let gets = 0
+    f.client.getScoped = async (input) => {
+      if (++gets === 1) await lateGet.promise
+      return getScoped(input)
+    }
+    f.client.listScoped = async () => {
+      listEntered.resolve()
+      await idleList.promise
+      throw new Error(`Vault detail ${enrollmentToken}`)
+    }
+    const loss = [
+      'warn',
+      'vault unreachable; Claude requests fail until it answers',
+      { class: 'vault-unreachable' },
+    ]
+    try {
+      await expect(
+        clock.finish(f.custody.authorize(identity)),
+      ).rejects.toMatchObject({
+        code: 'vault-unreachable',
+        message:
+          'The vault could not be reached. Claude requests fail until it answers again.',
+      })
+      expect(clock.now()).toBe(11_000)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(notices).toEqual([loss])
+
+      clock.set(13_000)
+      clock.run(0)
+      await listEntered.promise
+      lateGet.resolve()
+      await recovered.promise
+      await f.custody.authorize(identity)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(gets).toBe(2)
+      expect(notices).toEqual([
+        loss,
+        ['info', 'vault reachable again', { downMs: 2_000 }],
+      ])
+    } finally {
+      f.custody.close()
+      lateGet.resolve()
+      idleList.resolve()
+    }
+  })
+
+  test('native client adapter maps its custody outage code to unavailable', async () => {
+    const f = fixture()
+    const reject = () => {
+      throw new NativeCustodyError('vault-unreachable')
+    }
+    f.client.listScoped = async () => reject()
+    Object.defineProperty(f.client, 'insula', { get: reject })
+    try {
+      await refusal(f.custody.discover(), 'unavailable')
+      await expect(f.custody.insulaTransport()).rejects.toMatchObject({
+        name: 'ClaustrumConsumerError',
+        kind: 'unavailable',
+      })
+    } finally {
+      f.custody.close()
+    }
+  })
+
   test('explicit and no-op logger functions prevent the producer default logger', async () => {
     const defaultRecords: unknown[] = []
     const records: unknown[] = []

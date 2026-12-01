@@ -2060,6 +2060,70 @@ test('vault outage serves the last validated receipt without local fallback', as
   expect(JSON.stringify(kept)).not.toContain(first.accessToken)
 })
 
+test('direct vault logs one notice per outage and recovers through the idle probe', async () => {
+  const f = await fixture(true)
+  const previousLevel = getLogLevel()
+  const records: LogTestRecord[] = []
+  const recoveries = [gate(), gate()]
+  let recoveryCount = 0
+  setLogLevel('info')
+  __setLogTestSink((record) => {
+    if (record.channel !== 'claustrum') return
+    records.push(record)
+    if (record.level === 'info') recoveries[recoveryCount++]?.open()
+  })
+  deferCleanup(() => {
+    __setLogTestSink(null)
+    setLogLevel(previousLevel)
+  })
+  const outage: LogTestRecord = {
+    level: 'warn',
+    channel: 'claustrum',
+    message: 'vault unreachable; Claude requests fail until it answers',
+    payload: { class: 'vault-unreachable' },
+  }
+  const recovery: LogTestRecord = {
+    level: 'info',
+    channel: 'claustrum',
+    message: 'vault reachable again',
+    payload: { downMs: 2_000 },
+  }
+  const failure = Object.assign(new Error('synthetic private vault detail'), {
+    code: 'ECONNREFUSED',
+  })
+  const listScoped = f.client.listScoped
+  let offline = false
+  f.client.listScoped = async (...args) => {
+    if (offline) throw failure
+    return listScoped(...args)
+  }
+
+  await f.runtime.refresh()
+  await f.runtime.authorize('main')
+  const expected: LogTestRecord[] = []
+  for (const [episode, recovered] of recoveries.entries()) {
+    offline = true
+    f.failure(failure)
+    for (let send = 0; send < 3; send++) {
+      const receipt = await f.runtime.authorize('main')
+      expect(receipt.fromKeptReceipt).toBe(true)
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expected.push(outage)
+    expect(records).toEqual(expected)
+
+    offline = false
+    f.failure(undefined)
+    const listsBeforeProbe = f.counts.lists
+    f.runTimer(2_000)
+    await recovered.wait
+    expected.push(recovery)
+    expect(records).toEqual(expected)
+    expect(f.counts.lists).toBe(listsBeforeProbe + 1)
+    expect(f.counts.gets).toBe(episode + 2)
+  }
+})
+
 for (const remaining of [59_999, 60_000]) {
   test(`vault kept receipt refuses with ${remaining} ms remaining`, async () => {
     const f = await fixture(true)
