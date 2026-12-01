@@ -37,7 +37,7 @@ import {
 import { waitForLogRecord as waitForLogRecordWithCtx } from './support/opencode1-quota.ts'
 import {
   readAccountStorage as readAccountStorageWithCtx,
-  waitForAccountStorage,
+  waitForPluginAccountView,
   waitForSidebarState as waitForSidebarStateWithCtx,
 } from './support/opencode1-state-observers.ts'
 import type { PluginRuntimeOverrides } from './support/opencode1-test-context.ts'
@@ -722,7 +722,7 @@ describe('main account quota and identity', () => {
         }),
       { models: {} },
     )
-    const quotaManager = getPluginTestHandles(plugin).quotaManager
+    const { nativeAccounts, quotaManager } = getPluginTestHandles(plugin)
     try {
       const oldRequest = quotaManager.refreshMain(uuidA, accessA)
       priorPoll = oldRequest
@@ -753,8 +753,9 @@ describe('main account quota and identity', () => {
       const response = await modelRequest
       expect(response.status).toBe(200)
       await response.text()
-      await waitForAccountStorage(
+      await waitForPluginAccountView(
         testContext,
+        nativeAccounts,
         (storage) =>
           storage?.quota?.mainQuota?.accountIdentity === uuidB &&
           storage.quota.mainQuota.five_hour?.usedPercent === 20,
@@ -766,9 +767,15 @@ describe('main account quota and identity', () => {
         quotaManager.getMain(uuidB)?.quota.five_hour?.remainingPercent,
       ).toBe(90)
       expect(quotaManager.isBackedOff()).toBe(false)
-      expect(
-        (await readAccountStorage())?.quota?.mainLastQuotaApiError,
-      ).toBeUndefined()
+      // The final poll supersedes the header reading. Closing the plugin
+      // drains queued quota writes before the separate disk reader checks it.
+      await plugin.dispose()
+      const persisted = (await readAccountStorage())?.quota
+      expect(persisted?.mainQuota).toMatchObject({
+        accountIdentity: uuidB,
+        five_hour: { usedPercent: 10 },
+      })
+      expect(persisted?.mainLastQuotaApiError).toBeUndefined()
     } finally {
       releaseOldPoll.open()
       await Promise.allSettled([priorPoll, modelRequest])
@@ -1447,8 +1454,9 @@ describe('main account quota and identity', () => {
       const currentResponse = await result.fetch(MESSAGES_URL, EMPTY_POST)
       expect(currentResponse.status).toBe(200)
       await currentResponse.text()
-      await waitForAccountStorage(
+      await waitForPluginAccountView(
         testContext,
+        getPluginTestHandles(plugin).nativeAccounts,
         (storage) =>
           storage?.quota?.mainQuota?.accountIdentity === uuidB &&
           storage.quota.mainQuota.five_hour?.usedPercent === 60,
