@@ -40,6 +40,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - Vault accounts: a profile or quota check that retries after a sign-in error no longer sends a vault credential the plugin already knows has been replaced.
 - OpenCode: saving the sidebar's collapsed state no longer overwrites preference changes saved in the meantime, and leaves the preferences file untouched when it can't be read.
 - OpenCode 1: a quota refresh that finishes after a request has moved to another account no longer puts the older account back as the sidebar's active account.
+- OpenCode 2: a paid API key is now used only when the subscription is truly used up. A usage reading of 99.5% or more could look like 100% and open the paid key while quota remained. After a restart, the plugin checks the subscription's quota once instead of trusting saved readings.
 - Legacy import from 1.x: when the configuration and state files hold different logins for a fallback account and both record a refresh time, the more recently refreshed login is kept.
 - Billing reports a streamed reply as completed only when it ends normally; a reply cut off after its usage update is reported as cut, with its usage kept.
 - Claude sign-in stops after 60 seconds if the code exchange stalls, instead of hanging until the runtime's own timeout. A refresh error is treated as a dead login only when Anthropic's reply says `invalid_grant` as its error, not whenever the text appears.
