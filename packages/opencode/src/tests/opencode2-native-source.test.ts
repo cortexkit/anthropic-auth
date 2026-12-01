@@ -461,6 +461,7 @@ describe('OC2 shared routing relay', () => {
     unavailableSpare = false,
     modelID = scope.modelID,
     quotaFor,
+    fallbackOn,
   }: {
     mode?: 'sticky-balanced' | 'main-first'
     maxSameAccountWait?: 'max'
@@ -469,6 +470,7 @@ describe('OC2 shared routing relay', () => {
     unavailableSpare?: boolean
     modelID?: string
     quotaFor?: (id: string, now: number) => core.OAuthQuotaSnapshot | undefined
+    fallbackOn?: number[]
   } = {}) {
     const now = Math.floor(Date.now() / 1000) * 1000
     setSystemTime(new Date(now))
@@ -483,6 +485,11 @@ describe('OC2 shared routing relay', () => {
       await fixture.runtime.updateSettings((settings) => ({
         ...settings,
         routing: { mode, maxSameAccountWait },
+      }))
+    if (fallbackOn)
+      await fixture.runtime.updateSettings((settings) => ({
+        ...settings,
+        fallbackOn,
       }))
     if (single || unavailableSpare) {
       fixture.setState(
@@ -533,6 +540,9 @@ describe('OC2 shared routing relay', () => {
       debug.mockRestore()
     })
     const native = source(runtime, fixture.paths, cleanups, clock)
+    const classify = spyOn(native, 'limitFromResponse')
+    const choose = spyOn(native, 'chooseAccount')
+    const accountFor = spyOn(relay, 'accountFor')
     const host = await retryHost(native)
     const authorize = spyOn(native, 'authorizeAccount')
     const input = { ...scope, modelID }
@@ -588,10 +598,14 @@ describe('OC2 shared routing relay', () => {
       now,
       clock,
       relay,
+      accountFor,
       order,
       native,
       host,
       authorize,
+      choose,
+      classify,
+      fixture,
       input,
       asks,
       reports,
@@ -651,6 +665,15 @@ describe('OC2 shared routing relay', () => {
   const offeredAccounts = (request?: Record<string, unknown>) =>
     (request?.candidates as { accounts: RoutingLogin[] } | undefined)?.accounts
 
+  function expectOffers(
+    request: Record<string, unknown> | undefined,
+    candidates: RoutingLogin[],
+  ) {
+    const offered = offeredAccounts(request)
+    expect(offered).toHaveLength(candidates.length)
+    expect(offered).toEqual(expect.arrayContaining(candidates))
+  }
+
   function expectContinue(
     f: Awaited<ReturnType<typeof provedRetry>>,
     exhausted: Record<string, unknown>,
@@ -685,6 +708,418 @@ describe('OC2 shared routing relay', () => {
     expect(request?.warm_credential).toBe(defaultLogin.credential_id)
     expect(request?.exhausted).toBeUndefined()
   }
+
+  async function thirdUnconfirmed(f: Awaited<ReturnType<typeof provedRetry>>) {
+    let request = f.first
+    for (const attempt of [1, 2]) {
+      await f.host.response(request, 429, f.input, { 'retry-after-ms': '2000' })
+      expect(await f.retry(attempt)).toEqual({ retry: true, delay: 2_000 })
+      f.advance(2_000)
+      request = await f.send()
+      expect(request.headers.get('authorization')).toBe(
+        f.first.headers.get('authorization'),
+      )
+    }
+    return request
+  }
+
+  const removalRows = [
+    [
+      'row B #3 sticky-balanced unconfirmed 429',
+      429,
+      undefined,
+      'sticky-balanced',
+    ],
+    [
+      'row C sticky-balanced terminal vault 401',
+      401,
+      undefined,
+      'sticky-balanced',
+    ],
+    [
+      'row D sticky-balanced 403 with default fallback',
+      403,
+      undefined,
+      'sticky-balanced',
+    ],
+    [
+      'row D sticky-balanced 403 with fallbackOn [529]',
+      403,
+      [529],
+      'sticky-balanced',
+    ],
+    [
+      'row E sticky-balanced 529 with fallbackOn [529]',
+      529,
+      [529],
+      'sticky-balanced',
+    ],
+    ['row B main-first unconfirmed 429', 429, undefined, 'main-first'],
+  ] as const
+
+  for (const [label, status, fallbackOn, mode] of removalRows) {
+    for (const single of [false, true]) {
+      test(`${label} ${single ? 'uses the local refusal when no offer remains' : 'leaves the failed login out and sends the answer'}`, async () => {
+        const f = await provedRetry({
+          mode,
+          single,
+          spare: !single,
+          fallbackOn: fallbackOn && [...fallbackOn],
+        })
+        const third = status === 429 && mode === 'sticky-balanced'
+        const request = third ? await thirdUnconfirmed(f) : f.first
+        f.warm()
+        const before = f.asks.length
+        await f.host.response(request, status, f.input)
+        expect(f.asks).toHaveLength(before)
+        expect(await f.classify.mock.results.at(-1)?.value).toEqual({
+          reason: `provider-${status}`,
+          status,
+        })
+        if (single) {
+          expect(await f.retry(third ? 3 : 1)).toEqual({ retry: false })
+          expect(f.asks).toHaveLength(before)
+          expect(f.overrides()).toHaveLength(1)
+          expect(f.relay.shouldReport(f.input.sessionID)).toBe(false)
+          expect(f.authorize).toHaveBeenCalledTimes(third ? 3 : 1)
+          return
+        }
+
+        f.script(spareLogin)
+        expect(await f.retry(third ? 3 : 1)).toEqual({ retry: true, delay: 0 })
+        expect(f.asks).toHaveLength(before + 1)
+        const ask = f.asks.at(-1)
+        expectOffers(ask, [workLogin, spareLogin])
+        expect(ask?.mode).not.toBe('continue')
+        expect(ask?.warm_credential).toBeUndefined()
+        expect(ask?.exhausted).toBeUndefined()
+        expect(f.accountFor.mock.calls.at(-1)?.[3]?.capacityWait).toEqual({
+          maxInRequestMs: 0,
+        })
+        const next = await f.send()
+        expect(next.headers.get('authorization')).toBe(
+          'Bearer sk-ant-oat01-oauth:anthropic:spare',
+        )
+        await f.host.response(next, 200, f.input)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(f.overrides()).toEqual([])
+        expect(f.relay.shouldReport(f.input.sessionID)).toBe(true)
+        expect(f.reports).toContainEqual(
+          expect.objectContaining({ outcome: 'served', ...spareLogin }),
+        )
+      })
+    }
+  }
+
+  test('row D sticky-balanced surfaces a removal capacity refusal without a second ask', async () => {
+    const f = await provedRetry()
+    await f.host.response(f.first, 403, f.input)
+    f.script(capacityFull(f.now + 10_000))
+    await expect(f.retry()).rejects.toMatchObject({ code: 'concurrency_full' })
+    expect(f.asks).toHaveLength(2)
+    expect(offeredAccounts(f.asks[1])).toEqual([workLogin])
+    expect(f.clock.sleep).not.toHaveBeenCalled()
+    expect(f.authorize).toHaveBeenCalledTimes(1)
+    expect(f.overrides()).toEqual([])
+  })
+
+  test('row D sticky-balanced keeps removals for the retry chain in only that session', async () => {
+    const f = await provedRetry({ spare: true })
+    f.warm()
+    await f.host.response(f.first, 403, f.input)
+    f.script(workLogin)
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    const work = await f.send()
+    expect(work.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic:work',
+    )
+
+    await f.host.response(work, 429, f.input, { 'retry-after-ms': '2000' })
+    expect(await f.retry(2)).toEqual({ retry: true, delay: 2_000 })
+    expect(f.asks).toHaveLength(3)
+    expectOffers(f.asks[2], [workLogin, spareLogin])
+    expect(f.asks[2]?.warm_credential).toBe(workLogin.credential_id)
+    f.advance(2_000)
+    expect((await f.send()).headers.get('authorization')).toBe(
+      work.headers.get('authorization'),
+    )
+
+    const other = { ...f.input, sessionID: 'ses_other_removal' }
+    expect(await f.native.chooseAccount({ ...other, phase: 'retry' })).toBe(
+      'main',
+    )
+    expectOffers(f.asks[3], [defaultLogin, workLogin, spareLogin])
+    expect(await f.native.chooseAccount(f.input)).toBe(f.account())
+    expectOffers(f.asks[4], [defaultLogin, workLogin, spareLogin])
+    expect(f.overrides()).toEqual([])
+  })
+
+  test.each([false, true])(
+    'row C main-first terminal local 401 uses the removal path (only login: %s)',
+    async (single) => {
+      const fixture = await local()
+      const { runtime, paths, store } = fixture
+      const otherAccess = 'sk-ant-oat01-local-other'
+      if (!single) {
+        await store.add({
+          id: 'alternate',
+          identity: fallbackIdentity,
+          credential: {
+            type: 'oauth',
+            access: otherAccess,
+            refresh: 'local-other-refresh',
+            expires: Date.now() + 3_600_000,
+          },
+        })
+        await seedLocalAuthRefusal(paths, 'proven', 'alternate')
+      }
+      const authorize = runtime.authorizeLocal.bind(runtime)
+      const unchanged = await authorize('main')
+      const reauthorize = spyOn(runtime, 'authorizeLocal').mockImplementation(
+        async (accountId, request) =>
+          request?.rejectedAccessToken
+            ? unchanged
+            : authorize(accountId, request),
+      )
+      cleanups.push(() => reauthorize.mockRestore())
+      const clock = capacityClock()
+      const relay = core.createRoutingRelay(async () => undefined, clock)
+      const createRelay = spyOn(core, 'createRoutingRelay').mockReturnValue(
+        relay,
+      )
+      cleanups.push(() => createRelay.mockRestore())
+      const native = source(runtime, paths, cleanups, clock)
+      const accountFor = spyOn(relay, 'accountFor')
+      const classify = spyOn(native, 'limitFromResponse')
+      const host = await retryHost(native)
+      const asks: Record<string, unknown>[] = []
+      const debug = spyOn(core.logger, 'debug')
+      cleanups.push(() => debug.mockRestore())
+      bridge((request) => {
+        asks.push(request)
+        return offeredAccounts(request)?.[0]
+      })
+
+      const first = await host.send()
+      expect(first.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-native-only',
+      )
+      await host.response(first, 401)
+      expect(await classify.mock.results.at(-1)?.value).toEqual({
+        reason: 'provider-401',
+        status: 401,
+      })
+      const decision = await host.retry(false)
+      if (single) {
+        expect(decision).toEqual({ retry: false })
+        expect(asks).toHaveLength(1)
+        expect(
+          debug.mock.calls.filter(
+            ([area, message]) =>
+              area === 'routing-relay' &&
+              message === 'Using local account choice',
+          ),
+        ).toHaveLength(1)
+        return
+      }
+      expect(decision).toEqual({ retry: true, delay: 0 })
+      expect(asks).toHaveLength(2)
+      expect(offeredAccounts(asks[1])).toEqual([
+        { account_id: fallbackIdentity, credential_id: 'local' },
+      ])
+      expect(asks[1]?.mode).not.toBe('continue')
+      expect(asks[1]?.warm_credential).toBeUndefined()
+      expect(asks[1]?.exhausted).toBeUndefined()
+      expect(accountFor.mock.calls.at(-1)?.[3]?.capacityWait).toEqual({
+        maxInRequestMs: 0,
+      })
+      expect(clock.sleep).not.toHaveBeenCalled()
+      expect((await host.send()).headers.get('authorization')).toBe(
+        `Bearer ${otherAccess}`,
+      )
+    },
+  )
+
+  test.each([200, 401])(
+    'row C sticky-balanced retries fresh vault authorization without an ask (new receipt returns %s)',
+    async (status) => {
+      const f = await provedRetry()
+      const retrySame = spyOn(f.native, 'retrySameAccount')
+      const get = f.fixture.client.getScoped.bind(f.fixture.client)
+      f.fixture.client.getScoped = async (input) => ({
+        ...(await get(input)),
+        ...(input.credentialId === defaultLogin.credential_id && {
+          material: 'sk-ant-oat01-main-newer',
+          recordVersion: 8,
+        }),
+      })
+      await f.host.response(f.first, 401, f.input)
+      const fresh = (await f.classify.mock.results.at(-1)?.value) as
+        | LimitSignal
+        | undefined
+      expect(fresh?.reason).toMatch(/^vault-newer:/)
+      expect(fresh?.status).toBe(401)
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      expect(await retrySame.mock.results.at(-1)?.value).toEqual({
+        accountId: 'main',
+      })
+      expect(f.choose).toHaveBeenCalledTimes(1)
+      const next = await f.send()
+      expect(next.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-main-newer',
+      )
+      expect(f.asks).toHaveLength(1)
+      await f.host.response(next, status, f.input)
+      if (status === 401) {
+        expect(await f.classify.mock.results.at(-1)?.value).toEqual({
+          reason: 'provider-401',
+          status: 401,
+        })
+        expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
+        expect(f.asks).toHaveLength(2)
+        expect(offeredAccounts(f.asks[1])).toEqual([workLogin])
+        expect((await f.send()).headers.get('authorization')).toBe(
+          'Bearer sk-ant-oat01-oauth:anthropic:work',
+        )
+      } else {
+        expect(f.asks).toHaveLength(1)
+        expect(f.account()).toBe('main')
+      }
+      expect(f.overrides()).toEqual([])
+    },
+  )
+
+  test('row C sticky-balanced aborting vault refresh returns no removal limit', async () => {
+    const f = await provedRetry()
+    const auth = await f.native.authorizeAccount(f.input, 'main')
+    if (!auth) throw new Error('Missing vault authorization')
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const refresh = spyOn(
+      f.fixture.runtime.vault,
+      'prepareRetry',
+    ).mockImplementation(async () => {
+      entered.resolve()
+      await release.promise
+      return { retry: false, reason: 'version-not-newer' }
+    })
+    cleanups.push(() => {
+      release.resolve()
+      refresh.mockRestore()
+    })
+    const abort = new AbortController()
+    const pending = Promise.resolve(
+      f.native.limitFromResponse?.({
+        ...context(auth.provenance),
+        signal: abort.signal,
+        status: 401,
+        headers: new Headers(),
+        body: async () => '{}',
+      }),
+    )
+    void pending.catch(() => {})
+    await entered.promise
+    abort.abort()
+    release.resolve()
+    expect(await pending).toBeUndefined()
+    expect(f.asks).toHaveLength(1)
+    expect(await f.native.chooseAccount({ ...f.input, phase: 'retry' })).toBe(
+      'main',
+    )
+    expectOrdinaryRetry(f.asks[1])
+    expect(f.overrides()).toEqual([])
+  })
+
+  test('row E sticky-balanced 529 without fallbackOn keeps the login under reuse', async () => {
+    const f = await provedRetry()
+    await f.host.response(f.first, 529, f.input)
+    expect(await f.classify.mock.results.at(-1)?.value).toBeUndefined()
+    expect(await f.host.retry(true, f.input)).toEqual({
+      retry: true,
+      delay: 1234,
+    })
+    expect(f.asks).toHaveLength(1)
+    expect((await f.send()).headers.get('authorization')).toBe(
+      f.first.headers.get('authorization'),
+    )
+    expect(f.asks).toHaveLength(2)
+    expectOffers(f.asks[1], [defaultLogin, workLogin])
+    expect(f.asks[1]?.mode).not.toBe('continue')
+    expect(f.overrides()).toEqual([])
+  })
+
+  test('row F sticky-balanced stream cut continues the same login without an ask', async () => {
+    const f = await provedRetry()
+    await f.host.interrupted(f.first, f.input)
+    expect(
+      await f.host.retry(true, f.input, continuationInput().error),
+    ).toEqual({
+      retry: true,
+      delay: 1234,
+    })
+    expect((await f.send()).headers.get('authorization')).toBe(
+      f.first.headers.get('authorization'),
+    )
+    expect(f.asks).toHaveLength(1)
+    expect(f.overrides()).toEqual([])
+  })
+
+  test('row G sticky-balanced vault sign-in required does not make a new ask on the 401', async () => {
+    const f = await provedRetry()
+    f.fixture.setState(defaultLogin.credential_id, 'needs_reauth')
+    await f.fixture.runtime.vault.refresh()
+    await f.host.response(f.first, 401, f.input)
+    expect(await f.classify.mock.results.at(-1)?.value).toBeUndefined()
+    expect(await f.retry()).toEqual({ retry: false })
+    expect(f.asks).toHaveLength(1)
+    expect(f.overrides()).toEqual([])
+    expect(await f.native.chooseAccount(f.input)).not.toBe('main')
+    expect(offeredAccounts(f.asks[1])).toEqual([workLogin])
+    expect(f.asks[1]?.mode).not.toBe('continue')
+  })
+
+  test('row D sticky-balanced without an accessor keeps the local chooser and retry trace', async () => {
+    const f = await vaultWithFallback()
+    const clock = capacityClock()
+    const relay = core.createRoutingRelay(async () => undefined, clock)
+    const continued = Object.hasOwn(relay, 'continueAfterLimit')
+      ? spyOn(relay, 'continueAfterLimit')
+      : undefined
+    const create = spyOn(core, 'createRoutingRelay').mockReturnValue(relay)
+    cleanups.push(() => create.mockRestore())
+    const native = source(f.runtime, f.paths, cleanups, clock)
+    const resolve = spyOn(core.StickySessionRouter.prototype, 'resolve')
+    cleanups.push(() => resolve.mockRestore())
+    const host = await retryHost(native)
+    const first = await host.send()
+    const failure = await host.response(first, 403)
+    const decision = await host.retry(false)
+    const next = await host.send()
+    const { accounts } = await f.runtime.read()
+    const workId = accounts.find(
+      (row) => row.accountIdentity === fallbackIdentity,
+    )?.id
+    if (!workId) throw new Error('Missing work account')
+    expect(
+      resolve.mock.calls
+        .filter(([input]) => input.preferWarmRetryAccount)
+        .map(([input]) =>
+          input.candidates.map((candidate) => candidate.accountId),
+        ),
+    ).toEqual([[workId]])
+    expect([
+      first.headers.get('authorization'),
+      failure.status,
+      decision,
+      next.headers.get('authorization'),
+    ]).toEqual([
+      'Bearer sk-ant-oat01-oauth:anthropic',
+      403,
+      { retry: true, delay: 0 },
+      'Bearer sk-ant-oat01-oauth:anthropic:work',
+    ])
+    expect(continued?.mock.calls ?? []).toEqual([])
+  })
 
   test('row B #1 and #2 sticky-balanced accepts the run login and reports the served retry', async () => {
     const f = await provedRetry()
@@ -983,12 +1418,13 @@ describe('OC2 shared routing relay', () => {
     expect(f.authorize).toHaveBeenCalledTimes(1)
   })
 
-  test.each(['hold', 'migrate'] as const)(
+  test.each(['hold', 'migrate', 'refuse'] as const)(
     'row A main-first with an unnamed scope takes the local %s path without continue',
     async (localDecision) => {
       const interval = localDecision === 'hold' ? 5_000 : 3_600_000
       const f = await provedRetry({
         mode: 'main-first',
+        single: localDecision === 'refuse',
         quotaFor: (id, now) =>
           id === 'main'
             ? {
@@ -1011,6 +1447,13 @@ describe('OC2 shared routing relay', () => {
       f.warm()
       f.readQuota()
       await f.host.response(f.first, 429, f.input)
+      if (localDecision === 'refuse') {
+        expect(await f.retry()).toEqual({ retry: false })
+        expect(f.asks).toHaveLength(1)
+        expect(f.overrides()).toHaveLength(1)
+        expect(f.authorize).toHaveBeenCalledTimes(1)
+        return
+      }
       expect(await f.retry()).toEqual({
         retry: true,
         delay:
@@ -1795,39 +2238,17 @@ describe('OC2 shared routing relay', () => {
     expect(calls).toBe(2)
   })
 
-  test('a hold naming another account cannot hold or move the refused account', async () => {
-    const f = await vaultWithFallback()
-    const native = source(f.runtime, f.paths)
-    await native.chooseAccount(scope)
-    bridge(() => ({
-      account_id: identity,
-      credential_id: 'oauth:anthropic',
-      hold: { retry_after_ms: 100 },
-    }))
-    const choice = await native.chooseAccount({
-      ...scope,
-      phase: 'retry',
-      rerouteFrom: {
-        accountId: 'main',
-        limit: { reason: 'provider-403', status: 403 },
-      },
-    })
-    expect(choice).toEqual({ hold: { delayMs: 100 } })
-    bridge(() => ({
-      account_id: fallbackIdentity,
-      credential_id: 'oauth:anthropic:work',
-      hold: { retry_after_ms: 100 },
-    }))
-    expect(
-      typeof (await native.chooseAccount({
-        ...scope,
-        phase: 'retry',
-        rerouteFrom: {
-          accountId: 'main',
-          limit: { reason: 'provider-403', status: 403 },
-        },
-      })),
-    ).toBe('string')
+  test('row D sticky-balanced rejects a hold on the removal answer and moves locally', async () => {
+    const f = await provedRetry()
+    await f.host.response(f.first, 403, f.input)
+    f.script({ ...workLogin, hold: { retry_after_ms: 100 } })
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    expectOffers(f.asks[1], [workLogin])
+    expect(f.overrides()).toHaveLength(1)
+    expect(f.relay.shouldReport(f.input.sessionID)).toBe(false)
+    expect((await f.send()).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic:work',
+    )
   })
 
   test('reports the actual serving account once with safe headers even if report throws', async () => {
