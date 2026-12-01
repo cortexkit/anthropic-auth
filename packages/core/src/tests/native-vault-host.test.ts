@@ -13,7 +13,13 @@ import { fileURLToPath } from 'node:url'
 import * as claustrum from '@cortexkit/common-auth/claustrum'
 import * as locks from '@cortexkit/common-auth/fs'
 import { getHostClaustrumEnrollmentPaths } from '../claustrum-enrollment.ts'
-import { logger } from '../logger.ts'
+import {
+  __setLogTestSink,
+  getLogLevel,
+  type LogTestRecord,
+  logger,
+  setLogLevel,
+} from '../logger.ts'
 import { createNativeAccountRuntime } from '../native-account-runtime.ts'
 import {
   createNativeCustody,
@@ -363,15 +369,37 @@ for (const failure of ['absent', 'throws'] as const) {
     const tokenRead = mock(async () => {
       throw new Error('token read forbidden')
     })
+    const claustrumLogs: LogTestRecord[] = []
+    const previousLevel = getLogLevel()
+    setLogLevel('info')
+    __setLogTestSink((record) => {
+      if (record.channel === 'claustrum') claustrumLogs.push(record)
+    })
+    cleanup.push(() => {
+      __setLogTestSink(null)
+      setLogLevel(previousLevel)
+    })
     expect(
       await readNativeEnrollmentMode('opencode', f.env, {
         enrollmentAuthority: claustrum.vaultAuthority,
         readClaustrumEnrollmentStatus: tokenRead,
       }),
     ).toBe('claustrum')
-    await expect(f.runtime.vault.refresh()).rejects.toMatchObject({
-      code: 'vault-unreachable',
-    })
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(f.runtime.vault.refresh()).rejects.toMatchObject({
+        code: 'vault-unreachable',
+        message:
+          'The vault could not be reached. Claude requests fail until it answers again.',
+      })
+    }
+    const loss: LogTestRecord = {
+      level: 'warn',
+      channel: 'claustrum',
+      message: 'vault unreachable; Claude requests fail until it answers',
+      payload: { class: 'vault-unreachable' },
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(claustrumLogs).toEqual([loss])
     expect(await f.runtime.authorizeLocal('main')).toEqual({
       status: 'refused',
       reason: 'custody-mode',
@@ -391,6 +419,7 @@ for (const failure of ['absent', 'throws'] as const) {
     expect(tokenRead).not.toHaveBeenCalled()
     expect(f.refreshToken).not.toHaveBeenCalled()
     expect(await f.bytes()).toEqual(f.before)
+    f.advance(3_000)
     const accessor = host(f.relay)
     await f.runtime.vault.refresh()
     const snapshot = await f.runtime.read()
@@ -402,6 +431,16 @@ for (const failure of ['absent', 'throws'] as const) {
     expect(accessor).toHaveBeenCalledTimes(1)
     expect(f.readToken).not.toHaveBeenCalled()
     expect(await f.bytes()).toEqual(f.before)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(claustrumLogs).toEqual([
+      loss,
+      {
+        level: 'info',
+        channel: 'claustrum',
+        message: 'vault reachable again',
+        payload: { downMs: 3_000 },
+      },
+    ])
   })
 }
 
@@ -896,6 +935,74 @@ function outageClient() {
     },
   }
 }
+
+test('shared custody takes over an accessor warning without resetting its clock', async () => {
+  flip(true)
+  delete globals[symbol]
+  const clock = vaultOutageClock(now)
+  const recovery = gate()
+  const records: unknown[][] = []
+  const custody = createNativeCustody({
+    host: 'opencode',
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    connect: async () => {
+      throw new Error('native connector forbidden')
+    },
+    logger: {
+      warn: (...args) => records.push(['warn', ...args]),
+      info: (...args) => {
+        records.push(['info', ...args])
+        recovery.open()
+      },
+      debug: () => {},
+    },
+  })
+  cleanup.push(() => custody.close())
+  const loss = [
+    'warn',
+    'vault unreachable; Claude requests fail until it answers',
+    { class: 'vault-unreachable' },
+  ]
+  await expect(custody.discover()).rejects.toMatchObject({
+    code: 'vault-unreachable',
+  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  expect(records).toEqual([loss])
+
+  clock.set(now + 1_000)
+  const relay = outageClient()
+  relay.fail()
+  host(relay.owned)
+  await expect(custody.discover()).rejects.toMatchObject({
+    code: 'vault-unreachable',
+  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  expect(records).toEqual([loss])
+
+  relay.recover()
+  // A list may answer before the plugin sees the shared reachability signal.
+  // Only that signal can end a warning that the primitive has taken over.
+  const reachable = spyOn(
+    claustrum.ClaustrumScopedCustody.prototype,
+    'reachable',
+  ).mockImplementation(() => {})
+  try {
+    expect((await custody.discover()).credentials).toHaveLength(1)
+    expect(reachable).toHaveBeenCalledTimes(1)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(records).toEqual([loss])
+  } finally {
+    reachable.mockRestore()
+  }
+  clock.run(2_000)
+  await recovery.wait
+  expect(records).toEqual([
+    loss,
+    ['info', 'vault reachable again', { downMs: 3_000 }],
+  ])
+})
 
 function hostCustody(
   timers: Pick<

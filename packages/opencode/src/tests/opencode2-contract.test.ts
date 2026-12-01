@@ -6,6 +6,7 @@ import {
   currentCacheKeepRealTurn,
   custodyTombstoneOAuth,
   fetchOAuthQuotaSnapshot,
+  NativeCustodyError,
   readNativeEnrollmentMode,
   SERVER_SIDE_FALLBACK_BETA,
   THINKING_BINDING_CONTROLS_BETA,
@@ -1312,6 +1313,32 @@ describe('Claude login methods follow vault enrollment', () => {
       await native.dispose()
     }
   })
+})
+
+test('OC2 preserves vault outage text and code at the installed request hook', async () => {
+  const hooks = new Hooks()
+  const native = await installNativeAnthropic(
+    { session: hooks },
+    {
+      source: source({
+        authorizeAccount: () => {
+          throw new NativeCustodyError('vault-unreachable')
+        },
+      }),
+    },
+    { credential: preparedAnthropicCredential },
+  )
+  try {
+    await expect(
+      hooks.run('http.request', { ...scope, request: request() }),
+    ).rejects.toMatchObject({
+      code: 'vault-unreachable',
+      message:
+        'The vault could not be reached. Claude requests fail until it answers again.',
+    })
+  } finally {
+    await native.dispose()
+  }
 })
 
 test('hosted OC2 activation requires a relay and returns only the vault placeholder without local writes', async () => {

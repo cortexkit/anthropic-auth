@@ -4,6 +4,8 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- OpenCode 1, OpenCode 2 and Pi now say when Claude requests fail because the vault can't be reached. Addresses #964.
+- The plugin logs one warning when the vault becomes unreachable and one recovery notice when it answers again. Addresses #964.
 - OpenCode and Pi read quota reset times without a time zone as UTC, so retry waits and displayed reset times don't shift with your local time zone.
 - Shared routing keeps the last reported time an account slot may free up, even if a later check gets no answer. Addresses #962.
 - Pi stops waiting after four minutes without a shared routing answer and asks you to resend instead of waiting indefinitely. It still waits when shared routing confirms all account slots are full, and you can cancel with Esc. Addresses #962.
