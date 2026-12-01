@@ -4,7 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
-- On OpenCode 2 and Pi under Thalamus, Thalamus's routing now decides when a session changes Claude account. After a confirmed usage limit, the plugin asks routing whether to move instead of moving on its own. A login that can't serve (a lasting sign-in error, a 403, or a third unexplained rate limit) is left out of the next routing ask. After a passing error, the plugin retries the same login, and routing's answer naming that login is accepted, where OpenCode 2 used to refuse it and stop reporting to routing.
+- On OpenCode 2 and Pi under Thalamus, Thalamus's routing now decides when a session changes Claude account. After a confirmed usage limit, the plugin asks routing whether to move instead of moving on its own. A login that can't serve (a lasting sign-in error, a 403, or a third unexplained rate limit) is left out of the next routing ask. After a passing error, the plugin retries the same login, and routing's answer naming that login is accepted, where OpenCode 2 used to refuse it and stop reporting to routing. On OpenCode 2 the same-login retries apply in sticky-balanced mode; in the other modes an unexplained rate limit leaves the login out of the next ask at once.
 - A request that needs a fallback account no longer waits for a background quota save to finish writing to disk. On a slow disk that wait could take several seconds.
 - Old private copies of account state left behind by interrupted writes are removed automatically (#958).
 - When the vault is slow to list accounts, retries are spaced out, and every account lookup goes through one cooldown, so a cold start no longer floods the vault with lookups (#923).
