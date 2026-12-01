@@ -19,6 +19,7 @@ import {
   MessageThreadTracker,
   NativeCustodyError,
   PER_TURN_CONTROL_BETA,
+  type RoutingChoice,
   resetBillingHeaderCCH,
   resolveNativePoolPaths,
   sessionCacheActivity,
@@ -70,6 +71,7 @@ import { getPiAccountStoragePath } from '../paths.ts'
 import {
   __prewarmPiCacheKeepForTest,
   __sendPiAnthropicRequestForTest,
+  __setPiQuotaCallPauseForTest,
   beginPiPrimaryTurn,
   endPiPrimaryTurn,
   forgetPiMessageThread,
@@ -2040,6 +2042,480 @@ async function fixture(
     native,
   }
 }
+
+const routingMain = {
+  account_id: fixtureAccountIdentity('main'),
+  credential_id: 'oauth:anthropic',
+}
+const routingWork = {
+  account_id: fixtureAccountIdentity('work'),
+  credential_id: 'oauth:anthropic:work',
+}
+
+type PiWireAsk = {
+  mode?: 'continue'
+  request_id?: string
+  warm_credential?: string
+  candidates?: { accounts: RoutingChoice[] }
+  exhausted?: { account: string; credential_id: string; pool?: string }
+}
+
+function installRunRouting(advance: (ms: number) => void) {
+  const key = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const previous = globals[key]
+  const log: Array<{ ask: PiWireAsk } | { report: Record<string, unknown> }> =
+    []
+  const logins = new Map<string, RoutingChoice>()
+  const script: Array<
+    | RoutingChoice
+    | 'no-answer'
+    | { refused: { code: string; resets_at_ms: number } }
+  > = []
+  const same = (left: RoutingChoice, right: RoutingChoice) =>
+    left.account_id === right.account_id &&
+    left.credential_id === right.credential_id
+  globals[key] = (sessionId: string) => ({
+    accountFor: async (ask: PiWireAsk, options: { deadlineMs: number }) => {
+      log.push({ ask })
+      const offered = ask.candidates?.accounts ?? []
+      const scripted = script.shift()
+      if (scripted === 'no-answer') {
+        advance(options.deadlineMs)
+        return null
+      }
+      if (scripted && 'refused' in scripted) return scripted
+      const failed = ask.exhausted && {
+        account_id: ask.exhausted.account,
+        credential_id: ask.exhausted.credential_id,
+      }
+      const pinned = logins.get(sessionId)
+      const answer =
+        scripted ??
+        (failed
+          ? (offered.find((login) => !same(login, failed)) ?? offered[0])
+          : ((pinned && offered.find((login) => same(login, pinned))) ??
+            offered[0]))
+      if (answer) logins.set(sessionId, answer)
+      return answer ?? null
+    },
+    report: (report: Record<string, unknown>) => log.push({ report }),
+  })
+  deferCleanup(() => {
+    if (previous === undefined) delete globals[key]
+    else globals[key] = previous
+  })
+  return {
+    log,
+    script,
+    asks: () => log.flatMap((entry) => ('ask' in entry ? [entry.ask] : [])),
+  }
+}
+
+async function stickyContinueFixture({
+  alternative = true,
+  shortReset = true,
+  pollBlocked = false,
+  route = true,
+  rotate = false,
+  scoped = false,
+  storedScope = false,
+  quotaFloor = false,
+  local = false,
+} = {}) {
+  const f = await fixture('sticky-balanced', false, local)
+  const main = local ? { ...routingMain, credential_id: 'local' } : routingMain
+  const runtime = await f.native.service()
+  if (alternative) {
+    f.rows.push(row(routingWork.credential_id, routingWork.account_id))
+    await runtime.vault.refresh()
+  }
+  await runtime.updateSettings((settings) => ({
+    ...settings,
+    routing: {
+      mode: 'sticky-balanced',
+      maxSameAccountWait: '15',
+      waitForReset: false,
+    },
+    quota: {
+      enabled: true,
+      minimumRemaining: { five_hour: 20, seven_day: 20 },
+    },
+    claudeCache: { enabled: true, mode: 'explicit' },
+  }))
+  let now = Math.floor(Date.now() / 1000) * 1000
+  const clock = spyOn(Date, 'now').mockImplementation(() => now)
+  __setPiQuotaCallPauseForTest(async () => {})
+  const advance = (ms: number) => {
+    now += ms
+  }
+  const routing = route ? installRunRouting(advance) : undefined
+  const sessionId = `pi-continue-${f.path}`
+  sessionCacheActivity.record(sessionId, 'main', 3_600_000, now)
+  const records: LogTestRecord[] = []
+  const level = getLogLevel()
+  setLogLevel('debug')
+  __setLogTestSink((record) => records.push(record))
+  let observing = true
+  const stopObserving = () => {
+    if (!observing) return
+    observing = false
+    __setLogTestSink(null)
+    __setPiQuotaCallPauseForTest(undefined)
+    setLogLevel(level)
+    clock.mockRestore()
+  }
+  deferCleanup(() => {
+    stopObserving()
+    sessionCacheActivity.forget(sessionId)
+  })
+  const authorize = spyOn(f.native, 'authorize')
+  const retry = spyOn(f.native, 'retry')
+  deferCleanup(() => {
+    authorize.mockRestore()
+    retry.mockRestore()
+  })
+  const sends: string[] = []
+  let cancelled = 0
+  const reset = now + (shortReset ? 120_000 : 3_600_000)
+  if (storedScope) {
+    const receipt = await runtime.authorizeVault('main')
+    const reading = { remainingPercent: 78, usedPercent: 22, checkedAt: now }
+    expect(
+      await runtime.vault.publish(receipt, {
+        quota: {
+          accountIdentity: routingMain.account_id,
+          checkedAt: now,
+          five_hour: reading,
+          seven_day: reading,
+          scoped: [
+            {
+              ...reading,
+              id: 'claude-weekly-scoped-claude-fable-5-1',
+              title: 'Fable only',
+              modelId: 'claude-fable-5-1',
+              modelName: 'Fable',
+            },
+          ],
+        },
+      }),
+    ).toBe(true)
+  }
+  globalThis.fetch = Object.assign(
+    async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = new URL(String(input))
+      const headers = new Headers(init?.headers)
+      const authorization = headers.get('authorization') ?? ''
+      const index =
+        Number(/vault-test-access-(\d+)$/.exec(authorization)?.[1]) - 1
+      const login =
+        local && authorization === 'Bearer sk-ant-oat01-thread-access-1'
+          ? main.credential_id
+          : f.gets[index]?.credentialId
+      if (url.pathname === '/api/oauth/usage') {
+        return Response.json({
+          five_hour: {
+            utilization:
+              pollBlocked && now < reset && sends.length
+                ? 100
+                : quotaFloor && login === routingWork.credential_id
+                  ? 95
+                  : 0,
+            resets_at: new Date(reset).toISOString(),
+          },
+          seven_day: { utilization: 0 },
+        })
+      }
+      if (!url.pathname.startsWith('/v1/messages'))
+        throw new Error('Unexpected continue fixture request')
+      const payer =
+        headers.get('x-api-key') === 'paid-test-key' ||
+        authorization === 'Bearer paid-test-key'
+          ? 'paid'
+          : login
+      if (!payer) throw new Error('Missing fixture model credential')
+      sends.push(payer)
+      if (sends.length === 1) {
+        const window = scoped ? '7d_fable' : '5h'
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  '{"type":"error","error":{"type":"rate_limit_error","message":"Fixture limit"}}',
+                ),
+              )
+              controller.close()
+            },
+            cancel: () => {
+              cancelled++
+            },
+          }),
+          {
+            status: 429,
+            headers: {
+              'content-type': 'application/json',
+              'anthropic-ratelimit-unified-status': 'rejected',
+              [`anthropic-ratelimit-unified-${window}-status`]: 'rejected',
+              [`anthropic-ratelimit-unified-${window}-reset`]: String(
+                reset / 1000,
+              ),
+            },
+          },
+        )
+      }
+      if (sends.length === 2 && rotate)
+        return Response.json(
+          {
+            type: 'error',
+            error: {
+              type: 'authentication_error',
+              message: 'Fixture rotation',
+            },
+          },
+          { status: 401 },
+        )
+      return success()
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const waits: number[] = []
+  const run = (resume = false) => {
+    const abort = new AbortController()
+    return streamCortexKitAnthropic(
+      model,
+      context,
+      { sessionId, signal: abort.signal },
+      undefined,
+      {
+        now: () => now,
+        setTimeout: ((callback: () => void, delay: number) => {
+          waits.push(delay)
+          if (!resume) abort.abort()
+          else advance(delay)
+          queueMicrotask(callback)
+          return 1
+        }) as unknown as typeof setTimeout,
+        clearTimeout: (() => {}) as typeof clearTimeout,
+      },
+    ).result()
+  }
+  return {
+    routing,
+    main,
+    run,
+    sends,
+    waits,
+    reset,
+    authorize,
+    retry,
+    stopObserving,
+    cancelled: () => cancelled,
+    overrides: () =>
+      records.filter(
+        (record) => record.message === 'Using local account choice',
+      ),
+  }
+}
+
+test('Pi sticky-balanced routing Row A continues before a fitting hold and sends the replacement choice', async () => {
+  const f = await stickyContinueFixture({ scoped: true, quotaFloor: true })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  expect((await f.run()).stopReason).toBe('stop')
+  expect(f.sends).toEqual([
+    routingMain.credential_id,
+    routingWork.credential_id,
+  ])
+  expect(f.waits).toEqual([])
+  expect(f.overrides()).toEqual([])
+  expect(f.authorize.mock.calls.map((call) => call[4])).toContainEqual(
+    routingWork,
+  )
+  const [initial, continued] = f.routing.asks()
+  expect(f.routing.asks()).toHaveLength(2)
+  if (!initial || !continued) throw new Error('Missing fixture asks')
+  expect(initial.mode).toBeUndefined()
+  expect(continued).toMatchObject({
+    mode: 'continue',
+    warm_credential: routingMain.credential_id,
+    candidates: { accounts: [routingMain, routingWork] },
+    exhausted: {
+      account: routingMain.account_id,
+      credential_id: routingMain.credential_id,
+      limit_window: 'seven_day',
+      pool: 'fable',
+      resets_at_ms: f.reset,
+    },
+  })
+  expect(continued.request_id).not.toBe(initial.request_id)
+  expect(
+    f.routing.log.filter(
+      (entry) =>
+        'ask' in entry ||
+        entry.report.outcome === 'exhausted' ||
+        entry.report.outcome === 'served',
+    ),
+  ).toEqual([
+    { ask: initial },
+    {
+      report: expect.objectContaining({
+        outcome: 'exhausted',
+        credential_id: routingMain.credential_id,
+        pool: 'fable',
+      }),
+    },
+    { ask: continued },
+    {
+      report: expect.objectContaining({
+        outcome: 'served',
+        credential_id: routingWork.credential_id,
+      }),
+    },
+  ])
+})
+
+test('Pi sticky-balanced routing Row A reports and continues with the same stored scope alias', async () => {
+  const f = await stickyContinueFixture({ scoped: true, storedScope: true })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  expect((await f.run()).stopReason).toBe('stop')
+  const exhausted = f.routing.log.find(
+    (entry) => 'report' in entry && entry.report.outcome === 'exhausted',
+  )
+  expect(exhausted).toMatchObject({ report: { pool: 'claude-fable-5-1' } })
+  expect(f.routing.asks()[1]).toMatchObject({
+    mode: 'continue',
+    exhausted: { pool: 'claude-fable-5-1' },
+  })
+})
+
+for (const answer of ['no-answer', 'failed-without-hold'] as const) {
+  test(`Pi sticky-balanced routing Row A holds on the failed login when the hold fits (${answer})`, async () => {
+    const f = await stickyContinueFixture({ alternative: false })
+    if (!f.routing) throw new Error('Missing fixture routing')
+    f.routing.script.push(
+      routingMain,
+      answer === 'no-answer' ? answer : routingMain,
+    )
+    expect((await f.run()).stopReason).toBe('aborted')
+    expect(f.routing.asks()).toHaveLength(2)
+    expect(f.routing.asks()[1]).toMatchObject({
+      mode: 'continue',
+      candidates: { accounts: [routingMain] },
+    })
+    expect(f.waits).toHaveLength(1)
+    expect(f.sends).toEqual([routingMain.credential_id])
+    expect(f.overrides()).toHaveLength(answer === 'no-answer' ? 1 : 0)
+  })
+}
+
+test('Pi sticky-balanced routing Row A resumes an accepted hold with its replacement choice and no second ask', async () => {
+  const f = await stickyContinueFixture({ rotate: true })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  const hold = { ...routingMain, hold: { retry_after_ms: 125_000 } }
+  f.routing.script.push(routingMain, hold)
+  expect((await f.run(true)).stopReason).toBe('stop')
+  expect(f.waits).toEqual([125_000])
+  expect(f.sends).toEqual(Array(3).fill(routingMain.credential_id))
+  expect(f.routing.asks().map((ask) => ask.mode)).toEqual([
+    undefined,
+    'continue',
+  ])
+  expect(f.retry.mock.calls.map((call) => call[4])).toEqual([hold])
+  expect(f.overrides()).toEqual([])
+})
+
+for (const answer of [
+  { name: 'failed login without a hold', choice: routingMain },
+  {
+    name: 'unoffered login',
+    choice: { account_id: 'unoffered', credential_id: 'unoffered' },
+  },
+  {
+    name: 'hold on a different login',
+    choice: { ...routingWork, hold: { retry_after_ms: 1000 } },
+  },
+]) {
+  test(`Pi sticky-balanced routing Row A falls back locally after an unusable ${answer.name}`, async () => {
+    const f = await stickyContinueFixture({ shortReset: false })
+    if (!f.routing) throw new Error('Missing fixture routing')
+    f.routing.script.push(routingMain, answer.choice)
+    expect((await f.run()).stopReason).toBe('stop')
+    expect(f.sends).toEqual([
+      routingMain.credential_id,
+      routingWork.credential_id,
+    ])
+    expect(f.routing.asks().map((ask) => ask.mode)).toEqual([
+      undefined,
+      'continue',
+    ])
+    expect(f.authorize.mock.calls.at(-1)?.[4]).toBeUndefined()
+    expect(f.overrides()).toHaveLength(1)
+  })
+}
+
+// Vault custody hides local API keys. Only local custody can send the paid fallback.
+for (const { custody, pollBlocked, paid } of [
+  { custody: 'vault', pollBlocked: true, paid: false },
+  { custody: 'local', pollBlocked: false, paid: false },
+  { custody: 'local', pollBlocked: true, paid: true },
+]) {
+  test(`Pi sticky-balanced routing Row A preserves the single-login paid fallback trace (${custody}, poll blocked: ${pollBlocked})`, async () => {
+    const options = {
+      alternative: false,
+      shortReset: false,
+      pollBlocked,
+      local: custody === 'local',
+    }
+    const baseline = await stickyContinueFixture({ ...options, route: false })
+    const previous = await baseline.run()
+    baseline.stopObserving()
+    const f = await stickyContinueFixture(options)
+    if (!f.routing) throw new Error('Missing fixture routing')
+    f.routing.script.push(f.main, f.main)
+    expect((await f.run()).stopReason).toBe(previous.stopReason)
+    if (paid) expect(previous).toMatchObject({ stopReason: 'stop' })
+    else expect(previous.stopReason).not.toBe('stop')
+    expect(f.sends).toEqual(baseline.sends)
+    expect(f.sends).toEqual(
+      paid ? [f.main.credential_id, 'paid'] : [f.main.credential_id],
+    )
+    expect(f.routing.asks().map((ask) => ask.mode)).toEqual([
+      undefined,
+      'continue',
+    ])
+    expect(f.overrides()).toHaveLength(1)
+  })
+}
+
+test('Pi sticky-balanced routing Row A surfaces a capacity refusal on one continue and cancels the 429', async () => {
+  const f = await stickyContinueFixture({ shortReset: false })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingMain, {
+    refused: { code: 'concurrency_full', resets_at_ms: f.reset },
+  })
+  const result = await f.run()
+  expect(result.stopReason).toBe('error')
+  expect(result.errorMessage).toContain('concurrent-request limit')
+  expect(f.sends).toEqual([routingMain.credential_id])
+  expect(f.routing.asks().map((ask) => ask.mode)).toEqual([
+    undefined,
+    'continue',
+  ])
+  expect(f.waits).toEqual([])
+  expect(f.cancelled()).toBe(1)
+  expect(f.overrides()).toEqual([])
+})
+
+test('Pi sticky-balanced routing ordinary ask still holds an offered login before any send', async () => {
+  const f = await stickyContinueFixture()
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push({ ...routingWork, hold: { retry_after_ms: 1000 } })
+  expect((await f.run()).stopReason).toBe('aborted')
+  expect(f.sends).toEqual([])
+  expect(f.waits).toEqual([1000])
+  expect(f.routing.asks().map((ask) => ask.mode)).toEqual([undefined])
+  expect(f.overrides()).toEqual([])
+})
 
 for (const outcome of [
   'resume',
