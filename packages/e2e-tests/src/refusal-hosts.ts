@@ -231,6 +231,14 @@ globalThis[Symbol.for('cortexkit.routing')] = (sessionId) => ({
 `
 }
 
+export function parseCompleteJsonLines<T = unknown>(contents: string): T[] {
+  // The writer may still be appending the last record. Only parse lines it ended.
+  return contents
+    .split('\n')
+    .slice(0, -1)
+    .map((line) => JSON.parse(line))
+}
+
 export type Outcome = {
   raw: unknown
   stored: unknown[]

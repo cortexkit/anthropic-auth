@@ -108,6 +108,7 @@ type BillingAccessorRow = Pick<
   'kind' | 'model' | 'status'
 > & {
   attempt_id: string
+  fallback?: unknown
   cache?: {
     ttl_ms?: number
     warming?: { on: boolean }
@@ -1547,21 +1548,12 @@ test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
         expect(completed).toEqual([])
       } else {
         expect(reports[1]?.cache).toBeUndefined()
-        const refused = reports[0] as BillingAccessorRow & {
-          fallback: { host_request_id: string }
-        }
-        expect(refused.fallback).toMatchObject({
+        expect(reports[0]?.fallback).toMatchObject({
           host_request_id: expect.any(String),
           role: 'refused',
         })
-        expect(reports[1]).toMatchObject({
-          outcome: 'failed',
-          fallback: {
-            host_request_id: refused.fallback.host_request_id,
-            role: 'answer',
-            cause: 'refused_here',
-          },
-        })
+        expect(reports[1]).toMatchObject({ outcome: 'failed' })
+        expect(reports[1]).not.toHaveProperty('fallback')
         expect(text).toContain('"stop_reason":"refusal"')
         expect(text).not.toContain('the retry answered')
         expect(completed).toEqual([])

@@ -592,16 +592,8 @@ test('wrong-model credit error moves to the next target under fresh authority', 
     attemptId: expect.any(String),
     model: opus48,
     outcome: 'failed',
-    fallback: {
-      hostRequestId: 'host-request',
-      requestedModel: fable,
-      role: 'answer',
-      by: 'client',
-      cause: 'refused_here',
-      category: 'cyber',
-      credited: true,
-    },
   })
+  expect(rejected).not.toHaveProperty('fallback')
   expect(answered).toMatchObject({
     attemptId: expect.any(String),
     model: opus5,
@@ -619,7 +611,7 @@ test('wrong-model credit error moves to the next target under fresh authority', 
   expect(new Set(rows.map((row) => row.attemptId)).size).toBe(3)
 })
 
-test('a refused source and its send-error target share the host request id without credit bytes', async () => {
+test('a send-error target reports a failed row without fallback facts or credit bytes', async () => {
   const { options, reports, replies, sends, twoReports } = await setup()
   options.hostRequestId = 'host-request'
   replies.push(() => {
@@ -633,15 +625,9 @@ test('a refused source and its send-error target share the host request id witho
     outcome: 'completed',
     fallback: { hostRequestId: 'host-request', role: 'refused' },
   })
-  expect(rows.find((row) => row.model === opus48)).toMatchObject({
-    outcome: 'failed',
-    fallback: {
-      hostRequestId: 'host-request',
-      role: 'answer',
-      cause: 'refused_here',
-      credited: true,
-    },
-  })
+  const failed = rows.find((row) => row.model === opus48)
+  expect(failed).toMatchObject({ outcome: 'failed' })
+  expect(failed).not.toHaveProperty('fallback')
   expect(JSON.stringify(rows)).not.toContain(credit)
 })
 

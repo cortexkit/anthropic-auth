@@ -414,21 +414,13 @@ describe('Pi client refusal fallback', () => {
           expect(result.errorMessage).toContain('stop_reason: refusal')
           await billed.promise
           const refused = reports.find((row) => row.model === source.id)
-          const fallback = refused?.fallback as
-            | { host_request_id?: string }
-            | undefined
-          expect(fallback).toMatchObject({
+          expect(refused?.fallback).toMatchObject({
             host_request_id: expect.any(String),
             role: 'refused',
           })
-          expect(reports.find((row) => row.model === target)).toMatchObject({
-            outcome: 'failed',
-            fallback: {
-              host_request_id: fallback?.host_request_id,
-              role: 'answer',
-              cause: 'refused_here',
-            },
-          })
+          const failed = reports.find((row) => row.model === target)
+          expect(failed).toMatchObject({ outcome: 'failed' })
+          expect(failed).not.toHaveProperty('fallback')
           expect(JSON.stringify(reports)).not.toContain(token)
           return
         }

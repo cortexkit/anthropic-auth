@@ -27,6 +27,7 @@ import {
   type HostFixture,
   type HostSession,
   mustRun,
+  parseCompleteJsonLines,
   readFixtureDumps,
   repo,
   requireHostEnv,
@@ -595,11 +596,7 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
     )
     return {
       raw,
-      stored: stored
-        .trim()
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => JSON.parse(line)),
+      stored: parseCompleteJsonLines(stored),
       diagnostics: await readDiagnostics(),
     }
   }

@@ -365,21 +365,14 @@ export function dispatchRefusalFallback(
         paysCacheWrite: !token,
         folded,
       })
+      const retryFacts = createRefusalBillingFacts()
       const billing = {
         ...billingInput(attempt),
         cacheChain: refusalFallbackCacheChain(
           options.billing,
           thread === 'continue' ? 'request_changed' : undefined,
         ),
-        refusalBilling: undefined,
-        // The target belongs to this refusal even when it never gets to stream.
-        ...(billingContext && {
-          fallback: clientRetryBilling(
-            billingContext,
-            refusal.category,
-            !!token,
-          ),
-        }),
+        refusalBilling: billingContext ? retryFacts : undefined,
       }
       if (!isFresh()) break
       triedTargets.add(choice.model)
@@ -421,9 +414,16 @@ export function dispatchRefusalFallback(
           onCommitted: () =>
             options.onRetryCommitted?.({ model: attempt.model, attempt }),
           onThinkingDigest: options.lifecycle?.onRetryThinkingDigest,
-          onFinished: options.lifecycle?.onRetryFinished,
-          ...(options.lifecycle?.onRetryCompleted && {
+          onFinished: () => {
+            retryFacts.resolve(undefined)
+            options.lifecycle?.onRetryFinished?.()
+          },
+          ...((billingContext || options.lifecycle?.onRetryCompleted) && {
             onCompleted: (completion: RefusalFallbackCompletion) => {
+              if (billingContext)
+                retryFacts.resolve(
+                  clientRetryBilling(billingContext, refusal.category, !!token),
+                )
               options.lifecycle?.onRetryCompleted?.(completion, {
                 model: attempt.model,
                 folded,

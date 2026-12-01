@@ -709,19 +709,12 @@ describe('auth.loader', () => {
       )
       if (!cachedExtra) {
         const [refused, failed] = reports.slice(-2)
-        const facts = refused?.fallback as { host_request_id?: string }
-        expect(facts).toMatchObject({
+        expect(refused?.fallback).toMatchObject({
           host_request_id: expect.any(String),
           role: 'refused',
         })
-        expect(failed).toMatchObject({
-          outcome: 'failed',
-          fallback: {
-            host_request_id: facts.host_request_id,
-            role: 'answer',
-            cause: 'refused_here',
-          },
-        })
+        expect(failed).toMatchObject({ outcome: 'failed' })
+        expect(failed).not.toHaveProperty('fallback')
         expect(JSON.stringify(reports)).not.toContain(credit)
       }
       for (const row of reports) {

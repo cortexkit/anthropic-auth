@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -24,6 +24,7 @@ import {
   hostEnv,
   installHost,
   offlineEnv,
+  parseCompleteJsonLines,
   startOc1,
   writeNetworkFence,
 } from '../src/refusal-hosts'
@@ -139,8 +140,28 @@ type CapturedRouting = { sessionId: string; ask?: Body; report?: Body }
 async function readRouting(file: string): Promise<CapturedRouting[]> {
   const capture = Bun.file(file)
   if (!(await capture.exists())) return []
-  return (await capture.text()).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+  return parseCompleteJsonLines(await capture.text())
 }
+
+test('routing capture reads only newline-terminated records', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'routing-capture-'))
+  try {
+    const file = join(directory, 'routing.jsonl')
+    await writeFile(file, '{"sessionId":"first"}\n{"sessionId":"sec')
+    expect(await readRouting(file)).toEqual([{ sessionId: 'first' }])
+    await appendFile(file, 'ond"}')
+    expect(await readRouting(file)).toEqual([{ sessionId: 'first' }])
+    await appendFile(file, '\n')
+    expect(await readRouting(file)).toEqual([
+      { sessionId: 'first' },
+      { sessionId: 'second' },
+    ])
+    await appendFile(file, '{invalid}\n')
+    await expect(readRouting(file)).rejects.toBeInstanceOf(SyntaxError)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
 
 function billingStep(id: string, step: Step): Step {
   return async (body, request) => {
