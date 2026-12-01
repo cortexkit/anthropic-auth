@@ -943,7 +943,7 @@ test('OpenCode 2 aborted attempt ends its old target even if late 2xx headers ar
   await f.live()
 
   const manager = keeperFor(f.paths.storageId).manager
-  const before = manager.trackedRequest('ses_oc2_keep')
+  expect(manager.trackedRequest('ses_oc2_keep')).toBeDefined()
   const abort = new AbortController()
   const draft = await f.prepare(
     undefined,
@@ -952,8 +952,8 @@ test('OpenCode 2 aborted attempt ends its old target even if late 2xx headers ar
     abort.signal,
   )
   abort.abort()
-  await f.respond(draft)
-  expect(before).toBeDefined()
+  expect(manager.trackedRequest('ses_oc2_keep')).toBeUndefined()
+  await expect(f.respond(draft)).rejects.toBe(abort.signal.reason)
   expect(manager.trackedRequest('ses_oc2_keep')).toBeUndefined()
 })
 
@@ -1040,7 +1040,7 @@ test('an older OC2 abort cannot unblock or replace a newer in-flight real turn',
   await f.timers.fire()
   expect(f.sent).toHaveLength(0)
   await f.respond(newer)
-  await f.respond(older)
+  await expect(f.respond(older)).rejects.toBe(abort.signal.reason)
 
   const manager = keeperFor(f.paths.storageId).manager
   expect(manager.trackedRequest('ses_oc2_keep')?.bodyText).toContain(

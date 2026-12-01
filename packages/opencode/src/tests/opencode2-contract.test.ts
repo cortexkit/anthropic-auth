@@ -24,7 +24,6 @@ import {
   CLAUDE_VAULT_ACTIVATION_METHOD_ID,
 } from '../v2/activation'
 import {
-  NativeAnthropicRevokedError,
   type NativeAnthropicSource,
   NativeAnthropicTransportRefusal,
 } from '../v2/adapter'
@@ -937,13 +936,13 @@ describe('OpenCode 2 published installation contract', () => {
     const hooks = new Hooks()
     const completion =
       Promise.withResolvers<Awaited<ReturnType<Source['authorizeAccount']>>>()
-    const entered = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<AbortSignal | undefined>()
     const native = await installNativeAnthropic(
       { session: hooks },
       {
         source: source({
-          authorizeAccount: () => {
-            entered.resolve()
+          authorizeAccount: ({ signal }) => {
+            entered.resolve(signal)
             return completion.promise
           },
         }),
@@ -954,16 +953,20 @@ describe('OpenCode 2 published installation contract', () => {
     const result = hooks
       .run('http.request', draft)
       .catch((error: unknown) => error)
-    await entered.promise
+    const signal = await entered.promise
     const cleanup = native.dispose()
-    completion.resolve({
-      route: 'oauth',
-      accessToken: 'revoked-synthetic',
-      credentialId: 'synthetic-credential-row',
-      provenance: { version: 7 },
-    })
-    expect(await result).toBeInstanceOf(NativeAnthropicRevokedError)
-    await cleanup
+    try {
+      expect(signal?.aborted).toBe(true)
+      expect(await result).toBe(signal?.reason)
+    } finally {
+      completion.resolve({
+        route: 'oauth',
+        accessToken: 'revoked-synthetic',
+        credentialId: 'synthetic-credential-row',
+        provenance: { version: 7 },
+      })
+      await cleanup
+    }
     expect(draft.request.headers.get('authorization')).toBe(
       `Bearer ${placeholderSecret('anthropic')}`,
     )
