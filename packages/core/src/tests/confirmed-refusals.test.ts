@@ -48,6 +48,23 @@ test('remembers only rejected windows with valid future resets on 429', () => {
   expect(refusals.blocker(login, sonnet, undefined, resetAt)).toBeUndefined()
 })
 
+test('shares an oi refusal with sibling Fable requests until the weekly reset', () => {
+  const refusals = new ConfirmedRefusals()
+  const headers = rejection('7d_oi')
+  headers.set('anthropic-ratelimit-unified-status', 'rejected')
+  refusals.observeResponse(`${login}:sonnet`, sonnet, 429, headers, now)
+  expect(
+    refusals.blocker(`${login}:sonnet`, fable, undefined, now),
+  ).toBeUndefined()
+
+  refusals.observeResponse(login, fable, 429, headers, now)
+  expect(
+    refusals.blocker(login, 'claude-fable-5-2', undefined, resetAt - 1),
+  ).toEqual({ reason: 'model-scoped', resetAt, limitName: 'fable weekly' })
+  expect(refusals.blocker(login, sonnet, undefined, now)).toBeUndefined()
+  expect(refusals.blocker(login, fable, undefined, resetAt)).toBeUndefined()
+})
+
 test('success clears standard windows and only the served model family on the same login', () => {
   const refusals = new ConfirmedRefusals()
   for (const [model, window] of [

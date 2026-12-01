@@ -5,6 +5,7 @@ import {
   normalizeAnthropicModelId,
 } from './model-capabilities.ts'
 import type { NativeAccountView } from './native-account-view.ts'
+import { classifyQuotaExhaustionFromHeaders } from './quota-headers.ts'
 import type { StickyQuotaExhaustion } from './sticky-routing.ts'
 
 const MAX_LOGINS = 256
@@ -64,20 +65,26 @@ export class ConfirmedRefusals {
 
     let windows = this.logins.get(login)
     let recorded = false
-    for (const [name, value] of headers) {
-      if (value !== 'rejected') continue
-      const match = WINDOW_STATUS.exec(name)
-      if (!match) continue
-      const kind = (match[2] ?? match[1]) as WindowKind
-      const rawReset = headers.get(name.replace(/-status$/, '-reset'))
-      const resetAt = new Date(Number(rawReset) * 1000).getTime()
-      if (!rawReset?.trim() || !(resetAt > now)) continue
+    const record = (kind: WindowKind, resetAt: number) => {
+      if (!(resetAt > now)) return
       windows ??= new Map()
       windows.delete(kind)
       windows.set(kind, { resetAt, recordedAt: now })
       trimOldest(windows, MAX_WINDOWS)
       recorded = true
     }
+    for (const [name, value] of headers) {
+      if (value !== 'rejected') continue
+      const match = WINDOW_STATUS.exec(name)
+      if (!match) continue
+      const kind = (match[2] ?? match[1]) as WindowKind
+      const rawReset = headers.get(name.replace(/-status$/, '-reset'))
+      if (rawReset?.trim())
+        record(kind, new Date(Number(rawReset) * 1000).getTime())
+    }
+    const { unnamed } = classifyQuotaExhaustionFromHeaders(headers, model, now)
+    if (unnamed?.pool && unnamed.resetsAt !== undefined)
+      record(unnamed.pool, unnamed.resetsAt)
     if (!recorded || !windows) return
     this.logins.delete(login)
     this.logins.set(login, windows)

@@ -3,6 +3,7 @@ import {
   type ClaudeGateway,
   ConfirmedRefusals,
   chooseExhaustedWindow,
+  classifyQuotaExhaustionFromHeaders,
   claudeGatewayModelUrl,
   confirmedRefusalLogin,
   createExhaustedNoRouteResponse,
@@ -845,7 +846,7 @@ export function createNativeAnthropicSource(
     const refusal = refusalHeaders.get(refusalKey)
     if (!refusal || refusal.login !== routingLoginKey(account)) return undefined
     if (!account.quota) return refusal.headers
-    const rejected = quotaExhaustionFromHeaders(
+    const { quota: rejected } = classifyQuotaExhaustionFromHeaders(
       refusal.headers,
       modelID,
       refusal.receivedAt,

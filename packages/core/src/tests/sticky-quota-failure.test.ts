@@ -221,6 +221,46 @@ describe('sticky quota hold', () => {
     )
   })
 
+  test('Fable quota proof ignores a named Opus rejection', () => {
+    const responseHeaders = new Headers({
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_opus-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_opus-reset': String(
+        (NOW + 120_000) / 1000,
+      ),
+    })
+    const modelId = 'claude-fable-5-2'
+    expect(
+      decideStickyQuotaFailure({
+        quota: undefined,
+        responseHeaders,
+        modelId,
+        now: NOW,
+      }).action,
+    ).toBe('retain')
+    expect(
+      provedLimitWindows(responseHeaders, undefined, modelId, NOW),
+    ).toEqual({ windows: [] })
+  })
+
+  test('Fable quota proof uses the oi reset even when Opus resets later', () => {
+    const reset = NOW + 60_000
+    const responseHeaders = new Headers({
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_oi-reset': String(reset / 1000),
+      'anthropic-ratelimit-unified-7d_opus-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_opus-reset': String(
+        (NOW + 120_000) / 1000,
+      ),
+    })
+    expect(
+      provedLimitWindows(responseHeaders, undefined, 'claude-fable-5-2', NOW),
+    ).toEqual({
+      windows: [{ window: 'scoped', pool: 'fable', resetsAtMs: reset }],
+    })
+  })
+
   test('429 headers override a non-exhausted probe and preserve the latest blocking reset', () => {
     expect(
       decideStickyQuotaFailure({

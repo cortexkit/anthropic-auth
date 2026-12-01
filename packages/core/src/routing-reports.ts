@@ -9,9 +9,8 @@ import {
 } from './accounts.ts'
 import { logger } from './logger.ts'
 import {
+  classifyQuotaExhaustionFromHeaders,
   hasScopedQuotaExhaustionHeaders,
-  quotaExhaustionFromHeaders,
-  unnamedRejectedScopedQuotaWindow,
 } from './quota-headers.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
 import type { QuotaState } from './sticky-routing.ts'
@@ -127,7 +126,10 @@ export function reportRoutingResponse(
         send({ ...identity, outcome: 'served', headers: rateHeaders })
       }
       if (status !== 429) return
-      const quota = quotaExhaustionFromHeaders(headers, modelId)
+      const { quota, unnamed } = classifyQuotaExhaustionFromHeaders(
+        headers,
+        modelId,
+      )
       for (const [window, reading] of [
         ['5h', quota.five_hour],
         ['7d', quota.seven_day],
@@ -142,28 +144,23 @@ export function reportRoutingResponse(
               : {}),
           })
       }
-      const scopedHeaders = quota.scoped ?? []
+      const scopedHeaders = unnamed?.pool ? [] : (quota.scoped ?? [])
       if (!scopedHeaders.length) {
         if (quota.five_hour || quota.seven_day || !upstreamHttp429 || !modelId)
           return
-        const rejected = unnamedRejectedScopedQuotaWindow(
-          headers,
-          modelId,
-          quota,
-        )
-        if (rejected) {
-          if (!rejected.pool) {
+        if (unnamed) {
+          if (!unnamed.pool) {
             noReportReason = 'unnamed_scope_no_pool'
-            unnamedScope = rejected.id
+            unnamedScope = unnamed.id
             return
           }
           send({
             ...identity,
             outcome: 'exhausted',
             window: '7d',
-            pool: rejected.pool,
-            ...(rejected.resetsAt !== undefined && {
-              resetsAt: rejected.resetsAt,
+            pool: unnamed.pool,
+            ...(unnamed.resetsAt !== undefined && {
+              resetsAt: unnamed.resetsAt,
             }),
           })
           return
@@ -300,7 +297,11 @@ export function provedLimitWindows(
         ? quota.quota
         : undefined
       : quota
-  const confirmed = quotaExhaustionFromHeaders(headers, modelId, now)
+  const { quota: confirmed, unnamed } = classifyQuotaExhaustionFromHeaders(
+    headers,
+    modelId,
+    now,
+  )
   const reading: OAuthQuotaSnapshot = { ...stored }
   for (const key of ['five_hour', 'seven_day', 'scoped'] as const) {
     if (quotaFieldSource(stored, key) === 'headers') delete reading[key]
@@ -316,7 +317,6 @@ export function provedLimitWindows(
       windows.push({ window: key, ...resetMs(evidence[key]) })
   }
   const scoped = getScopedQuotaWindowForModel(evidence, modelId)
-  const unnamed = unnamedRejectedScopedQuotaWindow(headers, modelId, confirmed)
   if (unnamed?.pool) {
     windows.push({
       window: 'scoped',

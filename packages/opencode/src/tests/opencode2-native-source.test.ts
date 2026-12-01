@@ -10002,3 +10002,70 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     expect(fixture.gets).toHaveLength(1)
   })
 })
+
+describe('OC2 Fable quota recovery', () => {
+  test('a newer positive Fable poll makes a login with a no-reset oi refusal eligible again', async () => {
+    const fixture = await local()
+    await fixture.runtime.updateSettings((settings) => {
+      settings.routing = { mode: 'sticky-balanced' }
+    })
+    const native = source(fixture.runtime, fixture.paths)
+    const host = await retryHost(native)
+    const input = { ...scope, modelID: 'claude-fable-5-2' }
+    const credential = await fixture.runtime.authorizeLocal('main')
+    if (credential.status !== 'usable')
+      throw new Error('Missing local credential')
+    const now = Date.now()
+    const poll = (checkedAt: number) => {
+      const available = { usedPercent: 10, remainingPercent: 90, checkedAt }
+      return fixture.runtime.publishLocal(credential.subject, {
+        quota: {
+          accountIdentity: identity,
+          source: 'poll',
+          checkedAt,
+          five_hour: available,
+          seven_day: available,
+          scoped: [
+            {
+              ...available,
+              id: 'claude-weekly-scoped-fable',
+              title: 'Fable weekly',
+              modelName: 'Fable',
+              modelId: input.modelID,
+            },
+          ],
+        },
+      })
+    }
+
+    await atTime(now, async () => {
+      await poll(now)
+      const first = await host.send(input)
+      expect(first.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-native-only',
+      )
+      await host.response(first, 429, input, {
+        'anthropic-ratelimit-unified-status': 'rejected',
+        'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+      })
+      await expect(host.send(input)).rejects.toThrow('Reset time is unknown.')
+    })
+
+    const polledAt = now + 1000
+    await atTime(polledAt, async () => {
+      await poll(polledAt)
+      expect((await fixture.runtime.read()).accounts[0]?.quota?.scoped).toEqual(
+        [
+          expect.objectContaining({
+            checkedAt: polledAt,
+            remainingPercent: 90,
+          }),
+        ],
+      )
+      const next = await host.send(input)
+      expect(next.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-native-only',
+      )
+    })
+  })
+})

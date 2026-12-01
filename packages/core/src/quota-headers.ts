@@ -9,7 +9,10 @@ import {
   quotaFieldSource,
   quotaSnapshotOmitsFiveHour,
 } from './accounts.ts'
-import { resolveClaudeModelCapabilities } from './model-capabilities.ts'
+import {
+  CLAUDE_MODEL_CAPABILITIES,
+  resolveClaudeModelCapabilities,
+} from './model-capabilities.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
 
 const PREFIX = 'anthropic-ratelimit-unified-'
@@ -19,6 +22,9 @@ const WINDOW_KEYS: Record<string, QuotaWindowName> = {
 }
 const SCOPED_WINDOW_HEADER =
   /^anthropic-ratelimit-unified-(7d[_-]([a-z0-9]+))-(?:status|utilization)$/
+const NAMED_SCOPES = new Set<string>(
+  CLAUDE_MODEL_CAPABILITIES.map(({ family }) => family),
+)
 
 export function isQuotaBearingHeaderFrame(headers: Headers): boolean {
   return Object.keys(WINDOW_KEYS).some((suffix) =>
@@ -82,12 +88,21 @@ export function hasScopedQuotaExhaustionHeaders(headers: Headers) {
   return false
 }
 
-export function latestRejectedScopedQuotaWindow(headers: Headers) {
+export function latestRejectedScopedQuotaWindow(
+  headers: Headers,
+  acceptsScope: (scope: string) => boolean = () => true,
+) {
   let latest: { id: string; resetsAt?: number } | undefined
   for (const name of headers.keys()) {
     if (!name.endsWith('-status')) continue
-    const id = SCOPED_WINDOW_HEADER.exec(name)?.[1]
-    if (!id || headers.get(name) !== 'rejected') continue
+    const [, id, scope] = SCOPED_WINDOW_HEADER.exec(name) ?? []
+    if (
+      !id ||
+      !scope ||
+      !acceptsScope(scope) ||
+      headers.get(name) !== 'rejected'
+    )
+      continue
     const reset = headerResetAt(headers, id)
     const resetsAt =
       reset === undefined ? undefined : parseQuotaResetTime(reset)
@@ -115,7 +130,12 @@ export function unnamedRejectedScopedQuotaWindow(
     headers.get(`${PREFIX}status`) !== 'rejected'
   )
     return undefined
-  const rejected = latestRejectedScopedQuotaWindow(headers)
+  // Claude can rename the opaque Fable window. A known family name, unlike
+  // an opaque token such as "oi", explicitly identifies a different pool.
+  const rejected = latestRejectedScopedQuotaWindow(
+    headers,
+    (scope) => !NAMED_SCOPES.has(scope),
+  )
   if (!rejected) return undefined
   return {
     ...rejected,
@@ -147,9 +167,12 @@ export function quotaExhaustionFromHeaders(
     if (window) snapshot[key] = window
   }
   const modelTokens = modelId?.toLowerCase().split(/[-_.]/)
+  const family = resolveClaudeModelCapabilities(modelId?.toLowerCase())?.family
   for (const name of headers.keys()) {
     const [, id, scope] = SCOPED_WINDOW_HEADER.exec(name) ?? []
     if (!id || !scope || !modelTokens?.includes(scope)) continue
+    if (family === 'fable' && NAMED_SCOPES.has(scope) && scope !== family)
+      continue
     const window = exhausted(id)
     if (window)
       snapshot.scoped = [
@@ -163,6 +186,32 @@ export function quotaExhaustionFromHeaders(
       ]
   }
   return snapshot
+}
+
+/** Classify refused-request headers, including an opaque weekly window proved for Fable. */
+export function classifyQuotaExhaustionFromHeaders(
+  headers: Headers,
+  modelId?: string,
+  now = Date.now(),
+) {
+  const quota = quotaExhaustionFromHeaders(headers, modelId, now)
+  const unnamed = unnamedRejectedScopedQuotaWindow(headers, modelId, quota)
+  if (unnamed?.pool)
+    quota.scoped = [
+      {
+        id: unnamed.id,
+        title: 'Fable',
+        modelName: 'Fable',
+        modelId,
+        usedPercent: 100,
+        remainingPercent: 0,
+        checkedAt: now,
+        ...(unnamed.resetsAt !== undefined && {
+          resetsAt: new Date(unnamed.resetsAt).toISOString(),
+        }),
+      },
+    ]
+  return { quota, unnamed }
 }
 
 export function normalizeQuotaHeaders(

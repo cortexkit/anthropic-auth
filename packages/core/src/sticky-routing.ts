@@ -43,10 +43,7 @@ import {
   nativeVaultLegacyRoutes,
   readNativeVaultLegacyJson,
 } from './native-vault-seed.ts'
-import {
-  quotaExhaustionFromHeaders,
-  unnamedRejectedScopedQuotaWindow,
-} from './quota-headers.ts'
+import { classifyQuotaExhaustionFromHeaders } from './quota-headers.ts'
 import { createQuotaRefusalResponse } from './quota-refusal.ts'
 import { commitRequestChange, requestSignal } from './request-abort.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
@@ -721,34 +718,12 @@ function stickyQuotaEvidence(input: {
 }): OAuthQuotaSnapshot | undefined {
   let reading = knownQuota(input.quota)
   const confirmed = input.responseHeaders
-    ? quotaExhaustionFromHeaders(
+    ? classifyQuotaExhaustionFromHeaders(
         input.responseHeaders,
         input.modelId,
         input.now,
-      )
+      ).quota
     : undefined
-  if (input.responseHeaders && confirmed) {
-    const unnamed = unnamedRejectedScopedQuotaWindow(
-      input.responseHeaders,
-      input.modelId,
-      confirmed,
-    )
-    if (unnamed?.pool)
-      confirmed.scoped = [
-        {
-          id: unnamed.id,
-          title: 'Fable',
-          modelName: 'Fable',
-          modelId: input.modelId,
-          usedPercent: 100,
-          remainingPercent: 0,
-          checkedAt: input.now,
-          ...(unnamed.resetsAt !== undefined && {
-            resetsAt: new Date(unnamed.resetsAt).toISOString(),
-          }),
-        },
-      ]
-  }
   if (reading && (input.responseHeaders || !input.storedHeaderReadings)) {
     reading = { ...reading }
     for (const key of ['five_hour', 'seven_day', 'scoped'] as const) {
