@@ -45,7 +45,6 @@ import {
   nativeAccountPolicy,
   nativeLocalAccountRefusal,
   nativeLocalQuotaLineage,
-  nativePollQuotaGenerallyExhausted,
   nativeValidationRetryAt,
   normalizeQuotaHeaders,
   type OAuthQuotaSnapshot,
@@ -167,18 +166,7 @@ type Retry = {
   readonly retry: boolean
 }
 
-// Scoped quota cannot authorize paid fallback, and stored header percentages
-// are rounded for display, so zero in a header reading is not proof.
-const hasFreshGeneralExhaustion = (
-  quota: OAuthQuotaSnapshot | undefined,
-  storage: NativeAccountSnapshot['policyStorage'],
-) =>
-  stickyQuotaSnapshotIsFresh(quota, storage) &&
-  (['five_hour', 'seven_day'] as const).some(
-    (window) =>
-      quotaFieldSource(quota, window) !== 'headers' &&
-      (quota?.[window]?.remainingPercent ?? 1) <= 0,
-  )
+const GENERAL_QUOTA_WINDOWS = ['five_hour', 'seven_day'] as const
 
 // Match common-auth: the ten retry labels are 2 through 11, inclusive.
 const HOST_RETRY_LIMIT = 10
@@ -1040,6 +1028,50 @@ export function createNativeAnthropicSource(
     }
     return { oauth, policies, validationWaits, declines }
   }
+  const hasFreshGeneralExhaustion = (
+    main: NativeAccountView | undefined,
+    storage: NativeAccountSnapshot['policyStorage'],
+    quota = main?.quota,
+  ) => {
+    const now = Date.now()
+    if (!main || !quota || !stickyQuotaSnapshotIsFresh(quota, storage, now))
+      return false
+    if (
+      GENERAL_QUOTA_WINDOWS.some(
+        (key) =>
+          quotaFieldSource(quota, key) !== 'headers' &&
+          (quota[key]?.remainingPercent ?? 1) <= 0,
+      )
+    )
+      return true
+
+    // Persisted header percentages are display-rounded. The live observation
+    // can prove exhaustion only for the same login and the same readings.
+    const observation = runtime.quotaObservations.get(main.id)
+    if (
+      !observation?.generalExhausted ||
+      observation.routeBeforeSave !== true ||
+      observation.lineage !== nativeLocalQuotaLineage(main.binding) ||
+      observation.accountUuid !== main.accountIdentity ||
+      observation.accountUuid !== quota.accountIdentity
+    )
+      return false
+    const observed = observation.entry.quota
+    return GENERAL_QUOTA_WINDOWS.every((key) => {
+      const current = quota[key]
+      const reading = observed[key]
+      return (
+        current?.checkedAt === reading?.checkedAt &&
+        current?.remainingPercent === reading?.remainingPercent &&
+        current?.resetsAt === reading?.resetsAt &&
+        quotaFieldSource(quota, key) === quotaFieldSource(observed, key) &&
+        !(
+          quotaFieldSource(quota, key) === 'headers' &&
+          quotaWindowHasReset(current, now)
+        )
+      )
+    })
+  }
   const paidFallback = async (
     input: ChooseAccountInput,
     snapshot: NativeAccountSnapshot,
@@ -1065,7 +1097,7 @@ export function createNativeAnthropicSource(
       }
     }
     active.signal.throwIfAborted()
-    if (!hasFreshGeneralExhaustion(quota, snapshot.policyStorage))
+    if (!hasFreshGeneralExhaustion(main, snapshot.policyStorage, quota))
       return undefined
     return snapshot.accounts.find(
       (account) =>
@@ -1214,8 +1246,7 @@ export function createNativeAnthropicSource(
       const main = current.accounts.find(
         (row) => row.id === 'main' && row.type === 'oauth',
       )
-      if (!hasFreshGeneralExhaustion(main?.quota, current.policyStorage))
-        return false
+      if (!hasFreshGeneralExhaustion(main, current.policyStorage)) return false
     }
     return { snapshot: current, account }
   }
@@ -1356,6 +1387,7 @@ export function createNativeAnthropicSource(
     provenance: NativeSourceProvenance,
     state: State,
     quota: OAuthQuotaSnapshot,
+    generalExhausted: boolean,
   ) {
     if (provenance.kind !== 'local') return undefined
     const binding = provenance.subject.binding
@@ -1364,7 +1396,7 @@ export function createNativeAnthropicSource(
       lineage: nativeLocalQuotaLineage(binding),
       accountUuid: binding.identity,
       entry: { quota, checkedAt, refreshAfter: checkedAt },
-      generalExhausted: nativePollQuotaGenerallyExhausted(quota),
+      generalExhausted,
       routeBeforeSave: true,
     }
     return runtime.quotaObservations.hold(state.account.id, observation)
@@ -2308,7 +2340,7 @@ export function createNativeAnthropicSource(
         const main = snapshot.accounts.find(
           (row) => row.id === 'main' && row.type === 'oauth',
         )
-        if (!hasFreshGeneralExhaustion(main?.quota, snapshot.policyStorage))
+        if (!hasFreshGeneralExhaustion(main, snapshot.policyStorage))
           return undefined
         const material = await raceWithSignal(signal, () =>
           runtime.authorizeApi(accountId, signal),
@@ -2834,7 +2866,23 @@ export function createNativeAnthropicSource(
       }
       const quota = mergeHeaderQuotaForPersistence(state.quota, incoming)
       state.quota = quota
-      const held = holdLocalReading(input.provenance, state, quota)
+      const confirmed = quotaExhaustionFromHeaders(
+        headers,
+        undefined,
+        receivedAt,
+      )
+      const generalExhausted = GENERAL_QUOTA_WINDOWS.some(
+        (key) =>
+          confirmed[key] &&
+          incoming[key] === quota[key] &&
+          incoming[key]?.remainingPercent === 0,
+      )
+      const held = holdLocalReading(
+        input.provenance,
+        state,
+        quota,
+        generalExhausted,
+      )
       // Publish these headers with the provenance of the send that observed
       // them. The runtime's account and authority fences decide whether to
       // keep the observation. The write is started, not awaited:

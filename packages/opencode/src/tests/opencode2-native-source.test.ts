@@ -7327,22 +7327,80 @@ describe('OC2 source over actual native services', () => {
       baseURL: 'https://api-route.invalid',
       authHeader: 'x-api-key',
     })
-    const authorized = await fixture.runtime.authorizeLocal('main')
-    if (authorized.status !== 'usable')
-      throw new Error('Native proof was not admitted')
-    const quota = core.normalizeQuotaHeaders(
+    const native = source(fixture.runtime, fixture.paths)
+    const auth = await native.authorizeAccount(scope, 'main')
+    if (auth?.route !== 'oauth')
+      throw new Error('Native OAuth was not admitted')
+    const quota = native.quotaFromHeaders?.(
       new Headers({
         'anthropic-ratelimit-unified-5h-utilization': '0.996',
         'anthropic-ratelimit-unified-7d-utilization': '0.5',
       }),
-      now,
+      { ...context(auth.provenance), status: 200 },
     )
-    expect(quota.five_hour?.remainingPercent).toBe(0)
-    await fixture.runtime.publishLocal(authorized.subject, {
-      quota: { ...quota, accountIdentity: identity },
+    expect(quota?.five_hour?.remainingPercent).toBe(0)
+    expect(await native.authorizeAccount(scope, 'paid')).toBeUndefined()
+  })
+
+  test('OpenCode 2 requires a poll after restarting with only persisted header exhaustion', async () => {
+    const fixture = await local()
+    const now = Date.now()
+    setSystemTime(new Date(now))
+    cleanups.push(() => {
+      setSystemTime()
+    })
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
     })
     const native = source(fixture.runtime, fixture.paths)
-    expect(await native.authorizeAccount(scope, 'paid')).toBeUndefined()
+    const auth = await native.authorizeAccount(scope, 'main')
+    if (auth?.route !== 'oauth')
+      throw new Error('Native OAuth was not admitted')
+    const attempt = context(auth.provenance)
+    native.quotaFromHeaders?.(
+      new Headers({
+        'anthropic-ratelimit-unified-5h-utilization': '1',
+        'anthropic-ratelimit-unified-7d-utilization': '0.5',
+      }),
+      { ...attempt, status: 200 },
+    )
+    await native.onAttemptEnd?.(attempt, { status: 200, outputStarted: true })
+    expect((await native.authorizeAccount(scope, 'paid'))?.route).toBe('api')
+    await native.close()
+    await fixture.runtime.close()
+
+    const restarted = createNativeAccountRuntime({
+      paths: fixture.paths,
+      host: 'opencode',
+      vault: { env: fixture.env },
+    })
+    cleanups.push(() => restarted.close())
+    expect(restarted.quotaObservations.get('main')).toBeUndefined()
+    const main = (await restarted.read()).accounts.find(
+      ({ id }) => id === 'main',
+    )
+    expect(main?.quota?.five_hour?.remainingPercent).toBe(0)
+    const afterRestart = source(restarted, fixture.paths)
+    expect(await afterRestart.authorizeAccount(scope, 'paid')).toBeUndefined()
+
+    setSystemTime(new Date(now + 1000))
+    await restarted.fetchQuota(
+      'main',
+      Object.assign(
+        async () =>
+          Response.json({
+            five_hour: { utilization: 100 },
+            seven_day: { utilization: 50 },
+          }),
+        { preconnect: fetch.preconnect },
+      ),
+    )
+    expect((await afterRestart.authorizeAccount(scope, 'paid'))?.route).toBe(
+      'api',
+    )
   })
 
   test('local serving uses positive native proof and never the poisoned legacy credentials', async () => {
