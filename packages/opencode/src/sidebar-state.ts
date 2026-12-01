@@ -485,6 +485,7 @@ const SIDEBAR_LOCK_RETRY_MIN_MS = 5
 const SIDEBAR_LOCK_RETRY_MAX_MS = 15
 
 interface SidebarStateWriteTestHooks {
+  onEnqueue?: (routingAuthoritative: boolean) => void
   afterMergeRead?: (stateFile: string) => void | Promise<void>
   beforeRename?: (stateFile: string, tempFile: string) => void | Promise<void>
   afterRename?: (stateFile: string) => void | Promise<void>
@@ -817,6 +818,9 @@ export async function setSidebarState(
       options.onError?.()
     })
 
+  sidebarStateWriteHooksFor(stateFile)?.onEnqueue?.(
+    options.routingAuthoritative !== false,
+  )
   return writeChain
 }
 

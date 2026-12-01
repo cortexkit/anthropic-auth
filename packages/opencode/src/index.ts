@@ -4504,6 +4504,7 @@ const anthropicAuthPlugin = async (
     activeId: 'main',
     route: 'main',
   }
+  let authoritativeSidebarRoutingGeneration = 0
   const sidebarStateFile = getSidebarStateFile()
   const sidebarRouteWrites = new Set<Promise<void>>()
   let sidebarRequestSequence = 0
@@ -4712,11 +4713,13 @@ const anthropicAuthPlugin = async (
       if (options.isCurrent && !options.isCurrent()) return Promise.resolve()
       const state = buildSidebarState(displayStorage, options)
       if (routingAuthoritative) {
+        authoritativeSidebarRoutingGeneration++
         lastSidebarRouting = {
           activeId: options.activeId,
           route: options.route,
         }
       }
+      const routingGeneration = authoritativeSidebarRoutingGeneration
       return setSidebarState(state, sidebarStateFile, {
         routingAuthoritative,
         onError: routingAuthoritative ? warnSidebarWriteFailure : undefined,
@@ -4748,7 +4751,10 @@ const anthropicAuthPlugin = async (
         onRoutingResolved: routingAuthoritative
           ? undefined
           : (routing) => {
-              lastSidebarRouting = routing
+              // An older quota write can finish after a request has queued a
+              // new route. Keep that request's route as the in-memory fallback.
+              if (routingGeneration === authoritativeSidebarRoutingGeneration)
+                lastSidebarRouting = routing
             },
       })
     }
