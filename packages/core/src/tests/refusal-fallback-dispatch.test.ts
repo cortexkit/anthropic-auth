@@ -525,6 +525,62 @@ test.each([
   },
 )
 
+// A send rejected by a local check before its transport started sent nothing.
+test.each([true, false])(
+  'a refusal retry rejected with wasSent %p records a failed row only if it was sent',
+  async (wasSent) => {
+    const { options, replies, reports } = await setup()
+    const rejection = new Error('rejected before a response')
+    replies.push(() => {
+      throw rejection
+    })
+    options.wasSent = (error) => {
+      expect(error).toBe(rejection)
+      return wasSent
+    }
+    await dispatchRefusalFallback(origin(), options).text()
+    // Reports are delivered on timers in order; the retry's would come first.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(
+      reports.flatMap(([report, attempt]) =>
+        attempt.refusalRetry ? [report] : [],
+      ),
+    ).toEqual(wasSent ? [expect.objectContaining({ outcome: 'failed' })] : [])
+  },
+)
+
+test.each([true, false])(
+  'a source resend rejected with wasSent %p reports a failure only if it was sent',
+  async (wasSent) => {
+    const { options, sends, replies } = await setup()
+    const rejection = new Error('rejected before a response')
+    replies.push(() => {
+      throw rejection
+    })
+    const failures: string[] = []
+    const original = rejected('target rejected')
+    const resent = await resendRefusalFallbackSource(
+      original,
+      JSON.stringify(input),
+      {
+        ...options,
+        wasSent: (error) => {
+          expect(error).toBe(rejection)
+          return wasSent
+        },
+        onResendFailure(model) {
+          failures.push(model)
+        },
+      },
+      () => true,
+      () => {},
+      () => true,
+    )
+    expect(resent).toBe(original)
+    expect(sends).toHaveLength(1)
+    expect(failures).toEqual(wasSent ? [fable] : [])
+  },
+)
 test('wrong-model credit error moves to the next target under fresh authority', async () => {
   const { options, sends, admissions, replies, reports } = await setup()
   options.hostRequestId = 'host-request'

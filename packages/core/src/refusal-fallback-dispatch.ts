@@ -106,6 +106,12 @@ export type RefusalFallbackDispatchOptions = {
     bodyText: string
     signal: AbortSignal
   }) => Promise<Response>
+  /**
+   * Whether a rejected `send` had started its physical send. A send rejected
+   * by a local check before that point sent nothing, so it records no failed
+   * billing row. Without this, every rejection counts as a failed send.
+   */
+  wasSent?: (error: unknown) => boolean
   /** Report context of the original request. Core sets the sent model and identity. */
   billing: Omit<
     AnthropicBillingRequest,
@@ -391,8 +397,9 @@ export function dispatchRefusalFallback(
           bodyText: retryBody,
           signal,
         })
-      } catch {
-        reportAnthropicBillingFailure(billing)
+      } catch (error) {
+        if (options.wasSent?.(error) ?? true)
+          reportAnthropicBillingFailure(billing)
         return { kind: 'none', reason: 'send-failed' }
       }
       let guarded: Response
@@ -472,7 +479,12 @@ export function dispatchRefusalFallback(
 
 export type RefusalFallbackResendOptions = Pick<
   RefusalFallbackDispatchOptions,
-  'sourceModel' | 'authorize' | 'send' | 'signal' | 'maxPendingBytes'
+  | 'sourceModel'
+  | 'authorize'
+  | 'send'
+  | 'wasSent'
+  | 'signal'
+  | 'maxPendingBytes'
 > & {
   origin: RefusalFallbackBinding & { headers: Headers }
   billing?: Pick<AnthropicBillingRequest, 'chargeBasis' | 'cacheChain'>
@@ -482,6 +494,7 @@ export type RefusalFallbackResendOptions = Pick<
     model: string,
     cacheChain: CacheChain | undefined,
   ) => Response
+  /** The resend failed before any response, and `wasSent` doesn't rule out a send. */
   onResendFailure?: (model: string, cacheChain: CacheChain | undefined) => void
 }
 
@@ -549,8 +562,9 @@ export async function resendRefusalFallbackSource(
   let resent: Response
   try {
     resent = await options.send({ url, headers, ...prepared, signal })
-  } catch {
-    options.onResendFailure?.(model, cacheChain)
+  } catch (error) {
+    if (options.wasSent?.(error) ?? true)
+      options.onResendFailure?.(model, cacheChain)
     return response
   }
   void response.body?.cancel().catch(() => {})

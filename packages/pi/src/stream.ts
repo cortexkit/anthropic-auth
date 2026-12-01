@@ -441,7 +441,7 @@ const stickyQuotaRetries = new StickyQuotaRetryCounter()
 const MAX_PI_REMOVED_LOGIN_SESSIONS = 4_096
 const piRemovedLogins = new Map<
   string,
-  { turnId: string; logins: Set<string> }
+  { turnId: string; order: number; logins: Set<string> }
 >()
 
 const piQuotaRetryKey = (storagePath: string, sessionId: string) =>
@@ -478,19 +478,44 @@ function piRoutingChoiceWasRemoved(
 const piHasRoutingAccessor = () =>
   typeof Reflect.get(globalThis, Symbol.for('cortexkit.routing')) === 'function'
 
-// Turn ids are the timestamps of the turns' last user messages. Overlapping
-// turns of one session share its single removal entry, so an older turn's
-// late write or clear must not discard a newer turn's removals.
-function piTurnIsOlder(turnId: string, than: string) {
-  const turn = Number(turnId)
-  const other = Number(than)
-  return Number.isFinite(turn) && Number.isFinite(other) && turn < other
+// Overlapping turns of one session share its single removal entry, so an
+// older turn's late write or clear must not discard a newer turn's removals.
+// Turns are ordered by when this session first sees them, never by parsing
+// their ids: an id is a user message's timestamp, or the session id when the
+// context has none.
+const MAX_PI_SEEN_TURNS = 64
+const piSeenTurns = new Map<string, Map<string, number>>()
+let piTurnSequence = 0
+
+function piTurnOrder(key: string, turnId: string) {
+  let turns = piSeenTurns.get(key)
+  if (!turns) {
+    if (piSeenTurns.size >= MAX_PI_REMOVED_LOGIN_SESSIONS) {
+      const oldest = piSeenTurns.keys().next().value
+      if (oldest !== undefined) piSeenTurns.delete(oldest)
+    }
+    turns = new Map()
+    piSeenTurns.set(key, turns)
+  }
+  let order = turns.get(turnId)
+  if (order === undefined) {
+    if (turns.size >= MAX_PI_SEEN_TURNS) {
+      const oldest = turns.keys().next().value
+      if (oldest !== undefined) turns.delete(oldest)
+    }
+    order = ++piTurnSequence
+    turns.set(turnId, order)
+  }
+  return order
 }
 
 /** Drop the session's removals unless they belong to a turn newer than this one. */
 function clearPiRemovedLoginsBefore(key: string, turnId: string) {
+  // Every routed request passes here before it sends, so this is where its
+  // turn is first seen.
+  const order = piTurnOrder(key, turnId)
   const entry = piRemovedLogins.get(key)
-  if (entry && entry.turnId !== turnId && !piTurnIsOlder(turnId, entry.turnId))
+  if (entry && entry.turnId !== turnId && order >= entry.order)
     piRemovedLogins.delete(key)
 }
 
@@ -500,15 +525,16 @@ function removePiRoutingLogin(
   account: NativeAccountView | undefined,
 ) {
   if (!account?.accountIdentity) return
+  const order = piTurnOrder(key, turnId)
   let entry = piRemovedLogins.get(key)
-  if (entry && piTurnIsOlder(turnId, entry.turnId)) return
+  if (entry && order < entry.order) return
   if (entry?.turnId !== turnId) {
     piRemovedLogins.delete(key)
     if (piRemovedLogins.size >= MAX_PI_REMOVED_LOGIN_SESSIONS) {
       const oldest = piRemovedLogins.keys().next().value
       if (oldest !== undefined) piRemovedLogins.delete(oldest)
     }
-    entry = { turnId, logins: new Set() }
+    entry = { turnId, order, logins: new Set() }
     piRemovedLogins.set(key, entry)
   }
   entry.logins.add(piRoutingLoginKey(account))
@@ -684,6 +710,7 @@ export async function clearPiStickyRoutingSession(
   sessionCacheActivity.forget(sessionId)
   clearPiStickyQuotaRetries(storagePath, sessionId)
   piRemovedLogins.delete(piQuotaRetryKey(storagePath, sessionId))
+  piSeenTurns.delete(piQuotaRetryKey(storagePath, sessionId))
   await (await getPiStickyRouter(storagePath)).clear(sessionId)
 }
 
@@ -1321,6 +1348,9 @@ async function sendAnthropicRequest(
       }
     })
   } finally {
+    // An accepted routing hold belongs to this one host attempt, replans
+    // included. It is spent when the attempt ends, so no later send can use it.
+    if (options.routingHoldAdmission) options.routingHoldAdmission.used = true
     if (!inherited) piCacheKeep.finishTurn(turn)
   }
 }
@@ -1835,33 +1865,25 @@ async function sendAnthropicRequestAttempt(
     )
   }
   const heldAdmission = options.routingHoldAdmission
-  // The one attempt authorized under the accepted routing hold. Only one
-  // authorization may claim the hold, so it never admits two sends at once;
-  // any other authorization in this request is ordinary.
-  let heldAttempt: PiNativeAttempt | undefined
-  let heldClaimed = false
+  // An accepted routing hold admits every physical send of this host attempt:
+  // the first send, the transport's own resend (the relay's retry or direct
+  // fallback, or the uncompressed resend of a rejected gzip body), a 401
+  // credential rotation and the requested-model resend after a fallback
+  // target's 400. The sends run one after another, and the hold is spent
+  // when the attempt ends.
+  const underHeldAdmission = () => !!heldAdmission && !heldAdmission.used
   const takeAttempt = async () => {
     let attempt = nextAttempt
     nextAttempt = undefined
-    if (!attempt) {
-      const resumeRoutingHold =
-        !!heldAdmission && !heldAdmission.used && !heldClaimed
-      if (resumeRoutingHold) heldClaimed = true
-      try {
-        attempt = await native.authorize(
-          routeId,
-          init.signal ?? undefined,
-          targetPlan ? physicalModel : requestedModel,
-          'serve',
-          options.routingChoice,
-          resumeRoutingHold,
-        )
-      } catch (error) {
-        if (resumeRoutingHold) heldClaimed = false
-        throw error
-      }
-      if (resumeRoutingHold) heldAttempt = attempt
-    }
+    if (!attempt)
+      attempt = await native.authorize(
+        routeId,
+        init.signal ?? undefined,
+        targetPlan ? physicalModel : requestedModel,
+        'serve',
+        options.routingChoice,
+        underHeldAdmission(),
+      )
     await options.prime?.checkAccount(attempt)
     checkRemovedLogin(attempt)
     if (attempt.accountIdentity !== verifiedUuid)
@@ -1886,25 +1908,6 @@ async function sendAnthropicRequestAttempt(
       forkCredential = credential
     }
     return attempt
-  }
-  const useHeldAdmission = (attempt: PiNativeAttempt) => {
-    // Preparatory authorization (such as building a message thread) is not
-    // a send. Spend the hold only at the send that goes to Anthropic: a direct
-    // send when it is dispatched, a relayed one when Anthropic's status comes
-    // back through the relay.
-    if (heldAdmission && attempt === heldAttempt) heldAdmission.used = true
-  }
-  // A relay attempt that ended before Anthropic answered leaves the hold
-  // unspent. Its attempt goes to the next send (the relay's own retry or the
-  // direct fallback), so the hold is still authorized only once.
-  const returnHeldAttempt = (attempt: PiNativeAttempt) => {
-    if (
-      heldAdmission &&
-      !heldAdmission.used &&
-      attempt === heldAttempt &&
-      !nextAttempt
-    )
-      nextAttempt = attempt
   }
   let relayConfig = options.apiAccount
     ? null
@@ -2249,16 +2252,29 @@ async function sendAnthropicRequestAttempt(
         }
         // This is the same routed step. Reuse its account choice, but check
         // the retry model's protections separately on the final account view.
-        const routingChoice = refusalRetry ? options.routingChoice : undefined
-        const attempt = routingChoice
+        // The requested-model resend after a target's 400 is still a send of
+        // the host attempt, so an accepted routing hold admits it.
+        const heldResend = !refusalRetry && underHeldAdmission()
+        const routingChoice =
+          refusalRetry || heldResend ? options.routingChoice : undefined
+        const attempt = heldResend
           ? await native.authorize(
               routeId,
               signal,
               model,
               'serve',
               routingChoice,
+              true,
             )
-          : await native.authorize(routeId, signal, model, 'serve')
+          : routingChoice
+            ? await native.authorize(
+                routeId,
+                signal,
+                model,
+                'serve',
+                routingChoice,
+              )
+            : await native.authorize(routeId, signal, model, 'serve')
         const currentRelay =
           refusalRetry && !gateway
             ? await servingRuntime.getRelayConfig()
@@ -2301,13 +2317,28 @@ async function sendAnthropicRequestAttempt(
         return { kind: 'denied' }
       }
     }
-    const send: RefusalFallbackDispatchOptions['send'] = async ({
-      url,
-      headers,
-      body,
-      bodyText,
-      signal,
-    }) => {
+    // A local check can still veto an extra send before it reaches its
+    // transport, and a veto sent nothing. Only a failure after the relay post
+    // or direct fetch started counts as a failed physical send.
+    const send: RefusalFallbackDispatchOptions['send'] = async (request) => {
+      const physical = { started: false }
+      try {
+        return await sendOnce(request, physical)
+      } catch (error) {
+        if (physical.started) markPiSendFailure(error)
+        throw error
+      }
+    }
+    const sendOnce = async (
+      {
+        url,
+        headers,
+        body,
+        bodyText,
+        signal,
+      }: Parameters<RefusalFallbackDispatchOptions['send']>[0],
+      physical: { started: boolean },
+    ) => {
       const currentGateway = servingRuntime.getClaudeGateway?.()
       requirePiOAuthOrigin(url, currentGateway)
       signal.throwIfAborted()
@@ -2336,6 +2367,7 @@ async function sendAnthropicRequestAttempt(
               throw new Error('Source resend is stale')
             checkRemovedLogin(relayedCandidate)
             assertHostAuthorityStable()
+            physical.started = true
             return {
               headers: relayHeaders,
               onUpstreamStatus: (status) => {
@@ -2380,6 +2412,7 @@ async function sendAnthropicRequestAttempt(
       async function sendDirect() {
         if (candidate) checkRemovedLogin(candidate)
         direct = true
+        physical.started = true
         const response = await fetchResponse(url, {
           method: 'POST',
           body,
@@ -2466,6 +2499,7 @@ async function sendAnthropicRequestAttempt(
       signal: init.signal ?? undefined,
       authorize: extra.authorize,
       send: extra.send,
+      wasSent: isPiSendFailure,
       onRetryCommitted: ({ model }) => options.onServingModel?.(model),
       observePhysicalResponse: (guarded, physical) => {
         if (!physical.refusalRetry) {
@@ -2579,14 +2613,8 @@ async function sendAnthropicRequestAttempt(
     }
     const physicalFetch = async (destination: URL, request: RequestInit) => {
       const requestHeaders = new Headers(request.headers)
-      // The gzip transport can retry with an uncompressed body. That is a
-      // second physical send and needs ordinary authorization after a hold.
-      if (heldAdmission?.used && attempt && attempt === heldAttempt) {
-        attempt = await takeAttempt()
-        secret = piAttemptAccessToken(attempt)
-        requestHeaders.set('authorization', `Bearer ${secret}`)
-        request = { ...request, headers: requestHeaders }
-      }
+      // A rejected gzip body is resent uncompressed on this same attempt, so
+      // that resend stays admitted under an accepted routing hold.
       const sentBody = wireBodyText
       const lifecycle = attempt && lifecycleFor(attempt)
       const billing = await billingInput(
@@ -2628,7 +2656,6 @@ async function sendAnthropicRequestAttempt(
         deadline && request.signal
           ? AbortSignal.any([request.signal, deadline])
           : deadline
-      if (attempt) useHeldAdmission(attempt)
       try {
         raw = await fetchResponse(
           destination,
@@ -2703,6 +2730,7 @@ async function sendAnthropicRequestAttempt(
                   init.signal ?? undefined,
                   targetPlan ? physicalModel : requestedModel,
                   options.routingChoice,
+                  underHeldAdmission(),
                 )
                 .catch(() => undefined)
             : undefined
@@ -2823,14 +2851,6 @@ async function sendAnthropicRequestAttempt(
   // scrubbed by directFetch.
   const sendRelayAttempt = async () => {
     let upstream: { attempt: PiNativeAttempt; status: number } | undefined
-    // The relay sends one physical attempt at a time. When it asks for another
-    // attempt or falls back to direct, the previous one has ended; if no
-    // Anthropic status came back for it, the hold it carried is unspent.
-    let unprovenAttempt: PiNativeAttempt | undefined
-    const endUnprovenAttempt = () => {
-      if (unprovenAttempt) returnHeldAttempt(unprovenAttempt)
-      unprovenAttempt = undefined
-    }
     let accepted: Promise<void> | undefined
     let clientRelay:
       | {
@@ -2856,7 +2876,6 @@ async function sendAnthropicRequestAttempt(
       body: wireBodyText,
       fallback: () => {
         directStarted = true
-        endUnprovenAttempt()
         return directFetch()
       },
       affinity: relayAffinity,
@@ -2875,7 +2894,6 @@ async function sendAnthropicRequestAttempt(
         dumpHandle = handle
       },
       authorizeAttempt: async () => {
-        endUnprovenAttempt()
         authorizing = true
         const attempt = await takeAttempt()
         await options.prime?.beforeSend()
@@ -2923,7 +2941,6 @@ async function sendAnthropicRequestAttempt(
         markRoundSent(attempt)
         if (roundRequest)
           roundEngine.reportRoundSend(roundRequest, options.hostRequestId)
-        unprovenAttempt = attempt
         relaySent = true
         authorizing = false
         return {
@@ -2936,15 +2953,6 @@ async function sendAnthropicRequestAttempt(
           }),
           errorSecrets: [access],
           onUpstreamStatus: (status) => {
-            // Anthropic's status is the proof that this attempt reached it, so
-            // the hold is spent here. A relay connection can also break after
-            // Anthropic received the request but before any status came back;
-            // the hold then stays unspent and the direct fallback sends under
-            // it once more. The relay's direct fallback already accepts that
-            // ambiguity (it runs at most once), and spending the hold earlier
-            // would refuse every fallback whose relay attempt failed locally.
-            if (unprovenAttempt === attempt) unprovenAttempt = undefined
-            useHeldAdmission(attempt)
             upstream = { attempt, status }
             if (!clientSource && trackOrdinary && status >= 200 && status < 300)
               accepted = trackAcceptedRequest(attempt, sentBody)
@@ -2995,6 +3003,7 @@ async function sendAnthropicRequestAttempt(
         init.signal ?? undefined,
         targetPlan ? physicalModel : requestedModel,
         options.routingChoice,
+        underHeldAdmission(),
       )
       .catch(() => undefined)
     if (rotated) {
@@ -3048,6 +3057,7 @@ async function sendAnthropicRequestAttempt(
       isCurrentPrimary: () => currentPrimary(payer),
       authorize: extra.authorize,
       send: extra.send,
+      wasSent: isPiSendFailure,
       onResendFailure: (_model, chain) => {
         if (sourceBilling)
           reportAnthropicBillingFailure({ ...sourceBilling, cacheChain: chain })
@@ -4372,13 +4382,20 @@ async function executeWithFallback(options: {
           },
         )
       }
-      if (advisedAccountId && advice?.hold)
+      if (advisedAccountId && advice?.hold) {
+        // The reserved send after this hold fails like any held send, so it
+        // is recorded the same way as after a continue hold.
+        const heldRoute = route
+        const held = accountView(heldRoute.id)
+        routingState.recordHeldFailure = (response) =>
+          recordReplacementFailure(heldRoute, held, response)
         return holdResponse(
           Math.ceil(advice.hold.retry_after_ms / 1000),
           undefined,
           true,
           advice,
         )
+      }
       const proactiveQuotaDecision =
         !advisedAccountId &&
         stickyQuotaAdmissionIsFresh(

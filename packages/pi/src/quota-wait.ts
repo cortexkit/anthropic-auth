@@ -113,8 +113,12 @@ export async function withPiQuotaWait(input: {
     return response
   const options = input.wait ?? {}
   const now = options.now?.() ?? Date.now()
+  // A routing hold waits exactly the duration it granted. Deriving it again
+  // from the hold's reset time would read the clock twice and drop the
+  // milliseconds that passed between the two reads.
+  const routingHoldMs = hold?.refusedLoginChoice?.hold?.retry_after_ms
   const waitMs = hold?.refusedLoginChoice
-    ? Math.max(0, hold.resetAt - now)
+    ? Math.max(0, routingHoldMs ?? hold.resetAt - now)
     : (resetWaitDelayMs(original) ?? clampHostRetryMs(delay))
   void response.body?.cancel().catch(() => {})
   input.signal?.throwIfAborted()

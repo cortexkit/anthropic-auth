@@ -88,6 +88,7 @@ describe('Pi client refusal fallback', () => {
     'client',
     'client payload replacement',
     'client send error',
+    'client send vetoed',
     'off',
     'target exhausted',
     'relay denied',
@@ -139,12 +140,14 @@ describe('Pi client refusal fallback', () => {
         })
       const reports: Record<string, unknown>[] = []
       const billed = Promise.withResolvers<void>()
-      if (scenario === 'client send error')
+      const vetoed = scenario === 'client send vetoed'
+      if (scenario === 'client send error' || vetoed)
         globals[routingKey] = () => ({
           report: (row: Record<string, unknown>) => {
             if (row.kind !== 'billing') return
             reports.push(row)
-            if (reports.length === 2) billed.resolve()
+            if (vetoed ? row.model === source.id : reports.length === 2)
+              billed.resolve()
           },
         })
       const source = { ...anthropicModel, id: 'claude-fable-5-2' }
@@ -223,6 +226,33 @@ describe('Pi client refusal fallback', () => {
         },
       )
       const authSpy = spyOn(native, 'authorize')
+      // After the retry target is authorized, the host authority changes, so
+      // Pi's own check in the retry's send vetoes it before the transport.
+      // Core's checks share this export, so only a check called from Pi's
+      // stream code throws.
+      const assertAuthority = core.assertHostAuthorityStable
+      const calledFromPiStream = () =>
+        new Error().stack
+          ?.split('\n')
+          .slice(1)
+          .find(
+            (line) => !/stream\.test\.ts|assertHostAuthorityStable/.test(line),
+          )
+          ?.includes('/pi/src/stream.ts') ?? false
+      let authorityChanged = false
+      const authoritySpy = vetoed
+        ? spyOn(core, 'assertHostAuthorityStable').mockImplementation(() => {
+            if (
+              !authorityChanged &&
+              authSpy.mock.calls.some((call) => call[2] === target) &&
+              calledFromPiStream()
+            ) {
+              authorityChanged = true
+              throw new Error('Host authority changed')
+            }
+            assertAuthority()
+          })
+        : undefined
       const rates = { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 }
       const token = 'pi-unique-refusal-credit-sentinel'
       const sent: {
@@ -363,7 +393,7 @@ describe('Pi client refusal fallback', () => {
         if (scenario === 'mandatory relay enabled during account read')
           expect(relayBecameMandatory).toBe(true)
         expect(sent.map(({ body }) => body.model)).toEqual(
-          retries ? [source.id, target] : [source.id],
+          retries && !vetoed ? [source.id, target] : [source.id],
         )
         if (relayed)
           expect(sent.map(({ url }) => url.split('?')[0])).toEqual(
@@ -405,6 +435,20 @@ describe('Pi client refusal fallback', () => {
         if (!retries) {
           expect(result.stopReason).toBe('error')
           expect(result.errorMessage).toContain('stop_reason: refusal')
+          return
+        }
+        if (vetoed) {
+          expect(authorityChanged).toBe(true)
+          expect(result.stopReason).toBe('error')
+          expect(result.errorMessage).toContain('stop_reason: refusal')
+          await billed.promise
+          // A failed row for the retry would be queued before the result
+          // settled, and report timers run in order, so this one runs after it.
+          await new Promise((resolve) => setTimeout(resolve, 0))
+          // Only the refused source was sent; the vetoed retry has no row.
+          expect(reports).toEqual([
+            expect.objectContaining({ model: source.id }),
+          ])
           return
         }
         expect(sent[1]?.body.fallback_credit_token).toBe(token)
@@ -451,6 +495,7 @@ describe('Pi client refusal fallback', () => {
         )
       } finally {
         authSpy.mockRestore()
+        authoritySpy?.mockRestore()
         readSpy.mockRestore()
         relaySpy?.mockRestore()
         endPiPrimaryTurn(storagePath, sessionId, true)
@@ -666,6 +711,139 @@ test.each(['API key', 'source authorization failure'] as const)(
     }
   },
 )
+
+test('Pi admits the requested-model resend after a fallback target 400 under an accepted routing hold', async () => {
+  tempDir = await mkdtemp(join(tmpdir(), 'pi-round-held-400-'))
+  const storagePath = join(tempDir, 'accounts.json')
+  process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
+  await saveNativePiFixture({ version: 1, accounts: [] }, storagePath)
+  const native = getPiNativeRuntime(storagePath)
+  const runtime = await native.service()
+  await runtime.updateSettings((settings) => ({
+    ...settings,
+    quota: { enabled: false },
+    cacheKeep: { enabled: false },
+  }))
+  const read = runtime.read.bind(runtime)
+  const readSpy = spyOn(runtime, 'read').mockImplementation(
+    async (...args) => ({
+      ...(await read(...args)),
+      refusalFallbackMode: 'client',
+    }),
+  )
+  const sessionId = 'pi-round-held-target-400'
+  const source = serverFallbackSource
+  const target = 'claude-opus-4-8'
+  // Once held, the fallback target answers 400 and the source model serves.
+  let held = false
+  const models: string[] = []
+  const fetchImpl = Object.assign(
+    async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const text =
+        init?.body instanceof Uint8Array
+          ? gunzipSync(init.body).toString()
+          : String(init?.body)
+      const { model } = JSON.parse(text)
+      models.push(model)
+      if (held && model === target)
+        return Response.json(
+          {
+            type: 'error',
+            error: {
+              type: 'invalid_request_error',
+              message: 'Fixture target rejected',
+            },
+          },
+          { status: 400, headers: { 'request-id': 'req_fixture_target_400' } },
+        )
+      return sseFixture([
+        {
+          type: 'message_start',
+          message: { model, usage: { input_tokens: 20 } },
+        },
+        {
+          type: 'message_delta',
+          delta:
+            held || model === target
+              ? { stop_reason: 'end_turn' }
+              : {
+                  stop_reason: 'refusal',
+                  stop_details: {
+                    type: 'refusal',
+                    category: 'cyber',
+                    fallback_credit_token: 'test-credit',
+                  },
+                },
+        },
+        { type: 'message_stop' },
+      ])
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  globalThis.fetch = fetchImpl
+  const authorizeSpy = spyOn(native, 'authorize')
+  const refusals = Reflect.get(native, 'confirmedRefusals') as {
+    blocker: (...args: unknown[]) => unknown
+  }
+  const blocker = spyOn(refusals, 'blocker')
+  const cleanCacheKeep = isolatePiCacheKeep(tempDir)
+  try {
+    beginPiPrimaryTurn(storagePath, sessionId)
+    expect(
+      (
+        await streamCortexKitAnthropic(
+          source,
+          anthropicContext,
+          { sessionId },
+          undefined,
+          undefined,
+          'agent-loop',
+        ).result()
+      ).stopReason,
+    ).toBe('stop')
+    expect(piRefusalRoundStatus(sessionId)).toContain(target)
+    endPiPrimaryTurn(storagePath, sessionId)
+    // A confirmed limit now blocks every ordinary authorization of the login.
+    blocker.mockReturnValue({ resetAt: Date.now() + 3_600_000 })
+    held = true
+    beginPiPrimaryTurn(storagePath, sessionId)
+    const response = await __sendPiAnthropicRequestForTest(
+      {
+        model: source,
+        context: anthropicContext,
+        storagePath,
+        requestOrigin: 'agent-loop',
+        streamOptions: { sessionId },
+        routingChoice: {
+          account_id: fixtureAccountIdentity('main'),
+          credential_id: 'local',
+          hold: { retry_after_ms: 1000 },
+        },
+        routingHoldAdmission: { used: false },
+      },
+      { native, fetch: fetchImpl },
+    )
+    expect(response.status).toBe(200)
+    await response.text()
+    expect(models.slice(-2)).toEqual([target, source.id])
+    expect(
+      authorizeSpy.mock.calls.filter(
+        (call) => call[2] === source.id && call[5] === true,
+      ),
+    ).toHaveLength(1)
+  } finally {
+    try {
+      blocker.mockRestore()
+      authorizeSpy.mockRestore()
+      readSpy.mockRestore()
+      endPiPrimaryTurn(storagePath, sessionId, true)
+      forgetPiMessageThread(sessionId)
+      sessionCacheActivity.forget(sessionId)
+    } finally {
+      await cleanCacheKeep()
+    }
+  }
+})
 
 test('Pi restores the kept prefix on a gateway-to-direct round return', async () => {
   tempDir = await mkdtemp(join(tmpdir(), 'pi-round-gateway-'))
@@ -1915,6 +2093,10 @@ describe('Pi shared routing relay', () => {
 
   test('Pi honours a capped routing hold without asking again after its wait', async () => {
     const f = await fixture('floor')
+    // Every clock read advances 1 ms, so a wait derived from two reads would
+    // come out short of the granted hold.
+    let clock = Date.now()
+    const ticking = spyOn(Date, 'now').mockImplementation(() => ++clock)
     let asks = 0
     let delay = 0
     globals[routingKey] = () => ({
@@ -1936,7 +2118,8 @@ describe('Pi shared routing relay', () => {
       }) as unknown as typeof setTimeout,
       clearTimeout: (() => {}) as unknown as typeof clearTimeout,
     })
-    expect((await stream.result()).stopReason).toBe('stop')
+    const result = await stream.result().finally(() => ticking.mockRestore())
+    expect(result.stopReason).toBe('stop')
     expect(delay).toBe(900_000)
     expect(asks).toBe(1)
     expect(f.sends).toEqual(['Bearer sk-ant-oat01-fallback-access'])

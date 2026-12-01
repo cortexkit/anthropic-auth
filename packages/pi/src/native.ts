@@ -591,13 +591,19 @@ export class PiNativeRuntime {
     signal?: AbortSignal,
     modelId?: string,
     routingChoice?: RoutingChoice,
+    resumeRoutingHold = false,
   ): Promise<PiNativeAttempt | undefined> {
+    // A rotated credential for a send under an accepted routing hold is still
+    // that send's login, so it is admitted under the hold like authorize().
+    const heldChoice =
+      resumeRoutingHold && routingChoice?.hold ? routingChoice : undefined
     const runtime = await this.service()
     const policy = requestPolicy(
       routeId,
       modelId,
       routingChoice,
       this.confirmedRefusals,
+      heldChoice,
     )
     if (served.source === 'vault') {
       const current = await runtime.read()
@@ -630,13 +636,18 @@ export class PiNativeRuntime {
         !admitted ||
         after.mode !== 'claustrum' ||
         admitted.accountIdentity !== decision.receipt.assertedAccountIdentity ||
-        this.confirmedRefusals.blocker(
-          decision.receipt.credentialId,
-          modelId,
-          admitted.credentialId === decision.receipt.credentialId
-            ? admitted.quota
-            : undefined,
-        ) ||
+        (heldChoice
+          ? !routingChoiceMatches(heldChoice, {
+              accountIdentity: decision.receipt.assertedAccountIdentity,
+              credentialId: decision.receipt.credentialId,
+            })
+          : this.confirmedRefusals.blocker(
+              decision.receipt.credentialId,
+              modelId,
+              admitted.credentialId === decision.receipt.credentialId
+                ? admitted.quota
+                : undefined,
+            )) ||
         policy(admitted, after).status === 'blocked'
       )
         return undefined
@@ -655,6 +666,7 @@ export class PiNativeRuntime {
     if (
       admission.status !== 'usable' ||
       admission.binding.identity !== served.accountIdentity ||
+      (heldChoice && admission.binding.identity !== heldChoice.account_id) ||
       admission.access === served.admission.access
     )
       return undefined

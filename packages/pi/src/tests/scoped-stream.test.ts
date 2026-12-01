@@ -2135,6 +2135,8 @@ async function stickyContinueFixture({
   spare = false,
   supersedeQuotaPoll = false,
   relay = false,
+  relayStatus,
+  largeBody = false,
   expiredWeeklyPoll = false,
 }: {
   alternative?: boolean
@@ -2149,11 +2151,16 @@ async function stickyContinueFixture({
   local?: boolean
   mode?: 'main-first' | 'sticky-balanced'
   fallbackOn?: number[]
-  replies?: readonly (number | 'proved-limit')[]
+  replies?: readonly (number | 'proved-limit' | 'gzip-rejected')[]
   spare?: boolean
   supersedeQuotaPoll?: boolean
   // Relay posts fail before reaching Anthropic, so each send falls back direct.
   relay?: boolean
+  // Relay posts instead return this Anthropic status (with a req_ request id),
+  // and the relay then falls back direct.
+  relayStatus?: number
+  // The user message is large enough for the OAuth body to go gzipped.
+  largeBody?: boolean
   // After the first send, the usage poll reports a used-up weekly window
   // whose reset has already passed.
   expiredWeeklyPoll?: boolean
@@ -2216,6 +2223,7 @@ async function stickyContinueFixture({
     retry.mockRestore()
   })
   const sends: string[] = []
+  const encodings: (string | null)[] = []
   let relayPosts = 0
   let cancelled = 0
   const reset = now + (shortReset ? 120_000 : 3_600_000)
@@ -2247,6 +2255,17 @@ async function stickyContinueFixture({
       const url = new URL(String(input))
       if (url.host === 'relay.invalid') {
         relayPosts++
+        if (relayStatus)
+          return Response.json(
+            {
+              type: 'error',
+              error: { type: 'api_error', message: 'Fixture relay upstream' },
+            },
+            {
+              status: relayStatus,
+              headers: { 'request-id': `req_fixture${relayPosts}` },
+            },
+          )
         throw new TypeError('fetch failed')
       }
       const headers = new Headers(init?.headers)
@@ -2288,7 +2307,11 @@ async function stickyContinueFixture({
           : login
       if (!payer) throw new Error('Missing fixture model credential')
       sends.push(payer)
+      encodings.push(headers.get('content-encoding'))
       const status = replies[sends.length - 1]
+      // A proxy-style 400 without a request id rejects the gzip body.
+      if (status === 'gzip-rejected')
+        return new Response('Bad Request', { status: 400 })
       if (status === 'proved-limit') {
         const window = unnamedScope ? '7d_oi' : scoped ? '7d_fable' : '5h'
         return new Response(
@@ -2336,15 +2359,25 @@ async function stickyContinueFixture({
   const waits: number[] = []
   const run = (
     resume = false,
-    turnId = 0,
+    // null sends a user message without a timestamp, so the turn id falls
+    // back to the session id.
+    turnId: number | null = 0,
     beforeResume?: () => Promise<void>,
   ) => {
     const abort = new AbortController()
+    const content = largeBody ? `Review: ${'x'.repeat(9000)}` : 'Hello'
     return streamCortexKitAnthropic(
       unnamedScope ? { ...model, id: 'claude-fable-5-2' } : model,
       {
         ...context,
-        messages: [{ role: 'user', content: 'Hello', timestamp: turnId }],
+        messages: [
+          turnId === null
+            ? ({
+                role: 'user',
+                content,
+              } as unknown as Context['messages'][number])
+            : { role: 'user', content, timestamp: turnId },
+        ],
       },
       { sessionId, signal: abort.signal },
       undefined,
@@ -2375,6 +2408,7 @@ async function stickyContinueFixture({
     main,
     run,
     sends,
+    encodings,
     relayPosts: () => relayPosts,
     waits,
     reset,
@@ -2599,12 +2633,89 @@ test('Pi keeps an accepted routing hold for the direct fallback when its relay a
   const result = await f.run(true)
   expect(f.waits).toEqual([1250])
   expect(f.relayPosts()).toBe(2)
-  // Only the direct fallback reached Anthropic, under the one held authorization.
+  // Only the direct fallback reached Anthropic.
+  expect(f.sends).toEqual([f.main.credential_id, f.main.credential_id])
+  // The hold belongs to the resumed attempt, so both of its sends (the relay
+  // post and its direct fallback) are authorized under it.
+  expect(
+    f.authorize.mock.calls.filter((call) => call[5] === true),
+  ).toHaveLength(2)
+  expect(result.stopReason).toBe('stop')
+})
+
+test("Pi admits the relay's direct fallback under an accepted routing hold after Anthropic's 5xx through the relay", async () => {
+  const f = await stickyContinueFixture({
+    alternative: false,
+    shortReset: false,
+    pollBlocked: true,
+    relay: true,
+    relayStatus: 503,
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  const hold = { ...f.main, hold: { retry_after_ms: 1250 } }
+  f.routing.script.push(f.main, hold)
+  const result = await f.run(true)
+  expect(f.waits).toEqual([1250])
+  // Each relay post got Anthropic's 503 and fell back direct.
+  expect(f.relayPosts()).toBe(2)
   expect(f.sends).toEqual([f.main.credential_id, f.main.credential_id])
   expect(
     f.authorize.mock.calls.filter((call) => call[5] === true),
-  ).toHaveLength(1)
+  ).toHaveLength(2)
   expect(result.stopReason).toBe('stop')
+})
+
+test('Pi resends a rejected gzip body uncompressed under an accepted routing hold', async () => {
+  const f = await stickyContinueFixture({
+    alternative: false,
+    shortReset: false,
+    pollBlocked: true,
+    largeBody: true,
+    replies: ['proved-limit', 'gzip-rejected'],
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  const hold = { ...f.main, hold: { retry_after_ms: 1250 } }
+  f.routing.script.push(f.main, hold)
+  const result = await f.run(true)
+  expect(f.waits).toEqual([1250])
+  expect(f.sends).toEqual([
+    f.main.credential_id,
+    f.main.credential_id,
+    f.main.credential_id,
+  ])
+  expect(f.encodings).toEqual(['gzip', 'gzip', null])
+  expect(result.stopReason).toBe('stop')
+})
+
+test('Pi rotates a 401 credential under an accepted routing hold despite a confirmed blocker', async () => {
+  const f = await stickyContinueFixture({
+    alternative: false,
+    shortReset: false,
+    pollBlocked: true,
+    rotate: true,
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  const hold = { ...f.main, hold: { retry_after_ms: 1250 } }
+  f.routing.script.push(f.main, hold)
+  const result = await f.run(true)
+  expect(f.waits).toEqual([1250])
+  // The reserved send got a 401 and its rotated credential served.
+  expect(f.sends).toEqual(Array(3).fill(f.main.credential_id))
+  expect(f.retry.mock.calls.map((call) => call[5])).toEqual([true])
+  expect(result.stopReason).toBe('stop')
+})
+
+test('Pi records a removal-class failure of the reserved send after an initial routing hold', async () => {
+  const f = await stickyContinueFixture({ replies: [403] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push({ ...routingMain, hold: { retry_after_ms: 1000 } })
+  expect((await f.run(true)).errorMessage).toContain('HTTP 403')
+  expect(f.waits).toEqual([1000])
+  expect(f.sends).toEqual([routingMain.credential_id])
+  // The host's next try in the same turn no longer offers the failed login.
+  expect((await f.run()).stopReason).toBe('stop')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  expect(f.sends.at(-1)).toBe(routingWork.credential_id)
 })
 
 test('Pi resumes an initial routing hold despite a confirmed blocker on the held login', async () => {
@@ -2826,12 +2937,27 @@ test('Pi sticky-balanced routing removal offers failed logins again on a new tur
 })
 
 test("Pi sticky-balanced routing removal keeps a newer turn's removals when an older turn runs late", async () => {
-  const f = await stickyContinueFixture({ replies: [403, 429] })
+  const f = await stickyContinueFixture({ replies: [0, 403, 429] })
   if (!f.routing) throw new Error('Missing fixture routing')
+  expect((await f.run(false, 0)).stopReason).toBe('stop')
   expect((await f.run(false, 1)).errorMessage).toContain('HTTP 429')
-  expect(f.routing.asks()[1]?.candidates?.accounts).toEqual([routingWork])
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
   // A late request from the earlier turn starts and is served.
   expect((await f.run(false, 0)).stopReason).toBe('stop')
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  expect(f.sends.at(-1)).toBe(routingWork.credential_id)
+})
+
+test("Pi sticky-balanced routing removal orders turns as the session first sees them, even when a turn's id is not a timestamp", async () => {
+  const f = await stickyContinueFixture({ replies: [0, 403, 429] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  // This turn's user message has no timestamp, so its id is the session id.
+  expect((await f.run(false, null)).stopReason).toBe('stop')
+  expect((await f.run(false, 1)).errorMessage).toContain('HTTP 429')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  // A late request from the earlier turn must not clear the newer turn's removals.
+  expect((await f.run(false, null)).stopReason).toBe('stop')
   expect((await f.run(false, 1)).stopReason).toBe('stop')
   expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
   expect(f.sends.at(-1)).toBe(routingWork.credential_id)
