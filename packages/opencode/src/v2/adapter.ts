@@ -290,6 +290,11 @@ export interface NativeAnthropicSendScope extends RequestScope, HookSignal {
   readonly extraSend?: {
     readonly kind: 'refusal' | 'thread' | 'source-resend'
     readonly credentialId: string
+    /**
+     * The host attempt making the extra send. A routing hold that attempt
+     * claimed admits its requested-model resend after a fallback target's 400.
+     */
+    readonly attemptId?: string
   }
 }
 
@@ -1580,6 +1585,10 @@ export function createNativeAnthropicAdapter<Q, P>(
       throw refuse(input)
     }
     const hostRequestId = hostAttempts.get(data)?.id ?? randomUUID()
+    // The request this send belongs to, as the installer named it at send
+    // time. A resend after the host attempt ended (the requested-model resend
+    // after a fallback target's 400) still belongs to it.
+    const sendRequestId = hostAttempts.get(data)?.id
 
     let headers = new Headers(request.headers)
     if (data.route === 'api') applyCustomHeaders(headers)
@@ -2007,6 +2016,10 @@ export function createNativeAnthropicAdapter<Q, P>(
           const dispatch = authorized.dispatch
           const resendFetch = async (url: string, init: RequestInit) => {
             let billingSend: BillingSend | undefined
+            // Set once the fetch is invoked. A check that refuses the resend
+            // before then, such as a host authority change during the awaited
+            // preparation, sent nothing and bills nothing.
+            let posted = false
             try {
               assertHostAuthorityStable()
               const cleanBody = await raceWithSignal(recoverySignal, () =>
@@ -2025,6 +2038,7 @@ export function createNativeAnthropicAdapter<Q, P>(
               notifyFinal(retryHeaders, attempt.attemptId, cleanBody)
               if (roundPlan?.request)
                 rounds?.reportRoundSend(roundPlan.request, hostRequestId)
+              posted = true
               let received = await fetchDuring(url, init, recoverySignal)
               if (recoverySignal.aborted) {
                 void received.body?.cancel().catch(() => {})
@@ -2084,6 +2098,7 @@ export function createNativeAnthropicAdapter<Q, P>(
               return received
             } catch (error) {
               if (
+                posted &&
                 billingSend &&
                 !billingSend.received &&
                 dispatch?.kind !== 'http-relay'
@@ -2347,15 +2362,22 @@ export function createNativeAnthropicAdapter<Q, P>(
       signal: AbortSignal,
     ) {
       if (!data || !send?.oauth) return undefined
-      const extraSend = { kind, credentialId: send.oauth.credentialId }
+      const extraSend = {
+        kind,
+        credentialId: send.oauth.credentialId,
+        attemptId: attempt.attemptId,
+      }
       // The resend belongs to the request that made the refused send, so it
       // answers to that request's removed logins and no other request's.
-      const requestId = hostAttempts.get(data)?.id
+      const requestId = hostAttempts.get(data)?.id ?? sendRequestId
+      const requestField = requestId !== undefined && {
+        hostRequestId: requestId,
+      }
       return runWithRequestSignal(signal, async () => {
         const authorized = await source.authorizeAccount(
           {
             ...input,
-            ...(requestId !== undefined && { hostRequestId: requestId }),
+            ...requestField,
             modelID,
             extraSend,
             signal,
@@ -2372,6 +2394,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           return undefined
         await source.admitRequest?.({
           ...contextOf(attempt, data, signal),
+          ...requestField,
           modelID,
           extraSend,
           provenance: authorized.provenance,
@@ -2557,6 +2580,12 @@ export function createNativeAnthropicAdapter<Q, P>(
             upstream: boolean
           }
         | undefined
+      // Failures of an extra send whose relay post or direct fetch was
+      // invoked. Only these record a failed billing row: a send refused by a
+      // local check first (a proxy setting that forbids the relay, a refused
+      // direct authorization, a stale plan or a host authority change) sent
+      // nothing.
+      const postedSendFailures = new WeakSet<object>()
       const fallback: RefusalFallbackDispatchOptions = {
         hostRequestId,
         sourceModel,
@@ -2649,6 +2678,9 @@ export function createNativeAnthropicAdapter<Q, P>(
             )
           let scope = makeScope(authorization)
           let usedRelay = false
+          // Set once the relay post or the direct fetch is invoked. A local
+          // check that refuses the send before then sent nothing.
+          let posted = false
           let envelope: Record<string, unknown> | undefined
           let status: number | undefined
           try {
@@ -2677,6 +2709,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                   throw new Error(RELAY_PROXY_REFUSAL)
                 usedRelay = true
                 const clientRequestId = headers.get('x-client-request-id')
+                posted = true
                 response = await fetchDuring(
                   relay.url,
                   {
@@ -2735,6 +2768,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             if (!response) {
               usedRelay = false
               upstream = true
+              posted = true
               response = await fetchDuring(
                 url,
                 {
@@ -2763,6 +2797,8 @@ export function createNativeAnthropicAdapter<Q, P>(
             return response
           } catch (error) {
             scope.dispose()
+            if (posted && typeof error === 'object' && error !== null)
+              postedSendFailures.add(error)
             throw error
           } finally {
             // Keep the fallback credit token out of the final-wire callback.
@@ -2809,6 +2845,10 @@ export function createNativeAnthropicAdapter<Q, P>(
             } catch {}
           }
         },
+        wasSent: (error) =>
+          typeof error === 'object' &&
+          error !== null &&
+          postedSendFailures.has(error),
         observePhysicalResponse(response, physicalAttempt) {
           if (!physicalAttempt.refusalRetry) return response
           if (!retry) return response

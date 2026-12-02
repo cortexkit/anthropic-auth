@@ -463,6 +463,7 @@ describe('OC2 shared routing relay', () => {
     quotaFor,
     fallbackOn,
     rounds,
+    fetch: hostFetch,
   }: {
     mode?: 'sticky-balanced' | 'main-first'
     maxSameAccountWait?: 'max'
@@ -473,6 +474,8 @@ describe('OC2 shared routing relay', () => {
     quotaFor?: (id: string, now: number) => core.OAuthQuotaSnapshot | undefined
     fallbackOn?: number[]
     rounds?: core.RefusalFallbackRoundEngine
+    // The transport for sends the adapter makes itself, such as a resend.
+    fetch?: typeof fetch
   } = {}) {
     const now = Math.floor(Date.now() / 1000) * 1000
     setSystemTime(new Date(now))
@@ -545,7 +548,7 @@ describe('OC2 shared routing relay', () => {
     const classify = spyOn(native, 'limitFromResponse')
     const choose = spyOn(native, 'chooseAccount')
     const accountFor = spyOn(relay, 'accountFor')
-    const host = await retryHost(native, { rounds })
+    const host = await retryHost(native, { rounds, fetch: hostFetch })
     const authorize = spyOn(native, 'authorizeAccount')
     const input = { ...scope, modelID }
     const asks: Record<string, unknown>[] = []
@@ -1417,6 +1420,173 @@ describe('OC2 shared routing relay', () => {
     ])
     expect(held.headers.get('authorization')).toBe(
       `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+    )
+  })
+
+  // Starts a client fallback round from the request before its held send is
+  // planned, as a refusal earlier in the turn would have, so the held send
+  // goes to the round's fallback model.
+  const startRoundBeforeNextPlan = (
+    rounds: core.RefusalFallbackRoundEngine,
+  ) => {
+    const plan = rounds.plan.bind(rounds)
+    spyOn(rounds, 'plan').mockImplementationOnce((input) => {
+      const initial = plan(input).request
+      if (!initial) throw new Error('Expected a planned round request')
+      expect(rounds.markSent(initial)).toBe(true)
+      const lifecycle = rounds.lifecycle(initial, {
+        isFresh: () => true,
+        targetAllowed: () => true,
+      })
+      lifecycle?.onRefusal?.({ category: 'cyber', releasedTool: false })
+      lifecycle?.onRetryCompleted?.(
+        { stopReason: 'end_turn' },
+        { model: 'claude-opus-4-8', folded: false },
+      )
+      return plan(input)
+    })
+  }
+
+  test.each(['answered', 'lost before an answer'] as const)(
+    "the requested-model resend after a fallback target's 400 goes out under the attempt's routing hold (%s)",
+    async (outcome) => {
+      const rounds = new core.RefusalFallbackRoundEngine()
+      const physical: Array<{
+        authorization: string | null
+        body: unknown
+      }> = []
+      const f = await heldRoutingRetry({
+        modelID: 'claude-opus-5',
+        rounds,
+        fetch: Object.assign(
+          async (_url: string | URL | Request, init?: RequestInit) => {
+            physical.push({
+              authorization: new Headers(init?.headers).get('authorization'),
+              body: init?.body,
+            })
+            if (outcome === 'lost before an answer')
+              throw new TypeError('connection lost')
+            return new Response(
+              [
+                'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_requested_resend","model":"claude-opus-5","content":[]}}\n\n',
+                'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+              ].join(''),
+              {
+                headers: {
+                  'content-type': 'text/event-stream',
+                  'request-id': 'req_requested_resend',
+                },
+              },
+            )
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      })
+      startRoundBeforeNextPlan(rounds)
+      const admit = spyOn(f.native, 'admitRequest')
+      f.advance(f.delay + 1)
+      const held = await f.host.send(f.input, undefined, { stream: true })
+      const claimed = admit.mock.calls[0]?.[0]
+      expect(claimed?.modelID).toBe('claude-opus-4-8')
+
+      // Anthropic rejects the fallback target, which ends the host attempt,
+      // and the adapter resends the requested model on the held login.
+      const response = await f.host.response(
+        held,
+        400,
+        f.input,
+        {
+          'content-type': 'application/json',
+          'request-id': 'req_target_rejected',
+        },
+        '{"type":"error","error":{"type":"invalid_request_error","message":"target rejected"}}',
+      )
+      expect(response.status).toBe(outcome === 'answered' ? 200 : 400)
+      expect(physical).toHaveLength(1)
+      expect(physical[0]?.authorization).toBe(
+        `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+      )
+      expect(
+        typeof physical[0]?.body === 'string' &&
+          JSON.parse(physical[0].body).model,
+      ).toBe('claude-opus-5')
+      // An answered resend clears the login's refusal, so only a lost one
+      // shows what the kept claim still admits.
+      if (outcome === 'answered') return
+
+      // The ended attempt's claim stays for that attempt's resend alone.
+      const requestId = claimed?.hostRequestId
+      if (!claimed || requestId === undefined)
+        throw new Error('The held send named no request')
+      const resendLookup = (attemptId: string, hostRequestId = requestId) =>
+        f.native.authorizeAccount(
+          {
+            ...f.input,
+            hostRequestId,
+            extraSend: {
+              kind: 'source-resend',
+              credentialId: defaultLogin.credential_id,
+              attemptId,
+            },
+          },
+          'main',
+        )
+      expect((await resendLookup(claimed.attemptId))?.route).toBe('oauth')
+      expect(await resendLookup('another-attempt')).toBeUndefined()
+      expect(
+        await resendLookup(claimed.attemptId, 'another-request'),
+      ).toBeUndefined()
+      expect(
+        await f.native.authorizeAccount(
+          { ...f.input, hostRequestId: requestId },
+          'main',
+        ),
+      ).toBeUndefined()
+      // The request's next choice drops the kept claim.
+      await Promise.resolve(
+        f.native.chooseAccount(
+          {
+            ...f.input,
+            phase: 'retry',
+            rerouteFrom: {
+              accountId: 'main',
+              limit: { status: 400, reason: 'provider-400' },
+            },
+          },
+          requestId,
+        ),
+      ).catch(() => undefined)
+      expect(await resendLookup(claimed.attemptId)).toBeUndefined()
+    },
+  )
+
+  test('the rotated-credential resend after a 401 goes out under the routing hold of the attempt it repeats', async () => {
+    const f = await heldRoutingRetry()
+    f.advance(f.delay + 1)
+    const held = await f.send()
+    expect(held.headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+    )
+    // The vault has a newer credential for the held login when Anthropic
+    // rejects the held send's credential.
+    const get = f.fixture.client.getScoped.bind(f.fixture.client)
+    f.fixture.client.getScoped = async (input) => ({
+      ...(await get(input)),
+      ...(input.credentialId === defaultLogin.credential_id && {
+        material: 'sk-ant-oat01-main-newer',
+        recordVersion: 8,
+      }),
+    })
+    await f.host.response(held, 401, f.input)
+    expect(
+      ((await f.classify.mock.results.at(-1)?.value) as LimitSignal | undefined)
+        ?.reason,
+    ).toMatch(/^vault-newer:/)
+    expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
+    const rotated = await f.send()
+    expect(rotated.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-main-newer',
     )
   })
 
@@ -7901,6 +8071,127 @@ describe('OC2 source over actual native services', () => {
     }))
     setSystemTime(new Date(now + 1000))
     expect(await afterRestart.chooseAccount(scope)).toBe('main')
+    expect(polls).toBe(1)
+  })
+
+  test('OpenCode 2 chooses main instead of a terminal hold when the poll after a restart disproves a saved header zero', async () => {
+    const fixture = await local()
+    const now = Math.floor(Date.now() / 1000) * 1000
+    setSystemTime(new Date(now))
+    cleanups.push(() => {
+      setSystemTime()
+    })
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const native = source(fixture.runtime, fixture.paths)
+    const auth = await native.authorizeAccount(scope, 'main')
+    if (auth?.route !== 'oauth')
+      throw new Error('Native OAuth was not admitted')
+    const attempt = context(auth.provenance)
+    // 0.996 utilization is display-rounded to a saved 0% remaining, with the
+    // five-hour window's reset an hour away.
+    native.quotaFromHeaders?.(
+      new Headers({
+        'anthropic-ratelimit-unified-5h-utilization': '0.996',
+        'anthropic-ratelimit-unified-5h-reset': String(
+          (now + 3_600_000) / 1000,
+        ),
+        'anthropic-ratelimit-unified-7d-utilization': '0.5',
+      }),
+      { ...attempt, status: 200 },
+    )
+    await native.onAttemptEnd?.(attempt, { status: 200, outputStarted: true })
+    await native.close()
+    await fixture.runtime.close()
+
+    const restarted = createNativeAccountRuntime({
+      paths: fixture.paths,
+      host: 'opencode',
+      vault: { env: fixture.env },
+    })
+    cleanups.push(() => restarted.close())
+    const checkedAt = now + 1000
+    // A second login, work, has just been refused with its five-hour window
+    // spent until two hours from now. The user waits for resets, and a paid
+    // API key is configured.
+    const work: core.OAuthQuotaSnapshot = {
+      accountIdentity: fallbackIdentity,
+      source: 'poll',
+      checkedAt,
+      five_hour: {
+        usedPercent: 100,
+        remainingPercent: 0,
+        checkedAt,
+        resetsAt: new Date(now + 2 * 3_600_000).toISOString(),
+      },
+      seven_day: { usedPercent: 50, remainingPercent: 50, checkedAt },
+    }
+    const runtime: NativeAccountRuntime = {
+      ...restarted,
+      async read(model) {
+        const view = await restarted.read(model)
+        const main = view.accounts.find(({ id }) => id === 'main')
+        if (!main) throw new Error('Missing main account')
+        return {
+          ...view,
+          policyStorage: {
+            ...view.policyStorage,
+            routing: { ...view.policyStorage.routing, waitForReset: true },
+          },
+          accounts: [
+            ...view.accounts,
+            {
+              ...main,
+              id: 'work',
+              accountIdentity: fallbackIdentity,
+              quota: work,
+            },
+          ],
+        }
+      },
+      authorizeLocal: (accountId, options) =>
+        accountId === 'work'
+          ? Promise.resolve({
+              status: 'refused',
+              reason: 'row-ineligible',
+              persisted: false,
+            } as Awaited<ReturnType<NativeAccountRuntime['authorizeLocal']>>)
+          : restarted.authorizeLocal(accountId, options),
+    }
+    let polls = 0
+    const afterRestart = createNativeAnthropicSource({
+      runtime,
+      paths: fixture.paths,
+      requestOptions: () => ({}),
+      fetch: Object.assign(
+        async () => {
+          polls++
+          return Response.json({
+            five_hour: { utilization: 50 },
+            seven_day: { utilization: 50 },
+          })
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    cleanups.push(() => afterRestart.close())
+    setSystemTime(new Date(checkedAt))
+    // Read before the poll, both logins wait for a known reset. The paid
+    // route's poll shows main has half of its window left, so main serves.
+    expect(
+      await afterRestart.chooseAccount({
+        ...scope,
+        phase: 'retry',
+        rerouteFrom: {
+          accountId: 'work',
+          limit: { status: 429, reason: 'provider-429' },
+        },
+      }),
+    ).toBe('main')
     expect(polls).toBe(1)
   })
 

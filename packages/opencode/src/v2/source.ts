@@ -153,8 +153,9 @@ type State = {
    */
   readonly reservationModelID?: string
   /**
-   * For the relay's direct resend, the relayed attempt whose routing hold
-   * this send continues.
+   * For a host retry that makes an attempt's send again (the relay's direct
+   * resend or the resend with a rotated credential), the earlier attempt
+   * whose routing hold this send continues.
    */
   readonly heldFrom?: string
   readonly active: AbortController
@@ -588,11 +589,15 @@ export function createNativeAnthropicSource(
   // retry routing answered (with the shared-id caveat noted for removals).
   // It then belongs to the host attempt whose send passes final admission:
   // preparing that send again before it is handed to the host keeps the
-  // claim, and no other attempt, retry or request can use it. The hold is
-  // spent when the claiming attempt ends. One exception continues it: when
-  // that attempt's HTTP relay fails before Anthropic answers and the source
-  // schedules the relay's single direct resend, the resend's attempt takes
-  // the claim over, because it is the same send made without the relay.
+  // claim, and no other attempt, retry or request can use it. The hold
+  // admits every physical send of the claiming attempt, including the
+  // requested-model resend after a fallback target's 400, and is spent when
+  // the claiming attempt ends (after a 400, only once that resend can no
+  // longer come: see onAttemptEnd). Two host retries continue it, because
+  // each is the same send made again: the relay's single direct resend after
+  // the attempt's HTTP relay fails before Anthropic answers, and the single
+  // resend with a rotated credential after Anthropic answers 401. The
+  // retry's attempt takes the claim over.
   type RoutingReservation = {
     readonly accountId: string
     readonly accountIdentity?: string
@@ -604,9 +609,10 @@ export function createNativeAnthropicSource(
     // Set once the claiming send is handed to the host. The hold then admits
     // no new wait: a later 429 on the login is judged as a new refusal.
     sent?: true
-    // The reason naming the relay's direct resend scheduled for the claiming
-    // attempt, which inherits the claim.
-    relayDirect?: string
+    // The reason naming the host retry scheduled for the claiming attempt
+    // that inherits the claim: the relay's direct resend or the resend with
+    // a rotated credential.
+    heldRetry?: string
   }
   const routingReservations = new Map<string, Map<string, RoutingReservation>>()
   const reservationFor = (chain: RequestChain) =>
@@ -642,20 +648,21 @@ export function createNativeAnthropicSource(
     clearRemovals(chain)
     dropReservation(chain)
   }
-  // The relay failed before Anthropic answered the attempt's send, and the
-  // relay's direct resend is scheduled under `reason`: that resend continues
-  // the hold the attempt claimed.
-  const linkRelayDirect = (
+  // The attempt's send is to be made again as the host retry `reason`: the
+  // relay's direct resend after the relay failed before Anthropic answered,
+  // or the resend with a rotated credential after a 401. That retry
+  // continues the hold the attempt claimed.
+  const linkHeldRetry = (
     input: { sessionID: string; attemptId: string },
     reason: string,
   ) => {
     const claimed = claimedReservation(input.sessionID, input.attemptId)
-    if (claimed) claimed.held.relayDirect = reason
+    if (claimed) claimed.held.heldRetry = reason
   }
-  // Drops a hold that only the relay's direct resend `reason` could continue.
-  const dropRelayDirectHold = (sessionID: string, reason: string) => {
+  // Drops a hold that only the host retry `reason` could continue.
+  const dropHeldRetry = (sessionID: string, reason: string) => {
     for (const [chain, held] of routingReservations.get(sessionID) ?? [])
-      if (held.relayDirect === reason)
+      if (held.heldRetry === reason)
         dropReservation({
           sessionID,
           ...(chain !== '' && { hostRequestId: chain }),
@@ -1051,6 +1058,28 @@ export function createNativeAnthropicSource(
     )
   }
   /**
+   * Whether `scope` is an extra send made by the host attempt that claimed
+   * this login's routing reservation. The requested-model resend after a
+   * fallback target's 400 is a send of that attempt, and so is the resend's
+   * own direct send after its relay fails. The claimed hold admits them as
+   * it admitted the attempt's first send. Other extra sends (a client
+   * refusal retry or a thread recovery) are never admitted under a hold.
+   */
+  const heldExtraSend = (
+    scope: NativeAnthropicSendScope & RequestChain,
+    account: NativeAccountView,
+    modelID: string,
+    login = confirmedRefusalLogin(account),
+  ) => {
+    const extra = scope.extraSend
+    return (
+      extra?.kind === 'source-resend' &&
+      extra.attemptId !== undefined &&
+      reservationFor(scope)?.claimedBy === extra.attemptId &&
+      hasRoutingReservation(scope, account, modelID, login, extra.attemptId)
+    )
+  }
+  /**
    * `reservation` names the model the request was authorized for, when body
    * rewriting sends a different one, and the send asking at final admission.
    */
@@ -1351,6 +1380,10 @@ export function createNativeAnthropicSource(
     modelID: string,
     advice: unknown,
     active: { signal: AbortSignal },
+    // Told when the paid route's one poll for a saved header zero shows main
+    // is not generally exhausted. The wait's timing came from that saved
+    // zero, so the caller should choose again with the new reading.
+    onHeaderZeroDisproved?: () => void,
   ) => {
     if (
       advice ||
@@ -1394,7 +1427,7 @@ export function createNativeAnthropicSource(
         snapshot.accounts.some(
           (row) => row.type === 'api' && nativeAccountCanServe(row),
         ) &&
-        (await paidFallback(input, snapshot, active)))
+        (await paidFallback(input, snapshot, active, onHeaderZeroDisproved)))
     )
       return undefined
     const delayMs = Math.min(timing.resetWaitMs, MAX_TERMINAL_HOLD_MS)
@@ -1471,11 +1504,12 @@ export function createNativeAnthropicSource(
       // names even when a fallback round sends another model.
       reservationModelID: string
       // The attempt whose routing hold this send continues: the relay's
-      // direct resend takes over its relayed attempt's claim.
+      // direct resend or the rotated-credential resend takes over the claim
+      // of the attempt it makes again.
       heldFrom?: string
     },
-    // A credential lookup for the relay's direct resend names the attempt
-    // whose hold it continues.
+    // A credential lookup for a host retry that continues a hold names the
+    // attempt whose hold it continues.
     heldClaim?: string,
   ) => {
     const current = await readSnapshot(active.signal, modelID)
@@ -1490,7 +1524,7 @@ export function createNativeAnthropicSource(
     const held = reservationFor(scope)
     const inherits =
       send?.heldFrom !== undefined &&
-      held?.relayDirect !== undefined &&
+      held?.heldRetry !== undefined &&
       held.claimedBy === send.heldFrom
     const reservation = send
       ? {
@@ -1500,23 +1534,37 @@ export function createNativeAnthropicSource(
       : heldClaim !== undefined
         ? { modelID, attemptId: heldClaim }
         : undefined
+    // An extra send that the routing hold claimed by its own attempt admits
+    // is checked as that attempt's first send was.
+    const underHold =
+      !!account &&
+      !!sameLogin &&
+      heldExtraSend(
+        scope,
+        account,
+        send?.reservationModelID ?? modelID,
+        send?.login,
+      )
+    const extraRules = underHold ? undefined : scope.extraSend
     if (
       !account ||
       account.type !== route ||
-      !eligible(account, current, modelID, scope, scope.extraSend) ||
+      !eligible(account, current, modelID, scope, extraRules) ||
       (send && isRemoved(scope, send.routingLogin)) ||
-      confirmedBlocker(
-        scope,
-        account,
-        modelID,
-        !!scope.extraSend || !sameLogin,
-        Date.now(),
-        send?.login,
-        reservation,
-      ) ||
+      (!underHold &&
+        confirmedBlocker(
+          scope,
+          account,
+          modelID,
+          !!scope.extraSend || !sameLogin,
+          Date.now(),
+          send?.login,
+          reservation,
+        )) ||
       (scope.extraSend &&
         (credentialFor(account) !== scope.extraSend.credentialId ||
-          exhaustionInForce(scope, account, current, modelID, true)))
+          (!underHold &&
+            exhaustionInForce(scope, account, current, modelID, true))))
     ) {
       onRefusal?.(
         !account || !nativeAccountCanServe(account)
@@ -1552,7 +1600,7 @@ export function createNativeAnthropicSource(
       if (claimed) {
         claimed.claimedBy = send.attemptId
         if (inherits) {
-          delete claimed.relayDirect
+          delete claimed.heldRetry
           delete claimed.sent
         }
       }
@@ -2258,13 +2306,25 @@ export function createNativeAnthropicSource(
             retainMs,
             stickyQuotaRetries,
           )
+        let terminalZeroDisproved = false
         const terminal = await terminalPoolDecision(
           input,
           snapshot,
           modelID,
           advice,
           active,
+          () => {
+            terminalZeroDisproved = true
+          },
         )
+        // The wait was timed from main's saved header zero, which the paid
+        // route's poll just disproved: choose again with the new reading.
+        if (terminalZeroDisproved && !rechecked) {
+          snapshot = await readSnapshot(signal, modelID)
+          active.signal.throwIfAborted()
+          assertTransport(snapshot, gateway())
+          continue
+        }
         if (terminal) {
           const hold: RetryHold = {
             hold: {
@@ -2614,7 +2674,7 @@ export function createNativeAnthropicSource(
         queue?.findIndex((retry) => retry.reason === input.limit?.reason) ?? -1
       if (index !== -1) queue?.splice(index, 1)
       if (queue?.length === 0) recoveries.delete(queueKey)
-      dropRelayDirectHold(input.sessionID, input.limit.reason)
+      dropHeldRetry(input.sessionID, input.limit.reason)
     },
     async authorizeAccount(scope, accountId, onRefusal) {
       const active = controller(scope)
@@ -2630,33 +2690,40 @@ export function createNativeAnthropicSource(
       const account = snapshot.accounts.find((row) => row.id === accountId)
       const queueKey = key(scope, accountId)
       const queue = extraSend ? undefined : recoveries.get(queueKey)
-      // The relay's direct resend is admitted under the routing hold its
-      // relayed attempt claimed, and under no other.
-      const relayed = reservationFor(scope)
+      // A host retry that makes an attempt's send again (the relay's direct
+      // resend or the rotated-credential resend) is admitted under the
+      // routing hold that attempt claimed, and under no other.
+      const held = reservationFor(scope)
       const next = queue?.[0]
       const heldClaim =
-        next?.direct &&
-        relayed?.relayDirect !== undefined &&
-        relayed.relayDirect === next.reason
-          ? relayed.claimedBy
+        next !== undefined &&
+        held?.heldRetry !== undefined &&
+        held.heldRetry === next.reason
+          ? held.claimedBy
           : undefined
+      // An extra send that the routing hold claimed by its own attempt admits
+      // is checked as that attempt's first send was.
+      const underHold = !!account && heldExtraSend(scope, account, modelID)
+      const extraRules = underHold ? undefined : extraSend
       if (
         !account ||
-        !eligible(account, snapshot, modelID, scope, extraSend) ||
-        confirmedBlocker(
-          scope,
-          account,
-          modelID,
-          !!extraSend,
-          Date.now(),
-          undefined,
-          heldClaim === undefined
-            ? undefined
-            : { modelID, attemptId: heldClaim },
-        ) ||
+        !eligible(account, snapshot, modelID, scope, extraRules) ||
+        (!underHold &&
+          confirmedBlocker(
+            scope,
+            account,
+            modelID,
+            !!extraSend,
+            Date.now(),
+            undefined,
+            heldClaim === undefined
+              ? undefined
+              : { modelID, attemptId: heldClaim },
+          )) ||
         (extraSend &&
           (credentialFor(account) !== extraSend.credentialId ||
-            exhaustionInForce(scope, account, snapshot, modelID, true)))
+            (!underHold &&
+              exhaustionInForce(scope, account, snapshot, modelID, true))))
       ) {
         onRefusal?.(
           !account || !nativeAccountCanServe(account)
@@ -2691,6 +2758,8 @@ export function createNativeAnthropicSource(
             active,
             scope,
             onRefusal,
+            undefined,
+            heldClaim,
           ))
         )
           return undefined
@@ -2701,15 +2770,20 @@ export function createNativeAnthropicSource(
           served.receipt.expiresAtMs < Date.now() + 300_000
         )
           return undefined
-        if (served)
+        if (served) {
+          // The prepared state copies the rejected send's; only this lookup
+          // says which claim, if any, the resend continues.
+          const { heldFrom: _earlier, ...rest } = served
           states.set(choice.auth.provenance, {
-            ...served,
+            ...rest,
             scope: { ...scope, modelID },
             reservationModelID: modelID,
             account,
             active,
             relayFallback,
+            ...(heldClaim !== undefined && { heldFrom: heldClaim }),
           })
+        }
         recordServed(scope, account)
         if (choice.auth.route === 'api') return { ...choice.auth, dispatch }
         const { gateway: _earlier, ...auth } = choice.auth
@@ -2810,13 +2884,13 @@ export function createNativeAnthropicSource(
         runtime.authorizeLocal(accountId, {
           signal: active.signal,
           policy: (row, view) =>
-            extraSend
+            extraRules
               ? extraSendPolicy(
                   row,
                   view,
                   modelID,
                   scope.sessionID,
-                  extraSend.kind,
+                  extraRules.kind,
                 )
               : routingRelay.policy(scope.sessionID, row, view, modelID),
         }),
@@ -3384,6 +3458,9 @@ export function createNativeAnthropicSource(
           },
         })
         boundRetries()
+        // The rotated-credential resend continues any routing hold this
+        // attempt claimed.
+        linkHeldRetry(input, reason)
         return { reason, status: 401 }
       }
       if (
@@ -3441,6 +3518,7 @@ export function createNativeAnthropicSource(
           },
         })
         boundRetries()
+        linkHeldRetry(input, reason)
         return { reason, status: 401 }
       }
       if (sharedRouting && input.status === 401) return terminal401()
@@ -3469,7 +3547,7 @@ export function createNativeAnthropicSource(
         retry: false,
       })
       boundRetries()
-      linkRelayDirect(input, reason)
+      linkHeldRetry(input, reason)
       return { reason }
     },
     limitFromStreamError(input) {
@@ -3498,17 +3576,27 @@ export function createNativeAnthropicSource(
           retry: false,
         })
         boundRetries()
-        linkRelayDirect(input, reason)
+        linkHeldRetry(input, reason)
         return { reason }
       }
       return undefined
     },
     async onAttemptEnd(input, outcome) {
-      // The routing hold this attempt claimed is spent with it, unless its
-      // relay failed before Anthropic answered and the relay's direct resend
-      // is still to take the claim over.
+      // The routing hold this attempt claimed is spent with it, with two
+      // exceptions. A host retry that makes its send again (the relay's
+      // direct resend or the rotated-credential resend) is still to take the
+      // claim over. And after Anthropic answers the claiming send with a 400,
+      // which the host treats as the attempt's end, the adapter may still
+      // resend the requested model in place of a rejected fallback target.
+      // That resend is a send of this attempt, so the claim stays bound to the
+      // ended attempt for it alone, until the request's next choice, its end
+      // or the session's end drops it.
       const claimed = claimedReservation(input.sessionID, input.attemptId)
-      if (claimed && claimed.held.relayDirect === undefined)
+      if (
+        claimed &&
+        claimed.held.heldRetry === undefined &&
+        outcome.status !== 400
+      )
         dropReservation({
           sessionID: input.sessionID,
           ...(claimed.chain !== '' && { hostRequestId: claimed.chain }),

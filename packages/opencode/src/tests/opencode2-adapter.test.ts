@@ -1158,6 +1158,138 @@ test.each(['answer', 'socket loss', 'installer signal'] as const)(
   },
 )
 
+test.each(['relay proxy', 'host authority'] as const)(
+  'OpenCode 2 bills no target-400 resend that a local check refuses before sending: %s',
+  async (veto) => {
+    core.isVaultHosted()
+    const rounds = new core.RefusalFallbackRoundEngine()
+    const reports: core.AnthropicBillingReport[] = []
+    const physical: string[] = []
+    let relayed = false
+    let armed = false
+    let resendLookups = 0
+    const { source } = makeSource({
+      authorize(scope) {
+        const extraSend = (scope as { extraSend?: { kind: string } }).extraSend
+        if (armed && extraSend?.kind === 'source-resend') {
+          resendLookups++
+          // The host's vault authority changes while the resend is being
+          // authorized.
+          if (veto === 'host authority')
+            process.env.CORTEXKIT_VAULT_HOST = 'thalamus'
+          // The direct send after the refused relay post is not authorized.
+          if (resendLookups > 1) return undefined
+        }
+        return oauth(
+          'sk-ant-oat01-local-token',
+          { custody: 'local', receipt: 'local:acct-local' },
+          relayed && !extraSend
+            ? {
+                dispatch: {
+                  kind: 'http-relay',
+                  url: 'https://relay.example.test',
+                  token: 'test-relay-token',
+                },
+              }
+            : {},
+        )
+      },
+      allowsDirectRefusalRetry: () => true,
+      billingRequest: (input) => ({
+        sessionId: input.sessionID,
+        credentialId: 'synthetic-credential-row',
+        requestKind: input.kind,
+        model: input.modelID,
+        onReport: (report) => reports.push(report),
+      }),
+    })
+    const proxyCheck = core.relayProxyApplies
+    let proxied = false
+    // A proxy setting that would carry relay sends in plain text appears
+    // just before the resend.
+    const proxy = spyOn(core, 'relayProxyApplies').mockImplementation(
+      (url, env) => proxied || proxyCheck(url, env),
+    )
+    const native = createNativeAnthropicAdapter({
+      source,
+      rounds,
+      fetch: (async (url, init) => {
+        physical.push(url instanceof Request ? url.url : url.toString())
+        const model = JSON.parse(String(init?.body)).model
+        return fallbackReply(model, model === FALLBACK_SOURCE)
+      }) as typeof fetch,
+    })
+    const host = new Host(native.adapter)
+    const primary = scopeOf({ modelID: FALLBACK_SOURCE })
+    const payload = { ...sonnetPayload(), model: FALLBACK_SOURCE, stream: true }
+    const prepare = (history: Array<{ role: string; content: string }>) =>
+      host.run(primary, hostRequest({ ...payload, messages: history }))
+    const expose = (
+      send: Awaited<ReturnType<typeof prepare>>,
+      response: Response,
+    ) =>
+      native.adapter.rewriteResponse?.({
+        ...send.attempt,
+        attempt: send.attempt,
+        request: send.final,
+        response,
+      })
+    try {
+      const messages = [{ role: 'user', content: 'source turn' }]
+      const original = await prepare(messages)
+      expect(
+        await (
+          await expose(original, fallbackReply(FALLBACK_SOURCE, true))
+        )?.text(),
+      ).toContain('the retry answered')
+      relayed = veto === 'relay proxy'
+      const round = await prepare([
+        ...messages,
+        { role: 'assistant', content: 'the retry answered' },
+        { role: 'user', content: 'next turn' },
+      ])
+      const roundText = await round.final.clone().text()
+      // A relayed send carries the signed body inside the relay envelope.
+      const roundBody = JSON.parse(
+        relayed ? JSON.parse(roundText).body : roundText,
+      )
+      expect(roundBody.model).toBe(FALLBACK_TARGET)
+      if (relayed) expect(round.final.url).toBe('https://relay.example.test/')
+      const sentBefore = physical.length
+      armed = true
+      proxied = veto === 'relay proxy'
+      const rejected = Response.json(
+        { error: { message: 'invalid target request' } },
+        { status: 400, headers: { 'request-id': 'req_target_rejected' } },
+      )
+      // The resend sent nothing. After a host authority change the response
+      // hook may refuse too, so only the relay case returns the target's 400.
+      const outcome = await Promise.resolve(expose(round, rejected)).then(
+        (response) => response?.text(),
+        (error: unknown) => error,
+      )
+      if (veto === 'relay proxy')
+        expect(outcome).toContain('invalid target request')
+      expect(resendLookups).toBe(veto === 'relay proxy' ? 2 : 1)
+      expect(physical.slice(sentBefore)).toEqual([])
+      // Billing reports are delivered on a later timer turn.
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(
+        reports.filter(
+          ({ outcome, status, model }) =>
+            outcome === 'failed' &&
+            status === undefined &&
+            model === FALLBACK_SOURCE,
+        ),
+      ).toEqual([])
+    } finally {
+      proxy.mockRestore()
+      native.dispose()
+      delete process.env.CORTEXKIT_VAULT_HOST
+    }
+  },
+)
+
 test.each(['continue', 'recovery create', 'recovery stateless'] as const)(
   'OpenCode 2 bills a credited retry from %s',
   async (origin) => {
@@ -6376,6 +6508,124 @@ for (const transport of ['direct-gzip', 'http-relay'] as const) {
     }
   })
 }
+
+test('OC2 thread resend bills nothing when a host authority change refuses it before the fetch', async () => {
+  core.isVaultHosted()
+  let armed = false,
+    sends = 0
+  const reports: core.AnthropicBillingReport[] = []
+  const { source } = makeSource({
+    authorize: () =>
+      oauth(
+        'synthetic-thread-vault',
+        { custody: 'vault', receipt: 'thread', version: 7 },
+        { dispatch: { kind: 'direct' } },
+      ),
+    billingRequest(input) {
+      // The resend's final preparation asks for its billing row after the
+      // awaited body preparation. The host's vault authority changes then,
+      // so the check that follows refuses the resend before its fetch.
+      if (armed) process.env.CORTEXKIT_VAULT_HOST = 'thalamus'
+      return {
+        sessionId: input.sessionID,
+        credentialId: 'synthetic-credential-row',
+        requestKind: input.kind,
+        model: input.modelID,
+        onReport: (report) => reports.push(report),
+      }
+    },
+  })
+  const native = createNativeAnthropicAdapter({
+    source,
+    fetch: Object.assign(
+      async () => {
+        sends++
+        return new Response('unexpected resend', { status: 400 })
+      },
+      { preconnect: fetch.preconnect },
+    ),
+  })
+  const host = new Host(native.adapter)
+  const payload = {
+    model: 'claude-sonnet-5',
+    stream: true,
+    messages: [{ role: 'user', content: `first ${'x'.repeat(9000)}` }],
+  }
+  try {
+    const first = await host.run(scopeOf(), hostRequest(payload))
+    await (
+      await native.adapter.rewriteResponse?.({
+        ...first.attempt,
+        attempt: first.attempt,
+        request: first.final,
+        response: new Response(
+          sse('message_start', {
+            type: 'message_start',
+            message: {
+              id: 'msg_thread_billing',
+              content: [{ type: 'text', text: 'answer' }],
+            },
+          }) +
+            sse('message_delta', {
+              type: 'message_delta',
+              delta: { stop_reason: 'end_turn' },
+            }) +
+            sse('message_stop', { type: 'message_stop' }),
+          {
+            headers: {
+              'content-type': 'text/event-stream',
+              'request-id': 'req_thread_billing_anchor',
+            },
+          },
+        ),
+      } as never)
+    )?.text()
+    const second = await host.run(
+      scopeOf(),
+      hostRequest({
+        ...payload,
+        messages: [
+          ...payload.messages,
+          { role: 'assistant', content: 'answer' },
+          { role: 'user', content: 'next' },
+        ],
+      }),
+    )
+    armed = true
+    await Promise.allSettled([
+      native.adapter.rewriteResponse?.({
+        ...second.attempt,
+        attempt: second.attempt,
+        request: second.final,
+        response: Response.json(
+          {
+            type: 'error',
+            error: {
+              type: 'not_found_error',
+              details: { error_code: 'thread_not_found' },
+            },
+          },
+          {
+            status: 404,
+            headers: { 'request-id': 'req_thread_billing_rejected' },
+          },
+        ),
+      } as never),
+    ])
+    expect(process.env.CORTEXKIT_VAULT_HOST).toBe('thalamus')
+    expect(sends).toBe(0)
+    // Billing reports are delivered on a later timer turn.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(
+      reports.filter(
+        ({ outcome, status }) => outcome === 'failed' && status === undefined,
+      ),
+    ).toEqual([])
+  } finally {
+    native.dispose()
+    delete process.env.CORTEXKIT_VAULT_HOST
+  }
+})
 
 describe('OpenCode 2 native Anthropic adapter: user gateway', () => {
   const OAUTH_TOKEN = 'sk-ant-oat01-gateway-canary'
