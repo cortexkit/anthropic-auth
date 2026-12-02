@@ -523,8 +523,9 @@ function encode(evidence: Evidence): OAuthQuotaSnapshot {
   else if (absence) fieldSources.five_hour = 'poll'
   if (evidence.sevenDay?.source)
     fieldSources.seven_day = evidence.sevenDay.source
-  // An older row's window without provenance keeps none, so the row as a
-  // whole names no source that would be read as that window's.
+  // An older row's window without provenance keeps none. With no poll or
+  // header reading in the row either, the row names no source, which would
+  // otherwise be read as that window's.
   const unknownSource =
     (fiveHour !== undefined && fiveHour.source === undefined) ||
     (evidence.sevenDay !== undefined && evidence.sevenDay.source === undefined)
@@ -613,11 +614,12 @@ function encode(evidence: Evidence): OAuthQuotaSnapshot {
   // that the poll happened and that its list of model limits is known,
   // because the stored format has no separate poll clock. 2.17.1 accepts the
   // entry and ignores it, since extraUsage is absent.
-  const source = unknownSource
-    ? undefined
-    : poll && !headerEvidence
+  const source =
+    poll && !headerEvidence
       ? ('poll' as const)
-      : ('headers' as const)
+      : headerEvidence || !unknownSource
+        ? ('headers' as const)
+        : undefined
   const pollOwnedShown =
     source === 'poll' ||
     absence !== undefined ||
