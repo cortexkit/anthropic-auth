@@ -69,6 +69,7 @@ import {
   PI_VAULT_POLL_INTERVAL_MS,
   PiNativeRuntime,
 } from '../native.ts'
+import { createPiNativeCommands } from '../native-commands.ts'
 import { getPiAccountStoragePath } from '../paths.ts'
 import {
   __prewarmPiCacheKeepForTest,
@@ -2044,6 +2045,18 @@ async function fixture(
     native,
   }
 }
+
+test('Pi Accounts status reports an incomplete saved vault account list', async () => {
+  const f = await fixture()
+  const runtime = await f.native.service()
+  const commands = createPiNativeCommands(f.path)
+  const notice = 'The vault account list is incomplete.'
+  const status = () => commands.readStatus('account', {})
+  expect(await status()).not.toContain(notice)
+  f.rows[0] = { ...f.rows[0]!, state: '' }
+  expect(await runtime.vault.refresh()).toMatchObject({ complete: false })
+  expect(await status()).toContain(notice)
+})
 
 const routingMain = {
   account_id: fixtureAccountIdentity('main'),
@@ -6583,6 +6596,75 @@ for (const condition of ['disabled', 'signed out', 'unservable']) {
     ])
   })
 }
+
+test('Pi keeps a session on main and sends its keep-warm after a stale default refresh', async () => {
+  const f = await fixture('sticky-balanced')
+  const runtime = await f.native.service()
+  const sent: string[] = []
+  globalThis.fetch = Object.assign(
+    async (
+      input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1],
+    ) => {
+      const url = input instanceof Request ? input.url : String(input)
+      if (url.includes('/api/oauth/usage'))
+        return Response.json({
+          five_hour: { utilization: 20 },
+          seven_day: { utilization: 20 },
+        })
+      if (!url.includes('/v1/messages')) throw new Error('Unexpected request')
+      const authorization = new Headers(init?.headers).get('authorization')
+      const receipt = /vault-test-access-(\d+)$/.exec(authorization ?? '')
+      const credential = f.gets[Number(receipt?.[1]) - 1]?.credentialId
+      if (!credential) throw new Error('Request did not use a scoped receipt')
+      sent.push(credential)
+      return success()
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const sessionId = 'pi-stale-default'
+  deferCleanup(() => sessionCacheActivity.forget(sessionId))
+  const send = () =>
+    streamCortexKitAnthropic(model, context, { sessionId }).result()
+  const routingPath = await f.native.routingPath()
+  const key = createHash('sha256').update(sessionId).digest('hex')
+  const pin = async () => {
+    await f.native.drainRoutingPublications()
+    return JSON.parse(await readFile(routingPath, 'utf8')).assignments[key]
+  }
+  expect((await send()).stopReason).toBe('stop')
+  const before = await pin()
+  expect(before).toMatchObject({
+    accountId: 'main',
+    accountIdentity: fixtureAccountIdentity('main'),
+  })
+
+  f.rows[0] = { ...f.rows[0]!, state: '' }
+  expect(await runtime.vault.refresh()).toMatchObject({
+    complete: false,
+    rows: [{ credentialId: 'oauth:anthropic', stale: true }],
+  })
+  const warm = await __prewarmPiCacheKeepForTest({
+    sessionId,
+    url: 'https://api.anthropic.com/v1/messages',
+    headers: new Headers(),
+    bodyText: JSON.stringify({
+      model: model.id,
+      max_tokens: 128,
+      system: [
+        { type: 'text', text: 'stable', cache_control: { type: 'ephemeral' } },
+      ],
+      messages: [{ role: 'user', content: 'warm' }],
+    }),
+    oauthAccountId: 'main',
+    oauthAccountIdentity: fixtureAccountIdentity('main'),
+    accountStoragePath: f.path,
+  })
+  expect(warm).toMatchObject({ ok: true })
+  expect((await send()).stopReason).toBe('stop')
+  expect(await pin()).toEqual(before)
+  expect(sent).toEqual(Array(3).fill('oauth:anthropic'))
+})
 
 test('Pi vault default UUID replacement re-places the old session without inheriting quota or changing an unrelated fallback pin', async () => {
   const f = await fixture('sticky-balanced')

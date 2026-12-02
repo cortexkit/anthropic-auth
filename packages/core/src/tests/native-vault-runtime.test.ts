@@ -1,6 +1,6 @@
 import { expect, spyOn } from 'bun:test'
 import * as filesystem from 'node:fs/promises'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as vaultRoster from '@cortexkit/common-auth/claustrum'
@@ -667,6 +667,59 @@ for (const alreadyPinned of [false, true])
       if (alreadyPinned) expect(after).toBe(before)
     },
   )
+
+test('a stale default keeps its primary pin until the default is absent', async () => {
+  const f = await fixture()
+  const fresh = await f.runtime.refresh()
+  expect(fresh).toMatchObject({ complete: true })
+  const file = async (path: string) => ({
+    bytes: await readFile(path, 'utf8'),
+    inode: (await lstat(path, { bigint: true })).ino,
+  })
+  const config = await file(f.vaultPaths.config)
+  expect(JSON.parse(config.bytes)).toMatchObject({
+    mainAccountId: f.primaryRouteId,
+    claustrum: { primaryAccount: { credentialId: id, accountId: uuid } },
+  })
+
+  f.rows([{ ...listed, state: '' }])
+  const stale = await f.runtime.refresh()
+  expect(stale).toMatchObject({
+    complete: false,
+    rows: [{ credentialId: id, routeId: f.primaryRouteId, stale: true }],
+  })
+  expect(await file(f.vaultPaths.config)).toEqual(config)
+  const roster = await file(f.vaultPaths.roster)
+  expect(JSON.parse(roster.bytes)).toEqual(stale)
+
+  await f.runtime.refresh()
+  expect(await file(f.vaultPaths.config)).toEqual(config)
+  expect(await file(f.vaultPaths.roster)).toEqual(roster)
+
+  f.rows([])
+  expect(await f.runtime.refresh()).toMatchObject({ complete: true, rows: [] })
+  const unpinned = JSON.parse((await file(f.vaultPaths.config)).bytes)
+  expect(unpinned).not.toHaveProperty('mainAccountId')
+  expect(unpinned).not.toHaveProperty('claustrum')
+})
+
+test('a stale default cannot install a primary pin over a different one', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  await f.store.updateSettings((settings) => {
+    settings.mainAccountId = 'previous-primary'
+    settings.claustrum = {
+      primaryAccount: { credentialId: id, accountId: uuid2 },
+    }
+  })
+  const before = await readFile(f.vaultPaths.config, 'utf8')
+  f.rows([{ ...listed, state: '' }])
+  expect(await f.runtime.refresh()).toMatchObject({
+    complete: false,
+    rows: [{ accountIdentity: uuid, stale: true }],
+  })
+  expect(await readFile(f.vaultPaths.config, 'utf8')).toBe(before)
+})
 
 test('a released observer with a pending notification cannot stop the surviving vault poller', async () => {
   const f = await fixture()

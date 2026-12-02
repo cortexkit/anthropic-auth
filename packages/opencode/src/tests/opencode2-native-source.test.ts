@@ -109,6 +109,7 @@ import {
   type NativeAnthropicAttemptData,
   NativeAnthropicTransportRefusal,
 } from '../v2/adapter'
+import { createNativeCacheKeep } from '../v2/cachekeep'
 import { installNativeAnthropic } from '../v2/install'
 import { createNativeMenuCapabilities } from '../v2/menu'
 import { preparedAnthropicCredential } from '../v2/ownership'
@@ -7208,6 +7209,134 @@ async function atTime<T>(now: number, work: () => Promise<T>) {
 describe('OC2 installed sticky quota hold (requires common-auth 0.27.0)', () => {
   const mainBearer = 'Bearer sk-ant-oat01-oauth:anthropic'
   const fallbackBearer = 'Bearer sk-ant-oat01-oauth:anthropic:work'
+
+  test('OC2 Accounts status reports an incomplete vault account list', async () => {
+    const f = await vaultWithFallback()
+    const capabilities = createNativeMenuCapabilities({
+      runtime: f.runtime,
+      source: source(f.runtime, f.paths),
+      start: async () => {},
+    })
+    cleanups.push(() => capabilities.close())
+    const notice = 'The vault account list is incomplete.'
+    expect(await capabilities.readStatus('account')).not.toContain(notice)
+    f.setState('oauth:anthropic', '')
+    const status = await capabilities.readStatus('account')
+    expect(status).toContain(notice)
+    expect(status).not.toContain('Vault account lookup did not complete')
+    expect(status).not.toContain(mainBearer)
+  })
+
+  test('OC2 keeps a session on main and sends its keep-warm after a stale default refresh', async () => {
+    const f = await vaultWithFallback()
+    await f.runtime.updateSettings((settings) => ({
+      ...settings,
+      claudeCache: { enabled: true, mode: 'hybrid' },
+      cacheKeep: { enabled: true, always: true },
+    }))
+    const main = await f.runtime.authorizeVault('main')
+    let now = Date.now()
+    const window = { remainingPercent: 80, usedPercent: 20, checkedAt: now }
+    await f.runtime.vault.publish(main, {
+      quota: {
+        accountIdentity: identity,
+        checkedAt: now,
+        five_hour: window,
+        seven_day: window,
+      },
+    })
+    const session = { ...scope, sessionID: 'ses_stale_default' }
+    cleanups.push(() => sessionCacheActivity.forget(session.sessionID))
+    let keeper: ReturnType<typeof createNativeCacheKeep>
+    const native = createNativeAnthropicSource({
+      runtime: f.runtime,
+      paths: f.paths,
+      requestOptions: () => ({}),
+      onRequestPrepared: (input) => keeper.track(input),
+      onCacheResponse: (input) =>
+        keeper.onResponseHeaders({
+          ...input,
+          status: input.acceptedAt === undefined ? 0 : 200,
+        }),
+    })
+    cleanups.push(() => native.close())
+    const root = dirname(f.paths.config)
+    const warmed: Array<string | null> = []
+    let tick: (() => unknown) | undefined
+    keeper = createNativeCacheKeep({
+      runtime: f.runtime,
+      source: native,
+      storageId: f.paths.storageId,
+      fetch: Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const headers =
+            init?.headers ??
+            (input instanceof Request ? input.headers : undefined)
+          warmed.push(new Headers(headers).get('authorization'))
+          return Response.json({ usage: { cache_read_input_tokens: 1 } })
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      ),
+      now: () => now,
+      setIntervalImpl: ((callback: () => unknown) => {
+        tick = callback
+        return { unref() {} }
+      }) as unknown as typeof setInterval,
+      clearIntervalImpl: () => {
+        tick = undefined
+      },
+      registryDirectory: join(root, 'cachekeep-registry'),
+      persistence: { root, now: () => now },
+    })
+    cleanups.push(() => keeper.dispose())
+    await keeper.ready
+    const host = await retryHost(native)
+    const first = await host.send(session, undefined, {
+      system: [
+        {
+          type: 'text',
+          text: 'Cache me',
+          cache_control: { type: 'ephemeral', ttl: '1h' },
+        },
+      ],
+    })
+    expect(first.headers.get('authorization')).toBe(mainBearer)
+    await host.response(
+      first,
+      200,
+      session,
+      undefined,
+      '{"usage":{"cache_read_input_tokens":1}}',
+    )
+    const routingPath = (await f.runtime.read()).routingPath
+    if (!routingPath) throw new Error('Vault mode named no routing file')
+    const pin = async () => {
+      await native.drainRoutingPublications()
+      return rawPin(await readFile(routingPath, 'utf8'), session.sessionID)
+    }
+    const before = await pin()
+    expect(JSON.parse(before)).toMatchObject({ accountId: 'main' })
+    const nextWarm = (await keeper.registry.list()).find(
+      ({ id }) => id === session.sessionID,
+    )?.nextPrewarmAt
+    if (nextWarm === undefined || !tick)
+      throw new Error('Accepted request did not schedule a keep-warm')
+
+    f.setState('oauth:anthropic', '')
+    expect(await f.runtime.vault.refresh()).toMatchObject({ complete: false })
+    now = nextWarm
+    await tick()
+    expect(await keeper.registry.list()).toContainEqual(
+      expect.objectContaining({ id: session.sessionID, lastTouchKind: 'warm' }),
+    )
+    expect(warmed).toEqual([mainBearer])
+    const next = await host.send(session)
+    expect(next.headers.get('authorization')).toBe(mainBearer)
+    expect(
+      host.installation.installation.accountFor(session.sessionID, 'primary'),
+    ).toBe('main')
+    expect(await pin()).toBe(before)
+  })
 
   test('OC2 Routing menu round-trips every longest same-account wait value', async () => {
     const f = await vaultWithFallback()

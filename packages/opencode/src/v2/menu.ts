@@ -64,7 +64,7 @@ async function refreshVaultForStatus(runtime: NativeAccountRuntime) {
     // wait ends at the deadline; the shared lookup can still publish later.
     return await Promise.race([
       runtime.vault.refresh(deadline.signal).then(
-        () => 'complete' as const,
+        (roster) => (roster?.complete === false ? 'incomplete' : 'complete'),
         () => 'failed' as const,
       ),
       new Promise<'pending'>((resolve) => {
@@ -475,6 +475,8 @@ export function createNativeMenuCapabilities(options: {
               notices.push(
                 'Vault account lookup did not complete; reopen /claude to retry.',
               )
+            if (lookup === 'incomplete' || roster?.complete === false)
+              notices.push('The vault account list is incomplete.')
           }
         }
         const accounts = [

@@ -1040,12 +1040,13 @@ export function createNativeVaultRuntime(
           (row.credentialId === NATIVE_PRIMARY_CREDENTIAL_ID ||
             row.aliases?.includes(NATIVE_PRIMARY_CREDENTIAL_ID)) &&
           row.credentialType === 'oauth' &&
-          !row.stale &&
           !row.unclaimed &&
           typeof row.accountIdentity === 'string' &&
           row.accountIdentity.length > 0,
       )
     const primary = primaryFor(roster)
+    // A retained default is not evidence that the primary left or changed.
+    if (primary?.stale) return
     const read = await store.readSettings()
     if (read.status !== 'ready') throw new NativeCustodyError('invalid-state')
     const previous = nativeVaultPrimaryPin(read.settings)
@@ -1062,6 +1063,7 @@ export function createNativeVaultRuntime(
       await requireActive(signal)
       const pinned = primaryFor(await readVaultRoster(paths.roster))
       if (
+        pinned?.stale ||
         pinned?.routeId !== primary?.routeId ||
         pinned?.accountIdentity !== primary?.accountIdentity
       )

@@ -5992,6 +5992,10 @@ const anthropicAuthPlugin = async (
       const snapshot = await readNativeSnapshotForDisplay(
         AbortSignal.timeout(3_000),
       )
+      const roster =
+        snapshot.mode === 'claustrum'
+          ? await nativeAccounts.vault.read()
+          : undefined
       const enrollment =
         snapshot.mode === 'claustrum' && !isVaultHosted()
           ? await readClaustrumEnrollmentStatus(
@@ -6016,6 +6020,9 @@ const anthropicAuthPlugin = async (
           (account) =>
             `${account.label ?? account.id} [${account.id === 'main' ? 'main' : 'fallback'}] ${account.enabled ? 'enabled' : 'disabled'} — ${account.source}${account.state ? ` (${formatNativeAccountState(account)})` : ''}${formatOAuthAccountTier(account.profile) ? ` — ${formatOAuthAccountTier(account.profile)}` : ''}`,
         ),
+        ...(roster?.complete === false
+          ? ['The vault account list is incomplete.']
+          : []),
       ].join('\n')
     }
     const modalNames = {
