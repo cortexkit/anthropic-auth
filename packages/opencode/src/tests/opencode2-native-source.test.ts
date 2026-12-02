@@ -4413,7 +4413,7 @@ function context(
 }
 async function vault(
   versions: number[] = [7, 8],
-  servedIdentity: (get: number) => string = () => identity,
+  accountIdentity: string | ((get: number) => string) = identity,
   routing: { mode: string } = { mode: 'main-first' },
   onLockEvent?: NativeAccountRuntime['onLockEvent'],
   hosted?: {
@@ -4423,6 +4423,9 @@ async function vault(
     now?: () => number
   },
 ) {
+  // A read callback can return a different account UUID than the vault roster.
+  const accountId =
+    typeof accountIdentity === 'string' ? accountIdentity : identity
   const { paths, env, store: localStore } = await storage()
   await writeFile(
     env.OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE,
@@ -4450,7 +4453,7 @@ async function vault(
         rows: [
           {
             id: credentialId,
-            accountId: identity,
+            accountId,
             credentialType: 'oauth',
             categories: ['anthropic-native'],
             refreshAdapter: 'anthropic',
@@ -4472,7 +4475,10 @@ async function vault(
         versions[Math.min(gets.length - 1, versions.length - 1)] ?? 7
       return {
         credentialId,
-        accountId: servedIdentity(gets.length),
+        accountId:
+          typeof accountIdentity === 'function'
+            ? accountIdentity(gets.length)
+            : accountId,
         material: `sk-ant-oat01-vault-${version}`,
         recordVersion: version,
         expiresAtMs: Date.now() + 3600_000,
@@ -4505,7 +4511,7 @@ async function vault(
     ...settings,
     mainAccountId: primary.routeId,
     claustrum: {
-      primaryAccount: { credentialId, accountId: identity, state: 'active' },
+      primaryAccount: { credentialId, accountId, state: 'active' },
     },
   }))
   cleanups.push(() => runtime.close())
@@ -9719,7 +9725,10 @@ test('OC2 queued authorization survives a relay swap during its receipt-held adm
 })
 
 test('real OC2 vault source bills recovery sends even when the host ends the original attempt during resend', async () => {
-  const f = await vault([7, 8, 9, 10, 11])
+  // A rejected thread create disables threads for that account until process
+  // restart, so use an account UUID that no other test shares.
+  const identity = '11111111-2222-4333-8444-555555555553'
+  const f = await vault([7, 8, 9, 10, 11], identity)
   const native = createNativeAnthropicSource({
     runtime: f.runtime,
     paths: f.paths,

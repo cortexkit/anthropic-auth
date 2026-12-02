@@ -37,6 +37,7 @@ import {
 } from '../native-vault-runtime.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
 import { createNativePoolStore } from '../pool-store.ts'
+import { normalizeQuotaHeaders } from '../quota-headers.ts'
 import { joinQuota } from '../quota-join.ts'
 import { QuotaManager, QuotaRefreshDeferred } from '../quota-manager.ts'
 import { insulaBackground } from './insula-watch-fixture.ts'
@@ -1287,6 +1288,41 @@ test('admission returns the cached insula reading joined with newer saved quota'
     checkedAt: now + 1_000,
   })
   expect(quota.checkedAt).toBe(now + 1_000)
+})
+
+test('a vault poll does not confirm exhaustion from newer saved headers', async () => {
+  const f = await fixture(() => [
+    entry(uuid2, { usage: { secondary: { usedPercent: 50 } } }),
+  ])
+  const route = f.routeOf(uuid2)
+  const receipt = await f.runtime.authorize(route)
+  const headers = normalizeQuotaHeaders(
+    new Headers({ 'anthropic-ratelimit-unified-7d-utilization': '0.996' }),
+    now,
+  )
+  expect(
+    await f.runtime.publish(receipt, {
+      quota: { ...headers, accountIdentity: uuid2 },
+    }),
+  ).toBe(true)
+
+  const view = await f.runtime.fetchQuota(
+    route,
+    f.usage,
+    undefined,
+    undefined,
+    'background',
+  )
+  const observation = f.runtime.quotaObservations.get(route)
+  expect(observation?.entry.quota.seven_day).toMatchObject({
+    remainingPercent: 50,
+    checkedAt: fetchedAt,
+  })
+  expect(view.seven_day).toMatchObject({
+    remainingPercent: 0,
+    checkedAt: now,
+  })
+  expect(observation?.generalExhausted).toBe(false)
 })
 
 test('a cached insula reading does not clear a newer quota failure', async () => {

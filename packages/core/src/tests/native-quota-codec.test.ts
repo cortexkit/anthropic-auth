@@ -16,7 +16,10 @@ import {
   toNativeQuotaMap,
 } from '../native-quota-codec.ts'
 import { NativeQuotaObservations } from '../native-quota-observations.ts'
-import { normalizeQuotaHeaders } from '../quota-headers.ts'
+import {
+  normalizeQuotaHeaders,
+  quotaExhaustionFromHeaders,
+} from '../quota-headers.ts'
 import { canonicalQuota, joinQuota } from '../quota-join.ts'
 
 // Different timestamps expose accidental timestamp reuse between quota windows.
@@ -721,6 +724,49 @@ test('a newer held header does not cancel a pending poll write (#910)', async ()
   } finally {
     await observations.close()
   }
+})
+
+test('a same-millisecond header confirms exhaustion without replacing held quota', () => {
+  const checkedAt = 2000
+  const observations = new NativeQuotaObservations(() => checkedAt)
+  const reading = (utilization: string, at = checkedAt) => {
+    const headers = new Headers({
+      'anthropic-ratelimit-unified-5h-utilization': utilization,
+    })
+    return {
+      lineage: 'same-login',
+      accountUuid: 'same-account',
+      generalExhausted: Boolean(
+        quotaExhaustionFromHeaders(headers, undefined, at).five_hour,
+      ),
+      entry: {
+        quota: normalizeQuotaHeaders(headers, at),
+        checkedAt: at,
+        refreshAfter: at,
+      },
+    }
+  }
+  const rounded = reading('0.996')
+  const confirmed = reading('1.0')
+  const heldQuota = rounded.entry.quota
+  expect(heldQuota.five_hour?.remainingPercent).toBe(0)
+  expect(confirmed.entry.quota).toEqual(heldQuota)
+  expect(rounded.generalExhausted).toBe(false)
+  expect(confirmed.generalExhausted).toBe(true)
+  expect(observations.hold('main', rounded)).toBe(true)
+
+  expect(observations.hold('main', reading('1.0', checkedAt - 1))).toBe(false)
+  expect(
+    observations.hold('main', { ...confirmed, accountUuid: 'other-account' }),
+  ).toBe(false)
+  expect(observations.get('main')?.generalExhausted).toBe(false)
+
+  expect(observations.hold('main', confirmed)).toBe(false)
+  expect(observations.get('main')?.generalExhausted).toBe(true)
+  expect(observations.get('main')).toBe(rounded)
+  expect(observations.get('main')?.entry.quota).toBe(heldQuota)
+  expect(observations.hold('main', reading('0.996'))).toBe(false)
+  expect(observations.get('main')?.generalExhausted).toBe(true)
 })
 
 test.each([
