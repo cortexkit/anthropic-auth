@@ -37,6 +37,8 @@ import {
   nativeAccountReadError,
   nativeLocalRouteAwaitsTornWrite,
   nativeQuotaFailure,
+  nativeVaultPrimaryPin,
+  nativeVaultPrimaryRow,
   projectNativeAccountViews,
 } from './native-account-view.ts'
 import {
@@ -1005,6 +1007,10 @@ function buildNativeAccountRuntime(
           : undefined,
       )
     check()
+    const primaryRouteId = nativeVaultPrimaryRow(
+      roster,
+      nativeVaultPrimaryPin(snapshot.settings),
+    )?.routeId
     for (const account of snapshot.accounts) {
       const lineage =
         mode === 'local'
@@ -1021,24 +1027,39 @@ function buildNativeAccountRuntime(
         snapshot.policyStorage,
         now(),
       )
-      if (!pending) continue
-      account.quota = pending.quota
-      if (pending.clearAt) {
+      const vaultRouteId = account.id === 'main' ? primaryRouteId : account.id
+      const heldError =
+        mode === 'claustrum' && vaultRouteId
+          ? vault.pendingQuotaFailure(
+              vaultRouteId,
+              account.credentialId,
+              account.accountIdentity,
+            )
+          : undefined
+      if (!pending && !heldError) continue
+      if (pending) account.quota = pending.quota
+      if (
+        heldError &&
+        heldError.checkedAt >= (account.lastQuotaRefreshError?.checkedAt ?? -1)
+      )
+        account.lastQuotaRefreshError = heldError
+      if (pending?.clearAt) {
         account.quotaErrorClearedAt = Math.max(
           account.quotaErrorClearedAt ?? 0,
           pending.clearAt,
         )
-        if (
-          (account.lastQuotaRefreshError?.checkedAt ?? Infinity) <=
-          account.quotaErrorClearedAt
-        )
-          delete account.lastQuotaRefreshError
       }
+      if (
+        account.lastQuotaRefreshError &&
+        account.lastQuotaRefreshError.checkedAt <=
+          (account.quotaErrorClearedAt ?? -1)
+      )
+        delete account.lastQuotaRefreshError
       if (account.id === 'main')
         snapshot.policyStorage.quota = {
           ...snapshot.policyStorage.quota,
           mainQuota: account.quota,
-          mainQuotaCheckedAt: account.quota.checkedAt,
+          mainQuotaCheckedAt: account.quota?.checkedAt,
           mainQuotaErrorClearedAt: account.quotaErrorClearedAt,
           mainLastQuotaApiError: account.lastQuotaRefreshError,
         }

@@ -609,6 +609,7 @@ async function instrumented(
     `
 import * as fs from 'node:fs/promises';
 import { withLock as realLock } from ${JSON.stringify(import.meta.resolve('@cortexkit/common-auth/fs'))};
+export { LockContentionError } from ${JSON.stringify(import.meta.resolve('@cortexkit/common-auth/fs'))};
 import { createNativePoolStore as realStore, nativePoolStoreLocks } from ${JSON.stringify(storeUrl)};
 export { nativePoolStoreLocks };
 export const events = []; export const held = new Set(); export const heldAtRenames = [];

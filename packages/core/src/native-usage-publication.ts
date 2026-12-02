@@ -54,6 +54,7 @@ const codes = new Set([
   'unsafe-runtime',
   'invalid-runtime',
   'runtime-io',
+  'runtime-busy',
   'runtime-conflict',
   'EIO',
   'ENOENT',
@@ -105,7 +106,25 @@ export function classifySafeErrorForLog(error: unknown) {
   return { name, code }
 }
 
+const reportedBusy = new WeakSet<object>()
+
+/** A shared vault write can fail many callers; report the wait only once. */
+export function reportUsageLockTimeout(error: Error, first: boolean): void {
+  reportedBusy.add(error)
+  if (first)
+    logger.warn(
+      'quota',
+      'Account usage publication unavailable: waiting for the account file lock',
+      classifySafeErrorForLog(error),
+    )
+}
+
+export function usageLockTimeoutReported(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && reportedBusy.has(error)
+}
+
 function logPublicationFailure(channel: string, error: unknown): void {
+  if (usageLockTimeoutReported(error)) return
   let level: 'error' | 'warn' = 'warn'
   try {
     if (usagePublicationRefusalIsFatal(error)) level = 'error'
@@ -113,10 +132,13 @@ function logPublicationFailure(channel: string, error: unknown): void {
     // An arbitrary thrown object may have getters that throw. Do not inspect
     // it further or let diagnostic extraction reject the detached task.
   }
+  const classification = classifySafeErrorForLog(error)
   logger[level](
     channel,
-    'Account usage publication unavailable',
-    classifySafeErrorForLog(error),
+    classification.code === 'runtime-busy'
+      ? 'Account usage publication unavailable: waiting for the account file lock'
+      : 'Account usage publication unavailable',
+    classification,
   )
 }
 
@@ -168,7 +190,10 @@ export function createNativeUsagePublisher(channel: string) {
   }
   return {
     signal: shutdown.signal,
-    hasPending: () => pending.size > 0,
+    hasPending: () => pending.size > 0 || dropped > 0,
+    countDropped(count: number) {
+      dropped += count
+    },
     // Header writes start at receipt; disposal, not attempt end, joins them.
     observe,
     publish(write: (signal: AbortSignal) => Promise<unknown>): void {

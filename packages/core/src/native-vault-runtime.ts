@@ -100,6 +100,7 @@ import {
 import type { NativeVaultPaths } from './native-vault-paths.ts'
 import { nativeVaultPaths } from './native-vault-paths.ts'
 import { nativeVaultFileAbsent } from './native-vault-seed.ts'
+import { createNativeVaultUsage } from './native-vault-usage.ts'
 import { fetchOAuthAccountProfile } from './oauth-profile.ts'
 import { NativeAuthorityError } from './pool-authority.ts'
 import type { NativePoolPaths } from './pool-paths.ts'
@@ -124,8 +125,8 @@ export interface NativeVaultRuntimeOptions {
   now?: () => number
   onLockEvent?: (event: NativeLockEvent) => void
   /**
-   * Timer functions for custody probes, watch retries, Insula's minute
-   * watchdog and the roster shutdown grace. Defaults to the global ones.
+   * Timer functions for custody probes, watch and usage retries, Insula's
+   * minute watchdog and the roster shutdown grace. Defaults to the global ones.
    */
   setTimeout?: typeof globalThis.setTimeout
   clearTimeout?: typeof globalThis.clearTimeout
@@ -228,7 +229,9 @@ export function nativeDisplayProfile(
         (error: unknown): NativeProfilePersistence =>
           error instanceof NativeCustodyError ||
           error instanceof NativeAuthorityError ||
-          (error instanceof NativeRuntimeError && error.code !== 'runtime-io')
+          (error instanceof NativeRuntimeError &&
+            error.code !== 'runtime-io' &&
+            error.code !== 'runtime-busy')
             ? 'refused'
             : 'failed',
       ),
@@ -250,6 +253,11 @@ export interface NativeVaultRuntime {
     credentialId: string | undefined,
     accountIdentity: string | undefined,
   ): string | undefined
+  pendingQuotaFailure(
+    routeId: string,
+    credentialId: string | undefined,
+    accountIdentity: string | undefined,
+  ): NativeAccountMetadataPatch['lastQuotaRefreshError']
   /** Subscribe to one discovery loop; notifications contain no credential material. */
   watch(options: NativeVaultWatchOptions): NativeVaultWatch
   initializeSettings(): Promise<void>
@@ -1122,6 +1130,25 @@ export function createNativeVaultRuntime(
     return route
   }
   const quotaObservations = new NativeQuotaObservations()
+  const usage = createNativeVaultUsage({
+    setTimeout: options.setTimeout,
+    clearTimeout: options.clearTimeout,
+    recencyOnly,
+    write: mutateReceipt,
+    sameAuthority(a, b) {
+      const left = issued.get(a)
+      const right = issued.get(b)
+      return (
+        !!left &&
+        !!right &&
+        left.logicalId === right.logicalId &&
+        left.owner === right.owner &&
+        left.generation === right.generation
+      )
+    },
+    track: (work) => quotaObservations.trackPublication(work),
+    dropped: (count) => quotaObservations.countDroppedPublications(count),
+  })
   const runtime: NativeVaultRuntime = {
     quotaObservations,
     drainQuotaPublications: () =>
@@ -1140,6 +1167,24 @@ export function createNativeVaultRuntime(
       return version === undefined
         ? undefined
         : JSON.stringify([credentialId, accountIdentity, version])
+    },
+    pendingQuotaFailure(routeId, credentialId, accountIdentity) {
+      const version = versions.get(
+        JSON.stringify([routeId, credentialId, accountIdentity]),
+      )
+      if (version === undefined) return undefined
+      return usage.quotaFailure(
+        JSON.stringify([routeId, credentialId, accountIdentity, version]),
+        (receipt) => {
+          const route = issued.get(receipt)
+          return (
+            !!route &&
+            route.owner === custody &&
+            !custody.closed &&
+            route.generation === (custody.generation ?? 0)
+          )
+        },
+      )
     },
     watch(options) {
       check()
@@ -1308,6 +1353,20 @@ export function createNativeVaultRuntime(
     },
     publish(receipt, rawPatch, signal) {
       const patch = captureNativeMetadataPatch(rawPatch)
+      const route = issued.get(receipt)
+      if (route && usageOnly(patch)) {
+        const key = JSON.stringify([
+          route.routeId,
+          receipt.credentialId,
+          receipt.assertedAccountIdentity,
+          receipt.recordVersion,
+        ])
+        const enqueue = (publicationSignal: AbortSignal) =>
+          usage.enqueue(key, receipt, patch, publicationSignal)
+        return signal
+          ? enqueue(signal)
+          : quotaObservations.trackPublication(enqueue)
+      }
       const write = (publicationSignal: AbortSignal) =>
         mutateReceipt(
           receipt,
@@ -1473,7 +1532,7 @@ export function createNativeVaultRuntime(
             now: options.now,
           })
         },
-        async (error, receipt) => {
+        (error, receipt) => {
           const matched = matchingBefore(receipt)
           const failure = nativeQuotaFailure(
             error,
@@ -1485,7 +1544,7 @@ export function createNativeVaultRuntime(
             matched?.lastQuotaRefreshError,
           )
           if (failure)
-            await quotaObservations.trackPublication((publicationSignal) =>
+            void quotaObservations.trackPublication((publicationSignal) =>
               runtime.publish(
                 receipt,
                 { lastQuotaRefreshError: failure },
@@ -1626,6 +1685,7 @@ export function createNativeVaultRuntime(
       closeRosterWatch()
       schedulePoll()
       if (shutdown.signal.aborted) return
+      usage.close()
       const finish = () => {
         shutdown.abort(new NativeCustodyError('closed'))
         unwatchAuthority()
@@ -1717,8 +1777,9 @@ export function createNativeVaultRuntime(
   async function mutateReceipt(
     receipt: NativeCustodyReceipt,
     change: (old: NativeRuntimeEntry) => NativeRuntimeEntry,
-    onSuperseded: 'refuse' | 'skip' = 'refuse',
+    onSuperseded: 'refuse' | 'skip' | (() => 'refuse' | 'skip') = 'refuse',
     signal?: AbortSignal,
+    onLocked?: () => void,
   ): Promise<boolean> {
     const route = requireIssued(receipt)
     await requireActive()
@@ -1776,7 +1837,12 @@ export function createNativeVaultRuntime(
           return current
         },
         {
-          onLockEvent: options.onLockEvent,
+          onLockEvent: onLocked
+            ? (event) => {
+                if (event.type === 'acquired') onLocked()
+                return options.onLockEvent?.(event)
+              }
+            : options.onLockEvent,
           signal,
           beforeCommit: () => assertCustodyOwner(route.owner, route.generation),
           beforeRename: async () => {
@@ -1794,7 +1860,12 @@ export function createNativeVaultRuntime(
             )
               throw new NativeRuntimeError('publication-refused')
             const superseded = (versions.get(key) ?? 0) > receipt.recordVersion
-            if (superseded && onSuperseded === 'refuse')
+            if (
+              superseded &&
+              (typeof onSuperseded === 'function'
+                ? onSuperseded()
+                : onSuperseded) === 'refuse'
+            )
               throw new NativeRuntimeError('runtime-conflict')
             assertCustodyOwner(route.owner, route.generation)
             return superseded ? 'skip' : 'publish'
@@ -1820,10 +1891,7 @@ export function createNativeVaultRuntime(
       receipt: NativeCustodyReceipt,
       transport: typeof fetch,
     ) => Promise<T>,
-    onFailure?: (
-      error: unknown,
-      receipt: NativeCustodyReceipt,
-    ) => Promise<void>,
+    onFailure?: (error: unknown, receipt: NativeCustodyReceipt) => void,
     dispatch?: QuotaRequestDispatch,
   ) {
     const combined = signalFor(signal)
@@ -1932,7 +2000,7 @@ export function createNativeVaultRuntime(
         error instanceof NativeRuntimeError
           ? error
           : nativeAccountReadError(error, responseStatus)
-      await onFailure?.(safe, served)
+      onFailure?.(safe, served)
       throw safe
     }
     check(combined)
@@ -1969,6 +2037,17 @@ function recencyOnly(patch: NativeAccountMetadataPatch): boolean {
     keys.length === 1 &&
     keys[0] === 'lastUsed' &&
     typeof patch.lastUsed === 'number'
+  )
+}
+
+function usageOnly(patch: NativeAccountMetadataPatch): boolean {
+  return Object.keys(patch).every(
+    (key) =>
+      key === 'quota' ||
+      key === 'lastUsed' ||
+      key === 'lastQuotaRefreshError' ||
+      key === 'quotaErrorClearedAt' ||
+      key === 'quotaErrorGeneration',
   )
 }
 
@@ -2040,6 +2119,8 @@ export function leaseNativeVaultRuntime(
       waitForNativeUsageDrain(quotaObservations.drain()),
     quotaLineage: (routeId, credentialId, accountIdentity) =>
       use().quotaLineage(routeId, credentialId, accountIdentity),
+    pendingQuotaFailure: (routeId, credentialId, accountIdentity) =>
+      use().pendingQuotaFailure(routeId, credentialId, accountIdentity),
     watch: (options) => {
       const watch = use().watch(options)
       watches.add(watch)

@@ -5,7 +5,10 @@ import {
   quotaSnapshotCheckedAt,
 } from './accounts.ts'
 import { logger } from './logger.ts'
-import { createNativeUsagePublisher } from './native-usage-publication.ts'
+import {
+  createNativeUsagePublisher,
+  usageLockTimeoutReported,
+} from './native-usage-publication.ts'
 import type { NativeLocalPoolBinding } from './pool-binding.ts'
 import {
   joinQuota,
@@ -235,6 +238,7 @@ export class NativeQuotaObservations extends Map<
         if (skip) return
         let kept = false
         let cancelled = false
+        let reported = false
         try {
           // Readings published after this one may already carry all of it.
           const later = poll
@@ -256,12 +260,14 @@ export class NativeQuotaObservations extends Map<
             cancelled = true
             throw error
           }
+          reported = usageLockTimeoutReported(error)
           // A quota bookkeeping failure must not reject a successful poll.
         } finally {
           if (!kept) {
             if (this.get(accountId) === observation) this.delete(accountId)
             this.forgetPoll(accountId, observation)
-            if (!cancelled) logger.warn('quota', 'Quota publication discarded')
+            if (!cancelled && !reported)
+              logger.warn('quota', 'Quota publication discarded')
           }
         }
       }),
@@ -328,5 +334,9 @@ export class NativeQuotaObservations extends Map<
 
   hasPendingPublications(): boolean {
     return this.publications.hasPending()
+  }
+
+  countDroppedPublications(count: number): void {
+    this.publications.countDropped(count)
   }
 }

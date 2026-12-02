@@ -1307,6 +1307,7 @@ test('vault quota auth failures never arm quota backoff while 429 still does', a
     await expect(f.runtime.fetchQuota('main', transport)).rejects.toMatchObject(
       { status },
     )
+    await f.runtime.drainQuotaPublications()
     const state = await readNativeRuntime(
       f.vaultPaths.runtime,
       f.vaultPaths.storageId,

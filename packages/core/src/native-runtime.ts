@@ -3,7 +3,10 @@ import { type BigIntStats, constants } from 'node:fs'
 import { lstat, mkdir, open, rename, rm } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { types as utilTypes } from 'node:util'
-import { withLock as acquireLock } from '@cortexkit/common-auth/fs'
+import {
+  withLock as acquireLock,
+  LockContentionError,
+} from '@cortexkit/common-auth/fs'
 import { fingerprintOf, POOL_LOCK_DEFAULTS } from '@cortexkit/common-auth/store'
 import type {
   AccountOperationError,
@@ -192,6 +195,7 @@ export class NativeRuntimeError extends Error {
       | 'invalid-runtime'
       | 'unsafe-runtime'
       | 'runtime-io'
+      | 'runtime-busy'
       | 'runtime-conflict'
       | 'publication-refused'
       | 'relay-inconsistent'
@@ -204,6 +208,7 @@ export class NativeRuntimeError extends Error {
         'unsafe-runtime':
           'Anthropic runtime file is not owner-only regular storage',
         'runtime-io': 'Anthropic runtime storage is unavailable',
+        'runtime-busy': 'Timed out waiting for the account file lock',
         'runtime-conflict':
           'Anthropic runtime observation is older than persisted state',
         'publication-refused': 'Anthropic runtime publication was refused',
@@ -1252,6 +1257,8 @@ async function writeNativeRuntimeOutcome(
   } catch (error) {
     if (hooks.signal?.aborted && error === hooks.signal.reason) throw error
     if (error instanceof NativeRuntimeError) throw error
+    if (error instanceof LockContentionError)
+      throw new NativeRuntimeError('runtime-busy')
     throw new NativeRuntimeError('runtime-io')
   }
 }

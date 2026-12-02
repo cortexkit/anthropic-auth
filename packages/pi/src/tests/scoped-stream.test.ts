@@ -34,6 +34,7 @@ import {
   ClaustrumCredentialError,
   type ScopedInventoryRow,
 } from '@cortexkit/claustrum-client'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import type {
   Api,
   AssistantMessage,
@@ -72,6 +73,7 @@ import {
 import { createPiNativeCommands } from '../native-commands.ts'
 import { getPiAccountStoragePath } from '../paths.ts'
 import {
+  __getPiRoutingServicesForTest,
   __prewarmPiCacheKeepForTest,
   __sendPiAnthropicRequestForTest,
   __setPiQuotaCallPauseForTest,
@@ -1889,6 +1891,7 @@ async function fixture(
   relay = false,
   local = false,
   localIdentity = () => fixtureAccountIdentity('main'),
+  onLockEvent?: (event: { name: string; type: string }) => void,
 ) {
   dir = await mkdtemp(join(tmpdir(), 'pi-scoped-stream-'))
   path = join(dir, 'accounts.json')
@@ -2004,11 +2007,17 @@ async function fixture(
   const native = getPiNativeRuntime(path, {
     connect,
     vaultPoll: { intervalMs: 0 },
-    ...(local
+    ...(local || onLockEvent
       ? {
           local: {
-            resolveIdentity: async () =>
-              getClaudeCodeIdentityForVerifiedAccount('main', localIdentity()),
+            onLockEvent,
+            ...(local && {
+              resolveIdentity: async () =>
+                getClaudeCodeIdentityForVerifiedAccount(
+                  'main',
+                  localIdentity(),
+                ),
+            }),
           },
         }
       : {}),
@@ -2056,6 +2065,82 @@ test('Pi Accounts status reports an incomplete saved vault account list', async 
   f.rows[0] = { ...f.rows[0]!, state: '' }
   expect(await runtime.vault.refresh()).toMatchObject({ complete: false })
   expect(await status()).toContain(notice)
+})
+
+test('Pi fallback skips a new quota poll while its 429 backoff save waits', async () => {
+  const waiting = lifetimes.gate()
+  let watch = false
+  const f = await fixture(
+    'fallback-first',
+    false,
+    false,
+    undefined,
+    (event) => {
+      if (
+        watch &&
+        event.name === 'native-runtime' &&
+        event.type === 'acquiring'
+      )
+        waiting.open()
+    },
+  )
+  const runtime = await f.native.service()
+  f.rows.push(row('oauth:anthropic:work', fixtureAccountIdentity('work')))
+  await runtime.vault.refresh()
+  await runtime.updateSettings((settings) => ({
+    ...settings,
+    quota: { minimumRemaining: { five_hour: 1, seven_day: 1 } },
+  }))
+  const initial = await f.native.view()
+  const fallback = initial.accounts.find(
+    (account) => account.credentialId === 'oauth:anthropic:work',
+  )
+  if (!fallback) throw new Error('Missing fixture fallback')
+  const path = nativeVaultPaths(await resolveNativePoolPaths(f.path)).runtime
+  const held = await acquireRefreshFileLock({
+    name: 'native-runtime',
+    path,
+    ttlMs: 60_000,
+  })
+  if (!held) throw new Error('Fixture lock not acquired')
+  let requests = 0
+  const transport: typeof fetch = Object.assign(
+    async () => {
+      requests++
+      return new Response('quota refused', { status: 429 })
+    },
+    { preconnect: fetch.preconnect },
+  )
+  globalThis.fetch = transport
+  watch = true
+  const first = runtime.vault
+    .fetchQuota(fallback.id, transport)
+    .catch((error: unknown) => error)
+  lifetimes.trackDetached(first)
+  try {
+    expect(await Promise.race([first, waiting.wait])).toMatchObject({
+      status: 429,
+    })
+    await waiting.wait
+    const snapshot = await f.native.view()
+    const policy = snapshot.policyStorage
+    expect(
+      policy.accounts.find((account) => account.id === fallback.id),
+    ).toMatchObject({ lastQuotaRefreshError: { status: 429 } })
+    const services = __getPiRoutingServicesForTest(f.path, snapshot)
+    const retry = spyOn(services.quotaManager, 'refreshFallback')
+    try {
+      await services.getUsableFallbackAccounts(policy)
+      expect(retry).not.toHaveBeenCalled()
+      expect(requests).toBe(1)
+      await held.assertOwned()
+    } finally {
+      retry.mockRestore()
+    }
+  } finally {
+    await held.release()
+  }
+  await runtime.drainQuotaPublications()
 })
 
 const routingMain = {
