@@ -2359,9 +2359,10 @@ async function stickyContinueFixture({
   const waits: number[] = []
   const run = (
     resume = false,
-    // null sends a user message without a timestamp, so the turn id falls
-    // back to the session id.
-    turnId: number | null = 0,
+    // null sends a user message without a timestamp, and 'userless' a
+    // context with no user message at all. Either request belongs to no
+    // turn, and its retry turn id falls back to the session id.
+    turnId: number | null | 'userless' = 0,
     beforeResume?: () => Promise<void>,
   ) => {
     const abort = new AbortController()
@@ -2370,14 +2371,17 @@ async function stickyContinueFixture({
       unnamedScope ? { ...model, id: 'claude-fable-5-2' } : model,
       {
         ...context,
-        messages: [
-          turnId === null
-            ? ({
-                role: 'user',
-                content,
-              } as unknown as Context['messages'][number])
-            : { role: 'user', content, timestamp: turnId },
-        ],
+        messages:
+          turnId === 'userless'
+            ? []
+            : [
+                turnId === null
+                  ? ({
+                      role: 'user',
+                      content,
+                    } as unknown as Context['messages'][number])
+                  : { role: 'user', content, timestamp: turnId },
+              ],
       },
       { sessionId, signal: abort.signal },
       undefined,
@@ -2949,18 +2953,76 @@ test("Pi sticky-balanced routing removal keeps a newer turn's removals when an o
   expect(f.sends.at(-1)).toBe(routingWork.credential_id)
 })
 
-test("Pi sticky-balanced routing removal orders turns as the session first sees them, even when a turn's id is not a timestamp", async () => {
+test("Pi sticky-balanced routing removal keeps a turn's removals from a request whose user message has no timestamp", async () => {
   const f = await stickyContinueFixture({ replies: [0, 403, 429] })
   if (!f.routing) throw new Error('Missing fixture routing')
-  // This turn's user message has no timestamp, so its id is the session id.
+  // This request's user message has no timestamp, so it belongs to no turn.
   expect((await f.run(false, null)).stopReason).toBe('stop')
   expect((await f.run(false, 1)).errorMessage).toContain('HTTP 429')
   expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
-  // A late request from the earlier turn must not clear the newer turn's removals.
+  // A later request without a turn must not clear the turn's removals.
   expect((await f.run(false, null)).stopReason).toBe('stop')
   expect((await f.run(false, 1)).stopReason).toBe('stop')
   expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
   expect(f.sends.at(-1)).toBe(routingWork.credential_id)
+})
+
+test("Pi sticky-balanced routing removal orders turns by their user message timestamps, so an older turn first seen late keeps off a newer turn's removals", async () => {
+  const f = await stickyContinueFixture({ replies: [403, 429, 0, 0] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  expect((await f.run(false, 1)).errorMessage).toContain('HTTP 429')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  // The older turn's first request arrives only now. It neither sees nor
+  // clears the newer turn's removals.
+  expect((await f.run(false, 0)).stopReason).toBe('stop')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([
+    routingMain,
+    routingWork,
+  ])
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  expect(f.sends.at(-1)).toBe(routingWork.credential_id)
+})
+
+test("Pi sticky-balanced routing removal keeps a turn's removals through a request with no user message in the middle of the turn", async () => {
+  const f = await stickyContinueFixture({ replies: [403, 429, 0, 0] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  expect((await f.run(false, 1)).errorMessage).toContain('HTTP 429')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  // A request with no user message belongs to no turn: the turn's removals
+  // neither leave its offers out nor end with it.
+  expect((await f.run(false, 'userless')).stopReason).toBe('stop')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([
+    routingMain,
+    routingWork,
+  ])
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  expect(f.sends.at(-1)).toBe(routingWork.credential_id)
+})
+
+test('Pi sticky-balanced routing removal lets a turn remove logins after a request with no user message removed one', async () => {
+  const f = await stickyContinueFixture({ replies: [0, 403, 429, 403, 0, 0] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+  // In the middle of the turn, a request with no user message removes main.
+  expect((await f.run(false, 'userless')).errorMessage).toContain('HTTP 429')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  // The turn still offers main, and its own 403 on main removes it.
+  f.routing.script.push(routingMain)
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+  expect(f.routing.asks().at(-2)?.candidates?.accounts).toEqual([
+    routingMain,
+    routingWork,
+  ])
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  expect(f.sends.slice(-2)).toEqual([
+    routingMain.credential_id,
+    routingWork.credential_id,
+  ])
+  // Requests with no user message keep their own removals.
+  expect((await f.run(false, 'userless')).stopReason).toBe('stop')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
 })
 
 // Hold the next model send until `release`; `reached` resolves when it arrives.

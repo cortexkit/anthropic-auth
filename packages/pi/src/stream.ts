@@ -439,10 +439,13 @@ const stickyQuotaRetries = new StickyQuotaRetryCounter()
 // Match the retry counter's bound. A host retry has a fresh routing relay,
 // but must not offer logins already left behind in the same turn.
 const MAX_PI_REMOVED_LOGIN_SESSIONS = 4_096
-const piRemovedLogins = new Map<
-  string,
-  { turnId: string; order: number; logins: Set<string> }
->()
+// Each session keeps the removals of one user turn: the newest turn that has
+// removed a login. A turn is named by its last user message's timestamp.
+const piRemovedLogins = new Map<string, { turn: number; logins: Set<string> }>()
+// Requests whose context has no timestamped user message belong to no turn.
+// Each session's such requests form one chain of their own, with removals
+// kept apart from every turn's.
+const piUnturnedRemovedLogins = new Map<string, Set<string>>()
 
 const piQuotaRetryKey = (storagePath: string, sessionId: string) =>
   JSON.stringify([storagePath, sessionId])
@@ -453,21 +456,36 @@ const piQuotaTurnId = (context: Context, sessionId: string) =>
       ?.timestamp ?? sessionId,
   )
 
+/**
+ * The user turn whose removals a request shares: its last user message's
+ * timestamp, or undefined when it has none and so belongs to its session's
+ * chain of requests without a turn.
+ */
+function piRemovalTurn(context: Context) {
+  const timestamp: unknown = context.messages.findLast(
+    (message) => message.role === 'user',
+  )?.timestamp
+  return typeof timestamp === 'number' && Number.isFinite(timestamp)
+    ? timestamp
+    : undefined
+}
+
 const piRoutingLoginKey = (
   account: Pick<NativeAccountView, 'accountIdentity' | 'credentialId'>,
 ) => JSON.stringify([account.accountIdentity, account.credentialId ?? 'local'])
 
-function piRemovedLoginKeys(key: string, turnId: string) {
+function piRemovedLoginKeys(key: string, turn: number | undefined) {
+  if (turn === undefined) return piUnturnedRemovedLogins.get(key)
   const entry = piRemovedLogins.get(key)
-  return entry?.turnId === turnId ? entry.logins : undefined
+  return entry?.turn === turn ? entry.logins : undefined
 }
 
 function piRoutingChoiceWasRemoved(
   choice: RoutingChoice,
   key: string,
-  turnId: string,
+  turn: number | undefined,
 ) {
-  return piRemovedLoginKeys(key, turnId)?.has(
+  return piRemovedLoginKeys(key, turn)?.has(
     piRoutingLoginKey({
       accountIdentity: choice.account_id,
       credentialId: choice.credential_id,
@@ -478,66 +496,57 @@ function piRoutingChoiceWasRemoved(
 const piHasRoutingAccessor = () =>
   typeof Reflect.get(globalThis, Symbol.for('cortexkit.routing')) === 'function'
 
-// Overlapping turns of one session share its single removal entry, so an
-// older turn's late write or clear must not discard a newer turn's removals.
-// Turns are ordered by when this session first sees them, never by parsing
-// their ids: an id is a user message's timestamp, or the session id when the
-// context has none.
-const MAX_PI_SEEN_TURNS = 64
-const piSeenTurns = new Map<string, Map<string, number>>()
-let piTurnSequence = 0
-
-function piTurnOrder(key: string, turnId: string) {
-  let turns = piSeenTurns.get(key)
-  if (!turns) {
-    if (piSeenTurns.size >= MAX_PI_REMOVED_LOGIN_SESSIONS) {
-      const oldest = piSeenTurns.keys().next().value
-      if (oldest !== undefined) piSeenTurns.delete(oldest)
-    }
-    turns = new Map()
-    piSeenTurns.set(key, turns)
+// Bound a map by dropping its earliest-inserted keys.
+function setBoundedPiRemovals<V>(map: Map<string, V>, key: string, value: V) {
+  map.delete(key)
+  if (map.size >= MAX_PI_REMOVED_LOGIN_SESSIONS) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
   }
-  let order = turns.get(turnId)
-  if (order === undefined) {
-    if (turns.size >= MAX_PI_SEEN_TURNS) {
-      const oldest = turns.keys().next().value
-      if (oldest !== undefined) turns.delete(oldest)
-    }
-    order = ++piTurnSequence
-    turns.set(turnId, order)
-  }
-  return order
+  map.set(key, value)
 }
 
-/** Drop the session's removals unless they belong to a turn newer than this one. */
-function clearPiRemovedLoginsBefore(key: string, turnId: string) {
-  // Every routed request passes here before it sends, so this is where its
-  // turn is first seen.
-  const order = piTurnOrder(key, turnId)
+// Overlapping turns of one session share its single turn removal entry, so an
+// older turn's late write or clear must not discard a newer turn's removals.
+// Turns are ordered by their user messages' timestamps. A request without a
+// turn never clears or writes a turn's removals, and never sees them.
+
+/** Drop the session's turn removals if they belong to a turn older than this one. */
+function clearPiRemovedLoginsBefore(key: string, turn: number | undefined) {
+  if (turn === undefined) return
   const entry = piRemovedLogins.get(key)
-  if (entry && entry.turnId !== turnId && order >= entry.order)
-    piRemovedLogins.delete(key)
+  if (entry && entry.turn < turn) piRemovedLogins.delete(key)
 }
 
 function removePiRoutingLogin(
   key: string,
-  turnId: string,
+  turn: number | undefined,
   account: NativeAccountView | undefined,
 ) {
   if (!account?.accountIdentity) return
-  const order = piTurnOrder(key, turnId)
-  let entry = piRemovedLogins.get(key)
-  if (entry && order < entry.order) return
-  if (entry?.turnId !== turnId) {
-    piRemovedLogins.delete(key)
-    if (piRemovedLogins.size >= MAX_PI_REMOVED_LOGIN_SESSIONS) {
-      const oldest = piRemovedLogins.keys().next().value
-      if (oldest !== undefined) piRemovedLogins.delete(oldest)
+  const login = piRoutingLoginKey(account)
+  if (turn === undefined) {
+    let logins = piUnturnedRemovedLogins.get(key)
+    if (!logins) {
+      logins = new Set()
+      setBoundedPiRemovals(piUnturnedRemovedLogins, key, logins)
     }
-    entry = { turnId, order, logins: new Set() }
-    piRemovedLogins.set(key, entry)
+    logins.add(login)
+    return
   }
-  entry.logins.add(piRoutingLoginKey(account))
+  let entry = piRemovedLogins.get(key)
+  if (entry && turn < entry.turn) return
+  if (entry?.turn !== turn) {
+    entry = { turn, logins: new Set() }
+    setBoundedPiRemovals(piRemovedLogins, key, entry)
+  }
+  entry.logins.add(login)
+}
+
+/** A request served: its chain needs its removals no longer. */
+function clearPiRemovedLogins(key: string, turn: number | undefined) {
+  if (turn === undefined) piUnturnedRemovedLogins.delete(key)
+  else if (piRemovedLogins.get(key)?.turn === turn) piRemovedLogins.delete(key)
 }
 
 export function clearPiStickyQuotaRetries(
@@ -710,7 +719,7 @@ export async function clearPiStickyRoutingSession(
   sessionCacheActivity.forget(sessionId)
   clearPiStickyQuotaRetries(storagePath, sessionId)
   piRemovedLogins.delete(piQuotaRetryKey(storagePath, sessionId))
-  piSeenTurns.delete(piQuotaRetryKey(storagePath, sessionId))
+  piUnturnedRemovedLogins.delete(piQuotaRetryKey(storagePath, sessionId))
   await (await getPiStickyRouter(storagePath)).clear(sessionId)
 }
 
@@ -1410,14 +1419,13 @@ async function sendAnthropicRequestAttempt(
   const realSession = options.streamOptions?.sessionId
   const retryKey =
     realSession && piQuotaRetryKey(options.storagePath, realSession)
-  const turnId = realSession && piQuotaTurnId(options.context, realSession)
+  const removalTurn = piRemovalTurn(options.context)
   const removedLogin = (
     account: Pick<NativeAccountView, 'accountIdentity' | 'credentialId'>,
   ) =>
     retryKey &&
-    turnId !== undefined &&
     piHasRoutingAccessor() &&
-    piRemovedLoginKeys(retryKey, turnId)?.has(piRoutingLoginKey(account))
+    piRemovedLoginKeys(retryKey, removalTurn)?.has(piRoutingLoginKey(account))
   const attemptWasRemoved = (attempt: PiNativeAttempt) =>
     removedLogin({
       accountIdentity: attempt.accountIdentity,
@@ -3438,10 +3446,13 @@ async function executeWithFallback(options: {
   const turnId = routingSessionId
     ? piQuotaTurnId(options.context, routingSessionId)
     : ''
+  // The turn whose removals this request shares. The sticky quota retry
+  // counter keys by turnId instead.
+  const removalTurn = piRemovalTurn(options.context)
   const sharedRouting = !!routingSessionId && piHasRoutingAccessor()
   const wasRemoved = (account: NativeAccountView) =>
     sharedRouting &&
-    piRemovedLoginKeys(retryKey, turnId)?.has(piRoutingLoginKey(account))
+    piRemovedLoginKeys(retryKey, removalTurn)?.has(piRoutingLoginKey(account))
   const vaultRefusalSnapshot = async () => {
     const current = await native.view(
       options.streamOptions?.signal,
@@ -4004,7 +4015,7 @@ async function executeWithFallback(options: {
       throw new PiForkRefusal('failed')
     }
   }
-  if (sharedRouting) clearPiRemovedLoginsBefore(retryKey, turnId)
+  if (sharedRouting) clearPiRemovedLoginsBefore(retryKey, removalTurn)
   const routingOffers = () =>
     routingCandidates(snapshot.accounts).filter(
       (account) => !wasRemoved(account),
@@ -4018,7 +4029,7 @@ async function executeWithFallback(options: {
         : routingCandidates(snapshot.accounts)
       if (
         sharedRouting &&
-        piRemovedLoginKeys(retryKey, turnId) &&
+        piRemovedLoginKeys(retryKey, removalTurn) &&
         !candidates.some((account) => account.accountIdentity)
       ) {
         routingRelay.override(routingSessionId, 'no routing offers remain')
@@ -4047,7 +4058,7 @@ async function executeWithFallback(options: {
   const removedAdvice =
     sharedRouting &&
     cachedAdvice &&
-    piRoutingChoiceWasRemoved(cachedAdvice, retryKey, turnId)
+    piRoutingChoiceWasRemoved(cachedAdvice, retryKey, removalTurn)
   if (removedAdvice) {
     routingRelay.override(routingSessionId ?? '', 'login was removed this turn')
     routingState.advice = Promise.resolve(undefined)
@@ -4286,7 +4297,7 @@ async function executeWithFallback(options: {
             !exhaustedWindow(response.headers, failure)
         }
         if (remove && !options.streamOptions?.signal?.aborted)
-          removePiRoutingLogin(retryKey, turnId, account)
+          removePiRoutingLogin(retryKey, removalTurn, account)
       }
       const sendReplacement = async (
         answer: RoutingChoice,
@@ -4562,7 +4573,7 @@ async function executeWithFallback(options: {
         const signal = options.streamOptions?.signal
         await endIfCancelled(pending, signal)
         if (removalClass) {
-          removePiRoutingLogin(retryKey, turnId, failed)
+          removePiRoutingLogin(retryKey, removalTurn, failed)
           if (!routingState.askedInStream) {
             await refreshRoutingSnapshot()
             const candidates = routingOffers()
@@ -5031,12 +5042,11 @@ export function streamCortexKitAnthropic(
             const sessionId = options?.sessionId
             if (sessionId && piHasRoutingAccessor()) {
               const retryKey = piQuotaRetryKey(storagePath, sessionId)
-              const turnId = piQuotaTurnId(context, sessionId)
+              const turn = piRemovalTurn(context)
               if (
-                (advice &&
-                  piRoutingChoiceWasRemoved(advice, retryKey, turnId)) ||
+                (advice && piRoutingChoiceWasRemoved(advice, retryKey, turn)) ||
                 (heldAccount &&
-                  piRemovedLoginKeys(retryKey, turnId)?.has(
+                  piRemovedLoginKeys(retryKey, turn)?.has(
                     piRoutingLoginKey(heldAccount),
                   ))
               )
@@ -5295,8 +5305,7 @@ export function streamCortexKitAnthropic(
       const sessionId = options?.sessionId
       if (sessionId && !piForkHeadSession(options) && piHasRoutingAccessor()) {
         const key = piQuotaRetryKey(storagePath, sessionId)
-        if (piRemovedLoginKeys(key, piQuotaTurnId(context, sessionId)))
-          piRemovedLogins.delete(key)
+        clearPiRemovedLogins(key, piRemovalTurn(context))
       }
       for (const block of output.content as Block[]) delete block.index
       stream.push({
