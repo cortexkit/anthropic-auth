@@ -1590,6 +1590,153 @@ describe('OC2 shared routing relay', () => {
     )
   })
 
+  test("the requested-model resend after a fallback target's 400 goes out under the attempt's routing hold while the login's refusal is confirmed", async () => {
+    const rounds = new core.RefusalFallbackRoundEngine()
+    const physical: Array<string | null> = []
+    const f = await heldRoutingRetry({
+      modelID: 'claude-opus-5',
+      rounds,
+      fetch: Object.assign(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          physical.push(new Headers(init?.headers).get('authorization'))
+          return new Response(
+            [
+              'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_confirmed_resend","model":"claude-opus-5","content":[]}}\n\n',
+              'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ].join(''),
+            {
+              headers: {
+                'content-type': 'text/event-stream',
+                'request-id': 'req_confirmed_resend',
+              },
+            },
+          )
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    startRoundBeforeNextPlan(rounds)
+    const admit = spyOn(f.native, 'admitRequest')
+    f.advance(f.delay + 1)
+    const held = await f.host.send(f.input, undefined, { stream: true })
+    const claimed = admit.mock.calls[0]?.[0]
+    if (!claimed) throw new Error('The held send was not admitted')
+    // The first send's five-hour refusal is confirmed for an hour, so the
+    // login refuses a send from another session, which holds no claim on it.
+    const refusals: string[] = []
+    expect(
+      await f.native.authorizeAccount(
+        { ...f.input, sessionID: 'ses_outside_the_hold' },
+        'main',
+        (reason) => {
+          refusals.push(reason)
+        },
+      ),
+    ).toBeUndefined()
+    expect(refusals).toEqual(['account-policy'])
+
+    const response = await f.host.response(
+      held,
+      400,
+      f.input,
+      {
+        'content-type': 'application/json',
+        'request-id': 'req_target_rejected',
+      },
+      '{"type":"error","error":{"type":"invalid_request_error","message":"target rejected"}}',
+    )
+    expect(response.status).toBe(200)
+    expect(physical).toEqual([
+      `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+    ])
+    // The resend's credential lookup names the attempt that claimed the hold.
+    expect(
+      f.authorize.mock.calls.flatMap(([input]) =>
+        input.extraSend ? [input.extraSend] : [],
+      ),
+    ).toEqual([
+      {
+        kind: 'source-resend',
+        credentialId: defaultLogin.credential_id,
+        attemptId: claimed.attemptId,
+      },
+    ])
+  })
+
+  test('the rotated local credential after a 401 goes out under the routing hold of the attempt it repeats', async () => {
+    const now = Math.floor(Date.now() / 1000) * 1000
+    setSystemTime(new Date(now))
+    cleanups.push(() => {
+      setSystemTime()
+    })
+    const fixture = await local({
+      refreshToken: async () => ({
+        access: 'sk-ant-oat01-local-newer',
+        refresh: 'rotated-refresh',
+        expires: Date.now() + 3_600_000,
+        expiresIn: 3600,
+      }),
+      resolveIdentity: async () => ({
+        accountUuid: identity as ProviderAccountUuid,
+        deviceId: 'fixture',
+        sessionId: 'fixture',
+      }),
+    })
+    await fixture.runtime.updateSettings((settings) => {
+      settings.routing = { mode: 'sticky-balanced' }
+    })
+    const clock = capacityClock()
+    const relay = core.createRoutingRelay(async () => undefined, clock)
+    const createRelay = spyOn(core, 'createRoutingRelay').mockReturnValue(relay)
+    cleanups.push(() => createRelay.mockRestore())
+    const native = source(fixture.runtime, fixture.paths, cleanups, clock)
+    const classify = spyOn(native, 'limitFromResponse')
+    const host = await retryHost(native)
+    const login = { account_id: identity, credential_id: 'local' }
+    let answer: unknown = login
+    bridge(() => answer)
+
+    const first = await host.send()
+    expect(first.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-native-only',
+    )
+    await host.response(first, 429, scope, fiveHourRefusal(now + 3_600_000))
+    const delay = 2_000
+    answer = { ...login, hold: { retry_after_ms: delay } }
+    expect(await host.retry(false)).toEqual({ retry: true, delay })
+    clock.advance(delay + 1)
+    setSystemTime(new Date(Date.now() + delay + 1))
+    const held = await host.send()
+    expect(held.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-native-only',
+    )
+
+    // Anthropic rejects the held send's credential, and the local store
+    // refreshes it.
+    await host.response(held, 401)
+    expect(
+      ((await classify.mock.results.at(-1)?.value) as LimitSignal | undefined)
+        ?.reason,
+    ).toMatch(/^local-newer:/)
+    expect(await host.retry(false, scope, undefined, undefined, 2)).toEqual({
+      retry: true,
+      delay: 0,
+    })
+    // The first send's five-hour refusal is confirmed for an hour, so the
+    // login refuses a send from another session, which holds no claim on it.
+    expect(
+      await native.authorizeAccount(
+        { ...scope, sessionID: 'ses_outside_the_hold' },
+        'main',
+      ),
+    ).toBeUndefined()
+    const rotated = await host.send()
+    expect(rotated.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-local-newer',
+    )
+  })
+
   test.each(['another agent', 'a new request'] as const)(
     'a routing reservation stays with its retry when %s chooses in the same session',
     async (sibling) => {
@@ -8074,7 +8221,10 @@ describe('OC2 source over actual native services', () => {
     expect(polls).toBe(1)
   })
 
-  test('OpenCode 2 chooses main instead of a terminal hold when the poll after a restart disproves a saved header zero', async () => {
+  // After a restart, main's only reading is a saved header zero while work was
+  // just refused until a known reset, so a terminal hold looks due until the
+  // paid route's poll shows main has half of its window left.
+  async function savedHeaderZeroBeforeTerminalHold() {
     const fixture = await local()
     const now = Math.floor(Date.now() / 1000) * 1000
     setSystemTime(new Date(now))
@@ -8179,6 +8329,12 @@ describe('OC2 source over actual native services', () => {
       ),
     })
     cleanups.push(() => afterRestart.close())
+    return { afterRestart, checkedAt, polls: () => polls }
+  }
+
+  test('OpenCode 2 chooses main instead of a terminal hold when the poll after a restart disproves a saved header zero', async () => {
+    const { afterRestart, checkedAt, polls } =
+      await savedHeaderZeroBeforeTerminalHold()
     setSystemTime(new Date(checkedAt))
     // Read before the poll, both logins wait for a known reset. The paid
     // route's poll shows main has half of its window left, so main serves.
@@ -8192,7 +8348,29 @@ describe('OC2 source over actual native services', () => {
         },
       }),
     ).toBe('main')
-    expect(polls).toBe(1)
+    expect(polls()).toBe(1)
+  })
+
+  test('OpenCode 2 stop text does not announce a terminal hold when the poll after a restart disproves a saved header zero', async () => {
+    const { afterRestart, checkedAt, polls } =
+      await savedHeaderZeroBeforeTerminalHold()
+    setSystemTime(new Date(checkedAt))
+    const auth = await afterRestart.authorizeAccount(scope, 'main')
+    if (auth?.route !== 'oauth')
+      throw new Error('Native OAuth was not admitted')
+    const before = polls()
+    // Work's 429 asks for the stop text. The paid route's poll shows main has
+    // half of its window left, so the retry chooser would pick main; the
+    // text must not tell the user to wait for a reset.
+    expect(
+      await afterRestart.quotaStopMessage?.({
+        ...context(auth.provenance),
+        accountId: 'work',
+        status: 429,
+        hostAttempt: 1,
+      }),
+    ).toBeUndefined()
+    expect(polls() - before).toBe(1)
   })
 
   test('local serving uses positive native proof and never the poisoned legacy credentials', async () => {

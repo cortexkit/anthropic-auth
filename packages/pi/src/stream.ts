@@ -446,6 +446,9 @@ const piRemovedLogins = new Map<string, { turn: number; logins: Set<string> }>()
 // Each session's such requests form one chain of their own, with removals
 // kept apart from every turn's.
 const piUnturnedRemovedLogins = new Map<string, Set<string>>()
+// The newest user turn each session has started, named like a turn above. A
+// request from a turn newer than this one starts a new user turn.
+const piLatestTurns = new Map<string, number>()
 
 const piQuotaRetryKey = (storagePath: string, sessionId: string) =>
   JSON.stringify([storagePath, sessionId])
@@ -510,10 +513,22 @@ function setBoundedPiRemovals<V>(map: Map<string, V>, key: string, value: V) {
 // older turn's late write or clear must not discard a newer turn's removals.
 // Turns are ordered by their user messages' timestamps. A request without a
 // turn never clears or writes a turn's removals, and never sees them.
+// The removals of requests without a turn end when a new user turn starts, so
+// one such request that removed a login and never succeeded does not keep that
+// login off every later such request in the session.
 
-/** Drop the session's turn removals if they belong to a turn older than this one. */
+/**
+ * At the start of a turn's request: drop the session's turn removals if they
+ * belong to an older turn, and, when this request starts a new user turn, the
+ * removals of the session's requests without a turn.
+ */
 function clearPiRemovedLoginsBefore(key: string, turn: number | undefined) {
   if (turn === undefined) return
+  const latest = piLatestTurns.get(key)
+  if (latest === undefined || latest < turn) {
+    setBoundedPiRemovals(piLatestTurns, key, turn)
+    piUnturnedRemovedLogins.delete(key)
+  }
   const entry = piRemovedLogins.get(key)
   if (entry && entry.turn < turn) piRemovedLogins.delete(key)
 }
@@ -720,6 +735,7 @@ export async function clearPiStickyRoutingSession(
   clearPiStickyQuotaRetries(storagePath, sessionId)
   piRemovedLogins.delete(piQuotaRetryKey(storagePath, sessionId))
   piUnturnedRemovedLogins.delete(piQuotaRetryKey(storagePath, sessionId))
+  piLatestTurns.delete(piQuotaRetryKey(storagePath, sessionId))
   await (await getPiStickyRouter(storagePath)).clear(sessionId)
 }
 

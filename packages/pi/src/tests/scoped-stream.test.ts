@@ -3025,6 +3025,27 @@ test('Pi sticky-balanced routing removal lets a turn remove logins after a reque
   expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
 })
 
+test('Pi sticky-balanced routing removal offers a login removed by a failed request with no user message again once a new turn starts', async () => {
+  const f = await stickyContinueFixture({ replies: [0, 403, 429, 0, 0] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+  // A request with no user message removes main and never succeeds.
+  expect((await f.run(false, 'userless')).errorMessage).toContain('HTTP 429')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  // A new user turn starts and is served.
+  expect((await f.run(false, 2)).stopReason).toBe('stop')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([
+    routingMain,
+    routingWork,
+  ])
+  // The next request with no user message is offered main again.
+  expect((await f.run(false, 'userless')).stopReason).toBe('stop')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([
+    routingMain,
+    routingWork,
+  ])
+})
+
 // Hold the next model send until `release`; `reached` resolves when it arrives.
 function holdModelSend(when: () => boolean) {
   const reached = Promise.withResolvers<void>()

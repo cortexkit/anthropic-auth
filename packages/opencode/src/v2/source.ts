@@ -3119,7 +3119,7 @@ export function createNativeAnthropicSource(
       const signal = responseSignal(state, input.signal)
       const active = { signal }
       const modelID = state.scope.modelID
-      const snapshot = await readSnapshot(signal, modelID)
+      let snapshot = await readSnapshot(signal, modelID)
       const retry: ChooseAccountInput = {
         ...input,
         modelID,
@@ -3172,13 +3172,32 @@ export function createNativeAnthropicSource(
               },
             )
           })
-      const terminal = await terminalPoolDecision(
+      let terminalZeroDisproved = false
+      let terminal = await terminalPoolDecision(
         retry,
         snapshot,
         modelID,
         advice,
         active,
+        () => {
+          terminalZeroDisproved = true
+        },
       )
+      // The wait was timed from main's saved header zero, which the paid
+      // route's poll just disproved. Decide again with the reading that poll
+      // saved, as the retry chooser does, so the text matches its choice.
+      // That poll is recorded for this retry, so main is not polled again for
+      // the saved zero.
+      if (terminalZeroDisproved) {
+        snapshot = await readSnapshot(signal, modelID)
+        terminal = await terminalPoolDecision(
+          retry,
+          snapshot,
+          modelID,
+          advice,
+          active,
+        )
+      }
       if (terminal) {
         const waiting = createQuotaRefusalResponse(
           'No Claude account can take this request until a quota window resets.',
