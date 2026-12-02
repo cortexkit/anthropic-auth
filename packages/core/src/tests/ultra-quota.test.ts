@@ -346,7 +346,6 @@ test('newer Ultra poll clears a stored five-hour window and older observations c
   }
   for (const reading of [
     joinQuota(merged, header, Date.now()),
-    joinQuota(merged, header, Date.now()),
     fromNativeQuotaMap(
       nativeQuotaCodec.merge(
         toNativeQuotaMap(merged),

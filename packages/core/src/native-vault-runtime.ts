@@ -1183,7 +1183,10 @@ export function createNativeVaultRuntime(
           receipt,
           // The quota in the patch joins the saved quota field by field, so
           // an older reading can no longer replace newer ones and needs no
-          // refusal of its own.
+          // refusal of its own. prime and authLineageId are applied as sent,
+          // with no order check; they rely on their callers never sending
+          // them with quota (incrementPrimeUsage and getOrCreateAuthLineage
+          // write them on their own).
           (old) => applyNativeMetadataPatch(old, patch),
           recencyOnly(patch) ? 'skip' : 'refuse',
           publicationSignal,

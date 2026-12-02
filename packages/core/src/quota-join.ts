@@ -696,9 +696,17 @@ export function headerOnlyQuota(
 
 /**
  * Join two quota snapshots of one login, field by field. For rows this
- * release writes, the result doesn't depend on argument order or grouping,
- * and joining a snapshot with itself changes nothing. `now` bounds clocks
- * that lie in the future.
+ * release writes, the result doesn't depend on argument order, and joining a
+ * snapshot with itself changes nothing. Grouping doesn't change it either,
+ * with these exceptions, because the stored format has one clock where
+ * several would be needed:
+ * - fallbackAdvised and a header binding window, dated by the row's newest
+ *   header evidence;
+ * - a poll that read no standard window, whose poll group is dated by an
+ *   older five-hour absence;
+ * - a header window read in the same millisecond as the poll clock, which
+ *   makes the next reader treat the poll clock as unknown.
+ * `now` bounds clocks that lie in the future.
  */
 export function joinQuota(
   a: OAuthQuotaSnapshot | undefined,
