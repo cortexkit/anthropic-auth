@@ -655,6 +655,9 @@ export function createNativeCustody(
       clearTimeoutImpl: clearTimer,
       onTransportLost: () => vaultLost('custody'),
       onReachable: () => vaultRecovered('custody'),
+      // A hosted custody is created only after the accessor connects, so its
+      // first vault answer, even a refusal, ends a warning logged before then.
+      onFirstAnswer: () => vaultRecovered('accessor'),
       // Supply logger callbacks so common-auth cannot select its default logger.
       // Only the fixed messages below reach the caller; record details never do.
       logger: {

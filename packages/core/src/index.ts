@@ -7,6 +7,8 @@ export {
   askRouting,
   type ReportRoutingInput,
   reportRouting,
+  SELECTION_WAIT_ENDED_MESSAGE,
+  SIGN_IN_REQUIRED_MESSAGE,
 } from '@cortexkit/common-auth/routing-accessor'
 export type {
   CommandResult,

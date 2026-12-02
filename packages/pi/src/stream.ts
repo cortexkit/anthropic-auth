@@ -4059,6 +4059,9 @@ async function executeWithFallback(options: {
           requestId: hostRequestId,
           capacityWait: 'wait',
           maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
+          // A session with no pinned account waits, with no time limit, for
+          // routing to select one; Esc cancels it through the stream signal.
+          waitsForSelection: assignment === undefined,
           signal: options.streamOptions?.signal,
           onCapacityWait: options.onCapacityWait,
           warmCredentialId: routingWarmCredential(

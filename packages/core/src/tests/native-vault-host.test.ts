@@ -1090,6 +1090,67 @@ test('shared custody takes over an accessor warning without resetting its clock'
   ])
 })
 
+test('a hosted vault answer that refuses authorization ends an accessor outage', async () => {
+  flip(true)
+  delete globals[symbol]
+  const clock = vaultOutageClock(now)
+  const records: unknown[][] = []
+  const connect = mock(async () => {
+    throw new Error('native connector forbidden')
+  })
+  const custody = createNativeCustody({
+    host: 'opencode',
+    ...clock,
+    connect,
+    logger: {
+      warn: (...args) => records.push(['warn', ...args]),
+      info: (...args) => records.push(['info', ...args]),
+      debug: () => {},
+    },
+  })
+  cleanup.push(() => custody.close())
+  const loss = [
+    'warn',
+    'vault unreachable; Claude requests fail until it answers',
+    { class: 'vault-unreachable' },
+  ]
+  await expect(custody.discover()).rejects.toMatchObject({
+    code: 'vault-unreachable',
+  })
+  clock.set(now + 1_000)
+  const relay = outageClient()
+  const get = relay.owned.getScoped
+  relay.owned.getScoped = async (...args) => ({
+    ...(await get(...args)),
+    accountId: '',
+  })
+  host(relay.owned)
+  // A request refused locally, before any vault call, is no vault answer.
+  await expect(
+    custody.authorize({ credentialId: '', accountIdentity: accountId }),
+  ).rejects.toMatchObject({ code: 'route-unavailable' })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  expect(records).toEqual([loss])
+
+  clock.set(now + 2_000)
+  await expect(custody.authorize(identity)).rejects.toMatchObject({
+    code: 'identity-unasserted',
+  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  const recovery = ['info', 'vault reachable again', { downMs: 2_000 }]
+  expect(records).toEqual([loss, recovery])
+
+  // A later real transport loss logs a fresh warning.
+  clock.set(now + 3_000)
+  relay.fail()
+  await expect(custody.discover()).rejects.toMatchObject({
+    code: 'vault-unreachable',
+  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  expect(records).toEqual([loss, recovery, loss])
+  expect(connect).not.toHaveBeenCalled()
+})
+
 test('hosted vault forwards outage and recovery notices with fixed payloads', async () => {
   const timers = vaultOutageClock(now)
   const f = await fixture(timers)

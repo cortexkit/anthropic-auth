@@ -2045,6 +2045,10 @@ export function createNativeAnthropicSource(
                   {
                     ...askOptions,
                     requestId: hostRequestId,
+                    // Only a run with no pinned account waits for routing to
+                    // select one; a pinned run keeps its account as before.
+                    waitsForSelection:
+                      input.phase === 'request' && assignment === undefined,
                   },
                 )
               // Response handling has already scheduled the exhausted report.

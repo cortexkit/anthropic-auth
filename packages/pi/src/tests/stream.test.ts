@@ -1901,6 +1901,102 @@ describe('Pi shared routing relay', () => {
     expect(f.sends).toEqual([])
   })
 
+  test('Pi waits through selection refusals past its no-answer limit until Esc cancels, without sending', async () => {
+    const { storagePath, sends } = await fixture()
+    let now = 1_800_000_000_000
+    const sleeps: number[] = []
+    const relay = core.createRoutingRelay(undefined, {
+      now: () => now,
+      sleep: async (ms) => {
+        sleeps.push(ms)
+        now += ms
+      },
+    })
+    const controller = new AbortController()
+    const requests: Record<string, unknown>[] = []
+    globals[routingKey] = () => ({
+      accountFor: async (request: Record<string, unknown>) => {
+        requests.push(request)
+        // Twelve 30-second refusals outlast Pi's four-minute no-answer limit.
+        if (requests.length === 12) controller.abort()
+        return {
+          refused: {
+            code: 'account_selection_refused',
+            routing_code: 'account_selection_unavailable',
+            retry_after_secs: 30,
+          },
+        }
+      },
+    })
+    await expect(
+      __executePiWithFallbackForTest({
+        model: anthropicModel,
+        context: anthropicContext,
+        storagePath,
+        streamOptions: {
+          sessionId: 'ses_pi_selection_wait',
+          signal: controller.signal,
+        },
+        routingState: { relay },
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' })
+    expect(requests).toHaveLength(12)
+    expect(requests[0]?.waits_for_selection).toBe(true)
+    expect(requests).toEqual(Array(requests.length).fill(requests[0]))
+    expect(sleeps).toEqual(Array(11).fill(30_000))
+    expect(sends).toEqual([])
+  })
+
+  test('Pi sends on the selected account after a selection wait and does not wait once pinned', async () => {
+    const f = await fixture()
+    const requests: Record<string, unknown>[] = []
+    globals[routingKey] = () => ({
+      accountFor: async (request: Record<string, unknown>) => {
+        requests.push(request)
+        if (requests.length === 1)
+          return {
+            refused: {
+              code: 'account_selection_refused',
+              routing_code: 'account_selection_unavailable',
+              retry_after_secs: 0,
+            },
+          }
+        // Silence after a selection refusal must not hand the request to
+        // Pi's own account choice.
+        if (requests.length === 2) return null
+        return {
+          account_id: fixtureAccountIdentity('fallback'),
+          credential_id: 'local',
+        }
+      },
+    })
+    expect((await f.send().result()).stopReason).toBe('stop')
+    expect(requests).toHaveLength(3)
+    expect(requests[0]?.waits_for_selection).toBe(true)
+    expect(f.sends).toEqual(['Bearer sk-ant-oat01-fallback-access'])
+
+    expect((await f.send().result()).stopReason).toBe('stop')
+    expect(requests).toHaveLength(4)
+    expect(requests[3]).not.toHaveProperty('waits_for_selection')
+  })
+
+  test('Pi ends the turn with the shared sign-in message when routing needs a new sign-in', async () => {
+    const f = await fixture()
+    globals[routingKey] = () => ({
+      accountFor: async () => ({
+        refused: {
+          code: 'account_selection_final',
+          routing_code: 'auth_required',
+        },
+      }),
+    })
+    const result = await f.send().result()
+    expect(result.stopReason).toBe('error')
+    expect(result.errorMessage).toBe(core.SIGN_IN_REQUIRED_MESSAGE)
+    expect(isRetryableAssistantError(result)).toBe(false)
+    expect(f.sends).toEqual([])
+  })
+
   test.each(['slot opens', 'Escape cancels'])(
     'Pi shows and clears its capacity wait message when %s',
     async (outcome) => {

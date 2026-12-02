@@ -176,6 +176,145 @@ test('routing refusal uses fixed text and explicit retry seconds before reset ti
   })
 })
 
+const selectionUnavailable = (retryAfterSecs?: number) => ({
+  refused: {
+    code: 'account_selection_refused',
+    routing_code: 'account_selection_unavailable',
+    ...(retryAfterSecs !== undefined && { retry_after_secs: retryAfterSecs }),
+  },
+})
+
+test('only an ask from a run without an account asks routing to wait for a selection', async () => {
+  const requests: Record<string, unknown>[] = []
+  globals[key] = () => ({
+    accountFor: async (request: Record<string, unknown>) => {
+      requests.push(request)
+      return capacitySelection
+    },
+  })
+  const { clock } = fakeClock()
+  const relay = createRoutingRelay(undefined, clock)
+  const options = { capacityWait: { maxInRequestMs: 240_000 } } as const
+  await relay.accountFor('session', 'model', [capacityAccount], {
+    ...options,
+    waitsForSelection: true,
+  })
+  await relay.accountFor('session', 'model', [capacityAccount], options)
+  // A continue ask always comes from a run that holds an account, even if a
+  // caller passes the flag through a wider options object.
+  await relay.continueAfterLimit(
+    'session',
+    'model',
+    [capacityAccount],
+    { ...capacityAccount, limitWindow: 'five_hour' },
+    { ...options, waitsForSelection: true } as typeof options,
+  )
+  expect(requests.map((request) => request.waits_for_selection)).toEqual([
+    true,
+    undefined,
+    undefined,
+  ])
+  expect(requests[2]?.mode).toBe('continue')
+})
+
+test('a selection refusal is asked again after its retry time, and later silence never falls back to a local choice', async () => {
+  const requests: Record<string, unknown>[] = []
+  const notices: string[] = []
+  const answers: unknown[] = [
+    selectionUnavailable(7),
+    selectionUnavailable(120),
+    null,
+    capacitySelection,
+  ]
+  globals[key] = () => ({
+    accountFor: async (request: Record<string, unknown>) => {
+      requests.push(request)
+      return answers.shift()
+    },
+  })
+  const { clock, sleeps } = fakeClock()
+  const relay = createRoutingRelay(undefined, clock)
+  expect(
+    await relay.accountFor('session', 'model', [capacityAccount], {
+      capacityWait: 'wait',
+      maxNoAnswerWaitMs: 240_000,
+      waitsForSelection: true,
+      onCapacityWait: () => {
+        notices.push('capacity')
+        return () => {}
+      },
+    }),
+  ).toEqual(capacitySelection)
+  // 120 seconds is clamped to routing's 30-second maximum; silence after a
+  // refusal is asked again after one second.
+  expect(sleeps).toEqual([7_000, 30_000, 1_000])
+  expect(requests).toHaveLength(4)
+  expect(requests).toEqual(Array(requests.length).fill(requests[0]))
+  expect(relay.admitted('session', capacityAccount)).toBe(true)
+  // A selection wait is not a wait for a free account slot.
+  expect(notices).toEqual([])
+})
+
+test('the caller bound ends a selection wait with the shared message and no capacity reset', async () => {
+  let asks = 0
+  globals[key] = () => ({
+    accountFor: async () => {
+      asks++
+      return selectionUnavailable(30)
+    },
+  })
+  const { clock, sleeps } = fakeClock()
+  const start = clock.now()
+  const error = await createRoutingRelay(undefined, clock)
+    .accountFor('session', 'model', [capacityAccount], {
+      capacityWait: { maxInRequestMs: 240_000, stopWithinBudget: true },
+      waitsForSelection: true,
+    })
+    .then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+  expect(error).toBeInstanceOf(RoutingRefusalError)
+  expect(error).toMatchObject({
+    message: routingAccessor.SELECTION_WAIT_ENDED_MESSAGE,
+    code: 'account_selection_refused',
+    reason: 'selection_wait_ended',
+    status: 403,
+    resetsAtMs: undefined,
+    retryAfterSecs: undefined,
+  })
+  // The last 30-second wait would leave no room to ask before the bound.
+  expect(sleeps).toEqual(Array(7).fill(30_000))
+  expect(asks).toBe(8)
+  expect(clock.now() - start).toBe(210_000)
+  const body = (await (error as RoutingRefusalError).response().json()) as {
+    error: { message: string }
+  }
+  expect(body.error.message).toBe(routingAccessor.SELECTION_WAIT_ENDED_MESSAGE)
+})
+
+test('a final refusal that needs a new sign-in carries the shared sign-in message', async () => {
+  globals[key] = () => ({
+    accountFor: async () => ({
+      refused: {
+        code: 'account_selection_final',
+        routing_code: 'auth_required',
+      },
+    }),
+  })
+  await expect(
+    createRoutingRelay().accountFor('session', 'model', [capacityAccount], {
+      capacityWait: 'wait',
+      waitsForSelection: true,
+    }),
+  ).rejects.toMatchObject({
+    code: 'account_selection_final',
+    routingCode: 'auth_required',
+    status: 403,
+    message: routingAccessor.SIGN_IN_REQUIRED_MESSAGE,
+  })
+})
+
 const capacityAccount = {
   accountIdentity: 'account',
   credentialId: 'credential',

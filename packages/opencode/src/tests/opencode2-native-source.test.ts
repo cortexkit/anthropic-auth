@@ -2444,6 +2444,101 @@ describe('OC2 shared routing relay', () => {
     expect(asks).toBe(1)
   })
 
+  function selectionUnavailable(retryAfterSecs: number) {
+    return {
+      refused: {
+        code: 'account_selection_refused',
+        routing_code: 'account_selection_unavailable',
+        retry_after_secs: retryAfterSecs,
+      },
+    }
+  }
+
+  test('OC2 waits for routing to select an account for an unpinned run and never sends on its own choice meanwhile', async () => {
+    const f = await vaultWithFallback()
+    const clock = capacityClock()
+    const native = source(f.runtime, f.paths, cleanups, clock)
+    const authorize = spyOn(native, 'authorizeAccount')
+    const host = await retryHost(native)
+    const requests: Record<string, unknown>[] = []
+    const workAnswer = {
+      account_id: fallbackIdentity,
+      credential_id: 'oauth:anthropic:work',
+    }
+    bridge((request) => {
+      requests.push(request)
+      if (requests.length > 4) return workAnswer
+      expect(authorize).not.toHaveBeenCalled()
+      // Two refusals, then silence: the plugin must still not use its own
+      // login, which would be the default account here.
+      return requests.length <= 2 ? selectionUnavailable(5) : null
+    })
+
+    const first = await host.send()
+    expect(first.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic:work',
+    )
+    expect(requests).toHaveLength(5)
+    expect(requests[0]?.waits_for_selection).toBe(true)
+    expect(requests).toEqual(Array(requests.length).fill(requests[0]))
+    expect(clock.sleep.mock.calls.map(([ms]) => ms)).toEqual([
+      5_000, 5_000, 1_000, 1_000,
+    ])
+    expect((await host.response(first, 200)).ok).toBe(true)
+
+    // The session now has a pinned account, so its next ask does not wait.
+    await host.send()
+    expect(requests).toHaveLength(6)
+    expect(requests[5]).not.toHaveProperty('waits_for_selection')
+  })
+
+  test('OC2 ends an unanswered selection wait at its four-minute bound with the shared message', async () => {
+    const f = await vaultWithFallback()
+    const clock = capacityClock()
+    const native = source(f.runtime, f.paths, cleanups, clock)
+    const authorize = spyOn(native, 'authorizeAccount')
+    const host = await retryHost(native)
+    const start = clock.now()
+    let asks = 0
+    bridge(() => {
+      asks++
+      return selectionUnavailable(30)
+    })
+
+    const error = await host.send().then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toBe(core.SELECTION_WAIT_ENDED_MESSAGE)
+    expect(asks).toBeGreaterThan(1)
+    expect(clock.now() - start).toBeLessThanOrEqual(240_000)
+    expect(authorize).not.toHaveBeenCalled()
+  })
+
+  test('OC2 ends the turn with the shared sign-in message when routing needs a new sign-in', async () => {
+    const f = await vaultWithFallback()
+    const clock = capacityClock()
+    const native = source(f.runtime, f.paths, cleanups, clock)
+    const authorize = spyOn(native, 'authorizeAccount')
+    const host = await retryHost(native)
+    bridge(() => ({
+      refused: {
+        code: 'account_selection_final',
+        routing_code: 'auth_required',
+      },
+    }))
+
+    const error = await host.send().then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    expect((error as Error | undefined)?.message).toBe(
+      core.SIGN_IN_REQUIRED_MESSAGE,
+    )
+    expect(authorize).not.toHaveBeenCalled()
+  })
+
   test('aborting an OC2 capacity wait cancels the in-flight routing ask', async () => {
     const f = await vaultWithFallback()
     const clock = capacityClock()
@@ -2843,8 +2938,9 @@ describe('OC2 shared routing relay', () => {
     const restarted = source(f.runtime, f.paths)
     expect(await restarted.chooseAccount(scope)).toBe('main')
     const plain = expectedVaultRoutingAsk(true)
+    // Only the first ask comes from a run with no pinned account.
     expect(requests).toEqual([
-      plain,
+      { ...plain, waits_for_selection: true },
       { ...plain, warm_credential: 'oauth:anthropic' },
       { ...plain, warm_credential: 'oauth:anthropic' },
     ])
@@ -2881,7 +2977,7 @@ describe('OC2 shared routing relay', () => {
       cleanups.push(() => read.mockRestore())
       expect(await native.chooseAccount(scope)).not.toBe('main')
       expect(requests).toEqual([
-        expectedVaultRoutingAsk(true),
+        { ...expectedVaultRoutingAsk(true), waits_for_selection: true },
         expectedVaultRoutingAsk(false),
       ])
     },

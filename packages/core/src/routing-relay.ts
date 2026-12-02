@@ -4,6 +4,8 @@ import {
   askRoutingUntilCapacity,
   type RoutingCandidate,
   type RoutingRefusal,
+  SELECTION_WAIT_ENDED_MESSAGE,
+  SIGN_IN_REQUIRED_MESSAGE,
 } from '@cortexkit/common-auth/routing-accessor'
 import type { OAuthQuotaSnapshot } from './accounts.ts'
 import { clampHostRetryMs, MAX_HOST_RETRY_MS } from './host-retry.ts'
@@ -28,6 +30,9 @@ const ROUTING_ASK_DEADLINE_MS = 2_000
 // Leave room in the request budget for common-auth to wait up to 500 ms
 // for the bridge to settle after the ask deadline.
 const ROUTING_ASK_WINDOW_MS = ROUTING_ASK_DEADLINE_MS + 500
+// Pause before asking again when routing goes quiet during a wait for it to
+// select an account; common-auth uses the same one-second minimum.
+const SELECTION_SILENCE_RETRY_MS = 1_000
 export type RoutingChoice = {
   account_id: string
   credential_id: string
@@ -41,6 +46,14 @@ type RoutingAskOptions = {
   signal?: AbortSignal
   warmCredentialId?: string
   onCapacityWait?: () => () => void
+  /**
+   * Set only on the first placement ask of a request whose run holds no
+   * account yet. Routing may then answer that no account can be selected right
+   * now; the ask waits and asks again instead of returning, and once that has
+   * happened it never hands the request back to the plugin's own login choice.
+   * The wait stops at the `capacityWait` bound, if there is one.
+   */
+  waitsForSelection?: boolean
 }
 type ContinueAsk = Extract<AskRoutingInput, { mode: 'continue' }>
 type AskForm =
@@ -166,7 +179,13 @@ const CAPACITY_STOP_MESSAGE =
 /** Fixed text avoids exposing router internals. */
 export class RoutingRefusalError extends Error {
   readonly code: RoutingRefusal['refused']['code']
-  readonly reason?: 'no_answer'
+  /**
+   * `no_answer`: a capacity wait ended because routing stopped answering.
+   * `selection_wait_ended`: the request's own time bound ended a wait for
+   * routing to select an account.
+   */
+  readonly reason?: 'no_answer' | 'selection_wait_ended'
+  readonly routingCode?: string
   readonly retryAfterSecs?: number
   readonly resetsAtMs?: number
   readonly status: number
@@ -177,20 +196,33 @@ export class RoutingRefusalError extends Error {
     manualCapacityRetry = false,
     reason?: RoutingRefusalError['reason'],
   ) {
+    // Thalamus recognises the two common-auth messages only as exact whole
+    // messages, so they are passed on unchanged.
     super(
-      refusal.code === 'account_selection_final'
-        ? 'Shared routing refused an account for this request.'
-        : refusal.code === 'concurrency_full'
-          ? manualCapacityRetry
-            ? CAPACITY_STOP_MESSAGE
-            : 'Every Claude account is at its concurrent-request limit. Retrying when a slot frees.'
-          : 'Shared routing has no account for this request right now.',
+      reason === 'selection_wait_ended'
+        ? SELECTION_WAIT_ENDED_MESSAGE
+        : refusal.code === 'account_selection_final'
+          ? refusal.routingCode === 'auth_required'
+            ? SIGN_IN_REQUIRED_MESSAGE
+            : 'Shared routing refused an account for this request.'
+          : refusal.code === 'concurrency_full'
+            ? manualCapacityRetry
+              ? CAPACITY_STOP_MESSAGE
+              : 'Every Claude account is at its concurrent-request limit. Retrying when a slot frees.'
+            : 'Shared routing has no account for this request right now.',
     )
     this.name = 'RoutingRefusalError'
     this.code = refusal.code
     this.reason = reason
+    this.routingCode = refusal.routingCode
     this.resetsAtMs = refusal.resetsAtMs
-    this.status = refusal.code === 'account_selection_final' ? 403 : 429
+    // An ended selection wait ends the turn: the user sends the message again
+    // to keep waiting, so it must not invite an automatic host retry.
+    this.status =
+      refusal.code === 'account_selection_final' ||
+      reason === 'selection_wait_ended'
+        ? 403
+        : 429
     this.retryAfterSecs =
       this.status === 429
         ? (refusal.retryAfterSecs ??
@@ -284,6 +316,7 @@ export function createRoutingRelay(
       signal,
       warmCredentialId,
       onCapacityWait,
+      waitsForSelection = false,
     }: Omit<RoutingAskOptions, 'requestId'>,
     form: AskForm,
   ): Promise<RoutingChoice | undefined> => {
@@ -314,6 +347,16 @@ export function createRoutingRelay(
     let lastCapacityReset: number | undefined
     let noAnswerUntil: number | undefined
     let clearWait: (() => void) | undefined
+    // Set once routing has said no account can be selected yet. From then on
+    // this ask ends only with routing's choice, a refusal or cancellation.
+    let selectionWaited = false
+    const selectionWaitEnded = (now: number) =>
+      new RoutingRefusalError(
+        { code: 'account_selection_refused' },
+        now,
+        false,
+        'selection_wait_ended',
+      )
     signal?.throwIfAborted()
     const question = {
       sessionId,
@@ -336,65 +379,103 @@ export function createRoutingRelay(
     const input: AskRoutingInput<RoutingCandidate, boolean> =
       form.mode === 'continue'
         ? { ...question, ...form }
-        : { ...question, requestId: form.requestId }
-    const result = await askRoutingUntilCapacity(input, {
-      signal,
-      now: clock.now,
-      sleep:
-        waitUntil === undefined &&
-        maxNoAnswerWaitMs === undefined &&
-        !onCapacityWait &&
-        clock === routingWaitClock
-          ? undefined
-          : async (ms, _, { reason }) => {
-              signal?.throwIfAborted()
-              const now = clock.now()
-              if (noAnswerUntil !== undefined && now >= noAnswerUntil)
-                throw capacityRefusal(lastCapacityReset, now, 'no_answer')
-              const sleepUntil = now + ms
-              if (reason === 'capacity') {
-                lastCapacityReset = sleepUntil
-                noAnswerUntil = undefined
-              } else if (
-                reason === 'no_answer' &&
-                maxNoAnswerWaitMs !== undefined
-              ) {
-                noAnswerUntil ??= now + maxNoAnswerWaitMs
-              }
-              if (
-                (waitUntil !== undefined &&
-                  (now >= waitUntil || sleepUntil > waitUntil)) ||
-                (stopWithinBudget && !hasAskWindow(sleepUntil))
-              )
-                throw capacityRefusal(lastCapacityReset, now)
-              clearWait ??= onCapacityWait?.()
-              // If a retry can't finish by the deadline, wait out the
-              // remaining budget without starting another routing ask.
-              const wakeAt =
-                noAnswerUntil !== undefined &&
-                sleepUntil + ROUTING_ASK_WINDOW_MS > noAnswerUntil
-                  ? noAnswerUntil
-                  : sleepUntil
-              await clock.sleep(wakeAt - now, signal)
-              signal?.throwIfAborted()
-              const wokeAt = clock.now()
-              if (
-                noAnswerUntil !== undefined &&
-                wokeAt + ROUTING_ASK_WINDOW_MS > noAnswerUntil
-              ) {
-                if (wokeAt < noAnswerUntil)
-                  await clock.sleep(noAnswerUntil - wokeAt, signal)
-                signal?.throwIfAborted()
-                throw capacityRefusal(
-                  lastCapacityReset,
-                  clock.now(),
-                  'no_answer',
-                )
-              }
-              if (stopWithinBudget && !hasAskWindow(wokeAt))
-                throw capacityRefusal(lastCapacityReset, wokeAt)
-            },
-    }).finally(() => clearWait?.())
+        : waitsForSelection
+          ? {
+              ...question,
+              // Asking again after a silent routing reply retries the same
+              // question, so every ask of this wait shares one id.
+              requestId: form.requestId ?? crypto.randomUUID(),
+              waitsForSelection: true,
+            }
+          : { ...question, requestId: form.requestId }
+    const waitFor = async (
+      ms: number,
+      reason: 'capacity' | 'no_answer' | 'selection',
+    ) => {
+      signal?.throwIfAborted()
+      const now = clock.now()
+      const sleepUntil = now + ms
+      if (reason === 'selection') {
+        // Routing answered, so silence before this does not count towards
+        // the no-answer limit, and no capacity reset is known.
+        selectionWaited = true
+        noAnswerUntil = undefined
+        if (
+          (waitUntil !== undefined &&
+            (now >= waitUntil || sleepUntil > waitUntil)) ||
+          (stopWithinBudget && !hasAskWindow(sleepUntil))
+        )
+          throw selectionWaitEnded(now)
+        await clock.sleep(ms, signal)
+        signal?.throwIfAborted()
+        return
+      }
+      if (noAnswerUntil !== undefined && now >= noAnswerUntil)
+        throw capacityRefusal(lastCapacityReset, now, 'no_answer')
+      if (reason === 'capacity') {
+        lastCapacityReset = sleepUntil
+        noAnswerUntil = undefined
+      } else if (reason === 'no_answer' && maxNoAnswerWaitMs !== undefined) {
+        noAnswerUntil ??= now + maxNoAnswerWaitMs
+      }
+      if (
+        (waitUntil !== undefined &&
+          (now >= waitUntil || sleepUntil > waitUntil)) ||
+        (stopWithinBudget && !hasAskWindow(sleepUntil))
+      )
+        throw capacityRefusal(lastCapacityReset, now)
+      clearWait ??= onCapacityWait?.()
+      // If a retry can't finish by the deadline, wait out the
+      // remaining budget without starting another routing ask.
+      const wakeAt =
+        noAnswerUntil !== undefined &&
+        sleepUntil + ROUTING_ASK_WINDOW_MS > noAnswerUntil
+          ? noAnswerUntil
+          : sleepUntil
+      await clock.sleep(wakeAt - now, signal)
+      signal?.throwIfAborted()
+      const wokeAt = clock.now()
+      if (
+        noAnswerUntil !== undefined &&
+        wokeAt + ROUTING_ASK_WINDOW_MS > noAnswerUntil
+      ) {
+        if (wokeAt < noAnswerUntil)
+          await clock.sleep(noAnswerUntil - wokeAt, signal)
+        signal?.throwIfAborted()
+        throw capacityRefusal(lastCapacityReset, clock.now(), 'no_answer')
+      }
+      if (stopWithinBudget && !hasAskWindow(wokeAt))
+        throw capacityRefusal(lastCapacityReset, wokeAt)
+    }
+    const sleep =
+      waitUntil === undefined &&
+      maxNoAnswerWaitMs === undefined &&
+      !onCapacityWait &&
+      !waitsForSelection &&
+      clock === routingWaitClock
+        ? undefined
+        : (
+            ms: number,
+            _signal: AbortSignal | undefined,
+            { reason }: { reason: 'capacity' | 'no_answer' | 'selection' },
+          ) => waitFor(ms, reason)
+    let result: Awaited<ReturnType<typeof askRoutingUntilCapacity>>
+    try {
+      for (;;) {
+        result = await askRoutingUntilCapacity(input, {
+          signal,
+          now: clock.now,
+          sleep,
+        })
+        if (result || !selectionWaited) break
+        // Routing went quiet after saying no account could be selected yet.
+        // The run still holds no account, so wait and ask again rather than
+        // send on the plugin's own choice.
+        await waitFor(SELECTION_SILENCE_RETRY_MS, 'selection')
+      }
+    } finally {
+      clearWait?.()
+    }
     signal?.throwIfAborted()
     const now = clock.now()
     if (noAnswerUntil !== undefined && now >= noAnswerUntil)
@@ -475,7 +556,8 @@ export function createRoutingRelay(
       modelId: string,
       candidates: readonly RoutingSubject[],
       exhausted: ContinueExhausted,
-      options: Omit<RoutingAskOptions, 'requestId'>,
+      // A continue ask comes from a run that already holds an account.
+      options: Omit<RoutingAskOptions, 'requestId' | 'waitsForSelection'>,
     ): Promise<RoutingChoice | undefined> {
       const {
         accountIdentity,
@@ -486,20 +568,26 @@ export function createRoutingRelay(
         resetsAtMs,
         retryAfterS,
       } = exhausted
-      return ask(sessionId, modelId, candidates, options, {
-        mode: 'continue',
-        requestId: crypto.randomUUID(),
-        exhausted: {
-          accountId: accountIdentity,
-          credentialId: credentialId ?? 'local',
-          // Routing accepts only a whole positive millisecond time.
-          observedAtMs: Math.floor(observedAtMs ?? clock.now()),
-          limitWindow,
-          ...(pool !== undefined && { pool }),
-          ...(resetsAtMs !== undefined && { resetsAtMs }),
-          ...(retryAfterS !== undefined && { retryAfterS }),
+      return ask(
+        sessionId,
+        modelId,
+        candidates,
+        { ...options, waitsForSelection: false },
+        {
+          mode: 'continue',
+          requestId: crypto.randomUUID(),
+          exhausted: {
+            accountId: accountIdentity,
+            credentialId: credentialId ?? 'local',
+            // Routing accepts only a whole positive millisecond time.
+            observedAtMs: Math.floor(observedAtMs ?? clock.now()),
+            limitWindow,
+            ...(pool !== undefined && { pool }),
+            ...(resetsAtMs !== undefined && { resetsAtMs }),
+            ...(retryAfterS !== undefined && { retryAfterS }),
+          },
         },
-      })
+      )
     },
     report(
       sessionId: string,

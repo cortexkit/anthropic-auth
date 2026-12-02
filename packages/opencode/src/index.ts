@@ -10358,6 +10358,10 @@ const anthropicAuthPlugin = async (
                   {
                     requestId: hostRequestId,
                     capacityWait: { maxInRequestMs },
+                    // Only the first ask of a run with no pinned account waits
+                    // for routing to select one, within the same bound.
+                    waitsForSelection:
+                      maxInRequestMs > 0 && assignment === undefined,
                     signal: init?.signal ?? undefined,
                     warmCredentialId: routingWarmCredential(
                       snapshot.accounts,
