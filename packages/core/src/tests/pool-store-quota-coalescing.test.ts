@@ -167,7 +167,7 @@ function lockHolder(paths: NativePoolStorePaths, lane: Lane) {
 const epoch1 = (identity: string) => ({ credentialEpoch: 1, identity })
 
 coalescing(
-  'a first poll older than held headers waits for the next poll',
+  'a first poll older than held headers is still written (#910)',
   async () => {
     const paths = await fixture()
     const account = 'acct-a'
@@ -190,7 +190,8 @@ coalescing(
     })
     const observations = new NativeQuotaObservations()
     try {
-      // The header save has not reached the store; the held reading alone supersedes the poll.
+      // The header save has not reached the store. The held header reading
+      // lacks the poll's model limits and credits, so the poll is written.
       expect(observations.hold('a', observation(headers, 2_000))).toBe(true)
       await observations.publish('a', observation(poll, 1_000), async () => {
         await store.recordQuota('a', epoch1(account), nativeLane.observe(poll))
@@ -201,6 +202,8 @@ coalescing(
       expect(await onDisk(paths, nativeLane, 'a')).toEqual({
         five_hour: { usedPercent: 12, checkedAt: 2_000 },
         seven_day: { usedPercent: 41, checkedAt: 2_000 },
+        fable: { usedPercent: 51, checkedAt: 1_000 },
+        extraUsagePercent: 19.225,
       })
 
       const next = coalesced(paths, nativeLane)
@@ -263,11 +266,8 @@ for (const lane of lanes) {
           const expected: Facts = {
             five_hour: { usedPercent: 12, checkedAt: 2_000 },
             seven_day: { usedPercent: 41, checkedAt: 2_000 },
-            ...((lane.name === 'library' ||
-              order === 'poll, then newer header') && {
-              fable: { usedPercent: 51, checkedAt: 1_000 },
-              extraUsagePercent: 19.225,
-            }),
+            fable: { usedPercent: 51, checkedAt: 1_000 },
+            extraUsagePercent: 19.225,
           }
           expect(await facts(store, lane, 'a')).toEqual(expected)
           await closeStore(store)
@@ -277,7 +277,7 @@ for (const lane of lanes) {
     }
 
     coalescing(
-      'a first poll older than persisted headers follows codec precedence until the next poll',
+      'a first poll older than persisted headers keeps its model limits and credits (#910)',
       async () => {
         const paths = await fixture()
         await seed(paths, lane, [['a', 'acct-a']])
@@ -309,14 +309,11 @@ for (const lane of lanes) {
             }),
           ),
         )
-        const expected: Facts =
-          lane.name === 'native'
-            ? windows
-            : {
-                ...windows,
-                fable: { usedPercent: 51, checkedAt: 1_000 },
-                extraUsagePercent: 19.225,
-              }
+        const expected: Facts = {
+          ...windows,
+          fable: { usedPercent: 51, checkedAt: 1_000 },
+          extraUsagePercent: 19.225,
+        }
         expect(await facts(store, lane, 'a')).toEqual(expected)
         await closeStore(store)
         expect(await onDisk(paths, lane, 'a')).toEqual(expected)
@@ -608,7 +605,7 @@ for (const lane of lanes) {
                 if (
                   isQuotaMap(merged) &&
                   merged.limits.some(
-                    (entry) => entry.label === 'seven_day:marker-128',
+                    (entry) => entry.label === 'seven_day:7d_m128',
                   )
                 )
                   preflight129()
@@ -630,11 +627,21 @@ for (const lane of lanes) {
             fable: index % 100,
           }).scoped?.[0]
           if (!scoped) throw new Error('Missing marker window')
+          const { modelId: _modelId, ...window } = scoped
+          // Each marker is a header-confirmed limit for its own model, so the
+          // join keeps every one of them.
           return lane.observe({
             accountIdentity: 'acct-a',
             source: 'headers',
             checkedAt,
-            scoped: [{ ...scoped, id: `marker-${index}` }],
+            scoped: [
+              {
+                ...window,
+                id: `7d_m${index}`,
+                title: `m${index}`,
+                modelName: `m${index}`,
+              },
+            ],
           })
         }
         let publishing: Promise<void> | undefined
@@ -680,8 +687,8 @@ for (const lane of lanes) {
               ? fresh.rows.find((row) => row.id === 'a')?.quota
               : undefined
           const expected = Array.from({ length: 200 }, (_, index) => ({
-            scope: 'fable',
-            label: `seven_day:marker-${index}`,
+            scope: lane.name === 'native' ? `model:m${index}` : 'fable',
+            label: `seven_day:7d_m${index}`,
             kind: 'reading' as const,
             usedPercent: index % 100,
             checkedAt: 1_000 + index,

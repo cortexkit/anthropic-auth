@@ -18,10 +18,7 @@ import {
   quotaSnapshotModelScopeIsExhausted,
   quotaSnapshotPassesPolicy,
 } from '../accounts.ts'
-import {
-  mergeInsulaQuota,
-  normalizeInsulaClaudeQuota,
-} from '../insula-quota.ts'
+import { normalizeInsulaClaudeQuota } from '../insula-quota.ts'
 import {
   __setLogTestSink,
   getLogLevel,
@@ -40,6 +37,7 @@ import {
 } from '../native-vault-runtime.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
 import { createNativePoolStore } from '../pool-store.ts'
+import { joinQuota } from '../quota-join.ts'
 import { QuotaManager, QuotaRefreshDeferred } from '../quota-manager.ts'
 import { insulaBackground } from './insula-watch-fixture.ts'
 import { initializeNativeTestAuthority } from './native-authority-fixture.ts'
@@ -1212,11 +1210,15 @@ test('normalizer maps the Extra usage pool only when present', () => {
 test('a newer stored window survives an older insula reading', () => {
   const reading = normalizeInsulaClaudeQuota(entry(uuid), { fetchedAt })
   if (!reading) throw new Error('expected a reading')
-  const merged = mergeInsulaQuota(reading, {
-    five_hour: { usedPercent: 80, remainingPercent: 20, checkedAt: now },
-    source: 'headers',
-    checkedAt: now,
-  })
+  const merged = joinQuota(
+    reading,
+    {
+      five_hour: { usedPercent: 80, remainingPercent: 20, checkedAt: now },
+      source: 'headers',
+      checkedAt: now,
+    },
+    Date.now(),
+  )
   expect(merged.five_hour).toMatchObject({ usedPercent: 80, checkedAt: now })
   expect(merged.seven_day).toMatchObject({
     usedPercent: 55,
@@ -1240,16 +1242,20 @@ test('an Insula poll removes unreported scoped limits and credits without revivi
     { fetchedAt: fetchedAt + 1000 },
   )
   if (!earlier || !latest) throw new Error('expected readings')
-  const stored = mergeInsulaQuota(earlier, {
-    source: 'headers',
-    checkedAt: now,
-    seven_day: { checkedAt: now, usedPercent: 22, remainingPercent: 78 },
-  })
+  const stored = joinQuota(
+    earlier,
+    {
+      source: 'headers',
+      checkedAt: now,
+      seven_day: { checkedAt: now, usedPercent: 22, remainingPercent: 78 },
+    },
+    Date.now(),
+  )
   expect(stored.scoped).toHaveLength(1)
   expect(stored.extraUsage?.used.amountMinor).toBe(40)
-  const merged = mergeInsulaQuota(latest, stored)
+  const merged = joinQuota(latest, stored, Date.now())
   expect(merged.seven_day).toEqual(stored.seven_day)
   expect(merged.scoped).toEqual([])
   expect(merged.extraUsage).toBeUndefined()
-  expect(mergeInsulaQuota(earlier, merged)).toEqual(merged)
+  expect(joinQuota(earlier, merged, Date.now())).toEqual(merged)
 })

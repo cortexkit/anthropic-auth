@@ -4,7 +4,6 @@ import { isQuotaMap } from '@cortexkit/common-auth/quota'
 import {
   fetchOAuthQuotaSnapshot,
   getScopedQuotaWindowForModel,
-  mergeHeaderQuotaForPersistence,
   type OAuthQuotaSnapshot,
   quotaPollCheckedAt,
   quotaSnapshotCheckedAt,
@@ -18,6 +17,7 @@ import {
 } from '../native-quota-codec.ts'
 import { NativeQuotaObservations } from '../native-quota-observations.ts'
 import { normalizeQuotaHeaders } from '../quota-headers.ts'
+import { canonicalQuota, joinQuota } from '../quota-join.ts'
 
 // Different timestamps expose accidental timestamp reuse between quota windows.
 const full: OAuthQuotaSnapshot = {
@@ -409,23 +409,27 @@ test('store codec follows native header/poll merge and refuses cross-account pro
     nativeQuotaCodec.merge(toNativeQuotaMap(poll), toNativeQuotaMap(headers)),
   )
   expect(merged).toEqual(
-    JSON.parse(JSON.stringify(mergeHeaderQuotaForPersistence(poll, headers))),
+    JSON.parse(JSON.stringify(joinQuota(poll, headers, Date.now()))),
   )
   expect(merged.scoped).toEqual(full.scoped)
   expect(merged.seven_day?.checkedAt).toBe(900)
   expect(merged.five_hour?.checkedAt).toBe(1400)
-  expect(
-    fromNativeQuotaMap(
-      nativeQuotaCodec.merge(
-        toNativeQuotaMap(poll),
-        toNativeQuotaMap({
-          accountIdentity: 'synthetic-account-A',
-          checkedAt: 1,
-          source: 'poll',
-        }),
-      ),
+  const afterStalePoll = fromNativeQuotaMap(
+    nativeQuotaCodec.merge(
+      toNativeQuotaMap(poll),
+      toNativeQuotaMap({
+        accountIdentity: 'synthetic-account-A',
+        checkedAt: 1,
+        source: 'poll',
+      }),
     ),
-  ).toEqual(poll)
+  )
+  // An older poll that read nothing changes no reading; the row is only
+  // written in its canonical form.
+  expect(afterStalePoll).toEqual(canonicalQuota(poll, Date.now()))
+  expect(afterStalePoll.extraUsage).toEqual(full.extraUsage)
+  expect(afterStalePoll.scoped).toEqual(full.scoped)
+  expect(afterStalePoll.checkedAt).toBe(full.checkedAt)
   expect(
     fromNativeQuotaMap(
       nativeQuotaCodec.merge(undefined, toNativeQuotaMap(headers)),
@@ -606,8 +610,14 @@ test('new native header merges retain the poll clock even though legacy data cou
   expect(afterSecond.scoped).toEqual([])
   expect(afterSecond.extraUsage).toBeUndefined()
   // A legacy snapshot without a recoverable poll clock may already have seen
-  // a later poll. Leave it alone until a poll newer than the headers arrives.
-  expect(nativeQuotaCodec.merge(legacy(first), latePoll)).toEqual(legacy(first))
+  // a later poll. A poll inside that unknown range is a tie, so its model
+  // limits join the empty list and the newer header windows stay.
+  const afterLegacy = fromNativeQuotaMap(
+    nativeQuotaCodec.merge(legacy(first), latePoll),
+  )
+  expect(afterLegacy.scoped?.map((window) => window.id)).toEqual(['fable'])
+  expect(afterLegacy.five_hour?.checkedAt).toBe(2000)
+  expect(afterLegacy.seven_day?.checkedAt).toBe(2000)
 })
 
 test('an older poll cannot replace a poll already covered by newer headers', () => {
@@ -643,10 +653,12 @@ test('an older poll cannot replace a poll already covered by newer headers', () 
   expect(nativeQuotaCodec.merge(stored, poll(100, true))).toEqual(stored)
 
   const newer = poll(400, true)
-  expect(nativeQuotaCodec.merge(stored, newer)).toEqual(newer)
+  expect(fromNativeQuotaMap(nativeQuotaCodec.merge(stored, newer))).toEqual(
+    canonicalQuota(fromNativeQuotaMap(newer), Date.now()),
+  )
 })
 
-test('a header-only snapshot waits for a newer poll if the first poll is older than its headers', () => {
+test('a header-only snapshot keeps the first poll even when its headers are newer (#910)', () => {
   const headers: OAuthQuotaSnapshot = {
     accountIdentity: full.accountIdentity,
     source: 'headers',
@@ -664,46 +676,88 @@ test('a header-only snapshot waits for a newer poll if the first poll is older t
     extraUsage: full.extraUsage,
   }
   expect(quotaPollCheckedAt(headers)).toBe(0)
-  const stored = toNativeQuotaMap(headers)
-  expect(nativeQuotaCodec.merge(stored, toNativeQuotaMap(poll))).toEqual(stored)
+  const merged = fromNativeQuotaMap(
+    nativeQuotaCodec.merge(toNativeQuotaMap(headers), toNativeQuotaMap(poll)),
+  )
+  expect(merged.five_hour).toEqual(headers.five_hour)
+  expect(merged.seven_day).toEqual(headers.seven_day)
+  expect(merged.scoped).toEqual(full.scoped)
+  expect(merged.extraUsage).toEqual(full.extraUsage)
+  expect(merged.checkedAt).toBe(full.checkedAt)
 })
 
-test.each(['headers', 'poll'] as const)(
-  'newer held %s supersedes a pending quota poll write',
-  async (source) => {
-    const observations = new NativeQuotaObservations()
-    const reading = (source: 'headers' | 'poll', checkedAt: number) => ({
-      lineage: 'same-credential',
-      accountUuid: 'same-account',
-      generalExhausted: false,
-      entry: {
-        quota: { source, checkedAt },
+test('a newer held header does not cancel a pending poll write (#910)', async () => {
+  const observations = new NativeQuotaObservations()
+  const reading = (source: 'headers' | 'poll', checkedAt: number) => ({
+    lineage: 'same-credential',
+    accountUuid: 'same-account',
+    generalExhausted: false,
+    entry: {
+      quota: {
+        source,
         checkedAt,
-        refreshAfter: checkedAt,
+        five_hour: { usedPercent: 10, remainingPercent: 90, checkedAt },
+        ...(source === 'poll' && { scoped: [] }),
       },
-    })
-    let writes = 0
-    try {
-      const published = observations.publish(
-        'main',
-        reading('poll', 1000),
-        async () => {
-          writes++
-          return true
-        },
-      )
-      const latest = reading(source, 2000)
-      expect(observations.hold('main', latest)).toBe(true)
-      await published
-      expect(writes).toBe(0)
-      expect(observations.get('main')).toBe(latest)
-    } finally {
-      await observations.close()
-    }
-  },
-)
+      checkedAt,
+      refreshAfter: checkedAt,
+    },
+  })
+  let writes = 0
+  try {
+    const published = observations.publish(
+      'main',
+      reading('poll', 1000),
+      async () => {
+        writes++
+        return true
+      },
+    )
+    const latest = reading('headers', 2000)
+    expect(observations.hold('main', latest)).toBe(true)
+    await published
+    expect(writes).toBe(1)
+    expect(observations.get('main')).toBe(latest)
+  } finally {
+    await observations.close()
+  }
+})
 
-test('a newer complete poll replaces the whole snapshot and clears older scoped limits and extra usage', () => {
+test('a newer poll that covers a pending poll write cancels it', async () => {
+  const observations = new NativeQuotaObservations()
+  const poll = (checkedAt: number) => ({
+    lineage: 'same-credential',
+    accountUuid: 'same-account',
+    generalExhausted: false,
+    entry: {
+      quota: {
+        source: 'poll' as const,
+        checkedAt,
+        five_hour: { usedPercent: 10, remainingPercent: 90, checkedAt },
+        scoped: [],
+      },
+      checkedAt,
+      refreshAfter: checkedAt,
+    },
+  })
+  const written: number[] = []
+  try {
+    const first = observations.publish('main', poll(1000), async () => {
+      written.push(1000)
+      return true
+    })
+    const second = observations.publish('main', poll(2000), async () => {
+      written.push(2000)
+      return true
+    })
+    await Promise.all([first, second])
+    expect(written).toEqual([2000])
+  } finally {
+    await observations.close()
+  }
+})
+
+test('a newer poll replaces the poll-owned fields and clears older scoped limits and extra usage', () => {
   const stored = toNativeQuotaMap({ ...full, source: 'poll' })
   for (const scoped of [undefined, []] as const) {
     const incoming: OAuthQuotaSnapshot = {
@@ -716,9 +770,12 @@ test('a newer complete poll replaces the whole snapshot and clears older scoped 
     const merged = fromNativeQuotaMap(
       nativeQuotaCodec.merge(stored, toNativeQuotaMap(incoming)),
     )
-    expect(merged).toEqual(incoming)
+    expect(merged.five_hour).toEqual(incoming.five_hour)
+    expect(merged.checkedAt).toBe(2000)
     expect(merged.scoped ?? []).toEqual([])
     expect(merged.extraUsage).toBeUndefined()
+    // The poll read no weekly window, so the older weekly reading stays.
+    expect(merged.seven_day).toEqual(full.seven_day)
   }
 })
 
@@ -730,12 +787,16 @@ test('a late header carrying a prior poll cannot restore removed credits or scop
     source: 'poll',
     scoped: [{ ...full.scoped![1]!, checkedAt: 2000 }],
   }
-  const lateHeaders = mergeHeaderQuotaForPersistence(old, {
-    accountIdentity: full.accountIdentity,
-    source: 'headers',
-    checkedAt: 3000,
-    seven_day: { usedPercent: 30, remainingPercent: 70, checkedAt: 3000 },
-  })
+  const lateHeaders = joinQuota(
+    old,
+    {
+      accountIdentity: full.accountIdentity,
+      source: 'headers',
+      checkedAt: 3000,
+      seven_day: { usedPercent: 30, remainingPercent: 70, checkedAt: 3000 },
+    },
+    Date.now(),
+  )
   const merged = fromNativeQuotaMap(
     nativeQuotaCodec.merge(
       toNativeQuotaMap(latest),

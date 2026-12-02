@@ -76,7 +76,7 @@ type Evidence = {
   poll?: PollGroup
   /** Header-confirmed model limits, at most one per model family. */
   headerScoped: AccountScopedQuotaWindow[]
-  fallback?: { value: boolean; clock: number }
+  fallback?: { value: boolean; clock: number; source: FieldSource }
   headerBinding?: { value: string; clock: number }
   /** Newest clock of any header evidence in the row. */
   headerClock: number
@@ -365,7 +365,11 @@ function decode(row: OAuthQuotaSnapshot, now: number): Evidence {
     // A value without its own provenance is the parser's default, not a reading.
     ...(row.fallbackAdvised !== undefined &&
       row.fieldSources?.fallbackAdvised !== undefined && {
-        fallback: { value: row.fallbackAdvised, clock: fieldClock },
+        fallback: {
+          value: row.fallbackAdvised,
+          clock: fieldClock,
+          source: row.fieldSources.fallbackAdvised,
+        },
       }),
     ...(row.bindingWindow !== undefined &&
       row.bindingWindowSource !== 'poll' && {
@@ -469,8 +473,10 @@ function joinEvidence(a: Evidence, b: Evidence): Evidence {
     // them, so these two display-only fields can depend on the order in
     // which three or more readings are joined.
     ...(() => {
-      const fallback = newerClocked(a.fallback, b.fallback, (entry) =>
-        String(entry.value),
+      const fallback = newerClocked(
+        a.fallback,
+        b.fallback,
+        (entry) => `${entry.value} ${entry.source}`,
       )
       return fallback ? { fallback } : {}
     })(),
@@ -588,8 +594,8 @@ function encode(evidence: Evidence): OAuthQuotaSnapshot {
     if (binding.source === 'headers') headerEvidence = true
   }
   if (evidence.fallback) {
-    fieldSources.fallbackAdvised = 'headers'
-    headerEvidence = true
+    fieldSources.fallbackAdvised = evidence.fallback.source
+    if (evidence.fallback.source === 'headers') headerEvidence = true
   }
   // This marks poll evidence in a row whose poll windows were all superseded
   // by newer header readings: no fact only a poll writes would remain to show
@@ -604,7 +610,12 @@ function encode(evidence: Evidence): OAuthQuotaSnapshot {
     (scoped !== undefined &&
       (scoped.length === 0 ||
         scoped.some((window) => !isHeaderScopedWindow(window))))
-  if (poll?.scoped !== undefined && !pollOwnedShown)
+  // A poll whose own list is unknown and whose row lists header-confirmed
+  // limits is read back as an older release's row, so it needs no marker.
+  const unknownListWithHeaders =
+    poll?.scoped === undefined &&
+    (scoped ?? []).some((window) => isHeaderScopedWindow(window))
+  if (poll && !pollOwnedShown && !unknownListWithHeaders)
     fieldSources.extraUsage = 'poll'
   return {
     ...(evidence.accountIdentity !== undefined && {

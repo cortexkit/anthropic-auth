@@ -135,6 +135,7 @@ import {
   stateLayoutOfPaths,
 } from './pool-paths.ts'
 import { createNativePoolStore, nativePoolStoreLocks } from './pool-store.ts'
+import { joinQuota } from './quota-join.ts'
 import {
   QuotaRefreshDeferred,
   type QuotaRequestDispatch,
@@ -2183,7 +2184,13 @@ function buildNativeAccountRuntime(
             publicationSignal,
           ),
       )
-      return quota
+      // Callers act on the returned quota at once, so return the reading
+      // joined with the account's current quota rather than the raw reading.
+      return matched?.quota !== undefined &&
+        (matched.quota.accountIdentity === undefined ||
+          matched.quota.accountIdentity === quota.accountIdentity)
+        ? joinQuota(matched.quota, quota, now())
+        : quota
     },
     async fetchProfile(routeId, fetchImpl = fetch, signal) {
       if ((await runtime.read()).mode === 'claustrum')

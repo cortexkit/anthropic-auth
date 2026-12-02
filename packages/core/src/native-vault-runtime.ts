@@ -26,7 +26,6 @@ import {
 import { getHostClaustrumEnrollmentPaths } from './claustrum-enrollment.ts'
 import {
   type InsulaClaudeQuota,
-  mergeInsulaQuota,
   normalizeInsulaClaudeQuota,
 } from './insula-quota.ts'
 import { logger } from './logger.ts'
@@ -104,6 +103,7 @@ import { fetchOAuthAccountProfile } from './oauth-profile.ts'
 import { NativeAuthorityError } from './pool-authority.ts'
 import type { NativePoolPaths } from './pool-paths.ts'
 import { createNativePoolStore } from './pool-store.ts'
+import { joinQuota } from './quota-join.ts'
 import {
   type QuotaReadingPurpose,
   QuotaRefreshDeferred,
@@ -1331,9 +1331,10 @@ export function createNativeVaultRuntime(
             )
           if (reading) {
             const stored = matchingBefore(receipt)?.quota
-            return mergeInsulaQuota(
-              reading,
+            return joinQuota(
               stored ? fromNativeQuotaMap(stored) : undefined,
+              reading,
+              options.now?.() ?? Date.now(),
             )
           }
           if (

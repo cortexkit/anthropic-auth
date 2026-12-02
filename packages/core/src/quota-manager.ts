@@ -25,12 +25,11 @@ import {
   mergeMainQuotaErrorClearedAt,
   quotaBackoffActive,
   quotaSnapshotCheckedAt,
-  quotaSnapshotOmitsFiveHour,
   quotaWindowHasReset,
 } from './accounts.ts'
 import { logger } from './logger.ts'
 import { nativeAccountCanServe } from './native-account-view.ts'
-import { mergeHeaderQuotaSnapshot } from './quota-headers.ts'
+import { joinQuota } from './quota-join.ts'
 
 export { tokenFingerprint } from './token-fingerprint.ts'
 
@@ -136,42 +135,20 @@ export type QuotaManagerOptions = {
   onFallbackApiError?: (accountId: string, error: AccountOperationError) => void
 }
 
-function mergePollCompletionWithNewerHeaders(
-  current: OAuthQuotaSnapshot | undefined,
-  polled: OAuthQuotaSnapshot,
+/**
+ * Join a reading into what this manager already holds for the same account.
+ * A held reading for a different account is replaced, not joined.
+ */
+function joinHeldQuota(
+  held: OAuthQuotaSnapshot | undefined,
+  incoming: OAuthQuotaSnapshot,
+  now: number,
 ): OAuthQuotaSnapshot {
-  // A late poll must not undo a newer successful read that removed the limit.
-  if (
-    quotaSnapshotOmitsFiveHour(current) &&
-    (polled.checkedAt ?? quotaSnapshotCheckedAt(polled)) < current.checkedAt
-  )
-    return current
-  if (current?.source !== 'headers') return polled
-  const fiveHourIsNewer = Boolean(
-    current.five_hour &&
-      current.five_hour.checkedAt >
-        (polled.five_hour?.checkedAt ?? polled.checkedAt ?? 0),
-  )
-  const sevenDayIsNewer = Boolean(
-    current.seven_day &&
-      current.seven_day.checkedAt > (polled.seven_day?.checkedAt ?? 0),
-  )
-  if (!fiveHourIsNewer && !sevenDayIsNewer) return polled
-
-  return mergeHeaderQuotaSnapshot(polled, {
-    ...(fiveHourIsNewer && { five_hour: current.five_hour }),
-    ...(sevenDayIsNewer && { seven_day: current.seven_day }),
-    fallbackAdvised: current.fallbackAdvised,
-    ...(current.bindingWindowSource === 'headers' && {
-      bindingWindow: current.bindingWindow,
-      bindingWindowSource: current.bindingWindowSource,
-    }),
-    source: 'headers',
-    checkedAt: Math.max(
-      fiveHourIsNewer ? (current.five_hour?.checkedAt ?? 0) : 0,
-      sevenDayIsNewer ? (current.seven_day?.checkedAt ?? 0) : 0,
-    ),
-  })
+  const sameAccount =
+    held?.accountIdentity === undefined ||
+    incoming.accountIdentity === undefined ||
+    held.accountIdentity === incoming.accountIdentity
+  return joinQuota(sameAccount ? held : undefined, incoming, now)
 }
 
 // ---------------------------------------------------------------------------
@@ -375,7 +352,7 @@ export class QuotaManager {
     incoming: OAuthQuotaSnapshot,
   ): QuotaEntry {
     const checkedAt = incoming.checkedAt ?? this.now()
-    const quota = mergeHeaderQuotaSnapshot(
+    const quota = joinHeldQuota(
       this.mainAccountId === mainAccountId &&
         (!this.mainQuotaIdentityKnown ||
           !this.mainQuotaIdentityStrict ||
@@ -386,6 +363,7 @@ export class QuotaManager {
         ...incoming,
         ...(mainAccountId !== undefined && { accountIdentity: mainAccountId }),
       },
+      this.now(),
     )
     const entry = {
       quota,
@@ -403,12 +381,13 @@ export class QuotaManager {
   ): QuotaEntry | null {
     if (!this.acceptFallbackQuotaObservation(accountId, account)) return null
     const checkedAt = incoming.checkedAt ?? this.now()
-    const quota = mergeHeaderQuotaSnapshot(
+    const quota = joinHeldQuota(
       this.fallbacks.get(accountId)?.quota,
       {
         ...incoming,
         accountIdentity: accountId,
       },
+      this.now(),
     )
     const entry = {
       quota,
@@ -719,21 +698,15 @@ export class QuotaManager {
         this.main.quota.accountIdentity === mainAccountId)
         ? this.main
         : undefined
-    if (
-      current &&
-      current.checkedAt >= entry.checkedAt &&
-      current.quota.source === 'headers' &&
-      entry.quota.source === 'poll'
-    ) {
-      const mergedQuota = mergeHeaderQuotaSnapshot(entry.quota, current.quota)
+    if (current) {
+      // Another process's saved reading and this process's held one join
+      // field by field; neither replaces the other whole.
+      const quota = joinHeldQuota(current.quota, entry.quota, this.now())
+      const checkedAt = Math.max(current.checkedAt, entry.checkedAt)
       this.main = {
-        quota: mergedQuota,
-        refreshAfter: getQuotaNextRefreshAt(
-          mergedQuota,
-          storage,
-          current.checkedAt,
-        ),
-        checkedAt: current.checkedAt,
+        quota,
+        refreshAfter: getQuotaNextRefreshAt(quota, storage, checkedAt),
+        checkedAt,
       }
       return
     }
@@ -1143,7 +1116,7 @@ export class QuotaManager {
               fetched: true,
             }
           }
-          const completedQuota = mergePollCompletionWithNewerHeaders(
+          const completedQuota = joinHeldQuota(
             this.mainAccountId === mainAccountId &&
               (!this.mainQuotaIdentityKnown ||
                 !this.mainQuotaIdentityStrict ||
@@ -1156,6 +1129,7 @@ export class QuotaManager {
                 accountIdentity: mainAccountId,
               }),
             },
+            now,
           )
           this.mainAccountId = mainAccountId
           this.main = {
@@ -1285,9 +1259,10 @@ export class QuotaManager {
               fetched: true,
             }
           }
-          const completedQuota = mergePollCompletionWithNewerHeaders(
+          const completedQuota = joinHeldQuota(
             this.getFallback(accountId, account)?.quota,
             { ...quota, accountIdentity: accountId },
+            now,
           )
           this.setFallback(
             accountId,
