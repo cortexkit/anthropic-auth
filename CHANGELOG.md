@@ -10,6 +10,8 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - In hosted mode, a vault outage warning is followed by a "vault reachable again" line as soon as the vault first answers, even when that answer refuses the request.
 - A request that needs a fallback account no longer waits for a background quota save to finish writing to disk. On a slow disk that wait could take several seconds.
 - Old private copies of account state left behind by interrupted writes are removed automatically (#958).
+- In vault mode, when the vault keeps the main account in an incomplete account list (for example while one of its rows can't be read), sessions stay on main and keep-warm continues. Before, the plugin briefly stopped treating that account as main.
+- Accounts on OpenCode 1, OpenCode 2 and Pi says when the vault account list is incomplete.
 - When the vault is slow to list accounts, retries are spaced out, and every account lookup goes through one cooldown, so a cold start no longer floods the vault with lookups (#923).
 - A failed log write no longer drops the lines waiting to be written (#924), and log writes run in the background, in order, so a slow disk no longer stalls requests (#936). A log file that ends in empty bytes after a crash is set aside and a fresh one started (#939).
 - Importing an old account file keeps a saved refresh pause, for up to 24 hours from when the error was recorded (#925).
