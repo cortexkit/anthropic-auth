@@ -225,7 +225,7 @@ describe('quota policy on joined rows, against 2.17.1 and the newest evidence', 
       quota: { failClosedOnUnknownQuota },
     }) as unknown as AccountSettingsReaderInput
 
-  // Accepted relaxation F2(a), issue #910 itself: a first poll older than
+  // Accepted relaxation F2(a): a first poll older than
   // the headers now lands, so its model limits are known rather than
   // unknown, and a healthy limit passes a configured model floor.
   test('F2(a): a first poll under newer headers makes its model limits known', () => {
@@ -268,7 +268,7 @@ describe('quota policy on joined rows, against 2.17.1 and the newest evidence', 
     expect(pass(newestEvidence(history))).toBe(true)
   })
 
-  // Accepted relaxation F2(c), design D5: a poll that read no standard
+  // Accepted relaxation F2(c): a poll that read no standard
   // window proves nothing about the five-hour limit, so an older weekly-only
   // poll's proof of absence stands. 2.17.1 refused that older poll.
   test('F2(c): an older weekly-only poll proves five-hour absence under a newer windowless poll', () => {

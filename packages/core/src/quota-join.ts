@@ -703,7 +703,7 @@ export function headerOnlyQuota(
  * - fallbackAdvised and a header binding window, dated by the row's newest
  *   header evidence;
  * - a poll that read no standard window, whose poll group is dated by an
- *   older five-hour absence;
+ *   older poll's proof that the five-hour limit is absent;
  * - a header window read in the same millisecond as the poll clock, which
  *   makes the next reader treat the poll clock as unknown.
  * `now` bounds clocks that lie in the future.
