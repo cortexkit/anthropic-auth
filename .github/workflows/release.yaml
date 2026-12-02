@@ -100,8 +100,15 @@ jobs:
       - name: Install OpenCode CLI for e2e
         run: npm install -g opencode-ai@1.19.5
 
+      - name: Install the locked OC1 config dependency fixture
+        run: npm ci --prefix packages/e2e-tests/fixtures/opencode1-config-deps --ignore-scripts --no-audit --no-fund
+
+      # Same setup as CI's e2e job: each OpenCode 1 host gets the pinned plugin
+      # SDK from the fixture instead of installing it from npm on every start.
       - name: E2E tests
         run: bun run test:e2e
+        env:
+          ANTHROPIC_AUTH_E2E_OPENCODE_CONFIG_DEPS: ${{ github.workspace }}/packages/e2e-tests/fixtures/opencode1-config-deps
 
       - name: Format check
         run: bun run format:check
