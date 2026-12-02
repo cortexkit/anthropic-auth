@@ -56,8 +56,8 @@ describe('quota field provenance', () => {
   test('marks both windows as header-derived when both headers are supplied', () => {
     const merged = joinQuota(
       undefined,
-      normalizeQuotaHeaders(BOTH_WINDOW_HEADERS, Date.now()),
-      1_700_000_000_000,
+      normalizeQuotaHeaders(BOTH_WINDOW_HEADERS, 1_700_000_000_000),
+      Date.now(),
     )
 
     expect(merged).toMatchObject({
@@ -73,8 +73,8 @@ describe('quota field provenance', () => {
 
     const merged = joinQuota(
       existing,
-      normalizeQuotaHeaders(new Headers(), Date.now()),
-      1_700_000_000_000,
+      normalizeQuotaHeaders(new Headers(), 1_700_000_000_000),
+      Date.now(),
     )
 
     expect(merged).toMatchObject({
@@ -108,8 +108,8 @@ describe('quota field provenance', () => {
 
     const merged = joinQuota(
       existing,
-      normalizeQuotaHeaders(BOTH_WINDOW_HEADERS, Date.now()),
-      1_700_000_000_000,
+      normalizeQuotaHeaders(BOTH_WINDOW_HEADERS, 1_700_000_000_000),
+      Date.now(),
     )
 
     expect(merged).toMatchObject({
@@ -176,7 +176,7 @@ describe('quota field provenance', () => {
       }),
       1_700_000_000_000,
     )
-    const absent = normalizeQuotaHeaders(new Headers(), Date.now())
+    const absent = normalizeQuotaHeaders(new Headers(), 1_700_000_000_000)
     const existing = {
       fallbackAdvised: true,
       fieldSources: { fallbackAdvised: 'poll' },
@@ -194,15 +194,19 @@ describe('quota field provenance', () => {
     })
     expect(absent.fieldSources).not.toHaveProperty('fallbackAdvised')
     expect(
-      joinQuota(absent, normalizeQuotaHeaders(new Headers()), Date.now()),
+      joinQuota(
+        absent,
+        normalizeQuotaHeaders(new Headers(), 1_700_000_000_000),
+        Date.now(),
+      ),
     ).not.toMatchObject({
       fieldSources: { fallbackAdvised: expect.anything() },
     })
     expect(
       joinQuota(
         existing,
-        normalizeQuotaHeaders(new Headers(), Date.now()),
-        1_700_000_000_000,
+        normalizeQuotaHeaders(new Headers(), 1_700_000_000_000),
+        Date.now(),
       ),
     ).toMatchObject({
       fallbackAdvised: true,
