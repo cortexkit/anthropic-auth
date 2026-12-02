@@ -271,8 +271,8 @@ export class NativeQuotaObservations extends Map<
   /**
    * Registers a response-header reading before its detached save starts, so
    * routing in this process sees it while the save waits on file locks. A
-   * reading that the one already held for the same credential lineage
-   * covers field by field is not registered.
+   * reading already covered by the same credential lineage is not registered,
+   * but it can confirm exhaustion if both readings have the same timestamp.
    */
   hold(accountId: string, observation: NativeQuotaObservation): boolean {
     const current = this.get(accountId)
@@ -280,8 +280,19 @@ export class NativeQuotaObservations extends Map<
       current &&
       current.lineage === observation.lineage &&
       quotaDominates(current.entry.quota, observation.entry.quota, this.clock())
-    )
+    ) {
+      // The normalized windows can match even when only one raw header proves
+      // exhaustion. Keep the held reading and its save ownership intact.
+      if (
+        !current.generalExhausted &&
+        observation.generalExhausted &&
+        current.accountUuid === observation.accountUuid &&
+        quotaSnapshotCheckedAt(current.entry.quota) ===
+          quotaSnapshotCheckedAt(observation.entry.quota)
+      )
+        current.generalExhausted = true
       return false
+    }
     this.set(accountId, observation)
     return true
   }
