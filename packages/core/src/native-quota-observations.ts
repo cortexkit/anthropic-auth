@@ -2,6 +2,7 @@ import {
   type AccountStorage,
   getQuotaNextRefreshAt,
   type OAuthQuotaSnapshot,
+  quotaSnapshotCheckedAt,
 } from './accounts.ts'
 import { logger } from './logger.ts'
 import { createNativeUsagePublisher } from './native-usage-publication.ts'
@@ -92,6 +93,8 @@ export class NativeQuotaObservations extends Map<
    * limits and credits visible to routing and to the write-skip decision.
    */
   private readonly polls = new Map<string, NativeQuotaObservation[]>()
+  /** Observations whose write the store accepted. */
+  private readonly landed = new WeakSet<NativeQuotaObservation>()
 
   constructor(private readonly clock: () => number = Date.now) {
     super()
@@ -126,14 +129,25 @@ export class NativeQuotaObservations extends Map<
     else this.polls.delete(accountId)
   }
 
-  /** True when the given readings already carry every field of the observation. */
+  /**
+   * True when the given readings already carry every field of the
+   * observation. Only readings whose write has landed, or that are strictly
+   * newer, can cover it: an equal reading whose write is still pending may
+   * yet fail, and the observation would then be lost.
+   */
   private covered(
     others: readonly NativeQuotaObservation[],
     observation: NativeQuotaObservation,
   ) {
+    const clock = quotaSnapshotCheckedAt(observation.entry.quota)
     const held = joinAll(
       others
-        .filter((entry) => entry.lineage === observation.lineage)
+        .filter(
+          (entry) =>
+            entry.lineage === observation.lineage &&
+            (this.landed.has(entry) ||
+              quotaSnapshotCheckedAt(entry.entry.quota) > clock),
+        )
         .map((entry) => entry.entry.quota),
       this.clock(),
     )
@@ -233,6 +247,7 @@ export class NativeQuotaObservations extends Map<
             return
           }
           kept = await write(this.publications.signal)
+          if (kept) this.landed.add(observation)
         } catch (error) {
           if (
             this.publications.signal.aborted &&

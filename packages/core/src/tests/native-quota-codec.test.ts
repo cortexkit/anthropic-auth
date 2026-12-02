@@ -723,6 +723,48 @@ test('a newer held header does not cancel a pending poll write (#910)', async ()
   }
 })
 
+test.each([
+  ['an identical re-publication', 1000, 1000, ['A', 'B']],
+  ['a newer second poll', 1000, 2000, ['B']],
+] as const)(
+  '%s is written when the first write fails',
+  async (_name, firstAt, secondAt, attempts) => {
+    const observations = new NativeQuotaObservations()
+    const poll = (checkedAt: number) => ({
+      lineage: 'same-credential',
+      accountUuid: 'same-account',
+      generalExhausted: false,
+      entry: {
+        quota: {
+          source: 'poll' as const,
+          checkedAt,
+          five_hour: { usedPercent: 90, remainingPercent: 10, checkedAt },
+          seven_day: { usedPercent: 10, remainingPercent: 90, checkedAt },
+          scoped: [],
+        },
+        checkedAt,
+        refreshAfter: checkedAt,
+      },
+    })
+    const written: string[] = []
+    try {
+      // A's write fails, for example on a lock timeout; B's succeeds.
+      const first = observations.publish('acct', poll(firstAt), async () => {
+        written.push('A')
+        return false
+      })
+      const second = observations.publish('acct', poll(secondAt), async () => {
+        written.push('B')
+        return true
+      })
+      await Promise.all([first, second])
+      expect(written).toEqual([...attempts])
+    } finally {
+      await observations.close()
+    }
+  },
+)
+
 test('a newer poll that covers a pending poll write cancels it', async () => {
   const observations = new NativeQuotaObservations()
   const poll = (checkedAt: number) => ({
