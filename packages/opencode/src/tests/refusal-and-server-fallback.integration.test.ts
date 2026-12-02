@@ -5,14 +5,18 @@ import { gunzipSync } from 'node:zlib'
 import {
   type AccountStorage,
   cacheKeepStoreDirectory,
+  createNativeAccountRuntime,
   hasValidRequestBodySignature,
   logger,
   MESSAGE_THREADS_BETA,
+  nativePoolStoreLocks,
   type ProviderAccountUuid,
   RecoveryThinkingStore,
   SERVER_FALLBACK_SIGNATURE_PREFIX,
   SERVER_SIDE_FALLBACK_BETA,
 } from '@cortexkit/anthropic-auth-core'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
+import { fixturePolicy } from '../../../e2e-tests/src/refusal-fixture-policy.ts'
 import {
   RECOVERY_FAMILY,
   refusalThinkingReply,
@@ -27,9 +31,11 @@ import {
   setUserRefusalFallbackMode,
 } from './support/opencode1-loader-setup.ts'
 import {
+  bindMainAccount,
   createFallbackStorage,
   getPlugin as getPluginWithCtx,
   replacePoolMainLogin,
+  syntheticMainAccountUuid,
   syntheticMainHostAuth,
   updatePoolRelay,
   useTempAccountFile as useTempAccountFileWithCtx,
@@ -70,6 +76,69 @@ function getPlugin(
 ): any {
   return getPluginWithCtx(testContext, client, directory, runtimeOverrides)
 }
+
+test('refusal quota fixture rejects a reading dropped while closing its writer', async () => {
+  await useTempAccountFile(
+    bindMainAccount(createFallbackStorage({ accounts: [] })),
+  )
+  const { paths, root } = testContext.migratedPool!
+  const settingsFile = join(root, 'refusal-fixture-settings.jsonc')
+  const runtime = createNativeAccountRuntime({
+    paths,
+    host: 'opencode',
+    settingsFile,
+    local: {
+      async resolveIdentity() {
+        return {
+          accountUuid: syntheticMainAccountUuid,
+          deviceId: 'fixture',
+          sessionId: 'fixture',
+        }
+      },
+    },
+  })
+  try {
+    expect(
+      (await runtime.authorizeLocal('main', { intent: 'serve' })).status,
+    ).toBe('usable')
+  } finally {
+    await runtime.close()
+  }
+
+  const lock = await acquireRefreshFileLock({
+    ...nativePoolStoreLocks(paths)[0]!,
+    ttlMs: 60_000,
+    renew: true,
+  })
+  if (!lock) throw new Error('Could not hold the fixture pool lock')
+  try {
+    const checkedAt = Date.now()
+    const model = 'claude-opus-4-8'
+    await expect(
+      fixturePolicy(paths, 'opencode', settingsFile).quota({
+        checkedAt,
+        source: 'poll',
+        scoped: [
+          {
+            id: `fixture-${model}`,
+            modelName: model,
+            title: model,
+            modelId: model,
+            usedPercent: 100,
+            remainingPercent: 0,
+            checkedAt,
+          },
+        ],
+      }),
+    ).rejects.toThrow(
+      'Synthetic quota was not persisted for the fixture account',
+    )
+    await lock.assertOwned()
+  } finally {
+    await lock.release()
+  }
+})
+
 describe('auth.loader', () => {
   installLoaderSetup(testContext)
 
