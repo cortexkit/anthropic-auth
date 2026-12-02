@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test'
+import * as filesystem from 'node:fs/promises'
 import {
   mkdtemp,
   readdir,
@@ -11,7 +12,10 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { logger } from '../logger.ts'
-import { MessageThreadTailStore } from '../message-thread-tail-store.ts'
+import {
+  type FullCacheTail,
+  MessageThreadTailStore,
+} from '../message-thread-tail-store.ts'
 import {
   type MessageThreadInput,
   MessageThreadTracker,
@@ -19,6 +23,54 @@ import {
   messageThreadCachePrefix,
   prepareMessageThreadRequest,
 } from '../message-threads.ts'
+
+test('a held tail rename writes only the first and newest tails in a burst', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-coalescing-'))
+  const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const renamed: number[] = []
+  const rename = filesystem.rename
+  const spy = spyOn(filesystem, 'rename').mockImplementation(
+    async (src, dest) => {
+      if (typeof dest === 'string' && dest.startsWith(`${store.directory}/`)) {
+        const { tail } = JSON.parse(await readFile(src, 'utf8'))
+        renamed.push(tail.acceptedAt)
+        if (renamed.length === 1) {
+          entered.resolve()
+          await release.promise
+        }
+      }
+      return rename(src, dest)
+    },
+  )
+  const tail = (acceptedAt: number): FullCacheTail => ({
+    identity: 'a'.repeat(64),
+    messageIndex: 0,
+    blockPath: [0],
+    prefix: 'b'.repeat(64),
+    control: { type: 'ephemeral' },
+    acceptedAt,
+  })
+  try {
+    store.changed('session', tail(1_000), false)
+    await Promise.race([entered.promise, store.drain()])
+    expect(renamed).toEqual([1_000])
+    for (let i = 1; i < 10; i++) store.changed('session', tail(1_000 + i), true)
+    release.resolve()
+    await store.drain()
+    expect(await store.load('session')).toEqual({
+      continued: true,
+      tail: tail(1_009),
+    })
+    expect(renamed).toEqual([1_000, 1_009])
+  } finally {
+    release.resolve()
+    await store.drain()
+    spy.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 type Block = Record<string, unknown>
 type Message = { role: string; content: Block[] }

@@ -96,6 +96,7 @@ function entryFromBytes(bytes: Buffer): Entry | undefined {
 export class MessageThreadTailStore {
   readonly directory: string
   private writes: Promise<void> = Promise.resolve()
+  private readonly pending = new Map<string, () => Promise<void>>()
   private nextSweep = 0
 
   constructor(
@@ -203,7 +204,8 @@ export class MessageThreadTailStore {
     continued: boolean,
   ) {
     const path = this.pathFor(session)
-    this.enqueue(async () => {
+    const alreadyQueued = this.pending.has(path)
+    this.pending.set(path, async () => {
       if (!(await this.directoryReady(Boolean(tail)))) return
       const now = this.now()
       if (tail && !fullCacheTailExpired(tail, now)) {
@@ -214,6 +216,13 @@ export class MessageThreadTailStore {
       } else await rm(path, { force: true })
       await this.prune(now)
     })
+    if (!alreadyQueued)
+      this.enqueue(async () => {
+        // Once the job starts, a new change gets its own place in the queue.
+        const latest = this.pending.get(path)
+        this.pending.delete(path)
+        await latest?.()
+      })
   }
 
   private async publish(path: string, data: string): Promise<void> {
