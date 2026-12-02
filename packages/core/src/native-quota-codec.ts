@@ -415,8 +415,8 @@ export const nativeQuotaCodec: QuotaCodec = {
   },
   merge(stored, observation) {
     const incoming = fromNativeQuotaMap(observation)
-    if (stored === undefined)
-      return toNativeQuotaMap(joinQuota(undefined, incoming, Date.now()))
+    // A first reading is stored as read; joins write the canonical form.
+    if (stored === undefined) return toNativeQuotaMap(incoming)
     const previous = fromNativeQuotaMap(stored)
     if (previous.accountIdentity !== incoming.accountIdentity)
       throw new NativeQuotaCodecError()
