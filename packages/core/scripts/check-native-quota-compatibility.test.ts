@@ -4,10 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { QuotaCodec } from '@cortexkit/common-auth/quota'
 import type { OAuthQuotaSnapshot } from '../src/accounts.ts'
-import {
-  mergeInsulaQuota,
-  normalizeInsulaClaudeQuota,
-} from '../src/insula-quota.ts'
+import { normalizeInsulaClaudeQuota } from '../src/insula-quota.ts'
 import {
   fromNativeQuotaMap,
   type NativeQuotaMap,
@@ -16,6 +13,7 @@ import {
 } from '../src/native-quota-codec.ts'
 import { resolveNativePoolPaths } from '../src/pool-paths.ts'
 import { createNativePoolStore } from '../src/pool-store.ts'
+import { joinQuota } from '../src/quota-join.ts'
 
 async function run(command: string[], cwd: string) {
   const child = Bun.spawn(command, { cwd, stdout: 'pipe', stderr: 'pipe' })
@@ -146,7 +144,7 @@ async function checkPublishedQuotaCodec(version: string) {
           weeklyOnly,
           weeklyHeaders,
           {
-            ...mergeInsulaQuota(insula, afterHeaders),
+            ...joinQuota(insula, afterHeaders, Date.now()),
             accountIdentity: identity,
           },
         ],

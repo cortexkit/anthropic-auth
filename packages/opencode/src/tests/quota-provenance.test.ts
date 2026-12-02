@@ -1,13 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import {
   fetchOAuthQuotaSnapshot,
-  mergeHeaderQuotaForPersistence,
   type OAuthQuotaSnapshot,
 } from '../../../core/src/accounts.ts'
-import {
-  mergeHeaderQuotaSnapshot,
-  normalizeQuotaHeaders,
-} from '../../../core/src/quota-headers.ts'
+import { normalizeQuotaHeaders } from '../../../core/src/quota-headers.ts'
+import { joinQuota } from '../../../core/src/quota-join.ts'
 
 const BOTH_WINDOW_HEADERS = new Headers({
   'anthropic-ratelimit-unified-5h-utilization': '0.03',
@@ -41,7 +38,7 @@ describe('quota field provenance', () => {
       1_700_000_000_000,
     )
 
-    const merged = mergeHeaderQuotaSnapshot(existing, incoming)
+    const merged = joinQuota(existing, incoming, Date.now())
 
     expect(merged).toMatchObject({
       five_hour: existing.five_hour,
@@ -57,9 +54,10 @@ describe('quota field provenance', () => {
   })
 
   test('marks both windows as header-derived when both headers are supplied', () => {
-    const merged = mergeHeaderQuotaSnapshot(
+    const merged = joinQuota(
       undefined,
       normalizeQuotaHeaders(BOTH_WINDOW_HEADERS, 1_700_000_000_000),
+      Date.now(),
     )
 
     expect(merged).toMatchObject({
@@ -73,9 +71,10 @@ describe('quota field provenance', () => {
   test('retains poll provenance for windows when the header harvest supplies neither', () => {
     const existing = pollWindows()
 
-    const merged = mergeHeaderQuotaSnapshot(
+    const merged = joinQuota(
       existing,
       normalizeQuotaHeaders(new Headers(), 1_700_000_000_000),
+      Date.now(),
     )
 
     expect(merged).toMatchObject({
@@ -107,9 +106,10 @@ describe('quota field provenance', () => {
       checkedAt: 1_699_999_000_000,
     } satisfies OAuthQuotaSnapshot
 
-    const merged = mergeHeaderQuotaSnapshot(
+    const merged = joinQuota(
       existing,
       normalizeQuotaHeaders(BOTH_WINDOW_HEADERS, 1_700_000_000_000),
+      Date.now(),
     )
 
     expect(merged).toMatchObject({
@@ -120,7 +120,7 @@ describe('quota field provenance', () => {
     })
   })
 
-  test('preserves a poll-origin binding window over an incoming header claim', () => {
+  test('a binding window follows the newer claim, poll or header', () => {
     const existing = {
       bindingWindow: 'claude-weekly-scoped-fable',
       bindingWindowSource: 'poll',
@@ -128,7 +128,7 @@ describe('quota field provenance', () => {
       checkedAt: 1_699_999_000_000,
     } satisfies OAuthQuotaSnapshot
 
-    const merged = mergeHeaderQuotaSnapshot(
+    const merged = joinQuota(
       existing,
       normalizeQuotaHeaders(
         new Headers({
@@ -136,9 +136,27 @@ describe('quota field provenance', () => {
         }),
         1_700_000_000_000,
       ),
+      Date.now(),
     )
 
     expect(merged).toMatchObject({
+      bindingWindow: 'five_hour',
+      bindingWindowSource: 'headers',
+      fieldSources: { bindingWindow: 'headers' },
+    })
+    // A header claim older than the poll leaves the poll's binding window.
+    expect(
+      joinQuota(
+        existing,
+        normalizeQuotaHeaders(
+          new Headers({
+            'anthropic-ratelimit-unified-representative-claim': 'five_hour',
+          }),
+          1_699_998_000_000,
+        ),
+        Date.now(),
+      ),
+    ).toMatchObject({
       bindingWindow: 'claude-weekly-scoped-fable',
       bindingWindowSource: 'poll',
       fieldSources: { bindingWindow: 'poll' },
@@ -176,14 +194,19 @@ describe('quota field provenance', () => {
     })
     expect(absent.fieldSources).not.toHaveProperty('fallbackAdvised')
     expect(
-      mergeHeaderQuotaSnapshot(absent, normalizeQuotaHeaders(new Headers())),
+      joinQuota(
+        absent,
+        normalizeQuotaHeaders(new Headers(), 1_700_000_000_000),
+        Date.now(),
+      ),
     ).not.toMatchObject({
       fieldSources: { fallbackAdvised: expect.anything() },
     })
     expect(
-      mergeHeaderQuotaSnapshot(
+      joinQuota(
         existing,
         normalizeQuotaHeaders(new Headers(), 1_700_000_000_000),
+        Date.now(),
       ),
     ).toMatchObject({
       fallbackAdvised: true,
@@ -205,7 +228,7 @@ describe('quota field provenance', () => {
       1_700_000_000_000,
     )
 
-    const merged = mergeHeaderQuotaForPersistence(existing, incoming)
+    const merged = joinQuota(existing, incoming, Date.now())
 
     expect(merged).toMatchObject({
       fallbackAdvised: true,
@@ -215,7 +238,7 @@ describe('quota field provenance', () => {
       },
     })
 
-    const withoutExistingAdvice = mergeHeaderQuotaForPersistence(
+    const withoutExistingAdvice = joinQuota(
       {
         seven_day: {
           usedPercent: 20,
@@ -227,8 +250,10 @@ describe('quota field provenance', () => {
         checkedAt: 1_699_999_000_000,
       },
       incoming,
+      Date.now(),
     )
-    expect(withoutExistingAdvice.fallbackAdvised).toBe(false)
+    // The parser's default without the header is not a reading of it.
+    expect(withoutExistingAdvice.fallbackAdvised).toBeUndefined()
     expect(withoutExistingAdvice.fieldSources).not.toHaveProperty(
       'fallbackAdvised',
     )

@@ -366,6 +366,7 @@ export {
 } from './provider-error.ts'
 export { renameWithWindowsSharingRetry } from './publication-rename.ts'
 export * from './quota-headers.ts'
+export * from './quota-join.ts'
 export * from './quota-manager.ts'
 export * from './quota-refusal.ts'
 export * from './quotas.ts'

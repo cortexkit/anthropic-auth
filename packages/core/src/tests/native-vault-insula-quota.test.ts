@@ -18,10 +18,7 @@ import {
   quotaSnapshotModelScopeIsExhausted,
   quotaSnapshotPassesPolicy,
 } from '../accounts.ts'
-import {
-  mergeInsulaQuota,
-  normalizeInsulaClaudeQuota,
-} from '../insula-quota.ts'
+import { normalizeInsulaClaudeQuota } from '../insula-quota.ts'
 import {
   __setLogTestSink,
   getLogLevel,
@@ -40,6 +37,7 @@ import {
 } from '../native-vault-runtime.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
 import { createNativePoolStore } from '../pool-store.ts'
+import { joinQuota } from '../quota-join.ts'
 import { QuotaManager, QuotaRefreshDeferred } from '../quota-manager.ts'
 import { insulaBackground } from './insula-watch-fixture.ts'
 import { initializeNativeTestAuthority } from './native-authority-fixture.ts'
@@ -1212,11 +1210,15 @@ test('normalizer maps the Extra usage pool only when present', () => {
 test('a newer stored window survives an older insula reading', () => {
   const reading = normalizeInsulaClaudeQuota(entry(uuid), { fetchedAt })
   if (!reading) throw new Error('expected a reading')
-  const merged = mergeInsulaQuota(reading, {
-    five_hour: { usedPercent: 80, remainingPercent: 20, checkedAt: now },
-    source: 'headers',
-    checkedAt: now,
-  })
+  const merged = joinQuota(
+    reading,
+    {
+      five_hour: { usedPercent: 80, remainingPercent: 20, checkedAt: now },
+      source: 'headers',
+      checkedAt: now,
+    },
+    Date.now(),
+  )
   expect(merged.five_hour).toMatchObject({ usedPercent: 80, checkedAt: now })
   expect(merged.seven_day).toMatchObject({
     usedPercent: 55,
@@ -1240,16 +1242,75 @@ test('an Insula poll removes unreported scoped limits and credits without revivi
     { fetchedAt: fetchedAt + 1000 },
   )
   if (!earlier || !latest) throw new Error('expected readings')
-  const stored = mergeInsulaQuota(earlier, {
-    source: 'headers',
-    checkedAt: now,
-    seven_day: { checkedAt: now, usedPercent: 22, remainingPercent: 78 },
-  })
+  const stored = joinQuota(
+    earlier,
+    {
+      source: 'headers',
+      checkedAt: now,
+      seven_day: { checkedAt: now, usedPercent: 22, remainingPercent: 78 },
+    },
+    Date.now(),
+  )
   expect(stored.scoped).toHaveLength(1)
   expect(stored.extraUsage?.used.amountMinor).toBe(40)
-  const merged = mergeInsulaQuota(latest, stored)
+  const merged = joinQuota(latest, stored, Date.now())
   expect(merged.seven_day).toEqual(stored.seven_day)
   expect(merged.scoped).toEqual([])
   expect(merged.extraUsage).toBeUndefined()
-  expect(mergeInsulaQuota(earlier, merged)).toEqual(merged)
+  expect(joinQuota(earlier, merged, Date.now())).toEqual(merged)
+})
+
+test('admission returns the cached insula reading joined with newer saved quota', async () => {
+  const f = await fixture(() => [entry(uuid2)])
+  const route = f.routeOf(uuid2)
+  await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'background')
+  await f.runtime.drainQuotaPublications()
+  f.clock.now = now + 1_000
+  await f.runtime.fetchQuota(route, f.usage)
+  await f.runtime.drainQuotaPublications()
+  const usageGets = f.counts.usage.length
+  const quota = await f.runtime.fetchQuota(
+    route,
+    f.usage,
+    undefined,
+    undefined,
+    'admission',
+  )
+  expect(f.counts.usage).toHaveLength(usageGets)
+  // The saved poll is newer than insula's cached reading on both windows.
+  expect(quota.five_hour).toMatchObject({
+    usedPercent: 10,
+    checkedAt: now + 1_000,
+  })
+  expect(quota.seven_day).toMatchObject({
+    usedPercent: 20,
+    checkedAt: now + 1_000,
+  })
+  expect(quota.checkedAt).toBe(now + 1_000)
+})
+
+test('a cached insula reading does not clear a newer quota failure', async () => {
+  const f = await fixture(() => [entry(uuid2)])
+  const route = f.routeOf(uuid2)
+  await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'background')
+  await f.runtime.drainQuotaPublications()
+  f.clock.now = now + 1_000
+  const failing: typeof fetch = Object.assign(
+    async () => new Response('unavailable', { status: 500 }),
+    { preconnect: fetch.preconnect },
+  )
+  await expect(f.runtime.fetchQuota(route, failing)).rejects.toThrow()
+  await f.runtime.drainQuotaPublications()
+  const stored = async () => {
+    const state = await readNativeRuntime(
+      f.vaultPaths.runtime,
+      f.vaultPaths.storageId,
+    )
+    return state.status === 'ready' ? state.state.accounts[route] : undefined
+  }
+  const failure = (await stored())?.lastQuotaRefreshError
+  expect(failure?.checkedAt).toBeGreaterThan(fetchedAt)
+  await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'admission')
+  await f.runtime.drainQuotaPublications()
+  expect((await stored())?.lastQuotaRefreshError).toEqual(failure)
 })

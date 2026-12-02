@@ -21,12 +21,10 @@ import {
   type OAuthAccountProfile,
   type OAuthQuotaSnapshot,
   type PrimeUsageDelta,
-  quotaSnapshotCheckedAt,
 } from './accounts.ts'
 import { getHostClaustrumEnrollmentPaths } from './claustrum-enrollment.ts'
 import {
   type InsulaClaudeQuota,
-  mergeInsulaQuota,
   normalizeInsulaClaudeQuota,
 } from './insula-quota.ts'
 import { logger } from './logger.ts'
@@ -104,6 +102,7 @@ import { fetchOAuthAccountProfile } from './oauth-profile.ts'
 import { NativeAuthorityError } from './pool-authority.ts'
 import type { NativePoolPaths } from './pool-paths.ts'
 import { createNativePoolStore } from './pool-store.ts'
+import { joinQuota } from './quota-join.ts'
 import {
   type QuotaReadingPurpose,
   QuotaRefreshDeferred,
@@ -1182,17 +1181,13 @@ export function createNativeVaultRuntime(
       const write = (publicationSignal: AbortSignal) =>
         mutateReceipt(
           receipt,
-          (old) => {
-            if (
-              patch.quota &&
-              patch.quota.source !== 'headers' &&
-              old.quota &&
-              quotaSnapshotCheckedAt(fromNativeQuotaMap(old.quota)) >
-                quotaSnapshotCheckedAt(patch.quota)
-            )
-              throw new NativeRuntimeError('runtime-conflict')
-            return applyNativeMetadataPatch(old, patch)
-          },
+          // The quota in the patch joins the saved quota field by field, so
+          // an older reading can no longer replace newer ones and needs no
+          // refusal of its own. prime and authLineageId are applied as sent,
+          // with no order check; they rely on their callers never sending
+          // them with quota (incrementPrimeUsage and getOrCreateAuthLineage
+          // write them on their own).
+          (old) => applyNativeMetadataPatch(old, patch),
           recencyOnly(patch) ? 'skip' : 'refuse',
           publicationSignal,
         )
@@ -1291,7 +1286,6 @@ export function createNativeVaultRuntime(
         async (receipt, transport) => {
           // A served receipt is still needed with an insula reading: the
           // reading is published bound to this credential version.
-          let reading: InsulaClaudeQuota | undefined
           let lookup: InsulaQuotaResult<InsulaClaudeQuota> = {
             miss: 'unreachable',
           }
@@ -1312,7 +1306,7 @@ export function createNativeVaultRuntime(
           }
           // Admission polls on every miss except an upstream failure. A dated
           // reading attached to that failure avoids another GET to a refusing account.
-          reading =
+          const reading: InsulaClaudeQuota | undefined =
             !lookup.miss ||
             (purpose === 'admission' && lookup.miss === 'upstream-failed')
               ? lookup.reading
@@ -1329,13 +1323,8 @@ export function createNativeVaultRuntime(
                 ? 'account-changed'
                 : (lookup.miss ?? 'insula-reading'),
             )
-          if (reading) {
-            const stored = matchingBefore(receipt)?.quota
-            return mergeInsulaQuota(
-              reading,
-              stored ? fromNativeQuotaMap(stored) : undefined,
-            )
-          }
+          // The raw reading is published; the store joins it under its lock.
+          if (reading) return reading
           if (
             cacheOnly ||
             (purpose === 'admission' && lookup.miss === 'upstream-failed')
@@ -1377,12 +1366,25 @@ export function createNativeVaultRuntime(
       const accountUuid = result.receipt.assertedAccountIdentity
       if (!accountUuid) throw new NativeCustodyError('identity-unasserted')
       const matched = matchingBefore(result.receipt)
-      const checkedAt = quota.checkedAt ?? options.now?.() ?? Date.now()
+      const now = options.now?.() ?? Date.now()
+      const checkedAt = quota.checkedAt ?? now
+      // A success clears only failures up to the reading's own clock, so a
+      // cached insula reading never clears a newer failure.
       const quotaErrorClearedAt = Math.max(
         checkedAt,
         matched?.quotaErrorClearedAt ?? 0,
-        matched?.lastQuotaRefreshError?.checkedAt ?? 0,
       )
+      // Callers act on the returned quota at once: return the reading joined
+      // with the saved quota, never the raw reading.
+      const stored = matched?.quota
+        ? fromNativeQuotaMap(matched.quota)
+        : undefined
+      const view =
+        stored &&
+        (stored.accountIdentity === undefined ||
+          stored.accountIdentity === quota.accountIdentity)
+          ? joinQuota(stored, quota, now)
+          : quota
       void quotaObservations.publish(
         routeId,
         {
@@ -1393,7 +1395,7 @@ export function createNativeVaultRuntime(
           ]),
           accountUuid,
           entry: { quota, checkedAt, refreshAfter: checkedAt },
-          generalExhausted: nativePollQuotaGenerallyExhausted(quota),
+          generalExhausted: nativePollQuotaGenerallyExhausted(view),
           quotaErrorClearedAt,
         },
         (publicationSignal) =>
@@ -1403,7 +1405,7 @@ export function createNativeVaultRuntime(
             publicationSignal,
           ),
       )
-      return quota
+      return view
     },
     async fetchProfile(routeId, fetchImpl = fetch, signal) {
       const result = await readProfile(routeId, fetchImpl, signal)

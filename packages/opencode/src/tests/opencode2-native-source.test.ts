@@ -270,10 +270,15 @@ test('Ultra fresh weekly-only poll passes policy and selects the local OpenCode 
   expect(
     await source(fixture.runtime, fixture.paths).chooseAccount(scope),
   ).toBe('paid-ultra')
+  // A later poll: the join orders readings by clock, and at an equal clock
+  // keeps the more used window, so this reading needs its own clock.
+  const laterAt = quota.checkedAt! + 1
   await fixture.runtime.publishLocal(credential.subject, {
     quota: {
       ...quota,
       accountIdentity: identity,
+      checkedAt: laterAt,
+      seven_day: { ...quota.seven_day!, checkedAt: laterAt },
       scoped: [
         {
           id: 'fable',
@@ -282,7 +287,7 @@ test('Ultra fresh weekly-only poll passes policy and selects the local OpenCode 
           modelName: 'Fable',
           usedPercent: 100,
           remainingPercent: 0,
-          checkedAt: quota.checkedAt!,
+          checkedAt: laterAt,
         },
       ],
     },

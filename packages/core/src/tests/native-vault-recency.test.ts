@@ -900,3 +900,142 @@ test('a failure while a lastUsed write is held still waits for that write before
     lastUsed: now,
   })
 })
+
+function pollQuota(
+  accountIdentity: string,
+  at: number,
+  parts: { fable?: number; credit?: boolean } = {},
+) {
+  return {
+    accountIdentity,
+    source: 'poll' as const,
+    checkedAt: now + at,
+    five_hour: { usedPercent: 10, remainingPercent: 90, checkedAt: now + at },
+    seven_day: { usedPercent: 20, remainingPercent: 80, checkedAt: now + at },
+    scoped:
+      parts.fable === undefined
+        ? []
+        : [
+            {
+              id: 'claude-weekly-scoped-fable',
+              title: 'Fable only',
+              modelName: 'Fable',
+              usedPercent: parts.fable,
+              remainingPercent: 100 - parts.fable,
+              checkedAt: now + at,
+            },
+          ],
+    ...(parts.credit && {
+      extraUsage: {
+        used: { amountMinor: 10, currency: 'USD', exponent: 2 },
+        limit: { amountMinor: 100, currency: 'USD', exponent: 2 },
+        exhausted: false,
+      },
+    }),
+    fieldSources: {
+      five_hour: 'poll' as const,
+      seven_day: 'poll' as const,
+      scoped: 'poll' as const,
+      ...(parts.credit && { extraUsage: 'poll' as const }),
+    },
+  }
+}
+
+test('a vault poll newer than the saved poll commits under newer saved headers, and a delayed older poll changes nothing', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  const receipt = await f.runtime.authorize('main')
+  const accountIdentity = receipt.assertedAccountIdentity
+  if (!accountIdentity)
+    throw new Error('Fixture receipt has no account identity')
+  expect(
+    await f.runtime.publish(receipt, {
+      quota: pollQuota(accountIdentity, 200, { fable: 100 }),
+    }),
+  ).toBe(true)
+  expect(
+    await f.runtime.publish(receipt, {
+      quota: {
+        accountIdentity,
+        source: 'headers',
+        checkedAt: now + 300,
+        five_hour: {
+          usedPercent: 30,
+          remainingPercent: 70,
+          checkedAt: now + 300,
+        },
+        seven_day: {
+          usedPercent: 40,
+          remainingPercent: 60,
+          checkedAt: now + 300,
+        },
+        fieldSources: { five_hour: 'headers', seven_day: 'headers' },
+      },
+    }),
+  ).toBe(true)
+  // The publish gate used to refuse this poll: its clock is older than the
+  // saved headers, though newer than the saved poll.
+  expect(
+    await f.runtime.publish(receipt, {
+      quota: pollQuota(accountIdentity, 250, { credit: true }),
+    }),
+  ).toBe(true)
+  const committed = await runtimeEntry(f)
+  const quota = fromNativeQuotaMap(committed?.quota)
+  expect(quota.five_hour?.checkedAt).toBe(now + 300)
+  expect(quota.seven_day?.checkedAt).toBe(now + 300)
+  expect(quota.scoped).toEqual([])
+  expect(quota.extraUsage?.used.amountMinor).toBe(10)
+  expect(quota.checkedAt).toBe(now + 250)
+  expect(committed?.quotaCheckedAt).toBe(now + 250)
+
+  // A delayed older poll joins without effect and can't rewind the entry's
+  // quota clock.
+  expect(
+    await f.runtime.publish(receipt, {
+      quota: pollQuota(accountIdentity, 100, { fable: 100 }),
+    }),
+  ).toBe(true)
+  const after = await runtimeEntry(f)
+  expect(fromNativeQuotaMap(after?.quota)).toEqual(quota)
+  expect(after?.quotaCheckedAt).toBe(now + 250)
+})
+
+test('a first vault poll commits under a header row whose top clock is newer than its windows', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  const receipt = await f.runtime.authorize('main')
+  const accountIdentity = receipt.assertedAccountIdentity
+  if (!accountIdentity)
+    throw new Error('Fixture receipt has no account identity')
+  // 2.17.1's OpenCode 1 could sample two clocks for one response: a
+  // confirmed five-hour window at 300 under a frame stamped 301.
+  expect(
+    await f.runtime.publish(receipt, {
+      quota: {
+        accountIdentity,
+        source: 'headers',
+        checkedAt: now + 301,
+        five_hour: {
+          usedPercent: 100,
+          remainingPercent: 0,
+          checkedAt: now + 300,
+        },
+        fieldSources: { five_hour: 'headers' },
+      },
+    }),
+  ).toBe(true)
+  expect(
+    await f.runtime.publish(receipt, {
+      quota: pollQuota(accountIdentity, 250, { fable: 100 }),
+    }),
+  ).toBe(true)
+  const quota = fromNativeQuotaMap((await runtimeEntry(f))?.quota)
+  expect(quota.five_hour).toEqual({
+    usedPercent: 100,
+    remainingPercent: 0,
+    checkedAt: now + 300,
+  })
+  expect(quota.seven_day?.checkedAt).toBe(now + 250)
+  expect(quota.scoped?.[0]?.remainingPercent).toBe(0)
+})

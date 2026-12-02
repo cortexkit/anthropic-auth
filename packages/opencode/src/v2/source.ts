@@ -21,11 +21,11 @@ import {
   isDumpPersistentlyEnabled,
   isKillswitchEnabled,
   isQuotaBearingHeaderFrame,
+  joinQuota,
   localMessageThreadCredential,
   logger,
   logRetryAccountChoice,
   MAX_HOST_RETRY_MS,
-  mergeHeaderQuotaForPersistence,
   type NativeAccountPolicy,
   type NativeAccountRefusalReason,
   type NativeAccountRuntime,
@@ -2324,7 +2324,13 @@ export function createNativeAnthropicSource(
         ...normalizeQuotaHeaders(headers, receivedAt),
         ...(identity ? { accountIdentity: identity } : {}),
       }
-      const quota = mergeHeaderQuotaForPersistence(state.quota, incoming)
+      const previous = state.quota
+      const quota =
+        previous?.accountIdentity !== undefined &&
+        incoming.accountIdentity !== undefined &&
+        previous.accountIdentity !== incoming.accountIdentity
+          ? incoming
+          : joinQuota(previous, incoming, receivedAt)
       state.quota = quota
       const held = holdLocalReading(input.provenance, state, quota)
       // Publish these headers with the provenance of the send that observed
