@@ -240,15 +240,23 @@ export class PiNativeRuntime {
   private closing: Promise<void> | undefined
   prime: PiPrimeLease | undefined
   readonly usagePublications = createNativeUsagePublisher('native-auth')
-  private readonly routingPublications = new Set<{ drain(): Promise<void> }>()
+  private readonly routingPublications = new Map<
+    { drain(): Promise<void> },
+    () => Promise<void>
+  >()
 
-  ownRoutingPublications(router: { drain(): Promise<void> }) {
-    this.routingPublications.add(router)
+  ownRoutingPublications(
+    router: { drain(): Promise<void> },
+    release: () => Promise<void>,
+  ) {
+    if (this.closed) return false
+    this.routingPublications.set(router, release)
+    return true
   }
 
   async drainRoutingPublications() {
     await Promise.all([
-      ...[...this.routingPublications].map((router) => router.drain()),
+      ...[...this.routingPublications.keys()].map((router) => router.drain()),
       this.initialization.then(
         (runtime) => runtime.drainRoutingPublications(),
         () => {},
@@ -773,7 +781,9 @@ export class PiNativeRuntime {
           () => {},
         ),
       ])
-      await this.drainRoutingPublications()
+      await Promise.all(
+        [...this.routingPublications.values()].map((release) => release()),
+      )
       this.routingPublications.clear()
       await this.initialization.then(
         async (runtime) => {

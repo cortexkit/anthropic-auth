@@ -1,4 +1,4 @@
-import { expect } from 'bun:test'
+import { expect, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
   mkdir,
@@ -763,5 +763,147 @@ lifetimes.test(
     expect(
       JSON.parse(await readFile(f.path, 'utf8')).assignments[key('superseded')],
     ).toBeUndefined()
+  },
+)
+
+async function refusedStickySave(operation: 'assign' | 'delete' = 'assign') {
+  let now = 1_000
+  const f = await fixture(() => now)
+  const clock = performance.now.bind(performance)
+  let expired = false
+  let attempts = 0
+  const retryWaiting = lifetimes.gate()
+  const deadline = spyOn(performance, 'now').mockImplementation(
+    () => clock() + (expired ? 5_001 : 0),
+  )
+  const callbacks: (() => void)[] = []
+  const handles: ReturnType<typeof setTimeout>[] = []
+  const schedule = globalThis.setTimeout
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((
+    run: (...args: unknown[]) => void,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    if (ms !== 2_000) return schedule(run, ms, ...args)
+    const handle = schedule(() => {}, 60_000)
+    handles.push(handle)
+    callbacks.push(() => run(...args))
+    return handle
+  }) as unknown as typeof globalThis.setTimeout)
+  lifetimes.deferCleanup(() => {
+    deadline.mockRestore()
+    timer.mockRestore()
+    for (const handle of handles) clearTimeout(handle)
+  })
+  const router = f.router((event) => {
+    if (event.detached && event.type === 'acquiring') attempts++
+    if (event.detached && event.type === 'contended') {
+      if (expired) retryWaiting.open()
+      expired = true
+    }
+  })
+  const held = await f.hold()
+  try {
+    if (operation === 'assign')
+      expect(await router.resolve(input('retry'))).toMatchObject({
+        accountId: 'main',
+      })
+    else await router.clear('retry')
+    await router.drain()
+    expect(expired).toBe(true)
+    await held.assertOwned()
+  } finally {
+    deadline.mockRestore()
+    await held.release()
+  }
+  return {
+    f,
+    router,
+    waitingForRetry: retryWaiting.wait,
+    attempts: () => attempts,
+    async peer(at: number) {
+      now = at
+      const peer = f.router()
+      expect(await peer.resolve(input('retry', 'other'))).toMatchObject({
+        accountId: 'other',
+      })
+      await peer.drain()
+    },
+    async fire() {
+      expect(callbacks).toHaveLength(1)
+      callbacks[0]?.()
+      await router.drain()
+    },
+    async diskPin() {
+      return JSON.parse(await readFile(f.path, 'utf8')).assignments[
+        key('retry')
+      ]
+    },
+  }
+}
+
+for (const peerTime of [undefined, 900, 1_100]) {
+  lifetimes.test(
+    `a delayed sticky save ${peerTime === 1_100 ? 'keeps' : 'wins over'} a ${peerTime === 1_100 ? 'newer' : peerTime === 900 ? 'older' : 'missing'} disk pin`,
+    async () => {
+      const t = await refusedStickySave()
+      if (peerTime !== undefined) await t.peer(peerTime)
+      await t.fire()
+      const winner = peerTime === 1_100 ? 'other' : 'main'
+      expect(await t.diskPin()).toMatchObject({ accountId: winner })
+      expect((await t.router.resolve(input('retry', winner)))?.accountId).toBe(
+        winner,
+      )
+    },
+  )
+}
+
+lifetimes.test(
+  'a newer sticky change cancels the refused save’s scheduled retry',
+  async () => {
+    const t = await refusedStickySave()
+    await t.router.clear('retry')
+    await t.router.drain()
+    const attempts = t.attempts()
+    // Run a callback already delivered by the timer even though clear cancelled it.
+    await t.fire()
+    expect(t.attempts()).toBe(attempts)
+    expect(await t.diskPin()).toBeUndefined()
+  },
+)
+
+for (const time of [900, 1_100]) {
+  lifetimes.test(
+    `a delayed sticky clear ${time === 900 ? 'removes an older' : 'keeps a newer'} disk pin`,
+    async () => {
+      const t = await refusedStickySave('delete')
+      await t.peer(time)
+      await t.fire()
+      if (time === 900) expect(await t.diskPin()).toBeUndefined()
+      else
+        expect(await t.router.readAssignment('retry')).toMatchObject({
+          accountId: 'other',
+        })
+    },
+  )
+}
+
+lifetimes.test(
+  'closing a sticky router cancels a retry waiting on the write lock',
+  async () => {
+    const t = await refusedStickySave()
+    const held = await t.f.hold()
+    const retry = t.fire()
+    lifetimes.trackDetached(retry)
+    try {
+      await Promise.race([t.waitingForRetry, retry])
+      const started = performance.now()
+      await t.router.close()
+      expect(performance.now() - started).toBeLessThan(2_000)
+      await held.assertOwned()
+    } finally {
+      await held.release()
+    }
+    await retry
   },
 )

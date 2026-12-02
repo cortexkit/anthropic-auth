@@ -3784,7 +3784,8 @@ export function createNativeAnthropicSource(
       retries.clear()
       return Promise.all([
         usagePublications.close(),
-        source.drainRoutingPublications(),
+        runtime.drainRoutingPublications(),
+        ...[...routers.values()].map((router) => router.close()),
       ]).then(() => {})
     },
   }

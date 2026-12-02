@@ -2319,7 +2319,7 @@ function buildNativeAccountRuntime(
       // Release this vault lease synchronously, as callers of the shared
       // registry rely on the last close releasing its consumer immediately.
       const vaultClosing = vault.close()
-      closing = Promise.all([draining, vaultRouter.drain(), vaultClosing])
+      closing = Promise.all([draining, vaultRouter.close(), vaultClosing])
         .finally(() => Promise.all([store.close(), vaultStore.close()]))
         .then(() => {})
         .finally(() => {

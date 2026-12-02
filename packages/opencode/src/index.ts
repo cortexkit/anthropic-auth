@@ -1795,7 +1795,7 @@ const anthropicAuthPlugin = async (
       closeSidebarRouteWrites(),
     ])
     await Promise.all(
-      [...stickySessionRouters.values()].map((router) => router.drain()),
+      [...stickySessionRouters.values()].map((router) => router.close()),
     )
     await nativeAccounts.drainRoutingPublications()
     await nativeAccounts.close()

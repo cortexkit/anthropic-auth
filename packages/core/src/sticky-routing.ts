@@ -57,6 +57,8 @@ const STICKY_ROUTING_DISK_PRUNE_MARGIN_MS = 30 * 24 * 60 * 60_000
 const STICKY_ROUTING_LOCK_TTL_MS = 10_000
 const STICKY_ROUTING_LOCK_WAIT_MS = 5_000
 const STICKY_ROUTING_LOCK_POLL_MS = 10
+const STICKY_ROUTING_RETRY_DELAYS = [2_000, 8_000, 30_000] as const
+const STICKY_ROUTING_CLOSE_GRACE_MS = 1_000
 const STICKY_ROUTING_MAX_ASSIGNMENTS = 4_096
 const MIN_WEIGHT = 0.000_001
 
@@ -93,6 +95,15 @@ type StickyRouteState = {
   updatedAt: number
   assignments: Record<string, StickyRouteAssignment>
   vaultLegacySeed?: 'pending' | 'complete'
+}
+
+type StickyRouteChange = {
+  assignment?: StickyRouteAssignment
+  operation: 'touch' | 'assign' | 'delete'
+  changedAt: number
+  queued: boolean
+  retries: number
+  timer?: ReturnType<typeof setTimeout>
 }
 
 export type StickyRouteResolution = {
@@ -1026,14 +1037,9 @@ export class StickySessionRouter {
   private stateMtimeNs: bigint | undefined
   private publicationChain: Promise<void> = Promise.resolve()
   private seedPublication: Promise<void> | undefined
-  private readonly changes = new Map<
-    string,
-    {
-      assignment?: StickyRouteAssignment
-      operation: 'touch' | 'assign' | 'delete'
-      queued: boolean
-    }
-  >()
+  private readonly changes = new Map<string, StickyRouteChange>()
+  private readonly retryShutdown = new AbortController()
+  private closing: Promise<void> | undefined
   private seedFinalized = false
 
   constructor(
@@ -1144,13 +1150,18 @@ export class StickySessionRouter {
     this.loaded = true
   }
 
-  private async acquireLock(wait = true, detached = false) {
+  private async acquireLock(
+    wait = true,
+    detached = false,
+    signal?: AbortSignal,
+  ) {
     const observer = nativeLockObserver(this.options.onLockEvent)
     const event = { name: 'write', path: this.options.path, detached }
     observer?.({ ...event, type: 'acquiring' })
     await mkdir(dirname(this.options.path), { recursive: true, mode: 0o700 })
     const deadline = performance.now() + STICKY_ROUTING_LOCK_WAIT_MS
     while (true) {
+      signal?.throwIfAborted()
       const lock = await acquireRefreshFileLock({
         name: 'write',
         path: this.options.path,
@@ -1294,14 +1305,14 @@ export class StickySessionRouter {
           throw error
         }
       })
-      return true
+      return 'saved'
     } catch {
       // A failed publication keeps its session change pending for a later retry.
       logger.warn('sticky-routing', 'assignment write refused', {
         operation,
         reason: ownershipLost ? 'ownership-lost' : 'storage-unavailable',
       })
-      return false
+      return ownershipLost ? 'ownership-lost' : 'storage-unavailable'
     }
   }
 
@@ -1408,68 +1419,125 @@ export class StickySessionRouter {
     assignment: StickyRouteAssignment | undefined,
     operation: 'touch' | 'assign' | 'delete',
   ) {
-    const change = {
+    if (this.closing) return
+    clearTimeout(this.changes.get(key)?.timer)
+    const change: StickyRouteChange = {
       assignment: assignment ? { ...assignment } : undefined,
       operation,
+      changedAt:
+        operation === 'assign' && assignment
+          ? assignment.assignedAt
+          : this.now(),
       queued: false,
+      retries: 0,
     }
     this.changes.set(key, change)
     this.overlayChanges()
     this.retryChange(key)
   }
 
-  private retryChange(key: string) {
+  private retryChange(key: string, delayed = false) {
     const change = this.changes.get(key)
-    if (!change || change.queued) return
+    if (!change || change.queued || this.closing) return
+    clearTimeout(change.timer)
+    change.timer = undefined
     change.queued = true
+    let unavailable = false
     void this.enqueuePublication(change.operation, async () => {
-      if (this.changes.get(key) !== change) return
-      const lock = await this.acquireLock(true, true)
+      if (this.changes.get(key) !== change || (delayed && this.closing)) return
+      const signal = delayed ? this.retryShutdown.signal : undefined
       try {
-        const state = await this.readState(lock)
-        // A reset or reassignment may supersede a change while publication waits.
-        if (this.changes.get(key) !== change) return
-        // Re-read under the publication lease and merge only this session, so
-        // another project's pins cannot be overwritten by a request snapshot.
-        if (change.assignment) {
-          if (change.operation === 'touch') {
-            const current = state.assignments[key]
-            if (
-              current?.accountId !== change.assignment.accountId ||
-              current.accountIdentity !== change.assignment.accountIdentity ||
-              current.affinityModelId !== change.assignment.affinityModelId ||
-              current.family !== change.assignment.family
-            ) {
-              if (this.changes.get(key) === change) this.changes.delete(key)
-              return
-            }
-            current.lastSeenAt = Math.max(
-              current.lastSeenAt,
-              change.assignment.lastSeenAt,
-            )
-          } else state.assignments[key] = { ...change.assignment }
-        } else delete state.assignments[key]
-        const saved = await this.writeResolutionState(
-          state,
-          () => lock.assertOwned(),
-          change.operation,
-        )
-        if (saved && this.changes.get(key) === change) this.changes.delete(key)
-      } finally {
-        await lock.release().catch(() => {})
+        const lock = await this.acquireLock(true, true, signal)
+        try {
+          const state = await this.readState(lock)
+          // A reset or reassignment may supersede a change while publication waits.
+          if (this.changes.get(key) !== change) return
+          const current = state.assignments[key]
+          if (
+            delayed &&
+            change.operation !== 'touch' &&
+            current &&
+            current.assignedAt > change.changedAt
+          ) {
+            this.changes.delete(key)
+            this.loaded = false
+            return
+          }
+          // Re-read under the publication lease and merge only this session, so
+          // another project's pins cannot be overwritten by a request snapshot.
+          if (change.assignment) {
+            if (change.operation === 'touch') {
+              if (
+                current?.accountId !== change.assignment.accountId ||
+                current.accountIdentity !== change.assignment.accountIdentity ||
+                current.affinityModelId !== change.assignment.affinityModelId ||
+                current.family !== change.assignment.family
+              ) {
+                if (this.changes.get(key) === change) this.changes.delete(key)
+                return
+              }
+              current.lastSeenAt = Math.max(
+                current.lastSeenAt,
+                change.assignment.lastSeenAt,
+              )
+            } else state.assignments[key] = { ...change.assignment }
+          } else delete state.assignments[key]
+          const outcome = await this.writeResolutionState(
+            state,
+            () => lock.assertOwned(),
+            change.operation,
+          )
+          if (outcome === 'saved' && this.changes.get(key) === change)
+            this.changes.delete(key)
+          unavailable = outcome === 'storage-unavailable'
+        } finally {
+          await lock.release().catch(() => {})
+        }
+      } catch (error) {
+        if (signal?.aborted && error === signal.reason) return
+        unavailable = !(error instanceof InvalidStateRepairError)
+        throw error
       }
     }).finally(() => {
       change.queued = false
+      const delay = STICKY_ROUTING_RETRY_DELAYS[change.retries]
+      if (
+        !unavailable ||
+        delay === undefined ||
+        this.closing ||
+        this.changes.get(key) !== change
+      )
+        return
+      const timer = setTimeout(() => {
+        if (change.timer !== timer) return
+        change.timer = undefined
+        if (this.changes.get(key) !== change || this.closing) return
+        change.retries++
+        this.retryChange(key, true)
+      }, delay)
+      change.timer = timer
+      timer.unref()
     })
   }
 
-  /** Wait for owned background publications during host disposal or fixture cleanup. */
+  /** Wait for queued publications, but not a future retry timer. */
   async drain() {
     let pending: Promise<void>
     do {
       pending = this.publicationChain
       await pending
     } while (pending !== this.publicationChain)
+  }
+
+  close(): Promise<void> {
+    if (this.closing) return this.closing
+    for (const change of this.changes.values()) clearTimeout(change.timer)
+    const timer = setTimeout(
+      () => this.retryShutdown.abort(),
+      STICKY_ROUTING_CLOSE_GRACE_MS,
+    )
+    this.closing = this.drain().finally(() => clearTimeout(timer))
+    return this.closing
   }
 
   private selectCandidate(input: {

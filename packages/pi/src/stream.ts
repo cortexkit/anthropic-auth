@@ -434,7 +434,10 @@ const PHYSICAL_SEND_FAILED = 'physical send failed before a response'
 
 let cacheKeepRegistry: CacheKeepSessionRegistry | undefined
 let cacheKeepRegistryDirectory: string | undefined
-const stickyRouters = new Map<string, StickySessionRouter>()
+const stickyRouters = new Map<
+  string,
+  { router: StickySessionRouter; owners: Set<PiNativeRuntime> }
+>()
 const stickyQuotaRetries = new StickyQuotaRetryCounter()
 // Match the retry counter's bound. A host retry has a fresh routing relay,
 // but must not offer logins already left behind in the same turn.
@@ -709,21 +712,31 @@ function getPiRoutingServices(
 export const __getPiRoutingServicesForTest = getPiRoutingServices
 
 async function getPiStickyRouter(storagePath: string) {
-  const { path, vaultSeed } =
-    await getPiNativeRuntime(storagePath).routingStorage()
-  let router = stickyRouters.get(path)
-  if (!router) {
-    const runtime = await getPiNativeRuntime(storagePath).service()
-    router = new StickySessionRouter({
+  const native = getPiNativeRuntime(storagePath)
+  const { path, vaultSeed } = await native.routingStorage()
+  const runtime = await native.service()
+  const shared = stickyRouters.get(path) ?? {
+    router: new StickySessionRouter({
       path,
       vaultSeed,
       onLockEvent: runtime.onLockEvent,
       relocationGuard: runtime.relocationGuard,
+    }),
+    owners: new Set<PiNativeRuntime>(),
+  }
+  const { router, owners } = shared
+  if (!owners.has(native)) {
+    const registered = native.ownRoutingPublications(router, async () => {
+      owners.delete(native)
+      if (owners.size) return
+      stickyRouters.delete(path)
+      await router.close()
     })
-    setBoundedService(stickyRouters, path, router)
+    if (!registered) throw new Error('Pi sticky routing runtime is closed')
+    owners.add(native)
+    stickyRouters.set(path, shared)
   }
   router.setVaultSeed(vaultSeed)
-  getPiNativeRuntime(storagePath).ownRoutingPublications(router)
   return router
 }
 
@@ -959,7 +972,7 @@ const piCacheKeep = new PiCacheKeep(
       return {
         snapshot,
         router: snapshot?.routingPath
-          ? stickyRouters.get(snapshot.routingPath)
+          ? stickyRouters.get(snapshot.routingPath)?.router
           : undefined,
       }
     },
