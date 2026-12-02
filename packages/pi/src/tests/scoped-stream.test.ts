@@ -6533,8 +6533,9 @@ test('Pi sends its pinned vault warm credential on every model request without c
   expect((await f.send()).stopReason).toBe('stop')
   expect((await f.send()).stopReason).toBe('stop')
   const plain = expectedVaultRoutingAsk(true)
+  // Only the first ask comes from a session with no pinned account.
   expect(f.requests).toEqual([
-    plain,
+    { ...plain, waits_for_selection: true },
     { ...plain, warm_credential: 'oauth:anthropic' },
     { ...plain, warm_credential: 'oauth:anthropic' },
   ])
@@ -6554,7 +6555,7 @@ test('Pi hints the account with live cache activity instead of the pin', async (
   expect((await f.send()).stopReason).toBe('stop')
   const plain = expectedVaultRoutingAsk(true)
   expect(f.requests).toEqual([
-    plain,
+    { ...plain, waits_for_selection: true },
     { ...plain, warm_credential: warm.credentialId },
   ])
 })
@@ -6577,7 +6578,7 @@ for (const condition of ['disabled', 'signed out', 'unservable']) {
     }
     expect((await f.send()).stopReason).toBe('stop')
     expect(f.requests).toEqual([
-      expectedVaultRoutingAsk(true),
+      { ...expectedVaultRoutingAsk(true), waits_for_selection: true },
       expectedVaultRoutingAsk(false),
     ])
   })

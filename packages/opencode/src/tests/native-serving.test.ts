@@ -2447,8 +2447,9 @@ test('OC1 sends its pinned vault warm credential without changing model request 
   f.noAdvice()
   expect((await sendNative(f.plugin)).status).toBe(200)
   const plain = expectedVaultRoutingAsk(true)
+  // Only the first ask comes from a session with no pinned account.
   expect(f.requests).toEqual([
-    plain,
+    { ...plain, waits_for_selection: true },
     { ...plain, warm_credential: 'oauth:anthropic' },
   ])
   expect(f.bodies).toHaveLength(2)
@@ -2484,7 +2485,7 @@ for (const condition of ['disabled', 'signed out', 'unservable']) {
     }
     expect((await sendNative(f.plugin)).status).toBe(200)
     expect(f.requests).toEqual([
-      expectedVaultRoutingAsk(true),
+      { ...expectedVaultRoutingAsk(true), waits_for_selection: true },
       expectedVaultRoutingAsk(false),
     ])
   })
