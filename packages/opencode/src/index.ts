@@ -198,6 +198,7 @@ import {
   parseLaneStartCommandAction,
   parseLoggingCommandAction,
   parsePrimeCommandAction,
+  parseQuotaResetTime,
   parseRoutingCommandAction,
   parseSseFrame,
   peekRoutingAccount,
@@ -6113,7 +6114,7 @@ const anthropicAuthPlugin = async (
 
   function formatResetIn(resetsAt: string | undefined): string {
     if (!resetsAt) return ''
-    const ts = new Date(resetsAt).getTime()
+    const ts = parseQuotaResetTime(resetsAt)
     if (Number.isNaN(ts)) return ''
     const ms = ts - Date.now()
     if (ms <= 0) return 'resets now'

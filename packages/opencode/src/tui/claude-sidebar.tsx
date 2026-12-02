@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   formatCreditAmounts,
+  parseQuotaResetTime,
   type QuotaWindowPart,
   quotaDisplayProjection,
   quotaWindowParts,
@@ -187,7 +188,7 @@ function quotaBarSegments(
 
 function formatResetIn(resetsAt: string | undefined, now: number): string {
   if (!resetsAt) return ''
-  const ms = new Date(resetsAt).getTime() - now
+  const ms = parseQuotaResetTime(resetsAt) - now
   // A pacing runout under a minute away is not `now` while quota remains;
   // the exhausted window never reaches this formatter with an `out in` line.
   if (ms < 60_000) return '<1m'

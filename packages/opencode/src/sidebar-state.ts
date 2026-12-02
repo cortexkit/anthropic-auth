@@ -136,6 +136,7 @@ import {
   formatQuota,
   isQuotaStale,
   logger,
+  parseQuotaResetTime,
   quotaDisplayProjection,
   quotaWindowParts,
   resolveClaudeModelCapabilities,
@@ -1219,7 +1220,7 @@ export function computeQuotaPacing(
   now: number,
 ): QuotaPacing | null {
   if (!window.resetsAt) return null
-  const resetsAt = new Date(window.resetsAt).getTime()
+  const resetsAt = parseQuotaResetTime(window.resetsAt)
   if (!Number.isFinite(resetsAt)) return null
   const start = resetsAt - windowMs
   const elapsed = now - start

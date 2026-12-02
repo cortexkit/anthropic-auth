@@ -393,17 +393,12 @@ export async function installNativeAnthropic<Q, P>(
   // Cancel pending credential and policy callbacks as well as removing the
   // shared installer's records for this session.
   const events = ctx.event
-  const listener = events
+  const sessionListener = events
     ? (async () => {
         try {
           for await (const event of events.subscribe({
             signal: abort.signal,
-            types: [
-              'session.deleted',
-              'session.idle',
-              'session.status',
-              'session.execution.interrupted',
-            ],
+            types: ['session.deleted', 'session.idle', 'session.status'],
           })) {
             if (event.type === 'session.deleted') {
               forgetSession(event.data.sessionID)
@@ -424,14 +419,34 @@ export async function installNativeAnthropic<Q, P>(
               )
               deps.source.forgetTurn?.(event.data.sessionID)
             }
+          }
+        } catch (error) {
+          if (!abort.signal.aborted)
+            deps.log?.warn('stopped listening for session deletion', {
+              error: error instanceof Error ? error.name : 'unknown',
+            })
+        }
+      })()
+    : Promise.resolve()
+  // The interrupted event is newer than the events above. It has its own
+  // subscription so that a host which refuses an event type it does not know
+  // ends only this listener, and deletion and idle cleanup keep running.
+  const interruptedListener = events
+    ? (async () => {
+        try {
+          for await (const event of events.subscribe({
+            signal: abort.signal,
+            types: ['session.execution.interrupted'],
+          })) {
             // An interrupted run abandons every retry the host scheduled for
-            // the session, whatever the request's kind.
+            // the session, whatever the request's kind. Hosts older than
+            // OpenCode 2.2.0 ignore `types` and deliver every event here too.
             if (event.type === 'session.execution.interrupted')
               endRequests(event.data.sessionID, () => true)
           }
         } catch (error) {
           if (!abort.signal.aborted)
-            deps.log?.warn('stopped listening for session deletion', {
+            deps.log?.debug?.('not listening for interrupted runs', {
               error: error instanceof Error ? error.name : 'unknown',
             })
         }
@@ -452,7 +467,7 @@ export async function installNativeAnthropic<Q, P>(
       abort.abort()
       cleanup = (async () => {
         await installation.dispose()
-        await listener
+        await Promise.all([sessionListener, interruptedListener])
         await drain()
       })()
       return cleanup

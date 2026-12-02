@@ -581,6 +581,7 @@ export interface NativeAnthropicSource<Q, P> {
 
 export interface NativeAnthropicAdapterLogger {
   warn(message: string, data?: Record<string, unknown>): void
+  debug?(message: string, data?: Record<string, unknown>): void
 }
 
 export interface NativeAnthropicAdapterDeps<Q, P> {

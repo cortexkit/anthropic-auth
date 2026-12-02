@@ -672,7 +672,10 @@ export async function setupAnthropicAuth(
       },
       onSessionDeleted: (sessionID) => cacheKeep?.sessionDeleted(sessionID),
       now: options.cacheKeep?.now,
-      log: { warn: (message, data) => logger.warn('opencode2', message, data) },
+      log: {
+        warn: (message, data) => logger.warn('opencode2', message, data),
+        debug: (message, data) => logger.debug('opencode2', message, data),
+      },
     },
     { credential: preparedAnthropicCredential },
   ).catch(async (error: unknown) => {
