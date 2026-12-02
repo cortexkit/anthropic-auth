@@ -520,6 +520,25 @@ describe('review traces', () => {
   })
 })
 
+describe('older rows without provenance', () => {
+  test('a window without a field source keeps none after a join', () => {
+    const legacy: OAuthQuotaSnapshot = {
+      accountIdentity: ACCOUNT,
+      five_hour: quotaWindow(100, 200),
+      seven_day: quotaWindow(100, 200),
+      checkedAt: 200,
+    }
+    const joined = join(
+      legacy,
+      headerReading(300, { seven_day: quotaWindow(10, 300) }),
+    )
+    expect(joined.five_hour).toEqual(quotaWindow(100, 200))
+    expect(joined.fieldSources?.five_hour).toBeUndefined()
+    expect(joined.source).toBeUndefined()
+    expect(joined.fieldSources?.seven_day).toBe('headers')
+  })
+})
+
 describe('poll marker', () => {
   // A poll whose every window a newer header superseded, with no credits.
   const marked = () =>

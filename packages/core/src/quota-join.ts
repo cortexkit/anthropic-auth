@@ -52,7 +52,11 @@ type FieldSource = 'poll' | 'headers'
 /** When a fact was read. lo equals hi unless an older row hides the exact time. */
 type Span = { lo: number; hi: number }
 
-type StandardReading = { window: AccountQuotaWindow; source: FieldSource }
+/** A window from an older row may carry no provenance at all. */
+type StandardReading = {
+  window: AccountQuotaWindow
+  source: FieldSource | undefined
+}
 
 type FiveHourReading = StandardReading | { absentSince: Span }
 
@@ -158,13 +162,16 @@ function compareRestrictive(a: AccountQuotaWindow, b: AccountQuotaWindow) {
 /** Newer clock, then poll over header, then more used, then the later reset. */
 function compareReadings(
   a: AccountQuotaWindow,
-  aSource: FieldSource,
+  aSource: FieldSource | undefined,
   b: AccountQuotaWindow,
-  bSource: FieldSource,
+  bSource: FieldSource | undefined,
 ) {
+  // A window of unknown provenance ranks between a poll's and a header's.
+  const rank = (source: FieldSource | undefined) =>
+    source === 'poll' ? 2 : source === undefined ? 1 : 0
   return (
     compareNumbers(a.checkedAt, b.checkedAt) ||
-    compareNumbers(Number(aSource === 'poll'), Number(bSource === 'poll')) ||
+    compareNumbers(rank(aSource), rank(bSource)) ||
     compareNumbers(a.usedPercent, b.usedPercent) ||
     compareNumbers(resetTime(a), resetTime(b)) ||
     compareRestrictive(a, b)
@@ -246,10 +253,7 @@ function decode(row: OAuthQuotaSnapshot, now: number): Evidence {
     if (!window) return undefined
     return {
       window: clampWindow(window),
-      source:
-        quotaFieldSource(row, key) === 'poll'
-          ? ('poll' as const)
-          : ('headers' as const),
+      source: quotaFieldSource(row, key),
     }
   }
   const fiveHour = standard('five_hour')
@@ -515,9 +519,15 @@ function encode(evidence: Evidence): OAuthQuotaSnapshot {
     evidence.fiveHour && 'absentSince' in evidence.fiveHour
       ? evidence.fiveHour.absentSince
       : undefined
-  if (fiveHour) fieldSources.five_hour = fiveHour.source
+  if (fiveHour?.source) fieldSources.five_hour = fiveHour.source
   else if (absence) fieldSources.five_hour = 'poll'
-  if (evidence.sevenDay) fieldSources.seven_day = evidence.sevenDay.source
+  if (evidence.sevenDay?.source)
+    fieldSources.seven_day = evidence.sevenDay.source
+  // An older row's window without provenance keeps none, so the row as a
+  // whole names no source that would be read as that window's.
+  const unknownSource =
+    (fiveHour !== undefined && fiveHour.source === undefined) ||
+    (evidence.sevenDay !== undefined && evidence.sevenDay.source === undefined)
   if (fiveHour?.source === 'headers' || evidence.sevenDay?.source === 'headers')
     headerEvidence = true
 
@@ -603,8 +613,13 @@ function encode(evidence: Evidence): OAuthQuotaSnapshot {
   // that the poll happened and that its list of model limits is known,
   // because the stored format has no separate poll clock. 2.17.1 accepts the
   // entry and ignores it, since extraUsage is absent.
+  const source = unknownSource
+    ? undefined
+    : poll && !headerEvidence
+      ? ('poll' as const)
+      : ('headers' as const)
   const pollOwnedShown =
-    !headerEvidence ||
+    source === 'poll' ||
     absence !== undefined ||
     poll?.extraUsage !== undefined ||
     binding?.source === 'poll' ||
@@ -632,8 +647,51 @@ function encode(evidence: Evidence): OAuthQuotaSnapshot {
     }),
     ...(evidence.fallback && { fallbackAdvised: evidence.fallback.value }),
     ...(Object.keys(fieldSources).length > 0 && { fieldSources }),
-    source: poll && !headerEvidence ? 'poll' : 'headers',
+    ...(source && { source }),
     ...(checkedAt !== undefined && { checkedAt }),
+  }
+}
+
+/**
+ * The part of a snapshot that response headers can report: standard windows,
+ * header-confirmed model limits, fallback advice and a header binding
+ * window. Used where a caller promises a header reading, so a snapshot that
+ * also carries poll-owned fields can't pass them off as header evidence.
+ */
+export function headerOnlyQuota(
+  snapshot: OAuthQuotaSnapshot,
+): OAuthQuotaSnapshot {
+  const {
+    extraUsage: _extraUsage,
+    scoped,
+    bindingWindow,
+    bindingWindowSource,
+    fieldSources,
+    ...rest
+  } = snapshot
+  const confirmed = scoped?.filter(isHeaderScopedWindow) ?? []
+  const keepBinding =
+    bindingWindow !== undefined && bindingWindowSource !== 'poll'
+  const {
+    extraUsage: _extraUsageSource,
+    scoped: _scopedSource,
+    bindingWindow: _bindingSource,
+    ...otherSources
+  } = fieldSources ?? {}
+  const sources: QuotaFieldSources = {
+    ...otherSources,
+    ...(confirmed.length > 0 && { scoped: 'headers' as const }),
+    ...(keepBinding && { bindingWindow: 'headers' as const }),
+  }
+  return {
+    ...rest,
+    ...(confirmed.length > 0 && { scoped: confirmed }),
+    ...(keepBinding && {
+      bindingWindow,
+      bindingWindowSource: 'headers' as const,
+    }),
+    ...(Object.keys(sources).length > 0 && { fieldSources: sources }),
+    source: 'headers',
   }
 }
 

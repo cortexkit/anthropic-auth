@@ -29,7 +29,7 @@ import {
 } from './accounts.ts'
 import { logger } from './logger.ts'
 import { nativeAccountCanServe } from './native-account-view.ts'
-import { joinQuota } from './quota-join.ts'
+import { headerOnlyQuota, joinQuota } from './quota-join.ts'
 
 export { tokenFingerprint } from './token-fingerprint.ts'
 
@@ -359,10 +359,10 @@ export class QuotaManager {
           this.main?.quota.accountIdentity === mainAccountId)
         ? this.main?.quota
         : undefined,
-      {
+      headerOnlyQuota({
         ...incoming,
         ...(mainAccountId !== undefined && { accountIdentity: mainAccountId }),
-      },
+      }),
       this.now(),
     )
     const entry = {
@@ -383,10 +383,10 @@ export class QuotaManager {
     const checkedAt = incoming.checkedAt ?? this.now()
     const quota = joinHeldQuota(
       this.fallbacks.get(accountId)?.quota,
-      {
+      headerOnlyQuota({
         ...incoming,
         accountIdentity: accountId,
-      },
+      }),
       this.now(),
     )
     const entry = {
