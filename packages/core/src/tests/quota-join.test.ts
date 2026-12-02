@@ -163,7 +163,7 @@ describe('joinQuota over rows 2.17.1 wrote', () => {
       const reading = randomReading(random, { windowlessPolls: true })
       const joined = join(inherited, reading)
       decodesWithReleasedReader(joined)
-      // The runtime file refuses a write whose quota lost evidence.
+      // The native runtime refuses a write whose quota lost evidence.
       expect(quotaEvidenceRegressed(inherited, joined, NOW)).toBe(false)
       expect(quotaEvidenceRegressed(joined, join(joined, reading), NOW)).toBe(
         false,

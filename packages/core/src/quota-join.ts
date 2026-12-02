@@ -142,7 +142,8 @@ function remaining(window: AccountQuotaWindow) {
 
 /**
  * The more protective of two readings ranks higher: less remaining quota
- * (what floors read), then more used, then the later reset.
+ * (what quota floors and the killswitch read), then more used, then the
+ * later reset.
  */
 function compareRestrictive(a: AccountQuotaWindow, b: AccountQuotaWindow) {
   return (
