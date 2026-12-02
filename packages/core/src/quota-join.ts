@@ -550,15 +550,12 @@ function encode(evidence: Evidence): OAuthQuotaSnapshot {
         pollWindows.delete(family)
         keptHeaders.push(header)
       } else if (header.checkedAt >= poll.span.lo) {
-        // Same clock or an unknown order. Two present windows follow the
-        // window order, exactly or by protection; a header-confirmed limit
-        // the poll doesn't list stays, as the more protective reading.
+        // Same clock or an unknown order. A header confirming a model limit
+        // at the same moment as a poll's reading of it is ambiguous, so the
+        // more protective window stays, as for the five-hour window; a
+        // header-confirmed limit the poll doesn't list stays too.
         if (!polled) keptHeaders.push(header)
-        else if (
-          exact(poll.span)
-            ? compareReadings(header, 'headers', polled, 'poll') > 0
-            : compareRestrictive(header, polled) > 0
-        ) {
+        else if (compareRestrictive(header, polled) > 0) {
           pollWindows.delete(family)
           keptHeaders.push(header)
         }

@@ -6,7 +6,11 @@ import {
   type OAuthQuotaSnapshot,
   quotaSnapshotOmitsFiveHour,
 } from '../accounts.ts'
-import { toNativeQuotaMap } from '../native-quota-codec.ts'
+import {
+  fromNativeQuotaMap,
+  nativeQuotaCodec,
+  toNativeQuotaMap,
+} from '../native-quota-codec.ts'
 import {
   canonicalQuota,
   joinQuota,
@@ -425,6 +429,34 @@ describe('review traces', () => {
     // A newer poll shows which model limits exist and retires the header's.
     const newer = pollReading(400, { seven_day: quotaWindow(10, 400) })
     expect(join(join(poll, confirmed), newer).scoped).toEqual([])
+  })
+
+  test('a header-confirmed limit and a poll window at the same clock keep the more protective one', () => {
+    const poll = pollReading(200, {
+      seven_day: quotaWindow(10, 200),
+      scoped: [pollScopedWindow('fable', 0, 200)],
+    })
+    const header = headerReading(200, {
+      seven_day: quotaWindow(10, 200),
+      scoped: [headerScopedWindow('fable', 200)],
+    })
+    for (const joined of [join(poll, header), join(header, poll)]) {
+      expect(joined.scoped).toEqual([headerScopedWindow('fable', 200)])
+      expect(passes(joined, 'claude-fable-5')).toBe(false)
+    }
+    // Through the store codec, in both arrival orders.
+    for (const order of [
+      [poll, header],
+      [header, poll],
+    ]) {
+      let map: ReturnType<typeof toNativeQuotaMap> | undefined
+      for (const reading of order)
+        map = nativeQuotaCodec.merge(
+          map,
+          toNativeQuotaMap(reading),
+        ) as ReturnType<typeof toNativeQuotaMap>
+      expect(passes(fromNativeQuotaMap(map), 'claude-fable-5')).toBe(false)
+    }
   })
 
   test('an absence at the same clock as a present five-hour header keeps the window', () => {
