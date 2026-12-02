@@ -1374,8 +1374,8 @@ export function createNativeVaultRuntime(
         checkedAt,
         matched?.quotaErrorClearedAt ?? 0,
       )
-      // Callers act on the returned quota at once: return the reading joined
-      // with the saved quota, never the raw reading.
+      // Callers get the reading joined with saved quota, but exhaustion proof
+      // must come from this reply alone. A saved header may round up to 100%.
       const stored = matched?.quota
         ? fromNativeQuotaMap(matched.quota)
         : undefined
@@ -1395,7 +1395,7 @@ export function createNativeVaultRuntime(
           ]),
           accountUuid,
           entry: { quota, checkedAt, refreshAfter: checkedAt },
-          generalExhausted: nativePollQuotaGenerallyExhausted(view),
+          generalExhausted: nativePollQuotaGenerallyExhausted(quota),
           quotaErrorClearedAt,
         },
         (publicationSignal) =>
