@@ -1259,3 +1259,58 @@ test('an Insula poll removes unreported scoped limits and credits without revivi
   expect(merged.extraUsage).toBeUndefined()
   expect(joinQuota(earlier, merged, Date.now())).toEqual(merged)
 })
+
+test('admission returns the cached insula reading joined with newer saved quota', async () => {
+  const f = await fixture(() => [entry(uuid2)])
+  const route = f.routeOf(uuid2)
+  await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'background')
+  await f.runtime.drainQuotaPublications()
+  f.clock.now = now + 1_000
+  await f.runtime.fetchQuota(route, f.usage)
+  await f.runtime.drainQuotaPublications()
+  const usageGets = f.counts.usage.length
+  const quota = await f.runtime.fetchQuota(
+    route,
+    f.usage,
+    undefined,
+    undefined,
+    'admission',
+  )
+  expect(f.counts.usage).toHaveLength(usageGets)
+  // The saved poll is newer than insula's cached reading on both windows.
+  expect(quota.five_hour).toMatchObject({
+    usedPercent: 10,
+    checkedAt: now + 1_000,
+  })
+  expect(quota.seven_day).toMatchObject({
+    usedPercent: 20,
+    checkedAt: now + 1_000,
+  })
+  expect(quota.checkedAt).toBe(now + 1_000)
+})
+
+test('a cached insula reading does not clear a newer quota failure', async () => {
+  const f = await fixture(() => [entry(uuid2)])
+  const route = f.routeOf(uuid2)
+  await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'background')
+  await f.runtime.drainQuotaPublications()
+  f.clock.now = now + 1_000
+  const failing: typeof fetch = Object.assign(
+    async () => new Response('unavailable', { status: 500 }),
+    { preconnect: fetch.preconnect },
+  )
+  await expect(f.runtime.fetchQuota(route, failing)).rejects.toThrow()
+  await f.runtime.drainQuotaPublications()
+  const stored = async () => {
+    const state = await readNativeRuntime(
+      f.vaultPaths.runtime,
+      f.vaultPaths.storageId,
+    )
+    return state.status === 'ready' ? state.state.accounts[route] : undefined
+  }
+  const failure = (await stored())?.lastQuotaRefreshError
+  expect(failure?.checkedAt).toBeGreaterThan(fetchedAt)
+  await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'admission')
+  await f.runtime.drainQuotaPublications()
+  expect((await stored())?.lastQuotaRefreshError).toEqual(failure)
+})
