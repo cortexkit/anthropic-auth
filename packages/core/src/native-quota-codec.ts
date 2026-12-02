@@ -6,15 +6,15 @@ import {
 } from '@cortexkit/common-auth/quota'
 
 import {
-  mergeHeaderQuotaForPersistence,
   type OAuthExtraUsageSnapshot,
   type OAuthQuotaSnapshot,
   QUOTA_FIELD_NAMES,
   type QuotaFieldSources,
   type QuotaMoney,
-  quotaPollCheckedAt,
-  quotaSnapshotCheckedAt,
 } from './accounts.ts'
+import { joinQuota, scopedQuotaFamily } from './quota-join.ts'
+
+export { nativeQuotaModelScope } from './quota-join.ts'
 
 type ScopedMetadata = {
   id: string
@@ -233,24 +233,8 @@ function nativeMetadata(value: unknown): value is NativeQuotaMetadata {
   )
 }
 
-export function nativeQuotaModelScope(model: string): string {
-  const normalized = model.toLowerCase().replace(/[^a-z0-9]/g, '')
-  if (normalized.includes('fable')) return 'fable'
-  if (normalized.includes('mythos')) return 'mythos'
-  return `model:${normalized}`
-}
-
 function scopedPair(entry: ScopedMetadata): { scope: string; label: string } {
-  const family = nativeQuotaModelScope(
-    [entry.modelId, entry.modelName, entry.title].join(' '),
-  )
-  return {
-    scope:
-      family === 'fable' || family === 'mythos'
-        ? family
-        : nativeQuotaModelScope(entry.modelId ?? entry.modelName),
-    label: `seven_day:${entry.id}`,
-  }
+  return { scope: scopedQuotaFamily(entry), label: `seven_day:${entry.id}` }
 }
 
 /** Conversion is arithmetic-free: preserve independent clocks and raw percentages. */
@@ -431,68 +415,13 @@ export const nativeQuotaCodec: QuotaCodec = {
   },
   merge(stored, observation) {
     const incoming = fromNativeQuotaMap(observation)
+    // A first reading is stored as read; joins write the canonical form.
     if (stored === undefined) return toNativeQuotaMap(incoming)
     const previous = fromNativeQuotaMap(stored)
     if (previous.accountIdentity !== incoming.accountIdentity)
       throw new NativeQuotaCodecError()
-    if (incoming.source === 'headers')
-      return toNativeQuotaMap(
-        mergeHeaderQuotaForPersistence(previous, incoming),
-      )
-    const previousTime = quotaSnapshotCheckedAt(previous)
-    const incomingTime = quotaSnapshotCheckedAt(incoming)
-    const previousPollAt = quotaPollCheckedAt(previous)
-    // Poll order is the read's own clock, not a retained scoped/header clock.
-    if (
-      incoming.source === 'poll' &&
-      incoming.checkedAt !== undefined &&
-      incoming.checkedAt < previousPollAt
-    )
-      return toNativeQuotaMap(previous)
-    // A newer complete poll owns the absence of a session limit even if a
-    // later weekly header makes the old snapshot's maximum clock newer.
-    if (
-      incoming.source === 'poll' &&
-      incoming.seven_day &&
-      !incoming.five_hour &&
-      incoming.checkedAt !== undefined &&
-      incoming.checkedAt > (previous.five_hour?.checkedAt ?? 0) &&
-      (previous.source !== 'poll' ||
-        incoming.checkedAt >= (previous.checkedAt ?? 0))
-    )
-      return toNativeQuotaMap(
-        previous.source === 'headers'
-          ? mergeHeaderQuotaForPersistence(incoming, {
-              ...previous,
-              five_hour: undefined,
-              scoped: undefined,
-              extraUsage: undefined,
-            })
-          : incoming,
-      )
-    if (
-      incoming.source === 'poll' &&
-      incoming.checkedAt !== undefined &&
-      previous.source === 'headers' &&
-      previousPollAt > 0 &&
-      previousTime > incomingTime
-    )
-      // Keep newer header windows only when the stored poll clock proves the
-      // incoming poll is not older. Headers can cover all evidence of a poll.
-      return toNativeQuotaMap(
-        mergeHeaderQuotaForPersistence(incoming, {
-          ...previous,
-          scoped: undefined,
-          extraUsage: undefined,
-        }),
-      )
-    return toNativeQuotaMap(
-      previousTime > incomingTime ||
-        (previousTime === incomingTime &&
-          previous.source === 'poll' &&
-          incoming.source !== 'poll')
-        ? previous
-        : incoming,
-    )
+    // One join, field by field, so the order readings arrive in doesn't
+    // decide which of them survive.
+    return toNativeQuotaMap(joinQuota(previous, incoming, Date.now()))
   },
 }

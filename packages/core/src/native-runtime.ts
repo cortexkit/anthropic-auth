@@ -10,7 +10,6 @@ import type {
   OAuthAccountProfile,
   PrimeUsageCounters,
 } from './accounts.ts'
-import { quotaSnapshotCheckedAt } from './accounts.ts'
 import { parseJsonRedacted } from './json.ts'
 import {
   isNativeLocalCredentialValidation,
@@ -56,6 +55,7 @@ import {
   type PublicationOptions,
   renameWithWindowsSharingRetry,
 } from './publication-rename.ts'
+import { quotaEvidenceRegressed } from './quota-join.ts'
 import {
   RELAY_SAVE_HOME_UNKNOWN_REFUSAL,
   RELAY_SAVE_REFUSAL,
@@ -844,11 +844,16 @@ function assertTransitions(
       incoming.profile.checkedAt < old.profile.checkedAt
     )
       throw new NativeRuntimeError('runtime-conflict')
+    // Compare the quota's evidence field by field, not its newest clock: a
+    // joined write can lower the top-level clock to the poll's own clock.
     if (
       old.quota &&
       incoming.quota &&
-      quotaSnapshotCheckedAt(fromNativeQuotaMap(incoming.quota)) <
-        quotaSnapshotCheckedAt(fromNativeQuotaMap(old.quota))
+      quotaEvidenceRegressed(
+        fromNativeQuotaMap(old.quota),
+        fromNativeQuotaMap(incoming.quota),
+        Date.now(),
+      )
     )
       throw new NativeRuntimeError('runtime-conflict')
     for (const [errorKey, clearKey] of [

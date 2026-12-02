@@ -243,7 +243,8 @@ export function applyNativeMetadataPatch(
       entry.quota,
       observation,
     ) as NativeRuntimeEntry['quota']
-    next.quotaCheckedAt = quota.checkedAt
+    // The saved quota's own clock, so a delayed older reading can't rewind it.
+    next.quotaCheckedAt = fromNativeQuotaMap(next.quota).checkedAt
   }
   // Quota results can finish out of order. Preserve newer failures and clear
   // markers instead of letting a delayed writer restore an old restriction.

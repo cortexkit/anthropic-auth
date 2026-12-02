@@ -1971,6 +1971,43 @@ for (const change of ['mode', 'subject'] as const) {
   })
 }
 
+test('vault poll does not prove exhaustion from a saved header zero', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  const receipt = await f.runtime.authorize('main')
+  expect(
+    await f.runtime.publish(receipt, {
+      quota: {
+        accountIdentity: uuid,
+        source: 'headers',
+        checkedAt: now - 1,
+        seven_day: {
+          usedPercent: 100,
+          remainingPercent: 0,
+          checkedAt: now - 1,
+        },
+      },
+    }),
+  ).toBe(true)
+  const native = accountRuntime(f)
+  const replies: Array<number | undefined> = []
+  const view = await native.fetchQuota(
+    'main',
+    Object.assign(
+      async () => Response.json({ five_hour: { utilization: 50 } }),
+      { preconnect: fetch.preconnect },
+    ),
+    undefined,
+    undefined,
+    undefined,
+    (reply) => replies.push(reply.seven_day?.remainingPercent),
+  )
+  expect(view.five_hour?.remainingPercent).toBe(50)
+  expect(view.seven_day?.remainingPercent).toBe(0)
+  expect(native.quotaObservations.get('main')?.generalExhausted).toBe(false)
+  expect(replies).toEqual([undefined])
+})
+
 test('vault poll returns and native views use its reading before runtime sync while drain waits', async () => {
   const f = await fixture()
   await f.runtime.refresh()

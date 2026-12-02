@@ -15,6 +15,7 @@ import {
   latestRejectedScopedQuotaWindow,
   quotaExhaustionFromHeaders,
 } from '../quota-headers.ts'
+import { joinQuota } from '../quota-join.ts'
 import { reportRoutingResponse } from '../routing-reports.ts'
 import {
   createExhaustedNoRouteResponse,
@@ -63,6 +64,25 @@ if (process.env.TZ !== testZone) {
     expect(new Date(now).getTimezoneOffset()).toBe(-540)
   })
   afterEach(() => setSystemTime())
+
+  test('quota join ties zone-less and explicit resets for the same UTC instant', () => {
+    const offsetReset = '2030-01-02T02:04:05-01:00'
+    expect(Date.parse(offsetReset)).toBe(reset)
+    const zoneless = exhaustedQuota(zoneLess)
+    const explicit = exhaustedQuota(offsetReset)
+    // At equal clocks and utilization, equivalent resets leave the choice to
+    // the stable text tie-break. The zone-less timestamp sorts later.
+    expect(joinQuota(zoneless, explicit, now).five_hour?.resetsAt).toBe(
+      zoneLess,
+    )
+    expect(joinQuota(explicit, zoneless, now).five_hour?.resetsAt).toBe(
+      zoneLess,
+    )
+    const later = '2030-01-02T02:05:05-01:00'
+    expect(
+      joinQuota(zoneless, exhaustedQuota(later), now).five_hour?.resetsAt,
+    ).toBe(later)
+  })
 
   test('sticky candidate weight uses UTC hours until quota reset', () => {
     const weight = (resetsAt: string) =>

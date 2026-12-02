@@ -136,6 +136,7 @@ import {
   stateLayoutOfPaths,
 } from './pool-paths.ts'
 import { createNativePoolStore, nativePoolStoreLocks } from './pool-store.ts'
+import { joinQuota } from './quota-join.ts'
 import {
   QuotaRefreshDeferred,
   type QuotaRequestDispatch,
@@ -356,13 +357,17 @@ export interface NativeAccountRuntime {
     fence: NativeKnownCredentialSubject | NativeCustodyReceipt,
     delta?: PrimeUsageDelta,
   ): Promise<boolean>
-  /** `purpose` applies to vault accounts only; local accounts always poll. */
+  /**
+   * `purpose` applies to vault accounts only; local accounts always poll.
+   * `onPollReply` sees only this call's usage reading, not the joined view.
+   */
   fetchQuota(
     routeId: string,
     fetchImpl?: typeof fetch,
     signal?: AbortSignal,
     dispatch?: QuotaRequestDispatch,
     purpose?: NativeVaultQuotaPurpose,
+    onPollReply?: (reply: OAuthQuotaSnapshot) => void,
   ): Promise<OAuthQuotaSnapshot>
   fetchProfile(
     routeId: string,
@@ -465,8 +470,8 @@ export function acquireNativeAccountRuntime(
       use().getOrCreateAuthLineage(id, fence),
     incrementPrimeUsage: (id, fence, delta) =>
       use().incrementPrimeUsage(id, fence, delta),
-    fetchQuota: (id, transport, signal, dispatch, purpose) =>
-      use().fetchQuota(id, transport, signal, dispatch, purpose),
+    fetchQuota: (id, transport, signal, dispatch, purpose, onPollReply) =>
+      use().fetchQuota(id, transport, signal, dispatch, purpose, onPollReply),
     fetchProfile: (id, transport, signal) =>
       use().fetchProfile(id, transport, signal),
     fetchProfileForDisplay: (id, transport, signal) =>
@@ -2136,10 +2141,24 @@ function buildNativeAccountRuntime(
         })),
       )
     },
-    async fetchQuota(routeId, fetchImpl = fetch, signal, dispatch, purpose) {
+    async fetchQuota(
+      routeId,
+      fetchImpl = fetch,
+      signal,
+      dispatch,
+      purpose,
+      onPollReply,
+    ) {
       const snapshot = await runtime.read()
       if (snapshot.mode === 'claustrum')
-        return vault.fetchQuota(routeId, fetchImpl, signal, dispatch, purpose)
+        return vault.fetchQuota(
+          routeId,
+          fetchImpl,
+          signal,
+          dispatch,
+          purpose,
+          onPollReply,
+        )
       if (purpose === 'background-cache') throw new QuotaRefreshDeferred()
       const before = snapshot.accounts.find((row) => row.id === routeId)
       const result = await fetchReading(
@@ -2221,7 +2240,14 @@ function buildNativeAccountRuntime(
             publicationSignal,
           ),
       )
-      return quota
+      onPollReply?.(quota)
+      // Callers act on the returned quota at once, so return the reading
+      // joined with the account's current quota rather than the raw reading.
+      return matched?.quota !== undefined &&
+        (matched.quota.accountIdentity === undefined ||
+          matched.quota.accountIdentity === quota.accountIdentity)
+        ? joinQuota(matched.quota, quota, now())
+        : quota
     },
     async fetchProfile(routeId, fetchImpl = fetch, signal) {
       if ((await runtime.read()).mode === 'claustrum')

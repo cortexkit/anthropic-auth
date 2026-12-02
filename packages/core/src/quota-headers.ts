@@ -5,11 +5,6 @@ import type {
   QuotaWindowName,
 } from './accounts.ts'
 import {
-  QUOTA_FIELD_NAMES,
-  quotaFieldSource,
-  quotaSnapshotOmitsFiveHour,
-} from './accounts.ts'
-import {
   CLAUDE_MODEL_CAPABILITIES,
   resolveClaudeModelCapabilities,
 } from './model-capabilities.ts'
@@ -242,101 +237,5 @@ export function normalizeQuotaHeaders(
   return {
     ...snapshot,
     fieldSources,
-  }
-}
-
-export function mergeHeaderQuotaSnapshot(
-  existing: OAuthQuotaSnapshot | undefined,
-  incoming: OAuthQuotaSnapshot,
-): OAuthQuotaSnapshot {
-  if (
-    quotaSnapshotOmitsFiveHour(existing) &&
-    incoming.five_hour &&
-    incoming.five_hour.checkedAt <= existing.checkedAt
-  ) {
-    // A late header frame cannot restore a session limit removed by a poll.
-    return mergeHeaderQuotaSnapshot(existing, {
-      ...incoming,
-      five_hour: undefined,
-    })
-  }
-  const {
-    scoped: existingScoped,
-    extraUsage: existingExtraUsage,
-    fieldSources: existingFieldSources,
-    ...existingWithoutPollOwnedFields
-  } = existing ?? {}
-  const {
-    scoped: _incomingScoped,
-    extraUsage: _incomingExtraUsage,
-    fieldSources: incomingFieldSources,
-    ...incomingWithoutPollOwnedFields
-  } = incoming
-
-  const fieldSources: QuotaFieldSources = {}
-  for (const field of QUOTA_FIELD_NAMES) {
-    const value =
-      field === 'scoped'
-        ? existingScoped
-        : field === 'extraUsage'
-          ? existingExtraUsage
-          : field === 'fallbackAdvised'
-            ? incomingFieldSources?.fallbackAdvised !== undefined
-              ? incoming.fallbackAdvised
-              : (existing?.fallbackAdvised ?? incoming.fallbackAdvised)
-            : field === 'bindingWindow'
-              ? existing?.bindingWindowSource === 'poll'
-                ? existing?.bindingWindow
-                : (incoming.bindingWindow ?? existing?.bindingWindow)
-              : (incoming[field] ?? existing?.[field])
-    if (value === undefined) continue
-    const source =
-      field === 'fallbackAdvised'
-        ? (incomingFieldSources?.fallbackAdvised ??
-          (existing?.fallbackAdvised !== undefined
-            ? existingFieldSources
-              ? existingFieldSources.fallbackAdvised
-              : quotaFieldSource(existing, field)
-            : undefined))
-        : (field === 'scoped' || field === 'extraUsage') && value !== undefined
-          ? 'poll'
-          : field === 'bindingWindow' &&
-              existing?.bindingWindowSource === 'poll' &&
-              existing.bindingWindow !== undefined
-            ? 'poll'
-            : incoming[field] !== undefined
-              ? (incomingFieldSources?.[field] ??
-                quotaFieldSource(incoming, field))
-              : (existingFieldSources?.[field] ??
-                quotaFieldSource(existing, field))
-    if (source) fieldSources[field] = source
-  }
-  if (quotaSnapshotOmitsFiveHour(existing) && !incoming.five_hour)
-    fieldSources.five_hour = 'poll'
-
-  return {
-    ...existingWithoutPollOwnedFields,
-    ...incomingWithoutPollOwnedFields,
-    ...(Array.isArray(existingScoped) && { scoped: existingScoped }),
-    ...(existingExtraUsage != null && { extraUsage: existingExtraUsage }),
-    fallbackAdvised:
-      incomingFieldSources?.fallbackAdvised !== undefined
-        ? incoming.fallbackAdvised
-        : (existing?.fallbackAdvised ?? incoming.fallbackAdvised),
-    bindingWindow:
-      existing?.bindingWindowSource === 'poll'
-        ? existing.bindingWindow
-        : (incoming.bindingWindow ?? existing?.bindingWindow),
-    bindingWindowSource:
-      existing?.bindingWindowSource === 'poll'
-        ? 'poll'
-        : (incoming.bindingWindowSource ?? existing?.bindingWindowSource),
-    ...(Object.keys(fieldSources).length > 0 && { fieldSources }),
-    // Keep the poll's absence evidence on its original clock so late header
-    // or poll readings cannot resurrect the removed session limit.
-    source: 'headers',
-    ...(quotaSnapshotOmitsFiveHour(existing) && {
-      checkedAt: existing.checkedAt,
-    }),
   }
 }

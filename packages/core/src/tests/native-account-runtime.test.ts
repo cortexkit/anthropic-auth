@@ -522,8 +522,8 @@ test('local quota coalescer merges poll-owned fields and keeps observation order
     checkedAt: now + 2,
     five_hour: { usedPercent: 90, remainingPercent: 10, checkedAt: now + 2 },
   }
-  // Establish the poll before headers; a late older poll deliberately retains
-  // the legacy whole-snapshot precedence instead of adding poll-only fields.
+  // The poll supplies model limits, credits, and binding independently of the
+  // five-hour window, which a newer header can replace.
   expect(
     await f.runtime.publishLocal(subject, { quota: poll, lastUsed: now + 2 }),
   ).toBe(true)
@@ -580,8 +580,7 @@ test('local quota coalescer merges poll-owned fields and keeps observation order
       }),
     ]),
   ).toEqual([true, true])
-  // Store acceptance does not override the codec: the newer stored snapshot
-  // wins as a whole when the accepted poll is older.
+  // A later poll group does not replace a window it read at an earlier time.
   expect((await f.runtime.read()).accounts[0]?.quota?.five_hour).toEqual({
     ...header.five_hour,
     checkedAt: now + 5,

@@ -25,11 +25,11 @@ import {
   isDumpPersistentlyEnabled,
   isKillswitchEnabled,
   isQuotaBearingHeaderFrame,
+  joinQuota,
   localMessageThreadCredential,
   logger,
   logRetryAccountChoice,
   MAX_HOST_RETRY_MS,
-  mergeHeaderQuotaForPersistence,
   type NativeAccountPolicy,
   type NativeAccountRefusalReason,
   type NativeAccountRuntime,
@@ -46,6 +46,7 @@ import {
   nativeAccountPolicy,
   nativeLocalAccountRefusal,
   nativeLocalQuotaLineage,
+  nativePollQuotaGenerallyExhausted,
   nativeValidationRetryAt,
   normalizeQuotaHeaders,
   type OAuthQuotaSnapshot,
@@ -1330,7 +1331,7 @@ export function createNativeAnthropicSource(
       (account) => account.id === 'main' && account.type === 'oauth',
     )
     if (!main) return undefined
-    let quota = main.quota
+    const quota = main.quota
     const candidate = () =>
       snapshot.accounts.find(
         (account) =>
@@ -1358,21 +1359,36 @@ export function createNativeAnthropicSource(
       unprovedHeaderZero
     ) {
       if (unprovedHeaderZero) headerProofPolls.add(input)
+      let pollConfirmsExhaustion = false
       try {
-        quota = await raceWithSignal(active.signal, () =>
-          runtime.fetchQuota('main', options.fetch, active.signal),
+        await raceWithSignal(active.signal, () =>
+          runtime.fetchQuota(
+            'main',
+            options.fetch,
+            active.signal,
+            undefined,
+            undefined,
+            (reply) => {
+              // The joined view can retain an exhausted window this poll did not read.
+              pollConfirmsExhaustion =
+                stickyQuotaSnapshotIsFresh(reply, snapshot.policyStorage) &&
+                nativePollQuotaGenerallyExhausted(reply)
+            },
+          ),
         )
       } catch {
         active.signal.throwIfAborted()
         return undefined
       }
-    }
-    active.signal.throwIfAborted()
-    if (!hasFreshGeneralExhaustion(main, snapshot.policyStorage, quota)) {
+      active.signal.throwIfAborted()
+      if (pollConfirmsExhaustion) return candidate()
       if (unprovedHeaderZero) onHeaderZeroDisproved?.()
       return undefined
     }
-    return candidate()
+    active.signal.throwIfAborted()
+    return hasFreshGeneralExhaustion(main, snapshot.policyStorage, quota)
+      ? candidate()
+      : undefined
   }
   const terminalPoolDecision = async (
     input: ChooseAccountInput,
@@ -3376,19 +3392,32 @@ export function createNativeAnthropicSource(
         ...normalizeQuotaHeaders(headers, receivedAt),
         ...(identity ? { accountIdentity: identity } : {}),
       }
-      const quota = mergeHeaderQuotaForPersistence(state.quota, incoming)
+      const previous = state.quota
+      const quota =
+        previous?.accountIdentity !== undefined &&
+        incoming.accountIdentity !== undefined &&
+        previous.accountIdentity !== incoming.accountIdentity
+          ? incoming
+          : joinQuota(previous, incoming, receivedAt)
       state.quota = quota
       const confirmed = quotaExhaustionFromHeaders(
         headers,
         undefined,
         receivedAt,
       )
-      const generalExhausted = GENERAL_QUOTA_WINDOWS.some(
-        (key) =>
+      const generalExhausted = GENERAL_QUOTA_WINDOWS.some((key) => {
+        const reply = incoming[key]
+        const joined = quota[key]
+        return (
           confirmed[key] &&
-          incoming[key] === quota[key] &&
-          incoming[key]?.remainingPercent === 0,
-      )
+          reply?.remainingPercent === 0 &&
+          joined?.remainingPercent === 0 &&
+          reply.usedPercent === joined.usedPercent &&
+          reply.checkedAt === joined.checkedAt &&
+          reply.resetsAt === joined.resetsAt &&
+          quotaFieldSource(quota, key) === 'headers'
+        )
+      })
       const held = holdLocalReading(
         input.provenance,
         state,

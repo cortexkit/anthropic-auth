@@ -5,7 +5,6 @@ import {
   getQuotaNextRefreshAt,
   killswitchPassesPolicy,
   killswitchRetryAfterSeconds,
-  mergeHeaderQuotaForPersistence,
   type OAuthQuotaSnapshot,
   quotaBackoffActive,
   quotaSnapshotHasStandardWindows,
@@ -13,13 +12,13 @@ import {
   quotaSnapshotPassesModelScope,
   quotaSnapshotPassesPolicy,
 } from '../accounts.ts'
-import { type InsulaClaudeQuota, mergeInsulaQuota } from '../insula-quota.ts'
+import type { InsulaClaudeQuota } from '../insula-quota.ts'
 import {
   fromNativeQuotaMap,
   nativeQuotaCodec,
   toNativeQuotaMap,
 } from '../native-quota-codec.ts'
-import { mergeHeaderQuotaSnapshot } from '../quota-headers.ts'
+import { joinQuota } from '../quota-join.ts'
 import { QuotaManager } from '../quota-manager.ts'
 import {
   buildClaudeQuotaSummary,
@@ -146,11 +145,15 @@ test('Ultra newer reading with an exhausted five-hour window ends the exemption'
 test('Ultra omitted five-hour freshness follows the weekly window clock', async () => {
   const now = Date.now()
   const quota = await poll(0, now - 301_000)
-  const harvested = mergeHeaderQuotaForPersistence(quota, {
-    source: 'headers',
-    checkedAt: now,
-    seven_day: window(now),
-  })
+  const harvested = joinQuota(
+    quota,
+    {
+      source: 'headers',
+      checkedAt: now,
+      seven_day: window(now),
+    },
+    Date.now(),
+  )
   expect(stickyQuotaSnapshotIsFresh(harvested, storage(), now)).toBe(true)
   expect(
     stickyRouteCandidateWeight({
@@ -342,8 +345,7 @@ test('newer Ultra poll clears a stored five-hour window and older observations c
     five_hour: window(now - 500, 0),
   }
   for (const reading of [
-    mergeHeaderQuotaForPersistence(merged, header),
-    mergeHeaderQuotaSnapshot(merged, header),
+    joinQuota(merged, header, Date.now()),
     fromNativeQuotaMap(
       nativeQuotaCodec.merge(
         toNativeQuotaMap(merged),
@@ -387,10 +389,14 @@ test('a newer weekly header cannot keep an older session window after an Ultra p
   expect(merged.seven_day?.remainingPercent).toBe(80)
   expect(merged.checkedAt).toBe(quota.checkedAt)
   expect(quotaSnapshotOmitsFiveHour(merged)).toBe(true)
-  const harvested = mergeHeaderQuotaSnapshot(quota, {
-    ...headers,
-    five_hour: undefined,
-  })
+  const harvested = joinQuota(
+    quota,
+    {
+      ...headers,
+      five_hour: undefined,
+    },
+    Date.now(),
+  )
   expect(harvested.checkedAt).toBe(quota.checkedAt)
   expect(stickyQuotaSnapshotIsFresh(harvested, storage(), now + 301_000)).toBe(
     false,
@@ -477,13 +483,13 @@ test('insula merge preserves a poll-removed session limit across independently n
     five_hour: window(now - 1000, 0),
     seven_day: window(now, 80),
   }
-  expect(mergeInsulaQuota(reading, stored).five_hour).toBeUndefined()
+  expect(joinQuota(reading, stored, Date.now()).five_hour).toBeUndefined()
   const old: InsulaClaudeQuota = {
     ...reading,
     five_hour: window(now - 1000, 0),
     checkedAt: now - 1000,
   }
-  const merged = mergeInsulaQuota(old, quota)
+  const merged = joinQuota(old, quota, Date.now())
   expect(merged.five_hour).toBeUndefined()
   expect(merged.checkedAt).toBe(quota.checkedAt)
 })
@@ -501,9 +507,10 @@ test('a fresh Insula poll clears the sidebar age for a weekly-only account with 
     checkedAt: now,
     seven_day: window(now, 80),
   }
-  const stored = mergeHeaderQuotaForPersistence(
+  const stored = joinQuota(
     { ...(await poll(0, old)), extraUsage },
     headers,
+    Date.now(),
   )
   const at = now - 1000
   const current = await poll(0, at)
@@ -517,7 +524,7 @@ test('a fresh Insula poll clears the sidebar age for a weekly-only account with 
   const sidebar = (quota: OAuthQuotaSnapshot) =>
     formatQuota(quotaDisplayProjection(quota, now), { form: 'compact', now })
   expect(sidebar(stored)).toContain('checked 1h ago')
-  const merged = mergeInsulaQuota(reading, stored)
+  const merged = joinQuota(reading, stored, Date.now())
   expect(merged.checkedAt).toBe(at)
   expect(merged.seven_day).toEqual(headers.seven_day)
   expect(sidebar(merged)).not.toContain('checked')

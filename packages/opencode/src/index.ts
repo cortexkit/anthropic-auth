@@ -140,6 +140,7 @@ import {
   isQuotaBearingHeaderFrame,
   isValidApiBaseURL,
   isVaultHosted,
+  joinQuota,
   joinRefusalFallbackStream,
   killswitchPassesPolicy,
   legacySettingsProtection,
@@ -151,7 +152,6 @@ import {
   MessageThreadTracker,
   markResetWaitResponse,
   mergeAnthropicBetas,
-  mergeHeaderQuotaForPersistence,
   messageThreadCacheChain,
   NativeAccountRefusal,
   type NativeAccountRuntime,
@@ -1521,15 +1521,13 @@ const anthropicAuthPlugin = async (
           observation.entry.checkedAt,
         ),
       }
+    const held = observation.entry.quota
     const quota =
-      observation.entry.quota.source !== 'headers' &&
-      quotaSnapshotCheckedAt(committed.quota) >
-        quotaSnapshotCheckedAt(observation.entry.quota)
+      committed.quota.accountIdentity !== undefined &&
+      held.accountIdentity !== undefined &&
+      committed.quota.accountIdentity !== held.accountIdentity
         ? committed.quota
-        : mergeHeaderQuotaForPersistence(
-            committed.quota,
-            observation.entry.quota,
-          )
+        : joinQuota(committed.quota, held, Date.now())
     return {
       ...observation.entry,
       quota,
@@ -2897,8 +2895,11 @@ const anthropicAuthPlugin = async (
       account.accountIdentity !== served.anthropicAccountUuid
     )
       return null
+    // Publish the reading itself: the store joins it with the saved quota
+    // under its lock. Joining a copy captured before the lock could carry
+    // that copy's older fields into the save.
     const quota = {
-      ...mergeHeaderQuotaForPersistence(account.quota, entry.quota),
+      ...entry.quota,
       accountIdentity: account.accountIdentity,
     }
     const persisted = served.scopedAttempt
@@ -2989,7 +2990,10 @@ const anthropicAuthPlugin = async (
     modelId?: string,
   ): void {
     try {
-      const confirmed = quotaExhaustionFromHeaders(headers, modelId)
+      // One clock for both readings of this response, so the confirmed
+      // limits and the reported windows compare as one frame.
+      const receivedAt = Date.now()
+      const confirmed = quotaExhaustionFromHeaders(headers, modelId, receivedAt)
       if (
         !isQuotaBearingHeaderFrame(headers) &&
         Object.keys(confirmed).length === 0
@@ -2999,11 +3003,21 @@ const anthropicAuthPlugin = async (
         })
         return
       }
-      const incoming = normalizeQuotaHeaders(headers)
-      Object.assign(incoming, confirmed)
-      for (const key of ['five_hour', 'seven_day', 'scoped'] as const)
-        if (confirmed[key])
-          incoming.fieldSources = { ...incoming.fieldSources, [key]: 'headers' }
+      const confirmedFrame: OAuthQuotaSnapshot = {
+        ...confirmed,
+        source: 'headers',
+        checkedAt: receivedAt,
+        fieldSources: Object.fromEntries(
+          (['five_hour', 'seven_day', 'scoped'] as const)
+            .filter((key) => confirmed[key])
+            .map((key) => [key, 'headers']),
+        ),
+      }
+      const incoming = joinQuota(
+        normalizeQuotaHeaders(headers, receivedAt),
+        confirmedFrame,
+        receivedAt,
+      )
       const mainQuotaIdentity =
         served.accountId === 'main' ? served.mainQuotaIdentity : undefined
       if (served.accountId === 'main') {

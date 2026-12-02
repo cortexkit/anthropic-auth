@@ -3,15 +3,11 @@ import type {
   InsulaUsageEntry,
   InsulaUsageWindow,
 } from '@cortexkit/common-auth/claustrum'
-import {
-  type AccountQuotaWindow,
-  type AccountScopedQuotaWindow,
-  type OAuthExtraUsageSnapshot,
-  type OAuthQuotaSnapshot,
-  type QuotaFieldSources,
-  quotaFieldSource,
-  quotaPollCheckedAt,
-  quotaSnapshotCheckedAt,
+import type {
+  AccountQuotaWindow,
+  AccountScopedQuotaWindow,
+  OAuthExtraUsageSnapshot,
+  OAuthQuotaSnapshot,
 } from './accounts.ts'
 
 /** An insula reading in the shape our usage poll produces, before the account identity is attached. */
@@ -208,48 +204,5 @@ export function normalizeInsulaClaudeQuota(
       scoped: 'poll',
       ...(extraUsage && { extraUsage: 'poll' as const }),
     },
-  }
-}
-
-function newer<T extends { checkedAt: number }>(
-  reading: T | undefined,
-  stored: T | undefined,
-): T | undefined {
-  if (!stored) return reading
-  if (!reading) return stored
-  return stored.checkedAt > reading.checkedAt ? stored : reading
-}
-
-/**
- * Insula fetches on its own schedule, so the account's stored quota can hold
- * a window read after insula's fetch (a response header, or our own poll).
- * Stored quota is replaced as one snapshot, newest wins, so publishing the
- * older insula reading as is would be refused and lose its other windows.
- * Keep newer standard windows, but take scoped limits and credits together
- * from the newest poll, including fields it no longer reports.
- */
-export function mergeInsulaQuota(
-  reading: InsulaClaudeQuota,
-  stored: OAuthQuotaSnapshot | undefined,
-): OAuthQuotaSnapshot {
-  if (!stored) return reading
-  if (quotaPollCheckedAt(stored) > reading.checkedAt) return stored
-  if (quotaSnapshotCheckedAt(stored) <= reading.checkedAt) return reading
-  const five_hour =
-    !reading.five_hour &&
-    (stored.five_hour?.checkedAt ?? 0) <= reading.checkedAt
-      ? undefined
-      : newer(reading.five_hour, stored.five_hour)
-  const seven_day = newer(reading.seven_day, stored.seven_day)
-  const fieldSources: QuotaFieldSources = { ...reading.fieldSources }
-  if (five_hour && five_hour !== reading.five_hour)
-    fieldSources.five_hour = quotaFieldSource(stored, 'five_hour')
-  if (seven_day !== reading.seven_day)
-    fieldSources.seven_day = quotaFieldSource(stored, 'seven_day')
-  return {
-    ...reading,
-    five_hour,
-    ...(seven_day && { seven_day }),
-    fieldSources,
   }
 }

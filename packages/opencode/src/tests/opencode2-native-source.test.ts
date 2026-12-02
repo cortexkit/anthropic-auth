@@ -279,10 +279,15 @@ test('Ultra fresh weekly-only poll passes policy and selects the local OpenCode 
   expect(
     await source(fixture.runtime, fixture.paths).chooseAccount(scope),
   ).toBe('paid-ultra')
+  // A later poll: the join orders readings by clock, and at an equal clock
+  // keeps the more used window, so this reading needs its own clock.
+  const laterAt = quota.checkedAt! + 1
   await fixture.runtime.publishLocal(credential.subject, {
     quota: {
       ...quota,
       accountIdentity: identity,
+      checkedAt: laterAt,
+      seven_day: { ...quota.seven_day!, checkedAt: laterAt },
       scoped: [
         {
           id: 'fable',
@@ -291,7 +296,7 @@ test('Ultra fresh weekly-only poll passes policy and selects the local OpenCode 
           modelName: 'Fable',
           usedPercent: 100,
           remainingPercent: 0,
-          checkedAt: quota.checkedAt!,
+          checkedAt: laterAt,
         },
       ],
     },
@@ -8173,6 +8178,85 @@ describe('OC2 source over actual native services', () => {
     )
     expect(quota?.five_hour?.remainingPercent).toBe(0)
     expect(await native.authorizeAccount(scope, 'paid')).toBeUndefined()
+  })
+
+  test('OpenCode 2 keeps live header proof when the quota join keeps an equivalent saved window', async () => {
+    const fixture = await local()
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const checkedAt = Date.now()
+    await atTime(checkedAt, async () => {
+      const localAuth = await fixture.runtime.authorizeLocal('main')
+      if (localAuth.status !== 'usable')
+        throw new Error('Native proof was not admitted')
+      // The saved display-rounded zero ties with the new header window, but
+      // only the new response actually proves exhaustion.
+      expect(
+        await fixture.runtime.publishLocal(localAuth.subject, {
+          quota: {
+            accountIdentity: identity,
+            source: 'headers',
+            checkedAt,
+            five_hour: { usedPercent: 100, remainingPercent: 0, checkedAt },
+          },
+        }),
+      ).toBe(true)
+      const native = source(fixture.runtime, fixture.paths)
+      const auth = await native.authorizeAccount(scope, 'main')
+      if (auth?.route !== 'oauth')
+        throw new Error('Native OAuth was not admitted')
+      const incoming = native.quotaFromHeaders?.(
+        new Headers({
+          'anthropic-ratelimit-unified-5h-utilization': '1',
+          'anthropic-ratelimit-unified-7d-utilization': '0.5',
+        }),
+        { ...context(auth.provenance), status: 200 },
+      )
+      const held = fixture.runtime.quotaObservations.get('main')
+      expect(held?.entry.quota.five_hour).toEqual(incoming?.five_hour)
+      expect(held?.entry.quota.five_hour).not.toBe(incoming?.five_hour)
+      expect(held?.generalExhausted).toBe(true)
+      expect((await native.authorizeAccount(scope, 'paid'))?.route).toBe('api')
+    })
+  })
+
+  test('OpenCode 2 upgrades an equally dated held header zero only with raw proof', async () => {
+    const fixture = await local()
+    const native = source(fixture.runtime, fixture.paths)
+    const auth = await native.authorizeAccount(scope, 'main')
+    if (auth?.route !== 'oauth')
+      throw new Error('Native OAuth was not admitted')
+    const attempt = { ...context(auth.provenance), status: 200 }
+    await atTime(Date.now(), async () => {
+      const receive = (utilization: string) =>
+        native.quotaFromHeaders?.(
+          new Headers({
+            'anthropic-ratelimit-unified-5h-utilization': utilization,
+            'anthropic-ratelimit-unified-7d-utilization': '0.5',
+          }),
+          attempt,
+        )
+      const rounded = receive('0.996')
+      const held = fixture.runtime.quotaObservations.get('main')
+      const heldQuota = held?.entry.quota
+      expect(rounded?.five_hour?.remainingPercent).toBe(0)
+      expect(held?.generalExhausted).toBe(false)
+
+      const confirmed = receive('1')
+      expect(confirmed?.five_hour).toEqual(rounded?.five_hour)
+      const upgraded = fixture.runtime.quotaObservations.get('main')
+      expect(upgraded?.entry.quota).toBe(heldQuota)
+      expect(upgraded?.generalExhausted).toBe(true)
+
+      receive('0.996')
+      expect(
+        fixture.runtime.quotaObservations.get('main')?.generalExhausted,
+      ).toBe(true)
+    })
   })
 
   test('OpenCode 2 polls once by itself after restarting with only persisted header exhaustion', async () => {
