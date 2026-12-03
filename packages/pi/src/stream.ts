@@ -4055,8 +4055,9 @@ async function executeWithFallback(options: {
           attemptedPaid.has(account.id)
         )
           continue
-        // Check the published view without selecting routes or polling at
-        // handoff. An untried route sends the request back through routing.
+        // At handoff, look only at the current account snapshot: don't select
+        // routes or poll here. A subscription this request hasn't tried yet
+        // sends the request back through account selection.
         const hasUntriedSubscription = (current: NativeAccountSnapshot) =>
           untriedSubscriptions(current, paidProof).length > 0
         if (
