@@ -11,6 +11,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as lockFs from '@cortexkit/common-auth/fs'
 import { logger } from '../logger.ts'
 import {
   type FullCacheTail,
@@ -72,6 +73,107 @@ test('a held tail rename writes only the first and newest tails in a burst', asy
   }
 })
 
+test.each(['save', 'delete'] as const)(
+  'a contended tail %s retry leaves a newer peer boundary intact',
+  async (change) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-retry-recency-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const peer = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const original: FullCacheTail = {
+      identity: 'a'.repeat(64),
+      messageIndex: 0,
+      blockPath: [0],
+      prefix: 'b'.repeat(64),
+      control: { type: 'ephemeral' },
+      acceptedAt: 1_000,
+    }
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const retried = Promise.withResolvers<void>()
+    const acquire = lockFs.acquireRefreshFileLock
+    let attempts = 0
+    store.changed('session', original, false)
+    await store.drain()
+    const spy = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+      async (options) => {
+        if (options.path === join(store.directory, 'tails')) {
+          attempts++
+          if (attempts === 1) {
+            entered.resolve()
+            await release.promise
+            return null
+          }
+          if (attempts === 3) retried.resolve()
+        }
+        return acquire(options)
+      },
+    )
+    try {
+      const old = { ...original, acceptedAt: 1_001 }
+      store.changed('session', change === 'save' ? old : undefined, false)
+      await entered.promise
+      const fresh = { ...original, acceptedAt: 1_002 }
+      peer.changed('session', fresh, true)
+      await peer.drain()
+      release.resolve()
+      await retried.promise
+      await store.drain()
+      expect(await store.load('session')).toEqual({
+        continued: true,
+        tail: fresh,
+      })
+    } finally {
+      release.resolve()
+      await Promise.all([store.drain(), peer.drain()])
+      spy.mockRestore()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test.each(['drain', 'close'] as const)(
+  'tail store %s stops retrying after its completion',
+  async (stop) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-retry-stop-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const first = Promise.withResolvers<void>()
+    const acquire = lockFs.acquireRefreshFileLock
+    let attempts = 0
+    const spy = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+      async (options) => {
+        if (options.path === join(store.directory, 'tails')) {
+          attempts++
+          first.resolve()
+          return null
+        }
+        return acquire(options)
+      },
+    )
+    try {
+      store.changed(
+        'session',
+        {
+          identity: 'a'.repeat(64),
+          messageIndex: 0,
+          blockPath: [0],
+          prefix: 'b'.repeat(64),
+          control: { type: 'ephemeral' },
+          acceptedAt: 1_000,
+        },
+        false,
+      )
+      await first.promise
+      await store[stop]()
+      const attemptsAtStop = attempts
+      await Bun.sleep(200)
+      expect(attempts).toBe(attemptsAtStop)
+    } finally {
+      spy.mockRestore()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
 test('expired tail cleanup cannot delete a peer save at the same path', async () => {
   const root = await mkdtemp(join(tmpdir(), 'thread-tail-cleanup-race-'))
   let now = 1_010
@@ -88,6 +190,8 @@ test('expired tail cleanup cannot delete a peer save at the same path', async ()
   const deleting = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   const published = Promise.withResolvers<boolean>()
+  const contended = Promise.withResolvers<void>()
+  const acquire = lockFs.acquireRefreshFileLock
   const remove = filesystem.rm
   const rename = filesystem.rename
   let path: string | undefined
@@ -110,6 +214,14 @@ test('expired tail cleanup cannot delete a peer save at the same path', async ()
       }
     },
   )
+  const lockSpy = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+    async (options) => {
+      const lock = await acquire(options)
+      if (options.path === join(peer.directory, 'tails') && !lock)
+        contended.resolve()
+      return lock
+    },
+  )
   let timeout: ReturnType<typeof setTimeout> | undefined
   try {
     store.changed('session', tail, false)
@@ -120,7 +232,7 @@ test('expired tail cleanup cannot delete a peer save at the same path', async ()
     await Promise.race([deleting.promise, store.drain()])
     const fresh = { ...tail, acceptedAt: now }
     peer.changed('session', fresh, true)
-    await peer.drain()
+    await contended.promise
     expect(saved).toBe(false)
     release.resolve()
     await store.drain()
@@ -133,6 +245,7 @@ test('expired tail cleanup cannot delete a peer save at the same path', async ()
     await Promise.all([store.drain(), peer.drain()])
     unlinkSpy.mockRestore()
     renameSpy.mockRestore()
+    lockSpy.mockRestore()
     await rm(root, { recursive: true, force: true })
   }
 })

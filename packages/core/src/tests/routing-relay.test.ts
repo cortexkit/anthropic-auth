@@ -333,6 +333,65 @@ test('a selection re-ask rotates the request id when only the warm hint changes'
   expect(requests[2]).toEqual(requests[1])
 })
 
+test.each(['abort', 'deadline'] as const)(
+  'a stalled selection offer refresh ends at %s without asking again',
+  async (stop) => {
+    let asks = 0
+    globals[key] = () => ({
+      accountFor: async () => {
+        asks++
+        return selectionUnavailable(1)
+      },
+    })
+    const entered = Promise.withResolvers<void>()
+    const releaseDeadline = Promise.withResolvers<void>()
+    const controller = new AbortController()
+    const { clock } = fakeClock()
+    const start = clock.now()
+    const relay = createRoutingRelay(undefined, {
+      now: clock.now,
+      sleep: (ms) => (ms === 1_000 ? clock.sleep(ms) : releaseDeadline.promise),
+    })
+    let cleared = false
+    const result = relay
+      .accountFor('session', 'model', [capacityAccount], {
+        capacityWait: { maxInRequestMs: 240_000 },
+        waitsForSelection: true,
+        signal: controller.signal,
+        onCapacityWait: () => () => {
+          cleared = true
+        },
+        refreshSelectionOffer: () => {
+          entered.resolve()
+          return new Promise(() => {})
+        },
+      })
+      .catch((error: unknown) => error)
+    await entered.promise
+    if (stop === 'abort') controller.abort()
+    else {
+      clock.advance(start + 240_000 - clock.now())
+      releaseDeadline.resolve()
+    }
+    try {
+      expect(
+        await Promise.race([
+          result,
+          Bun.sleep(100).then(() => 'still waiting'),
+        ]),
+      ).toMatchObject(
+        stop === 'abort'
+          ? { name: 'AbortError' }
+          : { status: 403, reason: 'selection_wait_ended' },
+      )
+      expect(asks).toBe(1)
+      expect(cleared).toBe(true)
+    } finally {
+      releaseDeadline.resolve()
+    }
+  },
+)
+
 test('a final refusal that needs a new sign-in carries the shared sign-in message', async () => {
   globals[key] = () => ({
     accountFor: async () => ({

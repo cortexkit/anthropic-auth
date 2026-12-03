@@ -1952,10 +1952,29 @@ describe('Pi shared routing relay', () => {
     const { storagePath, sends } = await fixture()
     let now = Date.now()
     const start = now
+    const timers = new Set<{ at: number; wake: () => void }>()
     const relay = core.createRoutingRelay(undefined, {
       now: () => now,
-      sleep: async (ms) => {
-        now += ms
+      sleep: async (ms, signal) => {
+        // This request has no signal, so only the concurrent refresh deadline
+        // passes one. Arming that timer must not advance the fake clock.
+        if (!signal) {
+          now += ms
+          for (const timer of timers) if (timer.at <= now) timer.wake()
+          return
+        }
+        signal.throwIfAborted()
+        await new Promise<void>((resolve, reject) => {
+          const timer = { at: now + ms, wake: () => finish(resolve) }
+          const abort = () => finish(() => reject(signal.reason))
+          const finish = (settle: () => void) => {
+            timers.delete(timer)
+            signal.removeEventListener('abort', abort)
+            settle()
+          }
+          timers.add(timer)
+          signal.addEventListener('abort', abort, { once: true })
+        })
       },
     })
     const selection = {

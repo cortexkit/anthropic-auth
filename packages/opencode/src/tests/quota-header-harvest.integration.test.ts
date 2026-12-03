@@ -208,7 +208,8 @@ describe('auth.loader', () => {
       'backoff with cached zero',
       'omitted window after reset',
       'zero with expired reset',
-      'another caller’s poll',
+      'another caller’s poll is the only proof',
+      'a decision’s own poll after joining proves exhaustion',
       'zero with future reset',
     ] as const) {
       test(`OC1 paid poll proof: ${scenario}`, async () => {
@@ -225,12 +226,17 @@ describe('auth.loader', () => {
         const pastReset = new Date(Date.now() - 60_000).toISOString()
         let reading = 'seed'
         let unrelatedPoll: Promise<unknown> | undefined
+        let joinedRemaining: number | undefined
         globalThis.fetch = mock(
           withNativeAdmission(
             async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
               const url = extractUrl(input)
               if (url === QUOTA_URL) {
                 polls.push(reading)
+                if (unrelatedPoll && polls.length === 2)
+                  joinedRemaining =
+                    quotaManager.getMain(mainId)?.quota.five_hour
+                      ?.remainingPercent
                 if (reading === 'backoff')
                   return new Response('usage refused', { status: 429 })
                 if (reading === 'unrelated') {
@@ -251,7 +257,9 @@ describe('auth.loader', () => {
                 return Response.json({
                   five_hour: {
                     utilization:
-                      scenario === 'another caller’s poll' ? 20 : 100,
+                      scenario === 'another caller’s poll is the only proof'
+                        ? 20
+                        : 100,
                     resets_at:
                       scenario === 'zero with expired reset'
                         ? pastReset
@@ -266,7 +274,11 @@ describe('auth.loader', () => {
               sends.push(authorization)
               if (authorization === 'Bearer header-key')
                 return new Response('ok')
-              if (scenario === 'another caller’s poll') {
+              if (
+                scenario === 'another caller’s poll is the only proof' ||
+                scenario ===
+                  'a decision’s own poll after joining proves exhaustion'
+              ) {
                 reading = 'unrelated'
                 unrelatedPoll = quotaManager.refreshMain(
                   mainId,
@@ -310,7 +322,7 @@ describe('auth.loader', () => {
         const spy = spyOn(quotaManager, 'refreshMain').mockImplementation(
           (...args) => {
             const pending = refresh(...args)
-            if (unrelatedPoll) release.open()
+            if (unrelatedPoll && args[4]) release.open()
             return pending
           },
         )
@@ -322,11 +334,14 @@ describe('auth.loader', () => {
               ? ['seed', 'backoff']
               : scenario === 'omitted window after reset'
                 ? ['seed', 'decision']
-                : scenario === 'another caller’s poll'
-                  ? ['unrelated']
+                : unrelatedPoll
+                  ? ['unrelated', 'decision']
                   : ['decision'],
           )
-          const paid = scenario === 'zero with future reset'
+          const paid =
+            scenario === 'zero with future reset' ||
+            scenario === 'a decision’s own poll after joining proves exhaustion'
+          if (unrelatedPoll) expect(joinedRemaining).toBe(0)
           expect(sends).toEqual([
             'Bearer sk-ant-oat01-main-access',
             ...(paid ? ['Bearer header-key'] : []),

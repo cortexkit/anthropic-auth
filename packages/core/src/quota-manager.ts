@@ -451,7 +451,7 @@ export class QuotaManager {
     accessToken?: string,
     expectedIdentityGeneration?: number,
     purpose?: QuotaReadingPurpose,
-    // Not called when this caller joins another refresh or receives cache.
+    // Called only for a raw reply from a poll dispatched for this caller.
     onPollReply?: QuotaPollReply,
   ): Promise<QuotaRefreshResult> {
     const effectiveAccountId = mainAccountIdOrAccessToken
@@ -471,12 +471,22 @@ export class QuotaManager {
       if (this.mainQuotaIdentityKnown) this.mainGeneration += 1
     }
 
+    const generation = this.mainGeneration
     if (
       this.inflightMain &&
       this.inflightMainAccountId === effectiveAccountId &&
       this.inflightMainAccessToken === credential
-    )
-      return this.inflightMain
+    ) {
+      if (!onPollReply) return this.inflightMain
+      // The joined reply is not proof for this caller. Queue one of its own
+      // after the shared work settles so any backoff it set still applies.
+      await this.inflightMain.catch(() => {})
+      if (
+        this.mainGeneration !== generation ||
+        this.mainAccountId !== effectiveAccountId
+      )
+        throw new Error('Main quota identity changed before refresh')
+    }
 
     // Rate-limit — if API recently 429'd, return stale or throw
     if (this.isBackedOff()) {
@@ -488,7 +498,6 @@ export class QuotaManager {
 
     this.inflightMainAccountId = effectiveAccountId
     this.inflightMainAccessToken = credential
-    const generation = this.mainGeneration
     const inflightToken = ++this.inflightMainToken
     this.inflightMain = this._fetchMain(
       effectiveAccountId,

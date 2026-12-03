@@ -18,6 +18,7 @@ import {
   type NativeAccountView,
   nativeAccountCanServe,
 } from './native-account-view.ts'
+import { raceWithSignal } from './request-abort.ts'
 import {
   type ProvedLimitWindow,
   type ProvedLimitWindows,
@@ -433,6 +434,33 @@ export function createRoutingRelay(
       signal?.throwIfAborted()
       throw capacityRefusal(lastCapacityReset, clock.now(), 'no_answer')
     }
+    const refreshOfferWithinWait = async (now: number) => {
+      if (!refreshSelectionOffer) return undefined
+      const noAnswerFirst =
+        noAnswerUntil !== undefined &&
+        (waitUntil === undefined || noAnswerUntil < waitUntil)
+      const deadline = noAnswerFirst ? noAnswerUntil : waitUntil
+      if (deadline === undefined)
+        return routingOffer(await raceWithSignal(signal, refreshSelectionOffer))
+      const stopTimer = new AbortController()
+      try {
+        // A host can stall while rebuilding the offer, even after the
+        // selection pause has ended. Do not let that read hold up the request.
+        const offer = await raceWithSignal(signal, () =>
+          Promise.race([
+            refreshSelectionOffer(),
+            clock.sleep(deadline - now, stopTimer.signal).then(() => {
+              throw noAnswerFirst
+                ? capacityRefusal(lastCapacityReset, clock.now(), 'no_answer')
+                : selectionWaitEnded(clock.now())
+            }),
+          ]),
+        )
+        return routingOffer(offer)
+      } finally {
+        stopTimer.abort()
+      }
+    }
     signal?.throwIfAborted()
     const question = {
       sessionId,
@@ -504,8 +532,7 @@ export function createRoutingRelay(
         return
       }
       checkSelectionAskWindow(wokeAt)
-      const offer =
-        refreshSelectionOffer && routingOffer(await refreshSelectionOffer())
+      const offer = await refreshOfferWithinWait(wokeAt)
       signal?.throwIfAborted()
       selectionAskAt = clock.now()
       checkSelectionAskWindow(selectionAskAt)

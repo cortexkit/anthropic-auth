@@ -442,14 +442,37 @@ test.each([1_999, 2_000])(
 describe('OC2 shared routing relay', () => {
   const capacityRefusalText =
     'Every Claude account is at its concurrent-request limit. Send the message again in a few minutes.'
-  function capacityClock() {
+  function capacityClock(selectionPauses?: number[]) {
     let now = Date.now()
+    const timers = new Set<{ at: number; wake: () => void }>()
     const advance = (ms: number) => {
       now += ms
+      for (const timer of timers) if (timer.at <= now) timer.wake()
+    }
+    const sleep = async (ms: number, signal?: AbortSignal) => {
+      signal?.throwIfAborted()
+      // Only a scripted retry pause advances selection time. The deadline
+      // runs alongside the offer read and is canceled when the read finishes.
+      if (!selectionPauses || ms === selectionPauses[0]) {
+        selectionPauses?.shift()
+        advance(ms)
+        return
+      }
+      await new Promise<void>((resolve, reject) => {
+        const timer = { at: now + ms, wake: () => finish(resolve) }
+        const abort = () => finish(() => reject(signal?.reason))
+        const finish = (settle: () => void) => {
+          timers.delete(timer)
+          signal?.removeEventListener('abort', abort)
+          settle()
+        }
+        timers.add(timer)
+        signal?.addEventListener('abort', abort, { once: true })
+      })
     }
     return {
       now: () => now,
-      sleep: spyOn({ sleep: async (ms: number) => advance(ms) }, 'sleep'),
+      sleep: spyOn({ sleep }, 'sleep'),
       advance,
     }
   }
@@ -2506,7 +2529,8 @@ describe('OC2 shared routing relay', () => {
 
   test('OC2 waits for routing to select an account for an unpinned run and never sends on its own choice meanwhile', async () => {
     const f = await vaultWithFallback()
-    const clock = capacityClock()
+    const pauses = [5_000, 5_000, 1_000, 1_000]
+    const clock = capacityClock(pauses)
     const native = source(f.runtime, f.paths, cleanups, clock)
     const authorize = spyOn(native, 'authorizeAccount')
     const host = await retryHost(native)
@@ -2531,9 +2555,7 @@ describe('OC2 shared routing relay', () => {
     expect(requests).toHaveLength(5)
     expect(requests[0]?.waits_for_selection).toBe(true)
     expect(requests).toEqual(Array(requests.length).fill(requests[0]))
-    expect(clock.sleep.mock.calls.map(([ms]) => ms)).toEqual([
-      5_000, 5_000, 1_000, 1_000,
-    ])
+    expect(pauses).toEqual([])
     expect((await host.response(first, 200)).ok).toBe(true)
 
     // The session now has a pinned account, so its next ask does not wait.
@@ -2546,9 +2568,9 @@ describe('OC2 shared routing relay', () => {
     'OC2 stops selection when the %s',
     async (outcome) => {
       const f = await vaultWithFallback()
-      const clock = capacityClock()
+      const clock = capacityClock([5_000])
       if (outcome === 'sleep woke late')
-        clock.sleep.mockImplementation(async () => clock.advance(240_001))
+        clock.sleep.mockImplementationOnce(async () => clock.advance(240_001))
       const native = source(f.runtime, f.paths, cleanups, clock)
       const authorize = spyOn(native, 'authorizeAccount')
       const host = await retryHost(native)
@@ -2572,7 +2594,7 @@ describe('OC2 shared routing relay', () => {
 
   test('OC2 ends an unanswered selection wait at its four-minute bound with the shared message', async () => {
     const f = await vaultWithFallback()
-    const clock = capacityClock()
+    const clock = capacityClock(Array(7).fill(30_000))
     const native = source(f.runtime, f.paths, cleanups, clock)
     const authorize = spyOn(native, 'authorizeAccount')
     const host = await retryHost(native)

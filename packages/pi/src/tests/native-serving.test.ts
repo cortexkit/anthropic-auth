@@ -807,7 +807,8 @@ test.each([
   'backoff with cached zero',
   'omitted window after reset',
   'zero with expired reset',
-  'another caller’s poll',
+  'another caller’s poll is the only proof',
+  'a decision’s own poll after joining proves exhaustion',
   'zero with future reset',
 ] as const)('native Pi paid poll proof: %s', (scenario) =>
   trackPiTestBody(
@@ -830,11 +831,15 @@ test.each([
       const polls: string[] = []
       let reading = 'seed'
       let unrelatedPoll: Promise<unknown> | undefined
+      let joinedRemaining: number | undefined
       globalThis.fetch = Object.assign(
         async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
           const url = String(input)
           if (url.includes('/api/oauth/usage')) {
             polls.push(reading)
+            if (unrelatedPoll && polls.length === 2)
+              joinedRemaining =
+                quotaManager.getMain(mainId)?.quota.five_hour?.remainingPercent
             if (reading === 'backoff')
               return new Response('usage refused', { status: 429 })
             if (reading === 'unrelated') {
@@ -854,7 +859,10 @@ test.each([
               })
             return Response.json({
               five_hour: {
-                utilization: scenario === 'another caller’s poll' ? 20 : 100,
+                utilization:
+                  scenario === 'another caller’s poll is the only proof'
+                    ? 20
+                    : 100,
                 resets_at:
                   scenario === 'zero with expired reset'
                     ? pastReset
@@ -867,7 +875,10 @@ test.each([
             return new Response('{}', { status: 503 })
           sends.push(new Headers(init?.headers).get('authorization') ?? '')
           if (url.startsWith('https://paid.invalid')) return success()
-          if (scenario === 'another caller’s poll') {
+          if (
+            scenario === 'another caller’s poll is the only proof' ||
+            scenario === 'a decision’s own poll after joining proves exhaustion'
+          ) {
             reading = 'unrelated'
             unrelatedPoll = quotaManager.refreshMain(
               mainId,
@@ -902,10 +913,17 @@ test.each([
       }
       reading = 'decision'
       const refresh = quotaManager.refreshMain.bind(quotaManager)
+      const paidPollCounts: number[] = []
       const spy = spyOn(quotaManager, 'refreshMain').mockImplementation(
         (...args) => {
           const pending = refresh(...args)
-          if (unrelatedPoll) releasePoll.open()
+          if (unrelatedPoll && args[4]) {
+            const before = polls.length
+            releasePoll.open()
+            return pending.finally(() => {
+              paidPollCounts.push(polls.length - before)
+            })
+          }
           return pending
         },
       )
@@ -913,18 +931,25 @@ test.each([
         const result = await streamCortexKitAnthropic(model, context, {
           apiKey: 'synthetic-host-access',
         }).result()
-        // Both checks share one refresh. If a poll is already in flight, the
-        // decision joins it without dispatching another usage request.
-        expect(polls).toEqual(
-          scenario === 'backoff with cached zero'
-            ? ['seed', 'backoff']
-            : scenario === 'omitted window after reset'
-              ? ['seed', 'decision']
-              : scenario === 'another caller’s poll'
-                ? ['unrelated']
+        const paid =
+          scenario === 'zero with future reset' ||
+          scenario === 'a decision’s own poll after joining proves exhaustion'
+        if (unrelatedPoll) {
+          // The paid decision joins the unrelated poll, then dispatches one
+          // usage request of its own; only that reply can open the key.
+          expect(paidPollCounts).toEqual([1])
+          expect(joinedRemaining).toBe(0)
+        } else {
+          // Both checks share one refresh, so each decision sends one usage
+          // request after any seeding.
+          expect(polls).toEqual(
+            scenario === 'backoff with cached zero'
+              ? ['seed', 'backoff']
+              : scenario === 'omitted window after reset'
+                ? ['seed', 'decision']
                 : ['decision'],
-        )
-        const paid = scenario === 'zero with future reset'
+          )
+        }
         expect(sends).toEqual([
           'Bearer sk-ant-oat01-synthetic-native-main-access',
           ...(paid ? ['Bearer synthetic-native-paid-key'] : []),

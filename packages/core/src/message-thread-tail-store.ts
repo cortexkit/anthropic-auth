@@ -19,6 +19,7 @@ const MAX_RECORD_BYTES = 4096
 const MAX_SESSIONS = 1024
 const READ_TIMEOUT_MS = 50
 const WRITE_RETRY_MS = 100
+const DRAIN_TIMEOUT_MS = 400
 const WRITE_LEASE_MS = 10_000
 const SWEEP_INTERVAL_MS = 60_000
 const LONG_LIFETIME_MS = 3_600_000
@@ -40,6 +41,8 @@ interface Entry {
 }
 
 type AssertOwned = () => Promise<void>
+type PendingChange = (retry?: { previous: Stats | undefined }) => Promise<void>
+type ParkedRetry = { ready: Promise<void>; cancel: () => void }
 
 export function fullCacheTailExpired(
   tail: FullCacheTail,
@@ -101,7 +104,10 @@ function entryFromBytes(bytes: Buffer): Entry | undefined {
 export class MessageThreadTailStore {
   readonly directory: string
   private writes: Promise<void> = Promise.resolve()
-  private readonly pending = new Map<string, () => Promise<boolean>>()
+  private readonly pending = new Map<string, PendingChange>()
+  private readonly retries = new Map<string, ParkedRetry>()
+  private retryGeneration = 0
+  private closed = false
   private nextSweep = 0
 
   constructor(
@@ -204,7 +210,9 @@ export class MessageThreadTailStore {
   }
 
   private enqueue(action: () => Promise<void>): void {
-    this.writes = this.writes.then(action).catch(() => {})
+    this.writes = this.writes
+      .then(() => (this.closed ? undefined : action()))
+      .catch(() => {})
   }
 
   private async withWriteLock(
@@ -232,35 +240,88 @@ export class MessageThreadTailStore {
     tail: FullCacheTail | undefined,
     continued: boolean,
   ) {
+    if (this.closed) return
     const path = this.pathFor(session)
+    const queuedAt = Date.now()
+    const generation = this.retryGeneration
     const alreadyQueued = this.pending.has(path)
-    this.pending.set(path, async () => {
-      if (!(await this.directoryReady(Boolean(tail)))) return true
-      return this.withWriteLock(async (assertOwned) => {
+    this.retries.get(path)?.cancel()
+    const run: PendingChange = async (retry) => {
+      const canRetry = () =>
+        !this.closed &&
+        generation === this.retryGeneration &&
+        !this.pending.has(path)
+      if (retry && !canRetry()) return
+      if (!(await this.directoryReady(Boolean(tail)))) return
+      const previous = retry ? retry.previous : await this.entryStat(path)
+      const acquired = await this.withWriteLock(async (assertOwned) => {
+        const assertCurrent = async () => {
+          if (retry) {
+            // Check under the lease, including on a delayed rename. A retry
+            // must not replace a peer's file or delete it on behalf of an old
+            // session boundary. Treat same-millisecond writes as ambiguous.
+            const current = await this.entryStat(path)
+            if (
+              current &&
+              (current.ctimeMs >= queuedAt ||
+                current.dev !== previous?.dev ||
+                current.ino !== previous.ino ||
+                current.ctimeMs !== previous.ctimeMs)
+            )
+              throw new Error('Thread tail retry was superseded')
+          }
+          await assertOwned()
+          if (retry && !canRetry())
+            throw new Error('Thread tail retry was canceled')
+        }
+        if (retry) await assertCurrent()
         const now = this.now()
         if (!tail) {
-          await this.remove(path, assertOwned)
+          await this.remove(path, assertCurrent)
         } else if (!fullCacheTailExpired(tail, now)) {
           const data = JSON.stringify({ v: 1, continued, tail })
           if (Buffer.byteLength(data) <= MAX_RECORD_BYTES)
-            await this.publish(path, data, assertOwned)
-          else await this.remove(path, assertOwned)
+            await this.publish(path, data, assertCurrent)
+          else await this.remove(path, assertCurrent)
         }
-        await this.prune(now, assertOwned)
+        if (!retry || canRetry()) await this.prune(now, assertOwned)
       })
-    })
-    if (!alreadyQueued) this.enqueueChange(path)
+      if (!acquired && canRetry()) this.parkRetry(path, () => run({ previous }))
+    }
+    this.pending.set(path, run)
+    if (!alreadyQueued)
+      this.enqueue(async () => {
+        // Once the job starts, a new change gets its own place in the queue.
+        const latest = this.pending.get(path)
+        this.pending.delete(path)
+        await latest?.()
+      })
   }
 
-  private enqueueChange(path: string) {
-    this.enqueue(async () => {
-      // Once the job starts, a new change gets its own place in the queue.
-      const latest = this.pending.get(path)
-      this.pending.delete(path)
-      if (!latest || (await latest()) || this.pending.has(path)) return
-      // Keep just the latest change per path. A retry timer does not hold up drain.
-      this.pending.set(path, latest)
-      setTimeout(() => this.enqueueChange(path), WRITE_RETRY_MS).unref()
+  private async entryStat(path: string): Promise<Stats | undefined> {
+    return lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return undefined
+    })
+  }
+
+  private parkRetry(path: string, run: () => Promise<void>) {
+    const { promise: ready, resolve } = Promise.withResolvers<void>()
+    const finish = () => {
+      this.retries.delete(path)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      this.enqueue(run)
+      finish()
+    }, WRITE_RETRY_MS)
+    timer.unref()
+    this.retries.set(path, {
+      ready,
+      cancel: () => {
+        clearTimeout(timer)
+        finish()
+      },
     })
   }
 
@@ -340,7 +401,47 @@ export class MessageThreadTailStore {
       await this.removeUnchanged(path, stat, assertOwned)
   }
 
+  private cancelRetries() {
+    this.retryGeneration++
+    for (const retry of this.retries.values()) retry.cancel()
+  }
+
+  close(): void {
+    this.closed = true
+    this.pending.clear()
+    this.cancelRetries()
+  }
+
   async drain(): Promise<void> {
-    await this.writes
+    let done = false
+    const settled = async () => {
+      while (!done) {
+        const writes = this.writes
+        await writes
+        if (done) return
+        if (writes !== this.writes) continue
+        if (!this.retries.size) return
+        await Promise.race(
+          [...this.retries.values()].map((retry) => retry.ready),
+        )
+      }
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        settled(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            // A lease can outlast shutdown. Retire both parked retries and
+            // retry jobs still waiting to make their publication check.
+            this.cancelRetries()
+            resolve()
+          }, DRAIN_TIMEOUT_MS)
+        }),
+      ])
+    } finally {
+      done = true
+      clearTimeout(timer)
+    }
   }
 }
