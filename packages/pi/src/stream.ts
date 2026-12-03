@@ -3527,7 +3527,7 @@ type PiRoutingState = {
   ) => Promise<void>
 }
 
-async function executeWithFallback(options: {
+type PiFallbackOptions = {
   model: Model<Api>
   context: Context
   hostRequestId?: string
@@ -3543,7 +3543,12 @@ async function executeWithFallback(options: {
   routingRelay?: ReturnType<typeof createRoutingRelay>
   routingState?: PiRoutingState
   requestRemovedLogins?: Set<string>
-}): Promise<Response> {
+}
+
+async function executeWithFallback(
+  options: PiFallbackOptions,
+  replanFrom?: Response,
+): Promise<Response> {
   const routingState: PiRoutingState = options.routingState ?? {
     relay: createRoutingRelay(),
   }
@@ -3579,6 +3584,8 @@ async function executeWithFallback(options: {
     piRemovedLoginKeys(retryKey, removalTurn, options.requestRemovedLogins)
   const wasRemoved = (account: PiRoutingLogin) =>
     sharedRouting && removedLogins()?.has(piRoutingLoginKey(account))
+  const wasTried = (account: PiRoutingLogin) =>
+    attemptedOAuth.has(piRoutingLoginKey(account))
   const removeLogin = (account: PiRoutingLogin | undefined) =>
     removePiRoutingLogin(
       retryKey,
@@ -3622,7 +3629,12 @@ async function executeWithFallback(options: {
   }
   const routeReady = (id: string) => {
     const account = accountView(id)
-    return account && !wasRemoved(account) && nativeReady(account)
+    return (
+      account &&
+      !wasRemoved(account) &&
+      !(replanFrom && wasTried(account)) &&
+      nativeReady(account)
+    )
   }
   const primaryAvailable = () => routeReady(STICKY_ROUTING_MAIN_ACCOUNT_ID)
   let { quotaManager, getUsableFallbackAccounts } = getPiRoutingServices(
@@ -3936,18 +3948,14 @@ async function executeWithFallback(options: {
     return Boolean(blocker)
   }
 
-  function untriedSubscriptions(
+  function hasUntriedSubscriptions(
     current: NativeAccountSnapshot,
     paidProof?: PiPaidQuotaProof,
   ) {
     const policy = current.policyStorage
     const modelId = options.model.id
-    return current.accounts.filter((account) => {
-      if (
-        !nativeReady(account) ||
-        wasRemoved(account) ||
-        attemptedOAuth.has(piRoutingLoginKey(account))
-      )
+    return current.accounts.some((account) => {
+      if (!nativeReady(account) || wasRemoved(account) || wasTried(account))
         return false
       const isMain = account.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
       // The raw poll outranks any older view that still shows room on main.
@@ -3989,8 +3997,7 @@ async function executeWithFallback(options: {
     const oauthRoute = (configured: OAuthAccount) => {
       if (apiOnly || !routeReady(configured.id)) return undefined
       const view = accountView(configured.id)
-      if (paidProof && view && attemptedOAuth.has(piRoutingLoginKey(view)))
-        return undefined
+      if (paidProof && view && wasTried(view)) return undefined
       const account = usableOAuthById.get(configured.id) ?? configured
       const quota = fallbackQuota(account)
       if (
@@ -4022,20 +4029,21 @@ async function executeWithFallback(options: {
       let response: Response | undefined
       let accountSent: OAuthAccount | undefined
       if (isOAuthAccount(configured)) {
-        const warm = refusedOAuth.size
-          ? sessionCacheActivity.warmRetryAccount(
-              options.streamOptions?.sessionId,
-              remainingOAuth.filter(
-                (account) =>
-                  !refusedOAuth.has(account.id) &&
-                  !stickyQuotaBlockerInForce({
-                    quota: fallbackQuota(account),
-                    modelId: options.model.id,
-                  }),
-              ),
-              (account) => account.id,
-            )
-          : undefined
+        const warm =
+          refusedOAuth.size || replanFrom
+            ? sessionCacheActivity.warmRetryAccount(
+                options.streamOptions?.sessionId,
+                remainingOAuth.filter(
+                  (account) =>
+                    !refusedOAuth.has(account.id) &&
+                    !stickyQuotaBlockerInForce({
+                      quota: fallbackQuota(account),
+                      modelId: options.model.id,
+                    }),
+                ),
+                (account) => account.id,
+              )
+            : undefined
         const [account] = remainingOAuth.splice(
           warm ? remainingOAuth.indexOf(warm) : 0,
           1,
@@ -4045,6 +4053,9 @@ async function executeWithFallback(options: {
         response = await sendAnthropicRequest({
           ...options,
           oauthAccountId: account.id,
+          expectedAccountIdentity: replanFrom
+            ? accountView(account.id)?.accountIdentity
+            : undefined,
         })
       } else if (paidProof) {
         const account = accountView(configured.id)
@@ -4059,7 +4070,7 @@ async function executeWithFallback(options: {
         // routes or poll here. A subscription this request hasn't tried yet
         // sends the request back through account selection.
         const hasUntriedSubscription = (current: NativeAccountSnapshot) =>
-          untriedSubscriptions(current, paidProof).length > 0
+          hasUntriedSubscriptions(current, paidProof)
         if (
           !paidQuotaProofIsLive(paidProof) ||
           hasUntriedSubscription(snapshot)
@@ -4105,38 +4116,57 @@ async function executeWithFallback(options: {
           fallbackProviderBlocked(accountSent)
         }
       }
-      await inspected.response.body?.cancel().catch(() => {})
+      void inspected.response.body?.cancel().catch(() => {})
     }
     return sawPaidLaneRoute ? skippedPaidLaneStart : null
   }
 
+  function reenterSubscriptionPlacement(pending: Response) {
+    routingState.replannedPaid = true
+    // Keep the request's attempt history, but ask routing again because
+    // the set of available logins has changed.
+    routingState.advice = undefined
+    return executeWithFallback(options, pending)
+  }
+
+  async function trySubscriptionsAfterProvingPoll(pending: Response) {
+    if (routingState.replannedPaid) return null
+    // The roster can change while the usage poll is on the wire, even if the
+    // poll does not produce a proof that could open the paid route.
+    await refreshRoutingSnapshot()
+    return hasUntriedSubscriptions(snapshot)
+      ? reenterSubscriptionPlacement(pending)
+      : null
+  }
+
   async function tryFallbackAccounts(
-    routeOptions: { paidProof?: PiPaidQuotaProof; apiOnly?: boolean } = {},
+    routeOptions: {
+      paidProof?: PiPaidQuotaProof
+      apiOnly?: boolean
+      pending?: Response
+    } = {},
   ) {
     const result = await tryFallbackPass(routeOptions)
     if (result !== paidQuotaProofEnded) return result
-    if (routingState.replannedPaid) return null
-    routingState.replannedPaid = true
-
-    await refreshRoutingSnapshot()
-    for (const account of untriedSubscriptions(snapshot)) {
-      if (!routeReady(account.id)) continue
-      const { preflight, response } = await firstStreamingError(
-        await sendAnthropicRequest({
-          ...options,
-          oauthAccountId: account.id,
-          expectedAccountIdentity: account.accountIdentity,
-        }),
-      )
-      if (
-        preflight instanceof Response &&
-        (preflight.ok || !shouldFallbackStatus(preflight.status, storage))
-      )
-        return preflight
-      void response.body?.cancel().catch(() => {})
-    }
+    const pending = routeOptions.pending
+    if (!pending || routingState.replannedPaid) return null
+    const subscription = await trySubscriptionsAfterProvingPoll(pending)
+    // An ordered pass can try all the new subscriptions and still have no
+    // reply. Unlike a declined routing ask, that leaves no untried login.
+    if (
+      subscription &&
+      (subscription !== pending ||
+        sharedRouting ||
+        hasUntriedSubscriptions(snapshot))
+    )
+      return subscription
     const paidProof = (await refreshPrimaryQuotaForFallback(true))?.paidProof
     const replanned = await tryFallbackPass({ paidProof, apiOnly: true })
+    if (!paidProof || replanned === paidQuotaProofEnded) {
+      const replacement = await trySubscriptionsAfterProvingPoll(pending)
+      if (replacement) return replacement
+    }
+    routingState.replannedPaid = true
     return replanned === paidQuotaProofEnded ? null : replanned
   }
 
@@ -4254,7 +4284,7 @@ async function executeWithFallback(options: {
   if (sharedRouting) clearPiRemovedLoginsBefore(retryKey, removalTurn)
   const routingOffers = () =>
     routingCandidates(snapshot.accounts).filter(
-      (account) => !wasRemoved(account),
+      (account) => !wasRemoved(account) && !(replanFrom && wasTried(account)),
     )
   if (routingSessionId && !routingState.advice) {
     routingState.advice = (async () => {
@@ -4266,7 +4296,7 @@ async function executeWithFallback(options: {
         : routingCandidates(snapshot.accounts)
       if (
         sharedRouting &&
-        removedLogins()?.size &&
+        (replanFrom || removedLogins()?.size) &&
         !candidates.some((account) => account.accountIdentity)
       ) {
         routingRelay.override(routingSessionId, 'no routing offers remain')
@@ -4277,8 +4307,8 @@ async function executeWithFallback(options: {
         options.model.id,
         candidates,
         {
-          requestId: hostRequestId,
-          capacityWait: 'wait',
+          requestId: replanFrom ? randomUUID() : hostRequestId,
+          capacityWait: replanFrom ? { maxInRequestMs: 0 } : 'wait',
           maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
           waitsForSelection: !routingHasHeldAccount(
             assignment,
@@ -4345,6 +4375,8 @@ async function executeWithFallback(options: {
     : undefined
   if (advice && !advisedAccountId)
     routingRelay.override(routingSessionId ?? '', 'account unavailable')
+  // With shared routing enabled, an unanswered ask cannot authorize a send.
+  if (replanFrom && sharedRouting && !advisedAccountId) return replanFrom
   if (
     routingSessionId &&
     stickyRouter &&
@@ -4390,9 +4422,11 @@ async function executeWithFallback(options: {
       accountIdentities: vaultAccountIdentities(),
       storage,
       inputBytes: initialInputBytes,
+      preferWarmRetryAccount: Boolean(replanFrom),
     })
     if (resolution?.migrated)
       clearPiStickyQuotaRetries(options.storagePath, sessionId)
+    if (!resolution && replanFrom) return replanFrom
     if (!resolution && incompleteQuotaPool) {
       const error = new Error(
         'Sticky-balanced routing is waiting for current OAuth quota snapshots',
@@ -4698,6 +4732,13 @@ async function executeWithFallback(options: {
       if (preflight instanceof Response && preflight.ok) {
         return hostRetryResponse(preflight)
       }
+      if (replanFrom) {
+        const pending = preflight instanceof Response ? preflight : response
+        await endIfCancelled(pending, options.streamOptions?.signal)
+        if (sharedRouting)
+          await recordReplacementFailure(route, servedLogin, pending)
+        return hostRetryResponse(pending)
+      }
 
       let retainedResponse: Response | undefined
       let removalClass =
@@ -4922,23 +4963,23 @@ async function executeWithFallback(options: {
             return hostRetryResponse(await sendRoute(route))
           }
         }
-        const paidProof =
+        const shouldProvePaid =
           !(advice && !advisedAccountId) &&
           primaryResponseAllowsApiFallback(preflight)
-            ? (await refreshPrimaryQuotaForFallback(true))?.paidProof
-            : undefined
-        if (paidProof) {
-          const apiFallback = await tryFallbackAccounts({
-            paidProof,
-            apiOnly: true,
-          })
-          if (apiFallback) {
+        if (shouldProvePaid) {
+          const paidProof = (await refreshPrimaryQuotaForFallback(true))
+            ?.paidProof
+          const fallback = paidProof
+            ? await tryFallbackAccounts({ paidProof, apiOnly: true, pending })
+            : await trySubscriptionsAfterProvingPoll(pending)
+          if (fallback) {
+            if (fallback === pending) return hostRetryResponse(pending)
             // A stalled cancellation must not hold back the replacement reply.
             void pending.body?.cancel().catch(() => {})
             clearPiStickyQuotaRetries(options.storagePath, sessionId)
-            return apiFallback
+            return fallback
           }
-          routes = await buildStickyRoutes(options.model.id)
+          if (paidProof) routes = await buildStickyRoutes(options.model.id)
         }
       }
       if (
@@ -5003,6 +5044,7 @@ async function executeWithFallback(options: {
       const fallback = await tryFallbackAccounts()
       if (fallback) return fallback
     }
+    if (replanFrom) return replanFrom
     if (snapshot.mode === 'claustrum')
       return createNativeVaultNoRouteResponse({
         snapshot: await vaultRefusalSnapshot(),
@@ -5062,6 +5104,7 @@ async function executeWithFallback(options: {
         const fallback = await tryFallbackAccounts()
         if (fallback) return fallback
       }
+      if (replanFrom) return replanFrom
       const current = await native.view(
         options.streamOptions?.signal,
         options.model.id,
@@ -5108,6 +5151,7 @@ async function executeWithFallback(options: {
       await sendAnthropicRequest({
         ...options,
         oauthAccountId: STICKY_ROUTING_MAIN_ACCOUNT_ID,
+        expectedAccountIdentity: replanFrom ? mainAccountId : undefined,
       }),
     )
   if (primaryPreflight instanceof Response) {
@@ -5116,26 +5160,31 @@ async function executeWithFallback(options: {
   }
   refusedOAuth.add(STICKY_ROUTING_MAIN_ACCOUNT_ID)
 
-  const quotaDecision = primaryResponseAllowsApiFallback(primaryPreflight)
+  const pending =
+    primaryPreflight instanceof Response ? primaryPreflight : primary
+  const shouldProvePaid =
+    !replanFrom && primaryResponseAllowsApiFallback(primaryPreflight)
+  const quotaDecision = shouldProvePaid
     ? await refreshPrimaryQuotaForFallback(true)
     : undefined
-  if (
+  const fallback =
     !fallbackFirst ||
     quotaDecision?.paidProof ||
     quotaDecision?.modelScopeExhausted
-  ) {
-    const fallback = await tryFallbackAccounts({
-      paidProof: quotaDecision?.paidProof,
-    })
-    if (fallback) {
-      if (primaryPreflight instanceof Response) {
-        await primaryPreflight.body?.cancel().catch(() => {})
-      }
-      return fallback
-    }
-  }
+      ? await tryFallbackAccounts({
+          paidProof: quotaDecision?.paidProof,
+          pending,
+        })
+      : null
+  const replacement =
+    fallback ??
+    (shouldProvePaid && !quotaDecision?.paidProof
+      ? await trySubscriptionsAfterProvingPoll(pending)
+      : null)
+  if (!replacement || replacement === pending) return pending
 
-  return primaryPreflight instanceof Response ? primaryPreflight : primary
+  void pending.body?.cancel().catch(() => {})
+  return replacement
 }
 
 export const __executePiWithFallbackForTest = executeWithFallback

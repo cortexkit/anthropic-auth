@@ -945,7 +945,10 @@ const usageReading = (general: number, fable: number) =>
  * Serves the primary's model response and its quota reading; every other
  * account has spare quota and answers model requests successfully.
  */
-function routingFetch(primary: () => Response, usage: () => Response) {
+function routingFetch(
+  primary: () => Response,
+  usage: () => Response | Promise<Response>,
+) {
   const record = { models: [] as string[], usagePolls: 0 }
   useFetch(async (url, init) => {
     if (url.includes('/api/oauth/usage')) {
@@ -977,6 +980,21 @@ async function runModel(id: string, sessionId: string) {
 
 const stickyBalanced = { mode: 'sticky-balanced' } as const
 
+async function addSubscription(
+  storagePath: string,
+  id: string,
+  access: string,
+) {
+  await saveNativePiFixture(
+    {
+      version: 1,
+      accounts: [{ id, type: 'oauth', access, refresh: `${id}-refresh` }],
+    },
+    storagePath,
+    { primary: false },
+  )
+}
+
 function stickyPaidRefusal(reset: number, body?: ReadableStream<Uint8Array>) {
   return new Response(
     body ?? JSON.stringify(errorEnvelope('rate_limit_error', MAIN_ACCESS)),
@@ -1005,21 +1023,7 @@ for (const stage of ['roster refresh', 'paid authorization'] as const) {
     let added = false
     const addBackup = async () => {
       added = true
-      await saveNativePiFixture(
-        {
-          version: 1,
-          accounts: [
-            {
-              id: 'backup',
-              type: 'oauth',
-              access: BACKUP_ACCESS,
-              refresh: 'synthetic-pi-backup-refresh',
-            },
-          ],
-        },
-        storagePath,
-        { primary: false },
-      )
+      await addSubscription(storagePath, 'backup', BACKUP_ACCESS)
     }
     if (stage === 'roster refresh') {
       const readView = native.view.bind(native)
@@ -1051,6 +1055,102 @@ for (const stage of ['roster refresh', 'paid authorization'] as const) {
       () => (refused ? exhaustedPaidQuota(reset) : usageReading(10, 10)),
     )
     const result = await runModel(model.id, `pi-sticky-paid-${stage}`)
+    expect(added).toBe(true)
+    expect(record.models).toEqual([
+      `Bearer ${MAIN_ACCESS}`,
+      `Bearer ${BACKUP_ACCESS}`,
+    ])
+    expect(result.stopReason).toBe('stop')
+  })
+}
+
+test('Pi asks shared routing to place a subscription found during paid authorization', async () => {
+  const { storagePath } = await paidFixture(PAID_KEY, undefined, stickyBalanced)
+  const chosenAccess = 'sk-ant-oat01-synthetic-pi-routing-chosen'
+  const mainIdentity = fixtureAccountIdentity('main')
+  const backupIdentity = fixtureAccountIdentity('backup')
+  const chosenIdentity = fixtureAccountIdentity('chosen')
+  const routingKey = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const previous = globals[routingKey]
+  const offers: string[][] = []
+  let added = false
+  globals[routingKey] = () => ({
+    accountFor: async (request: {
+      mode?: string
+      candidates: { accounts: { account_id: string }[] }
+    }) => {
+      if (request.mode === 'continue') return undefined
+      offers.push(
+        request.candidates.accounts.map(({ account_id }) => account_id),
+      )
+      return {
+        account_id: added ? chosenIdentity : mainIdentity,
+        credential_id: 'local',
+      }
+    },
+  })
+  deferCleanup(() => {
+    if (previous === undefined) delete globals[routingKey]
+    else globals[routingKey] = previous
+  })
+  const runtime = await getPiNativeRuntime(storagePath).service()
+  const authorize = runtime.authorizeApi.bind(runtime)
+  const auth = spyOn(runtime, 'authorizeApi').mockImplementation(
+    async (...args) => {
+      const credential = await authorize(...args)
+      if (!added) {
+        await addSubscription(storagePath, 'backup', BACKUP_ACCESS)
+        await addSubscription(storagePath, 'chosen', chosenAccess)
+        added = true
+      }
+      return credential
+    },
+  )
+  deferCleanup(() => auth.mockRestore())
+  let refused = false
+  const reset = Date.now() + 3_600_000
+  const record = routingFetch(
+    () => {
+      refused = true
+      return stickyPaidRefusal(reset)
+    },
+    () => (refused ? exhaustedPaidQuota(reset) : usageReading(10, 10)),
+  )
+  const result = await runModel(model.id, 'pi-shared-paid-replan')
+  expect(auth).toHaveBeenCalledTimes(1)
+  expect(offers).toEqual([[mainIdentity], [backupIdentity, chosenIdentity]])
+  expect(record.models).toEqual([
+    `Bearer ${MAIN_ACCESS}`,
+    `Bearer ${chosenAccess}`,
+  ])
+  expect(result.stopReason).toBe('stop')
+})
+
+for (const mode of [
+  'main-first',
+  'fallback-first',
+  'sticky-balanced',
+] as const) {
+  test(`Pi ${mode} places a backup added during a proving poll that finds room on main`, async () => {
+    const { storagePath } = await paidFixture(PAID_KEY, undefined, { mode })
+    const reset = Date.now() + 3_600_000
+    let refused = false
+    let added = false
+    const record = routingFetch(
+      () => {
+        refused = true
+        return stickyPaidRefusal(reset)
+      },
+      async () => {
+        if (refused && !added) {
+          await addSubscription(storagePath, 'backup', BACKUP_ACCESS)
+          added = true
+        }
+        return usageReading(10, 10)
+      },
+    )
+    const result = await runModel(model.id, `pi-paid-room-${mode}`)
     expect(added).toBe(true)
     expect(record.models).toEqual([
       `Bearer ${MAIN_ACCESS}`,
@@ -1100,33 +1200,79 @@ test('Pi sticky migration polls a ready main removed from model offers', async (
   expect(result.stopReason).toBe('stop')
 })
 
-test('Pi sticky migration delivers a paid reply without waiting for the old 429 cancellation', async () => {
-  await paidFixture(PAID_KEY, undefined, stickyBalanced)
+for (const mode of [
+  'sticky-balanced',
+  'main-first',
+  'fallback-first',
+] as const) {
+  test(`Pi ${mode} delivers a paid reply without waiting for main's 429 cancellation`, async () => {
+    await paidFixture(PAID_KEY, undefined, { mode })
+    const releaseCancel = gate()
+    const cancelling = gate()
+    const reset = Date.now() + 3_600_000
+    let refused = false
+    const record = routingFetch(
+      () => {
+        refused = true
+        return stickyPaidRefusal(
+          reset,
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              cancelling.open()
+              return releaseCancel.wait
+            },
+          }),
+        )
+      },
+      () => (refused ? exhaustedPaidQuota(reset) : usageReading(10, 10)),
+    )
+    const running = runModel(model.id, `pi-paid-pending-cancel-${mode}`)
+    const started = await within(cancelling.wait)
+    const finished = started && (await within(running))
+    releaseCancel.open()
+    const result = await running
+    expect(record.models).toEqual([
+      `Bearer ${MAIN_ACCESS}`,
+      `Bearer ${PAID_KEY}`,
+    ])
+    expect(started).toBe(true)
+    expect(finished).toBe(true)
+    expect(result.stopReason).toBe('stop')
+  })
+}
+
+test('Pi ordered placement proceeds without waiting for a backup’s 429 cancellation', async () => {
+  const { storagePath } = await paidFixture(PAID_KEY, undefined, {
+    mode: 'fallback-first',
+  })
+  await addSubscription(storagePath, 'backup', BACKUP_ACCESS)
   const releaseCancel = gate()
   const cancelling = gate()
-  const reset = Date.now() + 3_600_000
-  let refused = false
-  const record = routingFetch(
-    () => {
-      refused = true
-      return stickyPaidRefusal(
-        reset,
-        new ReadableStream<Uint8Array>({
-          cancel() {
-            cancelling.open()
-            return releaseCancel.wait
-          },
-        }),
-      )
-    },
-    () => (refused ? exhaustedPaidQuota(reset) : usageReading(10, 10)),
-  )
-  const running = runModel(model.id, 'pi-sticky-paid-pending-cancel')
+  const sends: string[] = []
+  useFetch(async (url, init) => {
+    if (url.includes('/api/oauth/usage')) return usageReading(10, 10)
+    if (!url.includes('/v1/messages'))
+      return new Response('{}', { status: 503 })
+    const authorization = authorizationOf(init)
+    sends.push(authorization)
+    return authorization === `Bearer ${BACKUP_ACCESS}`
+      ? new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              cancelling.open()
+              return releaseCancel.wait
+            },
+          }),
+          { status: 429 },
+        )
+      : eventStream(healthy('main replied'))
+  })
+  const running = runModel(model.id, 'pi-backup-pending-cancel')
   const started = await within(cancelling.wait)
   const finished = started && (await within(running))
   releaseCancel.open()
   const result = await running
-  expect(record.models).toEqual([`Bearer ${MAIN_ACCESS}`, `Bearer ${PAID_KEY}`])
+  expect(sends).toEqual([`Bearer ${BACKUP_ACCESS}`, `Bearer ${MAIN_ACCESS}`])
   expect(started).toBe(true)
   expect(finished).toBe(true)
   expect(result.stopReason).toBe('stop')
