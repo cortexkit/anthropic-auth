@@ -567,10 +567,23 @@ export async function terminateChildProcess(
       if (termTimer) clearTimeout(termTimer)
       if (killExitTimer) clearTimeout(killExitTimer)
       child.off('exit', onExit)
+      child.off('error', onSpawnFailure)
+      child.off('close', onSpawnFailure)
       resolve(exitConfirmed)
     }
     const onExit = () => finish(true)
+    // A failed spawn reports 'error' (and then 'close') but never 'exit',
+    // and kill() on it always fails. Without these listeners the wait below
+    // would run out both timeouts for a process that never existed, so end
+    // it at once: there is nothing to terminate and cleanup may proceed.
+    // A process that did start has a pid; for it only 'exit' counts, since
+    // 'error' can also mean a kill() that failed while it still runs.
+    const onSpawnFailure = () => {
+      if (child.pid === undefined) finish(true)
+    }
     child.once('exit', onExit)
+    child.once('error', onSpawnFailure)
+    child.once('close', onSpawnFailure)
     termTimer = setTimeout(() => {
       killExitTimer = setTimeout(() => {
         console.warn(
@@ -1207,8 +1220,11 @@ export async function spawnOpencode(
       },
     }
   } catch (error) {
+    // A failed spawn leaves a child object with no pid behind. Terminating
+    // it would wait out both timeouts for an 'exit' event that never comes,
+    // so skip straight to removing the temp directory.
     await cleanupE2ERun({
-      child: spawnError ? undefined : child,
+      child: spawnError || child?.pid === undefined ? undefined : child,
       tempDir: env.tempDir,
       keep: process.env.ANTHROPIC_AUTH_E2E_KEEP_TMP === '1',
     })
