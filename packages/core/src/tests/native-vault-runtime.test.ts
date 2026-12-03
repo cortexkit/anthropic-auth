@@ -20,6 +20,7 @@ import {
   setLogLevel,
 } from '../logger.ts'
 import { createNativeAccountRuntime } from '../native-account-runtime.ts'
+import { nativeVaultPrimaryPin } from '../native-account-view.ts'
 import {
   createNativeCustody,
   type NativeCustodyClient,
@@ -201,6 +202,59 @@ async function fixture(outageWait = false) {
     },
   }
 }
+
+test('vault quota lineage looks up only the current primary binding', async () => {
+  const f = await fixture()
+  const departed: Array<{ routeId: string; identity: string }> = []
+  for (let version = 1; version <= 8; version++) {
+    const identity = `11111111-2222-4333-8444-${String(version).padStart(12, '0')}`
+    f.rows([{ ...listed, accountId: identity, recordVersion: version }])
+    f.version(version)
+    const roster = await f.runtime.refresh(undefined, 'ready')
+    const settings = await f.store.readSettings()
+    if (!roster?.complete || settings.status !== 'ready')
+      throw new Error(
+        'Expected complete discovered roster and primary settings',
+      )
+    const pin = nativeVaultPrimaryPin(settings.settings)
+    if (!pin) throw new Error('Expected primary pin')
+    const receipt = await f.runtime.authorize('main')
+    expect(receipt.assertedAccountIdentity).toBe(identity)
+
+    if (version < 8) {
+      departed.push({ routeId: pin.routeId, identity })
+      continue
+    }
+
+    const iterator = spyOn(Map.prototype, Symbol.iterator)
+    let departedLineages: Array<string | undefined>
+    let currentLineage: string | undefined
+    let iterations: number
+    try {
+      departedLineages = departed.flatMap((row) => [
+        f.runtime.quotaLineage('main', id, row.identity, roster, pin),
+        f.runtime.quotaLineage(row.routeId, id, row.identity, roster, pin),
+      ])
+      currentLineage = f.runtime.quotaLineage('main', id, identity, roster, pin)
+      iterations = iterator.mock.calls.length
+    } finally {
+      iterator.mockRestore()
+    }
+    expect({
+      iterations,
+      departedLineages: departedLineages.filter(Boolean).length,
+      currentLineage,
+    }).toEqual({
+      iterations: 0,
+      departedLineages: 0,
+      currentLineage: JSON.stringify([id, identity, version]),
+    })
+
+    f.version(version + 1)
+    await f.runtime.authorize('main')
+    expect(await f.runtime.publish(receipt, { lastUsed: now })).toBe(false)
+  }
+})
 
 test('cold vault admission shares foreground discovery cooldown across requests', async () => {
   const f = await fixture()

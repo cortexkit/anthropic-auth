@@ -1007,10 +1007,8 @@ function buildNativeAccountRuntime(
           : undefined,
       )
     check()
-    const primaryRouteId = nativeVaultPrimaryRow(
-      roster,
-      nativeVaultPrimaryPin(snapshot.settings),
-    )?.routeId
+    const primaryPin = nativeVaultPrimaryPin(snapshot.settings)
+    const primaryRouteId = nativeVaultPrimaryRow(roster, primaryPin)?.routeId
     for (const account of snapshot.accounts) {
       const lineage =
         mode === 'local'
@@ -1019,6 +1017,8 @@ function buildNativeAccountRuntime(
               account.id,
               account.credentialId,
               account.accountIdentity,
+              roster,
+              primaryPin,
             )
       const pending = vault.quotaObservations.quota(
         lineage,

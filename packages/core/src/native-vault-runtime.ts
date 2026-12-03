@@ -36,6 +36,7 @@ import {
   captureNativePlainData,
   NATIVE_PRIMARY_CREDENTIAL_ID,
   type NativeAccountMetadataPatch,
+  type NativeVaultPrimaryPin,
   nativeAccountCanServe,
   nativeAccountReadError,
   nativeQuotaFailure,
@@ -252,6 +253,8 @@ export interface NativeVaultRuntime {
     routeId: string,
     credentialId: string | undefined,
     accountIdentity: string | undefined,
+    roster: NativeVaultRosterDocument | undefined,
+    pin: NativeVaultPrimaryPin | undefined,
   ): string | undefined
   pendingQuotaFailure(
     routeId: string,
@@ -1110,6 +1113,16 @@ export function createNativeVaultRuntime(
     })
   }
 
+  function resolveRow(
+    roster: NativeVaultRosterDocument | undefined,
+    routeId: string,
+    pin: NativeVaultPrimaryPin | undefined,
+  ) {
+    return routeId === 'main' || routeId === pin?.routeId
+      ? nativeVaultPrimaryRow(roster, pin)
+      : roster?.rows.find((row) => row.routeId === routeId)
+  }
+
   async function rowFor(
     roster: NativeVaultRosterDocument | undefined,
     routeId: string,
@@ -1117,10 +1130,7 @@ export function createNativeVaultRuntime(
     const settings = await readNativePoolSettings(store.readSettings())
     if (settings.status !== 'ready')
       throw new NativeCustodyError('invalid-state')
-    const pin = nativeVaultPrimaryPin(settings.settings)
-    return routeId === 'main' || routeId === pin?.routeId
-      ? nativeVaultPrimaryRow(roster, pin)
-      : roster?.rows.find((row) => row.routeId === routeId)
+    return resolveRow(roster, routeId, nativeVaultPrimaryPin(settings.settings))
   }
   function requireIssued(receipt: NativeCustodyReceipt) {
     check()
@@ -1153,17 +1163,24 @@ export function createNativeVaultRuntime(
     quotaObservations,
     drainQuotaPublications: () =>
       waitForNativeUsageDrain(quotaObservations.drain()),
-    quotaLineage(routeId, credentialId, accountIdentity) {
+    quotaLineage(routeId, credentialId, accountIdentity, roster, pin) {
       if (!credentialId || !accountIdentity) return undefined
-      const key = JSON.stringify([routeId, credentialId, accountIdentity])
-      let version = versions.get(key)
-      if (version === undefined && routeId === 'main') {
-        for (const [key, candidate] of versions) {
-          const [, id, identity] = JSON.parse(key)
-          if (id === credentialId && identity === accountIdentity)
-            version = Math.max(version ?? 0, candidate)
-        }
-      }
+      const row = resolveRow(roster, routeId, pin)
+      if (
+        row?.accountIdentity !== accountIdentity ||
+        (row.credentialId !== credentialId &&
+          !row.aliases?.includes(credentialId))
+      )
+        return undefined
+      const version =
+        versions.get(
+          JSON.stringify([routeId, credentialId, accountIdentity]),
+        ) ??
+        (routeId !== row.routeId
+          ? versions.get(
+              JSON.stringify([row.routeId, credentialId, accountIdentity]),
+            )
+          : undefined)
       return version === undefined
         ? undefined
         : JSON.stringify([credentialId, accountIdentity, version])
@@ -2117,8 +2134,7 @@ export function leaseNativeVaultRuntime(
     quotaObservations,
     drainQuotaPublications: () =>
       waitForNativeUsageDrain(quotaObservations.drain()),
-    quotaLineage: (routeId, credentialId, accountIdentity) =>
-      use().quotaLineage(routeId, credentialId, accountIdentity),
+    quotaLineage: (...args) => use().quotaLineage(...args),
     pendingQuotaFailure: (routeId, credentialId, accountIdentity) =>
       use().pendingQuotaFailure(routeId, credentialId, accountIdentity),
     watch: (options) => {
