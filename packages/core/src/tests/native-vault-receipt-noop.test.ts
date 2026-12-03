@@ -4,12 +4,14 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import * as claustrum from '@cortexkit/common-auth/claustrum'
+import { lockPathFor } from '@cortexkit/common-auth/fs'
 import type { NativeLockEvent } from '../native-lock-observer.ts'
 import * as runtimeFile from '../native-runtime.ts'
 import {
   isNativeRuntimeStagingName,
   readNativeRuntime,
   updateNativeRuntime,
+  updateNativeRuntimeOptional,
 } from '../native-runtime.ts'
 import {
   createVaultReceiptFixture,
@@ -217,6 +219,108 @@ test('an unlocked vault receipt no-op refuses a newer durable version published 
   expect(
     read.status === 'ready' && Object.values(read.state.accounts)[0]?.binding,
   ).toMatchObject({ recordVersion: 2 })
+})
+
+test('a locked runtime no-op refuses a peer write during its final enrollment check', async () => {
+  const f = await seededFixture()
+  const entered = gate()
+  const release = gate()
+  const pending = Promise.allSettled([
+    updateNativeRuntimeOptional(
+      f.path,
+      f.storageId,
+      () => {
+        throw new Error('The no-op must not enter the write path')
+      },
+      {
+        isUnchanged: () => true,
+        beforeRename: async () => 'publish',
+        beforeUnchanged: async () => {
+          entered.open()
+          await release.wait
+          return 'publish'
+        },
+      },
+    ),
+  ])
+  trackDetached(pending)
+  let peerFile: string | undefined
+  try {
+    await Promise.race([
+      entered.wait,
+      pending.then(() => {
+        throw new Error('The no-op did not reach the final enrollment check')
+      }),
+    ])
+    await rm(lockPathFor(f.path, 'native-runtime'))
+    await updateNativeRuntime(f.path, f.storageId, (current) => {
+      const binding = Object.values(current.accounts)[0]?.binding
+      if (binding?.kind !== 'custody')
+        throw new Error('Missing custody binding')
+      binding.recordVersion = 2
+      return current
+    })
+    peerFile = await receiptRuntimeFileId(f.path)
+    expect(peerFile).not.toBe(f.initialFile)
+  } finally {
+    release.open()
+    await pending
+  }
+  expect((await pending)[0]).toMatchObject({
+    status: 'rejected',
+    reason: { code: 'publication-refused' },
+  })
+  expect(await receiptRuntimeFileId(f.path)).toBe(peerFile)
+  const read = await readNativeRuntime(f.path, f.storageId)
+  expect(
+    read.status === 'ready' && Object.values(read.state.accounts)[0]?.binding,
+  ).toMatchObject({ recordVersion: 2 })
+})
+
+test('a locked runtime no-op accepts an unchanged file after cache eviction during enrollment', async () => {
+  const f = await seededFixture()
+  const entered = gate()
+  const release = gate()
+  const pending = Promise.allSettled([
+    updateNativeRuntimeOptional(
+      f.path,
+      f.storageId,
+      () => {
+        throw new Error('The no-op must not enter the write path')
+      },
+      {
+        isUnchanged: () => true,
+        beforeRename: async () => 'publish',
+        beforeUnchanged: async () => {
+          entered.open()
+          await release.wait
+          return 'publish'
+        },
+      },
+    ),
+  ])
+  trackDetached(pending)
+  try {
+    await Promise.race([
+      entered.wait,
+      pending.then(() => {
+        throw new Error('The no-op did not reach the final enrollment check')
+      }),
+    ])
+    for (let i = 0; i < 5; i++) {
+      const path = join(dirname(f.path), `other-runtime-${i}.json`)
+      await updateNativeRuntime(path, f.storageId, (state) => state)
+      expect((await readNativeRuntime(path, f.storageId)).status).toBe('ready')
+    }
+  } finally {
+    release.open()
+    await pending
+  }
+  expect((await pending)[0]).toEqual({
+    status: 'fulfilled',
+    value: { status: 'unchanged' },
+  })
+  expect(await receiptRuntimeFileId(f.path)).toBe(f.initialFile)
 })
 
 test('vault recency coalesces advances below one second and writes at one second', async () => {
