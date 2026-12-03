@@ -1844,16 +1844,18 @@ export function createNativeAnthropicAdapter<Q, P>(
       messageThreads.forget(input.sessionID, 'response_fallback')
     // The body may have changed length; let the runtime compute it.
     const finalPayload = body !== undefined ? parseJson(body) : undefined
-    await wait(async () =>
-      source.admitRequest?.({
-        ...contextOf(attempt, data, signal),
-        modelID: remapModelId(
-          isRecord(finalPayload) && typeof finalPayload.model === 'string'
-            ? finalPayload.model
-            : input.modelID,
-        ),
-      }),
-    )
+    const admit = () =>
+      wait(async () =>
+        source.admitRequest?.({
+          ...contextOf(attempt, data, signal),
+          modelID: remapModelId(
+            isRecord(finalPayload) && typeof finalPayload.model === 'string'
+              ? finalPayload.model
+              : input.modelID,
+          ),
+        }),
+      )
+    await admit()
     takeInternalHeaders(headers)
     if (body !== undefined) headers.delete('content-length')
     // Recheck session revocation after rewriting and signing before the
@@ -2440,6 +2442,14 @@ export function createNativeAnthropicAdapter<Q, P>(
           { ...input, request: new Request(request, { body: originalBody }) },
           ensureLive,
         )
+      }
+      // The relay envelope and billing inspection await body work after
+      // admission. Check the paid proof again before the host gets the key.
+      if (data.route === 'api') {
+        await admit()
+        ensureLive()
+        signal.throwIfAborted()
+        assertHostAuthorityStable()
       }
       // The plan is accepted and the request goes to the host next: nothing
       // can prepare this send again, so its one-use admission is spent.
