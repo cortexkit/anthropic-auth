@@ -46,7 +46,6 @@ import {
   nativeAccountPolicy,
   nativeLocalAccountRefusal,
   nativeLocalQuotaLineage,
-  nativePollQuotaGenerallyExhausted,
   nativeValidationRetryAt,
   normalizeQuotaHeaders,
   type OAuthQuotaSnapshot,
@@ -57,6 +56,7 @@ import {
   provedLimitWindows,
   quotaExhaustionFromHeaders,
   quotaFieldSource,
+  quotaPollProvesGeneralExhaustion,
   quotaRefusalDetails,
   quotaRefusalTiming,
   quotaSnapshotCheckedAt,
@@ -1373,7 +1373,7 @@ export function createNativeAnthropicSource(
               // The joined view can retain an exhausted window this poll did not read.
               pollConfirmsExhaustion =
                 stickyQuotaSnapshotIsFresh(reply, snapshot.policyStorage) &&
-                nativePollQuotaGenerallyExhausted(reply)
+                quotaPollProvesGeneralExhaustion(reply)
             },
           ),
         )

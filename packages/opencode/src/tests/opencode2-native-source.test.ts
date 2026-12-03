@@ -8315,6 +8315,55 @@ describe('OC2 source over actual native services', () => {
       throw new Error('Confirmed exhaustion did not admit API route')
     expect(api.headers['x-api-key']).toBe('synthetic-api-key')
   })
+
+  test.each(['past', 'future'] as const)(
+    'OpenCode 2 paid retry uses a raw usage poll with a %s reset',
+    async (reset) => {
+      const fixture = await local()
+      await fixture.runtime.addApi({
+        routeId: 'paid',
+        apiKey: 'synthetic-api-key',
+        baseURL: 'https://api-route.invalid',
+        authHeader: 'x-api-key',
+      })
+      const resetsAt = new Date(
+        Date.now() + (reset === 'future' ? 3600_000 : -60_000),
+      ).toISOString()
+      const urls: string[] = []
+      const native = createNativeAnthropicSource({
+        runtime: fixture.runtime,
+        paths: fixture.paths,
+        requestOptions: () => ({}),
+        fetch: Object.assign(
+          async (input: Parameters<typeof fetch>[0]) => {
+            urls.push(input instanceof Request ? input.url : String(input))
+            return Response.json({
+              five_hour: { utilization: 100, resets_at: resetsAt },
+              seven_day: { utilization: 50 },
+            })
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      })
+      cleanups.push(() => native.close())
+      const route = await native.chooseAccount({
+        ...scope,
+        phase: 'retry',
+        rerouteFrom: {
+          accountId: 'main',
+          limit: { status: 429, reason: 'provider-429' },
+        },
+      })
+      expect(urls).toEqual([core.QUOTA_URL])
+      const observation = fixture.runtime.quotaObservations.get('main')
+      expect(core.quotaFieldSource(observation?.entry.quota, 'five_hour')).toBe(
+        'poll',
+      )
+      expect(observation?.generalExhausted).toBe(true)
+      expect(route).toBe(reset === 'future' ? 'paid' : undefined)
+    },
+  )
+
   test('OpenCode 2 rejects a paid API key when fresh OAuth headers rounded 0.996 to full', async () => {
     const fixture = await local()
     const now = Date.now()
@@ -8472,7 +8521,10 @@ describe('OC2 source over actual native services', () => {
         async () => {
           polls++
           return Response.json({
-            five_hour: { utilization: 100 },
+            five_hour: {
+              utilization: 100,
+              resets_at: new Date(now + 3600_000).toISOString(),
+            },
             seven_day: { utilization: 50 },
           })
         },
