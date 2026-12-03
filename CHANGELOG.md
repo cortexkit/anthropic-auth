@@ -43,6 +43,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - A paid API key is now used only when the subscription is truly used up, on OpenCode 1, OpenCode 2 and Pi: a usage check made for that decision must show a five-hour or weekly limit used up, with its reset still ahead. Before, a usage reading of 99.5% or more could look like 100% (OpenCode 2), and an older saved reading, a window that had already reset, or a check skipped during a quota-check pause could count as proof (OpenCode 1 and Pi), opening the paid key while quota remained. After a restart, OpenCode 2 checks the subscription's quota once instead of trusting saved readings.
 - Pi: when the vault's main account changes while a request is being placed, routing's answer is checked again, so the session is never pinned to an account routing didn't choose, and a failure counts against the login that actually answered.
 - Pi skips an account whose limit for the requested model is used up, even when that account reported no general limits.
+- Pi: `/claude` → Extras → Fire lane start warms the session's cache again. It showed "Action failed." whenever a Claude model from this plugin was selected.
 
 ## 2.18.0
 
