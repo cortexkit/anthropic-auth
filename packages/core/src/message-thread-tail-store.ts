@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, type Stats } from 'node:fs'
+import { constants, lstatSync, type Stats } from 'node:fs'
 import { lstat, mkdir, open, readdir, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { getHostDataHome } from './host-paths.ts'
@@ -37,6 +37,11 @@ export interface FullCacheTail {
 interface Entry {
   continued: boolean
   tail: FullCacheTail
+}
+
+interface PendingWrite {
+  action: () => Promise<void>
+  deleted: Stats | undefined
 }
 
 function tailDirectory(host: MessageThreadTailHost, root: string): string {
@@ -103,7 +108,7 @@ function entryFromBytes(bytes: Buffer): Entry | undefined {
 export class MessageThreadTailStore {
   readonly directory: string
   private writes?: Promise<void>
-  private readonly pending = new Map<string | symbol, () => Promise<void>>()
+  private readonly pending = new Map<string | symbol, PendingWrite>()
   private nextSweep = 0
 
   constructor(
@@ -214,10 +219,11 @@ export class MessageThreadTailStore {
   private enqueue(
     action: () => Promise<void>,
     key: string | symbol = Symbol(),
+    deleted?: Stats,
   ): void {
     // Move a replacement to the end so pruning sees the latest submission order.
     this.pending.delete(key)
-    this.pending.set(key, action)
+    this.pending.set(key, { action, deleted })
     this.writes ??= Promise.resolve().then(async () => {
       for (;;) {
         const next = this.pending.entries().next()
@@ -225,9 +231,9 @@ export class MessageThreadTailStore {
           this.writes = undefined
           return
         }
-        const [nextKey, nextAction] = next.value
+        const [nextKey, write] = next.value
         this.pending.delete(nextKey)
-        await nextAction().catch(() => {})
+        await write.action().catch(() => {})
       }
     })
   }
@@ -238,18 +244,33 @@ export class MessageThreadTailStore {
     continued: boolean,
   ) {
     const path = this.pathFor(session)
+    let deleted: Stats | undefined
+    if (tail) deleted = this.pending.get(path)?.deleted
+    else {
+      try {
+        // A later stat can identify a new file instead of the file to delete.
+        deleted = lstatSync(path, { throwIfNoEntry: false })
+      } catch {
+        // Without the file identity, a replacement cannot safely remove it.
+      }
+    }
     const update = async () => {
       if (!(await this.directoryReady(Boolean(tail)))) return
       const now = this.now()
       if (tail && !fullCacheTailExpired(tail, now)) {
         const data = JSON.stringify({ v: 1, continued, tail })
-        if (Buffer.byteLength(data) <= MAX_RECORD_BYTES)
-          await this.publish(path, data)
-        else await rm(path, { force: true })
+        if (Buffer.byteLength(data) <= MAX_RECORD_BYTES) {
+          try {
+            await this.publish(path, data)
+          } catch (error) {
+            if (deleted) await this.removeUnchanged(path, deleted)
+            throw error
+          }
+        } else await rm(path, { force: true })
       } else await rm(path, { force: true })
       await this.prune(now)
     }
-    this.enqueue(update, path)
+    this.enqueue(update, path, deleted)
   }
 
   private async publish(path: string, data: string): Promise<void> {
