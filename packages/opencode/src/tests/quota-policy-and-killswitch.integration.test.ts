@@ -49,7 +49,12 @@ import {
   getBodyLifetime,
   installOpencode1TestHooks,
 } from './support/opencode1-test-context.ts'
-import { extractUrl, MESSAGES_URL } from './test-fetch'
+import {
+  exhaustedQuotaReply,
+  extractUrl,
+  MESSAGES_URL,
+  QUOTA_URL,
+} from './test-fetch'
 
 const testContext = createOpencode1TestContext()
 installOpencode1TestHooks(testContext)
@@ -2161,7 +2166,7 @@ describe('auth.loader', () => {
     expect(requests[0]?.authorization).toBe('Bearer sk-ant-oat01-main-access')
   })
 
-  test('routes to API-key fallback when cached main OAuth quota is exhausted', async () => {
+  test('polls to confirm cached main OAuth exhaustion before API-key fallback', async () => {
     await useTempAccountFile(
       bindPoolAccounts(
         createFallbackStorage({
@@ -2201,10 +2206,15 @@ describe('auth.loader', () => {
     )
 
     const requests: Array<{ url: string; authorization: string | null }> = []
+    let quotaCalls = 0
     globalThis.fetch = mock(
       withNativeAdmission(
         (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
           const url = extractUrl(input)
+          if (url === QUOTA_URL) {
+            quotaCalls++
+            return exhaustedQuotaReply()
+          }
           requests.push({
             url,
             authorization: new Headers(init?.headers).get('authorization'),
@@ -2235,6 +2245,7 @@ describe('auth.loader', () => {
     })
 
     expect(requests).toHaveLength(1)
+    expect(quotaCalls).toBe(1)
     expect(requests[0]).toMatchObject({
       url: 'https://api.kie.ai/claude/v1/messages?beta=true',
       authorization: 'Bearer kie-key',
@@ -2457,14 +2468,7 @@ describe('auth.loader', () => {
     globalThis.fetch = mock(
       withNativeAdmission((input: any, init: any) => {
         if (extractUrl(input).includes('/api/oauth/usage'))
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                five_hour: { utilization: 100 },
-                seven_day: { utilization: 50 },
-              }),
-            ),
-          )
+          return exhaustedQuotaReply()
         bodies.push(JSON.parse(String(init?.body)))
         return Promise.resolve(
           new Response(null, { status: bodies.length === 1 ? 429 : 200 }),
@@ -2551,15 +2555,7 @@ describe('auth.loader', () => {
         if (url.includes('/api/oauth/usage')) {
           quotaCalls++
           expect(authorization).toBe('Bearer sk-ant-oat01-main-access')
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                five_hour: { utilization: 100 },
-                seven_day: { utilization: 50 },
-              }),
-              { status: 200 },
-            ),
-          )
+          return exhaustedQuotaReply()
         }
         requests.push({
           url,

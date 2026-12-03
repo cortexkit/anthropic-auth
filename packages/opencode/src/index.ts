@@ -213,6 +213,7 @@ import {
   type QuotaReadingPurpose,
   type QuotaState,
   quotaExhaustionFromHeaders,
+  quotaPollProvesGeneralExhaustion,
   quotaRefusalTiming,
   quotaSnapshotCheckedAt,
   quotaSnapshotHasStandardWindows,
@@ -2234,6 +2235,7 @@ const anthropicAuthPlugin = async (
         undefined,
         dispatch,
         request.purpose,
+        request.onPollReply,
       )
     },
   })
@@ -7102,23 +7104,15 @@ const anthropicAuthPlugin = async (
             routeId: string,
             accessToken: string | undefined,
             identity: MainQuotaIdentityBinding | undefined,
+            pollReply: OAuthQuotaSnapshot,
             signal?: AbortSignal,
           ) {
             assertNativeEnvironment()
+            if (!quotaPollProvesGeneralExhaustion(pollReply)) return undefined
             if (!accessToken) {
-              const general = routingMainQuotaEntry(identity)
-              if (
-                !identity?.providerAccountUuid ||
-                !general ||
-                general.refreshAfter <= Date.now() ||
-                !quotaSnapshotIsExhausted(general.quota)
-              ) {
-                throw new Error(
-                  'API fallback requires fresh general primary OAuth exhaustion',
-                )
-              }
-              // This primary authorization validates the existing general-quota
-              // gate for an API route. It does not permit the denied Claude model.
+              if (!identity?.providerAccountUuid) return undefined
+              // Validate the login that the poll read, without authorizing the
+              // refused Claude model on that login.
               const primary = await authorizeOAuth('main', signal)
               if (
                 primary.accountIdentity !== identity.providerAccountUuid ||
@@ -7135,10 +7129,8 @@ const anthropicAuthPlugin = async (
               routeId,
               signal,
             )
-            // Recheck the primary account's fresh quota after obtaining the
-            // API credential. Only account-wide OAuth exhaustion permits API
-            // fallback; model-only limits, auth errors or an unknown account
-            // do not justify using a paid API route.
+            // Authorization can outlast the reset or a newer reading showing
+            // quota left. Recheck both before releasing the paid credential.
             const currentPrimary = (await nativeAccounts.read()).accounts.find(
               (row) => row.id === 'main',
             )
@@ -7148,16 +7140,18 @@ const anthropicAuthPlugin = async (
                 identity?.routingLineage
             )
               throw new Error('Primary identity changed before API fallback')
-            if (!mainQuotaEntryIsFreshExhausted(accessToken, identity))
-              throw new Error(
-                'API fallback requires fresh general primary OAuth exhaustion',
-              )
+            if (
+              !quotaPollProvesGeneralExhaustion(pollReply) ||
+              !mainQuotaEntryIsFreshExhausted(accessToken, identity)
+            )
+              return undefined
             return credential
           }
           async function sendWithApiAccount(
             input: string | URL | Request,
             init: RequestInit | undefined,
             account: ApiKeyAccount,
+            pollReply: OAuthQuotaSnapshot,
             trace?: PerfTrace,
             route = 'api_fallback',
             mainAccessToken?: string,
@@ -7250,8 +7244,10 @@ const anthropicAuthPlugin = async (
               account.id,
               mainAccessToken,
               mainQuotaIdentity,
+              pollReply,
               init?.signal ?? undefined,
             )
+            if (!apiCredential) return undefined
             account = { ...account, ...apiCredential }
             configureApiRouteHeaders(requestHeaders, account)
             const request = trace && cacheRequestByTrace.get(trace)
@@ -7267,6 +7263,7 @@ const anthropicAuthPlugin = async (
                 bodyText: body,
               }).bodyText
             }
+            if (!quotaPollProvesGeneralExhaustion(pollReply)) return undefined
             const rewritten = rewriteUrl(input, { baseURL: account.baseURL })
             const sendStart = nowMs()
             // Keep the sent API key only to redact provider errors. Clear that
@@ -9105,7 +9102,7 @@ const anthropicAuthPlugin = async (
             )
           }
 
-          async function refreshMainQuotaConfirmsExhausted(
+          async function pollMainForPaidFallback(
             accessToken?: string,
             mainQuotaIdentity?: MainQuotaIdentityBinding,
           ) {
@@ -9113,19 +9110,27 @@ const anthropicAuthPlugin = async (
             // no access token is supplied, only a poll bound to the known primary
             // can permit a paid fallback.
             if (!accessToken && !mainQuotaIdentity?.providerAccountUuid)
-              return false
+              return undefined
             try {
+              let pollReply: OAuthQuotaSnapshot | undefined
+              const providerAccountUuid = mainQuotaIdentity?.providerAccountUuid
               await quotaManager.refreshMain(
                 mainQuotaIdentity?.quotaKey ?? mainQuotaAccountId,
                 accessToken ?? '',
                 mainQuotaIdentity?.generation,
+                undefined,
+                (reply) => {
+                  if (
+                    (!providerAccountUuid ||
+                      reply.accountIdentity === providerAccountUuid) &&
+                    quotaPollProvesGeneralExhaustion(reply)
+                  )
+                    pollReply = reply
+                },
               )
-              return mainQuotaEntryIsFreshExhausted(
-                accessToken,
-                mainQuotaIdentity,
-              )
+              return pollReply
             } catch {
-              return false
+              return undefined
             }
           }
 
@@ -9720,6 +9725,7 @@ const anthropicAuthPlugin = async (
               returnLastOnExhausted?: boolean
               mainAccessToken?: string
               mainQuotaIdentity?: MainQuotaIdentityBinding
+              paidPollReply?: OAuthQuotaSnapshot
               onSuccess?: (account: { id: string; access?: string }) => void
               laneStartRequest?: boolean
             },
@@ -9730,6 +9736,8 @@ const anthropicAuthPlugin = async (
             const { trace, refusal, shared, attemptedPaid, refusedOAuth } =
               routing
             let attempted = false
+            let paidPollReply = options?.paidPollReply
+            let checkedPaidQuota = paidPollReply !== undefined
 
             const ordered = [...accounts]
             for (let index = 0; index < ordered.length; index++) {
@@ -9767,16 +9775,27 @@ const anthropicAuthPlugin = async (
               if (isApiKeyAccount(account)) {
                 if (shared && !shared.allowPaidFallback()) continue
                 if (attemptedPaid.has(account.id)) continue
+                if (!checkedPaidQuota) {
+                  checkedPaidQuota = true
+                  paidPollReply = await pollMainForPaidFallback(
+                    options?.mainAccessToken,
+                    options?.mainQuotaIdentity,
+                  )
+                }
+                if (!paidPollReply) continue
                 attemptedPaid.add(account.id)
-                response = await sendWithApiAccount(
+                const paidResponse = await sendWithApiAccount(
                   input,
                   init,
                   account,
+                  paidPollReply,
                   trace,
                   `api_fallback_${index}`,
                   options?.mainAccessToken,
                   options?.mainQuotaIdentity,
                 )
+                if (!paidResponse) continue
+                response = paidResponse
               } else if (
                 isScopedCustodyActive(storage) &&
                 account.claustrumScopedCredentialId
@@ -9961,6 +9980,7 @@ const anthropicAuthPlugin = async (
             }
             if (!hasPotentialFallbackRoute) return currentResponse
             let includeApiRoutes = false
+            let paidPollReply: OAuthQuotaSnapshot | undefined
             if (
               hasPotentialPaidRoute &&
               (!shared || shared.allowPaidFallback())
@@ -9972,10 +9992,11 @@ const anthropicAuthPlugin = async (
                 !includeApiRoutes &&
                 mainQuotaExhaustedByResponse
               ) {
-                includeApiRoutes = await refreshMainQuotaConfirmsExhausted(
+                paidPollReply = await pollMainForPaidFallback(
                   mainAccessToken,
                   mainQuotaIdentity,
                 )
+                includeApiRoutes = paidPollReply !== undefined
                 if (includeApiRoutes) preselectedAccounts = undefined
               }
             }
@@ -10027,6 +10048,7 @@ const anthropicAuthPlugin = async (
                   onSuccess: onFallbackSuccess,
                   mainAccessToken,
                   mainQuotaIdentity,
+                  paidPollReply,
                   laneStartRequest,
                 },
               )) ?? currentResponse

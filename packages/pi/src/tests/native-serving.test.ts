@@ -32,6 +32,7 @@ import {
 import { createPiNativeCommands } from '../native-commands.ts'
 import {
   __executePiWithFallbackForTest,
+  __getPiRoutingServicesForTest,
   streamCortexKitAnthropic,
 } from '../stream.ts'
 import {
@@ -760,7 +761,10 @@ test.each([
             if (url.includes('/api/oauth/usage'))
               return new Response(
                 JSON.stringify({
-                  five_hour: { utilization: scenario.utilization },
+                  five_hour: {
+                    utilization: scenario.utilization,
+                    resets_at: new Date(Date.now() + 3600_000).toISOString(),
+                  },
                   seven_day: { utilization: scenario.utilization },
                   limits: [
                     {
@@ -797,6 +801,139 @@ test.each([
         )
       })(),
     ),
+)
+
+test.each([
+  'backoff with cached zero',
+  'omitted window after reset',
+  'zero with expired reset',
+  'another caller’s poll',
+  'zero with future reset',
+] as const)('native Pi paid poll proof: %s', (scenario) =>
+  trackPiTestBody(
+    (async () => {
+      const snapshot = await getPiNativeRuntime(storagePath).view()
+      const mainId = snapshot.accounts.find(
+        (account) => account.id === 'main',
+      )?.accountIdentity
+      if (!mainId) throw new Error('Missing fixture primary identity')
+      const { quotaManager } = __getPiRoutingServicesForTest(
+        storagePath,
+        snapshot,
+      )
+      const lifetime = new TestLifetime()
+      const pollEntered = lifetime.gate()
+      const releasePoll = lifetime.gate()
+      const futureReset = new Date(Date.now() + 3600_000).toISOString()
+      const pastReset = new Date(Date.now() - 60_000).toISOString()
+      const sends: string[] = []
+      const polls: string[] = []
+      let reading = 'seed'
+      let unrelatedPoll: Promise<unknown> | undefined
+      globalThis.fetch = Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const url = String(input)
+          if (url.includes('/api/oauth/usage')) {
+            polls.push(reading)
+            if (reading === 'backoff')
+              return new Response('usage refused', { status: 429 })
+            if (reading === 'unrelated') {
+              pollEntered.open()
+              await releasePoll.wait
+              reading = 'decision'
+              return Response.json({
+                five_hour: { utilization: 100, resets_at: futureReset },
+              })
+            }
+            if (scenario === 'omitted window after reset')
+              return Response.json({
+                five_hour: { utilization: 20, resets_at: futureReset },
+                ...(reading === 'seed' && {
+                  seven_day: { utilization: 100, resets_at: pastReset },
+                }),
+              })
+            return Response.json({
+              five_hour: {
+                utilization: scenario === 'another caller’s poll' ? 20 : 100,
+                resets_at:
+                  scenario === 'zero with expired reset'
+                    ? pastReset
+                    : futureReset,
+              },
+              seven_day: { utilization: 20, resets_at: futureReset },
+            })
+          }
+          if (!url.includes('/v1/messages'))
+            return new Response('{}', { status: 503 })
+          sends.push(new Headers(init?.headers).get('authorization') ?? '')
+          if (url.startsWith('https://paid.invalid')) return success()
+          if (scenario === 'another caller’s poll') {
+            reading = 'unrelated'
+            unrelatedPoll = quotaManager.refreshMain(
+              mainId,
+              '',
+              undefined,
+              'admission',
+            )
+            lifetime.trackDetached(unrelatedPoll)
+            await pollEntered.wait
+          }
+          return new Response('primary refused', { status: 429 })
+        },
+        { preconnect: originalFetch.preconnect },
+      )
+      if (
+        scenario === 'backoff with cached zero' ||
+        scenario === 'omitted window after reset'
+      ) {
+        await quotaManager.refreshMain(mainId, '')
+        const key =
+          scenario === 'omitted window after reset' ? 'seven_day' : 'five_hour'
+        expect(quotaManager.getMain(mainId)?.quota[key]?.remainingPercent).toBe(
+          0,
+        )
+      }
+      if (scenario === 'backoff with cached zero') {
+        reading = 'backoff'
+        await expect(
+          quotaManager.refreshMain(mainId, ''),
+        ).rejects.toMatchObject({ status: 429 })
+        expect(quotaManager.isBackedOff()).toBe(true)
+      }
+      reading = 'decision'
+      const refresh = quotaManager.refreshMain.bind(quotaManager)
+      const spy = spyOn(quotaManager, 'refreshMain').mockImplementation(
+        (...args) => {
+          const pending = refresh(...args)
+          if (unrelatedPoll) releasePoll.open()
+          return pending
+        },
+      )
+      try {
+        const result = await streamCortexKitAnthropic(model, context, {
+          apiKey: 'synthetic-host-access',
+        }).result()
+        expect(polls).toEqual(
+          scenario === 'backoff with cached zero'
+            ? ['seed', 'backoff']
+            : scenario === 'omitted window after reset'
+              ? ['seed', 'decision', 'decision']
+              : scenario === 'another caller’s poll'
+                ? ['unrelated', 'decision']
+                : ['decision', 'decision'],
+        )
+        const paid = scenario === 'zero with future reset'
+        expect(sends).toEqual([
+          'Bearer sk-ant-oat01-synthetic-native-main-access',
+          ...(paid ? ['Bearer synthetic-native-paid-key'] : []),
+        ])
+        expect(result.stopReason).toBe(paid ? 'stop' : 'error')
+      } finally {
+        spy.mockRestore()
+        await lifetime.finish()
+      }
+    })(),
+  ),
 )
 
 async function orderedProviderFixture(input: {
@@ -885,7 +1022,10 @@ async function orderedProviderFixture(input: {
           sends.includes(auth)
         )
           return Response.json({
-            five_hour: { utilization: 100 },
+            five_hour: {
+              utilization: 100,
+              resets_at: new Date(now + 3600_000).toISOString(),
+            },
             seven_day: { utilization: 0 },
           })
         return new Response('{}', { status: 503 })

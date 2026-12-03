@@ -521,6 +521,16 @@ async function paidFixture(
   return { directory, quotaPauses }
 }
 
+function exhaustedPaidQuota() {
+  return Response.json({
+    five_hour: {
+      utilization: 100,
+      resets_at: new Date(Date.now() + 3600_000).toISOString(),
+    },
+    seven_day: { utilization: 100 },
+  })
+}
+
 for (const customEndpoint of [false, true]) {
   test(`Pi paid route keeps its ${customEndpoint ? 'custom URL and uses the family alias' : 'stored default URL and uses the default alias'}`, async () => {
     await paidFixture(
@@ -537,11 +547,7 @@ for (const customEndpoint of [false, true]) {
 
     const requests: Array<{ url: string; model: string }> = []
     useFetch(async (url, init) => {
-      if (url.includes('/api/oauth/usage'))
-        return Response.json({
-          five_hour: { utilization: 100 },
-          seven_day: { utilization: 100 },
-        })
+      if (url.includes('/api/oauth/usage')) return exhaustedPaidQuota()
       if (!url.includes('/messages')) return new Response('{}', { status: 503 })
       const body = JSON.parse(String(init?.body)) as { model: string }
       requests.push({ url, model: body.model })
@@ -572,11 +578,7 @@ test('Pi skips the lane start when general exhaustion selects a paid route', asy
   await paidFixture()
   const requests: Array<string | null> = []
   useFetch(async (url, init) => {
-    if (url.includes('/api/oauth/usage'))
-      return Response.json({
-        five_hour: { utilization: 100 },
-        seven_day: { utilization: 100 },
-      })
+    if (url.includes('/api/oauth/usage')) return exhaustedPaidQuota()
     if (!url.includes('/messages')) return new Response('{}', { status: 503 })
     const authorization = authorizationOf(init)
     requests.push(authorization)
@@ -673,11 +675,7 @@ test('Pi usage-limit echo still reaches the paid route, whose error omits the pa
   const { quotaPauses } = await paidFixture()
   const modelRequests: string[] = []
   useFetch(async (url, init) => {
-    if (url.includes('/api/oauth/usage'))
-      return Response.json({
-        five_hour: { utilization: 100 },
-        seven_day: { utilization: 100 },
-      })
+    if (url.includes('/api/oauth/usage')) return exhaustedPaidQuota()
     if (!url.includes('/v1/messages'))
       return new Response('{}', { status: 503 })
     modelRequests.push(authorizationOf(init))
@@ -785,7 +783,10 @@ async function routingFixture(backup: boolean) {
 
 const usageReading = (general: number, fable: number) =>
   Response.json({
-    five_hour: { utilization: general },
+    five_hour: {
+      utilization: general,
+      resets_at: new Date(Date.now() + 3600_000).toISOString(),
+    },
     seven_day: { utilization: general },
     limits: [
       {
@@ -1625,11 +1626,7 @@ test('Pi never sends a hand-padded stored paid key', async () => {
   const paidRequests: string[] = []
   const models: string[] = []
   loopbackProvider((wire) => {
-    if (wire.path.startsWith('/api/oauth/usage'))
-      return Response.json({
-        five_hour: { utilization: 100 },
-        seven_day: { utilization: 100 },
-      })
+    if (wire.path.startsWith('/api/oauth/usage')) return exhaustedPaidQuota()
     if (!wire.path.startsWith('/v1/messages'))
       return new Response('{}', { status: 503 })
     models.push(wire.host)

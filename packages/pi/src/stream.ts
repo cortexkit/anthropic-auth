@@ -111,7 +111,7 @@ import {
   type QuotaState,
   quotaBackoffActive,
   quotaExhaustionFromHeaders,
-  quotaFieldSource,
+  quotaPollProvesGeneralExhaustion,
   quotaRefusalTiming,
   quotaSnapshotHasStandardWindows,
   quotaSnapshotModelScopeIsExhausted,
@@ -625,6 +625,7 @@ function getPiRoutingServices(
           undefined,
           dispatch,
           request.purpose,
+          request.onPollReply,
         )
       },
     })
@@ -3286,18 +3287,6 @@ async function endIfCancelled(
   signal.throwIfAborted()
 }
 
-function quotaSnapshotIsExhausted(
-  quota: Awaited<ReturnType<QuotaManager['refreshMain']>> | undefined,
-) {
-  // A deferred poll can return the cached quota. A header percentage rounded
-  // to 100% is display evidence, not permission to switch to a paid route.
-  return (['five_hour', 'seven_day'] as const).some(
-    (key) =>
-      quotaFieldSource(quota, key) !== 'headers' &&
-      (quota?.[key]?.remainingPercent ?? 1) <= 0,
-  )
-}
-
 export function primaryResponseAllowsApiFallback(preflight: Response | string) {
   return (
     preflight === 'rate_limit_error' ||
@@ -3751,13 +3740,19 @@ async function executeWithFallback(options: {
     if (!nativeReady(STICKY_ROUTING_MAIN_ACCOUNT_ID) || !mainAccountId)
       return false
     try {
-      const quota = await quotaManager.refreshMain(mainAccountId, '')
-      const entry = quotaManager.getMain(mainAccountId)
-      return Boolean(
-        entry &&
-          entry.refreshAfter > Date.now() &&
-          quotaSnapshotIsExhausted(quota),
+      let confirmed = false
+      await quotaManager.refreshMain(
+        mainAccountId,
+        '',
+        undefined,
+        undefined,
+        (reply) => {
+          confirmed =
+            reply.accountIdentity === mainAccountId &&
+            quotaPollProvesGeneralExhaustion(reply)
+        },
       )
+      return confirmed
     } catch {
       return false
     }

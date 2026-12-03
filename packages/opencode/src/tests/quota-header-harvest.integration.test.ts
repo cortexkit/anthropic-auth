@@ -1,8 +1,8 @@
-import { basename } from 'node:path'
 import { describe, expect, mock, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import * as filesystem from 'node:fs/promises'
 import { readFile } from 'node:fs/promises'
+import { basename } from 'node:path'
 import * as Core from '@cortexkit/anthropic-auth-core'
 import {
   __setLogTestSink,
@@ -204,6 +204,141 @@ describe('auth.loader', () => {
       authHeader: 'authorization-bearer' as const,
     }
 
+    for (const scenario of [
+      'backoff with cached zero',
+      'omitted window after reset',
+      'zero with expired reset',
+      'another caller’s poll',
+      'zero with future reset',
+    ] as const) {
+      test(`OC1 paid poll proof: ${scenario}`, async () => {
+        await useTempAccountFile(harvestStorage([apiFallbackForHeaderTests]))
+        const plugin = await getPlugin()
+        const { quotaManager } = getPluginTestHandles(plugin)
+        const mainId = poolMainIdentity()
+        const lifetime = bodyLifetime()
+        const entered = lifetime.gate()
+        const release = lifetime.gate()
+        const sends: Array<string | null> = []
+        const polls: string[] = []
+        const futureReset = new Date(Date.now() + 3600_000).toISOString()
+        const pastReset = new Date(Date.now() - 60_000).toISOString()
+        let reading = 'seed'
+        let unrelatedPoll: Promise<unknown> | undefined
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              const url = extractUrl(input)
+              if (url === QUOTA_URL) {
+                polls.push(reading)
+                if (reading === 'backoff')
+                  return new Response('usage refused', { status: 429 })
+                if (reading === 'unrelated') {
+                  entered.open()
+                  await release.wait
+                  reading = 'decision'
+                  return Response.json({
+                    five_hour: { utilization: 100, resets_at: futureReset },
+                  })
+                }
+                if (scenario === 'omitted window after reset')
+                  return Response.json({
+                    five_hour: { utilization: 20, resets_at: futureReset },
+                    ...(reading === 'seed' && {
+                      seven_day: { utilization: 100, resets_at: pastReset },
+                    }),
+                  })
+                return Response.json({
+                  five_hour: {
+                    utilization:
+                      scenario === 'another caller’s poll' ? 20 : 100,
+                    resets_at:
+                      scenario === 'zero with expired reset'
+                        ? pastReset
+                        : futureReset,
+                  },
+                  seven_day: { utilization: 20, resets_at: futureReset },
+                })
+              }
+              const authorization = new Headers(init?.headers).get(
+                'authorization',
+              )
+              sends.push(authorization)
+              if (authorization === 'Bearer header-key')
+                return new Response('ok')
+              if (scenario === 'another caller’s poll') {
+                reading = 'unrelated'
+                unrelatedPoll = quotaManager.refreshMain(
+                  mainId,
+                  'sk-ant-oat01-main-access',
+                  undefined,
+                  'admission',
+                )
+                lifetime.trackDetached(unrelatedPoll)
+                await entered.wait
+              }
+              return new Response('primary refused', { status: 429 })
+            },
+          ),
+        ) as unknown as typeof fetch
+        const loader = await plugin.auth.loader(
+          async () => ({ type: 'oauth' as const, ...syntheticMainHostAuth() }),
+          { models: {} },
+        )
+        if (
+          scenario === 'backoff with cached zero' ||
+          scenario === 'omitted window after reset'
+        ) {
+          await quotaManager.refreshMain(mainId, '')
+          const key =
+            scenario === 'omitted window after reset'
+              ? 'seven_day'
+              : 'five_hour'
+          expect(
+            quotaManager.getMain(mainId)?.quota[key]?.remainingPercent,
+          ).toBe(0)
+        }
+        if (scenario === 'backoff with cached zero') {
+          reading = 'backoff'
+          await expect(
+            quotaManager.refreshMain(mainId, ''),
+          ).rejects.toMatchObject({ status: 429 })
+          expect(quotaManager.isBackedOff()).toBe(true)
+        }
+        reading = 'decision'
+        const refresh = quotaManager.refreshMain.bind(quotaManager)
+        const spy = spyOn(quotaManager, 'refreshMain').mockImplementation(
+          (...args) => {
+            const pending = refresh(...args)
+            if (unrelatedPoll) release.open()
+            return pending
+          },
+        )
+        lifetime.deferCleanup(() => spy.mockRestore())
+        try {
+          const response = await loader.fetch(MESSAGES_URL, EMPTY_POST)
+          expect(polls).toEqual(
+            scenario === 'backoff with cached zero'
+              ? ['seed', 'backoff']
+              : scenario === 'omitted window after reset'
+                ? ['seed', 'decision']
+                : scenario === 'another caller’s poll'
+                  ? ['unrelated']
+                  : ['decision'],
+          )
+          const paid = scenario === 'zero with future reset'
+          expect(sends).toEqual([
+            'Bearer sk-ant-oat01-main-access',
+            ...(paid ? ['Bearer header-key'] : []),
+          ])
+          expect(response.status).toBe(paid ? 200 : 429)
+          expect(await response.text()).toBe(paid ? 'ok' : 'primary refused')
+        } finally {
+          release.open()
+        }
+      })
+    }
+
     for (const exhausted of [true, false]) {
       test(`pending seven-day poll ${exhausted ? 'confirms general exhaustion for paid fallback' : 'with quota left cannot license paid fallback'} while runtime sync is held`, async () => {
         await useTempAccountFile(
@@ -228,16 +363,22 @@ describe('auth.loader', () => {
         })
         lifetime.deferCleanup(() => factorySpy.mockRestore())
         const authorizations: Array<string | null> = []
+        let polls = 0
         globalThis.fetch = mock(
           withNativeAdmission(
             (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-              if (extractUrl(input) === QUOTA_URL)
+              if (extractUrl(input) === QUOTA_URL) {
+                polls++
                 return Promise.resolve(
                   Response.json({
                     five_hour: { utilization: 20 },
-                    seven_day: { utilization: exhausted ? 100 : 20 },
+                    seven_day: {
+                      utilization: exhausted ? 100 : 20,
+                      resets_at: new Date(Date.now() + 3600_000).toISOString(),
+                    },
                   }),
                 )
+              }
               authorizations.push(
                 new Headers(init?.headers).get('authorization'),
               )
@@ -284,6 +425,7 @@ describe('auth.loader', () => {
         expect(authorizations).toEqual([
           exhausted ? 'Bearer header-key' : 'Bearer sk-ant-oat01-main-access',
         ])
+        expect(polls).toBe(exhausted ? 2 : 1)
         // Polls replace the per-account entry also used by response headers.
         // Its exhaustion flag must mean no five-hour or seven-day quota remains;
         // rounding a display to 100% is not permission to spend on an API key.
@@ -303,9 +445,19 @@ describe('auth.loader', () => {
       )
       const pause = pauseHeaderPublication()
       const authorizations: Array<string | null> = []
+      let polls = 0
       globalThis.fetch = mock(
         withNativeAdmission(
           (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            if (extractUrl(input) === QUOTA_URL) {
+              polls++
+              return Response.json({
+                five_hour: {
+                  utilization: 100,
+                  resets_at: new Date(Date.now() + 3600_000).toISOString(),
+                },
+              })
+            }
             if (extractUrl(input).includes('/claude_cli/bootstrap'))
               return Promise.resolve(
                 Response.json({
@@ -352,7 +504,11 @@ describe('auth.loader', () => {
           'Bearer sk-ant-oat01-main-access',
           'Bearer header-key',
         ])
-        expect((await readAccountStorage())?.quota?.mainQuota).toBeUndefined()
+        expect(polls).toBe(1)
+        expect(
+          getPluginTestHandles(plugin).quotaManager.getMain(poolMainIdentity())
+            ?.quota.source,
+        ).toBe('poll')
       } finally {
         pause.release.open()
         await Promise.allSettled(pause.operations)
@@ -680,60 +836,73 @@ describe('auth.loader', () => {
       expect(state.main.quota.accountIdentity).toBe(poolMainIdentity())
     })
 
-    test('fresh header exhaustion licenses API-key fallback on the next request', async () => {
-      await useTempAccountFile(
-        createFallbackStorage({
-          routing: { mode: 'fallback-first' },
-          accounts: [
-            {
-              id: 'kie-opus',
-              type: 'api',
-              apiKey: 'kie-key',
-              baseURL: 'https://api.kie.ai/claude',
-              authHeader: 'authorization-bearer',
-            },
-          ],
-          quota: { enabled: false },
-        }),
-      )
-      const authorizations: Array<string | null> = []
-      globalThis.fetch = mock(
-        withNativeAdmission(
-          (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-            if (extractUrl(input).includes('/claude_cli/bootstrap'))
+    for (const exhausted of [true, false]) {
+      test(`fresh header exhaustion needs poll proof for API-key fallback (confirmed: ${exhausted})`, async () => {
+        await useTempAccountFile(
+          createFallbackStorage({
+            routing: { mode: 'fallback-first' },
+            accounts: [
+              {
+                id: 'kie-opus',
+                type: 'api',
+                apiKey: 'kie-key',
+                baseURL: 'https://api.kie.ai/claude',
+                authHeader: 'authorization-bearer',
+              },
+            ],
+            quota: { enabled: false },
+          }),
+        )
+        const authorizations: Array<string | null> = []
+        let polls = 0
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              if (extractUrl(input) === QUOTA_URL) {
+                polls++
+                return Response.json({
+                  five_hour: {
+                    utilization: exhausted ? 100 : 20,
+                    resets_at: new Date(Date.now() + 3600_000).toISOString(),
+                  },
+                })
+              }
+              if (extractUrl(input).includes('/claude_cli/bootstrap'))
+                return Promise.resolve(
+                  Response.json({
+                    oauth_account: { account_uuid: poolMainIdentity() },
+                  }),
+                )
+              const authorization = new Headers(init?.headers).get(
+                'authorization',
+              )
+              authorizations.push(authorization)
               return Promise.resolve(
-                Response.json({
-                  oauth_account: { account_uuid: poolMainIdentity() },
+                new Response('ok', {
+                  headers:
+                    authorization === 'Bearer sk-ant-oat01-main-access'
+                      ? {
+                          ...quotaHeaders,
+                          'anthropic-ratelimit-unified-5h-utilization': '1',
+                        }
+                      : undefined,
                 }),
               )
-            const authorization = new Headers(init?.headers).get(
-              'authorization',
-            )
-            authorizations.push(authorization)
-            return Promise.resolve(
-              new Response('ok', {
-                headers:
-                  authorization === 'Bearer sk-ant-oat01-main-access'
-                    ? {
-                        ...quotaHeaders,
-                        'anthropic-ratelimit-unified-5h-utilization': '1',
-                      }
-                    : undefined,
-              }),
-            )
-          },
-        ),
-      ) as unknown as typeof fetch
-      const result = await loadFetch()
+            },
+          ),
+        ) as unknown as typeof fetch
+        const result = await loadFetch()
 
-      await result.fetch(MESSAGES_URL, EMPTY_POST)
-      await result.fetch(MESSAGES_URL, EMPTY_POST)
+        await result.fetch(MESSAGES_URL, EMPTY_POST)
+        await result.fetch(MESSAGES_URL, EMPTY_POST)
 
-      expect(authorizations).toEqual([
-        'Bearer sk-ant-oat01-main-access',
-        'Bearer kie-key',
-      ])
-    })
+        expect(authorizations).toEqual([
+          'Bearer sk-ant-oat01-main-access',
+          exhausted ? 'Bearer kie-key' : 'Bearer sk-ant-oat01-main-access',
+        ])
+        expect(polls).toBe(1)
+      })
+    }
 
     test('stale header exhaustion does not license API-key fallback', async () => {
       const checkedAt = Date.now() - 60 * 60 * 1000

@@ -376,6 +376,9 @@ describe('OC1 shared routing relay', () => {
                   : {
                       five_hour: {
                         utilization: paidBackup ? 100 : 0,
+                        ...(paidBackup && {
+                          resets_at: new Date(now + 3600_000).toISOString(),
+                        }),
                       },
                       seven_day: { utilization: 0 },
                     },

@@ -24,12 +24,14 @@ import {
   isQuotaPolicyAuthError,
   mergeMainQuotaErrorClearedAt,
   quotaBackoffActive,
+  quotaFieldSource,
   quotaSnapshotCheckedAt,
   quotaWindowHasReset,
 } from './accounts.ts'
 import { logger } from './logger.ts'
 import { nativeAccountCanServe } from './native-account-view.ts'
 import { headerOnlyQuota, joinQuota } from './quota-join.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 
 export { tokenFingerprint } from './token-fingerprint.ts'
 
@@ -76,6 +78,25 @@ export type QuotaRefreshResult = {
  */
 export type QuotaReadingPurpose = 'background' | 'admission'
 
+type QuotaPollReply = (quota: OAuthQuotaSnapshot) => void
+
+/** Use the raw reply: merging with older quota can retain an omitted zero. */
+export function quotaPollProvesGeneralExhaustion(
+  quota: OAuthQuotaSnapshot,
+  now = Date.now(),
+): boolean {
+  return (['five_hour', 'seven_day'] as const).some((key) => {
+    const window = quota[key]
+    return (
+      quotaFieldSource(quota, key) === 'poll' &&
+      window !== undefined &&
+      window.remainingPercent <= 0 &&
+      typeof window.resetsAt === 'string' &&
+      parseQuotaResetTime(window.resetsAt) > now
+    )
+  })
+}
+
 /** Insula is still fetching or its upstream failed; preserve quota without recording a poll. */
 export class QuotaRefreshDeferred extends Error {}
 
@@ -102,6 +123,7 @@ export type QuotaManagerOptions = {
       accountId: string | undefined
       accessToken: string
       purpose?: QuotaReadingPurpose
+      onPollReply?: QuotaPollReply
     },
     dispatch: QuotaRequestDispatch,
   ) => Promise<OAuthQuotaSnapshot>
@@ -407,6 +429,7 @@ export class QuotaManager {
     accessToken?: string,
     expectedIdentityGeneration?: number,
     purpose?: QuotaReadingPurpose,
+    onPollReply?: QuotaPollReply,
   ): Promise<OAuthQuotaSnapshot> {
     const mainAccountId = mainAccountIdOrAccessToken
     const credential = accessToken ?? mainAccountIdOrAccessToken
@@ -418,6 +441,7 @@ export class QuotaManager {
         credential,
         expectedIdentityGeneration,
         purpose,
+        onPollReply,
       )
     ).quota
   }
@@ -427,6 +451,8 @@ export class QuotaManager {
     accessToken?: string,
     expectedIdentityGeneration?: number,
     purpose?: QuotaReadingPurpose,
+    // Not called when this caller joins another refresh or receives cache.
+    onPollReply?: QuotaPollReply,
   ): Promise<QuotaRefreshResult> {
     const effectiveAccountId = mainAccountIdOrAccessToken
     const credential = accessToken ?? mainAccountIdOrAccessToken
@@ -470,6 +496,7 @@ export class QuotaManager {
       generation,
       inflightToken,
       purpose,
+      onPollReply,
     )
     return this.inflightMain
   }
@@ -1017,6 +1044,7 @@ export class QuotaManager {
     generation: number,
     inflightToken: number,
     purpose?: QuotaReadingPurpose,
+    onPollReply?: QuotaPollReply,
   ): Promise<QuotaRefreshResult> {
     return this._enqueueApiFetch(async () => {
       try {
@@ -1071,6 +1099,7 @@ export class QuotaManager {
                 throw new Error('Main quota identity changed before dispatch')
             },
           )
+          let rawReply: OAuthQuotaSnapshot | undefined
           const quota = this.fetchQuotaSnapshot
             ? await this.fetchQuotaSnapshot(
                 {
@@ -1078,6 +1107,11 @@ export class QuotaManager {
                   accountId: mainAccountId,
                   accessToken,
                   ...(purpose && { purpose }),
+                  ...(onPollReply && {
+                    onPollReply: (reply) => {
+                      rawReply = reply
+                    },
+                  }),
                 },
                 dispatch,
               )
@@ -1086,6 +1120,7 @@ export class QuotaManager {
                 fetchImpl: this._quotaFetch(dispatch),
                 now: this.now,
               })
+          if (!this.fetchQuotaSnapshot) rawReply = quota
           try {
             await fileLock.assertOwned()
           } catch {
@@ -1157,6 +1192,10 @@ export class QuotaManager {
             this.mainQuotaErrorGeneration,
             this.mainQuotaErrorClearedAt,
           )
+          // A native fetch can answer from cache or merge its reply with past
+          // readings. Paid fallback needs the reply from a GET we dispatched.
+          if (dispatched && rawReply && this.mainGeneration === generation)
+            onPollReply?.(rawReply)
           return { quota: completedQuota, fetched: true }
         } catch (error) {
           if (error instanceof QuotaRefreshDeferred) {

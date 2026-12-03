@@ -58,7 +58,12 @@ import {
   installOpencode1TestHooks,
   lifetimeSignal,
 } from './support/opencode1-test-context.ts'
-import { extractUrl, MESSAGES_URL } from './test-fetch'
+import {
+  exhaustedQuotaReply,
+  extractUrl,
+  MESSAGES_URL,
+  QUOTA_URL,
+} from './test-fetch'
 
 const testContext = createOpencode1TestContext()
 installOpencode1TestHooks(testContext)
@@ -1940,6 +1945,7 @@ describe('cache diagnostics', () => {
       globalThis.fetch = mock(
         withNativeAdmission(
           (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            if (extractUrl(input) === QUOTA_URL) return exhaustedQuotaReply()
             expect(extractUrl(input)).toBe(
               'https://api.kie.ai/claude/v1/messages?beta=true',
             )
