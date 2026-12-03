@@ -446,13 +446,6 @@ const MAX_PI_REMOVED_LOGIN_SESSIONS = 4_096
 // Each session keeps the removals of one user turn: the newest turn that has
 // removed a login. A turn is named by its last user message's timestamp.
 const piRemovedLogins = new Map<string, { turn: number; logins: Set<string> }>()
-// Requests whose context has no timestamped user message belong to no turn.
-// Each session's such requests form one chain of their own, with removals
-// kept apart from every turn's.
-const piUnturnedRemovedLogins = new Map<string, Set<string>>()
-// The newest user turn each session has started, named like a turn above. A
-// request from a turn newer than this one starts a new user turn.
-const piLatestTurns = new Map<string, number>()
 
 const piQuotaRetryKey = (storagePath: string, sessionId: string) =>
   JSON.stringify([storagePath, sessionId])
@@ -465,8 +458,7 @@ const piQuotaTurnId = (context: Context, sessionId: string) =>
 
 /**
  * The user turn whose removals a request shares: its last user message's
- * timestamp, or undefined when it has none and so belongs to its session's
- * chain of requests without a turn.
+ * timestamp, or undefined when its removals belong only to this request.
  */
 function piRemovalTurn(context: Context) {
   const timestamp: unknown = context.messages.findLast(
@@ -477,12 +469,26 @@ function piRemovalTurn(context: Context) {
     : undefined
 }
 
-const piRoutingLoginKey = (
-  account: Pick<NativeAccountView, 'accountIdentity' | 'credentialId'>,
-) => JSON.stringify([account.accountIdentity, account.credentialId ?? 'local'])
+type PiRoutingLogin = Pick<
+  NativeAccountView,
+  'accountIdentity' | 'credentialId'
+>
 
-function piRemovedLoginKeys(key: string, turn: number | undefined) {
-  if (turn === undefined) return piUnturnedRemovedLogins.get(key)
+const piRoutingLoginKey = (account: PiRoutingLogin) =>
+  JSON.stringify([account.accountIdentity, account.credentialId ?? 'local'])
+
+const piAttemptLogin = (attempt: PiNativeAttempt): PiRoutingLogin => ({
+  accountIdentity: attempt.accountIdentity,
+  credentialId:
+    attempt.source === 'vault' ? attempt.receipt.credentialId : undefined,
+})
+
+function piRemovedLoginKeys(
+  key: string,
+  turn: number | undefined,
+  requestRemovedLogins?: Set<string>,
+) {
+  if (turn === undefined) return requestRemovedLogins
   const entry = piRemovedLogins.get(key)
   return entry?.turn === turn ? entry.logins : undefined
 }
@@ -491,8 +497,9 @@ function piRoutingChoiceWasRemoved(
   choice: RoutingChoice,
   key: string,
   turn: number | undefined,
+  requestRemovedLogins?: Set<string>,
 ) {
-  return piRemovedLoginKeys(key, turn)?.has(
+  return piRemovedLoginKeys(key, turn, requestRemovedLogins)?.has(
     piRoutingLoginKey({
       accountIdentity: choice.account_id,
       credentialId: choice.credential_id,
@@ -517,22 +524,10 @@ function setBoundedPiRemovals<V>(map: Map<string, V>, key: string, value: V) {
 // older turn's late write or clear must not discard a newer turn's removals.
 // Turns are ordered by their user messages' timestamps. A request without a
 // turn never clears or writes a turn's removals, and never sees them.
-// The removals of requests without a turn end when a new user turn starts, so
-// one such request that removed a login and never succeeded does not keep that
-// login off every later such request in the session.
 
-/**
- * At the start of a turn's request: drop the session's turn removals if they
- * belong to an older turn, and, when this request starts a new user turn, the
- * removals of the session's requests without a turn.
- */
+/** At the start of a turn's request, drop removals from an older turn. */
 function clearPiRemovedLoginsBefore(key: string, turn: number | undefined) {
   if (turn === undefined) return
-  const latest = piLatestTurns.get(key)
-  if (latest === undefined || latest < turn) {
-    setBoundedPiRemovals(piLatestTurns, key, turn)
-    piUnturnedRemovedLogins.delete(key)
-  }
   const entry = piRemovedLogins.get(key)
   if (entry && entry.turn < turn) piRemovedLogins.delete(key)
 }
@@ -540,17 +535,13 @@ function clearPiRemovedLoginsBefore(key: string, turn: number | undefined) {
 function removePiRoutingLogin(
   key: string,
   turn: number | undefined,
-  account: NativeAccountView | undefined,
+  account: PiRoutingLogin | undefined,
+  requestRemovedLogins?: Set<string>,
 ) {
   if (!account?.accountIdentity) return
   const login = piRoutingLoginKey(account)
   if (turn === undefined) {
-    let logins = piUnturnedRemovedLogins.get(key)
-    if (!logins) {
-      logins = new Set()
-      setBoundedPiRemovals(piUnturnedRemovedLogins, key, logins)
-    }
-    logins.add(login)
+    requestRemovedLogins?.add(login)
     return
   }
   let entry = piRemovedLogins.get(key)
@@ -564,8 +555,8 @@ function removePiRoutingLogin(
 
 /** A request served: its chain needs its removals no longer. */
 function clearPiRemovedLogins(key: string, turn: number | undefined) {
-  if (turn === undefined) piUnturnedRemovedLogins.delete(key)
-  else if (piRemovedLogins.get(key)?.turn === turn) piRemovedLogins.delete(key)
+  if (turn !== undefined && piRemovedLogins.get(key)?.turn === turn)
+    piRemovedLogins.delete(key)
 }
 
 export function clearPiStickyQuotaRetries(
@@ -748,8 +739,6 @@ export async function clearPiStickyRoutingSession(
   sessionCacheActivity.forget(sessionId)
   clearPiStickyQuotaRetries(storagePath, sessionId)
   piRemovedLogins.delete(piQuotaRetryKey(storagePath, sessionId))
-  piUnturnedRemovedLogins.delete(piQuotaRetryKey(storagePath, sessionId))
-  piLatestTurns.delete(piQuotaRetryKey(storagePath, sessionId))
   await (await getPiStickyRouter(storagePath)).clear(sessionId)
 }
 
@@ -1409,6 +1398,8 @@ async function sendAnthropicRequestAttempt(
     routingHoldAdmission?: { used: boolean }
     routingRelay?: ReturnType<typeof createRoutingRelay>
     onStoredRoutingScope?: (scope: OAuthQuotaSnapshot['scoped']) => void
+    onResponseLogin?: (login: PiRoutingLogin) => void
+    requestRemovedLogins?: Set<string>
     expectedAccountIdentity?: string
     route?: string
     effortTransitions?: readonly PiEffortTransition[]
@@ -1450,18 +1441,16 @@ async function sendAnthropicRequestAttempt(
   const retryKey =
     realSession && piQuotaRetryKey(options.storagePath, realSession)
   const removalTurn = piRemovalTurn(options.context)
-  const removedLogin = (
-    account: Pick<NativeAccountView, 'accountIdentity' | 'credentialId'>,
-  ) =>
+  const removedLogin = (account: PiRoutingLogin) =>
     retryKey &&
     piHasRoutingAccessor() &&
-    piRemovedLoginKeys(retryKey, removalTurn)?.has(piRoutingLoginKey(account))
+    piRemovedLoginKeys(
+      retryKey,
+      removalTurn,
+      options.requestRemovedLogins,
+    )?.has(piRoutingLoginKey(account))
   const attemptWasRemoved = (attempt: PiNativeAttempt) =>
-    removedLogin({
-      accountIdentity: attempt.accountIdentity,
-      credentialId:
-        attempt.source === 'vault' ? attempt.receipt.credentialId : undefined,
-    })
+    removedLogin(piAttemptLogin(attempt))
   const checkRemovedLogin = (attempt: PiNativeAttempt) => {
     if (attemptWasRemoved(attempt))
       throw new Error('The selected OAuth login was removed for this turn.')
@@ -1675,6 +1664,9 @@ async function sendAnthropicRequestAttempt(
     sentModel = physicalModel,
     upstreamConfirmed = true,
   ) => {
+    // The logical route can be rebound after placement. Attribute the result
+    // to the credential that actually got an upstream response.
+    if (upstreamConfirmed) options.onResponseLogin?.(piAttemptLogin(attempt))
     if (upstreamConfirmed)
       native.observeConfirmedResponse(
         attempt,
@@ -3438,7 +3430,10 @@ type PiRoutingState = {
   relay: ReturnType<typeof createRoutingRelay>
   advice?: Promise<RoutingChoice | undefined>
   askedInStream?: boolean
-  recordHeldFailure?: (response: Response) => Promise<void>
+  recordHeldFailure?: (
+    response: Response,
+    login?: PiRoutingLogin,
+  ) => Promise<void>
 }
 
 async function executeWithFallback(options: {
@@ -3456,6 +3451,7 @@ async function executeWithFallback(options: {
   onCapacityWait?: (reason?: 'selection') => () => void
   routingRelay?: ReturnType<typeof createRoutingRelay>
   routingState?: PiRoutingState
+  requestRemovedLogins?: Set<string>
 }): Promise<Response> {
   const routingState: PiRoutingState = options.routingState ?? {
     relay: createRoutingRelay(),
@@ -3480,9 +3476,17 @@ async function executeWithFallback(options: {
   // counter keys by turnId instead.
   const removalTurn = piRemovalTurn(options.context)
   const sharedRouting = !!routingSessionId && piHasRoutingAccessor()
-  const wasRemoved = (account: NativeAccountView) =>
-    sharedRouting &&
-    piRemovedLoginKeys(retryKey, removalTurn)?.has(piRoutingLoginKey(account))
+  const removedLogins = () =>
+    piRemovedLoginKeys(retryKey, removalTurn, options.requestRemovedLogins)
+  const wasRemoved = (account: PiRoutingLogin) =>
+    sharedRouting && removedLogins()?.has(piRoutingLoginKey(account))
+  const removeLogin = (account: PiRoutingLogin | undefined) =>
+    removePiRoutingLogin(
+      retryKey,
+      removalTurn,
+      account,
+      options.requestRemovedLogins,
+    )
   const vaultRefusalSnapshot = async () => {
     const current = await native.view(
       options.streamOptions?.signal,
@@ -3677,9 +3681,11 @@ async function executeWithFallback(options: {
           return []
         }
         if (
-          quotaWindowHasReset(
+          (quotaWindowHasReset(
             getScopedQuotaWindowForModel(route.quota, modelId),
-          ) &&
+          ) ||
+            (!quotaSnapshotHasStandardWindows(route.quota) &&
+              quotaObservationIsFresh(route.quota, modelId))) &&
           !quotaSnapshotPassesModelScope(route.quota, modelId, storage)
         )
           return []
@@ -3700,6 +3706,10 @@ async function executeWithFallback(options: {
     const usableIds = new Set(usableFallbacks.map((account) => account.id))
     const candidates: StickyRouteCandidate[] = availableRoutes.flatMap(
       (route) => {
+        // A poll can omit the standard windows and still prove that this
+        // particular model is exhausted.
+        if (!quotaSnapshotPassesModelScope(route.quota, modelId, storage))
+          return []
         const quota = quotaSnapshotHasStandardWindows(route.quota)
           ? route.quota
           : undefined
@@ -3720,11 +3730,6 @@ async function executeWithFallback(options: {
           passesKillswitch &&
           (quotaState.kind === 'unknown' ||
             (quotaSnapshotPassesPolicy(quotaState.quota, storage) &&
-              quotaSnapshotPassesModelScope(
-                quotaState.quota,
-                modelId,
-                storage,
-              ) &&
               (route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID ||
                 usableIds.has(route.id))))
         return passes
@@ -4060,7 +4065,7 @@ async function executeWithFallback(options: {
         : routingCandidates(snapshot.accounts)
       if (
         sharedRouting &&
-        piRemovedLoginKeys(retryKey, removalTurn) &&
+        removedLogins()?.size &&
         !candidates.some((account) => account.accountIdentity)
       ) {
         routingRelay.override(routingSessionId, 'no routing offers remain')
@@ -4109,7 +4114,12 @@ async function executeWithFallback(options: {
   const removedAdvice =
     sharedRouting &&
     cachedAdvice &&
-    piRoutingChoiceWasRemoved(cachedAdvice, retryKey, removalTurn)
+    piRoutingChoiceWasRemoved(
+      cachedAdvice,
+      retryKey,
+      removalTurn,
+      options.requestRemovedLogins,
+    )
   if (removedAdvice) {
     routingRelay.override(routingSessionId ?? '', 'login was removed this turn')
     routingState.advice = Promise.resolve(undefined)
@@ -4131,9 +4141,18 @@ async function executeWithFallback(options: {
     ? await buildStickyRoutes(options.model.id)
     : undefined
   if (
+    advice &&
     advisedAccountId &&
     stickyRoutes &&
-    !stickyRoutes.allRoutes.some((route) => route.id === advisedAccountId)
+    !stickyRoutes.allRoutes.some((route) => {
+      const current = accountView(route.id)
+      return (
+        route.id === advisedAccountId &&
+        current &&
+        routingChoiceMatches(advice, current) &&
+        routeReady(route.id)
+      )
+    })
   ) {
     routingRelay.override(routingSessionId ?? '', 'account unavailable')
     advisedAccountId = undefined
@@ -4241,24 +4260,30 @@ async function executeWithFallback(options: {
     )
     if (resolution && route) {
       let storedRoutingScope: OAuthQuotaSnapshot['scoped']
+      let servedLogin: PiRoutingLogin | undefined
       const sendRoute = (
         selected: PiStickyRoute,
         replacement?: RoutingChoice,
-      ) =>
-        sendAnthropicRequest({
+      ) => {
+        servedLogin = undefined
+        return sendAnthropicRequest({
           ...options,
           oauthAccountId: selected.id,
-          ...(replacement && {
-            expectedAccountIdentity: replacement.account_id,
-          }),
+          expectedAccountIdentity:
+            replacement?.account_id ??
+            accountView(selected.id)?.accountIdentity,
           routingChoice:
             replacement ??
             (selected.id === advisedAccountId ? advice : undefined),
+          onResponseLogin: (login) => {
+            servedLogin = login
+          },
           onStoredRoutingScope: (scope) => {
             storedRoutingScope = scope
           },
           route: `sticky:${selected.id}`,
         })
+      }
       const removesStatus = (status: number) =>
         status === 401 ||
         status === 403 ||
@@ -4337,7 +4362,7 @@ async function executeWithFallback(options: {
       }
       const recordReplacementFailure = async (
         selected: PiStickyRoute,
-        account: NativeAccountView | undefined,
+        account: PiRoutingLogin | undefined,
         response: Response,
       ) => {
         let remove = removesStatus(response.status)
@@ -4348,7 +4373,7 @@ async function executeWithFallback(options: {
             !exhaustedWindow(response.headers, failure)
         }
         if (remove && !options.streamOptions?.signal?.aborted)
-          removePiRoutingLogin(retryKey, removalTurn, account)
+          removeLogin(account)
       }
       const sendReplacement = async (
         answer: RoutingChoice,
@@ -4377,11 +4402,10 @@ async function executeWithFallback(options: {
         routingState.advice = Promise.resolve(answer)
         void pending.body?.cancel().catch(() => {})
         clearPiStickyQuotaRetries(options.storagePath, sessionId)
-        const account = accountView(selected.id)
         const response = await sendRoute(selected, answer)
         // A routed replacement uses the same return path as a local migration.
         // Only record its failure for the host's next invocation.
-        await recordReplacementFailure(selected, account, response)
+        await recordReplacementFailure(selected, servedLogin, response)
         return hostRetryResponse(response)
       }
       const resolveInStreamAnswer = async (
@@ -4448,9 +4472,8 @@ async function executeWithFallback(options: {
         // The reserved send after this hold fails like any held send, so it
         // is recorded the same way as after a continue hold.
         const heldRoute = route
-        const held = accountView(heldRoute.id)
-        routingState.recordHeldFailure = (response) =>
-          recordReplacementFailure(heldRoute, held, response)
+        routingState.recordHeldFailure = (response, login) =>
+          recordReplacementFailure(heldRoute, login, response)
         return holdResponse(
           Math.ceil(advice.hold.retry_after_ms / 1000),
           undefined,
@@ -4497,7 +4520,7 @@ async function executeWithFallback(options: {
         removalClass ||
         (preflight instanceof Response &&
           (preflight.status === 403 || preflight.status === 401))
-      const failed = accountView(route.id)
+      const failed = servedLogin
       if (primaryResponseAllowsApiFallback(preflight)) {
         const observedAtMs = Date.now()
         const responseHeaders =
@@ -4523,6 +4546,12 @@ async function executeWithFallback(options: {
           // The send already scheduled reports for the exhausted windows.
           // Spend the ask before awaiting it so a resumed wait can't ask again.
           routingState.askedInStream = true
+          const placed = accountView(route.id)
+          if (
+            !placed ||
+            piRoutingLoginKey(placed) !== piRoutingLoginKey(failed)
+          )
+            await refreshRoutingSnapshot()
           const candidates = routingOffers()
           const signal = options.streamOptions?.signal
           let answer: RoutingChoice | undefined
@@ -4563,8 +4592,8 @@ async function executeWithFallback(options: {
             if (admitted) {
               if (answeredFailed) {
                 routingState.advice = Promise.resolve(answer)
-                routingState.recordHeldFailure = (response) =>
-                  recordReplacementFailure(admitted, failed, response)
+                routingState.recordHeldFailure = (response, login) =>
+                  recordReplacementFailure(admitted, login, response)
                 void preflight.body?.cancel().catch(() => {})
                 if (answer.hold)
                   return holdResponse(
@@ -4624,7 +4653,7 @@ async function executeWithFallback(options: {
         const signal = options.streamOptions?.signal
         await endIfCancelled(pending, signal)
         if (removalClass) {
-          removePiRoutingLogin(retryKey, removalTurn, failed)
+          removeLogin(failed)
           if (!routingState.askedInStream) {
             await refreshRoutingSnapshot()
             const candidates = routingOffers()
@@ -4990,6 +5019,9 @@ export function streamCortexKitAnthropic(
         requestOrigin,
         laneStart,
         storagePath,
+        // Without a timestamped turn, only this request's retries share removals.
+        requestRemovedLogins:
+          piRemovalTurn(context) === undefined ? new Set<string>() : undefined,
         onCapacityWait: setWorkingMessage
           ? (reason?: 'selection') => {
               setWorkingMessage(
@@ -5097,14 +5129,23 @@ export function streamCortexKitAnthropic(
               const retryKey = piQuotaRetryKey(storagePath, sessionId)
               const turn = piRemovalTurn(context)
               if (
-                (advice && piRoutingChoiceWasRemoved(advice, retryKey, turn)) ||
+                (advice &&
+                  piRoutingChoiceWasRemoved(
+                    advice,
+                    retryKey,
+                    turn,
+                    request.requestRemovedLogins,
+                  )) ||
                 (heldAccount &&
-                  piRemovedLoginKeys(retryKey, turn)?.has(
-                    piRoutingLoginKey(heldAccount),
-                  ))
+                  piRemovedLoginKeys(
+                    retryKey,
+                    turn,
+                    request.requestRemovedLogins,
+                  )?.has(piRoutingLoginKey(heldAccount)))
               )
                 return executeWithFallback(request)
             }
+            let servedLogin: PiRoutingLogin | undefined
             const inspected = await firstStreamingError(
               await sendAnthropicRequest({
                 ...request,
@@ -5112,6 +5153,9 @@ export function streamCortexKitAnthropic(
                 expectedAccountIdentity: hold.accountIdentity,
                 routingRelay: routingState.relay,
                 routingChoice: advice,
+                onResponseLogin: (login) => {
+                  servedLogin = login
+                },
                 routingHoldAdmission:
                   advice && advice === hold.refusedLoginChoice
                     ? { used: false }
@@ -5119,7 +5163,10 @@ export function streamCortexKitAnthropic(
               }),
             )
             if (inspected.preflight instanceof Response) {
-              await routingState.recordHeldFailure?.(inspected.preflight)
+              await routingState.recordHeldFailure?.(
+                inspected.preflight,
+                servedLogin,
+              )
               return inspected.preflight
             }
             void inspected.response.body?.cancel().catch(() => {})
