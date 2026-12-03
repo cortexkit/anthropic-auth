@@ -240,7 +240,7 @@ const CAPACITY_STOP_MESSAGE =
 export class RoutingRefusalError extends Error {
   readonly code: RoutingRefusal['refused']['code']
   /**
-   * `no_answer`: a capacity wait ended because routing stopped answering.
+   * `no_answer`: a wait ended because routing stopped answering.
    * `selection_wait_ended`: the request's own time bound ended a wait for
    * routing to select an account.
    */
@@ -255,11 +255,13 @@ export class RoutingRefusalError extends Error {
     now = Date.now(),
     manualCapacityRetry = false,
     reason?: RoutingRefusalError['reason'],
+    selectionWaited = false,
   ) {
     // Thalamus recognises the two common-auth messages only as exact whole
     // messages, so they are passed on unchanged.
     super(
-      reason === 'selection_wait_ended'
+      reason === 'selection_wait_ended' ||
+        (reason === 'no_answer' && selectionWaited)
         ? SELECTION_WAIT_ENDED_MESSAGE
         : refusal.code === 'account_selection_final'
           ? refusal.routingCode === 'auth_required'
@@ -404,6 +406,7 @@ export function createRoutingRelay(
         now,
         stopWithinBudget || reason === 'no_answer',
         reason,
+        selectionWaited,
       )
     let lastCapacityReset: number | undefined
     let noAnswerUntil: number | undefined

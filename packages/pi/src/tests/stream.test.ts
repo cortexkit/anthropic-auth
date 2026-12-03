@@ -1989,8 +1989,7 @@ describe('Pi shared routing relay', () => {
       }),
     ).rejects.toMatchObject({
       reason: 'no_answer',
-      message:
-        'Every Claude account is at its concurrent-request limit. Send the message again in a few minutes.',
+      message: core.SELECTION_WAIT_ENDED_MESSAGE,
     })
     expect(asks.slice(0, 2)).toEqual([start, start + 30_000])
     expect(asks[asks.indexOf(answeredAgain) + 1]).toBe(answeredAgain + 30_000)

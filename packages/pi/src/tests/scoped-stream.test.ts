@@ -2567,6 +2567,37 @@ test('Pi discards a routing answer whose logical route changed login during plac
   expect(resolve).not.toHaveBeenCalled()
 })
 
+test('Pi keeps a routing choice when the same login moves off main during placement', async () => {
+  const f = await stickyContinueFixture({ mode: 'main-first', replies: [] })
+  if (!f.routing || !f.workId) throw new Error('Missing fixture routing')
+  const workId = f.workId
+  const requestView = f.native.requestView.bind(f.native)
+  const initialView = spyOn(f.native, 'requestView').mockImplementationOnce(
+    async (...args) => {
+      const snapshot = await requestView(...args)
+      // The offer sees Work as main; the placement refresh sees it at its
+      // regular route ID, with a different login now at main.
+      return {
+        ...snapshot,
+        accounts: snapshot.accounts.map((account) =>
+          account.id === workId
+            ? { ...account, id: 'main' }
+            : account.id === 'main'
+              ? { ...account, id: workId }
+              : account,
+        ),
+      }
+    },
+  )
+  deferCleanup(() => initialView.mockRestore())
+  f.routing.script.push(routingWork)
+
+  expect((await f.run()).stopReason).toBe('stop')
+  expect(f.routing.asks()[0]?.candidates?.accounts).toContainEqual(routingWork)
+  expect(f.sends).toEqual([routingWork.credential_id])
+  expect(f.overrides()).toEqual([])
+})
+
 test('Pi does not send a local sticky placement after its logical route changes login', async () => {
   const f = await stickyContinueFixture({ replies: [] })
   if (!f.routing) throw new Error('Missing fixture routing')

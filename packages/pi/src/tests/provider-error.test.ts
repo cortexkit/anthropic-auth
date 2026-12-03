@@ -521,15 +521,93 @@ async function paidFixture(
   return { directory, quotaPauses }
 }
 
-function exhaustedPaidQuota() {
+function exhaustedPaidQuota(reset = Date.now() + 3600_000) {
   return Response.json({
     five_hour: {
       utilization: 100,
-      resets_at: new Date(Date.now() + 3600_000).toISOString(),
+      resets_at: new Date(reset).toISOString(),
     },
     seven_day: { utilization: 100 },
   })
 }
+
+test('Pi does not send a paid request after a newer usage reading shows room', async () => {
+  const { directory } = await paidFixture()
+  let now = Date.now()
+  const clock = spyOn(Date, 'now').mockImplementation(() => now)
+  deferCleanup(() => clock.mockRestore())
+  const native = getPiNativeRuntime(join(directory, 'accounts.json'))
+  const runtime = await native.service()
+  const authorize = runtime.authorizeApi.bind(runtime)
+  let newerReading = false
+  const apiAuthorization = spyOn(runtime, 'authorizeApi').mockImplementation(
+    async (...args) => {
+      const credential = await authorize(...args)
+      newerReading = true
+      now += 1_000
+      await runtime.fetchQuota('main')
+      return credential
+    },
+  )
+  deferCleanup(() => apiAuthorization.mockRestore())
+  const requests: string[] = []
+  useFetch(async (url, init) => {
+    if (url.includes('/api/oauth/usage')) {
+      if (!newerReading) return exhaustedPaidQuota()
+      return Response.json({
+        five_hour: { utilization: 10 },
+        seven_day: { utilization: 10 },
+      })
+    }
+    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+    const authorization = authorizationOf(init)
+    requests.push(authorization)
+    return authorization === `Bearer ${PAID_KEY}`
+      ? eventStream(healthy('paid reply'))
+      : jsonError(429, 'rate_limit_error', MAIN_ACCESS)
+  })
+
+  const result = await streamCortexKitAnthropic(model, context).result()
+  const main = (await native.view()).accounts.find(({ id }) => id === 'main')
+  expect(apiAuthorization).toHaveBeenCalledTimes(1)
+  expect(main?.quota?.five_hour?.remainingPercent).toBe(90)
+  expect(requests).toEqual([`Bearer ${MAIN_ACCESS}`])
+  expect(result.errorMessage).toContain('HTTP 429')
+})
+
+test('Pi does not send a paid request when its proof expires during authorization', async () => {
+  const { directory } = await paidFixture()
+  let now = Date.now()
+  const reset = now + 60_000
+  const clock = spyOn(Date, 'now').mockImplementation(() => now)
+  deferCleanup(() => clock.mockRestore())
+  const native = getPiNativeRuntime(join(directory, 'accounts.json'))
+  const runtime = await native.service()
+  const authorize = runtime.authorizeApi.bind(runtime)
+  const apiAuthorization = spyOn(runtime, 'authorizeApi').mockImplementation(
+    async (...args) => {
+      const credential = await authorize(...args)
+      now = reset
+      return credential
+    },
+  )
+  deferCleanup(() => apiAuthorization.mockRestore())
+  const requests: string[] = []
+  useFetch(async (url, init) => {
+    if (url.includes('/api/oauth/usage')) return exhaustedPaidQuota(reset)
+    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+    const authorization = authorizationOf(init)
+    requests.push(authorization)
+    return authorization === `Bearer ${PAID_KEY}`
+      ? eventStream(healthy('paid reply'))
+      : jsonError(429, 'rate_limit_error', MAIN_ACCESS)
+  })
+
+  const result = await streamCortexKitAnthropic(model, context).result()
+  expect(apiAuthorization).toHaveBeenCalledTimes(1)
+  expect(requests).toEqual([`Bearer ${MAIN_ACCESS}`])
+  expect(result.errorMessage).toContain('HTTP 429')
+})
 
 for (const customEndpoint of [false, true]) {
   test(`Pi paid route keeps its ${customEndpoint ? 'custom URL and uses the family alias' : 'stored default URL and uses the default alias'}`, async () => {
@@ -605,71 +683,82 @@ test('Pi skips the lane start when general exhaustion selects a paid route', asy
   ])
 })
 
-test('Pi lane start tries an eligible OAuth fallback listed after a paid route', async () => {
-  recordQuotaPauses()
-  const { storagePath } = await ownDirectory('pi-lane-oauth-after-paid-')
-  const fallbackAccess = 'sk-ant-oat01-synthetic-pi-lane-fallback'
-  await saveNativePiFixture(
-    {
-      version: 1,
-      accounts: [
-        {
-          id: 'paid',
-          type: 'api',
-          apiKey: PAID_KEY,
-          baseURL: 'https://paid.invalid',
-        },
-        {
-          id: 'fallback',
-          type: 'oauth',
-          access: fallbackAccess,
-          refresh: 'synthetic-pi-lane-fallback-refresh',
-          expires: Date.now() + 3_600_000,
-        },
-      ],
-    },
-    storagePath,
-    { mainAccess: MAIN_ACCESS },
-  )
-  const requests: Array<{ authorization: string; maxTokens: number }> = []
-  useFetch(async (url, init) => {
-    if (url.includes('/api/oauth/usage')) {
-      const utilization =
-        authorizationOf(init) === `Bearer ${MAIN_ACCESS}` ? 100 : 0
-      return Response.json({
-        five_hour: { utilization },
-        seven_day: { utilization },
-      })
-    }
-    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
-    const authorization = authorizationOf(init)
-    const body = JSON.parse(String(init?.body)) as { max_tokens: number }
-    requests.push({ authorization, maxTokens: body.max_tokens })
-    return authorization === `Bearer ${MAIN_ACCESS}`
-      ? jsonError(429, 'rate_limit_error', MAIN_ACCESS)
-      : eventStream(healthy('OAuth fallback reply'))
-  })
+for (const kind of ['lane start', 'ordinary request'] as const) {
+  test(`Pi ${kind} tries an eligible OAuth fallback listed after a paid route`, async () => {
+    recordQuotaPauses()
+    const { storagePath } = await ownDirectory('pi-lane-oauth-after-paid-')
+    const fallbackAccess = 'sk-ant-oat01-synthetic-pi-lane-fallback'
+    await saveNativePiFixture(
+      {
+        version: 1,
+        accounts: [
+          {
+            id: 'paid',
+            type: 'api',
+            apiKey: PAID_KEY,
+            baseURL: 'https://paid.invalid',
+          },
+          {
+            id: 'fallback',
+            type: 'oauth',
+            access: fallbackAccess,
+            refresh: 'synthetic-pi-lane-fallback-refresh',
+            expires: Date.now() + 3_600_000,
+          },
+        ],
+      },
+      storagePath,
+      { mainAccess: MAIN_ACCESS },
+    )
+    const requests: Array<{ authorization: string; maxTokens: number }> = []
+    useFetch(async (url, init) => {
+      if (url.includes('/api/oauth/usage')) {
+        if (authorizationOf(init) === `Bearer ${MAIN_ACCESS}`)
+          return exhaustedPaidQuota()
+        return Response.json({
+          five_hour: { utilization: 0 },
+          seven_day: { utilization: 0 },
+        })
+      }
+      if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+      const authorization = authorizationOf(init)
+      const body = JSON.parse(String(init?.body)) as { max_tokens: number }
+      requests.push({ authorization, maxTokens: body.max_tokens })
+      if (authorization === `Bearer ${MAIN_ACCESS}`)
+        return jsonError(429, 'rate_limit_error', MAIN_ACCESS)
+      return eventStream(
+        healthy(
+          authorization === `Bearer ${PAID_KEY}`
+            ? 'paid reply'
+            : 'OAuth fallback reply',
+        ),
+      )
+    })
 
-  const sessionId = 'pi-lane-oauth-after-paid'
-  const lane = queuePiLaneStart(sessionId)
-  deferCleanup(() => forgetPiLaneStarts(sessionId))
-  const result = await streamCortexKitAnthropic(
-    model,
-    { messages: [{ role: 'user', content: lane, timestamp: 1 }] },
-    { sessionId, maxTokens: 123 },
-    undefined,
-    undefined,
-    'agent-loop',
-  ).result()
-  expect(requests).toEqual([
-    { authorization: `Bearer ${MAIN_ACCESS}`, maxTokens: 1 },
-    { authorization: `Bearer ${fallbackAccess}`, maxTokens: 1 },
-  ])
-  expect(result.stopReason).toBe('stop')
-  expect(result.content).toEqual([
-    { type: 'text', text: 'OAuth fallback reply' },
-  ])
-})
+    const sessionId = 'pi-lane-oauth-after-paid'
+    const lane = kind === 'lane start' ? queuePiLaneStart(sessionId) : undefined
+    if (lane) deferCleanup(() => forgetPiLaneStarts(sessionId))
+    const result = await streamCortexKitAnthropic(
+      model,
+      lane
+        ? { messages: [{ role: 'user', content: lane, timestamp: 1 }] }
+        : context,
+      { sessionId, maxTokens: 123 },
+      undefined,
+      undefined,
+      lane ? 'agent-loop' : 'direct',
+    ).result()
+    const maxTokens = lane ? 1 : 123
+    expect(requests).toEqual([
+      { authorization: `Bearer ${MAIN_ACCESS}`, maxTokens },
+      { authorization: `Bearer ${fallbackAccess}`, maxTokens },
+    ])
+    expect(result.stopReason).toBe('stop')
+    expect(result.content).toEqual([
+      { type: 'text', text: 'OAuth fallback reply' },
+    ])
+  })
+}
 
 test('Pi usage-limit echo still reaches the paid route, whose error omits the paid key', async () => {
   const { quotaPauses } = await paidFixture()
