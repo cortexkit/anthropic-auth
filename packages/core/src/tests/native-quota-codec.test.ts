@@ -767,6 +767,16 @@ test('a same-millisecond header confirms exhaustion without replacing held quota
   expect(observations.get('main')?.entry.quota).toBe(heldQuota)
   expect(observations.hold('main', reading('0.996'))).toBe(false)
   expect(observations.get('main')?.generalExhausted).toBe(true)
+
+  const next = reading('0.996', checkedAt + 1)
+  const replacement = {
+    ...reading('1.0', checkedAt + 1),
+    lineage: 'replacement-login',
+  }
+  expect(observations.hold('main', next)).toBe(true)
+  expect(observations.hold('main', replacement)).toBe(true)
+  expect(observations.get('main')).toBe(replacement)
+  expect(next.generalExhausted).toBe(false)
 })
 
 test.each([

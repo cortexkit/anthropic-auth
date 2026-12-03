@@ -245,6 +245,21 @@ describe('review traces', () => {
     expect(join(b, a).extraUsage).toEqual(credit(900))
   })
 
+  test('equal poll clocks compare remaining credit at its decimal scale', () => {
+    const cents = credit(900)
+    const creditAtThreePlaces = credit(800)
+    const mills = {
+      ...creditAtThreePlaces,
+      used: { ...creditAtThreePlaces.used, exponent: 3 },
+      limit: { ...creditAtThreePlaces.limit, exponent: 3 },
+    }
+    const a = pollReading(200, { extraUsage: cents })
+    const b = pollReading(200, { extraUsage: mills })
+
+    expect(join(a, b).extraUsage).toEqual(mills)
+    expect(join(b, a).extraUsage).toEqual(mills)
+  })
+
   test('fallback advice follows the frame that carried it', () => {
     const available = headerReading(100, {
       seven_day: quotaWindow(10, 100),

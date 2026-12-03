@@ -2856,6 +2856,39 @@ test('a held header reading overlays routing before its save only when marked, a
   expect(remaining()).toBeUndefined()
 })
 
+test('a local poll does not confirm exhaustion from newer saved headers', async () => {
+  const f = await fixture()
+  const subject = await localSubject(f)
+  const savedWindow = {
+    usedPercent: 100,
+    remainingPercent: 0,
+    checkedAt: now + 1,
+  }
+  expect(
+    await f.runtime.publishLocal(subject, {
+      quota: {
+        accountIdentity: uuid,
+        source: 'headers',
+        checkedAt: now + 1,
+        five_hour: savedWindow,
+      },
+    }),
+  ).toBe(true)
+
+  const transport: typeof fetch = Object.assign(
+    async () => Response.json({ five_hour: { utilization: 10 } }),
+    { preconnect: fetch.preconnect },
+  )
+  const view = await f.runtime.fetchQuota('main', transport)
+  const observation = f.runtime.quotaObservations.get('main')
+  expect(view.five_hour).toMatchObject(savedWindow)
+  expect(observation?.entry.quota.five_hour).toMatchObject({
+    remainingPercent: 90,
+    checkedAt: now,
+  })
+  expect(observation?.generalExhausted).toBe(false)
+})
+
 test('slow superseded poll publication cannot overwrite newer quota on disk', async () => {
   let clock = now
   const f = await fixture({ now: () => clock })
