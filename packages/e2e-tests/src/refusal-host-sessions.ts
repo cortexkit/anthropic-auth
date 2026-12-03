@@ -18,6 +18,7 @@ import {
   placeholderSecret,
 } from '@cortexkit/common-auth/opencode2'
 import { fixtureSource, toolChunkTimeoutMs } from './mock-refusal'
+import { loginOc2 } from './opencode2-login'
 import {
   fixturePolicy,
   replacementFixtureToken,
@@ -121,9 +122,10 @@ export async function startOc2(fixture: HostFixture): Promise<HostSession> {
   const configDir = join(requireHostEnv(env, 'XDG_CONFIG_HOME'), 'opencode')
   const project = join(directory, 'project')
   const plugin = join(project, 'fixture-plugin')
+  const integrationID = 'anthropic'
   const methodID = 'fixture-placeholder'
   const placeholder = placeholderCredential({
-    integrationID: 'anthropic',
+    integrationID,
     methodID,
     now: Date.now(),
   })
@@ -286,19 +288,17 @@ ${newer?.source ?? ''}
     await server.exited
   }
   try {
+    const authorization = `Basic ${btoa(`opencode:${env.OPENCODE_SERVER_PASSWORD}`)}`
     // The first healthy answer can come before OpenCode 2 has finished
     // starting: the login command's own health check then still gets a 503
-    // for a moment. Wait until health has stayed up for a second, as the main
-    // e2e runner does, and retry the login only for that 503.
+    // for a moment. Wait until health has stayed up for a second.
     const deadline = Date.now() + 10_000
     let healthySince = 0
     while (true) {
       if (Date.now() >= deadline || server.exitCode !== null)
         throw new Error('OC2 did not become ready')
       const health = await fetch(`${hostUrl}/global/health`, {
-        headers: {
-          authorization: `Basic ${btoa(`opencode:${env.OPENCODE_SERVER_PASSWORD}`)}`,
-        },
+        headers: { authorization },
         signal: AbortSignal.timeout(300),
       }).catch(() => undefined)
       if (health?.ok) {
@@ -313,24 +313,21 @@ ${newer?.source ?? ''}
       ...locked,
       'auth',
       'login',
-      'anthropic',
+      integrationID,
       '--method',
       methodID,
       '--server',
       hostUrl,
     ]
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await mustRun(login, project, env, 12_000)
-        break
-      } catch (error) {
-        const starting = String(error).includes(
-          'did not provide a compatible V2 health response: UnexpectedStatus: 503',
-        )
-        if (!starting || attempt >= 3) throw error
-        await Bun.sleep(500)
-      }
-    }
+    await loginOc2({
+      hostUrl,
+      directory: project,
+      authorization,
+      integrationID,
+      methodID,
+      serverExited: () => server.exitCode !== null,
+      login: () => mustRun(login, project, env, 12_000),
+    })
     let id: string | undefined
     const readDiagnostics = () =>
       readFile(
