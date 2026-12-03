@@ -10022,8 +10022,10 @@ const anthropicAuthPlugin = async (
                   paidProof = undefined
                   checkedPaidQuota = false
                   // A new main login did not get the original refusal. Try it
-                  // only for local ordered routing: shared routing and session
-                  // affinity must choose their own accounts on the host retry.
+                  // only for local ordered routing. Under shared routing or
+                  // sticky sessions this request returns the refusal instead:
+                  // OpenCode retries the message, and that retry chooses the
+                  // account through the normal routing path.
                   if (currentResponse && currentResponse === refusal.main) {
                     const replacement = await tryReplacementMain(
                       input,

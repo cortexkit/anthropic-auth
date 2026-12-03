@@ -879,7 +879,12 @@ export function projectNativeAccountViews(input: {
       mainAuthLineageId: mainEntry?.authLineageId,
     }
   }
-  const snapshot = structuredClone({ mode, settings, accounts, policyStorage })
+  const snapshot: NativeAccountSnapshot = structuredClone({
+    mode,
+    settings,
+    accounts,
+    policyStorage,
+  })
   // Hide the deadline after cloning so display copies and serialization omit it.
   for (const account of snapshot.accounts)
     if (account.localRefreshBackoffUntil !== undefined)

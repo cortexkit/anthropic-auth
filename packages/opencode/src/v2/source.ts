@@ -1497,7 +1497,8 @@ export function createNativeAnthropicSource(
     recordPaidDisproof(proof, main.quota)
     if (observed?.lineage === proof.lineage)
       recordPaidDisproof(proof, observed.entry.quota)
-    // An agreeing tie or room in a different window cannot revoke a proof.
+    // A reading with the same timestamp that shows the same used-up window
+    // and reset, or room only in the other window, cannot revoke a proof.
     const now = Date.now()
     const liveWindow = GENERAL_QUOTA_WINDOWS.some((name) => {
       const read = reply[name]
