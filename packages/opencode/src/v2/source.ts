@@ -1,7 +1,9 @@
 import {
   type AnthropicBillingWarming,
   type ClaudeGateway,
+  ConfirmedRefusals,
   claudeGatewayModelUrl,
+  confirmedRefusalLogin,
   createExhaustedNoRouteResponse,
   createNativeLocalNoRouteError,
   createNativeUsagePublisher,
@@ -128,6 +130,13 @@ export type NativeSourceProvenance =
   | { readonly kind: 'api'; readonly subject: NativeApiSubject }
 
 type Authorization = NativeAnthropicAuthorization<NativeSourceProvenance>
+const servingLogin = (provenance: NativeSourceProvenance) =>
+  provenance.kind === 'vault'
+    ? provenance.credentialId
+    : provenance.kind === 'local'
+      ? localMessageThreadCredential(provenance.subject.binding)
+      : undefined
+
 type OnAccountRefusal = (reason: NativeAccountRefusalReason) => void
 type State = {
   readonly scope: RequestScope
@@ -391,6 +400,7 @@ export function createNativeAnthropicSource(
   options: NativeSourceOptions,
 ): NativeSource {
   const { runtime } = options
+  const confirmedRefusals = new ConfirmedRefusals()
   const usagePublications = createNativeUsagePublisher('native-auth')
   const routingRelay = createRoutingRelay(async (subject) => {
     const snapshot = await runtime.read()
@@ -405,7 +415,10 @@ export function createNativeAnthropicSource(
   // The latest same-account hold granted for confirmed exhaustion, by session:
   // the held account and when its reset, with jitter, ends. Entries leave with
   // forgetSession, which also bounds the map.
-  const grantedHolds = new Map<string, { accountId: string; untilMs: number }>()
+  const grantedHolds = new Map<
+    string,
+    { accountId: string; untilMs: number; login?: string; admissionOnly?: true }
+  >()
   const turnIds = new Map<string, string>()
   // Vault mode keeps session affinity in its own file, named by the snapshot,
   // so vault sessions never read or write the local account's routing state.
@@ -485,9 +498,11 @@ export function createNativeAnthropicSource(
   }
   const readDumpEnabled = async (): Promise<boolean> => {
     try {
-      const snapshot = await runtime.read()
-      syncDumpEnabled(snapshot)
-      return isDumpPersistentlyEnabled(snapshot.policyStorage)
+      const enabled = await runtime.readDumpEnabled()
+      try {
+        setDumpEnabled(enabled)
+      } catch {}
+      return enabled
     } catch {
       return false
     }
@@ -647,12 +662,58 @@ export function createNativeAnthropicSource(
     return undefined
   }
 
+  const hasGrantedHold = (
+    scope: RequestScope,
+    account: NativeAccountView,
+    now: number,
+    forAdmission = false,
+  ) => {
+    const held = grantedHolds.get(scope.sessionID)
+    return (
+      held?.accountId === account.id &&
+      now < held.untilMs &&
+      (forAdmission || !held.admissionOnly)
+    )
+  }
+  const confirmedBlocker = (
+    scope: RequestScope,
+    account: NativeAccountView,
+    modelID: string,
+    ignoreGrantedHold = false,
+    now = Date.now(),
+    login = confirmedRefusalLogin(account),
+  ) =>
+    !ignoreGrantedHold &&
+    grantedHolds.get(scope.sessionID)?.login === login &&
+    hasGrantedHold(scope, account, now, true)
+      ? undefined
+      : confirmedRefusals.blocker(
+          login,
+          modelID,
+          login === confirmedRefusalLogin(account) ? account.quota : undefined,
+          now,
+        )
+  // The host reserves a retry on the refused account when it accepts a hold.
+  // Preserve admission for that retry without changing account selection.
+  const permitHeldAdmission = (
+    scope: RequestScope,
+    account: NativeAccountView,
+    modelID: string,
+  ) => {
+    const blocker = confirmedBlocker(scope, account, modelID, true)
+    if (blocker)
+      grantedHolds.set(scope.sessionID, {
+        accountId: account.id,
+        login: confirmedRefusalLogin(account),
+        untilMs: blocker.resetAt,
+        admissionOnly: true,
+      })
+  }
+
   /**
    * Confirmed exhaustion that keeps `account` from serving this request until
-   * a reset, read from the same evidence a sticky hold decision uses: the raw
-   * headers of this scope's latest 429 from the account, and its stored
-   * reading when those headers exist or the reading is fresh. Undefined while
-   * a hold this session was granted for the account has not yet ended.
+   * a reset, read from the login-wide record and the evidence used for sticky
+   * holds. The existing hold exception applies only to the session granted it.
    */
   const exhaustionInForce = (
     scope: RequestScope,
@@ -662,15 +723,10 @@ export function createNativeAnthropicSource(
     ignoreGrantedHold = false,
   ) => {
     const now = Date.now()
-    const held = grantedHolds.get(scope.sessionID)
-    if (
-      !ignoreGrantedHold &&
-      held?.accountId === account.id &&
-      now < held.untilMs
-    )
+    if (!ignoreGrantedHold && hasGrantedHold(scope, account, now))
       return undefined
     const responseHeaders = refusalInForce(scope, account, modelID, now)
-    return stickyQuotaBlockerInForce({
+    const existing = stickyQuotaBlockerInForce({
       quota:
         responseHeaders ||
         stickyQuotaSnapshotIsFresh(
@@ -685,6 +741,13 @@ export function createNativeAnthropicSource(
       modelId: modelID,
       now,
     })
+    const confirmed = confirmedBlocker(scope, account, modelID, true, now)
+    return existing &&
+      (!confirmed ||
+        existing.resetAt === undefined ||
+        existing.resetAt >= confirmed.resetAt)
+      ? existing
+      : confirmed
   }
   const poolDecision = (
     input: ChooseAccountInput,
@@ -890,6 +953,7 @@ export function createNativeAnthropicSource(
     active: AbortController,
     scope: NativeAnthropicSendScope,
     onRefusal?: (reason: NativeAccountRefusalReason) => void,
+    login?: string,
   ) => {
     const current = await runtime.read(modelID)
     syncDumpEnabled(current)
@@ -900,6 +964,14 @@ export function createNativeAnthropicSource(
       !account ||
       account.type !== route ||
       !eligible(account, current, modelID, scope.sessionID, scope.extraSend) ||
+      confirmedBlocker(
+        scope,
+        account,
+        modelID,
+        !!scope.extraSend,
+        Date.now(),
+        login,
+      ) ||
       (scope.extraSend &&
         (credentialFor(account) !== scope.extraSend.credentialId ||
           exhaustionInForce(scope, account, current, modelID, true)))
@@ -1336,6 +1408,7 @@ export function createNativeAnthropicSource(
       const advisedAccountId =
         advice &&
         snapshot.accounts.find((row) => routingChoiceMatches(advice, row))?.id
+      let refusedRoutingPick = false
       if (advice) {
         const account = oauth.find((row) => routingChoiceMatches(advice, row))
         const candidates = oauth.map((row, order) => ({
@@ -1347,6 +1420,10 @@ export function createNativeAnthropicSource(
           !advice.hold ||
           (input.phase === 'retry' && lastRefuser === account?.id)
         const acceptsRoutingPick = (pick: NativeAccountView) => {
+          if (confirmedBlocker(input, pick, modelID, true)) {
+            refusedRoutingPick = true
+            return false
+          }
           if (pick.id === lastRefuser) return false
           if (input.phase !== 'retry') return true
           if (blockerFor(pick)) return false
@@ -1390,6 +1467,7 @@ export function createNativeAnthropicSource(
           if (selected?.migrated) stickyQuotaRetries.clear(input.sessionID)
           if (selected) {
             if (advice.hold) {
+              permitHeldAdmission(input, account, modelID)
               startRoutingWait({
                 sessionId: input.sessionID,
                 reason: 'routing_hold',
@@ -1463,8 +1541,14 @@ export function createNativeAnthropicSource(
         modelID,
         stickyQuotaRetries,
         turnIds.get(input.sessionID) ?? input.kind,
-        (accountId, untilMs) =>
-          grantedHolds.set(input.sessionID, { accountId, untilMs }),
+        (accountId, untilMs) => {
+          const account = oauth.find((row) => row.id === accountId)
+          grantedHolds.set(input.sessionID, {
+            accountId,
+            untilMs,
+            login: account && confirmedRefusalLogin(account),
+          })
+        },
         (account) => refusalInForce(input, account, modelID, Date.now()),
       )
       if (hold) return hold
@@ -1535,6 +1619,8 @@ export function createNativeAnthropicSource(
           advice,
         )?.delayMs
         if (delayMs === undefined) return undefined
+        const held = oauth.find((account) => account.id === lastRefuser)
+        if (held) permitHeldAdmission(input, held, modelID)
         startRoutingWait({
           sessionId: input.sessionID,
           reason: 'account_free',
@@ -1690,7 +1776,7 @@ export function createNativeAnthropicSource(
       }
       // With no routing advice, a local pool that is out of quota stops with a
       // quota refusal that names the limit and its reset time.
-      if (!advice && quotaExplainsRefusal)
+      if ((!advice || refusedRoutingPick) && quotaExplainsRefusal)
         throw await refusal(exhaustedRefusal())
       if (validationMessage) throw new Error(validationMessage)
       return undefined
@@ -1774,6 +1860,7 @@ export function createNativeAnthropicSource(
       if (
         !account ||
         !eligible(account, snapshot, modelID, scope.sessionID, extraSend) ||
+        confirmedBlocker(scope, account, modelID, !!extraSend) ||
         (extraSend &&
           (credentialFor(account) !== extraSend.credentialId ||
             exhaustionInForce(scope, account, snapshot, modelID, true)))
@@ -2016,6 +2103,7 @@ export function createNativeAnthropicSource(
           state.active,
           input,
           onRefusal,
+          servingLogin(input.provenance),
         ))
       if (!state || !admission)
         throw new Error(
@@ -2250,6 +2338,15 @@ export function createNativeAnthropicSource(
       const state = states.get(input.provenance)
       const cacheAttempt = cacheAttempts.get(input.attemptId)
       if (state) {
+        const login = input.route === 'oauth' && servingLogin(input.provenance)
+        if (login)
+          confirmedRefusals.observeResponse(
+            login,
+            state.scope.modelID,
+            input.status,
+            headers,
+            receivedAt,
+          )
         if (
           input.route === 'oauth' &&
           input.status >= 200 &&

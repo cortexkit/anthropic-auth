@@ -256,6 +256,7 @@ export interface NativeAccountRuntime {
    */
   getRelayStatusNotes?(): string[]
   read(model?: string): Promise<NativeAccountSnapshot>
+  readDumpEnabled(): Promise<boolean>
   /** Memory-only policy settings for a tracked target; never persist the returned record. */
   resolveSettings?(stored: AccountStorage, model?: string): AccountStorage
   /** No-model settings and every explicit model override, for /claude status. */
@@ -431,6 +432,7 @@ export function acquireNativeAccountRuntime(
     updateRelay: (patch) => use().updateRelay(patch),
     getRelayStatusNotes: () => use().getRelayStatusNotes?.() ?? [],
     read: (model) => use().read(model),
+    readDumpEnabled: () => use().readDumpEnabled(),
     resolveSettings: (stored, model) =>
       use().resolveSettings?.(stored, model) ?? stored,
     getSettingsStatus: () => use().getSettingsStatus?.(),
@@ -680,7 +682,7 @@ function buildNativeAccountRuntime(
     change: (
       entry: NativeRuntimeEntry,
       previous?: NativeRuntimeEntry,
-    ) => NativeRuntimeEntry,
+    ) => NativeRuntimeEntry | 'unchanged',
     exactAccess: boolean | 'binding' = true,
   ): Promise<boolean> {
     if ((await authority()) !== 'local') return false
@@ -714,6 +716,7 @@ function buildNativeAccountRuntime(
       )
     }
     const [config, state] = nativePoolStoreLocks(paths)
+    const unchanged = new NativeRuntimeError('publication-refused')
     try {
       return await withLock(
         config.path,
@@ -732,10 +735,18 @@ function buildNativeAccountRuntime(
             },
             async (stateLease) => {
               if (!(await matches())) return false
+              const checkPublication = async () => {
+                if (!(await matches()))
+                  throw new NativeRuntimeError('publication-refused')
+                await configLease.assertOwned()
+                await stateLease.assertOwned()
+                // Binding and lease checks yield; custody must be checked last.
+                await localAuthority()
+              }
               await updateNativeRuntime(
                 paths.runtime,
                 paths.storageId,
-                (current) => {
+                async (current) => {
                   const old = current.accounts[binding.rowId]
                   const previous = old?.binding
                   const same =
@@ -743,22 +754,20 @@ function buildNativeAccountRuntime(
                     previous.rowId === binding.rowId &&
                     previous.identity === binding.identity &&
                     previous.credentialEpoch === binding.credentialEpoch
-                  current.accounts[binding.rowId] = change(
-                    same && old ? old : { binding },
-                    old,
-                  )
+                  const next = change(same && old ? old : { binding }, old)
+                  if (next === 'unchanged') {
+                    await checkPublication()
+                    assertHostAuthorityStable()
+                    // The writer holds the runtime lock here. Exit before it
+                    // stages a file, not at the pre-rename check.
+                    throw unchanged
+                  }
+                  current.accounts[binding.rowId] = next
                   return current
                 },
                 {
                   onLockEvent: options.local?.onLockEvent,
-                  beforeRename: async () => {
-                    if (!(await matches()))
-                      throw new NativeRuntimeError('publication-refused')
-                    await configLease.assertOwned()
-                    await stateLease.assertOwned()
-                    // Binding and lease checks yield; custody must be checked last.
-                    await localAuthority()
-                  },
+                  beforeRename: checkPublication,
                   beforePublish: () => localAuthority(),
                 },
               )
@@ -767,6 +776,7 @@ function buildNativeAccountRuntime(
           ),
       )
     } catch (error) {
+      if (error === unchanged) return true
       if (
         (error instanceof NativeRuntimeError &&
           error.code === 'runtime-conflict') ||
@@ -885,14 +895,14 @@ function buildNativeAccountRuntime(
           }
     const kept = await localWrite(
       subject,
-      (entry, previous) => {
+      (_entry, previous) => {
         const old = previous?.binding
         if (
           old?.kind === 'local' &&
           old.credentialEpoch === binding.credentialEpoch &&
           old.identity === binding.identity
         )
-          return entry
+          return 'unchanged'
         // A new credentialEpoch identifies replacement credentials, not an ordinary
         // token refresh. Discard old identity validation and token backoff. Give OAuth
         // a new Prime deduplication key so a previous credential's quota-start claim
@@ -1281,6 +1291,25 @@ function buildNativeAccountRuntime(
       projectedFrom.set(view.snapshot, view)
       lastSnapshot = view.snapshot
       return view.snapshot
+    },
+    async readDumpEnabled() {
+      const { mode, store: selectedStore } = await selectedStorage()
+      const settings = await readNativePoolSettings(
+        selectedStore.readSettings(),
+      )
+      if (settings.status !== 'ready')
+        throw new NativeRuntimeError('publication-refused')
+      // Recheck the custody mode (local accounts or the vault) after reading
+      // vault settings, so a mode switch cannot enable a dump from the old store.
+      if (mode === 'claustrum') await requireMode(mode)
+      check()
+      const { dump } = runtimeSettings.resolve({ dump: settings.settings.dump })
+      return (
+        dump !== null &&
+        typeof dump === 'object' &&
+        !Array.isArray(dump) &&
+        Object.getOwnPropertyDescriptor(dump, 'enabled')?.value === true
+      )
     },
     peek: () => lastSnapshot,
     async authorizeLocal(routeId, request = {}) {

@@ -2049,6 +2049,75 @@ describe('PrimeManager — fresh killswitch policy', () => {
 })
 
 describe('PrimeManager — post-claim abort', () => {
+  test('a failed post-claim settings read releases both markers and permits the next tick', async () => {
+    const now = 120_500
+    const fixture = makePrimeFixture({
+      mainQuota: {
+        five_hour: {
+          usedPercent: 0,
+          remainingPercent: 100,
+          resetsAt: new Date(500).toISOString(),
+          checkedAt: 1,
+        },
+      },
+    })
+    const h = await makeHarness({
+      storage: fixture.storage,
+      markerDir: markerRoot,
+      now,
+      quotaFresh: {
+        five_hour: {
+          usedPercent: 0,
+          remainingPercent: 100,
+          resetsAt: new Date(now - 1000).toISOString(),
+          checkedAt: 2,
+        },
+      },
+    })
+    h.manager.options.getAccountEvidence = async () => ({
+      lineage: TEST_LINEAGE,
+      accountIdentity: '2c411c22-b1ca-461f-b565-b91f2fa87d33',
+    })
+    const verifiedDir = join(markerRoot, 'accounts')
+    let markerCounts: number[] | undefined
+    let loads = 0
+    h.manager.options.loadStorage = async () => {
+      if (++loads === 3) {
+        markerCounts = (
+          await Promise.all([readdir(h.markerDir), readdir(verifiedDir)])
+        ).map((names) => names.length)
+        throw new Error('synthetic-settings-error-detail')
+      }
+      return fixture.storage
+    }
+
+    const previousLevel = getLogLevel()
+    setLogLevelSource('warn')
+    try {
+      await h.manager.tick()
+      expect(markerCounts).toEqual([1, 1])
+      expect(h.sendCalls).toEqual([])
+      expect(await readdir(h.markerDir)).toEqual([])
+      expect(await readdir(verifiedDir)).toEqual([])
+      const warnings = capturedPrimeSink.filter(
+        (record) => record.channel === 'prime',
+      )
+      expect(warnings.map((record) => record.message)).toEqual([
+        'post-claim settings read failed',
+      ])
+      expect(JSON.stringify(warnings)).not.toContain(
+        'synthetic-settings-error-detail',
+      )
+
+      await h.manager.tick()
+      expect(h.refreshCalls).toEqual(['main', 'main'])
+      expect(h.sendCalls.map((call) => call.accountId)).toEqual(['main'])
+    } finally {
+      setLogLevelSource(previousLevel)
+      await h.cleanup()
+    }
+  })
+
   test('releases its marker and retries after the throttle window', async () => {
     const fixture = makePrimeFixture({
       mainQuota: {

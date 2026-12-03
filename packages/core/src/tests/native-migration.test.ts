@@ -20,6 +20,7 @@ import {
   withLock,
   writeJsonAtomic,
 } from '@cortexkit/common-auth/fs'
+import { buildRefreshOperationError, hashRefreshToken } from '../accounts.ts'
 import type { ProviderAccountUuid } from '../claude-code.ts'
 import { custodyTombstoneOAuth } from '../claustrum.ts'
 import { createNativeAccountRuntime } from '../native-account-runtime.ts'
@@ -218,6 +219,88 @@ async function expectRefusal(
   expect(
     error instanceof Error && 'code' in error ? error.code : undefined,
   ).toBe(code)
+}
+
+for (const binding of ['matching', 'mismatched', 'conflicting full hash']) {
+  test(`legacy refresh backoff imports only for the matching token (${binding})`, async () => {
+    const f = await fixture('opencode', {
+      ...oauth,
+      access: 'sk-ant-oat01-synthetic-imported-access',
+    })
+    let now = Date.now()
+    const legacyError = buildRefreshOperationError({
+      error: Object.assign(new Error('synthetic outage'), { status: 503 }),
+      now,
+      accountIdentity: undefined,
+      refreshTokenFingerprint: tokenFingerprint(
+        binding === 'mismatched' ? 'previous-refresh' : oauth.refresh,
+      ),
+    })
+    const config = JSON.parse(await readFile(f.paths.legacyConfig, 'utf8'))
+    config.refresh = {
+      mainLastRefreshError: {
+        ...legacyError,
+        ...(binding === 'conflicting full hash'
+          ? { tokenHash: hashRefreshToken('previous-refresh') }
+          : {}),
+      },
+    }
+    await writeFile(f.paths.legacyConfig, JSON.stringify(config))
+    expect((await runNativeMigration(f.input)).phase).toBe('retired')
+    if (binding !== 'matching') {
+      const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+      expect(saved.status).toBe('ready')
+      if (saved.status !== 'ready') throw new Error('Missing imported runtime')
+      expect(
+        saved.state.accounts['primary-route']?.lastRefreshError,
+      ).toBeUndefined()
+      return
+    }
+
+    let refreshes = 0
+    const runtime = createNativeAccountRuntime({
+      paths: f.paths,
+      host: 'opencode',
+      vault: { env: {} },
+      local: {
+        now: () => now,
+        refreshToken: async () => {
+          refreshes++
+          return {
+            access: 'sk-ant-oat01-synthetic-renewed-access',
+            refresh: 'synthetic-renewed-refresh',
+            expires: now + 3_600_000,
+            expiresIn: 3600,
+          }
+        },
+        resolveIdentity: async () => ({
+          deviceId: 'synthetic-device',
+          sessionId: 'synthetic-session',
+          accountUuid:
+            '00000000-0000-4000-8000-000000000001' as ProviderAccountUuid,
+        }),
+      },
+    })
+    deferCleanup(() => runtime.close())
+    if (legacyError.nextRetryAt === undefined)
+      throw new Error('Missing legacy retry deadline')
+    now = legacyError.nextRetryAt - 1
+    expect(
+      await runtime.authorizeLocal('main', { intent: 'refresh' }),
+    ).toMatchObject({
+      status: 'refused',
+      reason: 'refresh-backoff',
+    })
+    expect(refreshes).toBe(0)
+    now++
+    expect(
+      await runtime.authorizeLocal('main', { intent: 'refresh' }),
+    ).toMatchObject({
+      status: 'usable',
+      access: 'sk-ant-oat01-synthetic-renewed-access',
+    })
+    expect(refreshes).toBe(1)
+  })
 }
 
 test('empty-init publishes only authority and repeats byte-identically after native writes', async () => {

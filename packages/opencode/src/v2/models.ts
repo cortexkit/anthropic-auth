@@ -34,6 +34,13 @@ function modelCost(
   } as Model.Info['cost'][number]
 }
 
+// Some hosts ignore the subscription filter and deliver every event, so the
+// watcher drops anything that is not a credential event before checking the ID.
+const pricingCredentialEventTypes = [
+  'credential.updated',
+  'credential.switched',
+] as const
+
 function nativeCatalogueModels(): Model.Info[] {
   return CLAUDE_MODEL_CAPABILITIES.flatMap((row): Model.Info[] => {
     const catalogue = row.catalogue
@@ -120,9 +127,10 @@ export function createNativeClaudeModelRules(
     const events = (async () => {
       try {
         for await (const event of ctx.event.subscribe({
-          types: ['credential.updated', 'credential.switched'],
+          types: pricingCredentialEventTypes,
           signal: abort.signal,
         })) {
+          if (!pricingCredentialEventTypes.includes(event.type)) continue
           // Older OpenCode versions publish credential.updated without an ID.
           const id = event.data.integrationID
           if (id === undefined || id === 'anthropic') void refresh()

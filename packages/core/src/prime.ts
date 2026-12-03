@@ -992,7 +992,17 @@ export class PrimeManager {
         return
       }
 
-      const postClaimStorage = await this.options.loadStorage()
+      let postClaimStorage: Awaited<
+        ReturnType<PrimeManagerOptions['loadStorage']>
+      >
+      try {
+        postClaimStorage = await this.options.loadStorage()
+      } catch {
+        await Promise.all(markerPaths.map((path) => rm(path, { force: true })))
+        this.lastForcedCheck.delete(claimIdentity)
+        logger.warn('prime', 'post-claim settings read failed')
+        return
+      }
       if (this.stopped || postClaimStorage?.prime?.enabled !== true) {
         await Promise.all(markerPaths.map((path) => rm(path, { force: true })))
         return
