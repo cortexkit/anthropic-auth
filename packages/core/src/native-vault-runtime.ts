@@ -74,6 +74,7 @@ import {
 } from './native-roster-seed.ts'
 import {
   decodeNativeRuntime,
+  isNativeRuntimeSnapshotCurrent,
   type NativeRuntimeEntry,
   NativeRuntimeError,
   type NativeRuntimeState,
@@ -1634,7 +1635,14 @@ export function createNativeVaultRuntime(
           )
         }
       : undefined
-    const beforeRename = async (): Promise<'publish' | 'skip'> => {
+    const publicationDecision = (): 'publish' | 'skip' => {
+      const superseded = (versions.get(key) ?? 0) > receipt.recordVersion
+      if (superseded && onSuperseded === 'refuse')
+        throw new NativeRuntimeError('runtime-conflict')
+      assertCustodyOwner(route.owner, route.generation)
+      return superseded ? 'skip' : 'publish'
+    }
+    const beforeRename = async () => {
       await requireActive()
       const pinned = await rowFor(
         await readVaultRoster(paths.roster),
@@ -1648,11 +1656,11 @@ export function createNativeVaultRuntime(
           !pinned.aliases?.includes(receipt.credentialId))
       )
         throw new NativeRuntimeError('publication-refused')
-      const superseded = (versions.get(key) ?? 0) > receipt.recordVersion
-      if (superseded && onSuperseded === 'refuse')
-        throw new NativeRuntimeError('runtime-conflict')
-      assertCustodyOwner(route.owner, route.generation)
-      return superseded ? 'skip' : 'publish'
+      return publicationDecision()
+    }
+    const beforeUnchanged = async () => {
+      await requireActive()
+      return publicationDecision()
     }
     let kept = false
     try {
@@ -1661,8 +1669,12 @@ export function createNativeVaultRuntime(
         try {
           const read = await readNativeRuntime(paths.runtime, paths.storageId)
           if (read.status === 'ready' && isUnchanged(read.state)) {
-            decision = await beforeRename()
+            const validated = await beforeRename()
+            const finalDecision =
+              validated === 'publish' ? await beforeUnchanged() : validated
             assertCustodyOwner(route.owner, route.generation)
+            if (isNativeRuntimeSnapshotCurrent(paths.runtime, read.state))
+              decision = finalDecision
           }
         } catch {
           // Only the locked path can decide if a write must fail.
@@ -1714,6 +1726,7 @@ export function createNativeVaultRuntime(
           beforeCommit: () => assertCustodyOwner(route.owner, route.generation),
           isUnchanged: onSuperseded === 'skip' ? isUnchanged : undefined,
           beforeRename,
+          beforeUnchanged,
         },
       )
       if (outcome.status === 'skipped') return false

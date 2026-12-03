@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { type BigIntStats, constants } from 'node:fs'
+import { type BigIntStats, constants, lstatSync } from 'node:fs'
 import { lstat, mkdir, open, rename, rm } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { types as utilTypes } from 'node:util'
@@ -588,6 +588,21 @@ function runtimeFileIdentity(info: BigIntStats): string {
   return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`
 }
 
+/** Compare the file without an await after the final enrollment check. */
+export function isNativeRuntimeSnapshotCurrent(
+  path: string,
+  state: NativeRuntimeState,
+): boolean {
+  const cached = runtimeCache.get(path)
+  if (cached?.state !== state) return false
+  try {
+    const info = lstatSync(path, { bigint: true })
+    return info.isFile() && runtimeFileIdentity(info) === cached.identity
+  } catch {
+    return false
+  }
+}
+
 function freezeRuntime(value: unknown): void {
   if (value === null || typeof value !== 'object') return
   for (const child of Object.values(value)) freezeRuntime(child)
@@ -859,6 +874,8 @@ export interface NativeRuntimeOptionalWriteHooks {
   publication?: PublicationOptions
   /** Use the frozen state under the lock to detect a no-op before staging. */
   isUnchanged?: (current: NativeRuntimeState) => boolean
+  /** Recheck authority after the lock check for a no-op. */
+  beforeUnchanged?: () => Promise<'publish' | 'skip'>
   /**
    * Check authority before replacement or before acceptance of a no-op.
    * Return 'skip' to withdraw the update, or throw to refuse it.
@@ -883,6 +900,7 @@ export async function updateNativeRuntimeOptional(
   return writeNativeRuntimeOutcome(path, storageId, change, {
     beforeCommit: hooks.beforeCommit,
     beforeRename: hooks.beforeRename,
+    beforeUnchanged: hooks.beforeUnchanged,
     publication: hooks.publication,
     isUnchanged: hooks.isUnchanged,
     onLockEvent: hooks.onLockEvent,
@@ -972,6 +990,11 @@ async function writeNativeRuntimeOutcome(
             const decision = await hooks.beforeRename()
             await lock.assertOwned()
             if (decision === 'skip') return { status: 'skipped' }
+            if (
+              hooks.beforeUnchanged &&
+              (await hooks.beforeUnchanged()) === 'skip'
+            )
+              return { status: 'skipped' }
             assertCommit()
             return { status: 'unchanged' }
           } catch {
