@@ -360,6 +360,7 @@ describe('auth.loader', () => {
       'room only in the other window',
       'a changed reset',
       'a replacement login for the same account',
+      'a replacement login under shared routing',
       'a newly eligible fallback',
       'a discarded quota save',
     ] as const) {
@@ -376,6 +377,20 @@ describe('auth.loader', () => {
           ]),
         )
         const lifetime = bodyLifetime()
+        const sharedRouting =
+          change === 'a replacement login under shared routing'
+        const replacement =
+          sharedRouting || change === 'a replacement login for the same account'
+        const advise = mock(() => undefined)
+        if (sharedRouting) {
+          const key = Symbol.for('cortexkit.routing')
+          const prior = Object.getOwnPropertyDescriptor(globalThis, key)
+          Reflect.set(globalThis, key, advise)
+          lifetime.deferCleanup(() => {
+            if (prior) Object.defineProperty(globalThis, key, prior)
+            else Reflect.deleteProperty(globalThis, key)
+          })
+        }
         let discardedSave = false
         if (change === 'a discarded quota save') {
           const factory = Core.createNativeAccountRuntime
@@ -421,8 +436,7 @@ describe('auth.loader', () => {
                   five_hour: {
                     utilization:
                       polls.length > 1 &&
-                      (change === 'room in the proved window' ||
-                        change === 'a replacement login for the same account')
+                      (change === 'room in the proved window' || replacement)
                         ? 20
                         : 100,
                     resets_at:
@@ -440,6 +454,19 @@ describe('auth.loader', () => {
                 return new Response('paid')
               if (authorization === 'Bearer sk-ant-oat01-fallback-access')
                 return new Response('subscription')
+              if (authorization === 'Bearer sk-ant-oat01-new-epoch')
+                return new Response('replacement main')
+              if (sharedRouting)
+                return Response.json(
+                  {
+                    type: 'error',
+                    error: {
+                      type: 'rate_limit_error',
+                      message: 'primary refused',
+                    },
+                  },
+                  { status: 429, headers: { 'retry-after': '5' } },
+                )
               return new Response('primary refused', { status: 429 })
             },
           ),
@@ -478,7 +505,7 @@ describe('auth.loader', () => {
         lifetime.trackDetached(pending)
         try {
           if (change !== 'a discarded quota save') await entered.wait
-          if (change === 'a replacement login for the same account') {
+          if (replacement) {
             await replacePoolMainLogin(
               {
                 access: 'sk-ant-oat01-new-epoch',
@@ -524,10 +551,21 @@ describe('auth.loader', () => {
             expect(await response.text()).toBe('paid')
             break
           case 'a replacement login for the same account':
+            expect(sends).toEqual([main, 'Bearer sk-ant-oat01-new-epoch'])
+            expect(polls).toEqual([main])
+            expect(response.status).toBe(200)
+            expect(await response.text()).toBe('replacement main')
+            break
+          case 'a replacement login under shared routing':
+            expect(advise).toHaveBeenCalled()
             expect(sends).toEqual([main])
             expect(polls).toEqual([main, 'Bearer sk-ant-oat01-new-epoch'])
             expect(response.status).toBe(429)
-            expect(await response.text()).toBe('primary refused')
+            expect(response.headers.get('retry-after')).toBe('5')
+            expect(await response.json()).toEqual({
+              type: 'error',
+              error: { type: 'rate_limit_error', message: 'primary refused' },
+            })
             break
           case 'a newly eligible fallback':
             expect(sends).toEqual([main, 'Bearer sk-ant-oat01-fallback-access'])

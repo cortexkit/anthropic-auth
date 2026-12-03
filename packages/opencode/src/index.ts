@@ -53,6 +53,7 @@ import {
   claudeGatewayHeaderValues,
   claudeGatewayModelUrl,
   claudeGatewayStatusNotes,
+  confirmedRefusalLogin,
   createDumpResponseObserver,
   createEmptyStorage,
   createNativeAccountRuntime,
@@ -7354,6 +7355,14 @@ const anthropicAuthPlugin = async (
             return response
           }
 
+          const triedLoginsByTrace = new WeakMap<PerfTrace, Set<string>>()
+          // A local credential ID changes on sign-in, not on token refresh.
+          // An already tried login stays tried even if its token rotates.
+          const oauthLoginKey = (
+            accountIdentity: string,
+            credentialId: string,
+          ) => JSON.stringify([accountIdentity, credentialId])
+
           async function sendWithAccessToken(
             input: string | URL | Request,
             init: RequestInit | undefined,
@@ -7368,6 +7377,7 @@ const anthropicAuthPlugin = async (
             laneStartRequest = false,
             mainQuotaIdentity?: MainQuotaIdentityResolution,
             scopedAttempt?: NativeCustodyReceipt,
+            replacementMainLogin?: string,
           ) {
             assertNotCustodyTombstone(accessToken, 'anthropic')
             // The URL comes from the host's provider configuration, which a
@@ -7494,12 +7504,16 @@ const anthropicAuthPlugin = async (
               requestStorage,
               modelForIdentity,
             )
+            const admissionIntent =
+              oauthAccountId === 'main' && !replacementMainLogin
+                ? 'last-main'
+                : 'serve'
             let nativeAuthorization = await authorizeOAuth(
               oauthAccountId,
               init?.signal ?? undefined,
               undefined,
               modelForIdentity,
-              oauthAccountId === 'main' ? 'last-main' : 'serve',
+              admissionIntent,
               undefined,
               relayAffinity ?? undefined,
             )
@@ -7515,6 +7529,43 @@ const anthropicAuthPlugin = async (
               )
             }
             scopedAttempt = nativeAuthorization.scopedAttempt
+            const login = nativeAuthorization.accountIdentity
+              ? oauthLoginKey(
+                  nativeAuthorization.accountIdentity,
+                  nativeAuthorization.credentialId,
+                )
+              : undefined
+            if (replacementMainLogin) {
+              if (login !== replacementMainLogin)
+                throw new NativeCredentialChangedError(
+                  'Replacement main login changed after request routing',
+                )
+              const resolution = await resolveMainQuotaAccountIdentity(
+                accessToken,
+                modelForIdentity,
+                nativeAuthorization.accountIdentity,
+                scopedAttempt?.recordVersion,
+              )
+              if (resolution.stale)
+                throw new NativeCredentialChangedError(
+                  'Replacement main identity changed before dispatch',
+                )
+              mainQuotaIdentity = {
+                ...resolution,
+                routingLineage: headerRoutingLineage(
+                  nativeAuthorization.localSubject,
+                  scopedAttempt,
+                ),
+              }
+            }
+            if (trace && login) {
+              let tried = triedLoginsByTrace.get(trace)
+              if (!tried) {
+                tried = new Set()
+                triedLoginsByTrace.set(trace, tried)
+              }
+              tried.add(login)
+            }
             const identityStart = nowMs()
             const identity = nativeWireIdentity(
               nativeAuthorization.accountIdentity,
@@ -7750,7 +7801,7 @@ const anthropicAuthPlugin = async (
                 roundPlan?.kind === 'round' || roundPlan?.kind === 'routed'
                   ? roundPlan.servingModel
                   : modelForIdentity,
-                oauthAccountId === 'main' ? 'last-main' : 'serve',
+                admissionIntent,
                 undefined,
                 relayAffinity ?? undefined,
               )
@@ -9824,6 +9875,60 @@ const anthropicAuthPlugin = async (
             )
           }
 
+          async function tryReplacementMain(
+            input: string | URL | Request,
+            init: RequestInit | undefined,
+            routing: RequestRouting,
+            laneStartRequest?: boolean,
+          ) {
+            const triedLogins = triedLoginsByTrace.get(routing.trace)
+            if (!triedLogins || routing.shared || hasSharedRouting()) return
+            const snapshot = await nativeAccounts.read(routing.modelId)
+            const storage = snapshot.policyStorage
+            if (getRoutingMode(storage) === 'sticky-balanced') return
+            const main = snapshot.accounts.find(
+              (account) => account.id === 'main',
+            )
+            if (
+              main?.type !== 'oauth' ||
+              !main.accountIdentity ||
+              !nativeAccountCanServe(main)
+            )
+              return
+            const credentialId = confirmedRefusalLogin(main)
+            if (!credentialId) return
+            const login = oauthLoginKey(main.accountIdentity, credentialId)
+            if (triedLogins.has(login)) return
+            if (
+              !quotaSnapshotPassesPolicy(
+                routingAccountQuota(main, storage),
+                storage,
+              )
+            )
+              return
+            try {
+              return await sendWithAccessToken(
+                input,
+                init,
+                routing.hostRequestId,
+                '',
+                routing.refusalFallbackMode,
+                routing.trace,
+                'main',
+                storage,
+                'main',
+                undefined,
+                laneStartRequest,
+                undefined,
+                undefined,
+                login,
+              )
+            } catch (error) {
+              init?.signal?.throwIfAborted()
+              if (!isAdvisedCredentialFailure(error)) throw error
+            }
+          }
+
           async function tryUsableFallbackAccounts(
             input: string | URL | Request,
             init: RequestInit | undefined,
@@ -9916,6 +10021,28 @@ const anthropicAuthPlugin = async (
                   routing.paidDecisionRetried = retryingPaidDecision = true
                   paidProof = undefined
                   checkedPaidQuota = false
+                  // A new main login did not get the original refusal. Try it
+                  // only for local ordered routing: shared routing and session
+                  // affinity must choose their own accounts on the host retry.
+                  if (currentResponse && currentResponse === refusal.main) {
+                    const replacement = await tryReplacementMain(
+                      input,
+                      init,
+                      routing,
+                      options?.laneStartRequest,
+                    )
+                    if (replacement) {
+                      const inspected = shouldFallbackResponse(
+                        replacement,
+                        storage,
+                      )
+                        ? { response: replacement, rateLimited: true }
+                        : await inspectStreamingRateLimit(replacement, trace)
+                      if (!inspected.rateLimited) return inspected.response
+                      attempted = true
+                      refusal.keep(inspected.response)
+                    }
+                  }
                   storage = await loadAccounts(
                     accountStoragePath,
                     routing.modelId,
