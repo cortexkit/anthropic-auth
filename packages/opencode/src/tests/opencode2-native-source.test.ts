@@ -2361,7 +2361,8 @@ describe('OC2 shared routing relay', () => {
     const f = await vaultWithFallback()
     f.setState(workLogin.credential_id, 'needs_reauth')
     await f.runtime.vault.refresh()
-    const clock = capacityClock()
+    // Advance for the retry pause, not for the deadline racing the offer read.
+    const clock = capacityClock([1_000])
     const native = source(f.runtime, f.paths, cleanups, clock)
     const host = await retryHost(native)
     const requests: Record<string, unknown>[] = []
@@ -2370,13 +2371,7 @@ describe('OC2 shared routing relay', () => {
       if (requests.length === 1) {
         f.setState(workLogin.credential_id, 'active')
         await f.runtime.vault.refresh()
-        return {
-          refused: {
-            code: 'account_selection_refused',
-            routing_code: 'account_selection_unavailable',
-            retry_after_secs: 1,
-          },
-        }
+        return selectionUnavailable(1)
       }
       return workLogin
     })
