@@ -337,6 +337,8 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
     onReload = reloaded.resolve
     return async () => {
       await Promise.race([reloaded.promise, Bun.sleep(2_000)])
+      // Let a second reload from the same action land before the count check.
+      await Bun.sleep(20)
       expect(reloads).toBe(before + 1)
     }
   }

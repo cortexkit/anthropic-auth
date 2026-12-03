@@ -726,26 +726,29 @@ test('a newer held header does not cancel a pending poll write (#910)', async ()
   }
 })
 
+const sameLoginReading = (utilization: string, at: number) => {
+  const headers = new Headers({
+    'anthropic-ratelimit-unified-5h-utilization': utilization,
+  })
+  return {
+    lineage: 'same-login',
+    accountUuid: 'same-account',
+    generalExhausted: Boolean(
+      quotaExhaustionFromHeaders(headers, undefined, at).five_hour,
+    ),
+    entry: {
+      quota: normalizeQuotaHeaders(headers, at),
+      checkedAt: at,
+      refreshAfter: at,
+    },
+  }
+}
+
 test('a same-millisecond header confirms exhaustion without replacing held quota', () => {
   const checkedAt = 2000
   const observations = new NativeQuotaObservations(() => checkedAt)
-  const reading = (utilization: string, at = checkedAt) => {
-    const headers = new Headers({
-      'anthropic-ratelimit-unified-5h-utilization': utilization,
-    })
-    return {
-      lineage: 'same-login',
-      accountUuid: 'same-account',
-      generalExhausted: Boolean(
-        quotaExhaustionFromHeaders(headers, undefined, at).five_hour,
-      ),
-      entry: {
-        quota: normalizeQuotaHeaders(headers, at),
-        checkedAt: at,
-        refreshAfter: at,
-      },
-    }
-  }
+  const reading = (utilization: string, at = checkedAt) =>
+    sameLoginReading(utilization, at)
   const rounded = reading('0.996')
   const confirmed = reading('1.0')
   const heldQuota = rounded.entry.quota
@@ -767,10 +770,22 @@ test('a same-millisecond header confirms exhaustion without replacing held quota
   expect(observations.get('main')?.entry.quota).toBe(heldQuota)
   expect(observations.hold('main', reading('0.996'))).toBe(false)
   expect(observations.get('main')?.generalExhausted).toBe(true)
+})
 
-  const next = reading('0.996', checkedAt + 1)
+test('a newer reading and then a different-lineage reading replace the held reading', () => {
+  const checkedAt = 2000
+  const observations = new NativeQuotaObservations(() => checkedAt)
+  expect(observations.hold('main', sameLoginReading('0.996', checkedAt))).toBe(
+    true,
+  )
+  expect(observations.hold('main', sameLoginReading('1.0', checkedAt))).toBe(
+    false,
+  )
+  expect(observations.get('main')?.generalExhausted).toBe(true)
+
+  const next = sameLoginReading('0.996', checkedAt + 1)
   const replacement = {
-    ...reading('1.0', checkedAt + 1),
+    ...sameLoginReading('1.0', checkedAt + 1),
     lineage: 'replacement-login',
   }
   expect(observations.hold('main', next)).toBe(true)
