@@ -39,9 +39,14 @@ interface Entry {
   tail: FullCacheTail
 }
 
+interface ActiveWrite {
+  key: string | symbol
+  published: Stats | undefined
+}
+
 interface PendingWrite {
-  action: () => Promise<void>
-  deleted: Stats | undefined
+  action: (active: ActiveWrite) => Promise<void>
+  deleteTarget: (() => Stats | undefined) | undefined
 }
 
 function tailDirectory(host: MessageThreadTailHost, root: string): string {
@@ -108,6 +113,7 @@ function entryFromBytes(bytes: Buffer): Entry | undefined {
 export class MessageThreadTailStore {
   readonly directory: string
   private writes?: Promise<void>
+  private active: ActiveWrite | undefined
   private readonly pending = new Map<string | symbol, PendingWrite>()
   private nextSweep = 0
 
@@ -217,13 +223,13 @@ export class MessageThreadTailStore {
   }
 
   private enqueue(
-    action: () => Promise<void>,
+    action: PendingWrite['action'],
     key: string | symbol = Symbol(),
-    deleted?: Stats,
+    deleteTarget?: PendingWrite['deleteTarget'],
   ): void {
     // Move a replacement to the end so pruning sees the latest submission order.
     this.pending.delete(key)
-    this.pending.set(key, { action, deleted })
+    this.pending.set(key, { action, deleteTarget })
     this.writes ??= Promise.resolve().then(async () => {
       for (;;) {
         const next = this.pending.entries().next()
@@ -233,7 +239,10 @@ export class MessageThreadTailStore {
         }
         const [nextKey, write] = next.value
         this.pending.delete(nextKey)
-        await write.action().catch(() => {})
+        const active = { key: nextKey, published: undefined }
+        this.active = active
+        await write.action(active).catch(() => {})
+        this.active = undefined
       }
     })
   }
@@ -244,41 +253,55 @@ export class MessageThreadTailStore {
     continued: boolean,
   ) {
     const path = this.pathFor(session)
-    let deleted: Stats | undefined
-    if (tail) deleted = this.pending.get(path)?.deleted
+    let deleteTarget: PendingWrite['deleteTarget']
+    if (tail) deleteTarget = this.pending.get(path)?.deleteTarget
     else {
       try {
-        // A later stat can identify a new file instead of the file to delete.
-        deleted = lstatSync(path, { throwIfNoEntry: false })
+        // An async stat can read a file that another writer publishes after the delete call.
+        const stat = lstatSync(path, { throwIfNoEntry: false })
+        const active = this.active
+        if (stat) deleteTarget = () => stat
+        else if (active?.key === path) deleteTarget = () => active.published
       } catch {
         // Without the file identity, a replacement cannot safely remove it.
       }
     }
-    const update = async () => {
+    const update = async (active: ActiveWrite) => {
       if (!(await this.directoryReady(Boolean(tail)))) return
       const now = this.now()
       if (tail && !fullCacheTailExpired(tail, now)) {
         const data = JSON.stringify({ v: 1, continued, tail })
         if (Buffer.byteLength(data) <= MAX_RECORD_BYTES) {
           try {
-            await this.publish(path, data)
+            active.published = await this.publish(path, data)
           } catch (error) {
-            if (deleted) await this.removeUnchanged(path, deleted)
+            const stat = deleteTarget?.()
+            if (stat) await this.removeUnchanged(path, stat)
             throw error
           }
         } else await rm(path, { force: true })
       } else await rm(path, { force: true })
       await this.prune(now)
     }
-    this.enqueue(update, path, deleted)
+    this.enqueue(update, path, deleteTarget)
   }
 
-  private async publish(path: string, data: string): Promise<void> {
+  private async publish(
+    path: string,
+    data: string,
+  ): Promise<Stats | undefined> {
     const temp = `${path}.${randomUUID()}.tmp`
     try {
       if (!(await createWindowsOwnerOnly(temp, data)))
         await writeFile(temp, data, { flag: 'wx', mode: 0o600 })
+      const staged = await lstat(temp).catch(() => undefined)
       await renameWithWindowsSharingRetry(temp, path)
+      if (!staged) return undefined
+      // Another writer can replace the file before this stat.
+      const published = await lstat(path).catch(() => undefined)
+      if (published?.dev === staged.dev && published.ino === staged.ino)
+        return published
+      return undefined
     } finally {
       await rm(temp, { force: true })
     }
