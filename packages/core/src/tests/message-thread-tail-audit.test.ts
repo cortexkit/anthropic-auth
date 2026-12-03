@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, renameSync } from 'node:fs'
 import * as filesystem from 'node:fs/promises'
 import {
   mkdir,
@@ -183,11 +183,9 @@ async function restartFixture(acceptContinuation = true) {
 
 test('the tail store coalesces queued updates to the same session', async () => {
   const root = await mkdtemp(join(tmpdir(), 'thread-tail-coalescing-'))
-  let writes = 0
-  const store = new MessageThreadTailStore('opencode2', root, () => {
-    writes++
-    return 100
-  })
+  const store = new MessageThreadTailStore('opencode2', root, () => 100)
+  const path = join(store.directory, tailFileName('session'))
+  const rename = spyOn(filesystem, 'rename')
   try {
     for (let acceptedAt = 0; acceptedAt < 10; acceptedAt++) {
       store.changed('session', { ...tail, acceptedAt }, true)
@@ -199,9 +197,62 @@ test('the tail store coalesces queued updates to the same session', async () => 
       await readFile(join(store.directory, name!), 'utf8'),
     )
     expect(saved).toMatchObject({ tail: { acceptedAt: 9 } })
-    expect(writes).toBeLessThanOrEqual(2)
+    expect(rename.mock.calls.filter(([, to]) => to === path)).toHaveLength(1)
   } finally {
     await store.drain()
+    rename.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test.each([
+  ['a failed replacement leaves the superseded delete in effect', false],
+  ['a failed replacement does not delete a newer file', true],
+] as const)('%s', async (_name, publishNewerFile) => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-failed-replacement-'))
+  const clock = () => 100
+  const store = new MessageThreadTailStore('opencode2', root, clock)
+  const other = new MessageThreadTailStore(
+    'opencode2',
+    join(root, 'other'),
+    clock,
+  )
+  const session = 'session'
+  const name = tailFileName(session)
+  const path = join(store.directory, name)
+  const newer = { ...tail, acceptedAt: 2 }
+  const originalRename = filesystem.rename
+  let failReplacement = false
+  const rename = spyOn(filesystem, 'rename').mockImplementation(
+    async (from, to) => {
+      if (failReplacement && to === path) throw new Error('Rename failed')
+      await originalRename(from, to)
+    },
+  )
+  try {
+    store.changed(session, tail, true)
+    await store.drain()
+    expect((await store.load(session))?.tail).toEqual(tail)
+    if (publishNewerFile) {
+      other.changed(session, newer, true)
+      await other.drain()
+    }
+
+    rename.mockClear()
+    failReplacement = true
+    store.changed(session, undefined, false)
+    if (publishNewerFile) renameSync(join(other.directory, name), path)
+    store.changed(session, { ...tail, acceptedAt: 1 }, true)
+    await store.drain()
+
+    expect(rename.mock.calls.filter(([, to]) => to === path)).toHaveLength(1)
+    expect((await store.load(session))?.tail).toEqual(
+      publishNewerFile ? newer : undefined,
+    )
+  } finally {
+    await store.drain()
+    await other.drain()
+    rename.mockRestore()
     await rm(root, { recursive: true, force: true })
   }
 })
