@@ -11,6 +11,7 @@ import {
   type LogTestRecord,
   type OAuthAccount,
   type OAuthQuotaSnapshot,
+  RefusalFallbackRoundEngine,
   setLogLevel,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
@@ -350,6 +351,195 @@ describe('auth.loader', () => {
           expect(await response.text()).toBe(paid ? 'ok' : 'primary refused')
         } finally {
           release.open()
+        }
+      })
+    }
+
+    for (const change of [
+      'room in the proved window',
+      'room only in the other window',
+      'a changed reset',
+      'a replacement login for the same account',
+      'a newly eligible fallback',
+      'a discarded quota save',
+    ] as const) {
+      test(`OC1 paid handoff rechecks ${change}`, async () => {
+        await useTempAccountFile(
+          harvestStorage([
+            ...(change === 'a newly eligible fallback'
+              ? createFallbackStorage().accounts.map((account) => ({
+                  ...account,
+                  enabled: false,
+                }))
+              : []),
+            apiFallbackForHeaderTests,
+          ]),
+        )
+        const lifetime = bodyLifetime()
+        let discardedSave = false
+        if (change === 'a discarded quota save') {
+          const factory = Core.createNativeAccountRuntime
+          const factorySpy = spyOn(
+            Core,
+            'createNativeAccountRuntime',
+          ).mockImplementation((options) => {
+            const runtime = factory(options)
+            const publish = runtime.publishLocal.bind(runtime)
+            runtime.publishLocal = (subject, patch, signal) => {
+              if (patch.quota?.source !== 'poll')
+                return publish(subject, patch, signal)
+              discardedSave = true
+              return Promise.resolve(false)
+            }
+            const authorize = runtime.authorizeApi.bind(runtime)
+            runtime.authorizeApi = async (...args) => {
+              await runtime.drainQuotaPublications()
+              quotaManager.clearMain()
+              return authorize(...args)
+            }
+            return runtime
+          })
+          lifetime.deferCleanup(() => factorySpy.mockRestore())
+        }
+        const plugin = await getPlugin()
+        const { quotaManager } = getPluginTestHandles(plugin)
+        const entered = lifetime.gate()
+        const release = lifetime.gate()
+        const sends: Array<string | null> = []
+        const polls: Array<string | null> = []
+        const reset = new Date(Date.now() + 3600_000).toISOString()
+        const nextReset = new Date(Date.now() + 7200_000).toISOString()
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              const authorization = new Headers(init?.headers).get(
+                'authorization',
+              )
+              if (extractUrl(input) === QUOTA_URL) {
+                polls.push(authorization)
+                return Response.json({
+                  five_hour: {
+                    utilization:
+                      polls.length > 1 &&
+                      (change === 'room in the proved window' ||
+                        change === 'a replacement login for the same account')
+                        ? 20
+                        : 100,
+                    resets_at:
+                      change === 'a changed reset' && polls.length > 1
+                        ? nextReset
+                        : reset,
+                  },
+                  ...(polls.length > 1 && {
+                    seven_day: { utilization: 20, resets_at: nextReset },
+                  }),
+                })
+              }
+              sends.push(authorization)
+              if (authorization === 'Bearer header-key')
+                return new Response('paid')
+              if (authorization === 'Bearer sk-ant-oat01-fallback-access')
+                return new Response('subscription')
+              return new Response('primary refused', { status: 429 })
+            },
+          ),
+        ) as unknown as typeof fetch
+        const loader = await plugin.auth.loader(
+          async () => ({ type: 'oauth' as const, ...syntheticMainHostAuth() }),
+          { models: {} },
+        )
+        const loadThinking = RefusalFallbackRoundEngine.prototype.loadThinking
+        const spy = spyOn(
+          RefusalFallbackRoundEngine.prototype,
+          'loadThinking',
+        ).mockImplementation(async function (
+          this: RefusalFallbackRoundEngine,
+          sessionId,
+        ) {
+          if (polls.length === 1 && change !== 'a discarded quota save') {
+            entered.open()
+            await release.wait
+          }
+          return loadThinking.call(this, sessionId)
+        })
+        lifetime.deferCleanup(() => spy.mockRestore())
+        const pending = loader.fetch(MESSAGES_URL, {
+          method: 'POST',
+          headers: {
+            'x-session-affinity': 'ses_paid_recheck',
+            'x-cortexkit-request-class': 'main',
+          },
+          body: JSON.stringify({
+            model: 'claude-opus-4-8',
+            max_tokens: 64,
+            messages: [{ role: 'user', content: 'new question' }],
+          }),
+        }) as Promise<Response>
+        lifetime.trackDetached(pending)
+        try {
+          if (change !== 'a discarded quota save') await entered.wait
+          if (change === 'a replacement login for the same account') {
+            await replacePoolMainLogin(
+              {
+                access: 'sk-ant-oat01-new-epoch',
+                refresh: 'new-epoch-refresh',
+                expires: Date.now() + 8 * 60 * 60_000,
+              },
+              { sameAccount: true },
+            )
+          } else if (change === 'a newly eligible fallback') {
+            if (!testContext.migratedPool)
+              throw new Error('Missing serving pool')
+            const runtime = createNativeAccountRuntime({
+              paths: testContext.migratedPool.paths,
+              host: 'opencode',
+            })
+            try {
+              await runtime.setEnabled('fallback-1', true)
+            } finally {
+              runtime.close()
+            }
+          } else if (change !== 'a discarded quota save') {
+            await quotaManager.refreshMain(poolMainIdentity(), '')
+            expect(polls).toHaveLength(2)
+          }
+        } finally {
+          release.open()
+        }
+        const response = await pending
+        const main = 'Bearer sk-ant-oat01-main-access'
+        switch (change) {
+          case 'room in the proved window':
+            expect(sends).toEqual([main])
+            expect(polls).toEqual([main, main, main])
+            expect(response.status).toBe(429)
+            expect(await response.text()).toBe('primary refused')
+            break
+          case 'room only in the other window':
+          case 'a changed reset':
+            expect(sends).toEqual([main, 'Bearer header-key'])
+            expect(polls).toEqual(
+              change === 'a changed reset' ? [main, main, main] : [main, main],
+            )
+            expect(await response.text()).toBe('paid')
+            break
+          case 'a replacement login for the same account':
+            expect(sends).toEqual([main])
+            expect(polls).toEqual([main, 'Bearer sk-ant-oat01-new-epoch'])
+            expect(response.status).toBe(429)
+            expect(await response.text()).toBe('primary refused')
+            break
+          case 'a newly eligible fallback':
+            expect(sends).toEqual([main, 'Bearer sk-ant-oat01-fallback-access'])
+            expect(polls).toEqual([main])
+            expect(await response.text()).toBe('subscription')
+            break
+          case 'a discarded quota save':
+            expect(discardedSave).toBe(true)
+            expect(sends).toEqual([main, 'Bearer header-key'])
+            expect(polls).toEqual([main])
+            expect(await response.text()).toBe('paid')
+            break
         }
       })
     }
