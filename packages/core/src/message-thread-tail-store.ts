@@ -256,15 +256,16 @@ export class MessageThreadTailStore {
     let deleteTarget: PendingWrite['deleteTarget']
     if (tail) deleteTarget = this.pending.get(path)?.deleteTarget
     else {
+      let stat: Stats | undefined
       try {
-        // An async stat can read a file that another writer publishes after the delete call.
-        const stat = lstatSync(path, { throwIfNoEntry: false })
-        const active = this.active
-        if (stat) deleteTarget = () => stat
-        else if (active?.key === path) deleteTarget = () => active.published
+        // An async stat could identify a file that a different writer publishes after this call.
+        stat = lstatSync(path, { throwIfNoEntry: false })
       } catch {
-        // Without the file identity, a replacement cannot safely remove it.
+        // A stat failure leaves only the active write as a possible target.
       }
+      const active = this.active
+      if (active?.key === path) deleteTarget = () => active.published ?? stat
+      else if (stat) deleteTarget = () => stat
     }
     const update = async (active: ActiveWrite) => {
       if (!(await this.directoryReady(Boolean(tail)))) return
