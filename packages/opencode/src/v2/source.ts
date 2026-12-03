@@ -1,4 +1,5 @@
 import {
+  type AccountQuotaWindow,
   type AnthropicBillingWarming,
   type ClaudeGateway,
   ConfirmedRefusals,
@@ -19,6 +20,7 @@ import {
   getKillswitchThresholdsForAccount,
   getMaxSameAccountWait,
   getQuotaCheckIntervalMs,
+  getQuotaNextRefreshAt,
   getRoutingMode,
   getScopedQuotaWindowForModel,
   getWaitForReset,
@@ -51,6 +53,7 @@ import {
   type OAuthQuotaSnapshot,
   type PrimeAccountEvidence,
   type ProviderAccountUuid,
+  parseQuotaResetTime,
   peekRoutingAccount,
   primeAccountEvidence,
   provedLimitWindows,
@@ -185,10 +188,14 @@ type Retry = {
 }
 
 const GENERAL_QUOTA_WINDOWS = ['five_hour', 'seven_day'] as const
+type GeneralQuotaWindow = (typeof GENERAL_QUOTA_WINDOWS)[number]
 
-type PaidProof = {
+type PaidReading = {
   readonly lineage: string
   readonly reply: OAuthQuotaSnapshot
+}
+type PaidProof = PaidReading & {
+  readonly disqualified: Partial<Record<GeneralQuotaWindow, AccountQuotaWindow>>
 }
 type PaidChoice = {
   readonly accountId: string
@@ -684,8 +691,17 @@ export function createNativeAnthropicSource(
   }
   // Record the login that actually went out, not its slot: a slot may name a
   // different subscription by the time the request considers paying.
-  const triedSubscriptions = new Map<string, Map<string, Set<string>>>()
-  const rememberSubscription = (chain: RequestChain, login: RoutingLogin) => {
+  type TriedSubscriptions = { logins: Set<string>; slots: Map<string, string> }
+  const triedSubscriptions = new Map<string, Map<string, TriedSubscriptions>>()
+  const triedFor = (chain: RequestChain) =>
+    chain.hostRequestId
+      ? triedSubscriptions.get(chain.sessionID)?.get(chain.hostRequestId)
+      : undefined
+  const rememberSubscription = (
+    chain: RequestChain,
+    accountId: string,
+    login: RoutingLogin,
+  ) => {
     if (!chain.hostRequestId) return
     let requests = triedSubscriptions.get(chain.sessionID)
     if (!requests) {
@@ -694,14 +710,16 @@ export function createNativeAnthropicSource(
     }
     let tried = requests.get(chain.hostRequestId)
     if (!tried) {
-      tried = new Set()
+      tried = { logins: new Set(), slots: new Map() }
       requests.set(chain.hostRequestId, tried)
       if (requests.size > MAX_CHAINS_PER_SESSION) {
         const oldest = requests.keys().next().value
         if (oldest !== undefined) requests.delete(oldest)
       }
     }
-    tried.add(routingLoginKey(login))
+    const loginKey = routingLoginKey(login)
+    tried.logins.add(loginKey)
+    tried.slots.set(accountId, loginKey)
   }
   const takePaidChoice = (
     scope: NativeAnthropicSendScope,
@@ -811,7 +829,7 @@ export function createNativeAnthropicSource(
   // body has already ended when the host asks whether the reply may continue.
   const servedAccounts = new Map<
     string,
-    { scope: RequestScope; account: NativeAccountView }
+    { scope: RequestScope & RequestChain; account: NativeAccountView }
   >()
   const reported = new WeakSet<NativeCustodyReceipt>()
   let closed = false
@@ -881,8 +899,47 @@ export function createNativeAnthropicSource(
         }
       : current
   }
+  // Keep the paid probe's positive reading through reselect and authorization
+  // even when its detached save failed. It only augments the same login's
+  // fresh quota; no other slot or replacement login inherits it.
+  let mainDisproof: PaidReading | undefined
+  const withMainDisproof = (
+    account: NativeAccountView,
+    view: NativeAccountSnapshot,
+  ) => {
+    const reading = mainDisproof
+    if (
+      view.mode !== 'local' ||
+      account.id !== 'main' ||
+      !reading ||
+      account.accountIdentity !== reading.reply.accountIdentity ||
+      nativeLocalQuotaLineage(account.binding) !== reading.lineage
+    )
+      return account
+    const { reply } = reading
+    const now = Date.now()
+    if (
+      getQuotaNextRefreshAt(
+        reply,
+        view.policyStorage,
+        quotaSnapshotCheckedAt(reply),
+      ) <= now
+    )
+      return account
+    return { ...account, quota: joinQuota(account.quota, reply, now) }
+  }
   const readSnapshot = (signal: AbortSignal, modelID?: string) =>
-    raceWithSignal(signal, () => runtime.read(modelID))
+    raceWithSignal(signal, async () => {
+      const snapshot = await runtime.read(modelID)
+      return mainDisproof
+        ? {
+            ...snapshot,
+            accounts: snapshot.accounts.map((account) =>
+              withMainDisproof(account, snapshot),
+            ),
+          }
+        : snapshot
+    })
   const resolveModel = (scope: NativeAnthropicSendScope, signal: AbortSignal) =>
     raceWithSignal(signal, async () =>
       remapModelId(
@@ -1339,7 +1396,12 @@ export function createNativeAnthropicSource(
           runtime.authorizeLocal(account.id, {
             signal: active.signal,
             policy: (row, view) =>
-              routingRelay.policy(input.sessionID, row, view, modelID),
+              routingRelay.policy(
+                input.sessionID,
+                withMainDisproof(row, view),
+                view,
+                modelID,
+              ),
           }),
         )
         active.signal.throwIfAborted()
@@ -1360,6 +1422,60 @@ export function createNativeAnthropicSource(
   }
   const primaryOAuth = (snapshot: NativeAccountSnapshot) =>
     snapshot.accounts.find((row) => row.id === 'main' && row.type === 'oauth')
+  // Weak references let observations reach proofs during authorization and
+  // handoff without keeping an ended or abandoned request alive.
+  const livePaidProofs = new Set<WeakRef<PaidProof>>()
+  const recordPaidDisproof = (
+    proof: PaidProof,
+    quota: OAuthQuotaSnapshot | undefined,
+  ) => {
+    if (!quota || quota.accountIdentity !== proof.reply.accountIdentity) return
+    for (const name of GENERAL_QUOTA_WINDOWS) {
+      const proved = proof.reply[name]
+      const current = quota[name]
+      if (
+        !proved ||
+        !current ||
+        current.checkedAt < proved.checkedAt ||
+        current.checkedAt < (proof.disqualified[name]?.checkedAt ?? -1)
+      )
+        continue
+      const currentReset = parseQuotaResetTime(current.resetsAt ?? '')
+      if (
+        current.remainingPercent > 0 ||
+        (Number.isFinite(currentReset) &&
+          currentReset !== parseQuotaResetTime(proved.resetsAt ?? ''))
+      )
+        proof.disqualified[name] = current
+    }
+  }
+  const observePaidReading = (
+    lineage: string | undefined,
+    quota: OAuthQuotaSnapshot,
+  ) => {
+    if (!lineage) return
+    for (const ref of livePaidProofs) {
+      const proof = ref.deref()
+      if (!proof) livePaidProofs.delete(ref)
+      else if (lineage === proof.lineage) recordPaidDisproof(proof, quota)
+    }
+    if (
+      mainDisproof?.lineage === lineage &&
+      quota.accountIdentity === mainDisproof.reply.accountIdentity &&
+      GENERAL_QUOTA_WINDOWS.some((name) => {
+        const carried = mainDisproof?.reply[name]
+        const latest = quota[name]
+        return (
+          carried &&
+          carried.remainingPercent > 0 &&
+          latest &&
+          latest.checkedAt >= carried.checkedAt &&
+          latest.remainingPercent < carried.remainingPercent
+        )
+      })
+    )
+      mainDisproof = undefined
+  }
   const paidProofStillApplies = (
     snapshot: NativeAccountSnapshot,
     scope: NativeAnthropicSendScope,
@@ -1376,42 +1492,30 @@ export function createNativeAnthropicSource(
     )
       return false
     const observed = runtime.quotaObservations.get(main.id)
-    const readings = [
-      main.quota,
-      observed?.lineage === proof.lineage ? observed.entry.quota : undefined,
-    ]
-    // Missing bookkeeping cannot revoke the raw reply. A newer reading of
-    // the proved window can revoke it, but room in a different window can't.
+    // Outside this source, a reading whose save fails before this check can
+    // disappear from the runtime view. Readings seen here survive publication.
+    recordPaidDisproof(proof, main.quota)
+    if (observed?.lineage === proof.lineage)
+      recordPaidDisproof(proof, observed.entry.quota)
+    // An agreeing tie or room in a different window cannot revoke a proof.
     const now = Date.now()
     const liveWindow = GENERAL_QUOTA_WINDOWS.some((name) => {
       const read = reply[name]
-      const resetsAt = read?.resetsAt
+      const resetsAt = parseQuotaResetTime(read?.resetsAt ?? '')
       return (
         read !== undefined &&
-        resetsAt !== undefined &&
+        Number.isFinite(resetsAt) &&
+        !proof.disqualified[name] &&
         quotaPollProvesGeneralExhaustion(
           { source: quotaFieldSource(reply, name), [name]: read },
           now,
-        ) &&
-        !readings.some((quota) => {
-          const current = quota?.[name]
-          return (
-            quota?.accountIdentity === reply.accountIdentity &&
-            current !== undefined &&
-            current.checkedAt > read.checkedAt &&
-            (current.remainingPercent > 0 ||
-              (current.resetsAt !== undefined &&
-                Date.parse(current.resetsAt) !== Date.parse(resetsAt)))
-          )
-        })
+        )
       )
     })
     // Main stays blocked by the live proved window, even if saving its
     // reading failed. Any other available, untried login gets priority.
     const mainLogin = routingLoginKey(main)
-    const tried = scope.hostRequestId
-      ? triedSubscriptions.get(scope.sessionID)?.get(scope.hostRequestId)
-      : undefined
+    const tried = triedFor(scope)?.logins
     return (
       liveWindow &&
       !snapshot.accounts.some((account) => {
@@ -1420,7 +1524,9 @@ export function createNativeAnthropicSource(
         return (
           login !== mainLogin &&
           !tried?.has(login) &&
-          (account.source !== 'local' || account.binding !== undefined) &&
+          (account.source !== 'local' ||
+            (account.binding !== undefined &&
+              (account.localRefreshBackoffUntil ?? 0) <= now)) &&
           account.localAuthDecline === undefined &&
           account.state !== 'unsupported-access' &&
           eligible(account, snapshot, modelID, scope) &&
@@ -1430,12 +1536,15 @@ export function createNativeAnthropicSource(
     )
   }
   const paidProbe = (active: { signal: AbortSignal }) => {
-    let result: Promise<OAuthQuotaSnapshot | undefined> | undefined
+    type ProbeReading = PaidReading & { proof?: PaidProof }
+    let result: Promise<ProbeReading | undefined> | undefined
     // The terminal-hold check and the fallback check are part of one decision.
     // A response-text probe and the actual retry chooser have separate polls.
-    return () =>
+    return (main: NativeAccountView) =>
       (result ??= (async () => {
-        let raw: OAuthQuotaSnapshot | undefined
+        let raw: ProbeReading | undefined
+        const lineage = nativeLocalQuotaLineage(main.binding)
+        if (!lineage) return undefined
         try {
           await raceWithSignal(active.signal, () =>
             runtime.fetchQuota(
@@ -1445,7 +1554,13 @@ export function createNativeAnthropicSource(
               undefined,
               undefined,
               (reply) => {
-                raw = reply
+                if (reply.accountIdentity !== main.accountIdentity) return
+                observePaidReading(lineage, reply)
+                raw = { lineage, reply }
+                if (quotaPollProvesGeneralExhaustion(reply)) {
+                  raw.proof = { lineage, reply, disqualified: {} }
+                  livePaidProofs.add(new WeakRef(raw.proof))
+                }
               },
             ),
           )
@@ -1475,9 +1590,14 @@ export function createNativeAnthropicSource(
     )?.id
     if (!main?.accountIdentity || !lineage || accountId === undefined)
       return undefined
-    const reply = await poll()
-    if (!reply || reply.accountIdentity !== main.accountIdentity)
+    const reading = await poll(main)
+    if (
+      !reading ||
+      reading.lineage !== lineage ||
+      reading.reply.accountIdentity !== main.accountIdentity
+    )
       return undefined
+    const { reply, proof } = reading
     // A saved zero can keep main out of the subscription pool or set the
     // timing for a hold. A positive reply warrants rebuilding that choice.
     if (
@@ -1486,10 +1606,12 @@ export function createNativeAnthropicSource(
           (main.quota?.[key]?.remainingPercent ?? 1) <= 0 &&
           (reply[key]?.remainingPercent ?? 0) > 0,
       )
-    )
+    ) {
+      if (onSavedZeroDisproved) mainDisproof = { lineage, reply }
       onSavedZeroDisproved?.()
-    if (!quotaPollProvesGeneralExhaustion(reply)) return undefined
-    return { accountId, proof: { lineage, reply }, direct }
+    }
+    if (!proof || !quotaPollProvesGeneralExhaustion(reply)) return undefined
+    return { accountId, proof, direct }
   }
   const terminalPoolDecision = async (
     input: ChooseAccountInput,
@@ -2051,6 +2173,13 @@ export function createNativeAnthropicSource(
                 active.signal,
                 undefined,
                 'admission',
+                (reply) => {
+                  if (reply.accountIdentity === account.accountIdentity)
+                    observePaidReading(
+                      nativeLocalQuotaLineage(account.binding),
+                      reply,
+                    )
+                },
               ),
             )
             refreshed = true
@@ -2140,13 +2269,35 @@ export function createNativeAnthropicSource(
       // An exhausted window with no routing pool name cannot go on the wire.
       // If no hold or continue applies, leave the failed login out of the ask.
       const refusedStatus = input.rerouteFrom?.limit.status
+      const served =
+        lastRefuser === undefined
+          ? undefined
+          : servedAccounts.get(key(input, lastRefuser))
       const refusedLogin =
-        sharedRouting && input.phase === 'retry' && lastRefuser !== undefined
-          ? (servedAccounts.get(key(input, lastRefuser))?.account ??
+        input.phase === 'retry' && lastRefuser !== undefined
+          ? ((served?.scope.hostRequestId === input.hostRequestId
+              ? served?.account
+              : undefined) ??
             snapshot.accounts.find((account) => account.id === lastRefuser))
           : undefined
+      // The slot may now hold another login, or the refuser may have moved.
+      // Use the login that actually went out when the host identified its chain.
+      const lastRefuserLogin =
+        (lastRefuser === undefined
+          ? undefined
+          : triedFor(input)?.slots.get(lastRefuser)) ??
+        (refusedLogin &&
+        (refusedLogin.accountIdentity || refusedLogin.credentialId)
+          ? routingLoginKey(refusedLogin)
+          : undefined)
+      const isLastRefuser = (account: NativeAccountView) =>
+        lastRefuserLogin === undefined
+          ? account.id === lastRefuser
+          : routingLoginKey(account) === lastRefuserLogin
       const removal =
+        sharedRouting &&
         refusedLogin?.type === 'oauth' &&
+        isLastRefuser(refusedLogin) &&
         (isRemovalStatus(refusedStatus, snapshot.policyStorage) ||
           (refusedStatus === 429 &&
             !continueFrom &&
@@ -2268,7 +2419,9 @@ export function createNativeAnthropicSource(
         )
         const excluded = input.phase === 'retry' ? input.excluded : undefined
         const previouslyRefused = (account: NativeAccountView) =>
-          excluded?.includes(account.id)
+          account.id === lastRefuser
+            ? isLastRefuser(account)
+            : excluded?.includes(account.id)
         const checkedHostBlockers = new Map<
           string,
           NonNullable<RetryAccountCandidate['hostBlocker']> | null
@@ -2299,14 +2452,14 @@ export function createNativeAnthropicSource(
               const ineligibleReason: WarmRetryRejection | undefined =
                 eligibleIds.has(id)
                   ? undefined
-                  : id === lastRefuser || isRemoved(input, account)
+                  : isLastRefuser(account) || isRemoved(input, account)
                     ? 'excluded'
                     : (limits?.[0] ??
                       (blocker
                         ? 'quota-exhausted'
                         : !oauthIds.has(id)
                           ? 'credential-unavailable'
-                          : excluded?.includes(id)
+                          : previouslyRefused(account)
                             ? 'excluded'
                             : 'not-candidate'))
               return {
@@ -2334,7 +2487,7 @@ export function createNativeAnthropicSource(
           }))
           const supportedHold =
             !advice.hold ||
-            (input.phase === 'retry' && lastRefuser === account?.id)
+            (input.phase === 'retry' && !!account && isLastRefuser(account))
           const implicitHoldUntil =
             continueFrom &&
             !advice.hold &&
@@ -2342,15 +2495,13 @@ export function createNativeAnthropicSource(
               ? proved?.holdUntilMs
               : undefined
           const retainMs =
-            account && account.id === lastRefuser
-              ? retainDelay(account)
-              : undefined
+            account && isLastRefuser(account) ? retainDelay(account) : undefined
           const acceptsRoutingPick = (pick: NativeAccountView) => {
             if (confirmedBlocker(input, pick, modelID, true)) {
               refusedRoutingPick = true
               return false
             }
-            if (pick.id === lastRefuser && retainMs === undefined) return false
+            if (isLastRefuser(pick) && retainMs === undefined) return false
             return input.phase !== 'retry' || !blockerFor(pick)
           }
           if (
@@ -2460,7 +2611,7 @@ export function createNativeAnthropicSource(
           grantedHolds.delete(input.sessionID)
         if (proved?.holdUntilMs !== undefined) {
           const account = snapshot.accounts.find(
-            (row) => row.id === lastRefuser && sameAccount(row, proved.account),
+            (row) => isLastRefuser(row) && sameAccount(row, proved.account),
           )
           if (
             account &&
@@ -2469,7 +2620,7 @@ export function createNativeAnthropicSource(
           )
             return localLimitHold(account, proved.holdUntilMs)
         }
-        const refused = oauth.find((row) => row.id === lastRefuser)
+        const refused = oauth.find(isLastRefuser)
         const retainMs = refused && retainDelay(refused)
         if (retainMs !== undefined)
           return startRateLimitHold(
@@ -2540,7 +2691,7 @@ export function createNativeAnthropicSource(
         // revisit an earlier refuser if no untried account can serve.
         const exhausted: StickyQuotaBlocker[] = []
         const usable = oauth.filter((account) => {
-          if (account.id === lastRefuser) return false
+          if (isLastRefuser(account)) return false
           const blocked = blockerFor(account)
           if (blocked) exhausted.push(blocked)
           return !blocked
@@ -2607,7 +2758,7 @@ export function createNativeAnthropicSource(
             advice,
           )?.delayMs
           if (delayMs === undefined) return undefined
-          const held = oauth.find((account) => account.id === lastRefuser)
+          const held = oauth.find(isLastRefuser)
           if (held) permitHeldAdmission(input, held, modelID)
           startRoutingWait({
             sessionId: input.sessionID,
@@ -2761,7 +2912,7 @@ export function createNativeAnthropicSource(
         let earliestCheck = Infinity
         for (const { account, retryAt } of validationWaits)
           if (
-            account.id !== lastRefuser &&
+            !isLastRefuser(account) &&
             !blockerFor(account) &&
             routingRelay.policy(input.sessionID, account, snapshot, modelID)
               .status === 'allowed'
@@ -3121,7 +3272,12 @@ export function createNativeAnthropicSource(
                   scope.sessionID,
                   extraRules.kind,
                 )
-              : routingRelay.policy(scope.sessionID, row, view, modelID),
+              : routingRelay.policy(
+                  scope.sessionID,
+                  withMainDisproof(row, view),
+                  view,
+                  modelID,
+                ),
         }),
       )
       active.signal.throwIfAborted()
@@ -3244,6 +3400,7 @@ export function createNativeAnthropicSource(
       if (input.route === 'oauth' && state)
         rememberSubscription(
           input,
+          input.accountId,
           servingRoutingLogin(state, input.provenance),
         )
     },
@@ -3603,6 +3760,11 @@ export function createNativeAnthropicSource(
         ...normalizeQuotaHeaders(headers, receivedAt),
         ...(identity ? { accountIdentity: identity } : {}),
       }
+      if (input.provenance.kind === 'local')
+        observePaidReading(
+          nativeLocalQuotaLineage(input.provenance.subject.binding),
+          incoming,
+        )
       const previous = state.quota
       const quota =
         previous?.accountIdentity !== undefined &&
