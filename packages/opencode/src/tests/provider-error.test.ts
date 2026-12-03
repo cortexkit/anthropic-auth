@@ -13,6 +13,7 @@ import {
   getLogLevel,
   type LogTestRecord,
   type NativeCustodyClient,
+  NativeCustodyError,
   type NativePoolPaths,
   PrimeManager,
   resetClaudeCodeIdentityCachesForTest,
@@ -609,6 +610,23 @@ async function visible(request: Promise<Response>) {
     return { status: undefined, text: error.message }
   }
 }
+
+test('OC1 shows the vault outage message without sending a request', async () => {
+  const { owner, client } = await vaultFixture()
+  const plugin = await createPlugin(owner, client)
+  const { nativeAccounts } = getPluginTestHandles(plugin)
+  const authorize = spyOn(nativeAccounts, 'authorizeVault').mockRejectedValue(
+    new NativeCustodyError('vault-unreachable'),
+  )
+  lifetimes.deferCleanup(() => authorize.mockRestore())
+
+  const seen = await visible(sendNative(owner, plugin, 'oc1-vault-outage'))
+  expect(authorize).toHaveBeenCalled()
+  expect(seen).toEqual({
+    status: undefined,
+    text: 'The vault could not be reached. Claude requests fail until it answers again.',
+  })
+})
 
 test('OC1 vault direct HTTP error omits the send credential and keeps status and type', async () => {
   const { owner, client } = await vaultFixture()

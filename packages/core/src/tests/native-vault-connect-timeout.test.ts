@@ -189,7 +189,7 @@ test('each vault connect and route-open attempt keeps its two-second bound', asy
   }
 }, 8_000)
 
-test('cold authorization exhausts the ten-second young-outage wait with the unavailable error', async () => {
+test('cold authorization reports vault-unreachable after the ten-second young-outage wait', async () => {
   const clock = vaultOutageClock(0)
   const durations: number[] = []
   const custody = createNativeCustody({
@@ -204,8 +204,9 @@ test('cold authorization exhausts the ten-second young-outage wait with the unav
         clock.setTimeout(() => {
           durations.push(clock.now() - started)
           reject(
-            Object.assign(new Error('Synthetic vault unreachable'), {
+            Object.assign(new Error('Private vault endpoint detail'), {
               code: 'ECONNREFUSED',
+              cause: new Error('Private transport detail'),
             }),
           )
         }, 2_000)
@@ -223,7 +224,12 @@ test('cold authorization exhausts the ten-second young-outage wait with the unav
       )
       .catch((failure: unknown) => failure)
     expect(error).toBeInstanceOf(NativeCustodyError)
-    expect(error).toMatchObject({ code: 'unavailable' })
+    expect(error).toMatchObject({
+      code: 'vault-unreachable',
+      message:
+        'The vault could not be reached. Claude requests fail until it answers again.',
+    })
+    expect(error).not.toHaveProperty('cause')
     expect(clock.now()).toBe(10_000)
     expect(durations.length).toBeGreaterThan(1)
     expect(durations.every((ms) => ms === 2_000)).toBe(true)

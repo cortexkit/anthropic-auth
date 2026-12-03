@@ -42,6 +42,7 @@ export function nativeAccountRefusal(
   switch (error.code) {
     case 'closed':
     case 'unavailable':
+    case 'vault-unreachable':
     case 'roster-busy':
     case 'insufficient-validity':
       return undefined

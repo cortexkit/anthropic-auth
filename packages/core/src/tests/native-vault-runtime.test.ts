@@ -1824,7 +1824,7 @@ for (const remaining of [59_999, 60_000]) {
     f.clock(now + 3_600_000 - remaining)
     f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
     await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-      code: 'unavailable',
+      code: 'vault-unreachable',
     })
   })
 }
@@ -1840,7 +1840,7 @@ test('vault explicit refusal and unknown failure discard the kept receipt', asyn
     })
     f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
     await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-      code: 'unavailable',
+      code: 'vault-unreachable',
     })
   }
 })
@@ -1855,7 +1855,7 @@ test('vault roster removal forgets a receipt even if the same binding returns', 
   await f.runtime.refresh()
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1867,7 +1867,7 @@ test('vault decline forgets a receipt even if reenabled before the next send', a
   await f.runtime.setEnabled('main', true)
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1881,7 +1881,7 @@ test('vault rebinding forgets a receipt even if the original account returns', a
   await f.runtime.refresh()
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1898,7 +1898,7 @@ test('vault kept receipt 401 neither retries nor reports and drops the receipt',
   expect(f.counts.gets).toBe(gets)
   expect(f.reports).toHaveLength(0)
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1915,7 +1915,7 @@ for (const failedReport of [false, true]) {
     expect(f.reports).toHaveLength(failedReport ? 0 : 1)
     f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
     await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-      code: 'unavailable',
+      code: 'vault-unreachable',
     })
   })
 }
@@ -1929,7 +1929,7 @@ test('fresh vault runtime has no kept receipt after host restart', async () => {
   deferCleanup(() => restarted.close())
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(restarted.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1943,7 +1943,7 @@ test('adapter shutdown closed is not a vault outage', async () => {
   })
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNREFUSED' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1960,7 +1960,7 @@ test('vault disconnect closes retained custody before reenrollment', async () =>
   await writeFile(tokenPath, token, { mode: 0o600 })
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNREFUSED' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1976,7 +1976,7 @@ test('roster publication invalidates other live vault runtimes', async () => {
   await publisher.refresh()
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1989,7 +1989,7 @@ test('kept receipt retry admission forgets before any later 401 reporting', asyn
   expect(await f.runtime.prepareRetry(kept)).toMatchObject({ retry: false })
   expect(f.reports).toHaveLength(0)
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -2006,7 +2006,7 @@ test('vault enrollment revocation closes custody and forgets its receipt', async
   expect(f.counts.closes).toBe(1)
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -2095,7 +2095,7 @@ test('observed roster credential type change forgets the OAuth receipt', async (
   })
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -2112,18 +2112,33 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 test('during a vault outage a second request serves the kept receipt without a vault read', async () => {
   const f = await fixture()
+  const records: LogTestRecord[] = []
+  const previousLevel = getLogLevel()
+  setLogLevel('debug')
+  __setLogTestSink((record) => {
+    if (record.channel === 'claustrum') records.push(record)
+  })
+  deferCleanup(() => {
+    __setLogTestSink(null)
+    setLogLevel(previousLevel)
+  })
+  f.rows([listed, { ...listed, id: 'private-skipped-record', accountId: '' }])
   await f.runtime.refresh()
+  f.rows([listed])
   const first = await f.runtime.authorize('main')
   f.failure(unreachable())
   // Hold the background probe's listing open, so the sends below can be seen
   // to complete without waiting for it.
   const probeEntered = gate()
   const probeRelease = gate()
-  f.client.listScoped = async () => {
-    f.counts.lists++
+  const probeAnswered = gate()
+  const listScoped = f.client.listScoped
+  f.client.listScoped = async (token) => {
+    const answer = await listScoped(token)
     probeEntered.open()
     await probeRelease.wait
-    throw unreachable()
+    probeAnswered.open()
+    return answer
   }
   // The send that finds the vault unreachable asks it once, then serves the kept receipt.
   const discovered = await f.runtime.authorize('main')
@@ -2147,10 +2162,39 @@ test('during a vault outage a second request serves the kept receipt without a v
   // While that probe runs (and within a second of it) no other probe starts.
   const third = await f.runtime.authorize('main')
   expect(third.fromKeptReceipt).toBe(true)
-  await settle()
+  await new Promise<void>((resolve) => setImmediate(resolve))
   expect(f.counts.gets).toBe(2)
   expect(f.counts.lists).toBe(lists + 1)
+  const beforeRecovery: LogTestRecord[] = [
+    {
+      level: 'warn',
+      channel: 'claustrum',
+      message: 'Native custody inventory record skipped',
+      payload: undefined,
+    },
+    {
+      level: 'warn',
+      channel: 'claustrum',
+      message: 'vault unreachable; Claude requests fail until it answers',
+      payload: { class: 'vault-unreachable' },
+    },
+  ]
+  expect(records).toEqual(beforeRecovery)
+  f.clock(now + 4_500)
   probeRelease.open()
+  await probeAnswered.wait
+  await settle()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  expect(f.counts.lists).toBe(lists + 1)
+  expect(records).toEqual([
+    ...beforeRecovery,
+    {
+      level: 'info',
+      channel: 'claustrum',
+      message: 'vault reachable again',
+      payload: { downMs: 4_500 },
+    },
+  ])
 })
 
 test('our own closed refusal is not a vault outage, so another account still reads the vault', async () => {
@@ -2497,7 +2541,7 @@ for (const code of ['not_found', 'enrollment_revoked'] as const) {
     f.failure(unreachable())
     expect(f.counts.closes).toBe(code === 'enrollment_revoked' ? 1 : 0)
     await expect(f.finish(w.runtime.authorize('main'))).rejects.toMatchObject({
-      code: 'unavailable',
+      code: 'vault-unreachable',
     })
   })
 }

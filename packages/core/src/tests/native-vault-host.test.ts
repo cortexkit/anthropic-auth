@@ -13,7 +13,13 @@ import { fileURLToPath } from 'node:url'
 import * as claustrum from '@cortexkit/common-auth/claustrum'
 import * as locks from '@cortexkit/common-auth/fs'
 import { getHostClaustrumEnrollmentPaths } from '../claustrum-enrollment.ts'
-import { logger } from '../logger.ts'
+import {
+  __setLogTestSink,
+  getLogLevel,
+  type LogTestRecord,
+  logger,
+  setLogLevel,
+} from '../logger.ts'
 import { createNativeAccountRuntime } from '../native-account-runtime.ts'
 import {
   createNativeCustody,
@@ -363,15 +369,37 @@ for (const failure of ['absent', 'throws'] as const) {
     const tokenRead = mock(async () => {
       throw new Error('token read forbidden')
     })
+    const claustrumLogs: LogTestRecord[] = []
+    const previousLevel = getLogLevel()
+    setLogLevel('info')
+    __setLogTestSink((record) => {
+      if (record.channel === 'claustrum') claustrumLogs.push(record)
+    })
+    cleanup.push(() => {
+      __setLogTestSink(null)
+      setLogLevel(previousLevel)
+    })
     expect(
       await readNativeEnrollmentMode('opencode', f.env, {
         enrollmentAuthority: claustrum.vaultAuthority,
         readClaustrumEnrollmentStatus: tokenRead,
       }),
     ).toBe('claustrum')
-    await expect(f.runtime.vault.refresh()).rejects.toMatchObject({
-      code: 'unavailable',
-    })
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(f.runtime.vault.refresh()).rejects.toMatchObject({
+        code: 'vault-unreachable',
+        message:
+          'The vault could not be reached. Claude requests fail until it answers again.',
+      })
+    }
+    const loss: LogTestRecord = {
+      level: 'warn',
+      channel: 'claustrum',
+      message: 'vault unreachable; Claude requests fail until it answers',
+      payload: { class: 'vault-unreachable' },
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(claustrumLogs).toEqual([loss])
     expect(await f.runtime.authorizeLocal('main')).toEqual({
       status: 'refused',
       reason: 'custody-mode',
@@ -391,6 +419,7 @@ for (const failure of ['absent', 'throws'] as const) {
     expect(tokenRead).not.toHaveBeenCalled()
     expect(f.refreshToken).not.toHaveBeenCalled()
     expect(await f.bytes()).toEqual(f.before)
+    f.advance(3_000)
     const accessor = host(f.relay)
     await f.runtime.vault.refresh()
     const snapshot = await f.runtime.read()
@@ -402,6 +431,16 @@ for (const failure of ['absent', 'throws'] as const) {
     expect(accessor).toHaveBeenCalledTimes(1)
     expect(f.readToken).not.toHaveBeenCalled()
     expect(await f.bytes()).toEqual(f.before)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(claustrumLogs).toEqual([
+      loss,
+      {
+        level: 'info',
+        channel: 'claustrum',
+        message: 'vault reachable again',
+        payload: { downMs: 3_000 },
+      },
+    ])
   })
 }
 
@@ -1380,7 +1419,7 @@ test('client replacement preserves retain changes made while its roster proof aw
   await expect(
     timers.finish(custody.authorize(identity)),
   ).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 

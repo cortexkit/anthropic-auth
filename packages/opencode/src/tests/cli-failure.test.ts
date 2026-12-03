@@ -205,6 +205,7 @@ test('fixed remedies and validated closed codes are admitted word for word', () 
     new NativePiAuthSlotError('invalid-auth'),
     new NativeCustodyError('invalid-token'),
     new NativeCustodyError('not-enrolled'),
+    new NativeCustodyError('vault-unreachable'),
     new NativeCustodyError('placeholder-refresh'),
     new NativeCustodyError('invalid-order'),
     // These constructors are not public, so instantiate them here to check

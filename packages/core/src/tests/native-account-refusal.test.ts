@@ -35,6 +35,7 @@ test.each([
 
 test.each([
   'unavailable',
+  'vault-unreachable',
   'closed',
   'roster-busy',
   'insufficient-validity',
