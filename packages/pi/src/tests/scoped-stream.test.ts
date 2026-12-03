@@ -6659,7 +6659,7 @@ test('Pi hints the account with live cache activity instead of the pin', async (
 })
 
 for (const condition of ['disabled', 'signed out', 'unservable']) {
-  test(`Pi omits the warm hint for a pinned account that is ${condition}`, async () => {
+  test(`Pi waits without a warm hint when its pinned account is ${condition}`, async () => {
     const f = await vaultWarmHintFixture()
     expect((await f.send()).stopReason).toBe('stop')
     f.noAdvice()
@@ -6677,7 +6677,7 @@ for (const condition of ['disabled', 'signed out', 'unservable']) {
     expect((await f.send()).stopReason).toBe('stop')
     expect(f.requests).toEqual([
       { ...expectedVaultRoutingAsk(true), waits_for_selection: true },
-      expectedVaultRoutingAsk(false),
+      { ...expectedVaultRoutingAsk(false), waits_for_selection: true },
     ])
   })
 }

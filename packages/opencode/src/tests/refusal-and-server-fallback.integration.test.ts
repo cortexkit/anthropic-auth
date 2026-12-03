@@ -32,9 +32,11 @@ import {
 } from './support/opencode1-loader-setup.ts'
 import {
   bindMainAccount,
+  bindPoolAccounts,
   createFallbackStorage,
   getPlugin as getPluginWithCtx,
   replacePoolMainLogin,
+  syntheticFallbackAccountUuid,
   syntheticMainAccountUuid,
   syntheticMainHostAuth,
   updatePoolRelay,
@@ -555,6 +557,7 @@ describe('auth.loader', () => {
 
   test.each([
     'first',
+    'selection roster changes',
     'stateless',
     'auxiliary',
     'auxiliary with cache',
@@ -565,33 +568,51 @@ describe('auth.loader', () => {
       const stateless = scenario === 'stateless'
       const auxiliary = scenario.startsWith('auxiliary')
       const cachedExtra = scenario === 'auxiliary with cache'
-      await useTempAccountFile(
-        createFallbackStorage({
-          ...(stateless && {
-            main: {
-              type: 'opencode',
-              provider: 'anthropic',
-              profile: {
-                tier: 'default_claude_max_20x',
-                orgType: 'claude_max',
-                checkedAt: Date.now(),
-                providerAccountUuid:
-                  '9e28294f-fff0-4b08-88ad-a189812c7c40' as ProviderAccountUuid,
-              },
+      const rosterChanges = scenario === 'selection roster changes'
+      const pool = createFallbackStorage({
+        ...(stateless && {
+          main: {
+            type: 'opencode',
+            provider: 'anthropic',
+            profile: {
+              tier: 'default_claude_max_20x',
+              orgType: 'claude_max',
+              checkedAt: Date.now(),
+              providerAccountUuid:
+                '9e28294f-fff0-4b08-88ad-a189812c7c40' as ProviderAccountUuid,
             },
-          }),
-          accounts: [],
-          quota: { enabled: false },
+          },
         }),
-      )
+        ...(!rosterChanges && { accounts: [] }),
+        quota: { enabled: false },
+      })
+      await useTempAccountFile(rosterChanges ? bindPoolAccounts(pool) : pool)
       await setUserRefusalFallbackMode(testContext, 'client')
       const credit = 'credit_only_for_this_retry_987'
       const sends: Array<{ body: string; headers: Headers }> = []
       const reports: Record<string, unknown>[] = []
+      const asks: Record<string, unknown>[] = []
       const routingKey = Symbol.for('cortexkit.routing')
       const globals = globalThis as Record<symbol, unknown>
       const previousRouting = globals[routingKey]
       globals[routingKey] = () => ({
+        ...(rosterChanges && {
+          accountFor: async (request: Record<string, unknown>) => {
+            asks.push(request)
+            if (asks.length === 1)
+              return {
+                refused: {
+                  code: 'account_selection_refused',
+                  routing_code: 'account_selection_unavailable',
+                  retry_after_secs: 1,
+                },
+              }
+            return {
+              account_id: syntheticMainAccountUuid,
+              credential_id: 'local',
+            }
+          },
+        }),
         report: (row: Record<string, unknown>) => {
           if (row.kind === 'billing') reports.push(row)
         },
@@ -679,6 +700,26 @@ describe('auth.loader', () => {
         now: () => Date.now(),
         ...runtimeOverrides,
       })
+      if (rosterChanges) {
+        const { nativeAccounts } = getPluginTestHandles(plugin)
+        const read = nativeAccounts.read.bind(nativeAccounts)
+        const spy = spyOn(nativeAccounts, 'read').mockImplementation(
+          async (...args) => {
+            const snapshot = await read(...args)
+            return asks.length > 0
+              ? snapshot
+              : {
+                  ...snapshot,
+                  accounts: snapshot.accounts.filter(
+                    (account) => account.id !== 'fallback-1',
+                  ),
+                }
+          },
+        )
+        getBodyLifetime(testContext).deferCleanup(() => {
+          spy.mockRestore()
+        })
+      }
       const host = await plugin.auth.loader(
         () => Promise.resolve({ type: 'oauth', ...syntheticMainHostAuth() }),
         { models: {} },
@@ -776,15 +817,41 @@ describe('auth.loader', () => {
                   [429, first],
                 ],
       )
+      const [refused, failed] = reports.slice(-2)
+      const billingId = (
+        refused?.fallback as { host_request_id?: string } | undefined
+      )?.host_request_id
       if (!cachedExtra) {
-        const [refused, failed] = reports.slice(-2)
-        expect(refused?.fallback).toMatchObject({
-          host_request_id: expect.any(String),
-          role: 'refused',
-        })
+        expect(typeof billingId).toBe('string')
+        expect(refused?.fallback).toMatchObject({ role: 'refused' })
         expect(failed).toMatchObject({ outcome: 'failed' })
         expect(failed).not.toHaveProperty('fallback')
         expect(JSON.stringify(reports)).not.toContain(credit)
+      }
+      if (rosterChanges) {
+        const [first, second] = asks
+        const firstId = first?.request_id
+        const secondId = second?.request_id
+        const main = {
+          account_id: syntheticMainAccountUuid,
+          credential_id: 'local',
+        }
+        const fallback = {
+          account_id: syntheticFallbackAccountUuid(0),
+          credential_id: 'local',
+        }
+        expect(first).toMatchObject({
+          waits_for_selection: true,
+          candidates: { accounts: [main] },
+        })
+        expect(second).toMatchObject({
+          waits_for_selection: true,
+          candidates: { accounts: expect.arrayContaining([main, fallback]) },
+        })
+        if (typeof firstId !== 'string' || typeof secondId !== 'string')
+          throw new Error('Both selection asks must carry a request id')
+        expect(secondId).not.toBe(firstId)
+        expect(billingId).toBe(firstId)
       }
       for (const row of reports) {
         expect(row).not.toHaveProperty('cacheChain')

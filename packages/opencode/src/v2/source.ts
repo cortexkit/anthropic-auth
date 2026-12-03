@@ -75,6 +75,7 @@ import {
   reportSessionCacheTouch,
   requestCacheLifetimeMs,
   requestSignal,
+  routingHasHeldAccount,
   runWithChildRequestSignal,
   type StickyQuotaBlocker,
   StickyQuotaRetryCounter,
@@ -2022,10 +2023,9 @@ export function createNativeAnthropicSource(
             !continueFrom &&
             (failure?.kind !== 'unconfirmed' || failure.delayMs === undefined)))
       if (removal) removeLogin(input, refusedLogin)
-      const offerPool = snapshot.accounts.filter(
-        (row) => !isRemoved(input, row),
-      )
-      const candidates = routingCandidates(offerPool)
+      const offeredAccounts = (view: NativeAccountSnapshot) =>
+        routingCandidates(view.accounts).filter((row) => !isRemoved(input, row))
+      const candidates = offeredAccounts(snapshot)
       const askOptions = {
         // OpenCode times this middleware without aborting it and offers no
         // pre-send retry. Waiting longer leaves the routing wait running
@@ -2039,7 +2039,7 @@ export function createNativeAnthropicSource(
               },
         signal: active.signal,
         warmCredentialId: routingWarmCredential(
-          offerPool,
+          candidates,
           assignment,
           input.sessionID,
         ),
@@ -2061,10 +2061,28 @@ export function createNativeAnthropicSource(
                   {
                     ...askOptions,
                     requestId: hostRequestId,
-                    // Only a run with no pinned account waits for routing to
-                    // select one; a pinned run keeps its account as before.
                     waitsForSelection:
-                      input.phase === 'request' && assignment === undefined,
+                      input.phase === 'request' &&
+                      !routingHasHeldAccount(
+                        assignment,
+                        candidates,
+                        snapshot.mode,
+                        modelID,
+                        input.modelID,
+                      ),
+                    refreshSelectionOffer: async () => {
+                      const fresh = await readSnapshot(signal, modelID)
+                      assertTransport(fresh, gateway())
+                      const candidates = offeredAccounts(fresh)
+                      return {
+                        candidates,
+                        warmCredentialId: routingWarmCredential(
+                          candidates,
+                          routerFor(fresh).peekAssignment(input.sessionID),
+                          input.sessionID,
+                        ),
+                      }
+                    },
                   },
                 )
               // Response handling has already scheduled the exhausted report.

@@ -137,6 +137,7 @@ import {
   resolveNativePoolPaths,
   routingCandidates,
   routingChoiceMatches,
+  routingHasHeldAccount,
   routingWarmCredential,
   runWithRequestSignal,
   SERVER_SIDE_FALLBACK_BETA,
@@ -3452,7 +3453,7 @@ async function executeWithFallback(options: {
   onResolvedToolNames?: (toolNames: ReadonlyMap<string, string>) => void
   onForkEffortApplied?: (effort: PiForkEffortHint | undefined) => void
   onThreadPrepared?: (fail: () => void) => void
-  onCapacityWait?: () => () => void
+  onCapacityWait?: (reason?: 'selection') => () => void
   routingRelay?: ReturnType<typeof createRoutingRelay>
   routingState?: PiRoutingState
 }): Promise<Response> {
@@ -4053,6 +4054,7 @@ async function executeWithFallback(options: {
     routingState.advice = (async () => {
       const router = await getPiStickyRouter(options.storagePath)
       const assignment = await router.readAssignment(routingSessionId)
+      const routingPath = snapshot.routingPath
       const candidates = sharedRouting
         ? routingOffers()
         : routingCandidates(snapshot.accounts)
@@ -4072,9 +4074,26 @@ async function executeWithFallback(options: {
           requestId: hostRequestId,
           capacityWait: 'wait',
           maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
-          // A session with no pinned account waits, with no time limit, for
-          // routing to select one; Esc cancels it through the stream signal.
-          waitsForSelection: assignment === undefined,
+          waitsForSelection: !routingHasHeldAccount(
+            assignment,
+            candidates,
+            snapshot.mode,
+            options.model.id,
+          ),
+          refreshSelectionOffer: async () => {
+            await refreshRoutingSnapshot()
+            const candidates = routingOffers()
+            return {
+              candidates,
+              warmCredentialId: routingWarmCredential(
+                candidates,
+                snapshot.routingPath === routingPath
+                  ? router.peekAssignment(routingSessionId)
+                  : undefined,
+                routingSessionId,
+              ),
+            }
+          },
           signal: options.streamOptions?.signal,
           onCapacityWait: options.onCapacityWait,
           warmCredentialId: routingWarmCredential(
@@ -4972,9 +4991,11 @@ export function streamCortexKitAnthropic(
         laneStart,
         storagePath,
         onCapacityWait: setWorkingMessage
-          ? () => {
+          ? (reason?: 'selection') => {
               setWorkingMessage(
-                'Waiting for a free account slot (Esc to cancel)',
+                reason === 'selection'
+                  ? 'Waiting for routing to choose an account (Esc to cancel)'
+                  : 'Waiting for a free account slot (Esc to cancel)',
               )
               return () =>
                 setWorkingMessage(piRefusalRoundStatus(noticeSession))

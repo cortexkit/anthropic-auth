@@ -246,6 +246,7 @@ import {
   resolveClaudeModelCapabilities,
   resolveNativePoolPaths,
   rewriteApiKeyRequestBody,
+  routingHasHeldAccount,
   STICKY_ROUTING_MAIN_ACCOUNT_ID,
   type StickyQuotaBlocker,
   StickyQuotaRetryCounter,
@@ -10370,19 +10371,39 @@ const anthropicAuthPlugin = async (
                 const routing = await currentStickyRouting()
                 const assignment =
                   await routing.router.readAssignment(routingSessionId)
+                const candidates = routingCandidates(snapshot.accounts)
                 init?.signal?.throwIfAborted()
                 const probed = hasSharedRouting()
                 const advice = await routingRelay.accountFor(
                   routingSessionId,
                   routingModelId ?? '',
-                  routingCandidates(snapshot.accounts),
+                  candidates,
                   {
                     requestId: hostRequestId,
                     capacityWait: { maxInRequestMs },
-                    // Only the first ask of a run with no pinned account waits
-                    // for routing to select one, within the same bound.
                     waitsForSelection:
-                      maxInRequestMs > 0 && assignment === undefined,
+                      maxInRequestMs > 0 &&
+                      !routingHasHeldAccount(
+                        assignment,
+                        candidates,
+                        snapshot.mode,
+                        routingModelId,
+                        requestModel,
+                      ),
+                    refreshSelectionOffer: async () => {
+                      const fresh = await nativeAccounts.read(routingModelId)
+                      const candidates = routingCandidates(fresh.accounts)
+                      return {
+                        candidates,
+                        warmCredentialId: routingWarmCredential(
+                          candidates,
+                          fresh.routingPath === snapshot.routingPath
+                            ? routing.router.peekAssignment(routingSessionId)
+                            : undefined,
+                          routingSessionId,
+                        ),
+                      }
+                    },
                     signal: init?.signal ?? undefined,
                     warmCredentialId: routingWarmCredential(
                       snapshot.accounts,

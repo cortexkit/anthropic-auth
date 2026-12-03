@@ -2456,8 +2456,8 @@ test('OC1 sends its pinned vault warm credential without changing model request 
   expect(f.bodies[1]).toBe(f.bodies[0])
 })
 
-for (const condition of ['disabled', 'signed out', 'unservable']) {
-  test(`OC1 omits the warm hint for a pinned account that is ${condition}`, async () => {
+for (const condition of ['disabled', 'signed out', 'unservable', 'departed']) {
+  test(`OC1 waits for selection when its pinned account is ${condition}`, async () => {
     const f = await vaultWarmHintFixture()
     expect((await sendNative(f.plugin)).status).toBe(200)
     f.noAdvice()
@@ -2470,15 +2470,19 @@ for (const condition of ['disabled', 'signed out', 'unservable']) {
         return {
           ...result,
           view: `changed-${condition}`,
-          rows: result.rows.map((row) =>
-            row.id === 'oauth:anthropic'
-              ? {
-                  ...row,
-                  state:
-                    condition === 'signed out' ? 'needs_reauth' : 'expired',
-                }
-              : row,
-          ),
+          rows: result.rows
+            .filter(
+              (row) => condition !== 'departed' || row.id !== 'oauth:anthropic',
+            )
+            .map((row) =>
+              row.id === 'oauth:anthropic'
+                ? {
+                    ...row,
+                    state:
+                      condition === 'signed out' ? 'needs_reauth' : 'expired',
+                  }
+                : row,
+            ),
         }
       }
       await f.runtime.vault.refresh()
@@ -2486,7 +2490,7 @@ for (const condition of ['disabled', 'signed out', 'unservable']) {
     expect((await sendNative(f.plugin)).status).toBe(200)
     expect(f.requests).toEqual([
       { ...expectedVaultRoutingAsk(true), waits_for_selection: true },
-      expectedVaultRoutingAsk(false),
+      { ...expectedVaultRoutingAsk(false), waits_for_selection: true },
     ])
   })
 }

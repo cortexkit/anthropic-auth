@@ -1031,6 +1031,32 @@ export function logRetryAccountChoice(input: {
   })
 }
 
+export function stickyRouteMatchesAffinity(
+  assignment: StickyRouteAssignment,
+  family: StickyRouteFamily,
+  affinityModelId?: string,
+) {
+  return affinityModelId !== undefined
+    ? assignment.affinityModelId === affinityModelId
+    : assignment.family === family
+}
+
+function verifiedStickyRouteIdentity(identity: string | undefined) {
+  return typeof identity === 'string' &&
+    identity.length > 0 &&
+    identity.trim() === identity
+    ? identity
+    : undefined
+}
+
+export function stickyRouteMatchesIdentity(
+  assignment: Pick<StickyRouteAssignment, 'accountIdentity'>,
+  accountIdentity: string | undefined,
+) {
+  const identity = verifiedStickyRouteIdentity(accountIdentity)
+  return identity !== undefined && assignment.accountIdentity === identity
+}
+
 export class StickySessionRouter {
   private loaded = false
   private state: StickyRouteState
@@ -1668,21 +1694,15 @@ export class StickySessionRouter {
     const key = sessionKey(input.sessionId)
     const affinityModelId = input.affinityModelId ?? input.modelId
     const matchesAffinity = (assignment: StickyRouteAssignment) =>
-      affinityModelId !== undefined
-        ? assignment.affinityModelId === affinityModelId
-        : assignment.family === input.family
-    const identityForAccount = (accountId: string) => {
-      const identity = input.accountIdentities?.get(accountId)
-      return typeof identity === 'string' &&
-        identity.length > 0 &&
-        identity.trim() === identity
-        ? identity
-        : undefined
-    }
+      stickyRouteMatchesAffinity(assignment, input.family, affinityModelId)
+    const identityForAccount = (accountId: string) =>
+      verifiedStickyRouteIdentity(input.accountIdentities?.get(accountId))
     const matchesAccountIdentity = (assignment: StickyRouteAssignment) => {
       if (!input.accountIdentities) return true
-      const identity = identityForAccount(this.logicalAccountId(assignment))
-      return identity !== undefined && assignment.accountIdentity === identity
+      return stickyRouteMatchesIdentity(
+        assignment,
+        input.accountIdentities.get(this.logicalAccountId(assignment)),
+      )
     }
     const canSelect = (candidate: StickyRouteCandidate) =>
       !input.excludeAccountIds?.has(candidate.accountId) &&

@@ -1947,9 +1947,93 @@ describe('Pi shared routing relay', () => {
     expect(sends).toEqual([])
   })
 
-  test('Pi sends on the selected account after a selection wait and does not wait once pinned', async () => {
+  test('Pi stops after four minutes of silence following its most recent selection reply', async () => {
+    const { storagePath, sends } = await fixture()
+    let now = Date.now()
+    const start = now
+    const relay = core.createRoutingRelay(undefined, {
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms
+      },
+    })
+    const selection = {
+      refused: {
+        code: 'account_selection_refused',
+        routing_code: 'account_selection_unavailable',
+        retry_after_secs: 30,
+      },
+    }
+    // Both stretches of silence include time before the first unanswered ask
+    // in the 30-second delay routing asked for. That delay does not count.
+    const answeredAgain = start + 210_000
+    const deadline = answeredAgain + 30_000 + 240_000
+    const asks: number[] = []
+    globals[routingKey] = () => ({
+      accountFor: async () => {
+        asks.push(now)
+        if (now === start || now === answeredAgain) return selection
+        if (now >= deadline)
+          return { refused: { code: 'account_selection_final' } }
+        return null
+      },
+    })
+    await expect(
+      __executePiWithFallbackForTest({
+        model: anthropicModel,
+        context: anthropicContext,
+        storagePath,
+        streamOptions: { sessionId: 'ses_pi_selection_wait' },
+        routingState: { relay },
+      }),
+    ).rejects.toMatchObject({
+      reason: 'no_answer',
+      message:
+        'Every Claude account is at its concurrent-request limit. Send the message again in a few minutes.',
+    })
+    expect(asks.slice(0, 2)).toEqual([start, start + 30_000])
+    expect(asks[asks.indexOf(answeredAgain) + 1]).toBe(answeredAgain + 30_000)
+    expect(asks.at(-1)).toBeLessThan(deadline)
+    expect(now).toBe(deadline)
+    expect(sends).toEqual([])
+  })
+
+  test('Pi waits for selection when its pinned login is removed this turn', async () => {
+    const f = await fixture('normal', true)
+    const requests: Record<string, unknown>[] = []
+    globals[routingKey] = () => ({
+      accountFor: async (request: Record<string, unknown>) => {
+        requests.push(request)
+        if (requests.length > 1)
+          return { refused: { code: 'account_selection_final' } }
+        return {
+          account_id: fixtureAccountIdentity('main'),
+          credential_id: 'local',
+        }
+      },
+    })
+    expect((await f.send().result()).stopReason).toBe('error')
+    expect(requests).toHaveLength(2)
+    expect((await f.send().result()).stopReason).toBe('error')
+    expect(requests).toHaveLength(3)
+    expect(requests[2]).toMatchObject({
+      waits_for_selection: true,
+      candidates: {
+        accounts: [
+          {
+            account_id: fixtureAccountIdentity('fallback'),
+            credential_id: 'local',
+          },
+        ],
+      },
+    })
+    expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
+  })
+
+  test('Pi shows and clears its working message while waiting for selection, and does not wait once pinned', async () => {
     const f = await fixture()
     const requests: Record<string, unknown>[] = []
+    const messages: (string | undefined)[] = []
     globals[routingKey] = () => ({
       accountFor: async (request: Record<string, unknown>) => {
         requests.push(request)
@@ -1970,7 +2054,17 @@ describe('Pi shared routing relay', () => {
         }
       },
     })
-    expect((await f.send().result()).stopReason).toBe('stop')
+    expect(
+      (
+        await f
+          .send({ setWorkingMessage: (message) => messages.push(message) })
+          .result()
+      ).stopReason,
+    ).toBe('stop')
+    expect(messages).toEqual([
+      'Waiting for routing to choose an account (Esc to cancel)',
+      undefined,
+    ])
     expect(requests).toHaveLength(3)
     expect(requests[0]?.waits_for_selection).toBe(true)
     expect(f.sends).toEqual(['Bearer sk-ant-oat01-fallback-access'])

@@ -239,9 +239,11 @@ test('a selection refusal is asked again after its retry time, and later silence
       capacityWait: 'wait',
       maxNoAnswerWaitMs: 240_000,
       waitsForSelection: true,
-      onCapacityWait: () => {
-        notices.push('capacity')
-        return () => {}
+      onCapacityWait: (reason) => {
+        notices.push(reason ?? 'capacity')
+        return () => {
+          notices.push('clear')
+        }
       },
     }),
   ).toEqual(capacitySelection)
@@ -251,8 +253,7 @@ test('a selection refusal is asked again after its retry time, and later silence
   expect(requests).toHaveLength(4)
   expect(requests).toEqual(Array(requests.length).fill(requests[0]))
   expect(relay.admitted('session', capacityAccount)).toBe(true)
-  // A selection wait is not a wait for a free account slot.
-  expect(notices).toEqual([])
+  expect(notices).toEqual(['selection', 'clear'])
 })
 
 test('the caller bound ends a selection wait with the shared message and no capacity reset', async () => {
@@ -291,6 +292,45 @@ test('the caller bound ends a selection wait with the shared message and no capa
     error: { message: string }
   }
   expect(body.error.message).toBe(routingAccessor.SELECTION_WAIT_ENDED_MESSAGE)
+})
+
+test('a selection re-ask rotates the request id when only the warm hint changes', async () => {
+  const requests: Record<string, unknown>[] = []
+  const { clock } = fakeClock()
+  globals[key] = () => ({
+    accountFor: async (request: Record<string, unknown>) => {
+      requests.push(request)
+      if (requests.length === 1) return selectionUnavailable(1)
+      if (requests.length === 2) return null
+      return capacitySelection
+    },
+  })
+  const candidates = [capacityAccount]
+  const options = {
+    capacityWait: 'wait',
+    waitsForSelection: true,
+    requestId: 'original-ask',
+    refreshSelectionOffer: async () => ({
+      candidates,
+      warmCredentialId: capacityAccount.credentialId,
+    }),
+  } as const
+  await expect(
+    createRoutingRelay(undefined, clock).accountFor(
+      'session',
+      'model',
+      candidates,
+      options,
+    ),
+  ).resolves.toEqual(capacitySelection)
+  expect(requests[0]?.request_id).toBe('original-ask')
+  expect(requests[0]).not.toHaveProperty('warm_credential')
+  expect(requests[1]).toMatchObject({
+    request_id: expect.any(String),
+    warm_credential: capacityAccount.credentialId,
+  })
+  expect(requests[1]?.request_id).not.toBe('original-ask')
+  expect(requests[2]).toEqual(requests[1])
 })
 
 test('a final refusal that needs a new sign-in carries the shared sign-in message', async () => {

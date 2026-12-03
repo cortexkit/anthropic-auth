@@ -2498,6 +2498,34 @@ describe('OC2 shared routing relay', () => {
     expect(requests[5]).not.toHaveProperty('waits_for_selection')
   })
 
+  test.each(['sleep woke late', 'choice arrived late'] as const)(
+    'OC2 stops selection when the %s',
+    async (outcome) => {
+      const f = await vaultWithFallback()
+      const clock = capacityClock()
+      if (outcome === 'sleep woke late')
+        clock.sleep.mockImplementation(async () => clock.advance(240_001))
+      const native = source(f.runtime, f.paths, cleanups, clock)
+      const authorize = spyOn(native, 'authorizeAccount')
+      const host = await retryHost(native)
+      let asks = 0
+      bridge(() => {
+        if (++asks === 1) return selectionUnavailable(5)
+        if (outcome === 'choice arrived late') clock.advance(240_001)
+        return {
+          account_id: fallbackIdentity,
+          credential_id: 'oauth:anthropic:work',
+        }
+      })
+
+      await expect(host.send()).rejects.toMatchObject({
+        message: core.SELECTION_WAIT_ENDED_MESSAGE,
+      })
+      expect(asks).toBe(outcome === 'sleep woke late' ? 1 : 2)
+      expect(authorize).not.toHaveBeenCalled()
+    },
+  )
+
   test('OC2 ends an unanswered selection wait at its four-minute bound with the shared message', async () => {
     const f = await vaultWithFallback()
     const clock = capacityClock()
@@ -2953,7 +2981,7 @@ describe('OC2 shared routing relay', () => {
   })
 
   test.each(['disabled', 'signed out', 'unservable'])(
-    'OC2 omits the warm hint when the pinned account is %s',
+    'OC2 waits without a warm hint when the pinned account is %s',
     async (condition) => {
       const f = await vaultWithFallback()
       const native = source(f.runtime, f.paths)
@@ -2984,7 +3012,7 @@ describe('OC2 shared routing relay', () => {
       expect(await native.chooseAccount(scope)).not.toBe('main')
       expect(requests).toEqual([
         { ...expectedVaultRoutingAsk(true), waits_for_selection: true },
-        expectedVaultRoutingAsk(false),
+        { ...expectedVaultRoutingAsk(false), waits_for_selection: true },
       ])
     },
   )
