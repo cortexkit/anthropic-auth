@@ -257,18 +257,28 @@ test.each([
   }
 })
 
-test('a failed replacement applies a delete queued during the first write', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'thread-tail-first-write-'))
+test.each([
+  [
+    'a failed replacement applies a delete queued during the first write',
+    false,
+  ],
+  [
+    'a failed replacement applies a delete queued during an in-flight replacement',
+    true,
+  ],
+] as const)('%s', async (_name, seedOldTail) => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-active-write-'))
   const store = new MessageThreadTailStore('opencode2', root, () => 100)
   const session = 'session'
   const path = join(store.directory, tailFileName(session))
   const entered = Promise.withResolvers<void>()
   const resume = Promise.withResolvers<void>()
   const originalRename = filesystem.rename
+  let intercept = false
   let attempts = 0
   const rename = spyOn(filesystem, 'rename').mockImplementation(
     async (from, to) => {
-      if (to === path) {
+      if (intercept && to === path) {
         if (++attempts > 1) throw new Error('Rename failed')
         entered.resolve()
         await resume.promise
@@ -277,18 +287,25 @@ test('a failed replacement applies a delete queued during the first write', asyn
     },
   )
   try {
-    store.changed(session, tail, true)
+    if (seedOldTail) {
+      store.changed(session, tail, true)
+      await store.drain()
+    }
+    intercept = true
+    store.changed(session, { ...tail, acceptedAt: 1 }, true)
     const activeWrite = store.drain()
     await Promise.race([
       entered.promise,
       activeWrite.then(() => {
-        throw new Error('The first write did not reach publication')
+        throw new Error('The active write did not reach publication')
       }),
     ])
-    expect(existsSync(path)).toBe(false)
+    expect((await store.load(session))?.tail).toEqual(
+      seedOldTail ? tail : undefined,
+    )
 
     store.changed(session, undefined, false)
-    store.changed(session, { ...tail, acceptedAt: 1 }, true)
+    store.changed(session, { ...tail, acceptedAt: 2 }, true)
     resume.resolve()
     await activeWrite
 
