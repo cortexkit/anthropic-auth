@@ -28,6 +28,7 @@ import {
   __executePiWithFallbackForTest,
   __prewarmPiCacheKeepForTest,
   __sendPiAnthropicRequestForTest,
+  __setPiQuotaCallPauseForTest,
   beginPiPrimaryTurn,
   buildExplicitBaseMessagesUrl,
   clearPiStickyQuotaRetries,
@@ -2510,6 +2511,7 @@ afterEach(async () => {
   globalThis.fetch = originalFetch
   if (originalRouting === undefined) delete globals[routingKey]
   else globals[routingKey] = originalRouting
+  __setPiQuotaCallPauseForTest(undefined)
   Date.now = originalNow
   delete process.env.PI_ANTHROPIC_AUTH_FILE
   delete process.env.PI_ANTHROPIC_AUTH_ROUTING_STATE_FILE
@@ -4412,9 +4414,13 @@ describe('Pi API fallback routing helpers', () => {
         )
       },
     ) as unknown as typeof fetch
+    let now = checkedAt
+    Date.now = mock(() => now)
+    // Keep the quota rereads and their spacing without waiting on the wall clock.
+    __setPiQuotaCallPauseForTest(async (ms) => {
+      now += ms
+    })
     if (retryBudget) {
-      let now = checkedAt
-      Date.now = mock(() => now)
       let pluginWaits = 0
       const send = async (sessionId: string, timestamp: number) => {
         now += 10_000
@@ -4470,32 +4476,33 @@ describe('Pi API fallback routing helpers', () => {
         expect(await send('pi-budget', 2)).toEqual([initial])
       }
       expect(pluginWaits).toBe(0)
-      if (reporting) {
-        await Bun.sleep(10)
-        return { reports, sessions }
-      }
-      return
-    }
-    const stream = streamCortexKitAnthropic(anthropicModel, anthropicContext, {
-      apiKey: 'sk-ant-oat01-main-access',
-      sessionId: 'pi-weekly-headers',
-    })
-    for await (const _event of stream) {
-      /* Drain the provider stream. */
-    }
-    if (confirmed) {
-      expect((await stream.result()).errorMessage).toBeUndefined()
-      expect(authorizations).toEqual([
-        'Bearer sk-ant-oat01-full-access',
-        'Bearer sk-ant-oat01-room-access',
-      ])
     } else {
-      expect((await stream.result()).stopReason).toBe('error')
-      expect(authorizations).toEqual(['Bearer sk-ant-oat01-full-access'])
+      const stream = streamCortexKitAnthropic(
+        anthropicModel,
+        anthropicContext,
+        {
+          apiKey: 'sk-ant-oat01-main-access',
+          sessionId: 'pi-weekly-headers',
+        },
+      )
+      for await (const _event of stream) {
+        /* Drain the provider stream. */
+      }
+      if (confirmed) {
+        expect((await stream.result()).errorMessage).toBeUndefined()
+        expect(authorizations).toEqual([
+          'Bearer sk-ant-oat01-full-access',
+          'Bearer sk-ant-oat01-room-access',
+        ])
+      } else {
+        expect((await stream.result()).stopReason).toBe('error')
+        expect(authorizations).toEqual(['Bearer sk-ant-oat01-full-access'])
+      }
+      expect(usageRequests).toHaveLength(confirmed ? 0 : 1)
     }
-    expect(usageRequests).toHaveLength(confirmed ? 0 : 1)
     if (reporting) {
-      await Bun.sleep(10)
+      // Report timers queued by the stream run before this timer.
+      await new Promise((resolve) => setTimeout(resolve, 0))
       return { reports, sessions }
     }
   }
