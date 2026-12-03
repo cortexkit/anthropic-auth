@@ -52,18 +52,61 @@ export function getLogFilePath(): string {
   return LOG_FILE
 }
 
+const MAX_TAIL_SCAN_BYTES = 1024 * 1024
+
+function trimLogTail(): 'rotate' | undefined {
+  const fd = fs.openSync(LOG_FILE, 'r+')
+  try {
+    const before = fs.fstatSync(fd, { bigint: true })
+    const size = Number(before.size)
+    if (!before.isFile() || !Number.isSafeInteger(size) || size === 0) return
+
+    const tail = Buffer.allocUnsafe(Math.min(size, 64 * 1024))
+    const scanStart = Math.max(0, size - MAX_TAIL_SCAN_BYTES)
+    let truncateAt = size
+    while (truncateAt > scanStart) {
+      const length = Math.min(truncateAt - scanStart, tail.length)
+      const start = truncateAt - length
+      if (fs.readSync(fd, tail, 0, length, start) !== length) return
+      let end = length
+      while (end > 0 && tail[end - 1] === 0) end--
+      truncateAt = start + end
+      if (end > 0) break
+    }
+    if (truncateAt === size) return
+    if (scanStart > 0 && truncateAt === scanStart) return 'rotate'
+
+    const current = fs.fstatSync(fd, { bigint: true })
+    if (
+      current.size !== before.size ||
+      current.mtimeNs !== before.mtimeNs ||
+      current.ctimeNs !== before.ctimeNs
+    )
+      return
+    // The file system cannot compare the size and truncate in one operation.
+    fs.ftruncateSync(fd, truncateAt)
+    // A writer can append after the truncate. Do not truncate again.
+    fs.fstatSync(fd, { bigint: true })
+    return undefined
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
 // -- Rotation --------------------------------------------------------------
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024 // 5 MB
 const MAX_GENERATIONS = 3
 
-function rotateLogFile(): void {
-  try {
-    if (!fs.existsSync(LOG_FILE)) return
-    const stat = fs.statSync(LOG_FILE)
-    if (stat.size < MAX_FILE_SIZE) return
-  } catch {
-    return
+function rotateLogFile(force: boolean): boolean {
+  if (!force) {
+    try {
+      if (!fs.existsSync(LOG_FILE)) return false
+      const stat = fs.statSync(LOG_FILE)
+      if (stat.size < MAX_FILE_SIZE) return false
+    } catch {
+      return false
+    }
   }
   try {
     for (let i = MAX_GENERATIONS; i >= 1; i--) {
@@ -79,6 +122,9 @@ function rotateLogFile(): void {
         }
         if (fs.existsSync(oldPath)) {
           fs.renameSync(oldPath, newPath)
+          if (i === 1) return true
+        } else if (i === 1 && force) {
+          return true
         }
       } catch {
         // Rotation best-effort — never throw
@@ -87,6 +133,7 @@ function rotateLogFile(): void {
   } catch {
     // Rotation must never throw
   }
+  return false
 }
 
 // -- Redaction ------------------------------------------------------------
@@ -249,6 +296,8 @@ const BUFFER_SIZE_LIMIT = 50
 
 let buffer: string[] = []
 let flushTimer: ReturnType<typeof setTimeout> | null = null
+let checkedLogTail = false
+let rotateCorruptLog = false
 
 function flush(): void {
   if (flushTimer) {
@@ -258,8 +307,18 @@ function flush(): void {
   if (buffer.length === 0) return
   const data = buffer.join('')
   buffer = []
+  if (!checkedLogTail) {
+    checkedLogTail = true
+    try {
+      rotateCorruptLog = trimLogTail() === 'rotate'
+    } catch {
+      // A missing or unreadable file must not stop an append.
+    }
+  }
   try {
-    rotateLogFile()
+    const rotated = rotateLogFile(rotateCorruptLog)
+    if (rotateCorruptLog && !rotated) return
+    rotateCorruptLog = false
     fs.appendFileSync(LOG_FILE, data)
   } catch {
     // Logging must never throw.

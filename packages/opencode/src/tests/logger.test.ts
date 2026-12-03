@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   buildLoggingStatusSummary,
   executeLoggingCommand,
@@ -438,6 +441,107 @@ describe('formatLogLine', () => {
     expect(line).toContain('"pid"')
   })
 })
+
+const newLogLine =
+  /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\] ERROR \[fixture\] new record \{"pid":\d+\}$/
+
+async function appendToLogFixture(
+  initial: string,
+  flush: 'exit' | 'threshold' = 'exit',
+  expectRotation = false,
+): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'anthropic-auth-logger-'))
+  const logPath = join(root, 'auth.log')
+  try {
+    await writeFile(logPath, initial)
+    const loggerUrl = new URL('../../../core/src/logger.ts', import.meta.url)
+    const child = Bun.spawnSync(
+      [
+        process.execPath,
+        '-e',
+        `import { readFileSync } from 'node:fs';
+         import { logger } from ${JSON.stringify(loggerUrl.href)};
+         const records = ${flush === 'threshold' ? 50 : 1};
+         for (let i = 0; i < records; i++) logger.error('fixture', 'new record');
+         if (records === 50 && readFileSync(process.env.OPENCODE_ANTHROPIC_AUTH_LOG_FILE, 'utf8').split('\\n').length !== 51) {
+           throw new Error('Expected all 50 records before the exit flush');
+         }
+         process.exit(0);`,
+      ],
+      {
+        env: {
+          ...process.env,
+          NODE_ENV: 'production',
+          OPENCODE_ANTHROPIC_AUTH_LOG_FILE: logPath,
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    )
+    expect(child.exitCode, child.stderr.toString()).toBe(0)
+    if (expectRotation)
+      expect(await readFile(`${logPath}.1`, 'utf8')).toBe(initial)
+    return await readFile(logPath, 'utf8')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+const oldLogLines = [
+  '[2026-01-01T00:00:00.000Z] ERROR [fixture] first record {"pid":1}',
+  '[2026-01-01T00:00:01.000Z] ERROR [fixture] second record {"pid":1}',
+]
+
+test('removes a NUL tail before appending a complete log line', async () => {
+  const contents = await appendToLogFixture(
+    `${oldLogLines.join('\n')}\n${'\0'.repeat(4096)}`,
+  )
+  expect(contents.replaceAll('\0', '').split('\n')).toEqual([
+    ...oldLogLines,
+    expect.stringMatching(newLogLine),
+    '',
+  ])
+  expect(contents.includes('\0')).toBe(false)
+})
+
+test('removes a 200 KiB NUL tail before appending a complete log line', async () => {
+  const contents = await appendToLogFixture(
+    `${oldLogLines.join('\n')}\n${'\0'.repeat(200 * 1024)}`,
+  )
+  expect(contents.includes('\0')).toBe(false)
+  expect(contents.split('\n')).toEqual([
+    ...oldLogLines,
+    expect.stringMatching(newLogLine),
+    '',
+  ])
+})
+
+test('preserves a non-NUL partial line when appending', async () => {
+  const partial = '[2026-01-01T00:00:00.000Z] ERROR [fixture] partial record'
+  const contents = await appendToLogFixture(partial)
+  expect(contents.slice(0, partial.length)).toBe(partial)
+  expect(contents.slice(partial.length).split('\n')).toEqual([
+    expect.stringMatching(newLogLine),
+    '',
+  ])
+})
+
+for (const flush of ['exit', 'threshold'] as const) {
+  test(`rotates a NUL tail over 1 MiB on the first ${flush} flush`, async () => {
+    const contents = await appendToLogFixture(
+      `${oldLogLines.join('\n')}\n${'\0'.repeat(1024 * 1024 + 1)}`,
+      flush,
+      true,
+    )
+    expect(contents.includes('\0')).toBe(false)
+    expect(contents.split('\n')).toEqual([
+      ...Array.from({ length: flush === 'threshold' ? 50 : 1 }, () =>
+        expect.stringMatching(newLogLine),
+      ),
+      '',
+    ])
+  })
+}
 
 // -- parseLoggingCommandAction ----------------------------------------------
 
