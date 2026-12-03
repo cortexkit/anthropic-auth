@@ -257,6 +257,51 @@ test.each([
   }
 })
 
+test('a failed replacement applies a delete queued during the first write', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-first-write-'))
+  const store = new MessageThreadTailStore('opencode2', root, () => 100)
+  const session = 'session'
+  const path = join(store.directory, tailFileName(session))
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const originalRename = filesystem.rename
+  let attempts = 0
+  const rename = spyOn(filesystem, 'rename').mockImplementation(
+    async (from, to) => {
+      if (to === path) {
+        if (++attempts > 1) throw new Error('Rename failed')
+        entered.resolve()
+        await resume.promise
+      }
+      await originalRename(from, to)
+    },
+  )
+  try {
+    store.changed(session, tail, true)
+    const activeWrite = store.drain()
+    await Promise.race([
+      entered.promise,
+      activeWrite.then(() => {
+        throw new Error('The first write did not reach publication')
+      }),
+    ])
+    expect(existsSync(path)).toBe(false)
+
+    store.changed(session, undefined, false)
+    store.changed(session, { ...tail, acceptedAt: 1 }, true)
+    resume.resolve()
+    await activeWrite
+
+    expect(attempts).toBe(2)
+    expect(await store.load(session)).toBeUndefined()
+  } finally {
+    resume.resolve()
+    await store.drain()
+    rename.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('the tail store applies the newest pending replacement or deletion after the active write', async () => {
   const root = await mkdtemp(join(tmpdir(), 'thread-tail-order-'))
   let now = 100
