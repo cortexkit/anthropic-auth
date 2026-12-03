@@ -1335,16 +1335,23 @@ export function createNativeVaultRuntime(
     async authorize(logicalId, signal) {
       const combined = signalFor(signal)
       await requireActive(combined)
-      const roster =
-        (await readVaultRoster(paths.roster)) ??
-        (await refreshDiscovery(
-          'authorize',
-          AbortSignal.any([
-            combined,
-            AbortSignal.timeout(NATIVE_VAULT_REQUEST_DEADLINE_MS),
-          ]),
-        )) ??
-        undefined
+      let roster: NativeVaultRosterDocument | undefined =
+        (await readVaultRoster(paths.roster)) ?? undefined
+      if (!roster) {
+        const deadline = AbortSignal.timeout(NATIVE_VAULT_REQUEST_DEADLINE_MS)
+        try {
+          roster =
+            (await refreshDiscovery(
+              'authorize',
+              AbortSignal.any([combined, deadline]),
+            )) ?? undefined
+        } catch (error) {
+          check(combined)
+          if (deadline.aborted && error === deadline.reason)
+            throw new NativeCustodyError('vault-unreachable')
+          throw error
+        }
+      }
       retainRoster(roster)
       const row = await rowFor(roster, logicalId)
       if (row?.credentialType !== 'oauth' || !row.accountIdentity)

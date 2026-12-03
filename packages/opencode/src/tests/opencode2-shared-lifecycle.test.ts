@@ -28,7 +28,7 @@ import {
 } from '../../../core/src/tests/vault-watch-fixture.ts'
 import { startNativeAnthropicLifecycle } from '../v2/lifecycle.ts'
 
-const { test, deferCleanup, gate } = createTestLifetimeSuite()
+const { test, deferCleanup, gate, trackDetached } = createTestLifetimeSuite()
 
 /**
  * Pool paths kept entirely under `root`. Without an explicit state path,
@@ -206,6 +206,7 @@ for (const mode of ['claustrum', 'local'] as const) {
       },
     })
     if (mode === 'claustrum') await runtime.vault.refresh()
+    else expect((await runtime.authorizeLocal('main')).status).toBe('usable')
     expect((await runtime.read()).mode).toBe(mode)
     let tick: (() => void | Promise<void>) | undefined
     const watch = spyOn(runtime.vault, 'watch').mockImplementation(
@@ -227,19 +228,29 @@ for (const mode of ['claustrum', 'local'] as const) {
     lifecycle = startNativeAnthropicLifecycle(runtime, transport)
     if (!tick) throw new Error('Missing lifecycle sweep')
 
-    // The sweep must see the vault's 429 while the runtime lock prevents its save.
-    const lease =
-      mode === 'claustrum' &&
-      (await acquireRefreshFileLock({
-        name: 'native-runtime',
-        path: nativeVaultPaths(paths).runtime,
-        ttlMs: 60_000,
-      }))
-    if (lease === null) throw new Error('Missing vault runtime lock')
+    // The sweep must honor backoff before the error publication can reach disk.
+    const lease = await acquireRefreshFileLock({
+      name: 'native-runtime',
+      path:
+        mode === 'claustrum' ? nativeVaultPaths(paths).runtime : paths.runtime,
+      ttlMs: 60_000,
+    })
+    if (!lease) throw new Error('Missing runtime lock')
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      await expect(runtime.fetchQuota('main', transport)).rejects.toMatchObject(
-        { status: 429 },
-      )
+      const poll = runtime.fetchQuota('main', transport).catch((error) => error)
+      trackDetached(poll)
+      expect(
+        await Promise.race([
+          poll,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error('Quota poll waited for its runtime lock')),
+              3_000,
+            )
+          }),
+        ]),
+      ).toMatchObject({ status: 429 })
       expect(
         (await runtime.read()).accounts.find((row) => row.id === 'main')
           ?.lastQuotaRefreshError,
@@ -250,16 +261,16 @@ for (const mode of ['claustrum', 'local'] as const) {
       now = initial + 59_999
       await tick()
       expect(quotaRequests).toBe(1)
-    } finally {
-      if (lease) await lease.release()
-    }
-    await runtime.drainQuotaPublications()
 
-    now = initial + 60_000
-    await tick()
-    expect(quotaRequests).toBe(2)
-    await tick()
-    expect(quotaRequests).toBe(3)
+      now = initial + 60_000
+      await tick()
+      expect(quotaRequests).toBe(2)
+      await tick()
+      expect(quotaRequests).toBe(3)
+    } finally {
+      clearTimeout(timer)
+      await lease.release()
+    }
   })
 }
 

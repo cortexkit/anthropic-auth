@@ -599,6 +599,10 @@ function buildNativeAccountRuntime(
   const shutdown = new AbortController()
   let closing: Promise<void> | undefined
   const quotaPublications = createNativeUsagePublisher('quota')
+  const pendingLocalQuotaErrors = new Map<
+    string,
+    NonNullable<NativeAccountMetadataPatch['lastQuotaRefreshError']>
+  >()
   const metadataPublications = acquireNativeLocalPublisher(paths.runtime)
   const store = createNativePoolStore({
     paths,
@@ -1029,13 +1033,15 @@ function buildNativeAccountRuntime(
       )
       const vaultRouteId = account.id === 'main' ? primaryRouteId : account.id
       const heldError =
-        mode === 'claustrum' && vaultRouteId
-          ? vault.pendingQuotaFailure(
-              vaultRouteId,
-              account.credentialId,
-              account.accountIdentity,
-            )
-          : undefined
+        mode === 'local'
+          ? lineage && pendingLocalQuotaErrors.get(lineage)
+          : vaultRouteId
+            ? vault.pendingQuotaFailure(
+                vaultRouteId,
+                account.credentialId,
+                account.accountIdentity,
+              )
+            : undefined
       if (!pending && !heldError) continue
       if (pending) account.quota = pending.quota
       if (
@@ -2192,7 +2198,7 @@ function buildNativeAccountRuntime(
             fetchImpl: transport,
             now,
           }),
-        async (error, attempt) => {
+        (error, attempt) => {
           const matched =
             before?.binding &&
             before.binding.rowId === attempt.binding.rowId &&
@@ -2208,6 +2214,14 @@ function buildNativeAccountRuntime(
             matched?.lastQuotaRefreshError,
           )
           if (failure) {
+            // Keep the new backoff visible while a separate publication waits on disk.
+            const lineage = nativeLocalQuotaLineage(attempt.binding)
+            if (
+              lineage &&
+              failure.checkedAt >=
+                (pendingLocalQuotaErrors.get(lineage)?.checkedAt ?? -1)
+            )
+              pendingLocalQuotaErrors.set(lineage, failure)
             const pending = runtime.publishLocal(
               attempt.subject,
               {
@@ -2215,8 +2229,12 @@ function buildNativeAccountRuntime(
               },
               quotaPublications.signal,
             )
-            void quotaPublications.observe(pending)
-            await pending
+            void quotaPublications.observe(
+              pending.finally(() => {
+                if (lineage && pendingLocalQuotaErrors.get(lineage) === failure)
+                  pendingLocalQuotaErrors.delete(lineage)
+              }),
+            )
           }
         },
         dispatch,
@@ -2355,7 +2373,7 @@ function buildNativeAccountRuntime(
     onFailure?: (
       error: unknown,
       attempt: Extract<NativeRefreshResult, { status: 'usable' }>,
-    ) => Promise<void>,
+    ) => void,
     dispatch?: QuotaRequestDispatch,
   ) {
     const combined = AbortSignal.any([
@@ -2447,7 +2465,7 @@ function buildNativeAccountRuntime(
         error instanceof NativeRuntimeError
           ? error
           : nativeAccountReadError(error, responseStatus)
-      await onFailure?.(safe, served)
+      onFailure?.(safe, served)
       throw safe
     }
     check(combined)

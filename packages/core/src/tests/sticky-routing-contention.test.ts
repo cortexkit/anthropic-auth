@@ -766,9 +766,17 @@ lifetimes.test(
   },
 )
 
-async function refusedStickySave(operation: 'assign' | 'delete' = 'assign') {
+async function refusedStickySave(
+  operation: 'assign' | 'delete' = 'assign',
+  basedOnPin = false,
+) {
   let now = 1_000
   const f = await fixture(() => now)
+  if (basedOnPin) {
+    const seed = f.router()
+    await seed.resolve(input('retry', 'other'))
+    await seed.drain()
+  }
   const clock = performance.now.bind(performance)
   let expired = false
   let attempts = 0
@@ -805,9 +813,12 @@ async function refusedStickySave(operation: 'assign' | 'delete' = 'assign') {
   const held = await f.hold()
   try {
     if (operation === 'assign')
-      expect(await router.resolve(input('retry'))).toMatchObject({
-        accountId: 'main',
-      })
+      expect(
+        await router.resolve({
+          ...input('retry'),
+          excludeAccountIds: new Set(['other']),
+        }),
+      ).toMatchObject({ accountId: 'main' })
     else await router.clear('retry')
     await router.drain()
     expect(expired).toBe(true)
@@ -842,18 +853,38 @@ async function refusedStickySave(operation: 'assign' | 'delete' = 'assign') {
   }
 }
 
-for (const peerTime of [undefined, 900, 1_100]) {
+for (const peerTime of [undefined, 900, 1_000, 1_100]) {
   lifetimes.test(
-    `a delayed sticky save ${peerTime === 1_100 ? 'keeps' : 'wins over'} a ${peerTime === 1_100 ? 'newer' : peerTime === 900 ? 'older' : 'missing'} disk pin`,
+    `a delayed sticky save ${peerTime === undefined ? 'fills an unchanged absence' : `keeps a peer pin timestamped ${peerTime}`}`,
     async () => {
       const t = await refusedStickySave()
       if (peerTime !== undefined) await t.peer(peerTime)
       await t.fire()
-      const winner = peerTime === 1_100 ? 'other' : 'main'
+      const winner = peerTime === undefined ? 'main' : 'other'
       expect(await t.diskPin()).toMatchObject({ accountId: winner })
       expect((await t.router.resolve(input('retry', winner)))?.accountId).toBe(
         winner,
       )
+    },
+  )
+}
+
+for (const retry of ['timer', 'request'] as const) {
+  lifetimes.test(
+    `a sticky save retried by ${retry} cannot resurrect a pin cleared by a peer`,
+    async () => {
+      const t = await refusedStickySave('assign', true)
+      const peer = t.f.router()
+      await peer.clear('retry')
+      await peer.drain()
+      expect(await t.diskPin()).toBeUndefined()
+
+      if (retry === 'timer') await t.fire()
+      else {
+        await t.router.resolve(input('retry'))
+        await t.router.drain()
+      }
+      expect(await t.diskPin()).toBeUndefined()
     },
   )
 }
@@ -874,19 +905,25 @@ lifetimes.test(
 
 for (const time of [900, 1_100]) {
   lifetimes.test(
-    `a delayed sticky clear ${time === 900 ? 'removes an older' : 'keeps a newer'} disk pin`,
+    `a delayed sticky clear keeps a peer pin timestamped ${time}`,
     async () => {
       const t = await refusedStickySave('delete')
       await t.peer(time)
       await t.fire()
-      if (time === 900) expect(await t.diskPin()).toBeUndefined()
-      else
-        expect(await t.router.readAssignment('retry')).toMatchObject({
-          accountId: 'other',
-        })
+      expect(await t.diskPin()).toMatchObject({ accountId: 'other' })
     },
   )
 }
+
+lifetimes.test(
+  'a delayed sticky clear removes the unchanged pin it was based on',
+  async () => {
+    const t = await refusedStickySave('delete', true)
+    expect(await t.diskPin()).toMatchObject({ accountId: 'other' })
+    await t.fire()
+    expect(await t.diskPin()).toBeUndefined()
+  },
+)
 
 lifetimes.test(
   'closing a sticky router cancels a retry waiting on the write lock',

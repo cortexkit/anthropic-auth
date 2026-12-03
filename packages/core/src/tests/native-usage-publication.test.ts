@@ -77,6 +77,47 @@ test('safe error classification exposes known network, HTTP and native refusal c
   ).toEqual({ name: 'unknown', code: 'unknown' })
 })
 
+test('publication logging reads the error name once and rejects proxies before inspection', async () => {
+  const publisher = createNativeUsagePublisher('quota')
+  deferCleanup(() => publisher.close())
+  const records: LogTestRecord[] = []
+  const previous = getLogLevel()
+  setLogLevel('warn')
+  __setLogTestSink((record) => records.push(record))
+  deferCleanup(() => {
+    __setLogTestSink(null)
+    setLogLevel(previous)
+  })
+  let namesRead = 0
+  const changing = Object.defineProperty(new Error(), 'name', {
+    get: () =>
+      ++namesRead === 1 ? 'NativeCustodyError' : 'private second value',
+  })
+  let prototypeReads = 0
+  const proxied = new Proxy(new TypeError(), {
+    getPrototypeOf(target) {
+      prototypeReads++
+      return Reflect.getPrototypeOf(target)
+    },
+  })
+  publisher.publish(async () => {
+    throw changing
+  })
+  publisher.publish(async () => {
+    throw proxied
+  })
+  await publisher.drain()
+  expect(records).toMatchObject([
+    {
+      level: 'error',
+      payload: { name: 'NativeCustodyError', code: 'unknown' },
+    },
+    { level: 'warn', payload: { name: 'unknown', code: 'unknown' } },
+  ])
+  expect(namesRead).toBe(1)
+  expect(prototypeReads).toBe(0)
+})
+
 test('advisory usage publication starts after handoff and drains every write', async () => {
   const publisher = createNativeUsagePublisher('native-auth')
   const entered = gate()

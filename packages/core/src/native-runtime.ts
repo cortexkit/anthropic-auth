@@ -1033,6 +1033,8 @@ export async function updateNativeRuntimeMetadata(
     )
   } catch (error) {
     if (hooks.signal?.aborted && error === hooks.signal.reason) throw error
+    if (error instanceof LockContentionError)
+      throw new NativeRuntimeError('runtime-busy')
     if (error instanceof NativeRuntimeError) throw error
     throw new NativeRuntimeError('runtime-io')
   }

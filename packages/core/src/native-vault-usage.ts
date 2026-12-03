@@ -81,6 +81,38 @@ export function createNativeVaultUsage(options: {
     return end < 0 ? batch.pending.length : end
   }
 
+  function limitPending(batch: Batch) {
+    while (batch.pending.length > PENDING_LIMIT) {
+      // Recency merges by maximum, and only within the same receipt authority.
+      const superseded = batch.pending.findIndex((item, index, pending) => {
+        const lastUsed = item.patch.lastUsed
+        return (
+          lastUsed !== undefined &&
+          options.recencyOnly(item.patch) &&
+          pending.some(
+            (later, i) =>
+              i > index &&
+              (later.patch.lastUsed ?? -1) >= lastUsed &&
+              options.sameAuthority(item.receipt, later.receipt),
+          )
+        )
+      })
+      const advisory =
+        superseded >= 0
+          ? superseded
+          : batch.pending.findIndex(
+              ({ patch }) =>
+                patch.quota === undefined &&
+                patch.lastQuotaRefreshError === undefined &&
+                patch.quotaErrorClearedAt === undefined &&
+                patch.quotaErrorGeneration === undefined,
+            )
+      const [dropped] = batch.pending.splice(Math.max(0, advisory), 1)
+      dropped?.caller?.complete(false)
+      batch.overflow++
+    }
+  }
+
   function run(key: string, batch: Batch) {
     if (closed || batch.writing || batch.retry !== undefined) return
     const first = batch.pending[0]
@@ -149,6 +181,7 @@ export function createNativeVaultUsage(options: {
           else {
             for (const item of carried) item.caller = undefined
             batch.pending = [...carried, ...batch.pending]
+            limitPending(batch)
             const delay = RETRY_DELAYS[batch.timeouts] ?? 30_000
             batch.timeouts = Math.min(batch.timeouts + 1, RETRY_DELAYS.length)
             batch.retry = schedule(() => {
@@ -234,8 +267,7 @@ export function createNativeVaultUsage(options: {
       signal.addEventListener('abort', onAbort, { once: true })
       batch.pending.push(item)
       if (batch.pending.length > PENDING_LIMIT) {
-        batch.pending.shift()?.caller?.complete(false)
-        batch.overflow++
+        limitPending(batch)
         const writing = batch.writing
         if (writing && !writing.locked && !leading(batch, writing.receipt))
           writing.cancel.abort()

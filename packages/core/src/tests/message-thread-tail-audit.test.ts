@@ -72,6 +72,71 @@ test('a held tail rename writes only the first and newest tails in a burst', asy
   }
 })
 
+test('expired tail cleanup cannot delete a peer save at the same path', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-cleanup-race-'))
+  let now = 1_010
+  const store = new MessageThreadTailStore('opencode2', root, () => now)
+  const peer = new MessageThreadTailStore('opencode2', root, () => now)
+  const tail: FullCacheTail = {
+    identity: 'a'.repeat(64),
+    messageIndex: 0,
+    blockPath: [0],
+    prefix: 'b'.repeat(64),
+    control: { type: 'ephemeral' },
+    acceptedAt: 1_000,
+  }
+  const deleting = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const published = Promise.withResolvers<boolean>()
+  const remove = filesystem.rm
+  const rename = filesystem.rename
+  let path: string | undefined
+  let saved = false
+  const unlinkSpy = spyOn(filesystem, 'rm').mockImplementation(
+    async (target, options) => {
+      if (target === path) {
+        deleting.resolve()
+        await release.promise
+      }
+      return remove(target, options)
+    },
+  )
+  const renameSpy = spyOn(filesystem, 'rename').mockImplementation(
+    async (src, dest) => {
+      await rename(src, dest)
+      if (dest === path) {
+        saved = true
+        published.resolve(true)
+      }
+    },
+  )
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  try {
+    store.changed('session', tail, false)
+    await store.drain()
+    path = join(store.directory, (await readdir(store.directory))[0]!)
+    now += 3_600_000
+    expect(await store.load('session')).toEqual({ continued: false, tail })
+    await Promise.race([deleting.promise, store.drain()])
+    const fresh = { ...tail, acceptedAt: now }
+    peer.changed('session', fresh, true)
+    await peer.drain()
+    expect(saved).toBe(false)
+    release.resolve()
+    await store.drain()
+    timeout = setTimeout(() => published.resolve(false), 2_000)
+    expect(await published.promise).toBe(true)
+    expect(await peer.load('session')).toEqual({ continued: true, tail: fresh })
+  } finally {
+    clearTimeout(timeout)
+    release.resolve()
+    await Promise.all([store.drain(), peer.drain()])
+    unlinkSpy.mockRestore()
+    renameSpy.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 type Block = Record<string, unknown>
 type Message = { role: string; content: Block[] }
 const long = { type: 'ephemeral', ttl: '1h' }

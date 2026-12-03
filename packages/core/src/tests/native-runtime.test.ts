@@ -16,6 +16,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { fingerprintOf } from '@cortexkit/common-auth/store'
 
 import { hashRefreshToken } from '../accounts.ts'
@@ -119,6 +120,39 @@ async function fixture() {
   deferCleanup(() => rm(root, { recursive: true, force: true }))
   return join(root, 'private', 'native-state.json')
 }
+
+test('runtime metadata lock contention reports runtime-busy', async () => {
+  const path = await fixture()
+  await updateNativeRuntime(path, storageId, () => state())
+  const lease = await acquireRefreshFileLock({
+    path,
+    name: 'native-runtime',
+    ttlMs: 60_000,
+  })
+  if (!lease) throw new Error('Runtime fixture lock unavailable')
+  const clock = performance.now.bind(performance)
+  let restore = () => {}
+  try {
+    await expect(
+      updateNativeRuntimeMetadata(path, storageId, (current) => current, {
+        onLockEvent(event) {
+          if (event.type !== 'acquiring') return
+          let first = true
+          const spy = spyOn(performance, 'now').mockImplementation(() => {
+            if (!first) return clock() + 16_000
+            first = false
+            return clock()
+          })
+          restore = () => spy.mockRestore()
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'runtime-busy' })
+    await lease.assertOwned()
+  } finally {
+    restore()
+    await lease.release()
+  }
+})
 
 test('runtime cache second read does not reopen or parse an unchanged file', async () => {
   const path = await fixture()

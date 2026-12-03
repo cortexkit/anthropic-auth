@@ -10,6 +10,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { readVaultRoster } from '@cortexkit/common-auth/claustrum'
 import {
   type AccountStorage,
@@ -100,7 +101,8 @@ type StickyRouteState = {
 type StickyRouteChange = {
   assignment?: StickyRouteAssignment
   operation: 'touch' | 'assign' | 'delete'
-  changedAt: number
+  base?: { assignment: StickyRouteAssignment | undefined }
+  attempted: boolean
   queued: boolean
   retries: number
   timer?: ReturnType<typeof setTimeout>
@@ -1409,11 +1411,6 @@ export class StickySessionRouter {
     this.options.vaultSeed = seed
   }
 
-  private scheduleTouch(key: string) {
-    const assignment = this.state.assignments[key]
-    if (assignment) this.scheduleChange(key, assignment, 'touch')
-  }
-
   private overlayChanges() {
     for (const [key, change] of this.changes) {
       if (change.assignment)
@@ -1444,16 +1441,17 @@ export class StickySessionRouter {
     key: string,
     assignment: StickyRouteAssignment | undefined,
     operation: 'touch' | 'assign' | 'delete',
+    basedOn?: { assignment: StickyRouteAssignment | undefined },
   ) {
     if (this.closing) return
-    clearTimeout(this.changes.get(key)?.timer)
+    const previous = this.changes.get(key)
+    clearTimeout(previous?.timer)
     const change: StickyRouteChange = {
       assignment: assignment ? { ...assignment } : undefined,
       operation,
-      changedAt:
-        operation === 'assign' && assignment
-          ? assignment.assignedAt
-          : this.now(),
+      // Replacing an optimistic change doesn't make it the last saved pin.
+      base: previous ? previous.base : basedOn,
+      attempted: false,
       queued: false,
       retries: 0,
     }
@@ -1468,22 +1466,31 @@ export class StickySessionRouter {
     clearTimeout(change.timer)
     change.timer = undefined
     change.queued = true
+    const replay = change.attempted
+    change.attempted = true
     let unavailable = false
     void this.enqueuePublication(change.operation, async () => {
       if (this.changes.get(key) !== change || (delayed && this.closing)) return
       const signal = delayed ? this.retryShutdown.signal : undefined
       try {
+        // A clear can be queued before this router has read the file. Capture
+        // its starting pin once, without making the caller wait for disk.
+        if (!replay && !change.base)
+          change.base = {
+            assignment: (await this.readState()).assignments[key],
+          }
         const lock = await this.acquireLock(true, true, signal)
         try {
           const state = await this.readState(lock)
           // A reset or reassignment may supersede a change while publication waits.
           if (this.changes.get(key) !== change) return
           const current = state.assignments[key]
+          // Another router may clear or reassign a pin without advancing its timestamp.
+          // Replays only apply to the exact pin (or absence) seen by the decision.
           if (
-            delayed &&
-            change.operation !== 'touch' &&
-            current &&
-            current.assignedAt > change.changedAt
+            replay &&
+            (!change.base ||
+              !isDeepStrictEqual(current, change.base.assignment))
           ) {
             this.changes.delete(key)
             this.loaded = false
@@ -1513,8 +1520,12 @@ export class StickySessionRouter {
             () => lock.assertOwned(),
             change.operation,
           )
-          if (outcome === 'saved' && this.changes.get(key) === change)
-            this.changes.delete(key)
+          if (outcome === 'saved') {
+            const latest = this.changes.get(key)
+            if (latest === change) this.changes.delete(key)
+            else if (latest && latest.base === change.base)
+              latest.base = { assignment: state.assignments[key] }
+          }
           unavailable = outcome === 'storage-unavailable'
         } finally {
           await lock.release().catch(() => {})
@@ -1820,10 +1831,14 @@ export class StickySessionRouter {
       input.retainAccountIds.has(this.logicalAccountId(cached)) &&
       !input.excludeAccountIds?.has(this.logicalAccountId(cached))
     ) {
-      if (this.now() - cached.lastSeenAt >= STICKY_ROUTING_TOUCH_INTERVAL_MS) {
+      if (
+        !this.changes.has(key) &&
+        this.now() - cached.lastSeenAt >= STICKY_ROUTING_TOUCH_INTERVAL_MS
+      ) {
         commitRequestChange(() => {
+          const base = { assignment: { ...cached } }
           cached.lastSeenAt = this.now()
-          this.scheduleTouch(key)
+          this.scheduleChange(key, cached, 'touch', base)
         })
       }
       commitRequestChange(() => this.retryChange(key))
@@ -1840,7 +1855,9 @@ export class StickySessionRouter {
     const state = structuredClone(this.state)
     const save = (operation: 'touch' | 'delete' | 'assign') => {
       commitRequestChange(() =>
-        this.scheduleChange(key, state.assignments[key], operation),
+        this.scheduleChange(key, state.assignments[key], operation, {
+          assignment: cached && { ...cached },
+        }),
       )
     }
     this.prune(state)

@@ -8,14 +8,22 @@ import { transientNetworkErrorCode } from './network-errors.ts'
  * The error classes are not public runtime exports, so match name and code.
  */
 export function usagePublicationRefusalIsFatal(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  if (error.name === 'NativeCustodyError') return true
-  if (error.name !== 'NativeRuntimeError') return false
-  const code: unknown = Reflect.get(error, 'code')
+  return isFatalRefusal(classifySafeErrorForLog(error))
+}
+
+function isFatalRefusal({
+  name,
+  code,
+}: {
+  name: string
+  code: string
+}): boolean {
+  if (name === 'NativeCustodyError') return true
   return (
-    code === 'publication-refused' ||
-    code === 'unsafe-runtime' ||
-    code === 'invalid-runtime'
+    name === 'NativeRuntimeError' &&
+    (code === 'publication-refused' ||
+      code === 'unsafe-runtime' ||
+      code === 'invalid-runtime')
   )
 }
 
@@ -76,9 +84,12 @@ export function classifySafeErrorForLog(error: unknown) {
   let name = 'unknown'
   let code = 'unknown'
   try {
-    if (error instanceof Error && names.has(error.name)) name = error.name
     if (!error || typeof error !== 'object' || types.isProxy(error))
       return { name, code }
+    if (error instanceof Error) {
+      const value = error.name
+      if (names.has(value)) name = value
+    }
     const field = (key: string) =>
       Object.getOwnPropertyDescriptor(error, key)?.value
     const value = field('code')
@@ -125,14 +136,8 @@ export function usageLockTimeoutReported(error: unknown): boolean {
 
 function logPublicationFailure(channel: string, error: unknown): void {
   if (usageLockTimeoutReported(error)) return
-  let level: 'error' | 'warn' = 'warn'
-  try {
-    if (usagePublicationRefusalIsFatal(error)) level = 'error'
-  } catch {
-    // An arbitrary thrown object may have getters that throw. Do not inspect
-    // it further or let diagnostic extraction reject the detached task.
-  }
   const classification = classifySafeErrorForLog(error)
+  const level = isFatalRefusal(classification) ? 'error' : 'warn'
   logger[level](
     channel,
     classification.code === 'runtime-busy'

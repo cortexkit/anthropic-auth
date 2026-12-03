@@ -113,7 +113,7 @@ function holdQuotaMetadataSync(runtimePath: string) {
   return { staged: staged.wait, release: release.open, stages }
 }
 
-async function beforeMetadataSyncRelease<T>(work: Promise<T>): Promise<T> {
+async function beforeMetadataRelease<T>(work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   trackDetached(work)
   try {
@@ -123,7 +123,7 @@ async function beforeMetadataSyncRelease<T>(work: Promise<T>): Promise<T> {
         timer = setTimeout(() => {
           reject(
             new Error(
-              'Concurrent operation waited for the quota metadata fsync',
+              'Concurrent operation waited for the quota metadata publication',
             ),
           )
         }, BOOKKEEPING_BOUND_MS)
@@ -173,7 +173,7 @@ test('quota metadata: a cold fallback request proceeds while the main poll fsync
     expect(quota.five_hour?.remainingPercent).toBe(0)
     await held.staged
     // The request cannot use the fallback account until its credential check is saved to disk.
-    const fallback = await beforeMetadataSyncRelease(
+    const fallback = await beforeMetadataRelease(
       f.runtime.authorizeLocal('fallback'),
     )
     expect(fallback.status).toBe('usable')
@@ -206,7 +206,7 @@ test('quota metadata: a newer metadata write survives a retry', async () => {
   try {
     await held.staged
     // Bypass the in-process metadata queue to model a separate process writing the same file.
-    await beforeMetadataSyncRelease(
+    await beforeMetadataRelease(
       runtimeWriter.updateNativeRuntimeMetadata(
         f.paths.runtime,
         f.paths.storageId,
@@ -248,7 +248,7 @@ test('quota metadata: a concurrent credential validation survives a retry', asyn
   try {
     await held.staged
     expect(
-      (await beforeMetadataSyncRelease(f.runtime.authorizeLocal('fallback')))
+      (await beforeMetadataRelease(f.runtime.authorizeLocal('fallback')))
         .status,
     ).toBe('usable')
     const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
@@ -1202,6 +1202,34 @@ test('local quota auth failures never arm quota backoff while 429 still does', a
     if (status === 429)
       expect(error).toMatchObject({ status: 429, nextRetryAt: now + 60_000 })
     else expect(error).toBeUndefined()
+  }
+})
+
+test('a failed local quota poll reports backoff while its publication lock is held', async () => {
+  const f = await fixture()
+  await localSubject(f)
+  const lease = await acquireRefreshFileLock({
+    path: f.paths.runtime,
+    name: 'native-runtime',
+    ttlMs: 10_000,
+  })
+  if (!lease) throw new Error('Runtime fixture lock unavailable')
+  const transport: typeof fetch = Object.assign(
+    async () => new Response('rate limited', { status: 429 }),
+    { preconnect: fetch.preconnect },
+  )
+  const poll = f.runtime.fetchQuota('main', transport).catch((error) => error)
+  try {
+    expect(await beforeMetadataRelease(poll)).toMatchObject({ status: 429 })
+    expect(
+      (await f.runtime.read()).accounts[0]?.lastQuotaRefreshError,
+    ).toMatchObject({
+      status: 429,
+      nextRetryAt: now + 60_000,
+    })
+    await lease.assertOwned()
+  } finally {
+    await lease.release()
   }
 })
 

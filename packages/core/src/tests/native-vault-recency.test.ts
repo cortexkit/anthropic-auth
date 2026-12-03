@@ -572,7 +572,7 @@ test('vault usage retries at 2, 8, and 30 seconds, warns once, and counts retain
   expect(() => t.clock.run(30_000)).toThrow('No vault timer')
 })
 
-test('vault usage overflow drops the oldest pending patch and logs its count', async () => {
+test('vault usage overflow drops a superseded recency patch and logs its count', async () => {
   const f = await fixture()
   const receipt = await f.runtime.authorize('main')
   await f.runtime.publish(receipt, { lastUsed: now - 1 })
@@ -593,9 +593,9 @@ test('vault usage overflow drops the oldest pending patch and logs its count', a
     trackDetached(oldest)
     trackDetached(pending)
     held.release()
-    expect(await oldest).toBe(false)
-    expect(await pending).toEqual(Array(256).fill(true))
-    expect(await runtimeEntry(f)).toMatchObject({ lastUsed: now + 255 })
+    expect(await oldest).toBe(true)
+    expect(await pending).toEqual([false, ...Array(255).fill(true)])
+    expect(await runtimeEntry(f)).toMatchObject({ lastUsed: now + 999 })
     expect(
       debug.mock.calls.filter(
         (call) =>
@@ -612,6 +612,39 @@ test('vault usage overflow drops the oldest pending patch and logs its count', a
     held.release()
   }
 }, 25_000)
+
+test('vault usage overflow keeps pending quota and backoff ahead of recency patches', async () => {
+  const f = await fixture()
+  const receipt = await f.runtime.authorize('main')
+  await f.runtime.publish(receipt, { lastUsed: now - 1 })
+  const roster = await readVaultRoster(f.vaultPaths.roster)
+  const routeId = roster?.rows[0]?.routeId
+  if (!routeId) throw new Error('Missing fixture route')
+  const held = holdNextRuntimeStage(f.vaultPaths.runtime)
+  const inFlight = f.runtime.publish(receipt, { lastUsed: now })
+  trackDetached(inFlight)
+  try {
+    await Promise.race([held.staged, inFlight])
+    expect(held.holds()).toBe(1)
+    const error = quotaFailure(429)
+    const quota = f.runtime.publish(receipt, {
+      quota: { scoped: [], checkedAt: now, accountIdentity: uuid },
+      lastQuotaRefreshError: error,
+    })
+    const pending = Promise.all(
+      Array.from({ length: 256 }, (_, i) =>
+        f.runtime.publish(receipt, { lastUsed: now + i }),
+      ),
+    )
+    trackDetached(quota)
+    trackDetached(pending)
+    expect(
+      f.runtime.pendingQuotaFailure(routeId, receipt.credentialId, uuid),
+    ).toEqual(error)
+  } finally {
+    held.release()
+  }
+})
 
 test('closing one usage publisher preserves the other lease’s queued patch', async () => {
   const f = await fixture()

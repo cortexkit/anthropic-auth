@@ -384,6 +384,26 @@ test('vault authorization does not restart failed discovery during admission coo
   for (const { result, signal } of results) expect(result).toBe(signal.reason)
 })
 
+test('cold vault authorization reports vault-unreachable when its discovery deadline expires', async () => {
+  const f = await fixture()
+  let lists = 0
+  f.client.listScoped = async () => {
+    lists++
+    throw new Error('synthetic listing failure')
+  }
+  for (const elapsed of [0, 250, 750, 1750, 3750, 7750]) {
+    f.clock(now + elapsed)
+    await expect(f.runtime.refresh(undefined, 'ready')).rejects.toThrow()
+  }
+
+  await expect(f.runtime.authorize('main')).rejects.toMatchObject({
+    code: 'vault-unreachable',
+    message:
+      'The vault could not be reached. Claude requests fail until it answers again.',
+  })
+  expect(lists).toBe(6)
+})
+
 test('vault polling does not restart failed discovery during a five-second admission cooldown', async () => {
   const f = await fixture()
   let lists = 0
