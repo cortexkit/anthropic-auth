@@ -243,6 +243,8 @@ export async function rm(...args) {
 }
 export async function lstat(...args) { fileIO++; return fs.lstat(...args); }
 export async function mkdir(...args) { fileIO++; return fs.mkdir(...args); }
+export async function readdir(...args) { fileIO++; return fs.readdir(...args); }
+export async function unlink(...args) { fileIO++; return fs.unlink(...args); }
 export async function open(...args) {
   fileIO++; const file = await fs.open(...args);
   if (args[1] !== 'wx') return file;

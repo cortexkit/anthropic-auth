@@ -614,7 +614,7 @@ export { nativePoolStoreLocks };
 export const events = []; export const held = new Set(); export const heldAtRenames = [];
 export let reads = 0; export let renames = 0; export let forbidden = 0;
 export const control = { afterSync: async () => {}, afterRename: async () => {}, afterAcquire: async () => {} };
-export const { lstat, mkdir, rm } = fs;
+export const { lstat, mkdir, readdir, rm, unlink } = fs;
 export async function open(...args) {
   const file = await fs.open(...args);
   if (args[1] !== 'wx') return file;
