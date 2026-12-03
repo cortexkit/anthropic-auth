@@ -4422,7 +4422,7 @@ async function executeWithFallback(
       accountIdentities: vaultAccountIdentities(),
       storage,
       inputBytes: initialInputBytes,
-      preferWarmRetryAccount: Boolean(replanFrom),
+      ...(replanFrom ? { preferWarmRetryAccount: true } : {}),
     })
     if (resolution?.migrated)
       clearPiStickyQuotaRetries(options.storagePath, sessionId)
