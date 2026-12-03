@@ -913,14 +913,16 @@ test.each([
         const result = await streamCortexKitAnthropic(model, context, {
           apiKey: 'synthetic-host-access',
         }).result()
+        // Both checks share one refresh. If a poll is already in flight, the
+        // decision joins it without dispatching another usage request.
         expect(polls).toEqual(
           scenario === 'backoff with cached zero'
             ? ['seed', 'backoff']
             : scenario === 'omitted window after reset'
-              ? ['seed', 'decision', 'decision']
+              ? ['seed', 'decision']
               : scenario === 'another caller’s poll'
-                ? ['unrelated', 'decision']
-                : ['decision', 'decision'],
+                ? ['unrelated']
+                : ['decision'],
         )
         const paid = scenario === 'zero with future reset'
         expect(sends).toEqual([
