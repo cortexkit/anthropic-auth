@@ -16,6 +16,9 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - In vault mode, account usage and quota updates are no longer lost when many requests update the account file at once. Updates for one account are written together, and an update that waited too long for the file lock is kept and written again a little later (#932).
 - A routing pin that could not be saved because the routing file was busy is saved again in the background, instead of only on that session's next request (#932).
 - During bursts of updates, the saved message-thread cache boundary is written at most twice, so the newest one reaches disk sooner (#932).
+- In vault mode, quota bookkeeping is matched only to accounts in the current vault account list, not to accounts that have left it (#940).
+- In vault mode, saved usage data for accounts that left the vault more than 30 days ago is removed in the background, at most once a day. Requests never wait for it (#941).
+- On OpenCode 2, an account whose quota check was refused with a rate limit (429) is not checked again until its backoff ends, as on OpenCode 1 and Pi. A 403 still does not pause quota checks.
 - When the vault is slow to list accounts, retries are spaced out, and every account lookup goes through one cooldown, so a cold start no longer floods the vault with lookups (#923).
 - A failed log write no longer drops the lines waiting to be written (#924), and log writes run in the background, in order, so a slow disk no longer stalls requests (#936). A log file that ends in empty bytes after a crash is set aside and a fresh one started (#939).
 - Importing an old account file keeps a saved refresh pause, for up to 24 hours from when the error was recorded (#925).
