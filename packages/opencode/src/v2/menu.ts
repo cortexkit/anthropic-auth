@@ -29,6 +29,7 @@ import {
   parseLogLevel,
   resetClaustrumEnrollmentState,
   setDumpEnabled,
+  settingsDefinition,
   VAULT_HOST_CONNECT_REFUSAL,
 } from '@cortexkit/anthropic-auth-core'
 import { LANE_START_TEXT } from '../lane-start'
@@ -48,6 +49,24 @@ const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
+
+const invalidSettingNotices = (keys: readonly string[]) =>
+  keys.map((key) => `Invalid setting: ${key}`)
+
+function sidebarInvalidSettingNotices(keys: readonly string[]): string[] {
+  const canonical = keys.filter((key) =>
+    Object.hasOwn(settingsDefinition.settings, key),
+  )
+  const count = keys.length - canonical.length
+  const notices = invalidSettingNotices(canonical)
+  if (count > 0) {
+    const keysToReview = count === 1 ? 'key that needs' : 'keys that need'
+    notices.push(
+      `A settings file has ${count} ${keysToReview} review; open Routing status for details`,
+    )
+  }
+  return notices
+}
 
 const POOL_CONNECTION_GUIDANCE = `For first-time model access, connect Anthropic with "${CLAUDE_POOL_LOGIN_METHOD_LABEL}".\nRun: opencode auth login anthropic --method ${CLAUDE_POOL_LOGIN_METHOD_ID}`
 const VAULT_EMPTY =
@@ -152,7 +171,7 @@ export function createNativeMenuCapabilities(options: {
       ...(file.recreated
         ? ['Settings file was recreated by a menu write.']
         : []),
-      ...file.invalidKeys.map((key) => `Invalid setting: ${key}`),
+      ...invalidSettingNotices(file.invalidKeys),
       ...file.ignoredModelKeys.map(
         ({ setting, model }) => `Ignored model key: ${setting}.${model}`,
       ),
@@ -534,11 +553,24 @@ export function createNativeMenuCapabilities(options: {
           runtime.read(),
           options.cacheKeepRegistry?.list() ?? [],
         ])
-        lastSidebar = buildNativeSidebarState(snapshot, {
+        const sidebar = buildNativeSidebarState(snapshot, {
           activeId: undefined,
           trackedSessions: sessions.length,
           now: Date.now(),
         })
+        const quotaNotices = snapshot.accounts.flatMap((account) => {
+          const error = account.lastQuotaRefreshError?.message
+          return account.type === 'oauth' && error ? [`Error: ${error}`] : []
+        })
+        quotaNotices.push(
+          ...sidebarInvalidSettingNotices(
+            runtime.getSettingsStatus?.()?.file.invalidKeys ?? [],
+          ),
+        )
+        lastSidebar = {
+          ...sidebar,
+          ...(quotaNotices.length > 0 && { quotaNotices }),
+        }
         sidebarReadContended = false
       } catch (error) {
         if (!isNativeTransientAccountError(error) || !error.poolRead)

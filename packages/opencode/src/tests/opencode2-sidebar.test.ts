@@ -405,6 +405,7 @@ describe('OpenCode 2 sidebar RPC', () => {
     const written = {
       ...state,
       main: { ...state.main, quotaBackoffUntil: Number.NaN },
+      quotaNotices: ['Error: Quota read failed\nConnection reset', 42],
     }
     const wire = await encodeSidebar(written)
     expect(nonJsonPaths(wire)).toEqual([])
@@ -415,6 +416,9 @@ describe('OpenCode 2 sidebar RPC', () => {
     expect((wire as { lastUpdated: number }).lastUpdated).toBe(
       state.lastUpdated,
     )
+    expect(wire).toHaveProperty('quotaNotices', [
+      'Error: Quota read failed\nConnection reset',
+    ])
   })
 
   test('registers a sidebar handler that reads the requested session', async () => {
@@ -503,7 +507,16 @@ describe('OpenCode 2 sidebar RPC', () => {
       runtime: {
         read: async () => {
           if (failure) throw failure
-          return snapshot([account({ quota: quota(30, 60) })])
+          return snapshot([
+            account({
+              quota: quota(30, 60),
+              lastQuotaRefreshError: {
+                message: 'Quota read failed\nConnection reset',
+                checkedAt,
+                nextRetryAt: now,
+              },
+            }),
+          ])
         },
       } as NativeAccountRuntime,
       source: {
@@ -526,6 +539,9 @@ describe('OpenCode 2 sidebar RPC', () => {
     try {
       const before = await poll('ses_a')
       expect(before).toHaveProperty('activeId', 'main')
+      expect(before).toHaveProperty('quotaNotices', [
+        'Error: Quota read failed\nConnection reset',
+      ])
       failure = new NativeTransientAccountError('pool-read')
       expect(await poll('ses_a')).toEqual(before)
       expect(await poll('ses_a')).toEqual(before)

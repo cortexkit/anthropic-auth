@@ -115,6 +115,7 @@ export interface SidebarState {
     accounts: PrimeSidebarAccountState[]
   }
   fableRecoveries?: FableRecoverySidebarState[]
+  quotaNotices?: string[]
   lastUpdated: number
 }
 
@@ -457,6 +458,11 @@ export function normalizeSidebarState(raw: unknown): SidebarState {
     : []
 
   const prime = normalizePrimeSection(raw.prime)
+  const quotaNotices = Array.isArray(raw.quotaNotices)
+    ? raw.quotaNotices.filter(
+        (notice): notice is string => typeof notice === 'string',
+      )
+    : []
 
   return {
     main,
@@ -472,6 +478,7 @@ export function normalizeSidebarState(raw: unknown): SidebarState {
     ...(cacheKeep && { cacheKeep }),
     ...(prime && { prime }),
     ...(fableRecoveries.length > 0 && { fableRecoveries }),
+    ...(quotaNotices.length > 0 && { quotaNotices }),
     lastUpdated: isFiniteNumber(raw.lastUpdated) ? raw.lastUpdated : 0,
   }
 }
