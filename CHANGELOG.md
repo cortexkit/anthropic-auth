@@ -4,6 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- If a vault entry can't be read, the account keeps working with its saved sign-in instead of being dropped.
 - On OpenCode 2 and Pi under Thalamus, Thalamus's routing now decides when a session changes Claude account. After a confirmed usage limit, the plugin asks routing whether to move instead of moving on its own. A login that can't serve (a lasting sign-in error, a 403, a server error you configured to switch accounts, or a third unexplained rate limit) is left out of routing asks for the rest of that request on OpenCode 2, or the rest of that turn on Pi. After a passing error, the plugin retries the same login, and routing's answer naming that login is accepted, where OpenCode 2 used to refuse it and stop reporting to routing. On OpenCode 2 the same-login retries apply in sticky-balanced mode; in the other modes an unexplained rate limit leaves the login out of the next ask at once.
 - Under Thalamus, when routing can't choose an account yet for a run that holds none, the plugin waits and asks again instead of using its own login. OpenCode stops after 4 minutes with "No account is available yet. The wait for an account ended; send the message again to keep waiting." Pi waits until routing chooses an account or you press Esc.
 - Under Thalamus, when routing says the only usable account needs a new sign-in, the turn ends with "The account for this agent needs a new sign-in. Sign in again, then send the message again."

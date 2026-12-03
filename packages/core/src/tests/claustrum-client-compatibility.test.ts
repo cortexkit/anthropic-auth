@@ -2,7 +2,6 @@ import { expect, test } from 'bun:test'
 import {
   ClaustrumClient,
   type ClaustrumConnector,
-  ClaustrumCredentialError,
   type ClaustrumReporterSource,
   type CredentialStatus,
   type EnrollmentPollOutcome,
@@ -428,7 +427,7 @@ test('published Claustrum client decodes scoped and enrollment replies', async (
   expect(closes).toBe(1)
 })
 
-test('published Claustrum client decodes provider mappings and rejects malformed selection fields', async () => {
+test('published Claustrum client keeps valid provider mappings and identifies malformed rows without exposing secrets', async () => {
   // Catalog ids are operator-assigned, not inferred from the credential label,
   // model vendor, or refresh protocol. Keep those values distinct in the wire row.
   const wireRow = {
@@ -443,11 +442,14 @@ test('published Claustrum client decodes provider mappings and rejects malformed
     state: 'active',
     record_version: 7,
   }
-  let row: unknown = wireRow
+  const malformedId = 'oauth:anthropic:malformed'
+  const secret = 'synthetic-vault-secret'
+  const logs: string[] = []
+  let rows: unknown[] = [wireRow]
   let calls = 0
   const client = await ClaustrumClient.connect({
     connectionFile: '/synthetic-test/no-daemon-connection.json',
-    logger: () => {},
+    logger: (message) => logs.push(message),
     connector: async () =>
       ({
         call: async (moduleId: string, method: string, params?: unknown) => {
@@ -457,7 +459,7 @@ test('published Claustrum client decodes provider mappings and rejects malformed
             params: {},
           })
           calls++
-          return { result: { credentials: [row], view: 'provider-view' } }
+          return { result: { credentials: rows, view: 'provider-view' } }
         },
         close: () => {},
       }) as unknown as Awaited<ReturnType<ClaustrumConnector>>,
@@ -471,23 +473,27 @@ test('published Claustrum client decodes provider mappings and rejects malformed
       'operator-catalog-secondary',
     ])
     expect(inventory.rows[0]?.authMethod).toBe('oauth')
-    // Omitted provider_ids is covered by the legacy reply above. A present
-    // malformed value must still refuse, not silently become an unmapped row.
+    expect(inventory.undecodableRows).toBeUndefined()
+    // A malformed selection field must not turn a credential into an unmapped row.
     for (const invalid of [
       { provider_ids: null },
       { provider_ids: 'operator-catalog-primary' },
       { provider_ids: ['operator-catalog-primary', 42] },
-      { auth_method: 'unsupported-method' },
+      { auth_method: secret },
     ]) {
-      row = { ...wireRow, ...invalid }
-      const pending = client.listScoped()
-      await expect(pending).rejects.toBeInstanceOf(ClaustrumCredentialError)
-      await expect(pending).rejects.toMatchObject({
-        code: 'invalid_response',
-        class: 'transient',
-        action: 'retry',
-      })
+      rows = [
+        wireRow,
+        { ...wireRow, ...invalid, id: malformedId, access_token: secret },
+      ]
+      const partial = await client.listScoped()
+      expect(partial.view).toBe('provider-view')
+      expect(partial.rows).toEqual(inventory.rows)
+      expect(partial.undecodableRows).toEqual([
+        `${malformedId}: invalid_response`,
+      ])
+      expect(JSON.stringify(partial)).not.toContain(secret)
     }
+    expect(logs.join('\n')).not.toContain(secret)
     expect(calls).toBe(5)
   } finally {
     client.close()
