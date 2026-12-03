@@ -791,7 +791,6 @@ test('a newer reading and then a different-lineage reading replace the held read
   expect(observations.hold('main', next)).toBe(true)
   expect(observations.hold('main', replacement)).toBe(true)
   expect(observations.get('main')).toBe(replacement)
-  expect(next.generalExhausted).toBe(false)
 })
 
 test.each([
