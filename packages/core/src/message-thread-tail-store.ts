@@ -46,6 +46,7 @@ type DeleteBoundary = {
   queuedAt: number
   activeSave?: ActiveSave
   priorSave?: Stats
+  priorRead?: Stats
   target?: { stat: Stats | undefined }
 }
 type Change = {
@@ -60,6 +61,15 @@ function sameEntry(stat: Stats, other: Stats | undefined): boolean {
     stat.ino === other.ino &&
     stat.ctimeMs === other.ctimeMs
   )
+}
+
+function rememberEntry(entries: Map<string, Stats>, path: string, stat: Stats) {
+  entries.delete(path)
+  entries.set(path, stat)
+  const oldest = entries.keys().next().value
+  if (entries.size > MAX_SESSIONS && oldest !== undefined) {
+    entries.delete(oldest)
+  }
 }
 
 export function fullCacheTailExpired(
@@ -126,6 +136,7 @@ export class MessageThreadTailStore {
   private readonly changes = new Map<string, Change>()
   private readonly retries = new Map<string, ParkedRetry>()
   private readonly published = new Map<string, Stats>()
+  private readonly observed = new Map<string, Stats>()
   private activeSave?: ActiveSave
   private writeGeneration = 0
   private closed = false
@@ -207,6 +218,8 @@ export class MessageThreadTailStore {
       if (!(await this.directoryReady(false))) return undefined
       const stat = await lstat(path)
       const entry = await this.read(path, stat)
+      if (entry && this.isLive(generation))
+        rememberEntry(this.observed, path, stat)
       // Return expired records so request preparation still logs `expired`.
       if (entry && fullCacheTailExpired(entry.tail, this.now()))
         this.enqueue(generation, async () => {
@@ -288,6 +301,7 @@ export class MessageThreadTailStore {
           activeSave:
             this.activeSave?.path === path ? this.activeSave : undefined,
           priorSave: this.published.get(path),
+          priorRead: this.observed.get(path),
         }
     this.retries.get(path)?.cancel()
     const run: Change['run'] = async (retry) => {
@@ -303,12 +317,16 @@ export class MessageThreadTailStore {
         // Keep the first observation even if acquiring the lease fails. A
         // replacing save must not rebind the delete to a different file.
         if (deletion && !deletion.target) {
+          // Filesystem ctime can lag the wall clock across milliseconds.
+          // Don't use a finer clock to guess at order within the same tick;
+          // keep a same-tick peer file unless we already saw its identity.
           deletion.target = {
             stat:
               previous &&
               (previous.ctimeMs < deletion.queuedAt ||
                 sameEntry(previous, deletion.activeSave?.published) ||
-                sameEntry(previous, deletion.priorSave))
+                sameEntry(previous, deletion.priorSave) ||
+                sameEntry(previous, deletion.priorRead))
                 ? previous
                 : undefined,
           }
@@ -439,12 +457,7 @@ export class MessageThreadTailStore {
         if (current?.dev === staged.dev && current.ino === staged.ino) {
           activeSave.published = current
           // A local publication can precede a delete in the same clock tick.
-          // Remember its identity without extending that trust to peer files.
-          this.published.delete(path)
-          this.published.set(path, current)
-          const oldest = this.published.keys().next().value
-          if (this.published.size > MAX_SESSIONS && oldest !== undefined)
-            this.published.delete(oldest)
+          rememberEntry(this.published, path, current)
         }
       }
     } finally {
@@ -456,6 +469,7 @@ export class MessageThreadTailStore {
     await assertOwned()
     await rm(path, { force: true })
     this.published.delete(path)
+    this.observed.delete(path)
   }
 
   private async removeUnchanged(

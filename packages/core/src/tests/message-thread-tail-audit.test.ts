@@ -37,6 +37,99 @@ const boundaryTail: FullCacheTail = {
 const boundaryName = `${createHash('sha256').update('session').digest('hex')}.json`
 const replacementTail = { ...boundaryTail, acceptedAt: 1_001 }
 
+test.each(['observed', 'unobserved'] as const)(
+  'a plain delete respects a same-millisecond peer tail that was %s before submission',
+  async (order) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-plain-delete-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const peer = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const path = join(store.directory, boundaryName)
+    try {
+      peer.changed('session', boundaryTail, false)
+      await peer.drain()
+      if (order === 'observed')
+        expect(await store.load('session')).toEqual({
+          continued: false,
+          tail: boundaryTail,
+        })
+      const { ctimeMs } = await stat(path)
+
+      const clock = spyOn(Date, 'now').mockReturnValue(Math.floor(ctimeMs))
+      try {
+        store.changed('session', undefined, false)
+      } finally {
+        clock.mockRestore()
+      }
+      await store.drain()
+
+      expect(await readdir(store.directory)).toEqual(
+        order === 'observed' ? [] : [boundaryName],
+      )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test('a plain delete leaves a same-millisecond peer replacement published after submission', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-plain-delete-peer-'))
+  const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+  const peer = new MessageThreadTailStore('opencode2', root, () => 1_010)
+  const path = join(store.directory, boundaryName)
+  const staged = `${path}.peer`
+  try {
+    peer.changed('session', boundaryTail, false)
+    await peer.drain()
+    expect(await store.load('session')).toEqual({
+      continued: false,
+      tail: boundaryTail,
+    })
+    await writeFile(
+      staged,
+      JSON.stringify({ v: 1, continued: true, tail: replacementTail }),
+      { mode: 0o600 },
+    )
+
+    const submittedAt = Date.now()
+    const lstat = filesystem.lstat
+    let replaced = false
+    const statAfterPublish = async (...args: Parameters<typeof lstat>) => {
+      if (args[0] !== path) return lstat(...args)
+      // Simulate a writer without the lease publishing after submission
+      // but before the delete observes the path.
+      if (!replaced) {
+        await filesystem.rename(staged, path)
+        replaced = true
+      }
+      const current = await lstat(...args)
+      if (typeof current.ctimeMs === 'number')
+        current.ctimeMs = submittedAt + 0.5
+      return current
+    }
+    const inspect = spyOn(filesystem, 'lstat').mockImplementation(
+      statAfterPublish as typeof lstat,
+    )
+    try {
+      const clock = spyOn(Date, 'now').mockReturnValue(submittedAt)
+      try {
+        store.changed('session', undefined, false)
+      } finally {
+        clock.mockRestore()
+      }
+      await store.drain()
+    } finally {
+      inspect.mockRestore()
+    }
+
+    expect(await store.load('session')).toEqual({
+      continued: true,
+      tail: replacementTail,
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test.each(['in flight', 'parked'] as const)(
   'a failed replacing save honors a delete that is %s',
   async (state) => {
