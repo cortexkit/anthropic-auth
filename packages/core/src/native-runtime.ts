@@ -595,9 +595,13 @@ export function isNativeRuntimeSnapshotCurrent(
 ): boolean {
   const cached = runtimeCache.get(path)
   if (cached?.state !== state) return false
+  return isRuntimeFileIdentityCurrent(path, cached.identity)
+}
+
+function isRuntimeFileIdentityCurrent(path: string, identity: string): boolean {
   try {
     const info = lstatSync(path, { bigint: true })
-    return info.isFile() && runtimeFileIdentity(info) === cached.identity
+    return info.isFile() && runtimeFileIdentity(info) === identity
   } catch {
     return false
   }
@@ -615,6 +619,18 @@ export async function readNativeRuntime(
   storageId: string,
   ownership: OwnerOnlyOptions = {},
 ): Promise<NativeRuntimeRead> {
+  const read = await readNativeRuntimeWithIdentity(path, storageId, ownership)
+  return read.status === 'ready' ? { status: 'ready', state: read.state } : read
+}
+
+async function readNativeRuntimeWithIdentity(
+  path: string,
+  storageId: string,
+  ownership: OwnerOnlyOptions = {},
+): Promise<
+  | { status: 'missing' }
+  | { status: 'ready'; state: NativeRuntimeState; identity: string }
+> {
   const noFollow = constants.O_NOFOLLOW ?? 0
   try {
     checkPath(path)
@@ -637,7 +653,7 @@ export async function readNativeRuntime(
       const cached = runtimeCache.get(path)
       // Recheck ownership (including Windows ACLs) before trusting any cached bytes.
       if (cached?.storageId === storageId && cached.identity === identity)
-        return { status: 'ready', state: cached.state }
+        return { status: 'ready', state: cached.state, identity }
       const file = await open(path, constants.O_RDONLY | noFollow)
       try {
         const opened = await file.stat({ bigint: true })
@@ -679,7 +695,8 @@ export async function readNativeRuntime(
         freezeRuntime(state)
         // A replacement between lstat and open is safe to read, but its bytes
         // must not be cached under the preceding file's identity.
-        if (runtimeFileIdentity(opened) === identity) {
+        const openedIdentity = runtimeFileIdentity(opened)
+        if (openedIdentity === identity) {
           runtimeCache.delete(path)
           runtimeCache.set(path, { storageId, identity, state })
           if (runtimeCache.size > runtimeCacheLimit) {
@@ -687,7 +704,7 @@ export async function readNativeRuntime(
             if (oldest !== undefined) runtimeCache.delete(oldest)
           }
         }
-        return { status: 'ready', state }
+        return { status: 'ready', state, identity: openedIdentity }
       } finally {
         await file.close()
       }
@@ -984,7 +1001,7 @@ async function writeNativeRuntimeOutcome(
         signal: hooks.signal,
       },
       async (lock) => {
-        const read = await readNativeRuntime(path, storageId)
+        const read = await readNativeRuntimeWithIdentity(path, storageId)
         if (read.status === 'ready' && hooks.isUnchanged?.(read.state)) {
           try {
             const decision = await hooks.beforeRename()
@@ -996,6 +1013,8 @@ async function writeNativeRuntimeOutcome(
             )
               return { status: 'skipped' }
             assertCommit()
+            if (!isRuntimeFileIdentityCurrent(path, read.identity))
+              throw new NativeRuntimeError('publication-refused')
             return { status: 'unchanged' }
           } catch {
             throw new NativeRuntimeError('publication-refused')
