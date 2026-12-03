@@ -3,6 +3,7 @@ import * as filesystem from 'node:fs/promises'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import * as claustrum from '@cortexkit/common-auth/claustrum'
 import type { NativeLockEvent } from '../native-lock-observer.ts'
 import * as runtimeFile from '../native-runtime.ts'
 import {
@@ -51,6 +52,46 @@ async function seededFixture(observe?: (event: NativeLockEvent) => void) {
     initialFile,
     lockAcquisitions: () => lockAcquisitions,
   }
+}
+
+async function publishAcrossLateRosterRead(
+  f: Awaited<ReturnType<typeof seededFixture>>,
+  whilePaused: () => Promise<void>,
+) {
+  const entered = gate()
+  const release = gate()
+  const read = claustrum.readVaultRoster
+  let reads = 0
+  const spy = spyOn(claustrum, 'readVaultRoster').mockImplementation((async (
+    ...args: Parameters<typeof read>
+  ) => {
+    const roster = await read(...args)
+    if (String(args[0]) === f.vaultPaths.roster && ++reads === 2) {
+      entered.open()
+      await release.wait
+    }
+    return roster
+  }) as typeof read)
+  const pending = Promise.allSettled([
+    f.runtime.publish(f.receipt, { lastUsed: receiptTime }),
+  ])
+  trackDetached(pending)
+  try {
+    await Promise.race([
+      entered.wait,
+      pending.then(() => {
+        throw new Error(
+          'Receipt publication did not reach the late roster read',
+        )
+      }),
+    ])
+    await whilePaused()
+  } finally {
+    release.open()
+    await pending
+    spy.mockRestore()
+  }
+  return (await pending)[0]
 }
 
 test('identical vault receipts take zero runtime locks and publish zero files', async () => {
@@ -123,6 +164,60 @@ for (const change of [
     expect(await receiptRuntimeFileId(f.path)).toBe(f.initialFile)
   })
 }
+
+for (const path of ['unlocked', 'locked'] as const) {
+  test(`a ${path} vault receipt no-op refuses enrollment removal during its late roster read`, async () => {
+    const f = await seededFixture()
+    const read = runtimeFile.readNativeRuntime
+    let forceMiss = path === 'locked'
+    const spy = spyOn(runtimeFile, 'readNativeRuntime').mockImplementation(
+      async (...args) => {
+        if (forceMiss && args[0] === f.path) {
+          forceMiss = false
+          return { status: 'missing' }
+        }
+        return read(...args)
+      },
+    )
+    try {
+      const result = await publishAcrossLateRosterRead(f, async () => {
+        expect(f.lockAcquisitions()).toBe(path === 'locked' ? 1 : 0)
+        await filesystem.rm(f.enrollmentFile)
+      })
+      expect(result).toMatchObject({
+        status: 'rejected',
+        reason: { code: 'publication-refused' },
+      })
+      expect(await receiptRuntimeFileId(f.path)).toBe(f.initialFile)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+}
+
+test('an unlocked vault receipt no-op refuses a newer durable version published during its late roster read', async () => {
+  const f = await seededFixture()
+  let peerFile: string | undefined
+  const result = await publishAcrossLateRosterRead(f, async () => {
+    expect(f.lockAcquisitions()).toBe(0)
+    await updateNativeRuntime(f.path, f.storageId, (current) => {
+      const binding = Object.values(current.accounts)[0]?.binding
+      if (binding?.kind !== 'custody')
+        throw new Error('Missing custody binding')
+      binding.recordVersion = 2
+      return current
+    })
+    peerFile = await receiptRuntimeFileId(f.path)
+    expect(peerFile).not.toBe(f.initialFile)
+  })
+  expect(result).toEqual({ status: 'fulfilled', value: false })
+  if (peerFile === undefined) throw new Error('The peer write did not run')
+  expect(await receiptRuntimeFileId(f.path)).toBe(peerFile)
+  const read = await readNativeRuntime(f.path, f.storageId)
+  expect(
+    read.status === 'ready' && Object.values(read.state.accounts)[0]?.binding,
+  ).toMatchObject({ recordVersion: 2 })
+})
 
 test('vault recency coalesces advances below one second and writes at one second', async () => {
   const f = await seededFixture()
