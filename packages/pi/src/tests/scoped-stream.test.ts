@@ -308,6 +308,19 @@ function stateBytes(value: unknown) {
   )
 }
 
+function useVirtualQuotaPollClock() {
+  let now = Date.now()
+  const clock = spyOn(Date, 'now').mockImplementation(() => now)
+  // Keep the usage polls and their spacing without waiting on the wall clock.
+  __setPiQuotaCallPauseForTest(async (ms) => {
+    now += ms
+  })
+  deferCleanup(() => {
+    __setPiQuotaCallPauseForTest(undefined)
+    clock.mockRestore()
+  })
+}
+
 async function flushForkReports() {
   // Billing and cache-touch callbacks run on zero-delay timers after the reply.
   // Queue this fence after them so a missing report cannot pass merely early.
@@ -325,6 +338,7 @@ for (const mode of [
 ] as const) {
   test(`Pi fork preserves the head cache prefix: ${mode}`, async () => {
     const f = await fixture()
+    if (mode === 'newer effort') useVirtualQuotaPollClock()
     const head = `fork-prefix-${mode}-${f.path}`
     const fork = `${head}-fork`
     const bridged = mode === 'bridged head at the lookback limit'
@@ -770,6 +784,7 @@ test('Pi fork compares its effort hint with the effort in force at the question'
 
 test('Pi ignores an effort hint on a request that is not a valid fork', async () => {
   const f = await fixture()
+  useVirtualQuotaPollClock()
   const session = `not-a-fork-${f.path}`
   forkRouting()
   const bodies: string[] = []
@@ -901,6 +916,7 @@ for (const failure of [
 for (const confirmed of [true, false]) {
   test(`Pi fork ${confirmed ? 'ends on a confirmed limit' : 'retries an unconfirmed limit twice on its admitted account'}`, async () => {
     const f = await fixture()
+    useVirtualQuotaPollClock()
     f.client.getScoped = async ({ credentialId }) => ({
       credentialId,
       accountId: fixtureAccountIdentity(
