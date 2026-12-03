@@ -8,6 +8,7 @@ import {
   type CommandApplyResult,
   createNativeAccountRuntime,
   createNativePoolStore,
+  getLogLevel,
   type LogTestRecord,
   type OAuthAccount,
   PROFILE_TTL_MS,
@@ -24,6 +25,7 @@ import {
   getSidebarState,
   getSidebarStateFile,
 } from '../sidebar-state'
+import { getPluginTestHandles } from './plugin-test-handles.ts'
 import {
   applyMenuAction as applyMenuActionWithCtx,
   createMockClient,
@@ -53,6 +55,7 @@ import {
 import { waitForLogRecord as waitForLogRecordWithCtx } from './support/opencode1-quota.ts'
 import {
   readAccountStorage as readAccountStorageWithCtx,
+  seedSidebarRouting,
   waitForAccountStorage as waitForAccountStorageWithCtx,
   waitForSidebarState as waitForSidebarStateWithCtx,
 } from './support/opencode1-state-observers.ts'
@@ -1674,17 +1677,44 @@ describe('auth.loader', () => {
     )
     const mainProfile = heldResponse()
     const mainProfileStarted = lifetimeSignal()
+    const messageAuthorizations: Array<string | null> = []
+    const profileFetches: Array<{
+      outcome: string
+      signal?: AbortSignal | null
+    }> = []
     globalThis.fetch = mock(
       withNativeAdmission(
         (input: string | URL | Request, init?: RequestInit) => {
           const url = extractUrl(input)
           const authorization = new Headers(init?.headers).get('authorization')
+          if (url.includes('/api/oauth/usage')) {
+            return Promise.resolve(
+              Response.json({
+                five_hour: { utilization: 25 },
+                seven_day: { utilization: 30 },
+              }),
+            )
+          }
           if (
             url.includes('/api/oauth/profile') &&
             authorization === 'Bearer sk-ant-oat01-main-access'
           ) {
+            const attempt = {
+              outcome: 'waiting for release',
+              signal: init?.signal,
+            }
+            profileFetches.push(attempt)
             mainProfileStarted.raise()
-            return mainProfile.response
+            return mainProfile.response.then(
+              (response) => {
+                attempt.outcome = `returned HTTP ${response.status}`
+                return response
+              },
+              (error: unknown) => {
+                attempt.outcome = `rejected: ${String(error)}`
+                throw error
+              },
+            )
           }
           if (url.includes('/api/oauth/profile')) {
             return Promise.resolve(
@@ -1696,44 +1726,108 @@ describe('auth.loader', () => {
               }),
             )
           }
+          if (url.startsWith(MESSAGES_URL))
+            messageAuthorizations.push(authorization)
           return Promise.resolve(new Response('ok'))
         },
       ),
     ) as unknown as typeof fetch
     const plugin = await getPlugin()
-    const result = await plugin.auth.loader(
-      () =>
-        Promise.resolve({
-          type: 'oauth',
-          access: 'sk-ant-oat01-main-access',
-          refresh: 'main-refresh',
-          expires: Date.now() + 100000,
-        }),
-      { models: {} },
-    )
-    await mainProfileStarted.raised
-
-    await result.fetch(MESSAGES_URL, EMPTY_POST)
-    await waitForSidebarState(
-      (state) =>
-        state.activeId === 'fallback-1' && state.route === 'fallback-first',
-    )
-    mainProfile.release(
-      Response.json({
-        organization: {
-          organization_type: 'claude_max',
-          rate_limit_tier: 'default_claude_max_20x',
-        },
-      }),
-    )
-
-    const hydratedState = await waitForSidebarState(
-      (state) => state.main.tierLabel === 'Max 20x',
-    )
-    expect(hydratedState).toMatchObject({
-      activeId: 'fallback-1',
-      route: 'fallback-first',
+    const previousLogLevel = getLogLevel()
+    const profileDiagnostics: LogTestRecord[] = []
+    const sidebarFrames: Array<{
+      activeId: string | null
+      route: string
+      mainTierLabel: string | null
+    }> = []
+    setLogLevel('debug')
+    __setLogTestSink((record) => {
+      if (
+        record.message.includes('profile') &&
+        (record.payload?.account === 'main' ||
+          record.message === 'startup account profile hydration failed')
+      )
+        profileDiagnostics.push(record)
     })
+    try {
+      const result = await plugin.auth.loader(
+        () =>
+          Promise.resolve({
+            type: 'oauth',
+            access: 'sk-ant-oat01-main-access',
+            refresh: 'main-refresh',
+            expires: Date.now() + 100000,
+          }),
+        { models: {} },
+      )
+      await mainProfileStarted.raised
+
+      // Boot can infer fallback-first before any request has used the fallback.
+      // Start from a saved main route so the request has to change it.
+      await seedSidebarRouting('main', 'main', Date.now())
+      const response = await result.fetch(MESSAGES_URL, EMPTY_POST)
+      expect(response.status).toBe(200)
+      expect(messageAuthorizations).toEqual([
+        'Bearer sk-ant-oat01-fallback-access',
+      ])
+      await getPluginTestHandles(plugin).drainSidebarRouteWrites()
+      expect(await getSidebarState()).toMatchObject({
+        activeId: 'fallback-1',
+        route: 'fallback-first',
+      })
+      __setSidebarStateWriteTestHooks({
+        afterRename: async () => {
+          const state = await getSidebarState()
+          sidebarFrames.push({
+            activeId: state.activeId ?? null,
+            route: state.route,
+            mainTierLabel: state.main.tierLabel ?? null,
+          })
+        },
+      })
+      mainProfile.release(
+        Response.json({
+          organization: {
+            organization_type: 'claude_max',
+            rate_limit_tier: 'default_claude_max_20x',
+          },
+        }),
+      )
+
+      const hydratedState = await waitForSidebarState(
+        (state) => state.main.tierLabel === 'Max 20x',
+      )
+      expect(hydratedState).toMatchObject({
+        activeId: 'fallback-1',
+        route: 'fallback-first',
+      })
+    } catch (error) {
+      console.error('Delayed boot profile hydration:', {
+        profileFetches: profileFetches.map(({ outcome, signal }) => ({
+          outcome,
+          aborted: signal?.aborted ?? false,
+        })),
+        profileDiagnostics,
+        sidebarFrames,
+      })
+      await readAccountStorage().then(
+        (storage) => {
+          const tier = storage?.main?.profile?.tier
+          console.error('Main account store profile:', tier ?? 'not present')
+        },
+        (readError: unknown) => {
+          console.error(
+            'Main account store profile could not be read:',
+            readError,
+          )
+        },
+      )
+      throw error
+    } finally {
+      __setSidebarStateWriteTestHooks(null)
+      __setLogTestSink(null)
+      setLogLevel(previousLogLevel)
+    }
   })
 
   test('profile hydration keeps its plugin-scoped fetch across test turnover', async () => {
