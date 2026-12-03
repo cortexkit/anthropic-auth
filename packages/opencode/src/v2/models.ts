@@ -123,6 +123,11 @@ export function createNativeClaudeModelRules(
           types: ['credential.updated', 'credential.switched'],
           signal: abort.signal,
         })) {
+          if (
+            event.type !== 'credential.updated' &&
+            event.type !== 'credential.switched'
+          )
+            continue
           // Older OpenCode versions publish credential.updated without an ID.
           const id = event.data.integrationID
           if (id === undefined || id === 'anthropic') void refresh()

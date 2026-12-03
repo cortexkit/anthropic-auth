@@ -212,3 +212,39 @@ test('OC2 registers missing Mythos 5.1 and 5.2 rows with adaptive effort variant
     time: { released: Date.parse('2026-11-09') },
   })
 })
+
+test('OC2 ignores unrelated events when the host does not filter by type', async () => {
+  let reads = 0
+  const readsAfterEachEvent: number[] = []
+  const watcher = createNativeClaudeModelRules().watchPricing({
+    model: { reload: async () => {} },
+    integration: {
+      connection: {
+        active: async () => {
+          reads++
+          return undefined
+        },
+      },
+    },
+    event: {
+      async *subscribe() {
+        for (const event of [
+          { type: 'session.deleted', data: { sessionID: 'ses_models' } },
+          { type: 'message.updated', data: { messageID: 'msg_models' } },
+          { type: 'credential.updated', data: {} },
+          {
+            type: 'credential.switched',
+            data: { integrationID: 'anthropic' },
+          },
+          { type: 'credential.switched', data: { integrationID: 'other' } },
+        ]) {
+          yield event
+          readsAfterEachEvent.push(reads)
+        }
+      },
+    },
+  } as never)
+  expect(reads).toBe(1)
+  await watcher.dispose()
+  expect(readsAfterEachEvent).toEqual([1, 1, 2, 3, 3])
+})
