@@ -53,6 +53,7 @@ import {
   PI_HOSTED_LOGIN_REFUSAL,
   requirePiNativeHostAuth,
 } from './paths.ts'
+import { CORTEXKIT_ANTHROPIC_MESSAGES_API } from './provider-api.ts'
 import type { PiQuotaWaitOptions } from './quota-wait.ts'
 import {
   beginPiPrimaryTurn,
@@ -263,7 +264,7 @@ export default async function cortexKitPiAnthropicAuth(
   const configuration = {
     name: 'Anthropic (CortexKit OAuth)',
     baseUrl: 'https://api.anthropic.com',
-    api: 'cortexkit-anthropic-messages',
+    api: CORTEXKIT_ANTHROPIC_MESSAGES_API,
     models: [
       ...Object.values(CLAUDE_FABLE_MYTHOS_5_MODEL_SPECS).map((model) => {
         const catalogue = getClaudeModelCatalogue(model.id)
