@@ -159,6 +159,27 @@ export interface NativeVaultRuntimeOptions {
  */
 export type NativeVaultQuotaPurpose = QuotaReadingPurpose | 'background-cache'
 
+const RUNTIME_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000
+const DEPARTED_RUNTIME_RETENTION_MS = 30 * RUNTIME_PRUNE_INTERVAL_MS
+
+function rosterAllowsRuntimePrune(
+  roster: NativeVaultRosterDocument | undefined,
+): roster is NativeVaultRosterDocument {
+  return roster?.complete === true && !roster.rows.some((row) => row.stale)
+}
+
+function departedRuntimeEntryIsOld(entry: NativeRuntimeEntry, cutoff: number) {
+  return (
+    entry.binding.kind === 'custody' &&
+    [
+      entry.lastUsed,
+      entry.quota?.anthropic.checkedAt,
+      entry.quotaErrorClearedAt,
+      entry.prime?.since,
+    ].every((timestamp) => timestamp === undefined || timestamp < cutoff)
+  )
+}
+
 export interface NativeVaultWatchOptions {
   intervalMs: number
   onRefresh?: () => void | Promise<void>
@@ -908,8 +929,75 @@ export function createNativeVaultRuntime(
     }
   }
 
+  let lastPruneAt: number | undefined
+
+  function scheduleRuntimePrune(roster: NativeVaultRosterDocument | undefined) {
+    const now = clock()
+    if (
+      shutdown.signal.aborted ||
+      (lastPruneAt !== undefined &&
+        now - lastPruneAt < RUNTIME_PRUNE_INTERVAL_MS) ||
+      !rosterAllowsRuntimePrune(roster)
+    )
+      return
+
+    lastPruneAt = now
+    const present = new Set(roster.rows.map((row) => row.routeId))
+    const owner = custody
+    const generation = owner.generation ?? 0
+    const cutoff = now - DEPARTED_RUNTIME_RETENTION_MS
+    const mayRemove = (id: string, entry: NativeRuntimeEntry) =>
+      !present.has(id) && departedRuntimeEntryIsOld(entry, cutoff)
+    void quotaObservations.trackPublication((signal) =>
+      withDetachedNativeLocks(async () => {
+        // Avoid taking the runtime lock or staging a file if there is no work.
+        // Recompute the candidates from the locked document before any deletion.
+        const read = await readNativeRuntime(paths.runtime, paths.storageId)
+        if (
+          read.status !== 'ready' ||
+          !Object.entries(read.state.accounts).some(([id, entry]) =>
+            mayRemove(id, entry),
+          )
+        )
+          return
+        const removed = new Set<string>()
+        await updateNativeRuntimeOptional(
+          paths.runtime,
+          paths.storageId,
+          (current) => {
+            for (const [id, entry] of Object.entries(current.accounts)) {
+              if (!mayRemove(id, entry)) continue
+              removed.add(id)
+              delete current.accounts[id]
+            }
+            return current
+          },
+          {
+            onLockEvent: options.onLockEvent,
+            signal,
+            beforeCommit: () => assertCustodyOwner(owner, generation),
+            beforeRename: async () => {
+              if (removed.size === 0) return 'skip'
+              await requireActive()
+              await relocation.assertNotRelocated()
+              // Discovery can publish independently of runtime writers. A
+              // route that rejoined must keep its row, along with all others
+              // in this staged prune.
+              const current = await readVaultRoster(paths.roster)
+              return rosterAllowsRuntimePrune(current) &&
+                !current.rows.some((row) => removed.has(row.routeId))
+                ? 'publish'
+                : 'skip'
+            },
+          },
+        )
+      }),
+    )
+  }
+
   function startDiscovery(foreground: boolean) {
     const epoch = foregroundEpoch
+    let listed = false
     observeLock?.({
       type: 'acquiring',
       name: 'claustrum-roster',
@@ -919,6 +1007,9 @@ export function createNativeVaultRuntime(
       path: paths.roster,
       custody: options.discover ? { discover: options.discover } : custody,
       signal: shutdown.signal,
+      onInventory: () => {
+        listed = true
+      },
       // Recheck custody under the roster write lock before staging a new
       // roster; returning false publishes nothing.
       isActive: async () => {
@@ -933,6 +1024,7 @@ export function createNativeVaultRuntime(
         // Save the primary account selection once per discovery, not once per
         // caller waiting for it.
         await publishPrimaryPin(shutdown.signal)
+        if (listed) scheduleRuntimePrune(roster)
         return roster
       })
       .catch((error) => {
