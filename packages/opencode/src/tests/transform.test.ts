@@ -25,6 +25,7 @@ import {
   SERVER_SIDE_FALLBACK_BETA,
   type ServerSideFallbackOutcome,
   signRequestBody,
+  sseParseCacheFor,
   THINKING_BINDING_CONTROLS_BETA,
   TRAILING_ASSISTANT_HISTORY_MESSAGE,
   TrailingAssistantHistoryError,
@@ -55,6 +56,99 @@ import {
   stripToolPrefix,
   type ToolNameMap,
 } from '../transform'
+
+test.each(['end', 'cancel', 'error'] as const)(
+  'the retained SSE wrapper releases its cached parses on %s',
+  async (terminal) => {
+    const data = '{"type":"ping","text":"release fixture"}'
+    const frame = `event: ping\ndata: ${data}\n\n`
+    const failure = new Error('fixture stream error')
+    let source!: ReadableStreamDefaultController<Uint8Array>
+    const upstream = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          source = controller
+          controller.enqueue(new TextEncoder().encode(frame))
+        },
+      }),
+    )
+    const cache = sseParseCacheFor(upstream)
+    const parsedFrame = cache.frame(frame)
+    const parsedData = cache.json(data)
+    const wrapped = createStrippedStream(upstream, { perf: () => {} })
+    const reader = wrapped.body?.getReader()
+    if (!reader) throw new Error('Missing response reader')
+    try {
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe(frame)
+      expect(cache.frame(frame)).toBe(parsedFrame)
+      expect(cache.json(data)).toBe(parsedData)
+      if (terminal === 'end') {
+        source.close()
+        expect((await reader.read()).done).toBe(true)
+      } else if (terminal === 'error') {
+        source.error(failure)
+        await expect(reader.read()).rejects.toBe(failure)
+      } else await reader.cancel()
+      expect(wrapped.bodyUsed).toBe(true)
+      expect(cache.frame(frame)).not.toBe(parsedFrame)
+      expect(cache.json(data)).not.toBe(parsedData)
+    } finally {
+      reader.releaseLock()
+    }
+  },
+)
+
+test('two responses with identical SSE text do not share parsed values', async () => {
+  const data = '{"type":"ping","text":"isolation fixture"}'
+  const frame = `event: ping\ndata: ${data}\n\n`
+  const left = new Response(frame)
+  const right = new Response(frame)
+  const leftCache = sseParseCacheFor(left)
+  const rightCache = sseParseCacheFor(right)
+  const rightFrame = rightCache.frame(frame)
+  const rightData = rightCache.json(data)
+  expect(leftCache.frame(frame)).not.toBe(rightFrame)
+  expect(leftCache.json(data)).not.toBe(rightData)
+  expect(await createStrippedStream(left).text()).toBe(frame)
+  expect(rightCache.frame(frame)).toBe(rightFrame)
+  expect(rightCache.json(data)).toBe(rightData)
+  expect(await createStrippedStream(right).text()).toBe(frame)
+})
+
+test('a perf callback can change nested usage without changing later payloads', async () => {
+  const data =
+    '{"type":"ping","usage":{"cache_creation":{"ephemeral_5m_input_tokens":12}}}'
+  const input = `event: ping\ndata: ${data}\n\n`
+  const upstream = new Response(input)
+  const counts: number[] = []
+  const wrapped = createStrippedStream(upstream, {
+    perf(_stage, detail) {
+      const last = detail?.sseLastEvent as
+        | { usage?: { cache_creation: { ephemeral_5m_input_tokens: number } } }
+        | undefined
+      const usage = last?.usage?.cache_creation
+      if (!usage) return
+      counts.push(usage.ephemeral_5m_input_tokens)
+      usage.ephemeral_5m_input_tokens = 99
+    },
+  })
+  expect(await wrapped.text()).toBe(input)
+  expect(counts).toEqual([12, 12])
+})
+
+test('a CR-only response keeps its bytes and releases the final cached frame', async () => {
+  const data = '{"type":"message_stop"}'
+  const input = `event: message_stop\rdata: ${data}\r\r`
+  const upstream = new Response(input)
+  const cache = sseParseCacheFor(upstream)
+  const parsed = cache.json(data)
+  const wrapped = createStrippedStream(upstream, {
+    requireMessageStop: true,
+    toolNameMap: await toolMapFor('read'),
+  })
+  expect(await wrapped.text()).toBe(input)
+  expect(cache.json(data)).not.toBe(parsed)
+})
 
 async function toolMapFor(...names: string[]): Promise<ToolNameMap> {
   let map: ToolNameMap | undefined

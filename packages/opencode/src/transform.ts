@@ -23,6 +23,7 @@ import {
   ClaudeCodeFirstUserTextTracker,
   type ClaudeCodeIdentity,
   type ClaudeCodeRequestClass,
+  copySseJson,
   copyStreamResponseTiming,
   countUserPrompts,
   createAnthropicStreamCompletion,
@@ -43,7 +44,6 @@ import {
   OPENCODE_IDENTITY_PREFIX,
   orderClaudeCodeBody,
   PARAGRAPH_REMOVAL_ANCHORS,
-  parseSseFrame,
   REQUIRED_BETAS,
   type RefusalFallbackMode,
   readSessionCachePolicy,
@@ -51,9 +51,11 @@ import {
   resolveClaudeModelCapabilities,
   type ServerSideFallbackOutcome,
   SseFrameTooLargeError,
+  type SseParseCache,
   sanitizeClaudeCodeRequestBody,
   selectClaudeCodeBetas,
   signRequestBody,
+  sseParseCacheFor,
   stripEmptyTrailingAssistantMessages,
   stripUnsignedThinkingBlocks,
   TEXT_REPLACEMENTS,
@@ -441,9 +443,13 @@ function toolNameEdits(
   return edits
 }
 
-function rewriteToolNameFrame(frame: string, toolNameMap: ToolNameMap): string {
+function rewriteToolNameFrame(
+  frame: string,
+  toolNameMap: ToolNameMap,
+  cache: SseParseCache,
+): string {
   const bom = frame.charCodeAt(0) === 0xfeff ? 1 : 0
-  const event = parseSseFrame(frame.slice(bom))
+  const event = cache.frame(frame.slice(bom))
   if (event.data === undefined) return frame
   const edits = toolNameEdits(
     event.data,
@@ -490,6 +496,7 @@ function rewriteToolNameFrame(frame: string, toolNameMap: ToolNameMap): string {
 function createToolNameRewriter(
   toolNameMap: ToolNameMap | undefined,
   jsonMode: boolean,
+  cache: SseParseCache,
 ) {
   const encoder = new TextEncoder()
   const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -539,7 +546,7 @@ function createToolNameRewriter(
         pending = ''
       }
       return decoded
-        .map((frame) => rewriteToolNameFrame(frame, toolNameMap))
+        .map((frame) => rewriteToolNameFrame(frame, toolNameMap, cache))
         .join('')
     },
   }
@@ -1874,26 +1881,20 @@ function numberField(record: Record<string, unknown> | undefined, key: string) {
 
 function summarizeSseEvent(
   rawEvent: string,
+  frame: string,
+  cache: SseParseCache,
   onParsedEvent?: (event: Record<string, unknown>) => void,
+  copySummary = false,
 ): SseEventSummary | null {
   if (!rawEvent.trim()) return null
 
-  let eventName: string | undefined
-  const dataLines: string[] = []
-  for (const line of rawEvent.split(/\r?\n/)) {
-    if (line.startsWith('event:')) {
-      eventName = line.slice('event:'.length).trim()
-      continue
-    }
-    if (line.startsWith('data:')) {
-      const value = line.slice('data:'.length)
-      dataLines.push(value.startsWith(' ') ? value.slice(1) : value)
-    }
-  }
-
-  const dataText = dataLines.join('\n')
+  const { event: eventName, data: dataText = '' } = cache.legacyFrame(
+    frame,
+    'lf',
+    rawEvent.length,
+  )
   const summary: SseEventSummary = {
-    event: eventName,
+    event: eventName?.trim(),
     rawBytes: stringBytes(rawEvent),
     dataBytes: stringBytes(dataText),
   }
@@ -1904,14 +1905,16 @@ function summarizeSseEvent(
     return summary
   }
 
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(dataText)
-  } catch {
-    return summary
-  }
-
-  const data = asDiagnosticRecord(parsed)
+  const parsed = cache.json(dataText)
+  if (!parsed) return summary
+  let data = asDiagnosticRecord(parsed.value)
+  if (
+    data &&
+    (onParsedEvent ||
+      (copySummary &&
+        (data.type === 'message_start' || data.type === 'message_delta')))
+  )
+    data = copySseJson(data)
   if (data && onParsedEvent) {
     try {
       onParsedEvent(data)
@@ -1975,6 +1978,7 @@ function updateSseDiagnostics(
   state: SseDiagnosticState,
   text: string,
   maxPendingBytes: number,
+  cache: SseParseCache,
   onEvent?: (summary: SseEventSummary) => void,
   onParsedEvent?: (event: Record<string, unknown>) => void,
 ) {
@@ -1986,8 +1990,16 @@ function updateSseDiagnostics(
     if (!boundary) break
 
     const rawEvent = state.pending.slice(0, boundary.index)
-    state.pending = state.pending.slice(boundary.index + boundary.length)
-    const summary = summarizeSseEvent(rawEvent, onParsedEvent)
+    const end = boundary.index + boundary.length
+    const frame = state.pending.slice(0, end)
+    state.pending = state.pending.slice(end)
+    const summary = summarizeSseEvent(
+      rawEvent,
+      frame,
+      cache,
+      onParsedEvent,
+      true,
+    )
     if (!summary) continue
 
     state.events++
@@ -2035,6 +2047,7 @@ function updateSseFinishState(
   state: SseFinishState,
   text: string,
   maxPendingBytes: number,
+  cache: SseParseCache,
 ): string | undefined {
   if (!text || state.completed) return
   if (state.disabled) {
@@ -2055,8 +2068,10 @@ function updateSseFinishState(
     const boundary = findSseBoundary(state.pending)
     if (!boundary) break
     const rawEvent = state.pending.slice(0, boundary.index)
-    state.pending = state.pending.slice(boundary.index + boundary.length)
-    const summary = summarizeSseEvent(rawEvent)
+    const end = boundary.index + boundary.length
+    const frame = state.pending.slice(0, end)
+    state.pending = state.pending.slice(end)
+    const summary = summarizeSseEvent(rawEvent, frame, cache)
     if (
       state.completed ||
       summary?.type !== 'message_delta' ||
@@ -2084,8 +2099,12 @@ function createSseLaneStartFinishRewriteState(): SseLaneStartFinishRewriteState 
   return { pending: '', disabled: false }
 }
 
-function rewriteLaneStartFinishEvent(rawEvent: string) {
-  const summary = summarizeSseEvent(rawEvent)
+function rewriteLaneStartFinishEvent(
+  rawEvent: string,
+  frame: string,
+  cache: SseParseCache,
+) {
+  const summary = summarizeSseEvent(rawEvent, frame, cache)
   if (
     summary?.type !== 'message_delta' ||
     summary.stopReason !== 'max_tokens'
@@ -2099,6 +2118,7 @@ function updateSseLaneStartFinishRewriteState(
   state: SseLaneStartFinishRewriteState,
   text: string,
   maxPendingBytes: number,
+  cache: SseParseCache,
   flush = false,
 ) {
   if (!text && !flush) return ''
@@ -2122,11 +2142,19 @@ function updateSseLaneStartFinishRewriteState(
       boundary.index + boundary.length,
     )
     state.pending = state.pending.slice(boundary.index + boundary.length)
-    rewritten += rewriteLaneStartFinishEvent(rawEvent)
+    rewritten += rewriteLaneStartFinishEvent(
+      rawEvent,
+      rawEvent + separator,
+      cache,
+    )
     rewritten += separator
   }
   if (flush && state.pending) {
-    rewritten += rewriteLaneStartFinishEvent(state.pending)
+    rewritten += rewriteLaneStartFinishEvent(
+      state.pending,
+      state.pending,
+      cache,
+    )
     state.pending = ''
   }
   return rewritten
@@ -2173,35 +2201,17 @@ function retryableAnthropicStreamError(
 }
 
 function retryableAnthropicStreamErrorFromRawEvent(
-  rawEvent: string,
+  frame: string,
+  rawEnd: number,
+  cache: SseParseCache,
 ): RetryableAnthropicStreamError | null {
-  if (!rawEvent.includes('error')) return null
-
-  let eventName: string | undefined
-  const dataLines: string[] = []
-  for (const line of rawEvent.split(/\r?\n/)) {
-    if (line.startsWith('event:')) {
-      eventName = line.slice('event:'.length).trim()
-      continue
-    }
-    if (line.startsWith('data:')) {
-      const value = line.slice('data:'.length)
-      dataLines.push(value.startsWith(' ') ? value.slice(1) : value)
-    }
-  }
-
-  const dataText = dataLines.join('\n')
+  if (!frame.includes('error')) return null
+  const { event, data: dataText } = cache.legacyFrame(frame, 'lf', rawEnd)
   if (!dataText || dataText === '[DONE]') return null
-
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(dataText)
-  } catch {
-    return null
-  }
-
-  const data = asDiagnosticRecord(parsed)
-  if (eventName !== 'error' && stringField(data, 'type') !== 'error') {
+  const parsed = cache.json(dataText)
+  if (!parsed) return null
+  const data = asDiagnosticRecord(parsed.value)
+  if (event?.trim() !== 'error' && stringField(data, 'type') !== 'error') {
     return null
   }
 
@@ -2224,40 +2234,32 @@ type RelayUpstreamStatus = {
 }
 
 function relayUpstreamStatusFromRawEvent(
-  rawEvent: string,
+  frame: string,
+  rawEnd: number,
+  cache: SseParseCache,
 ): RelayUpstreamStatus | undefined {
-  if (!rawEvent.includes('relay_upstream_error')) return undefined
+  if (!frame.includes('relay_upstream_error')) return undefined
+  const { data: text } = cache.legacyFrame(frame, 'lf', rawEnd)
+  if (text === undefined) return undefined
 
-  const dataLines: string[] = []
-  for (const line of rawEvent.split(/\r?\n/)) {
-    if (line.startsWith('data:')) {
-      const value = line.slice('data:'.length)
-      dataLines.push(value.startsWith(' ') ? value.slice(1) : value)
-    }
-  }
-  if (!dataLines.length) return undefined
-
-  try {
-    const data = asDiagnosticRecord(JSON.parse(dataLines.join('\n')))
-    const error = asDiagnosticRecord(data?.error)
-    if (stringField(error, 'type') !== 'relay_upstream_error') return undefined
-    const status = error?.status
-    if (typeof status === 'number' && Number.isInteger(status))
-      return { status, source: 'relay_status_field' }
-    const message = stringField(error, 'message')
-    const match = message?.match(/HTTP\s+(\d{3})\b/i)
-    return match
-      ? { status: Number(match[1]), source: 'relay_message_parse' }
-      : undefined
-  } catch {
-    return undefined
-  }
+  const data = asDiagnosticRecord(cache.json(text)?.value)
+  const error = asDiagnosticRecord(data?.error)
+  if (stringField(error, 'type') !== 'relay_upstream_error') return undefined
+  const status = error?.status
+  if (typeof status === 'number' && Number.isInteger(status))
+    return { status, source: 'relay_status_field' }
+  const message = stringField(error, 'message')
+  const match = message?.match(/HTTP\s+(\d{3})\b/i)
+  return match
+    ? { status: Number(match[1]), source: 'relay_message_parse' }
+    : undefined
 }
 
 function updateSseErrorState(
   state: SseErrorState,
   text: string,
   maxPendingBytes: number,
+  cache: SseParseCache,
   onRelayUpstreamError?: (status: RelayUpstreamStatus) => void,
 ): RetryableAnthropicStreamError | null {
   if (!text) return null
@@ -2280,11 +2282,20 @@ function updateSseErrorState(
     const boundary = findSseBoundary(state.pending)
     if (!boundary) break
 
-    const rawEvent = state.pending.slice(0, boundary.index)
-    state.pending = state.pending.slice(boundary.index + boundary.length)
-    const relayStatus = relayUpstreamStatusFromRawEvent(rawEvent)
+    const end = boundary.index + boundary.length
+    const frame = state.pending.slice(0, end)
+    state.pending = state.pending.slice(end)
+    const relayStatus = relayUpstreamStatusFromRawEvent(
+      frame,
+      boundary.index,
+      cache,
+    )
     if (relayStatus !== undefined) onRelayUpstreamError?.(relayStatus)
-    const error = retryableAnthropicStreamErrorFromRawEvent(rawEvent)
+    const error = retryableAnthropicStreamErrorFromRawEvent(
+      frame,
+      boundary.index,
+      cache,
+    )
     retryable ??= error
   }
 
@@ -2312,7 +2323,7 @@ function sseDiagnosticStats(state: SseDiagnosticState) {
     sseInputJsonDeltaBytes: state.inputJsonDeltaBytes,
     sseSignatureDeltaBytes: state.signatureDeltaBytes,
     sseRedactedThinkingBytes: state.redactedThinkingBytes,
-    sseLastEvent: state.last ? { ...state.last } : undefined,
+    sseLastEvent: copySseJson(state.last),
   }
 }
 
@@ -2325,6 +2336,8 @@ export function observeCompletedCacheReply(
   if (!response.ok || !response.body) return response
   const reader = response.body.getReader()
   const framer = streaming ? createSseFramer() : undefined
+  const cache = sseParseCacheFor(response)
+  const releaseCache = framer ? cache.retain() : undefined
   const decoder = !streaming ? new TextDecoder() : undefined
   let json = ''
   let jsonBytes = 0
@@ -2340,7 +2353,7 @@ export function observeCompletedCacheReply(
     )
       valid = false
     stopReason = message?.stop_reason ?? stopReason
-    Object.assign(usage, asDiagnosticRecord(message?.usage))
+    Object.assign(usage, copySseJson(asDiagnosticRecord(message?.usage)))
   }
   const complete = () => {
     if (
@@ -2368,13 +2381,18 @@ export function observeCompletedCacheReply(
                 }
               } else if (framer) {
                 for (const frame of framer.push(next.value)) {
-                  const { data, event } = parseSseFrame(
+                  const { data, event } = cache.frame(
                     decodeSseFrame(frame, { streamStart }),
                   )
                   streamStart = false
                   if (event === 'error') valid = false
                   if (!data || data === '[DONE]') continue
-                  const payload = asDiagnosticRecord(JSON.parse(data))
+                  const parsed = cache.json(data)
+                  if (!parsed) {
+                    valid = false
+                    break
+                  }
+                  const payload = asDiagnosticRecord(parsed.value)
                   if (
                     payload?.type === 'error' ||
                     asDiagnosticRecord(payload?.content_block)?.type ===
@@ -2383,7 +2401,10 @@ export function observeCompletedCacheReply(
                     valid = false
                   observe(asDiagnosticRecord(payload?.message))
                   observe(asDiagnosticRecord(payload?.delta))
-                  Object.assign(usage, asDiagnosticRecord(payload?.usage))
+                  Object.assign(
+                    usage,
+                    copySseJson(asDiagnosticRecord(payload?.usage)),
+                  )
                   if (payload?.type === 'message_stop') complete()
                 }
               } else if (decoder) {
@@ -2399,15 +2420,19 @@ export function observeCompletedCacheReply(
             }
           }
           if (next.done) {
+            releaseCache?.()
             reader.releaseLock()
             controller.close()
           } else controller.enqueue(next.value)
         } catch (error) {
+          releaseCache?.()
+          void reader.cancel(error).catch(() => {})
           reader.releaseLock()
           controller.error(error)
         }
       },
       async cancel(reason) {
+        releaseCache?.()
         try {
           await reader.cancel(reason)
         } finally {
@@ -2453,11 +2478,11 @@ export function createStrippedStream(
     laneStartOAuthServed?: boolean
   } = {},
 ): Response {
-  const completion =
+  const requireCompletion =
     options.requireMessageStop && response.ok && options.responseMode !== 'json'
-      ? createAnthropicStreamCompletion(response)
-      : undefined
-  if (!response.body && !completion) return response
+  if (!response.body && !requireCompletion) return response
+
+  const cache = sseParseCacheFor(response)
 
   const reader = (
     response.body ??
@@ -2470,7 +2495,7 @@ export function createStrippedStream(
   const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
   const encoder = new TextEncoder()
   const jsonMode = options.responseMode === 'json'
-  const toolNames = createToolNameRewriter(options.toolNameMap, jsonMode)
+  const toolNames = createToolNameRewriter(options.toolNameMap, jsonMode, cache)
   let decodeAtStart = true
   let preamble = ''
   let chunkCount = 0
@@ -2510,6 +2535,7 @@ export function createStrippedStream(
         serverSideFallbackSent: options.serverSideFallbackSent,
         maxPendingBytes: NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
         onOutcome: options.onServerSideFallbackOutcome,
+        sseParseCache: cache,
       })
     : undefined
 
@@ -2519,6 +2545,7 @@ export function createStrippedStream(
       sseFinish,
       text,
       NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
+      cache,
     )
     if (finishReason) options.onComplete?.(finishReason)
   }
@@ -2528,6 +2555,7 @@ export function createStrippedStream(
           laneStartFinish,
           text,
           NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
+          cache,
           flush,
         )
       : text
@@ -2570,17 +2598,26 @@ export function createStrippedStream(
     hasBody: true,
   })
 
+  const releaseParseCache = jsonMode ? undefined : cache.retain()
+  const completion = requireCompletion
+    ? createAnthropicStreamCompletion(response)
+    : undefined
+  const releaseCache = () => {
+    if (sseDiagnostics) sseDiagnostics.last = undefined
+    completion?.release()
+    releaseParseCache?.()
+  }
   const stream = new ReadableStream({
     async pull(controller) {
       pullCount++
-      if (!firstPullLogged) {
-        firstPullLogged = true
-        logProgress('stream_tool_prefix_first_pull')
-      }
 
       while (true) {
         const readStart = rewriteNowMs()
         try {
+          if (!firstPullLogged) {
+            firstPullLogged = true
+            logProgress('stream_tool_prefix_first_pull')
+          }
           const { done, value } = await reader.read()
           const readMs = rewriteRoundMs(rewriteNowMs() - readStart)
           if (!done && value) completion?.push(value)
@@ -2596,6 +2633,7 @@ export function createStrippedStream(
                 sseDiagnostics,
                 finalDecoded,
                 NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
+                cache,
                 (summary) => {
                   const message = summary.message
                   if (summary.type === 'message_start' && message)
@@ -2653,6 +2691,7 @@ export function createStrippedStream(
                   sseErrors,
                   finalDecoded,
                   NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
+                  cache,
                   options.onRelayUpstreamError,
                 )
             if (retryableStreamError) {
@@ -2660,6 +2699,7 @@ export function createStrippedStream(
               logProgress('stream_tool_prefix_retryable_error', {
                 providerErrorType: retryableStreamError.providerErrorType,
               })
+              releaseCache()
               await cancelReader(retryableStreamError)
               throw retryableStreamError
             }
@@ -2673,6 +2713,7 @@ export function createStrippedStream(
               controller.enqueue(encoded)
             }
             logProgress('stream_tool_prefix_rewrite', { readMs })
+            releaseCache()
             releaseReader()
             if (options.onStreamEnd) {
               try {
@@ -2712,6 +2753,7 @@ export function createStrippedStream(
               sseDiagnostics,
               decoded,
               NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
+              cache,
               (summary) => {
                 const message = summary.message
                 if (summary.type === 'message_start' && message)
@@ -2742,6 +2784,7 @@ export function createStrippedStream(
                 sseErrors,
                 decoded,
                 NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
+                cache,
                 options.onRelayUpstreamError,
               )
           if (retryableStreamError) {
@@ -2750,7 +2793,6 @@ export function createStrippedStream(
               readMs,
               lastChunkBytes: value.byteLength,
             })
-            releaseReader()
             throw retryableStreamError
           }
           updateFinish(laneStartRewritten)
@@ -2783,25 +2825,34 @@ export function createStrippedStream(
             options.toolNameMap,
           )
           // Only the stage is logged: the error text can repeat provider output.
-          logProgress('stream_tool_prefix_error')
-          if (error instanceof UnsafeToolNameResponseError) {
-            await cancelUnsafeToolNameResponse(reader, error)
-            readerReleased = true
-            observe(options.onToolNameRefusal)
-          } else {
-            releaseReader()
+          try {
+            logProgress('stream_tool_prefix_error')
+          } finally {
+            releaseCache()
+            if (error instanceof UnsafeToolNameResponseError) {
+              await cancelUnsafeToolNameResponse(reader, error)
+              readerReleased = true
+              observe(options.onToolNameRefusal)
+            } else if (!readerReleased) {
+              void reader.cancel(error).catch(() => {})
+              releaseReader()
+            }
           }
           throw error
         }
       }
     },
     async cancel(reason) {
-      observe(options.onResponseFailure)
-      logProgress('stream_tool_prefix_cancel')
       try {
-        await reader.cancel(reason)
+        observe(options.onResponseFailure)
+        logProgress('stream_tool_prefix_cancel')
       } finally {
-        releaseReader()
+        releaseCache()
+        try {
+          await reader.cancel(reason)
+        } finally {
+          releaseReader()
+        }
       }
     },
   })

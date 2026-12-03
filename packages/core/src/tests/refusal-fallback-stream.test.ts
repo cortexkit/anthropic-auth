@@ -10,7 +10,7 @@ import {
   type RefusalFallbackStreamRetry,
 } from '../refusal-fallback-stream.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from '../server-fallback-usage.ts'
-import { createSseFramer, parseSseFrame } from '../sse.ts'
+import { createSseFramer, parseSseFrame, sseParseCacheFor } from '../sse.ts'
 
 type Payload = { type: string; [key: string]: unknown }
 const encoder = new TextEncoder()
@@ -84,13 +84,32 @@ function response(...frames: Payload[]) {
   return new Response(frames.map(wire).join(''), { headers })
 }
 
+test('a joined retry has a cache separate from both physical responses', async () => {
+  const primary = response(start(sourceModel), refused(), stop)
+  const retry = response(start(targetModel), endTurn, stop)
+  const primaryCache = sseParseCacheFor(primary)
+  const retryCache = sseParseCacheFor(retry)
+  const primaryParse = primaryCache.json(JSON.stringify(refused()))
+  const retryParse = retryCache.json(JSON.stringify(endTurn))
+  const joined = joinRefusalFallbackStream(primary, {
+    ...baseOptions,
+    retry: async () => ({ kind: 'retry', response: retry }),
+  })
+  const joinedCache = sseParseCacheFor(joined)
+  expect(joinedCache).not.toBe(primaryCache)
+  expect(joinedCache).not.toBe(retryCache)
+  expect(await joined.text()).toContain('end_turn')
+  expect(primaryCache.json(JSON.stringify(refused()))).not.toBe(primaryParse)
+  expect(retryCache.json(JSON.stringify(endTurn))).not.toBe(retryParse)
+})
+
 async function events(output: Response): Promise<Payload[]> {
   return createSseFramer()
     .push(new Uint8Array(await output.arrayBuffer()))
     .map((bytes) => JSON.parse(parseSseFrame(bytes).data ?? 'null'))
 }
 
-function feed() {
+function feed(onCancel?: (reason: unknown) => void) {
   let controller!: ReadableStreamDefaultController<Uint8Array>
   let cancelled = false
   const response = new Response(
@@ -98,8 +117,9 @@ function feed() {
       start(value) {
         controller = value
       },
-      cancel() {
+      cancel(reason) {
         cancelled = true
+        onCancel?.(reason)
       },
     }),
     { headers },
@@ -152,6 +172,25 @@ async function readChunk(
 function joinedRetry(stream: Response): RefusalFallbackStreamRetry {
   return { kind: 'retry', response: stream }
 }
+
+test('cancels the active upstream reader with the joined reader reason', async () => {
+  const cancel = mock((_reason: unknown) => {})
+  const upstream = feed(cancel)
+  const reader = joinRefusalFallbackStream(
+    upstream.response,
+    baseOptions,
+  ).body!.getReader()
+  const first = start(sourceModel)
+  const reason = new Error('host cancelled the joined stream')
+  try {
+    upstream.push(first)
+    expect(await readChunk(reader)).toBe(wire(first))
+  } finally {
+    await reader.cancel(reason)
+  }
+  expect(cancel).toHaveBeenCalledTimes(1)
+  expect(cancel.mock.calls[0]?.[0]).toBe(reason)
+})
 
 test('forwards thinking and text as they arrive but releases a completed tool in one chunk', async () => {
   const upstream = feed()

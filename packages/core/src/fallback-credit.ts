@@ -5,8 +5,8 @@ import {
   DEFAULT_SSE_MAX_FRAME_BYTES,
   decodeSseFrame,
   isTerminatedSseFrame,
-  parseSseFrame,
   SseFrameTooLargeError,
+  sseParseCacheFor,
 } from './sse.ts'
 import { copyStreamResponseTiming } from './stream-completion.ts'
 
@@ -277,17 +277,20 @@ export function protectFallbackCreditResponse(
       options.framing === 'event-stream' &&
       !/\bjson\b/i.test(contentType))
   const framer = sse ? createSseFramer({ maxFrameBytes: maxBytes }) : undefined
+  const cache = sseParseCacheFor(response)
   let streamStart = true
   let captured = false
   const rewriteFrame = (frame: Uint8Array): Uint8Array | undefined => {
     const text = decodeSseFrame(frame, { streamStart })
     streamStart = false
-    const { data, event, id, retry } = parseSseFrame(text)
+    const { data, event, id, retry } = cache.frame(text)
     if (data === undefined || data === '[DONE]' || data === '') {
       const clean = redactText(text, credits)
-      return clean === text ? frame : encoder.encode(clean)
+      if (clean === text) return frame
+      cache.forget(text, data)
+      return encoder.encode(clean)
     }
-    const parsed = parseJson(data)
+    const parsed = cache.json(data)?.value
     if (parsed !== undefined) {
       collectCreditStrings(data, add)
       const payload = record(parsed)
@@ -304,11 +307,13 @@ export function protectFallbackCreditResponse(
       }
     } else if (event !== 'error') {
       // A malformed data line cannot be inspected for a credit field.
+      cache.forget(text, data)
       return undefined
     }
     const safeData =
       parsed === undefined ? UNREADABLE_RESPONSE : redactJson(data, credits)
     if (safeData === data && redactText(text, credits) === text) return frame
+    cache.forget(text, data)
     const safeEvent =
       event === undefined ? '' : `event: ${redactText(event, credits)}\n`
     const safeId = id === undefined ? '' : `id: ${redactText(id, credits)}\n`
@@ -326,9 +331,11 @@ export function protectFallbackCreditResponse(
   }
 
   const reader = response.body.getReader()
+  const releaseCache = framer ? cache.retain() : undefined
   const chunks: Uint8Array[] = []
   let bodyBytes = 0
   const reset = () => {
+    releaseCache?.()
     credits.clear()
     chunks.length = 0
   }
@@ -394,10 +401,10 @@ export function protectFallbackCreditResponse(
           reader.releaseLock()
         }
       },
-      async cancel() {
+      async cancel(reason) {
         reset()
         try {
-          await reader.cancel()
+          await reader.cancel(reason)
         } finally {
           reader.releaseLock()
         }

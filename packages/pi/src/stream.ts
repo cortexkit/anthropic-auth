@@ -1001,7 +1001,9 @@ export async function* parseSse(
   }
   const dumpObserver = dumpResponseObservers.get(response)
   let cacheDiagnosticsObserver = cacheDiagnosticsObservers.get(response)
-  const reader = response.body.getReader()
+  // Only the lock release is needed after the loop. A structural type avoids
+  // the clash between the global and node:stream/web reader declarations.
+  let reader: { releaseLock(): void } | undefined
   // Core's byte framer ends frames at blank lines with CRLF, LF or CR line
   // endings and keeps a multibyte character split across reads in one frame,
   // so each frame is decoded once, whole. A frame without its closing blank
@@ -1012,8 +1014,10 @@ export async function* parseSse(
   let streamStart = true
 
   try {
+    const bodyReader = response.body.getReader()
+    reader = bodyReader
     while (true) {
-      const { done, value } = await reader.read()
+      const { done, value } = await bodyReader.read()
       if (done) {
         completion?.end()
         break
@@ -1037,9 +1041,9 @@ export async function* parseSse(
     dumpObserver?.fail()
     throw error
   } finally {
-    // Only the lock is released when the consumer stops early: cancelling the
-    // body on abandonment is the consumer's decision, not the parser's.
-    reader.releaseLock()
+    completion?.release()
+    // The consumer decides whether to cancel the body after an early stop.
+    reader?.releaseLock()
     await dumpObserver?.finish()
   }
 }
@@ -2834,6 +2838,7 @@ async function sendAnthropicRequestAttempt(
       signal: init.signal ?? undefined,
     })
   if (serverSideFallbackSent && response.ok && response.body) {
+    const reader = response.body.getReader()
     const rewriter = createServerSideFallbackStreamRewriter({
       requestedModel: physicalModel,
       serverSideFallbackSent,
@@ -2846,17 +2851,49 @@ async function sendAnthropicRequestAttempt(
     })
     const decoder = new TextDecoder()
     const encoder = new TextEncoder()
-    const rewritten = response.body.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          const output = rewriter.push(decoder.decode(chunk, { stream: true }))
-          if (output) controller.enqueue(encoder.encode(output))
+    let cancelled = false
+    const rewritten = new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          try {
+            while (true) {
+              const { done, value } = await reader.read()
+              if (cancelled) return
+              if (done) {
+                const output =
+                  rewriter.push(decoder.decode()) + rewriter.flush()
+                if (output) controller.enqueue(encoder.encode(output))
+                reader.releaseLock()
+                controller.close()
+                return
+              }
+              const output = rewriter.push(
+                decoder.decode(value, { stream: true }),
+              )
+              if (output) {
+                controller.enqueue(encoder.encode(output))
+                return
+              }
+            }
+          } catch (error) {
+            if (cancelled) return
+            rewriter.release()
+            void reader.cancel(error).catch(() => {})
+            reader.releaseLock()
+            controller.error(error)
+          }
         },
-        flush(controller) {
-          const output = rewriter.push(decoder.decode()) + rewriter.flush()
-          if (output) controller.enqueue(encoder.encode(output))
+        async cancel(reason) {
+          cancelled = true
+          rewriter.release()
+          try {
+            await reader.cancel(reason)
+          } finally {
+            reader.releaseLock()
+          }
         },
-      }),
+      },
+      { highWaterMark: 0 },
     )
     response = copyStreamResponseTiming(
       response,

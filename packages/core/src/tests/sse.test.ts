@@ -1,6 +1,7 @@
 import { expect } from 'bun:test'
 import {
   createSseFramer,
+  createSseParseCache,
   decodeSseFrame,
   isSseCandidateFrame,
   isTerminatedSseFrame,
@@ -185,6 +186,42 @@ test('parseSseFrame applies event-stream field rules across line endings', () =>
     data: 'x',
   })
   expect(parseSseFrame('event\ndata:\n\n')).toEqual({ event: '', data: '' })
+})
+
+test('the frame cache distinguishes inputs that differ only in case', () => {
+  const cache = createSseParseCache()
+  const release = cache.retain()
+  try {
+    const upper = 'data: {"text":"Alpha"}\n\n'
+    const lower = 'data: {"text":"alpha"}\n\n'
+    const first = cache.frame(upper)
+    const second = cache.frame(lower)
+    expect(first.data).toBe('{"text":"Alpha"}')
+    expect(second.data).toBe('{"text":"alpha"}')
+    expect(second).not.toBe(first)
+    expect(cache.frame(upper)).toBe(first)
+    expect(cache.frame(lower)).toBe(second)
+  } finally {
+    release()
+  }
+})
+
+test('the JSON cache freezes nested arrays and objects', () => {
+  const cache = createSseParseCache()
+  const release = cache.retain()
+  try {
+    const data = '{"items":[{"count":1}]}'
+    const parsed = cache.json(data)
+    const payload = parsed?.value as { items: [{ count: number }] }
+    const item = payload.items[0]
+    expect(Object.isFrozen(payload)).toBe(true)
+    expect(Object.isFrozen(payload.items)).toBe(true)
+    expect(Object.isFrozen(item)).toBe(true)
+    expect(Reflect.set(item, 'count', 2)).toBe(false)
+    expect(cache.json(data)?.value).toEqual({ items: [{ count: 1 }] })
+  } finally {
+    release()
+  }
 })
 
 test('the candidate gate admits literal error and JSON escapes only', () => {

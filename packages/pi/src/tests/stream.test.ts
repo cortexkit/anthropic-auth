@@ -1034,6 +1034,74 @@ test('Pi server fallback replays the boundary and signed thinking but never cont
   }
 })
 
+test.each(['flush', 'error', 'cancel'] as const)(
+  'Pi server fallback releases its private SSE cache on %s',
+  async (termination) => {
+    const f = await piServerFallbackFixture('server')
+    const payload = '{"type":"ping","fixture":"pi-private-sse-cache"}'
+    const frame = `event: ping\ndata: ${payload}\n\n`
+    const bytes = new TextEncoder().encode(frame)
+    const reason = new Error('fixture stream termination')
+    const cancel = mock((_reason: unknown) => {})
+    let upstream!: ReadableStreamDefaultController<Uint8Array>
+    f.respond(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              upstream = controller
+              controller.enqueue(bytes)
+            },
+            cancel,
+          }),
+          { headers: { 'content-type': 'text/event-stream' } },
+        ),
+    )
+    const frames = new Set<Map<unknown, unknown>>()
+    const payloads = new Set<Map<unknown, unknown>>()
+    const set = Map.prototype.set
+    const save = spyOn(Map.prototype, 'set').mockImplementation(function (
+      this: Map<unknown, unknown>,
+      key: unknown,
+      value: unknown,
+    ) {
+      if (key === frame) frames.add(this)
+      if (key === payload) payloads.add(this)
+      return set.call(this, key, value)
+    })
+    try {
+      const response = await __sendPiAnthropicRequestForTest({
+        model: serverFallbackSource,
+        context: anthropicContext,
+        storagePath: f.storagePath,
+      })
+      expect(f.sent[0]?.body.fallbacks).toBe('default')
+      const reader = response.body!.getReader()
+      expect(await reader.read()).toEqual({ done: false, value: bytes })
+      expect([...frames].some((cache) => cache.has(frame))).toBe(true)
+      expect([...payloads].some((cache) => cache.has(payload))).toBe(true)
+
+      if (termination === 'flush') {
+        upstream.close()
+        expect((await reader.read()).done).toBe(true)
+      } else if (termination === 'error') {
+        upstream.error(reason)
+        await expect(reader.read()).rejects.toThrow(
+          'Could not read fallback response',
+        )
+      } else {
+        await reader.cancel(reason)
+        expect(cancel).toHaveBeenCalledWith(reason)
+      }
+      expect([...frames].some((cache) => cache.has(frame))).toBe(false)
+      expect([...payloads].some((cache) => cache.has(payload))).toBe(false)
+    } finally {
+      save.mockRestore()
+      f.close()
+    }
+  },
+)
+
 test('Pi server mode rewrites the handoff and preserves text on a CR-only stream', async () => {
   const f = await piServerFallbackFixture('server')
   f.respond(() =>
@@ -2461,6 +2529,50 @@ test('Pi conversation cache diagnostics link replies and log one beta list per h
     close()
   }
 })
+
+test.each(['EOF', 'upstream error', 'consumer cancel'] as const)(
+  'Pi standalone stream completion releases its SSE cache on %s',
+  async (termination) => {
+    const payload = '{"type":"message_stop"}'
+    const reason = new Error('fixture stream termination')
+    let upstream!: ReadableStreamDefaultController<Uint8Array>
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          upstream = controller
+          controller.enqueue(new TextEncoder().encode(`data: ${payload}\n\n`))
+        },
+      }),
+    )
+    const cache = core.sseParseCacheFor(response)
+    const parse = spyOn(cache, 'json')
+    const completion = core.createAnthropicStreamCompletion(response)
+    const events = parseSse(response, completion)
+    expect(await events.next()).toEqual({
+      done: false,
+      value: { type: 'message_stop' },
+    })
+    expect(parse).toHaveBeenCalledWith(payload)
+    const cached = cache.json(payload)
+    expect(cache.json(payload)).toBe(cached)
+
+    if (termination === 'EOF') {
+      upstream.close()
+      expect((await events.next()).done).toBe(true)
+      expect(completion.finish()).toBeUndefined()
+    } else if (termination === 'upstream error') {
+      upstream.error(reason)
+      expect(await events.next().catch((error) => error)).toBe(reason)
+    } else {
+      expect((await events.return(undefined)).done).toBe(true)
+      expect(response.bodyUsed).toBe(true)
+      expect(response.body?.locked).toBe(false)
+      await response.body?.cancel(reason)
+    }
+    expect(cache.json(payload)).not.toBe(cached)
+    expect(cache.json(payload)).not.toBe(cache.json(payload))
+  },
+)
 
 describe('Pi stream stop reasons', () => {
   const refusal = 'Claude refused this request (stop_reason: refusal).'

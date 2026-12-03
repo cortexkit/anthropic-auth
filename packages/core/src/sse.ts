@@ -278,11 +278,16 @@ export function decodeSseFrame(frame: Uint8Array, options?: unknown): string {
  */
 export function parseSseFrame(frame: Uint8Array | string): SseEvent {
   const text = typeof frame === 'string' ? frame : decodeSseFrame(frame)
+  return parseFrame(text)
+}
+
+function parseFrame(text: string, legacy?: 'colon' | 'lf'): SseEvent {
   const result: SseEvent = {}
   let dataLines: string[] | undefined
-  for (const line of text.split(/\r\n|\r|\n/)) {
+  for (const line of text.split(legacy === 'lf' ? /\r?\n/ : /\r\n|\r|\n/)) {
     if (line === '' || line.charCodeAt(0) === 0x3a) continue
     const colon = line.indexOf(':')
+    if (legacy && colon === -1) continue
     const field = colon === -1 ? line : line.slice(0, colon)
     let value = colon === -1 ? '' : line.slice(colon + 1)
     if (value.charCodeAt(0) === 0x20) value = value.slice(1)
@@ -304,6 +309,155 @@ export function parseSseFrame(frame: Uint8Array | string): SseEvent {
   }
   if (dataLines) result.data = dataLines.join('\n')
   return result
+}
+
+const MAX_CACHE_CHARS = 256 * 1024
+const MAX_CACHE_ENTRIES = 1024
+
+function recentSseValues<T>(read: (text: string) => T) {
+  const values = new Map<string, T>()
+  let chars = 0
+  const forget = (text: string) => {
+    if (values.delete(text)) chars -= text.length
+  }
+  let closed = false
+  return {
+    get(text: string): T {
+      if (closed) return read(text)
+      const existing = values.get(text)
+      if (existing !== undefined) return existing
+      const value = read(text)
+      // An unusually large frame must not displace the live window.
+      if (text.length > MAX_CACHE_CHARS / 8) return value
+      while (
+        values.size >= MAX_CACHE_ENTRIES ||
+        chars + text.length > MAX_CACHE_CHARS
+      ) {
+        const first = values.keys().next()
+        if (first.done) break
+        forget(first.value)
+      }
+      values.set(text, value)
+      chars += text.length
+      return value
+    },
+    forget,
+    close() {
+      closed = true
+      values.clear()
+      chars = 0
+    },
+  }
+}
+
+function freezeJson(value: unknown) {
+  if (!value || typeof value !== 'object') return
+  // A provider can send JSON with more levels than the JavaScript stack.
+  const pending = [value]
+  for (let item = pending.pop(); item; item = pending.pop()) {
+    Object.freeze(item)
+    for (const child of Object.values(item) as unknown[]) {
+      if (child && typeof child === 'object') pending.push(child)
+    }
+  }
+}
+
+/** Give callbacks their own JSON values without a second parse. */
+export function copySseJson<T>(value: T): T {
+  if (!value || typeof value !== 'object') return value
+  const shallow = (object: object): object =>
+    Array.isArray(object) ? object.slice() : { ...object }
+  const copy = shallow(value)
+  const pending: [object, object][] = [[value, copy]]
+  for (let pair = pending.pop(); pair; pair = pending.pop()) {
+    const [from, to] = pair as [
+      Record<string, unknown>,
+      Record<string, unknown>,
+    ]
+    for (const key of Object.keys(from)) {
+      const child = from[key]
+      if (child && typeof child === 'object') {
+        const next = shallow(child)
+        to[key] = next
+        pending.push([child, next])
+      }
+    }
+  }
+  return copy as T
+}
+
+export function createSseParseCache() {
+  let readers = 0
+  const frames = recentSseValues((text) => Object.freeze(parseFrame(text)))
+  const payloads = recentSseValues((text) => {
+    let value: unknown
+    try {
+      value = JSON.parse(text)
+    } catch {
+      return null
+    }
+    freezeJson(value)
+    return Object.freeze({ value })
+  })
+  return {
+    /** Keep the cache live until this stage finishes its last read. */
+    retain() {
+      readers++
+      let active = true
+      return () => {
+        if (!active) return
+        active = false
+        if (--readers !== 0) return
+        frames.close()
+        payloads.close()
+      }
+    },
+    frame: frames.get,
+    legacyFrame(
+      text: string,
+      mode: 'colon' | 'lf',
+      rawEnd = text.length,
+    ): Readonly<SseEvent> {
+      // These readers ignored fields without a colon. The LF reader also
+      // treats a lone CR as field content, not as a line terminator.
+      if (
+        (mode === 'lf' &&
+          (/\r(?!\n)/.test(text) || text.charCodeAt(rawEnd - 1) === CR)) ||
+        /(?:^|[\r\n])(?:data|event)(?=[\r\n]|$)/.test(text)
+      )
+        return parseFrame(text.slice(0, rawEnd), mode)
+      return frames.get(text)
+    },
+    // Billing reads individual data lines, not frames. Use the exact JSON
+    // text as a second key so this reader can share the same parse.
+    json: payloads.get,
+    forget(text: string, data: string | undefined) {
+      frames.forget(text)
+      if (data !== undefined) {
+        payloads.forget(data)
+        payloads.forget(data.trim())
+      }
+    },
+  }
+}
+
+export type SseParseCache = ReturnType<typeof createSseParseCache>
+
+const responseCaches = new WeakMap<Response, SseParseCache>()
+
+/** Share the recent parse window only with wrappers of this response. */
+export function sseParseCacheFor(response: Response): SseParseCache {
+  let cache = responseCaches.get(response)
+  if (!cache) {
+    cache = createSseParseCache()
+    responseCaches.set(response, cache)
+  }
+  return cache
+}
+
+export function inheritSseParseCache(source: Response, target: Response): void {
+  const cache = responseCaches.get(source)
+  if (cache && !responseCaches.has(target)) responseCaches.set(target, cache)
 }
 
 /** True when the frame ends with a blank line rather than being an EOF tail. */

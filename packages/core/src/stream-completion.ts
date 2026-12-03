@@ -2,8 +2,9 @@ import { logger } from './logger.ts'
 import {
   createSseFramer,
   decodeSseFrame,
+  inheritSseParseCache,
   isTerminatedSseFrame,
-  parseSseFrame,
+  sseParseCacheFor,
 } from './sse.ts'
 
 export interface IncompleteStreamDiagnostics {
@@ -37,7 +38,7 @@ const timings = new WeakMap<
   }
 >()
 
-/** Preserve physical-send timing across wrappers without reading or cloning the body. */
+/** Preserve physical-send timing and the parse window without reading the body. */
 export function copyStreamResponseTiming(
   source: Response,
   target: Response,
@@ -50,6 +51,7 @@ export function copyStreamResponseTiming(
       >
     | undefined,
 ) {
+  inheritSseParseCache(source, target)
   const timing = timings.get(source)
   if (timing) timings.set(target, timing)
   else if (sent !== undefined)
@@ -132,12 +134,14 @@ export function incompleteAnthropicStreamError() {
 /** EOF requires a complete message_stop or an explicit protocol error. */
 export function createAnthropicStreamCompletion(response: Response) {
   const framer = createSseFramer()
+  const cache = sseParseCacheFor(response)
   const timing = timings.get(response)
   const headers = responseHeaders(response.headers)
   const contentLength = timing?.contentLength
   // Body-rewriting wrappers remove Content-Length; keep only its validated original count.
   if (contentLength !== undefined) headers['content-length'] = contentLength
   const headersAt = timing?.headers ?? performance.now()
+  const release = cache.retain()
   let bytes = 0
   let events = 0
   let stopped = false
@@ -145,29 +149,31 @@ export function createAnthropicStreamCompletion(response: Response) {
   let streamStart = true
   let eofAt: number | undefined
   const inspect = (frame: Uint8Array) => {
-    const data = parseSseFrame(decodeSseFrame(frame, { streamStart })).data
+    const data = cache.frame(decodeSseFrame(frame, { streamStart })).data
     streamStart = false
     if (!data || data === '[DONE]') return
     events++
-    try {
-      const event = JSON.parse(data)
-      if (event?.type === 'message_stop') stopped = true
-      // An explicit error event already ends the stream as a failure the caller
-      // reports, so finish() must not add an incomplete-stream error on top.
-      if (event?.type === 'error') failed = true
-    } catch {
-      // Invalid data cannot certify a completed Anthropic response.
-    }
+    const event = cache.json(data)?.value as { type?: string } | undefined
+    if (event?.type === 'message_stop') stopped = true
+    // An explicit error event already ends the stream as a failure the caller
+    // reports, so finish() must not add an incomplete-stream error on top.
+    if (event?.type === 'error') failed = true
   }
   const end = () => {
     if (eofAt !== undefined) return
     eofAt = performance.now()
-    const tail = framer.finish()
-    // A final CR blank line is complete even though the framer waits for a possible LF.
-    if (tail && isTerminatedSseFrame(tail)) inspect(tail)
+    try {
+      const tail = framer.finish()
+      // A final CR blank line is complete even though the framer waits for a possible LF.
+      if (tail && isTerminatedSseFrame(tail)) inspect(tail)
+    } finally {
+      release()
+    }
   }
   return {
     end,
+    /** Release the cache on error or cancel, without finishing the stream. */
+    release,
     push(chunk: Uint8Array) {
       bytes += chunk.byteLength
       for (const frame of framer.push(chunk)) inspect(frame)
@@ -212,8 +218,8 @@ export function guardAnthropicStreamResponse(
   ) => void | Promise<void>,
 ): Response {
   if (!response.ok) return response
-  const completion = createAnthropicStreamCompletion(response)
   const reader = response.body?.getReader()
+  const completion = createAnthropicStreamCompletion(response)
   return copyStreamResponseTiming(
     response,
     new Response(
@@ -223,7 +229,6 @@ export function guardAnthropicStreamResponse(
             try {
               const chunk = await reader?.read()
               if (!chunk || chunk.done) {
-                completion.end()
                 const error = completion.finish()
                 reader?.releaseLock()
                 if (error) {
@@ -235,12 +240,14 @@ export function guardAnthropicStreamResponse(
               completion.push(chunk.value)
               controller.enqueue(chunk.value)
             } catch (error) {
+              completion.release()
               controller.error(error)
               await reader?.cancel(error).catch(() => {})
               reader?.releaseLock()
             }
           },
           async cancel(reason) {
+            completion.release()
             try {
               await reader?.cancel(reason)
             } finally {

@@ -10,6 +10,7 @@ import {
   stripServerFallbackUsageMarkers,
 } from './server-fallback-usage.ts'
 import type { RefusalFallbackMode } from './settings-definition.ts'
+import { createSseParseCache, type SseParseCache } from './sse.ts'
 
 export const SERVER_FALLBACK_MARKER_TEXT = '\u2060'
 
@@ -299,24 +300,11 @@ export function sanitizeClaudeCodeRequestBody(
   return removedThinking || hadFallbacks || droppedMarkers > 0
 }
 
-function parseSseEvent(rawEvent: string): ParsedSseEvent {
-  let event: string | undefined
-  const dataLines: string[] = []
-  for (const line of rawEvent.split(/\r\n|\r|\n/)) {
-    if (line.startsWith('event:')) {
-      event = line.slice('event:'.length).trim()
-    } else if (line.startsWith('data:')) {
-      const value = line.slice('data:'.length)
-      dataLines.push(value.startsWith(' ') ? value.slice(1) : value)
-    }
-  }
-  const text = dataLines.join('\n')
+function parseSseEvent(frame: string, cache: SseParseCache): ParsedSseEvent {
+  const { event: name, data: text } = cache.legacyFrame(frame, 'colon')
+  const event = name?.trim()
   if (!text || text === '[DONE]') return { event }
-  try {
-    return { event, data: asRecord(JSON.parse(text)) }
-  } catch {
-    return { event }
-  }
+  return { event, data: asRecord(cache.json(text)?.value) }
 }
 
 function findSseBoundary(value: string, atFrameStart: boolean) {
@@ -368,7 +356,10 @@ export function createServerSideFallbackStreamRewriter(options: {
   serverSideFallbackSent?: boolean
   maxPendingBytes?: number
   onOutcome?: (outcome: ServerSideFallbackOutcome) => void
+  sseParseCache?: SseParseCache
 }) {
+  const cache = options.sseParseCache ?? createSseParseCache()
+  const release = options.sseParseCache ? () => {} : cache.retain()
   let pending = ''
   let pendingBytes = 0
   let resync = false
@@ -420,7 +411,7 @@ export function createServerSideFallbackStreamRewriter(options: {
   }
 
   const rewriteEvent = (rawEvent: string, boundary: string) => {
-    const parsed = parseSseEvent(rawEvent)
+    const parsed = parseSseEvent(rawEvent + boundary, cache)
     const data = parsed.data
     const type = stringField(data, 'type') ?? parsed.event
     if (type === 'message_start') {
@@ -497,9 +488,12 @@ export function createServerSideFallbackStreamRewriter(options: {
         openToolUseIndexes.size === 0 &&
         delta
       ) {
-        delta.stop_reason = 'tool_use'
-        delete delta.stop_details
-        return `${usageMarker}${parsed.event ? `event: ${parsed.event}\n` : ''}${data ? `data: ${JSON.stringify(data)}\n` : ''}${boundary}`
+        const rewrittenDelta: Record<string, unknown> = {
+          ...delta,
+          stop_reason: 'tool_use',
+        }
+        delete rewrittenDelta.stop_details
+        return `${usageMarker}${parsed.event ? `event: ${parsed.event}\n` : ''}${data ? `data: ${JSON.stringify({ ...data, delta: rewrittenDelta })}\n` : ''}${boundary}`
       }
       return usageMarker + rawEvent + boundary
     }
@@ -525,6 +519,8 @@ export function createServerSideFallbackStreamRewriter(options: {
   }
 
   return {
+    /** Release a private cache if the stream ends without a flush. */
+    release,
     pendingLength() {
       return pendingBytes
     },
@@ -571,16 +567,20 @@ export function createServerSideFallbackStreamRewriter(options: {
       return output
     },
     flush() {
-      if (resync) {
-        resyncCarry = ''
-        return ''
+      try {
+        if (resync) {
+          resyncCarry = ''
+          return ''
+        }
+        const output = drain()
+        if (!pending) return output
+        const tail = rewriteEvent(pending, '')
+        pending = ''
+        pendingBytes = 0
+        return output + tail
+      } finally {
+        release()
       }
-      const output = drain()
-      if (!pending) return output
-      const tail = rewriteEvent(pending, '')
-      pending = ''
-      pendingBytes = 0
-      return output + tail
     },
   }
 }
