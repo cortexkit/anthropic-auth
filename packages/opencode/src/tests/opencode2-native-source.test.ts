@@ -8701,6 +8701,65 @@ describe('OC2 source over actual native services', () => {
     },
   )
 
+  test.each([
+    ['fractional reset agrees with the header', 321, 0, '1', true],
+    ['rounded reset agrees across a second boundary', 999, 1, '1', true],
+    ['reset changes by more than a second', 321, 2, '1', false],
+    ['header shows room despite rounding to 100%', 0, 0, '0.996', false],
+  ] as const)(
+    'OC2 paid-proof header comparison: %s',
+    async (_scenario, pollFraction, headerSeconds, utilization, allowed) => {
+      const fixture = await localWithPaidRoute()
+      const now = Math.floor(Date.now() / 1000) * 1000
+      await atTime(now, async () => {
+        const reset = now + 3_600_000
+        const native = sourceWithQuotaReply(fixture, () => ({
+          five_hour: {
+            utilization: 100,
+            resets_at: new Date(reset + pollFraction).toISOString(),
+          },
+        }))
+        const other = await native.authorizeAccount(
+          { ...scope, hostRequestId: 'concurrent-main' },
+          'main',
+        )
+        if (other?.route !== 'oauth') throw new Error('Missing main login')
+        expect(
+          await native.chooseAccount(paidRetry, paidScope.hostRequestId),
+        ).toBe('paid')
+        const paid = await native.authorizeAccount(paidScope, 'paid')
+        if (paid?.route !== 'api') throw new Error('Missing paid proof')
+
+        setSystemTime(new Date(now + 1))
+        const headerQuota = native.quotaFromHeaders?.(
+          new Headers({
+            'anthropic-ratelimit-unified-5h-utilization': utilization,
+            'anthropic-ratelimit-unified-5h-reset': String(
+              reset / 1000 + headerSeconds,
+            ),
+          }),
+          {
+            ...context(other.provenance),
+            hostRequestId: 'concurrent-main',
+            status: 200,
+          },
+        )
+        expect(headerQuota?.five_hour?.remainingPercent).toBe(0)
+        const pending = native.admitRequest?.({
+          ...context(paid.provenance),
+          hostRequestId: paidScope.hostRequestId,
+          accountId: 'paid',
+          route: 'api',
+        })
+        if (allowed) await pending
+        else
+          await expect(pending).rejects.toThrow(
+            'policy changed before dispatch',
+          )
+      })
+    },
+  )
+
   test.each(['reset passes', 'subscription recovers'] as const)(
     'the host does not receive a paid request when %s after early admission',
     async (change) => {

@@ -217,6 +217,7 @@ import {
   quotaFieldSource,
   quotaPollProvesGeneralExhaustion,
   quotaRefusalTiming,
+  quotaResetsMatch,
   quotaSnapshotCheckedAt,
   quotaSnapshotHasStandardWindows,
   quotaSnapshotModelScopeIsExhausted,
@@ -9181,7 +9182,10 @@ const anthropicAuthPlugin = async (
                   (newer.checkedAt ?? 0) > (window.checkedAt ?? 0) &&
                   (newer.remainingPercent > 0 ||
                     (newer.resetsAt !== undefined &&
-                      parseQuotaResetTime(newer.resetsAt) !== reset))
+                      !quotaResetsMatch(
+                        parseQuotaResetTime(newer.resetsAt),
+                        reset,
+                      )))
                 )
               })
             })

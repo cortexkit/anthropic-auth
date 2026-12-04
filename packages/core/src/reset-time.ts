@@ -7,3 +7,9 @@ export function parseQuotaResetTime(value: string): number {
   // would otherwise interpret those date-times in the host's local zone.
   return Date.parse(ZONELESS_DATE_TIME.test(reset) ? `${reset}Z` : value)
 }
+
+export function quotaResetsMatch(firstMs: number, secondMs: number): boolean {
+  // Usage polls can report fractional seconds, while response headers can
+  // round the same reset to a whole second.
+  return Math.abs(firstMs - secondMs) <= 1000
+}

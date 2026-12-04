@@ -580,11 +580,24 @@ test('Pi does not send a paid request after a newer usage reading shows room', a
   expect(result.errorMessage).toContain('HTTP 429')
 })
 
-for (const newer of ['agrees', 'changes reset', 'expires'] as const) {
-  test(`Pi hands off a paid request when its usage proof ${newer === 'agrees' ? 'is confirmed by a newer reading' : `is renewed after it ${newer}`}`, async () => {
+for (const [newer, outcome] of [
+  ['agrees', 'is confirmed by a newer reading'],
+  ['rounds reset', 'is confirmed by a whole-second reading'],
+  ['changes reset', 'is renewed after a changed reset'],
+  ['expires', 'is renewed after it expires'],
+] as const) {
+  test(`Pi hands off a paid request when its usage proof ${outcome}`, async () => {
     const { storagePath } = await paidFixture()
     let now = Date.now()
-    const reset = now + 60_000
+    const wholeSecondReset = Math.floor(now / 1000) * 1000 + 60_000
+    const reset = wholeSecondReset + 321
+    const agrees = newer === 'agrees' || newer === 'rounds reset'
+    const newerReset =
+      newer === 'rounds reset'
+        ? wholeSecondReset
+        : newer === 'agrees'
+          ? reset
+          : reset + 60_000
     const clock = spyOn(Date, 'now').mockImplementation(() => now)
     deferCleanup(() => clock.mockRestore())
     const runtime = await getPiNativeRuntime(storagePath).service()
@@ -608,8 +621,8 @@ for (const newer of ['agrees', 'changes reset', 'expires'] as const) {
       if (url.includes('/api/oauth/usage')) {
         polls++
         return exhaustedPaidQuota(
-          updated && newer !== 'agrees' ? reset + 60_000 : reset,
-          newer === 'agrees' ? 20 : 100,
+          updated ? newerReset : reset,
+          agrees ? 20 : 100,
         )
       }
       if (!url.includes('/messages')) return new Response('{}', { status: 503 })
@@ -621,7 +634,7 @@ for (const newer of ['agrees', 'changes reset', 'expires'] as const) {
     })
 
     const result = await streamCortexKitAnthropic(model, context).result()
-    expect(apiAuthorization).toHaveBeenCalledTimes(newer === 'agrees' ? 1 : 2)
+    expect(apiAuthorization).toHaveBeenCalledTimes(agrees ? 1 : 2)
     expect(polls).toBe(newer === 'changes reset' ? 3 : 2)
     expect(requests).toEqual([`Bearer ${MAIN_ACCESS}`, `Bearer ${PAID_KEY}`])
     expect(result.stopReason).toBe('stop')
@@ -1063,6 +1076,53 @@ for (const stage of ['roster refresh', 'paid authorization'] as const) {
     expect(result.stopReason).toBe('stop')
   })
 }
+
+test('Pi sticky migration sends to a ready subscription without waiting for the refused body to cancel', async () => {
+  const { storagePath } = await paidFixture(PAID_KEY, undefined, stickyBalanced)
+  const native = getPiNativeRuntime(storagePath)
+  const readView = native.view.bind(native)
+  const releaseCancel = gate()
+  const cancelling = gate()
+  const reset = Date.now() + 3_600_000
+  let refused = false
+  let added = false
+  const view = spyOn(native, 'view').mockImplementation(async (...args) => {
+    if (refused && !added) {
+      added = true
+      await addSubscription(storagePath, 'backup', BACKUP_ACCESS)
+    }
+    return readView(...args)
+  })
+  deferCleanup(() => view.mockRestore())
+  const record = routingFetch(
+    () => {
+      refused = true
+      return stickyPaidRefusal(
+        reset,
+        new ReadableStream<Uint8Array>({
+          cancel() {
+            cancelling.open()
+            return releaseCancel.wait
+          },
+        }),
+      )
+    },
+    () => (refused ? exhaustedPaidQuota(reset) : usageReading(10, 10)),
+  )
+
+  const running = runModel(model.id, 'pi-sticky-migration-pending-cancel')
+  const started = await within(cancelling.wait)
+  const finished = started && (await within(running))
+  releaseCancel.open()
+  const result = await running
+  expect(record.models).toEqual([
+    `Bearer ${MAIN_ACCESS}`,
+    `Bearer ${BACKUP_ACCESS}`,
+  ])
+  expect(started).toBe(true)
+  expect(finished).toBe(true)
+  expect(result.stopReason).toBe('stop')
+})
 
 test('Pi asks shared routing to place a subscription found during paid authorization', async () => {
   const { storagePath } = await paidFixture(PAID_KEY, undefined, stickyBalanced)

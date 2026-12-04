@@ -358,6 +358,7 @@ describe('auth.loader', () => {
     for (const change of [
       'room in the proved window',
       'room only in the other window',
+      'an agreeing whole-second reset',
       'a changed reset',
       'a replacement login for the same account',
       'a replacement login under shared routing',
@@ -422,8 +423,15 @@ describe('auth.loader', () => {
         const release = lifetime.gate()
         const sends: Array<string | null> = []
         const polls: Array<string | null> = []
-        const reset = new Date(Date.now() + 3600_000).toISOString()
+        const wholeSecondReset = Math.floor(Date.now() / 1000) * 1000 + 3600_000
+        const reset = new Date(wholeSecondReset + 321).toISOString()
         const nextReset = new Date(Date.now() + 7200_000).toISOString()
+        const newerReset =
+          change === 'a changed reset'
+            ? nextReset
+            : change === 'an agreeing whole-second reset'
+              ? new Date(wholeSecondReset).toISOString()
+              : reset
         globalThis.fetch = mock(
           withNativeAdmission(
             (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
@@ -439,10 +447,7 @@ describe('auth.loader', () => {
                       (change === 'room in the proved window' || replacement)
                         ? 20
                         : 100,
-                    resets_at:
-                      change === 'a changed reset' && polls.length > 1
-                        ? nextReset
-                        : reset,
+                    resets_at: polls.length > 1 ? newerReset : reset,
                   },
                   ...(polls.length > 1 && {
                     seven_day: { utilization: 20, resets_at: nextReset },
@@ -543,6 +548,7 @@ describe('auth.loader', () => {
             expect(await response.text()).toBe('primary refused')
             break
           case 'room only in the other window':
+          case 'an agreeing whole-second reset':
           case 'a changed reset':
             expect(sends).toEqual([main, 'Bearer header-key'])
             expect(polls).toEqual(

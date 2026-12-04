@@ -115,6 +115,7 @@ import {
   quotaFieldSource,
   quotaPollProvesGeneralExhaustion,
   quotaRefusalTiming,
+  quotaResetsMatch,
   quotaSnapshotHasStandardWindows,
   quotaSnapshotModelScopeIsExhausted,
   quotaSnapshotPassesModelScope,
@@ -616,7 +617,7 @@ function paidQuotaProofIsLive(
       const latestReset = parseQuotaResetTime(latest.resetsAt ?? '')
       return (
         latest.remainingPercent > 0 ||
-        (Number.isFinite(latestReset) && latestReset !== reset)
+        (Number.isFinite(latestReset) && !quotaResetsMatch(latestReset, reset))
       )
     })
   })
@@ -4937,11 +4938,8 @@ async function executeWithFallback(
             (candidate) => candidate.accountId !== failedRouteId,
           )
         ) {
-          if (preflight instanceof Response) {
-            await preflight.body?.cancel().catch(() => {})
-          } else {
-            await response.body?.cancel().catch(() => {})
-          }
+          // A stalled cancellation must not hold back the migrated request.
+          void pending.body?.cancel().catch(() => {})
           resolution = await router.resolve({
             sessionId,
             family: stickyRouteFamilyForModel(options.model.id),

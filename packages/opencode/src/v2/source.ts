@@ -59,9 +59,11 @@ import {
   provedLimitWindows,
   quotaExhaustionFromHeaders,
   quotaFieldSource,
+  quotaHeaderWindowHasRoom,
   quotaPollProvesGeneralExhaustion,
   quotaRefusalDetails,
   quotaRefusalTiming,
+  quotaResetsMatch,
   quotaSnapshotCheckedAt,
   quotaSnapshotHasStandardWindows,
   quotaWindowHasReset,
@@ -1428,6 +1430,7 @@ export function createNativeAnthropicSource(
   const recordPaidDisproof = (
     proof: PaidProof,
     quota: OAuthQuotaSnapshot | undefined,
+    headers?: Headers,
   ) => {
     if (!quota || quota.accountIdentity !== proof.reply.accountIdentity) return
     for (const name of GENERAL_QUOTA_WINDOWS) {
@@ -1443,8 +1446,12 @@ export function createNativeAnthropicSource(
       const currentReset = parseQuotaResetTime(current.resetsAt ?? '')
       if (
         current.remainingPercent > 0 ||
+        (headers && quotaHeaderWindowHasRoom(headers, name)) ||
         (Number.isFinite(currentReset) &&
-          currentReset !== parseQuotaResetTime(proved.resetsAt ?? ''))
+          !quotaResetsMatch(
+            currentReset,
+            parseQuotaResetTime(proved.resetsAt ?? ''),
+          ))
       )
         proof.disqualified[name] = current
     }
@@ -1452,12 +1459,14 @@ export function createNativeAnthropicSource(
   const observePaidReading = (
     lineage: string | undefined,
     quota: OAuthQuotaSnapshot,
+    headers?: Headers,
   ) => {
     if (!lineage) return
     for (const ref of livePaidProofs) {
       const proof = ref.deref()
       if (!proof) livePaidProofs.delete(ref)
-      else if (lineage === proof.lineage) recordPaidDisproof(proof, quota)
+      else if (lineage === proof.lineage)
+        recordPaidDisproof(proof, quota, headers)
     }
     if (
       mainDisproof?.lineage === lineage &&
@@ -3765,6 +3774,7 @@ export function createNativeAnthropicSource(
         observePaidReading(
           nativeLocalQuotaLineage(input.provenance.subject.binding),
           incoming,
+          headers,
         )
       const previous = state.quota
       const quota =
