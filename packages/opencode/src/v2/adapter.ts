@@ -1252,6 +1252,7 @@ export function createNativeAnthropicAdapter<Q, P>(
     readonly tag?: DumpTag
   }
   const dumpContexts = new Map<Data, DumpContext>()
+  const detachedDumpLifetime = new AbortController()
   const dumpHandles = new WeakMap<Data, DumpHandle>()
   const dumpMessageStarts = new WeakMap<Data, Record<string, unknown>>()
   const dumpWrites = new WeakMap<Data, Promise<void>>()
@@ -1284,6 +1285,49 @@ export function createNativeAnthropicAdapter<Q, P>(
       if (signal.aborted) void response.body?.cancel().catch(() => {})
       return response
     })
+  const writeRejectedRecoveryDump = async (
+    dump: DumpContext,
+    status: number,
+    signals: readonly AbortSignal[],
+  ) => {
+    if (!(await dumpEnabledForSend())) return
+    if (signals.some((signal) => signal.aborted)) return
+    try {
+      setDumpEnabledCore(true)
+    } catch {}
+    try {
+      const requestDump = {
+        affinity: dump.affinity,
+        status,
+        signals,
+        diffBaseline: false as const,
+        bodyText: dump.bodyText,
+        ...(dump.tag ? { tag: dump.tag } : {}),
+      }
+      const handle =
+        dump.dispatch === 'http-relay'
+          ? await dumpRelayRequest({
+              ...requestDump,
+              transport: 'http',
+              protocol: 1,
+              mode: 'full_sync',
+              payload: dump.envelope ?? {},
+              relayBytes: dump.relayBytes ?? 0,
+            })
+          : await dumpDirectRequest({
+              ...requestDump,
+              route: dump.route,
+              url: dump.url,
+              method: dump.method,
+              headers: dump.headers,
+            })
+      await dumpResponseArtifact(handle, {
+        status,
+        message: null,
+        complete: false,
+      })
+    } catch {}
+  }
 
   // The headers object of each failed response this adapter rewrote, mapped
   // to its send. Holding no secret and only weak references, it lets the
@@ -1311,11 +1355,11 @@ export function createNativeAnthropicAdapter<Q, P>(
   const dispatchOf = (data: Data): 'direct' | 'http-relay' =>
     sentDirect.has(data) ? 'direct' : data.dispatch
 
+  const hasUpstreamReceipt = (headers: Headers) =>
+    /^req_[A-Za-z0-9_-]+$/.test(headers.get('request-id') ?? '')
   const fromUpstream = (headers: Headers, data: Data) => {
     if (dispatchOf(data) !== 'http-relay') return true
-    const upstream = /^req_[A-Za-z0-9_-]+$/.test(
-      headers.get('request-id') ?? '',
-    )
+    const upstream = hasUpstreamReceipt(headers)
     relayUpstream.set(data, upstream)
     return upstream
   }
@@ -1528,6 +1572,7 @@ export function createNativeAnthropicAdapter<Q, P>(
     {
       thread: MessageThreadRequest
       beforeResend: (
+        rejected: Response,
         signal?: AbortSignal,
       ) => Promise<false | { credential: string }>
       resend: (
@@ -1953,9 +1998,10 @@ export function createNativeAnthropicAdapter<Q, P>(
       })
       body = thread.bodyText
       cacheChain = messageThreadCacheChain(thread)
+      let recoveryResponse: Response | undefined
       threadRequests.set(data, {
         thread,
-        beforeResend: async (responseSignal) => {
+        beforeResend: async (rejected, responseSignal) => {
           const recoverySignal =
             combinedSignal(responseSignal, signal) ?? signal
           // common-auth's OpenCode 2 HTTP installer classifies errors before this rewrite.
@@ -1985,6 +2031,22 @@ export function createNativeAnthropicAdapter<Q, P>(
             return false
           ensureLive()
           if (!owned.has(data)) return false
+          // The internal create has no host hook to dump it before the resend.
+          if (rejected === recoveryResponse) {
+            const dump = dumpContexts.get(data)
+            if (dump) {
+              dropDumpContext(data)
+              if (
+                dump.dispatch === 'direct' ||
+                hasUpstreamReceipt(rejected.headers)
+              )
+                void writeRejectedRecoveryDump(dump, rejected.status, [
+                  signal,
+                  ...(responseSignal ? [responseSignal] : []),
+                  detachedDumpLifetime.signal,
+                ])
+            }
+          }
           resendAuthorization = authorized
           return { credential: authorized.credentialId }
         },
@@ -2200,7 +2262,8 @@ export function createNativeAnthropicAdapter<Q, P>(
               }),
             )
           }
-          return inspectableThreadError(response, recoverySignal)
+          recoveryResponse = inspectableThreadError(response, recoverySignal)
+          return recoveryResponse
         },
       })
       ensureLive()
@@ -3145,7 +3208,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             threaded.thread.recover(
               inspectableThreadError(response, signal),
               (body, chain) => threaded.resend(body, chain, signal),
-              () => threaded.beforeResend(signal),
+              (rejected) => threaded.beforeResend(rejected, signal),
             ),
           )
           const recovered = recoveredSource.get(response)
@@ -3835,6 +3898,7 @@ export function createNativeAnthropicAdapter<Q, P>(
     acceptedResponse: (response) => finalAcceptances.get(response),
     dispose() {
       disposed = true
+      detachedDumpLifetime.abort()
       for (const [sessionID, operations] of inProgress) {
         for (const operation of operations) operation.revoked = true
         source.forgetSession?.(sessionID)

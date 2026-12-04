@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import * as fs from 'node:fs/promises'
 import {
   chmod,
   lstat,
@@ -339,6 +340,88 @@ test('seeds a direct-request diff from the latest same-session dump after restar
     previousBytes: previousBody.length,
     currentBytes: currentBody.length,
   })
+})
+
+test('a late detached request dump does not replace the resend diff baseline', async () => {
+  const dumpDir = await mkdtemp(join(tmpdir(), 'thread-dump-diff-'))
+  dumpDirs.push(dumpDir)
+  process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = dumpDir
+  setDumpEnabled(true)
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const rename = fs.rename
+  let hold = true
+  const spy = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    if (hold && typeof to === 'string' && to.endsWith('.body.json')) {
+      hold = false
+      entered.resolve()
+      await release.promise
+    }
+    await rename(from, to)
+  })
+  const detachedInput = {
+    affinity: 'ses-thread-recovery-diff',
+    status: 404,
+    bodyText: '{"value":"rejected delta"}',
+    diffBaseline: false as const,
+  }
+  const detached = dumpDirectRequest(detachedInput)
+  const resend = {
+    affinity: 'ses-thread-recovery-diff',
+    bodyText: '{"value":"resend history retained"}',
+  }
+  try {
+    await Promise.race([
+      entered.promise,
+      detached.then(() => {
+        throw new Error('Detached dump did not reach the publication gate')
+      }),
+    ])
+    expect(await dumpDirectRequest({ ...resend, status: 200 })).not.toBeNull()
+    release.resolve()
+    expect(await detached).not.toBeNull()
+
+    const next = await dumpDirectRequest(resend)
+    if (!next) throw new Error('Expected a dump of the next request')
+    const metaPath = next.responsePath.replace(
+      /\.response\.json$/,
+      '.meta.json',
+    )
+    const { diff } = JSON.parse(await readFile(metaPath, 'utf8'))
+    expect(diff).toMatchObject({
+      changed: false,
+      previousBytes: resend.bodyText.length,
+    })
+  } finally {
+    release.resolve()
+    await detached
+    spy.mockRestore()
+  }
+})
+
+test('a detached request dump cannot seed the diff baseline after restart', async () => {
+  const dumpDir = await mkdtemp(join(tmpdir(), 'thread-dump-restart-diff-'))
+  dumpDirs.push(dumpDir)
+  process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = dumpDir
+  setDumpEnabled(true)
+  const detached = {
+    affinity: 'ses-thread-restart-diff',
+    status: 404,
+    bodyText: '{"value":"rejected delta"}',
+    diffBaseline: false as const,
+  }
+  expect(await dumpDirectRequest(detached)).not.toBeNull()
+  resetDumpState()
+  setDumpEnabled(true)
+
+  const next = await dumpDirectRequest({
+    affinity: detached.affinity,
+    route: 'main',
+    bodyText: '{"value":"next request"}',
+  })
+  if (!next) throw new Error('Expected a dump of the next request')
+  const metaPath = next.responsePath.replace(/\.response\.json$/, '.meta.json')
+  expect(JSON.parse(await readFile(metaPath, 'utf8')).diff).toBeNull()
 })
 
 test('recognizes a tagged prewarm as the latest same-session restart baseline', async () => {
