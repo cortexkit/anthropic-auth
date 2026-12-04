@@ -435,7 +435,14 @@ for (const host of Object.keys(launch) as Host[]) {
           if (user_message_id !== undefined) expect(user_message_id).toEqual(expect.any(String))
           const credentialId = stable.credential_id
           expect(credentialId).toEqual(expect.any(String))
-          expect(JSON.stringify(stable)).toBe(JSON.stringify({
+          // Whether a step continued its message thread depends on the order of
+          // the prompts above, so the thread fact is checked for its shape only.
+          const { cache, ...facts } = stable as typeof stable & { cache: Record<string, unknown> }
+          const { chain, ...cacheFacts } = cache
+          expect(chain).toEqual(expect.objectContaining({ continued: expect.any(Boolean) }))
+          if (!(chain as { continued: boolean }).continued)
+            expect((chain as { reason?: string }).reason).toEqual(expect.any(String))
+          expect(JSON.stringify({ ...facts, cache: cacheFacts })).toBe(JSON.stringify({
             kind: 'billing',
             request_kind: 'primary',
             credential_id: credentialId,
