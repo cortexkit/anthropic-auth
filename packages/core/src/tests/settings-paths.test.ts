@@ -216,6 +216,19 @@ for (const [host, variable, xdg] of separateCases) {
   })
 }
 
+test('opencode: a non-default account path is separate with the default state path', async () => {
+  const { root, options } = await sandbox()
+  const defaults = getDefaultSettingsStorePaths('opencode', options)
+  options.env.OPENCODE_ANTHROPIC_AUTH_FILE = join(
+    root,
+    'private',
+    'accounts.json',
+  )
+  options.env.OPENCODE_ANTHROPIC_AUTH_STATE_FILE = defaults.state
+
+  expect(await isSeparateSettingsInstall('opencode', options)).toBe(true)
+})
+
 for (const host of ['opencode', 'pi'] as const) {
   test(`${host}: foreign-host, routing and state-layout overrides do not make it separate`, async () => {
     const { root, options } = await sandbox()
