@@ -3467,6 +3467,9 @@ export function createNativeAnthropicSource(
           if (oldest !== undefined) cacheAttempts.delete(oldest)
         }
       }
+      // Refusal fallback publishes its own template. The live attempt above
+      // still needs to join the final wire request to the host's acceptance.
+      if (input.deferCacheTemplate) return
       const state = states.get(input.provenance)
       return raceWithSignal(input.signal, async () =>
         options.onRequestPrepared?.({
@@ -3669,6 +3672,8 @@ export function createNativeAnthropicSource(
         modelID: states.get(input.provenance)?.scope.modelID ?? input.modelID,
       })
       const usage = (message: unknown) => {
+        // Keep the fallback model's token counts out of the requested model's warm budget.
+        if (input.hasJoinedRefusalRetry?.()) return
         if (
           !cached ||
           cached.signal?.aborted ||

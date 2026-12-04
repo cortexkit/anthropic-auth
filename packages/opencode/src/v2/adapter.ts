@@ -373,6 +373,7 @@ export interface NativeAnthropicResponseContext<P>
   extends NativeAnthropicAttemptContext<P> {
   readonly status: number
   readonly cacheDiagnostics?: CacheDiagnosticsSend
+  readonly hasJoinedRefusalRetry?: () => boolean
   /** Model of the OAuth request as sent, only when its body enabled fallback. */
   readonly serverSideFallbackModel?: string
 }
@@ -488,11 +489,12 @@ export interface NativeAnthropicSource<Q, P> {
       readonly isFresh: () => boolean
     },
   ) => Promise<void> | void
-  /** Observe the full stateless template; the cache warmer signs its replay. */
+  /** Register the live cache attempt and, unless deferred, prepare its warm template. */
   readonly onRequestPrepared?: (
     input: NativeAnthropicAttemptContext<P> & {
       readonly url: string
       readonly bodyText: string
+      readonly deferCacheTemplate?: boolean
     },
   ) => Promise<void> | void
   readonly onFinalRequestPrepared?: (input: {
@@ -1938,7 +1940,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         sentModel &&
           resolveClaudeModelCapabilities(sentModel)?.refusalFallbacks?.length,
       )
-    const deferredCache =
+    const deferCacheTemplate =
       Boolean(roundPlan?.request) ||
       (clientStream && primary && (clientSource || routed))
     holdRedactor(
@@ -1948,12 +1950,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       headers,
       claudeGatewayHeaderValues(gateway),
     )
-    if (
-      data.route === 'oauth' &&
-      messages &&
-      body !== undefined &&
-      !deferredCache
-    ) {
+    if (data.route === 'oauth' && messages && body !== undefined) {
       const text = body
       const bodyText = await wait(() => withoutFallbackCredit(text))
       await wait(async () =>
@@ -1961,6 +1958,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           ...contextOf(attempt, data, signal),
           url,
           bodyText,
+          deferCacheTemplate,
         }),
       )
       ensureLive()
@@ -2567,6 +2565,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         )
       const targetPlan =
         roundPlan?.kind === 'round' || roundPlan?.kind === 'routed'
+      const sourceResend = targetPlan && !clientSource
       if (!targetPlan && (!clientStream || (!clientSource && !routed)))
         return prepared
 
@@ -2632,7 +2631,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         }
         bindRoundBilling(billing.input)
       }
-      if (!handle && deferredCache && fullBodyText !== undefined)
+      if (!handle && deferCacheTemplate && fullBodyText !== undefined)
         physical.observeCompletion = (response) =>
           complete(response, fullBodyText, {
             ...context,
@@ -2803,11 +2802,7 @@ export function createNativeAnthropicAdapter<Q, P>(
               } catch (error) {
                 if (!(await allowsDirectRetry(signal))) throw error
               }
-              upstream =
-                !!response &&
-                /^req_[A-Za-z0-9_-]+$/.test(
-                  response.headers.get('request-id') ?? '',
-                )
+              upstream = !!response && hasUpstreamReceipt(response.headers)
               if (
                 !response ||
                 (!upstream &&
@@ -2855,6 +2850,10 @@ export function createNativeAnthropicAdapter<Q, P>(
               )
             }
             signal.throwIfAborted()
+            // A successful source resend replaces the round's failed HTTP
+            // response for this host attempt. Relay-generated 2xx do not count.
+            if (sourceResend && upstream && response.ok)
+              physicalAcceptances.set(data, { at: deps.now?.() ?? Date.now() })
             retry = {
               context: {
                 ...context,
@@ -2880,7 +2879,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             try {
               notifyFinal(
                 headers,
-                attemptId,
+                sourceResend ? attempt.attemptId : attemptId,
                 await raceWithSignal(signal, () =>
                   withoutFallbackCredit(bodyText),
                 ),
@@ -2953,11 +2952,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         },
       }
       if (clientSource) physical.fallback = fallback
-      else if (
-        handle &&
-        rounds &&
-        (roundPlan.kind === 'round' || roundPlan.kind === 'routed')
-      ) {
+      else if (handle && rounds && sourceResend) {
         const resendBilling = (model: string, chain?: CacheChain) =>
           billing && {
             ...billing.input,
@@ -3164,6 +3159,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         })
       let fallback = upstream && response.ok && physical?.fallback
       let joined = false
+      let joinedRefusalRetry = false
       let terminalResend = false
       let targetStatus: number | undefined
       // A send whose failure was already reported (the fetch threw) must not
@@ -3178,6 +3174,10 @@ export function createNativeAnthropicAdapter<Q, P>(
           !/\bjson\b/i.test(contentType)
         return dispatchRefusalFallback(response, {
           ...fallback,
+          onRetryCommitted(info) {
+            joinedRefusalRetry = true
+            fallback.onRetryCommitted?.(info)
+          },
           observePhysicalResponse: (guarded, attempt) => {
             if (attempt.refusalRetry)
               return (
@@ -3441,6 +3441,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       const context = {
         ...contextOf(attempt, data),
         status: response.status,
+        ...(fallback && { hasJoinedRefusalRetry: () => joinedRefusalRetry }),
         ...(diagnostics ? { cacheDiagnostics: diagnostics } : {}),
         ...(serverSideFallbackModel ? { serverSideFallbackModel } : {}),
       }
@@ -3594,6 +3595,8 @@ export function createNativeAnthropicAdapter<Q, P>(
         ).finish()
       }
       if (hook?.signal.aborted) return undefined
+      // An upstream 2xx refreshes the prompt cache even if its stream later
+      // ends in a refusal; the touch does not depend on the stream outcome.
       if (data.route === 'oauth' && status >= 200 && status < 300)
         physicalAcceptances.set(data, { at: deps.now?.() ?? Date.now() })
       return source.quotaFromHeaders?.(headers, {
