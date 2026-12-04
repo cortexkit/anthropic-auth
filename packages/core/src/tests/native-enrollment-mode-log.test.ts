@@ -189,3 +189,62 @@ test('enrollment mode reports a default token path with source default', async (
     captureLogs.restore()
   }
 })
+
+test('enrollment mode treats a whitespace-only override as the default source', async () => {
+  __resetEnrollmentModeLogForTests()
+  const captureLogs = capture()
+  try {
+    const host = 'pi'
+    const defaults = { XDG_STATE_HOME: join(tmpdir(), 'enrollment-mode-state') }
+    await readNativeEnrollmentMode(
+      host,
+      {
+        ...defaults,
+        PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE: ' \t ',
+      },
+      {
+        enrollmentAuthority: async () => 'local',
+        readClaustrumEnrollmentStatus: async () => ({ state: 'idle' }),
+      },
+    )
+
+    const modeLog = captureLogs.records.find(
+      (record) => record.message === 'Native enrollment mode',
+    )
+    expect(modeLog?.payload?.source).toBe('default')
+    expect(modeLog?.payload?.tokenPath).toBe(
+      getHostClaustrumEnrollmentPaths(host, defaults).tokenPath,
+    )
+  } finally {
+    captureLogs.restore()
+  }
+})
+
+test('enrollment mode logs each token path for the same host and mode', async () => {
+  __resetEnrollmentModeLogForTests()
+  const captureLogs = capture()
+  try {
+    const tokenPaths = [
+      join(tmpdir(), 'enrollment-mode-first.json'),
+      join(tmpdir(), 'enrollment-mode-second.json'),
+    ]
+    const dependencies = {
+      enrollmentAuthority: async () => 'local' as const,
+      readClaustrumEnrollmentStatus: async () => ({ state: 'idle' as const }),
+    }
+    for (const tokenPath of tokenPaths) {
+      const env = {
+        OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE: tokenPath,
+      }
+      await readNativeEnrollmentMode('opencode', env, dependencies)
+      await readNativeEnrollmentMode('opencode', env, dependencies)
+    }
+
+    const loggedPaths = captureLogs.records
+      .filter((record) => record.message === 'Native enrollment mode')
+      .map((record) => record.payload?.tokenPath)
+    expect(loggedPaths).toEqual(tokenPaths)
+  } finally {
+    captureLogs.restore()
+  }
+})
