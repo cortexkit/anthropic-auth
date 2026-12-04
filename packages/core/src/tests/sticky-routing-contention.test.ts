@@ -290,6 +290,83 @@ for (const change of ['cleared', 'reassigned'] as const) {
 }
 
 lifetimes.test(
+  'a delayed reset preserves an unrelated pin published by a peer',
+  async () => {
+    const f = await fixture()
+    const resetter = f.router()
+    const peer = f.router()
+    await resetter.resolve(input('reset-this'))
+    await resetter.drain()
+
+    const reset = delayNextWriter(resetter)
+    try {
+      await resetter.clear('reset-this')
+      await reset.waiting
+      await peer.resolve(input('keep-this', 'other'))
+      await peer.drain()
+      expect(await peer.readAssignment('keep-this')).toMatchObject({
+        accountId: 'other',
+      })
+    } finally {
+      reset.resume()
+    }
+    await resetter.drain()
+
+    const reader = f.router()
+    expect(await reader.readAssignment('reset-this')).toBeUndefined()
+    expect(await reader.readAssignment('keep-this')).toMatchObject({
+      accountId: 'other',
+    })
+  },
+)
+
+lifetimes.test(
+  'a delayed touch does not extend a peer pin for a different model on the same account',
+  async () => {
+    const start = Date.now()
+    let now = start
+    const f = await fixture(() => now)
+    const first = f.router()
+    const peer = f.router()
+    const session = 'different-model'
+    const newModelId = 'claude-sonnet-5-5'
+    await first.resolve(input(session))
+    await first.drain()
+
+    const peerTime = start + 60_000
+    const firstTime = start + 2 * 60 * 60_000
+    now = firstTime
+    const touch = delayNextWriter(first)
+    try {
+      expect(await first.resolve(input(session))).toMatchObject({
+        accountId: 'main',
+        created: false,
+        assignment: { lastSeenAt: firstTime },
+      })
+      await touch.waiting
+      now = peerTime
+      expect(
+        await peer.resolve({ ...input(session), modelId: newModelId }),
+      ).toMatchObject({
+        accountId: 'main',
+        assignment: { affinityModelId: newModelId, lastSeenAt: peerTime },
+      })
+      await peer.drain()
+    } finally {
+      now = firstTime
+      touch.resume()
+    }
+    await first.drain()
+
+    expect(await f.router().readAssignment(session)).toMatchObject({
+      accountId: 'main',
+      affinityModelId: newModelId,
+      lastSeenAt: peerTime,
+    })
+  },
+)
+
+lifetimes.test(
   'a locked sticky routing write prunes pins unseen for more than 37 days without a count cap',
   async () => {
     const now = Date.now()
