@@ -1326,10 +1326,8 @@ test('a vault poll does not confirm exhaustion from newer saved headers', async 
 })
 
 test('a cached insula reading does not clear a newer quota failure', async () => {
-  const f = await fixture(() => [entry(uuid2)])
+  const f = await fixture(() => [entry(uuid), entry(uuid2)])
   const route = f.routeOf(uuid2)
-  await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'background')
-  await f.runtime.drainQuotaPublications()
   f.clock.now = now + 1_000
   const failing: typeof fetch = Object.assign(
     async () => new Response('unavailable', { status: 500 }),
@@ -1346,7 +1344,21 @@ test('a cached insula reading does not clear a newer quota failure', async () =>
   }
   const failure = (await stored())?.lastQuotaRefreshError
   expect(failure?.checkedAt).toBeGreaterThan(fetchedAt)
+  f.clock.now = now + 2_000
+  await f.runtime.fetchQuota(
+    f.routeOf(uuid),
+    f.usage,
+    undefined,
+    undefined,
+    'background',
+  )
+  expect(f.runtime.quotaObservations.has(route)).toBe(false)
   await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'admission')
+  expect(f.counts.usage).toEqual([])
+  expect(f.runtime.quotaObservations.get(route)).toMatchObject({
+    entry: { checkedAt: fetchedAt },
+    quotaErrorClearedAt: fetchedAt,
+  })
   await f.runtime.drainQuotaPublications()
   expect((await stored())?.lastQuotaRefreshError).toEqual(failure)
 })

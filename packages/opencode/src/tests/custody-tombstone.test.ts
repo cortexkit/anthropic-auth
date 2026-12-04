@@ -1,4 +1,4 @@
-import { describe, expect, mock } from 'bun:test'
+import { describe, expect, mock, spyOn } from 'bun:test'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -648,6 +648,55 @@ describe('Claustrum custody tombstones', () => {
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
+  custodyTest('refuses a tombstone before reauthorizing a send', async () => {
+    const { root, scope } = await startNativeBody()
+    const outbound = recordNetwork()
+    const row = vaultMainRow(MAIN_IDENTITY)
+    await prepareVaultPool(root, [row])
+    const vault: NativeCustodyClient = {
+      async listScoped() {
+        return {
+          view: 'custody-tombstone-send',
+          rows: [row],
+          grants: undefined,
+          grantTuples: undefined,
+        }
+      },
+      async getScoped({ credentialId }) {
+        return {
+          credentialId,
+          material: 'synthetic-vault-access',
+          accountId: MAIN_IDENTITY,
+          recordVersion: 1,
+          expiresAtMs: Date.now() + 8 * HOUR_MS,
+        }
+      },
+      async reportAuthFailureScoped() {},
+      close() {},
+    }
+    const plugin = await createNativePlugin(scope, root, {
+      claustrumScopedConnect: async () => vault,
+    })
+    const { fallbackRefreshReady, nativeAccounts } =
+      getPluginTestHandles(plugin)
+    await fallbackRefreshReady
+    const authorizeVault = nativeAccounts.authorizeVault.bind(nativeAccounts)
+    // Supply the marker after vault validation to isolate the send boundary.
+    const authorization = spyOn(nativeAccounts, 'authorizeVault')
+    authorization.mockImplementationOnce(async (id, signal) => ({
+      ...(await authorizeVault(id, signal)),
+      accessToken: custodyTombstoneKey('openai'),
+    }))
+    try {
+      await expect(sendMessage(plugin)).rejects.toBeInstanceOf(
+        CustodyTombstoneRefreshError,
+      )
+      expect(outbound).toEqual([])
+    } finally {
+      authorization.mockRestore()
+    }
+  })
+
   custodyTest('refuses a tombstone before the profile fetch', async () => {
     const fetchImpl = mock(() =>
       Promise.resolve(new Response('{}', { status: 200 })),
@@ -663,11 +712,14 @@ describe('Claustrum custody tombstones', () => {
   })
 
   custodyTest('refuses a tombstone before CacheKeep prewarm headers', () => {
+    const headers = new Headers({ 'x-api-key': 'untouched' })
+    const before = [...headers]
     expect(() =>
-      setOAuthHeaders(new Headers(), custodyTombstoneKey('openai'), {
+      setOAuthHeaders(headers, custodyTombstoneKey('openai'), {
         body: { model: 'claude-sonnet-4-5' },
       }),
     ).toThrow(CustodyTombstoneRefreshError)
+    expect([...headers]).toEqual(before)
   })
 
   custodyTest('refuses a tombstone before Prime fire headers', () => {

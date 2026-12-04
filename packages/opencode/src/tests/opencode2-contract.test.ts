@@ -2,8 +2,10 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import {
   CacheKeepManager,
   type CacheKeepRealTurn,
+  CustodyTombstoneRefreshError,
   createEmptyStorage,
   currentCacheKeepRealTurn,
+  custodyTombstoneKey,
   custodyTombstoneOAuth,
   fetchOAuthQuotaSnapshot,
   NativeCustodyError,
@@ -25,6 +27,7 @@ import {
   CLAUDE_VAULT_ACTIVATION_METHOD_ID,
 } from '../v2/activation'
 import {
+  createNativeAnthropicAdapter,
   type NativeAnthropicSource,
   NativeAnthropicTransportRefusal,
 } from '../v2/adapter'
@@ -125,6 +128,35 @@ function request() {
 }
 
 describe('OpenCode 2 published installation contract', () => {
+  test('refuses a vault marker without retaining OAuth state', async () => {
+    const native = createNativeAnthropicAdapter({
+      source: source({
+        authorizeAccount: () => ({
+          route: 'oauth',
+          accessToken: custodyTombstoneKey('openai'),
+          credentialId: 'synthetic-credential-row',
+          provenance: { version: 7 },
+        }),
+      }),
+    })
+    try {
+      await expect(
+        native.adapter.accountHeaders({
+          providerID: scope.model.providerID,
+          modelID: scope.model.id,
+          sessionID: scope.sessionID,
+          agent: scope.agent,
+          kind: scope.kind,
+          accountId: 'main',
+        }),
+      ).rejects.toBeInstanceOf(CustodyTombstoneRefreshError)
+      expect(native.pendingSendCount).toBe(0)
+      expect(native.heldCredentialCount).toBe(0)
+    } finally {
+      native.dispose()
+    }
+  })
+
   test('the native installer filters for session deletion and both idle events', async () => {
     const filters: (readonly string[])[] = []
     const deleted: string[] = []
