@@ -338,6 +338,14 @@ describe('CacheKeepManager', () => {
     expect(publishedSessions.at(-1)?.[0]?.cacheExpiresAt).toBe(
       now + 60 * 60_000,
     )
+
+    now += 54 * 60_000
+    await manager.tick()
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+
+    now += 60_000
+    await manager.tick()
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
     manager.stop()
   })
 
