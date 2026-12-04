@@ -4427,14 +4427,15 @@ test('OC2 model-request billing carries the keep-warm state each step leaves', a
     cache: { ttl_ms: 3_600_000, warming: { on: true } },
   })
 
-  // A failed attempt still carries no cache facts, warming included.
+  // A failed attempt carries no cache lifetime or warming facts. Its only
+  // cache fact is the thread decision for the request it tried to send.
   const failed = await f.prepare()
   await f
     .respond(failed, Response.json({ type: 'error' }, { status: 500 }))
     .catch(() => {})
   const [refused] = await modelBilling(reports)
   expect(refused).toMatchObject({ outcome: 'failed' })
-  expect(refused?.cache).toBeUndefined()
+  expect(Object.keys(refused?.cache ?? {})).toEqual(['chain'])
 
   policies.set('ses_oc2_keep', { keep_warm: 'hours', hours: hoursAway() })
   await f.live()
