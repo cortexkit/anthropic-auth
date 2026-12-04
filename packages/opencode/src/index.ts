@@ -2872,6 +2872,21 @@ const anthropicAuthPlugin = async (
     return current
   }
 
+  async function readNativeSnapshotForMenu(): Promise<NativeAccountSnapshot> {
+    const deadline = new AbortController()
+    const timer = runtimeTimers.setTimeout(() => {
+      deadline.abort(
+        new DOMException('The operation timed out.', 'TimeoutError'),
+      )
+    }, 3_000)
+    timer.unref?.()
+    try {
+      return await readNativeSnapshotForDisplay(deadline.signal)
+    } finally {
+      runtimeTimers.clearTimeout(timer)
+    }
+  }
+
   async function ensureProfilesForQuotaDisplay(
     storage: AccountStorage,
     _mainAccessToken?: string,
@@ -4908,9 +4923,7 @@ const anthropicAuthPlugin = async (
       }
       await refreshFallbackQuotas(true)
     }
-    const snapshot = await readNativeSnapshotForDisplay(
-      AbortSignal.timeout(3_000),
-    )
+    const snapshot = await readNativeSnapshotForMenu()
     quotaManager.updateStorage(snapshot.policyStorage)
     quotaManager.seedMainFromStorage(snapshot.policyStorage, mainQuotaAccountId)
     quotaManager.seedFallbacksFromAccounts(
@@ -5999,9 +6012,7 @@ const anthropicAuthPlugin = async (
   ) => {
     await nativeAccounts.prepareSettingsAction?.()
     if (command === 'account') {
-      const snapshot = await readNativeSnapshotForDisplay(
-        AbortSignal.timeout(3_000),
-      )
+      const snapshot = await readNativeSnapshotForMenu()
       const roster =
         snapshot.mode === 'claustrum'
           ? await nativeAccounts.vault.read()
