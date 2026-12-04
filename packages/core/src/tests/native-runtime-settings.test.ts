@@ -32,7 +32,11 @@ import { resolveNativePoolPaths } from '../pool-paths.ts'
 import { createNativePoolStore } from '../pool-store.ts'
 import { settingsDefinition } from '../settings-definition.ts'
 import type { SettingsMode } from '../settings-mode.ts'
-import { openSettingsService } from '../settings-service.ts'
+import {
+  mostRestrictiveSettingsProtection,
+  openSettingsService,
+  type SettingsProtectionRecovery,
+} from '../settings-service.ts'
 import { initializeNativeTestAuthority } from './native-authority-fixture.ts'
 import { settingsTestPaths } from './settings-record-paths-fixture.ts'
 
@@ -44,7 +48,10 @@ afterEach(async () => {
   setDumpEnabled(false)
 })
 
-async function fixture(values: Record<string, unknown> = {}) {
+async function fixture(
+  values: Record<string, unknown> = {},
+  protection?: SettingsProtectionRecovery,
+) {
   const root = await mkdtemp(join(tmpdir(), 'native-runtime-settings-'))
   cleanup.push(() => rm(root, { recursive: true, force: true }))
   const file = join(root, 'settings.jsonc')
@@ -53,6 +60,7 @@ async function fixture(values: Record<string, unknown> = {}) {
   const service = await openSettingsService({
     file,
     records: (await settingsTestPaths(file)).records,
+    protection,
     dependencies: {
       readFile: async (path) => {
         reads++
@@ -136,6 +144,64 @@ test('the runtime reads the current fallback mode for each request or warm witho
   expect(f.reader.refusalFallbackMode()).toBe('off')
   expect(f.reads()).toBe(readsAfter)
   expect(sentMode).toBe('server')
+})
+
+test.each([
+  ['separate', 'client'],
+  ['user-file', 'off'],
+] as const)(
+  'the %s runtime selects %s with an off recovery value',
+  (mode, expected) => {
+    let current: SettingsMode = 'user-file'
+    const reader = createNativeRuntimeSettings({
+      host: 'opencode',
+      settingsMode: () => current,
+      settingsAuthority: { schedule: () => () => {} },
+      settingsFallback: {
+        file: 'unused-settings.jsonc',
+        rung: 1,
+        values: {
+          ...mostRestrictiveSettingsProtection(),
+          refusal_fallback: 'off',
+        },
+        reopen: async () => undefined,
+      },
+    })
+    cleanup.push(reader.close)
+    current = mode
+    expect(reader.refusalFallbackMode()).toBe(expected)
+  },
+)
+
+test('the runtime uses client mode without a settings service or recovery values', () => {
+  const reader = createNativeRuntimeSettings({
+    host: 'opencode',
+    settingsMode: () => 'legacy',
+  })
+  cleanup.push(reader.close)
+  expect(reader.refusalFallbackMode()).toBe('client')
+})
+
+test('the runtime uses its own host protection when the settings file becomes unusable', async () => {
+  const f = await fixture(
+    {},
+    {
+      readAppliedCopy: async (host) => ({
+        ...mostRestrictiveSettingsProtection(),
+        refusal_fallback: host === 'pi' ? 'off' : 'server',
+      }),
+    },
+  )
+  const pi = createNativeRuntimeSettings({
+    host: 'pi',
+    settingsService: f.service,
+    env: {},
+  })
+  cleanup.push(pi.close)
+  await writeFile(f.file, '{"refusal_fallback":')
+  await f.service.refresh()
+  expect(f.reader.refusalFallbackMode()).toBe('server')
+  expect(pi.refusalFallbackMode()).toBe('off')
 })
 
 test('legacy, separate, and absent-service readers preserve the exact legacy record without defaults', async () => {
