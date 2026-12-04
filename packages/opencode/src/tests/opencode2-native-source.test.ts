@@ -8609,8 +8609,10 @@ describe('OC2 source over actual native services', () => {
     ).toBeUndefined()
   })
 
-  async function localWithPaidRoute() {
-    const fixture = await local()
+  async function localWithPaidRoute(
+    localOptions?: Parameters<typeof local>[0],
+  ) {
+    const fixture = await local(localOptions)
     await fixture.runtime.addApi({
       routeId: 'paid',
       apiKey: 'synthetic-api-key',
@@ -8955,6 +8957,53 @@ describe('OC2 source over actual native services', () => {
     expect(polls).toBe(1)
   })
 
+  test('OC2 retry chooser can use a new credential epoch for the last refuser’s UUID', async () => {
+    const fixture = await localWithPaidRoute({
+      resolveIdentity: async () => ({ accountUuid: identity }) as never,
+    })
+    const { runtime } = fixture
+    const access = 'sk-ant-oat01-native-new-epoch'
+    let polls = 0
+    const native = sourceWithQuotaReply(fixture, async () => {
+      polls++
+      await runtime.loginOAuth({
+        routeId: 'main',
+        replace: true,
+        credential: {
+          access,
+          refresh: 'native-new-epoch-refresh',
+          expires: Date.now() + 3600_000,
+        },
+      })
+      return { five_hour: { utilization: 100, resets_at: futureQuotaReset() } }
+    })
+    const first = await native.authorizeAccount(paidScope, 'main')
+    if (first?.route !== 'oauth' || first.provenance.kind !== 'local')
+      throw new Error('Missing first login')
+    native.commitRequest?.({
+      ...context(first.provenance),
+      hostRequestId: paidScope.hostRequestId,
+    })
+
+    const chosen = await native.chooseAccount(
+      { ...paidRetry, excluded: ['main'] },
+      paidScope.hostRequestId,
+    )
+    const replacement = (await runtime.read()).accounts.find(
+      ({ id }) => id === 'main',
+    )
+    expect(replacement?.accountIdentity).toBe(identity)
+    expect(replacement?.binding?.credentialEpoch).not.toBe(
+      first.provenance.subject.binding.credentialEpoch,
+    )
+    expect(chosen).toBe('main')
+    expect(await native.authorizeAccount(paidScope, 'main')).toMatchObject({
+      route: 'oauth',
+      accessToken: access,
+    })
+    expect(polls).toBe(1)
+  })
+
   test('OC2 chooser carries the paid poll’s disproof across a failed save', async () => {
     const fixture = await localWithPaidRoute()
     const { runtime, store } = fixture
@@ -8995,6 +9044,58 @@ describe('OC2 source over actual native services', () => {
     })
     expect(save).toHaveBeenCalledTimes(1)
     expect(polls).toBe(1)
+  })
+
+  test('OC2 paid poll’s five-hour room survives a newer weekly-only response', async () => {
+    const fixture = await localWithPaidRoute()
+    const { runtime, store } = fixture
+    const now = Date.now()
+    await atTime(now, async () => {
+      const native = sourceWithQuotaReply(fixture, () => ({
+        five_hour: { utilization: 50 },
+        seven_day: { utilization: 50 },
+      }))
+      const other = await native.authorizeAccount(scope, 'main')
+      if (other?.route !== 'oauth' || other.provenance.kind !== 'local')
+        throw new Error('Missing OAuth request already in flight')
+      const checkedAt = now - 1000
+      await runtime.publishLocal(other.provenance.subject, {
+        quota: {
+          accountIdentity: identity,
+          source: 'poll',
+          checkedAt,
+          five_hour: { usedPercent: 100, remainingPercent: 0, checkedAt },
+          seven_day: { usedPercent: 50, remainingPercent: 50, checkedAt },
+        },
+      })
+      await store.updateSettings((settings) => ({
+        ...settings,
+        quota: { enabled: true, minimumRemaining: { five_hour: 1 } },
+      }))
+      const save = spyOn(runtime, 'publishLocal').mockResolvedValueOnce(false)
+      cleanups.push(() => save.mockRestore())
+      expect(await native.chooseAccount(scope, paidScope.hostRequestId)).toBe(
+        'main',
+      )
+      await runtime.drainQuotaPublications()
+      expect(save).toHaveBeenCalledTimes(1)
+      expect(runtime.quotaObservations.get('main')).toBeUndefined()
+
+      setSystemTime(new Date(now + 1000))
+      const weekly = native.quotaFromHeaders?.(
+        new Headers({ 'anthropic-ratelimit-unified-7d-utilization': '0.75' }),
+        { ...context(other.provenance), status: 200 },
+      )
+      expect(weekly?.five_hour).toBeUndefined()
+      expect(weekly?.seven_day?.remainingPercent).toBe(25)
+      const selected = await native.authorizeAccount(paidScope, 'main')
+      expect(selected?.route).toBe('oauth')
+      if (!selected) throw new Error('Main was not admitted')
+      await native.admitRequest?.({
+        ...context(selected.provenance),
+        hostRequestId: paidScope.hostRequestId,
+      })
+    })
   })
 
   test('OC2 paid admission remembers a contradictory source poll after both saves fail', async () => {

@@ -360,10 +360,18 @@ function isRemovalStatus(
   )
 }
 
-// Match the pair sent to routing, not a local route id that can be reassigned.
-type RoutingLogin = Pick<NativeAccountView, 'accountIdentity' | 'credentialId'>
+// For local attempt tracking, a new sign-in replaces the login even when the
+// account UUID sent to routing stays the same.
+type RoutingLogin = Pick<
+  NativeAccountView,
+  'accountIdentity' | 'credentialId' | 'binding'
+>
 const routingLoginKey = (account: RoutingLogin) =>
-  JSON.stringify([account.accountIdentity, account.credentialId ?? 'local'])
+  JSON.stringify([
+    account.accountIdentity,
+    account.credentialId ?? 'local',
+    nativeLocalQuotaLineage(account.binding),
+  ])
 
 const servingRoutingLogin = (
   state: State,
@@ -375,7 +383,10 @@ const servingRoutingLogin = (
         credentialId: provenance.credentialId,
       }
     : provenance.kind === 'local'
-      ? { accountIdentity: provenance.subject.binding.identity }
+      ? {
+          accountIdentity: provenance.subject.binding.identity,
+          binding: provenance.subject.binding,
+        }
       : state.account
 
 /**
@@ -905,6 +916,36 @@ export function createNativeAnthropicSource(
   // even when its detached save failed. It only augments the same login's
   // fresh quota; no other slot or replacement login inherits it.
   let mainDisproof: PaidReading | undefined
+  const recordMainDisproof = (
+    lineage: string,
+    quota: OAuthQuotaSnapshot,
+    start = false,
+  ) => {
+    const carried =
+      mainDisproof?.lineage === lineage &&
+      mainDisproof.reply.accountIdentity === quota.accountIdentity
+        ? mainDisproof.reply
+        : undefined
+    if (!start && !carried) return
+    const reply = { ...(start ? quota : carried) }
+    // A partial response can supersede the window it read, but cannot undo
+    // the poll's evidence in a window the response did not read.
+    for (const name of GENERAL_QUOTA_WINDOWS) {
+      const current = quota[name]
+      const previous = carried?.[name]
+      const latest =
+        current && (!previous || current.checkedAt >= previous.checkedAt)
+          ? quota
+          : carried
+      if (!latest?.[name]) continue
+      reply[name] = latest[name]
+      reply.fieldSources = {
+        ...reply.fieldSources,
+        [name]: quotaFieldSource(latest, name),
+      }
+    }
+    mainDisproof = { lineage, reply }
+  }
   const withMainDisproof = (
     account: NativeAccountView,
     view: NativeAccountSnapshot,
@@ -1468,22 +1509,7 @@ export function createNativeAnthropicSource(
       else if (lineage === proof.lineage)
         recordPaidDisproof(proof, quota, headers)
     }
-    if (
-      mainDisproof?.lineage === lineage &&
-      quota.accountIdentity === mainDisproof.reply.accountIdentity &&
-      GENERAL_QUOTA_WINDOWS.some((name) => {
-        const carried = mainDisproof?.reply[name]
-        const latest = quota[name]
-        return (
-          carried &&
-          carried.remainingPercent > 0 &&
-          latest &&
-          latest.checkedAt >= carried.checkedAt &&
-          latest.remainingPercent < carried.remainingPercent
-        )
-      })
-    )
-      mainDisproof = undefined
+    recordMainDisproof(lineage, quota)
   }
   const paidProofStillApplies = (
     snapshot: NativeAccountSnapshot,
@@ -1617,7 +1643,7 @@ export function createNativeAnthropicSource(
           (reply[key]?.remainingPercent ?? 0) > 0,
       )
     ) {
-      if (onSavedZeroDisproved) mainDisproof = { lineage, reply }
+      if (onSavedZeroDisproved) recordMainDisproof(lineage, reply, true)
       onSavedZeroDisproved?.()
     }
     if (!proof || !quotaPollProvesGeneralExhaustion(reply)) return undefined
