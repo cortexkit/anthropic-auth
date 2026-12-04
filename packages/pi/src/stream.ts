@@ -35,6 +35,7 @@ import {
   createDumpResponseObserver,
   createNativeLocalNoRouteError,
   createNativeVaultNoRouteResponse,
+  createPaidKeyProofRefusal,
   createProviderErrorResponseScope,
   createQuotaRefusalResponse,
   createRefusalBillingFacts,
@@ -77,6 +78,7 @@ import {
   isKillswitchEnabled,
   isNativeTransientAccountError,
   isOAuthAccount,
+  isPaidKeyProofRefusal,
   isPermanentRefreshError,
   isValidAnthropicRequestId,
   isValidApiBaseURL,
@@ -1524,18 +1526,17 @@ async function sendAnthropicRequestAttempt(
       : undefined
   const turn =
     options.laneStart || primary?.turn?.synthetic ? undefined : primary?.turn
-  if (primary && turn) {
+  const beginBillingLineage = () => {
+    if (!primary || !turn) return undefined
     turn.promptId ??= randomUUID()
     primary.sent += 1
+    return {
+      promptId: turn.promptId,
+      previousRequestId: primary.previousRequestId,
+      sequence: primary.sent,
+    }
   }
-  const lineage =
-    primary && turn?.promptId
-      ? {
-          promptId: turn.promptId,
-          previousRequestId: primary.previousRequestId,
-          sequence: primary.sent,
-        }
-      : undefined
+  let lineage = options.apiAccount ? undefined : beginBillingLineage()
   const observeRequestId = (headers: Headers) => {
     if (
       !lineage ||
@@ -1753,7 +1754,7 @@ async function sendAnthropicRequestAttempt(
       async () => reportQuota(),
     )
   }
-  const billingInput = async (
+  const billingForBody = (
     attempt?: PiNativeAttempt,
     apiSubject?: NativeApiSubject,
     sentBody = wireBodyText,
@@ -1761,7 +1762,7 @@ async function sendAnthropicRequestAttempt(
     after?: () => Promise<void> | undefined,
     refusalBilling?: AnthropicBillingRequest['refusalBilling'],
     cacheChain?: CacheChain,
-  ): Promise<AnthropicBillingRequest | undefined> => {
+  ): AnthropicBillingRequest | undefined => {
     // Prime (the five-hour window starter) has no session transcript, and
     // Thalamus bills a fork's answer itself from the answer's usage, so
     // neither request may emit a session billing report here.
@@ -1776,9 +1777,7 @@ async function sendAnthropicRequestAttempt(
       ? piBillingPayer(attempt).credentialId
       : apiSubject?.credentialFingerprint
     if (!credentialId) return undefined
-    const ttlMs = requestShortestCacheLifetimeMs(
-      await withoutFallbackCredit(sentBody),
-    )
+    const ttlMs = requestShortestCacheLifetimeMs(sentBody)
     const sessionId = relayAffinity
     return {
       ...(attempt ? piBillingPayer(attempt) : { credentialId }),
@@ -1807,6 +1806,10 @@ async function sendAnthropicRequestAttempt(
         return keep.warming(sessionId)
       },
     }
+  }
+  const billingInput = async (...args: Parameters<typeof billingForBody>) => {
+    args[2] = await withoutFallbackCredit(args[2] ?? wireBodyText)
+    return billingForBody(...args)
   }
   let input = options.apiAccount
     ? new URL('https://api.anthropic.com/v1/messages')
@@ -2120,10 +2123,8 @@ async function sendAnthropicRequestAttempt(
     !options.apiAccount &&
     !options.laneStart &&
     options.streamOptions?.maxTokens !== 1
-  let roundPlan: RefusalFallbackRoundPlan | undefined
-  if (realSession && (primaryRequest || routedRequest)) {
-    await roundEngine.loadThinking(realSession)
-    const route = roundRoutes.get(realSession)
+  const planRound = (sessionId: string): RefusalFallbackRoundPlan => {
+    const route = roundRoutes.get(sessionId)
     if (route && route.storagePath === options.storagePath) {
       const priorAccount = (native.peek?.() ?? snapshot).accounts.find(
         (row) => row.id === route.routeId,
@@ -2135,7 +2136,7 @@ async function sendAnthropicRequestAttempt(
         forgetPiRefusalAccount(route.accountId)
     }
     const planInput: RefusalFallbackRoundInput = {
-      sessionId: realSession,
+      sessionId,
       requestedModel,
       kind: primaryRequest
         ? 'primary'
@@ -2163,30 +2164,40 @@ async function sendAnthropicRequestAttempt(
             }
           : undefined,
     }
-    roundPlan = primaryRequest
+    return primaryRequest
       ? roundEngine.plan(planInput)
       : roundEngine.planRouted(planInput)
-    bodyText = roundPlan.bodyText
-    wireBodyText = bodyText
-    init.body = bodyText
-    if (roundPlan.kind !== 'source') physicalModel = roundPlan.servingModel
   }
-  if (primaryRequest && realSession && roundPlan) {
-    // A fallback step preserves the requested model's CacheKeep target even
-    // when it ends the round. A source reply may still start a new round.
-    piCacheKeep.preserveTurn(
-      realTurn,
-      roundPlan.kind === 'round'
-        ? undefined
-        : () => roundEngine.hasRound(realSession),
+  let roundPlan: RefusalFallbackRoundPlan | undefined
+  if (realSession && (primaryRequest || routedRequest)) {
+    await roundEngine.loadThinking(realSession)
+    if (!options.apiAccount) {
+      roundPlan = planRound(realSession)
+      bodyText = roundPlan.bodyText
+      wireBodyText = bodyText
+      init.body = bodyText
+      if (roundPlan.kind !== 'source') physicalModel = roundPlan.servingModel
+    }
+  }
+  const preserveTurnForRound = () => {
+    if (primaryRequest && realSession && roundPlan) {
+      // Keep warming the requested model's cached prefix through a fallback
+      // step. A reply on the requested model may still start a new round.
+      piCacheKeep.preserveTurn(
+        realTurn,
+        roundPlan.kind === 'round'
+          ? undefined
+          : () => roundEngine.hasRound(realSession),
+      )
+      if (options.apiAccount) piCacheKeep.finishTurn(realTurn)
+    } else if (
+      roundPlan?.request ||
+      (sideRequest &&
+        (!options.laneStart || (realSession && refusalRounds.has(realSession))))
     )
-    if (options.apiAccount) piCacheKeep.finishTurn(realTurn)
-  } else if (
-    roundPlan?.request ||
-    (sideRequest &&
-      (!options.laneStart || (realSession && refusalRounds.has(realSession))))
-  )
-    piCacheKeep.preserveTurn(realTurn)
+      piCacheKeep.preserveTurn(realTurn)
+  }
+  if (!options.apiAccount) preserveTurnForRound()
   const roundRequest = roundPlan?.request
   const targetPlan = roundPlan?.kind === 'round' || roundPlan?.kind === 'routed'
   const roundBilling =
@@ -2703,17 +2714,19 @@ async function sendAnthropicRequestAttempt(
       const requestHeaders = new Headers(request.headers)
       // A rejected gzip body is resent uncompressed on this same attempt, so
       // that resend stays admitted under an accepted routing hold.
-      const sentBody = wireBodyText
+      let sentBody = wireBodyText
       const lifecycle = attempt && lifecycleFor(attempt)
-      const billing = await billingInput(
-        attempt,
-        apiSubject,
-        sentBody,
-        physicalModel,
-        lifecycle && (() => lifecycle.cacheKeepTemplateSettled),
-        roundBilling,
-        cacheChain,
-      )
+      let billing = options.apiAccount
+        ? undefined
+        : await billingInput(
+            attempt,
+            undefined,
+            sentBody,
+            physicalModel,
+            lifecycle && (() => lifecycle.cacheKeepTemplateSettled),
+            roundBilling,
+            cacheChain,
+          )
       const scope = createProviderErrorResponseScope(
         [secret, ...claudeGatewayHeaderValues(gateway)],
         'event-stream',
@@ -2758,6 +2771,19 @@ async function sendAnthropicRequestAttempt(
       }
       request.signal?.throwIfAborted()
       assertHostAuthorityStable()
+      if (options.apiAccount) {
+        // Planning a route away from OAuth can end its active refusal round.
+        // Do that only after the paid send passes its final eligibility check.
+        if (primaryRequest && realSession) {
+          roundPlan = planRound(realSession)
+          sentBody = bodyText = wireBodyText = roundPlan.bodyText
+          request = { ...request, body: sentBody }
+        }
+        preserveTurnForRound()
+        lineage = beginBillingLineage()
+        // Read cache lifetimes without yielding again before dispatch.
+        billing = billingForBody(undefined, apiSubject, sentBody)
+      }
       if (attempt)
         physicalRound = {
           attempt,
@@ -3520,7 +3546,6 @@ type PiRoutingState = {
   advice?: Promise<RoutingChoice | undefined>
   attemptedOAuth?: Set<string>
   attemptedPaid?: Set<string>
-  replannedPaid?: boolean
   askedInStream?: boolean
   recordHeldFailure?: (
     response: Response,
@@ -3548,7 +3573,6 @@ type PiFallbackOptions = {
 
 async function executeWithFallback(
   options: PiFallbackOptions,
-  replanFrom?: Response,
 ): Promise<Response> {
   const routingState: PiRoutingState = options.routingState ?? {
     relay: createRoutingRelay(),
@@ -3630,12 +3654,7 @@ async function executeWithFallback(
   }
   const routeReady = (id: string) => {
     const account = accountView(id)
-    return (
-      account &&
-      !wasRemoved(account) &&
-      !(replanFrom && wasTried(account)) &&
-      nativeReady(account)
-    )
+    return account && !wasRemoved(account) && nativeReady(account)
   }
   const primaryAvailable = () => routeReady(STICKY_ROUTING_MAIN_ACCOUNT_ID)
   let { quotaManager, getUsableFallbackAccounts } = getPiRoutingServices(
@@ -3985,9 +4004,9 @@ async function executeWithFallback(
     })
   }
 
-  async function tryFallbackPass(
+  async function tryFallbackAccounts(
     routeOptions: { paidProof?: PiPaidQuotaProof; apiOnly?: boolean } = {},
-  ): Promise<Response | typeof paidQuotaProofEnded | null> {
+  ): Promise<Response | null> {
     const { paidProof, apiOnly } = routeOptions
     const usableOAuth = apiOnly
       ? []
@@ -4030,21 +4049,20 @@ async function executeWithFallback(
       let response: Response | undefined
       let accountSent: OAuthAccount | undefined
       if (isOAuthAccount(configured)) {
-        const warm =
-          refusedOAuth.size || replanFrom
-            ? sessionCacheActivity.warmRetryAccount(
-                options.streamOptions?.sessionId,
-                remainingOAuth.filter(
-                  (account) =>
-                    !refusedOAuth.has(account.id) &&
-                    !stickyQuotaBlockerInForce({
-                      quota: fallbackQuota(account),
-                      modelId: options.model.id,
-                    }),
-                ),
-                (account) => account.id,
-              )
-            : undefined
+        const warm = refusedOAuth.size
+          ? sessionCacheActivity.warmRetryAccount(
+              options.streamOptions?.sessionId,
+              remainingOAuth.filter(
+                (account) =>
+                  !refusedOAuth.has(account.id) &&
+                  !stickyQuotaBlockerInForce({
+                    quota: fallbackQuota(account),
+                    modelId: options.model.id,
+                  }),
+              ),
+              (account) => account.id,
+            )
+          : undefined
         const [account] = remainingOAuth.splice(
           warm ? remainingOAuth.indexOf(warm) : 0,
           1,
@@ -4054,9 +4072,6 @@ async function executeWithFallback(
         response = await sendAnthropicRequest({
           ...options,
           oauthAccountId: account.id,
-          expectedAccountIdentity: replanFrom
-            ? accountView(account.id)?.accountIdentity
-            : undefined,
         })
       } else if (paidProof) {
         const account = accountView(configured.id)
@@ -4067,16 +4082,15 @@ async function executeWithFallback(
           attemptedPaid.has(account.id)
         )
           continue
-        // At handoff, look only at the current account snapshot: don't select
-        // routes or poll here. A subscription this request hasn't tried yet
-        // sends the request back through account selection.
+        // End without sending. Pi's next attempt chooses an account and, if
+        // it reaches the paid key, checks main's usage again.
         const hasUntriedSubscription = (current: NativeAccountSnapshot) =>
           hasUntriedSubscriptions(current, paidProof)
         if (
           !paidQuotaProofIsLive(paidProof) ||
           hasUntriedSubscription(snapshot)
         )
-          return paidQuotaProofEnded
+          return createPaidKeyProofRefusal()
         if (options.laneStart) {
           // A paid route can end a lane start only if no OAuth route serves it.
           sawPaidLaneRoute = true
@@ -4090,7 +4104,7 @@ async function executeWithFallback(
             hasUntriedSubscription,
           })
         } catch (error) {
-          if (error === paidQuotaProofEnded) return paidQuotaProofEnded
+          if (error === paidQuotaProofEnded) return createPaidKeyProofRefusal()
           throw error
         }
       }
@@ -4120,55 +4134,6 @@ async function executeWithFallback(
       void inspected.response.body?.cancel().catch(() => {})
     }
     return sawPaidLaneRoute ? skippedPaidLaneStart : null
-  }
-
-  function reenterSubscriptionPlacement(pending: Response) {
-    routingState.replannedPaid = true
-    // Keep the request's attempt history, but ask routing again because
-    // the set of available logins has changed.
-    routingState.advice = undefined
-    return executeWithFallback(options, pending)
-  }
-
-  async function trySubscriptionsAfterProvingPoll(pending: Response) {
-    if (routingState.replannedPaid) return null
-    // The roster can change while the usage poll is on the wire, even if the
-    // poll does not produce a proof that could open the paid route.
-    await refreshRoutingSnapshot()
-    return hasUntriedSubscriptions(snapshot)
-      ? reenterSubscriptionPlacement(pending)
-      : null
-  }
-
-  async function tryFallbackAccounts(
-    routeOptions: {
-      paidProof?: PiPaidQuotaProof
-      apiOnly?: boolean
-      pending?: Response
-    } = {},
-  ) {
-    const result = await tryFallbackPass(routeOptions)
-    if (result !== paidQuotaProofEnded) return result
-    const pending = routeOptions.pending
-    if (!pending || routingState.replannedPaid) return null
-    const subscription = await trySubscriptionsAfterProvingPoll(pending)
-    // An ordered pass can try all the new subscriptions and still have no
-    // reply. Unlike a declined routing ask, that leaves no untried login.
-    if (
-      subscription &&
-      (subscription !== pending ||
-        sharedRouting ||
-        hasUntriedSubscriptions(snapshot))
-    )
-      return subscription
-    const paidProof = (await refreshPrimaryQuotaForFallback(true))?.paidProof
-    const replanned = await tryFallbackPass({ paidProof, apiOnly: true })
-    if (!paidProof || replanned === paidQuotaProofEnded) {
-      const replacement = await trySubscriptionsAfterProvingPoll(pending)
-      if (replacement) return replacement
-    }
-    routingState.replannedPaid = true
-    return replanned === paidQuotaProofEnded ? null : replanned
   }
 
   if (piForkHeadSession(options.streamOptions) && routingSessionId) {
@@ -4285,7 +4250,7 @@ async function executeWithFallback(
   if (sharedRouting) clearPiRemovedLoginsBefore(retryKey, removalTurn)
   const routingOffers = () =>
     routingCandidates(snapshot.accounts).filter(
-      (account) => !wasRemoved(account) && !(replanFrom && wasTried(account)),
+      (account) => !wasRemoved(account),
     )
   if (routingSessionId && !routingState.advice) {
     routingState.advice = (async () => {
@@ -4297,7 +4262,7 @@ async function executeWithFallback(
         : routingCandidates(snapshot.accounts)
       if (
         sharedRouting &&
-        (replanFrom || removedLogins()?.size) &&
+        removedLogins()?.size &&
         !candidates.some((account) => account.accountIdentity)
       ) {
         routingRelay.override(routingSessionId, 'no routing offers remain')
@@ -4308,8 +4273,8 @@ async function executeWithFallback(
         options.model.id,
         candidates,
         {
-          requestId: replanFrom ? randomUUID() : hostRequestId,
-          capacityWait: replanFrom ? { maxInRequestMs: 0 } : 'wait',
+          requestId: hostRequestId,
+          capacityWait: 'wait',
           maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
           waitsForSelection: !routingHasHeldAccount(
             assignment,
@@ -4376,8 +4341,6 @@ async function executeWithFallback(
     : undefined
   if (advice && !advisedAccountId)
     routingRelay.override(routingSessionId ?? '', 'account unavailable')
-  // With shared routing enabled, an unanswered ask cannot authorize a send.
-  if (replanFrom && sharedRouting && !advisedAccountId) return replanFrom
   if (
     routingSessionId &&
     stickyRouter &&
@@ -4423,11 +4386,9 @@ async function executeWithFallback(
       accountIdentities: vaultAccountIdentities(),
       storage,
       inputBytes: initialInputBytes,
-      ...(replanFrom ? { preferWarmRetryAccount: true } : {}),
     })
     if (resolution?.migrated)
       clearPiStickyQuotaRetries(options.storagePath, sessionId)
-    if (!resolution && replanFrom) return replanFrom
     if (!resolution && incompleteQuotaPool) {
       const error = new Error(
         'Sticky-balanced routing is waiting for current OAuth quota snapshots',
@@ -4733,13 +4694,6 @@ async function executeWithFallback(
       if (preflight instanceof Response && preflight.ok) {
         return hostRetryResponse(preflight)
       }
-      if (replanFrom) {
-        const pending = preflight instanceof Response ? preflight : response
-        await endIfCancelled(pending, options.streamOptions?.signal)
-        if (sharedRouting)
-          await recordReplacementFailure(route, servedLogin, pending)
-        return hostRetryResponse(pending)
-      }
 
       let retainedResponse: Response | undefined
       let removalClass =
@@ -4967,17 +4921,19 @@ async function executeWithFallback(
         if (shouldProvePaid) {
           const paidProof = (await refreshPrimaryQuotaForFallback(true))
             ?.paidProof
-          const fallback = paidProof
-            ? await tryFallbackAccounts({ paidProof, apiOnly: true, pending })
-            : await trySubscriptionsAfterProvingPoll(pending)
+          if (!paidProof) return hostRetryResponse(pending)
+          const fallback = await tryFallbackAccounts({
+            paidProof,
+            apiOnly: true,
+          })
           if (fallback) {
-            if (fallback === pending) return hostRetryResponse(pending)
             // A stalled cancellation must not hold back the replacement reply.
             void pending.body?.cancel().catch(() => {})
-            clearPiStickyQuotaRetries(options.storagePath, sessionId)
+            if (!isPaidKeyProofRefusal(fallback))
+              clearPiStickyQuotaRetries(options.storagePath, sessionId)
             return fallback
           }
-          if (paidProof) routes = await buildStickyRoutes(options.model.id)
+          routes = await buildStickyRoutes(options.model.id)
         }
       }
       if (
@@ -5042,7 +4998,6 @@ async function executeWithFallback(
       const fallback = await tryFallbackAccounts()
       if (fallback) return fallback
     }
-    if (replanFrom) return replanFrom
     if (snapshot.mode === 'claustrum')
       return createNativeVaultNoRouteResponse({
         snapshot: await vaultRefusalSnapshot(),
@@ -5102,7 +5057,6 @@ async function executeWithFallback(
         const fallback = await tryFallbackAccounts()
         if (fallback) return fallback
       }
-      if (replanFrom) return replanFrom
       const current = await native.view(
         options.streamOptions?.signal,
         options.model.id,
@@ -5149,7 +5103,6 @@ async function executeWithFallback(
       await sendAnthropicRequest({
         ...options,
         oauthAccountId: STICKY_ROUTING_MAIN_ACCOUNT_ID,
-        expectedAccountIdentity: replanFrom ? mainAccountId : undefined,
       }),
     )
   if (primaryPreflight instanceof Response) {
@@ -5160,26 +5113,19 @@ async function executeWithFallback(
 
   const pending =
     primaryPreflight instanceof Response ? primaryPreflight : primary
-  const shouldProvePaid =
-    !replanFrom && primaryResponseAllowsApiFallback(primaryPreflight)
+  const shouldProvePaid = primaryResponseAllowsApiFallback(primaryPreflight)
   const quotaDecision = shouldProvePaid
     ? await refreshPrimaryQuotaForFallback(true)
     : undefined
-  const fallback =
+  const replacement =
     !fallbackFirst ||
     quotaDecision?.paidProof ||
     quotaDecision?.modelScopeExhausted
       ? await tryFallbackAccounts({
           paidProof: quotaDecision?.paidProof,
-          pending,
         })
       : null
-  const replacement =
-    fallback ??
-    (shouldProvePaid && !quotaDecision?.paidProof
-      ? await trySubscriptionsAfterProvingPoll(pending)
-      : null)
-  if (!replacement || replacement === pending) return pending
+  if (!replacement) return pending
 
   void pending.body?.cancel().catch(() => {})
   return replacement
@@ -5226,6 +5172,7 @@ export function streamCortexKitAnthropic(
   void withCacheKeepRealTurn(turn, async () => {
     const output = createOutput(model)
     let failThread: (() => void) | undefined
+    let paidKeyProofRefused = false
     stream.push({ type: 'start', partial: output })
 
     try {
@@ -5419,8 +5366,9 @@ export function streamCortexKitAnthropic(
         return
       }
       if (!response.ok) {
+        paidKeyProofRefused = isPaidKeyProofRefusal(response)
         throw new Error(
-          `Anthropic request failed: HTTP ${response.status} ${await response.text()}`,
+          `${paidKeyProofRefused ? 'Anthropic request not sent' : 'Anthropic request failed'}: HTTP ${response.status} ${await response.text()}`,
         )
       }
 
@@ -5647,7 +5595,7 @@ export function streamCortexKitAnthropic(
       })
       stream.end()
     } catch (error) {
-      failThread?.()
+      if (!paidKeyProofRefused) failThread?.()
       for (const block of output.content as Block[]) delete block.index
       output.stopReason = options?.signal?.aborted ? 'aborted' : 'error'
       output.errorMessage =

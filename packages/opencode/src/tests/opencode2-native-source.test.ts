@@ -8800,11 +8800,26 @@ describe('OC2 source over actual native services', () => {
           polls++
           return { five_hour: { utilization: 100, resets_at: resetsAt } }
         })
+        const harvest = spyOn(native, 'quotaFromHeaders')
+        const classify = spyOn(native, 'limitFromResponse')
+        const billFailure = spyOn(core, 'reportAnthropicBillingFailure')
+        const billResponse = spyOn(core, 'createAnthropicBillingObserver')
+        const commit = spyOn(native, 'commitRequest')
+        const end = spyOn(native, 'onAttemptEnd')
+        cleanups.push(() => {
+          harvest.mockRestore()
+          classify.mockRestore()
+          billFailure.mockRestore()
+          billResponse.mockRestore()
+          commit.mockRestore()
+          end.mockRestore()
+        })
         const admit = native.admitRequest!.bind(native)
+        let beforeHandoff: string | undefined
         const intercepted = spyOn(native, 'admitRequest').mockImplementation(
           async (input) => {
             await admit(input)
-            if (input.route !== 'api') return
+            if (input.route !== 'api' || beforeHandoff !== undefined) return
             if (change === 'reset passes') setSystemTime(new Date(now + 1000))
             else {
               setSystemTime(new Date(now + 1))
@@ -8812,15 +8827,29 @@ describe('OC2 source over actual native services', () => {
                 quota: quota(now + 1, 50),
               })
             }
+            await runtime.drainQuotaPublications()
+            beforeHandoff = await readFile(fixture.paths.runtime, 'utf8')
           },
         )
         cleanups.push(() => intercepted.mockRestore())
         const host = await retryHost(native)
-        // The host has already fixed its attempt's account; refusing the hook
-        // leaves it with no authenticated request to send.
+        // The installer can only return a Request from its request hook.
+        // Refusing before that handoff leaves no response for it to classify.
         await expect(host.send()).rejects.toThrow(
           'policy changed before dispatch',
         )
+        await host.installation.drain()
+        expect(beforeHandoff).toBeDefined()
+        expect(await readFile(fixture.paths.runtime, 'utf8')).toBe(
+          beforeHandoff!,
+        )
+        expect(harvest).not.toHaveBeenCalled()
+        expect(classify).not.toHaveBeenCalled()
+        expect(billFailure).not.toHaveBeenCalled()
+        expect(billResponse).not.toHaveBeenCalled()
+        expect(commit).not.toHaveBeenCalled()
+        expect(end.mock.calls).toHaveLength(1)
+        expect(end.mock.calls[0]?.[1].status).toBeUndefined()
         expect(polls).toBe(1)
       })
     },

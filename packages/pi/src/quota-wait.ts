@@ -2,6 +2,7 @@ import {
   clampHostRetryMs,
   createQuotaRefusalResponse,
   hostRetryResponse,
+  isPaidKeyProofRefusal,
   quotaRefusalDetails,
   type RoutingChoice,
   resetWaitDelayMs,
@@ -97,6 +98,7 @@ export async function withPiQuotaWait(input: {
   sessionId?: string
 }) {
   const original = await input.run()
+  if (isPaidKeyProofRefusal(original)) return original
   const hold = holds.get(original)
   const refusal = quotaRefusalDetails(original)
   const response = hostRetryResponse(
@@ -149,7 +151,12 @@ export async function withPiQuotaWait(input: {
       next = await input.resume(hold)
       // The reserved send has its own outcome, independent of the hold that
       // preceded it. Let the host handle it as it would any other send.
-      if (hold?.refusedLoginChoice || next.ok || next.status === 401) {
+      if (
+        isPaidKeyProofRefusal(next) ||
+        hold?.refusedLoginChoice ||
+        next.ok ||
+        next.status === 401
+      ) {
         outcome = 'resumed'
         return hostRetryResponse(next, options.now?.() ?? Date.now())
       }

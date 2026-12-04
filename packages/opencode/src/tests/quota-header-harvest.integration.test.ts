@@ -363,30 +363,52 @@ describe('auth.loader', () => {
       'a replacement login for the same account',
       'a replacement login under shared routing',
       'a newly eligible fallback',
+      'a newly eligible fallback under sticky routing',
+      'a replacement login and a newly eligible fallback in fallback-first mode',
       'a discarded quota save',
     ] as const) {
       test(`OC1 paid handoff rechecks ${change}`, async () => {
+        const sticky =
+          change === 'a newly eligible fallback under sticky routing'
+        const fallbackFirst =
+          change ===
+          'a replacement login and a newly eligible fallback in fallback-first mode'
+        const enableFallback =
+          sticky || fallbackFirst || change === 'a newly eligible fallback'
         await useTempAccountFile(
-          harvestStorage([
-            ...(change === 'a newly eligible fallback'
-              ? createFallbackStorage().accounts.map((account) => ({
-                  ...account,
-                  enabled: false,
-                }))
-              : []),
-            apiFallbackForHeaderTests,
-          ]),
+          harvestStorage(
+            [
+              ...(enableFallback
+                ? createFallbackStorage().accounts.map((account) => ({
+                    ...account,
+                    enabled: false,
+                  }))
+                : []),
+              apiFallbackForHeaderTests,
+            ],
+            sticky || fallbackFirst
+              ? {
+                  routing: {
+                    mode: sticky ? 'sticky-balanced' : 'fallback-first',
+                  },
+                  ...(sticky && { quota: { enabled: true } }),
+                }
+              : {},
+          ),
         )
         const lifetime = bodyLifetime()
         const sharedRouting =
           change === 'a replacement login under shared routing'
         const replacement =
-          sharedRouting || change === 'a replacement login for the same account'
-        const advise = mock(() => undefined)
+          sharedRouting ||
+          fallbackFirst ||
+          change === 'a replacement login for the same account'
+        const advise = mock(async () => null)
+        const report = mock(() => {})
         if (sharedRouting) {
           const key = Symbol.for('cortexkit.routing')
           const prior = Object.getOwnPropertyDescriptor(globalThis, key)
-          Reflect.set(globalThis, key, advise)
+          Reflect.set(globalThis, key, () => ({ accountFor: advise, report }))
           lifetime.deferCleanup(() => {
             if (prior) Object.defineProperty(globalThis, key, prior)
             else Reflect.deleteProperty(globalThis, key)
@@ -419,6 +441,36 @@ describe('auth.loader', () => {
         }
         const plugin = await getPlugin()
         const { quotaManager } = getPluginTestHandles(plugin)
+        let provingPolls = 0
+        const refreshMain = quotaManager.refreshMain.bind(quotaManager)
+        const refresh = spyOn(quotaManager, 'refreshMain').mockImplementation(
+          (...args) => {
+            if (args[4]) provingPolls++
+            return refreshMain(...args)
+          },
+        )
+        lifetime.deferCleanup(() => refresh.mockRestore())
+        const bill = spyOn(Core, 'withAnthropicBilling')
+        const harvest = spyOn(Core, 'quotaExhaustionFromHeaders')
+        const thread = spyOn(Core, 'prepareMessageThreadRequest')
+        const keep = spyOn(Core.CacheKeepManager.prototype, 'track')
+        const diagnostics = spyOn(Core, 'buildCacheDiagnosticsRecord')
+        const retain = spyOn(Core.StickyQuotaRetryCounter.prototype, 'retain')
+        const clear = spyOn(Core.StickyQuotaRetryCounter.prototype, 'clear')
+        const observers = [
+          bill,
+          harvest,
+          thread,
+          keep,
+          diagnostics,
+          retain,
+          clear,
+        ]
+        lifetime.deferCleanup(() => {
+          for (const observer of observers) observer.mockRestore()
+        })
+        const observations = () =>
+          [...observers, report].map(({ mock }) => mock.calls.length)
         const entered = lifetime.gate()
         const release = lifetime.gate()
         const sends: Array<string | null> = []
@@ -439,17 +491,28 @@ describe('auth.loader', () => {
                 'authorization',
               )
               if (extractUrl(input) === QUOTA_URL) {
+                if (
+                  sticky &&
+                  authorization === 'Bearer sk-ant-oat01-fallback-access'
+                )
+                  return Response.json({
+                    five_hour: { utilization: 20, resets_at: reset },
+                    seven_day: { utilization: 20, resets_at: nextReset },
+                  })
                 polls.push(authorization)
                 return Response.json({
                   five_hour: {
                     utilization:
-                      polls.length > 1 &&
-                      (change === 'room in the proved window' || replacement)
+                      sticky && sends.length === 0
                         ? 20
-                        : 100,
+                        : polls.length > 1 &&
+                            (change === 'room in the proved window' ||
+                              replacement)
+                          ? 20
+                          : 100,
                     resets_at: polls.length > 1 ? newerReset : reset,
                   },
-                  ...(polls.length > 1 && {
+                  ...((sticky || polls.length > 1) && {
                     seven_day: { utilization: 20, resets_at: nextReset },
                   }),
                 })
@@ -461,7 +524,7 @@ describe('auth.loader', () => {
                 return new Response('subscription')
               if (authorization === 'Bearer sk-ant-oat01-new-epoch')
                 return new Response('replacement main')
-              if (sharedRouting)
+              if (sharedRouting || sticky)
                 return Response.json(
                   {
                     type: 'error',
@@ -470,7 +533,17 @@ describe('auth.loader', () => {
                       message: 'primary refused',
                     },
                   },
-                  { status: 429, headers: { 'retry-after': '5' } },
+                  {
+                    status: 429,
+                    headers: sticky
+                      ? {
+                          'anthropic-ratelimit-unified-5h-status': 'rejected',
+                          'anthropic-ratelimit-unified-5h-reset': String(
+                            wholeSecondReset / 1000,
+                          ),
+                        }
+                      : { 'retry-after': '5' },
+                  },
                 )
               return new Response('primary refused', { status: 429 })
             },
@@ -481,6 +554,7 @@ describe('auth.loader', () => {
           { models: {} },
         )
         const loadThinking = RefusalFallbackRoundEngine.prototype.loadThinking
+        let handedOff = false
         const spy = spyOn(
           RefusalFallbackRoundEngine.prototype,
           'loadThinking',
@@ -488,26 +562,35 @@ describe('auth.loader', () => {
           this: RefusalFallbackRoundEngine,
           sessionId,
         ) {
-          if (polls.length === 1 && change !== 'a discarded quota save') {
+          if (
+            provingPolls === 1 &&
+            !handedOff &&
+            change !== 'a discarded quota save'
+          ) {
+            handedOff = true
             entered.open()
             await release.wait
           }
           return loadThinking.call(this, sessionId)
         })
         lifetime.deferCleanup(() => spy.mockRestore())
-        const pending = loader.fetch(MESSAGES_URL, {
-          method: 'POST',
-          headers: {
-            'x-session-affinity': 'ses_paid_recheck',
-            'x-cortexkit-request-class': 'main',
-          },
-          body: JSON.stringify({
-            model: 'claude-opus-4-8',
-            max_tokens: 64,
-            messages: [{ role: 'user', content: 'new question' }],
-          }),
-        }) as Promise<Response>
+        const send = (): Promise<Response> =>
+          loader.fetch(MESSAGES_URL, {
+            method: 'POST',
+            headers: {
+              'x-session-affinity': 'ses_paid_recheck',
+              'x-cortexkit-request-class': 'main',
+            },
+            body: JSON.stringify({
+              model: 'claude-opus-4-8',
+              max_tokens: 64,
+              messages: [{ role: 'user', content: 'new question' }],
+            }),
+          })
+        const pending = send()
         lifetime.trackDetached(pending)
+        let beforeHandoff: number[] | undefined
+        let asksAtHandoff = 0
         try {
           if (change !== 'a discarded quota save') await entered.wait
           if (replacement) {
@@ -519,7 +602,8 @@ describe('auth.loader', () => {
               },
               { sameAccount: true },
             )
-          } else if (change === 'a newly eligible fallback') {
+          }
+          if (enableFallback) {
             if (!testContext.migratedPool)
               throw new Error('Missing serving pool')
             const runtime = createNativeAccountRuntime({
@@ -528,13 +612,22 @@ describe('auth.loader', () => {
             })
             try {
               await runtime.setEnabled('fallback-1', true)
+              if (sticky) {
+                const fallback = await runtime.authorizeLocal('fallback-1')
+                if (fallback.status !== 'usable')
+                  throw new Error('Missing fallback login')
+                await runtime.fetchQuota('fallback-1', globalThis.fetch)
+                await runtime.drainQuotaPublications()
+              }
             } finally {
               runtime.close()
             }
-          } else if (change !== 'a discarded quota save') {
+          } else if (!replacement && change !== 'a discarded quota save') {
             await quotaManager.refreshMain(poolMainIdentity(), '')
             expect(polls).toHaveLength(2)
           }
+          beforeHandoff = observations()
+          asksAtHandoff = advise.mock.calls.length
         } finally {
           release.open()
         }
@@ -542,41 +635,56 @@ describe('auth.loader', () => {
         const main = 'Bearer sk-ant-oat01-main-access'
         switch (change) {
           case 'room in the proved window':
+          case 'a changed reset':
+          case 'a replacement login for the same account':
+          case 'a replacement login under shared routing':
+          case 'a newly eligible fallback':
+          case 'a newly eligible fallback under sticky routing':
+          case 'a replacement login and a newly eligible fallback in fallback-first mode':
             expect(sends).toEqual([main])
-            expect(polls).toEqual([main, main, main])
+            expect(provingPolls).toBe(1)
+            if (!sticky)
+              expect(polls).toEqual(
+                change === 'room in the proved window' ||
+                  change === 'a changed reset'
+                  ? [main, main]
+                  : [main],
+              )
             expect(response.status).toBe(429)
-            expect(await response.text()).toBe('primary refused')
+            expect(Object.fromEntries(response.headers)).toEqual({
+              'content-type': 'application/json',
+              'retry-after': '1',
+            })
+            expect(await response.json()).toEqual({
+              type: 'error',
+              error: {
+                type: 'rate_limit_error',
+                message:
+                  'Subscription usage changed before the paid API key was used; retrying with a fresh account choice.',
+              },
+            })
+            expect(observations()).toEqual(beforeHandoff!)
+            expect(advise).toHaveBeenCalledTimes(asksAtHandoff)
+            if (enableFallback || replacement || change === 'a changed reset') {
+              const next = await send()
+              expect(next.status).toBe(200)
+              expect(await next.text()).toBe(
+                enableFallback
+                  ? 'subscription'
+                  : replacement
+                    ? 'replacement main'
+                    : 'paid',
+              )
+              if (sharedRouting)
+                expect(advise.mock.calls.length).toBeGreaterThan(asksAtHandoff)
+              if (change === 'a changed reset') expect(provingPolls).toBe(2)
+            }
             break
           case 'room only in the other window':
           case 'an agreeing whole-second reset':
-          case 'a changed reset':
             expect(sends).toEqual([main, 'Bearer header-key'])
-            expect(polls).toEqual(
-              change === 'a changed reset' ? [main, main, main] : [main, main],
-            )
+            expect(polls).toEqual([main, main])
             expect(await response.text()).toBe('paid')
-            break
-          case 'a replacement login for the same account':
-            expect(sends).toEqual([main, 'Bearer sk-ant-oat01-new-epoch'])
-            expect(polls).toEqual([main])
-            expect(response.status).toBe(200)
-            expect(await response.text()).toBe('replacement main')
-            break
-          case 'a replacement login under shared routing':
-            expect(advise).toHaveBeenCalled()
-            expect(sends).toEqual([main])
-            expect(polls).toEqual([main, 'Bearer sk-ant-oat01-new-epoch'])
-            expect(response.status).toBe(429)
-            expect(response.headers.get('retry-after')).toBe('5')
-            expect(await response.json()).toEqual({
-              type: 'error',
-              error: { type: 'rate_limit_error', message: 'primary refused' },
-            })
-            break
-          case 'a newly eligible fallback':
-            expect(sends).toEqual([main, 'Bearer sk-ant-oat01-fallback-access'])
-            expect(polls).toEqual([main])
-            expect(await response.text()).toBe('subscription')
             break
           case 'a discarded quota save':
             expect(discardedSave).toBe(true)

@@ -53,13 +53,13 @@ import {
   claudeGatewayHeaderValues,
   claudeGatewayModelUrl,
   claudeGatewayStatusNotes,
-  confirmedRefusalLogin,
   createDumpResponseObserver,
   createEmptyStorage,
   createNativeAccountRuntime,
   createNativeLocalNoRouteError,
   createNativeUsagePublisher,
   createNativeVaultNoRouteResponse,
+  createPaidKeyProofRefusal,
   createProviderErrorResponseScope,
   createQuotaRefusalResponse,
   createRefusalBillingFacts,
@@ -136,6 +136,7 @@ import {
   isKillswitchEnabled,
   isNativeTransientAccountError,
   isOAuthAccount,
+  isPaidKeyProofRefusal,
   isPermanentRefreshError,
   isPrimePersistentlyEnabled,
   isQuotaBearingHeaderFrame,
@@ -7197,9 +7198,6 @@ const anthropicAuthPlugin = async (
               if (kept) requestHeaders.set('anthropic-beta', kept)
               else requestHeaders.delete('anthropic-beta')
             }
-            const betaInfo = getCacheDiagnosticsBetas(requestHeaders).catch(
-              () => null,
-            )
             assertNativeEnvironment()
             if (!quotaPollProvesGeneralExhaustion(proof.reply)) return undefined
             const apiCredential = await nativeAccounts.authorizeApi(
@@ -7243,6 +7241,9 @@ const anthropicAuthPlugin = async (
               hasUntriedSubscription(snapshot, routing)
             )
               return undefined
+            const betaInfo = getCacheDiagnosticsBetas(requestHeaders).catch(
+              () => null,
+            )
             if (primary?.model && typeof body === 'string') {
               roundAccounts.delete(primary.sessionId)
               body = rounds.plan({
@@ -7356,14 +7357,6 @@ const anthropicAuthPlugin = async (
             return response
           }
 
-          const triedLoginsByTrace = new WeakMap<PerfTrace, Set<string>>()
-          // A local credential ID changes on sign-in, not on token refresh.
-          // An already tried login stays tried even if its token rotates.
-          const oauthLoginKey = (
-            accountIdentity: string,
-            credentialId: string,
-          ) => JSON.stringify([accountIdentity, credentialId])
-
           async function sendWithAccessToken(
             input: string | URL | Request,
             init: RequestInit | undefined,
@@ -7378,7 +7371,6 @@ const anthropicAuthPlugin = async (
             laneStartRequest = false,
             mainQuotaIdentity?: MainQuotaIdentityResolution,
             scopedAttempt?: NativeCustodyReceipt,
-            replacementMainLogin?: string,
           ) {
             assertNotCustodyTombstone(accessToken, 'anthropic')
             // The URL comes from the host's provider configuration, which a
@@ -7506,9 +7498,7 @@ const anthropicAuthPlugin = async (
               modelForIdentity,
             )
             const admissionIntent =
-              oauthAccountId === 'main' && !replacementMainLogin
-                ? 'last-main'
-                : 'serve'
+              oauthAccountId === 'main' ? 'last-main' : 'serve'
             let nativeAuthorization = await authorizeOAuth(
               oauthAccountId,
               init?.signal ?? undefined,
@@ -7530,43 +7520,6 @@ const anthropicAuthPlugin = async (
               )
             }
             scopedAttempt = nativeAuthorization.scopedAttempt
-            const login = nativeAuthorization.accountIdentity
-              ? oauthLoginKey(
-                  nativeAuthorization.accountIdentity,
-                  nativeAuthorization.credentialId,
-                )
-              : undefined
-            if (replacementMainLogin) {
-              if (login !== replacementMainLogin)
-                throw new NativeCredentialChangedError(
-                  'Replacement main login changed after request routing',
-                )
-              const resolution = await resolveMainQuotaAccountIdentity(
-                accessToken,
-                modelForIdentity,
-                nativeAuthorization.accountIdentity,
-                scopedAttempt?.recordVersion,
-              )
-              if (resolution.stale)
-                throw new NativeCredentialChangedError(
-                  'Replacement main identity changed before dispatch',
-                )
-              mainQuotaIdentity = {
-                ...resolution,
-                routingLineage: headerRoutingLineage(
-                  nativeAuthorization.localSubject,
-                  scopedAttempt,
-                ),
-              }
-            }
-            if (trace && login) {
-              let tried = triedLoginsByTrace.get(trace)
-              if (!tried) {
-                tried = new Set()
-                triedLoginsByTrace.set(trace, tried)
-              }
-              tried.add(login)
-            }
             const identityStart = nowMs()
             const identity = nativeWireIdentity(
               nativeAuthorization.accountIdentity,
@@ -9770,7 +9723,6 @@ const anthropicAuthPlugin = async (
             refusalFallbackMode: RefusalFallbackMode
             refusal: ReturnType<typeof createRefusalOwner>
             attemptedPaid: Set<string>
-            paidDecisionRetried?: boolean
             refusedOAuth: Set<string>
             refusedOAuthIdentity: Map<string, string>
             fallbackRefusalHeaders: Map<
@@ -9879,60 +9831,6 @@ const anthropicAuthPlugin = async (
             )
           }
 
-          async function tryReplacementMain(
-            input: string | URL | Request,
-            init: RequestInit | undefined,
-            routing: RequestRouting,
-            laneStartRequest?: boolean,
-          ) {
-            const triedLogins = triedLoginsByTrace.get(routing.trace)
-            if (!triedLogins || routing.shared || hasSharedRouting()) return
-            const snapshot = await nativeAccounts.read(routing.modelId)
-            const storage = snapshot.policyStorage
-            if (getRoutingMode(storage) === 'sticky-balanced') return
-            const main = snapshot.accounts.find(
-              (account) => account.id === 'main',
-            )
-            if (
-              main?.type !== 'oauth' ||
-              !main.accountIdentity ||
-              !nativeAccountCanServe(main)
-            )
-              return
-            const credentialId = confirmedRefusalLogin(main)
-            if (!credentialId) return
-            const login = oauthLoginKey(main.accountIdentity, credentialId)
-            if (triedLogins.has(login)) return
-            if (
-              !quotaSnapshotPassesPolicy(
-                routingAccountQuota(main, storage),
-                storage,
-              )
-            )
-              return
-            try {
-              return await sendWithAccessToken(
-                input,
-                init,
-                routing.hostRequestId,
-                '',
-                routing.refusalFallbackMode,
-                routing.trace,
-                'main',
-                storage,
-                'main',
-                undefined,
-                laneStartRequest,
-                undefined,
-                undefined,
-                login,
-              )
-            } catch (error) {
-              init?.signal?.throwIfAborted()
-              if (!isAdvisedCredentialFailure(error)) throw error
-            }
-          }
-
           async function tryUsableFallbackAccounts(
             input: string | URL | Request,
             init: RequestInit | undefined,
@@ -9957,9 +9855,7 @@ const anthropicAuthPlugin = async (
             let attempted = false
             let paidProof = options?.paidProof
             let checkedPaidQuota = paidProof !== undefined
-            let retryingPaidDecision = false
-
-            let ordered = [...accounts]
+            const ordered = [...accounts]
             for (let index = 0; index < ordered.length; index++) {
               const pending = ordered[index]
               if (pending && refusedOAuth.size && isOAuthAccount(pending)) {
@@ -9988,24 +9884,18 @@ const anthropicAuthPlugin = async (
               if (shared?.skipLocal(account.id)) continue
               if (
                 isOAuthAccount(account) &&
-                ((retryingPaidDecision &&
-                  subscriptionAlreadyTried(account, routing)) ||
-                  fallbackProviderBlocked(account, storage, routing))
+                fallbackProviderBlocked(account, storage, routing)
               )
                 continue
               let response: Response
               if (isApiKeyAccount(account)) {
                 if (shared && !shared.allowPaidFallback()) continue
-                if (routing.paidDecisionRetried && !retryingPaidDecision)
-                  continue
                 if (attemptedPaid.has(account.id)) continue
                 if (!checkedPaidQuota) {
                   checkedPaidQuota = true
                   paidProof = await pollMainForPaidFallback(
-                    retryingPaidDecision ? undefined : options?.mainAccessToken,
-                    retryingPaidDecision
-                      ? undefined
-                      : options?.mainQuotaIdentity,
+                    options?.mainAccessToken,
+                    options?.mainQuotaIdentity,
                     init?.signal ?? undefined,
                   )
                 }
@@ -10018,49 +9908,9 @@ const anthropicAuthPlugin = async (
                   routing,
                   `api_fallback_${index}`,
                 )
-                if (!paidResponse) {
-                  if (retryingPaidDecision) break
-                  // Run current subscription selection before polling again.
-                  // Keep the refusals and paid sends already made by this request.
-                  routing.paidDecisionRetried = retryingPaidDecision = true
-                  paidProof = undefined
-                  checkedPaidQuota = false
-                  // A new main login did not get the original refusal. Try it
-                  // only for local ordered routing. Under shared routing or
-                  // sticky sessions this request returns the refusal instead:
-                  // OpenCode retries the message, and that retry chooses the
-                  // account through the normal routing path.
-                  if (currentResponse && currentResponse === refusal.main) {
-                    const replacement = await tryReplacementMain(
-                      input,
-                      init,
-                      routing,
-                      options?.laneStartRequest,
-                    )
-                    if (replacement) {
-                      const inspected = shouldFallbackResponse(
-                        replacement,
-                        storage,
-                      )
-                        ? { response: replacement, rateLimited: true }
-                        : await inspectStreamingRateLimit(replacement, trace)
-                      if (!inspected.rateLimited) return inspected.response
-                      attempted = true
-                      refusal.keep(inspected.response)
-                    }
-                  }
-                  storage = await loadAccounts(
-                    accountStoragePath,
-                    routing.modelId,
-                  )
-                  ordered = await getRoutableFallbackAccounts(storage, {
-                    includeApiRoutes: true,
-                    modelId: routing.modelId,
-                    routing,
-                  })
-                  index = -1
-                  continue
-                }
+                // End before inspecting or recording a provider response:
+                // OpenCode's retry will place the request again.
+                if (!paidResponse) return createPaidKeyProofRefusal()
                 attemptedPaid.add(account.id)
                 response = paidResponse
               } else if (
@@ -10254,7 +10104,6 @@ const anthropicAuthPlugin = async (
             let paidProof: PaidFallbackProof | undefined
             if (
               hasPotentialPaidRoute &&
-              !routing.paidDecisionRetried &&
               (!shared || shared.allowPaidFallback())
             ) {
               includeApiRoutes =
@@ -10387,6 +10236,7 @@ const anthropicAuthPlugin = async (
                 })
               }
               const wrapResponse = (response: Response) => {
+                if (isPaidKeyProofRefusal(response)) return response
                 const serverFallbackModel =
                   serverFallbackResponses.get(response)
                 const diagnosticsContext =
@@ -11847,6 +11697,8 @@ const anthropicAuthPlugin = async (
                             },
                           )
                           if (apiResponse) {
+                            if (isPaidKeyProofRefusal(apiResponse))
+                              return apiResponse
                             stickyQuotaRetries.clear(sessionId)
                             trace.done('return_sticky_api_fallback', {
                               status: apiResponse.status,
@@ -12702,7 +12554,8 @@ const anthropicAuthPlugin = async (
                 laneStartRequest,
                 requestMainQuotaIdentity,
               )
-              if (!fallbackServed) writeCurrentSidebarState('main', 'main')
+              if (!fallbackServed && !isPaidKeyProofRefusal(response))
+                writeCurrentSidebarState('main', 'main')
 
               trace.done('return_response', { status: response.status })
               return wrapResponse(response)
