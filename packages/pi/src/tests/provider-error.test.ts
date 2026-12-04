@@ -671,16 +671,19 @@ test('Pi returns a local 429 on a dropped proof, then retries in fallback-first 
     async (...args) => {
       const credential = await authorize(...args)
       now = reset
-      await addSubscription(storagePath, 'backup', BACKUP_ACCESS)
+      await addSubscription(storagePath, 'backup', BACKUP_ACCESS, true)
       return credential
     },
   )
   deferCleanup(() => apiAuthorization.mockRestore())
   const requests: string[] = []
   useFetch(async (url, init) => {
-    if (url.includes('/api/oauth/usage')) return exhaustedPaidQuota(reset)
-    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
     const authorization = authorizationOf(init)
+    if (url.includes('/api/oauth/usage'))
+      return authorization === `Bearer ${BACKUP_ACCESS}`
+        ? usageReading(10, 10)
+        : exhaustedPaidQuota(reset)
+    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
     requests.push(authorization)
     if (authorization === `Bearer ${BACKUP_ACCESS}`)
       return eventStream(healthy('backup reply'))
@@ -1033,11 +1036,29 @@ async function addSubscription(
   storagePath: string,
   id: string,
   access: string,
+  withQuota = false,
 ) {
+  const checkedAt = Date.now()
+  const window = {
+    checkedAt,
+    remainingPercent: 90,
+    usedPercent: 10,
+    resetsAt: new Date(checkedAt + 3_600_000).toISOString(),
+  }
   await saveNativePiFixture(
     {
       version: 1,
-      accounts: [{ id, type: 'oauth', access, refresh: `${id}-refresh` }],
+      accounts: [
+        {
+          id,
+          type: 'oauth',
+          access,
+          refresh: `${id}-refresh`,
+          ...(withQuota && {
+            quota: { checkedAt, five_hour: window, seven_day: window },
+          }),
+        },
+      ],
     },
     storagePath,
     { primary: false },
@@ -1072,14 +1093,13 @@ for (const stage of ['roster refresh', 'paid authorization'] as const) {
     let added = false
     const addBackup = async () => {
       added = true
-      await addSubscription(storagePath, 'backup', BACKUP_ACCESS)
+      await addSubscription(storagePath, 'backup', BACKUP_ACCESS, true)
     }
     if (stage === 'roster refresh') {
       const readView = native.view.bind(native)
       const view = spyOn(native, 'view').mockImplementation(async (...args) => {
-        const snapshot = await readView(...args)
         if (refused && !added) await addBackup()
-        return snapshot
+        return readView(...args)
       })
       deferCleanup(() => view.mockRestore())
     } else {
