@@ -921,3 +921,134 @@ describe('CLI relay setup', () => {
     ])
   })
 })
+describe('CLI help', () => {
+  test('every command answers --help/-h and refuses unknown options by name without touching the store', async () => {
+    // main() is not exported and listAccounts cannot be replaced in tests,
+    // so run the real binary in a child with a sandboxed HOME. Any sign-in,
+    // API add, relay setup or list action would write under HOME; help and
+    // refusals must leave it empty.
+    const CLI_ENTRY = join(import.meta.dir, '..', 'cli.ts')
+    async function runCliChild(args: string[]) {
+      const root = await createRoot()
+      // Bun keeps its own install cache under HOME unless told otherwise;
+      // keep that cache and temp files outside the sandboxed HOME so the
+      // empty-HOME check only sees files the CLI itself wrote.
+      const scratch = await mkdtemp(join(tmpdir(), 'cli-help-scratch-'))
+      lifetime.deferCleanup(() => rm(scratch, { recursive: true, force: true }))
+      const env: Record<string, string> = {
+        PATH: process.env.PATH ?? '',
+        HOME: root,
+        TMPDIR: scratch,
+        TMP: scratch,
+        TEMP: scratch,
+        BUN_INSTALL_CACHE_DIR: join(scratch, 'bun-cache'),
+        XDG_CACHE_HOME: join(scratch, 'cache'),
+        XDG_CONFIG_HOME: join(root, '.config'),
+        XDG_DATA_HOME: join(root, '.local', 'share'),
+        XDG_STATE_HOME: join(root, '.local', 'state'),
+        NODE_ENV: 'production',
+      }
+      const child = Bun.spawn([process.execPath, CLI_ENTRY, ...args], {
+        env,
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      const killer = setTimeout(() => child.kill(), 10_000)
+      try {
+        const [exit, out, err] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ])
+        return { exitCode: exit, stdout: out, stderr: err, root }
+      } finally {
+        clearTimeout(killer)
+      }
+    }
+
+    const table: Array<{
+      path: string[]
+      usage: string
+      extra: string[]
+      unknownError: string
+    }> = [
+      {
+        path: [],
+        usage: 'opencode-anthropic-auth setup',
+        extra: ['Commands:', 'setup', 'login', 'api', 'list', 'relay'],
+        unknownError: 'Unknown option: --foo',
+      },
+      {
+        path: ['login'],
+        usage: 'opencode-anthropic-auth login',
+        extra: ['[label]', '--help, -h'],
+        unknownError: 'Unknown login option: --foo',
+      },
+      {
+        path: ['api'],
+        usage: 'opencode-anthropic-auth api',
+        extra: ['add', '--help, -h'],
+        unknownError: 'Unknown api option: --foo',
+      },
+      {
+        path: ['api', 'add'],
+        usage: 'opencode-anthropic-auth api add',
+        extra: ['[label]', '--help, -h'],
+        unknownError: 'Unknown api add option: --foo',
+      },
+      {
+        path: ['list'],
+        usage: 'opencode-anthropic-auth list',
+        extra: ['--help, -h'],
+        unknownError: 'Unknown list option: --foo',
+      },
+      {
+        path: ['relay'],
+        usage: 'opencode-anthropic-auth relay',
+        extra: ['setup', '--help, -h'],
+        unknownError: 'Unknown relay option: --foo',
+      },
+      {
+        path: ['relay', 'setup'],
+        usage: 'opencode-anthropic-auth relay setup',
+        extra: ['--help, -h'],
+        unknownError: 'Unknown relay setup option: --foo',
+      },
+    ]
+
+    for (const entry of table) {
+      for (const flag of ['--help', '-h']) {
+        const result = await runCliChild([...entry.path, flag])
+        expect(result.exitCode).toBe(0)
+        expect(result.stderr).toBe('')
+        expect(result.stdout).toContain('Usage:')
+        expect(result.stdout).toContain(entry.usage)
+        for (const marker of entry.extra)
+          expect(result.stdout).toContain(marker)
+        expect(await rootFiles(result.root)).toEqual({})
+      }
+      const bad = await runCliChild([...entry.path, '--foo'])
+      expect(bad.exitCode).toBe(1)
+      expect(bad.stderr).toContain(entry.unknownError)
+      expect(bad.stderr).toContain('--help')
+      expect(await rootFiles(bad.root)).toEqual({})
+    }
+
+    const unknown = await runCliChild(['bogus'])
+    expect(unknown.exitCode).toBe(1)
+    expect(unknown.stderr).toContain('Unknown command: bogus')
+    expect(unknown.stderr).toContain('--help')
+    expect(await rootFiles(unknown.root)).toEqual({})
+
+    const unknownHelp = await runCliChild(['bogus', '--help'])
+    expect(unknownHelp.exitCode).toBe(1)
+    expect(unknownHelp.stderr).toContain('Unknown command: bogus')
+    expect(await rootFiles(unknownHelp.root)).toEqual({})
+
+    const unknownSub = await runCliChild(['api', 'bogus'])
+    expect(unknownSub.exitCode).toBe(1)
+    expect(unknownSub.stderr).toContain('Unknown api subcommand: bogus')
+    expect(await rootFiles(unknownSub.root)).toEqual({})
+  }, 60_000)
+})
