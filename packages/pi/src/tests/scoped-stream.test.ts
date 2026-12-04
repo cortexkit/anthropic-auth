@@ -5625,7 +5625,7 @@ for (const rejectGzip of [false, true]) {
             onProviderStreamEvent: () => {},
           },
         },
-        { native: f.native, fetch: fetchImpl, publishCacheChain: true },
+        { native: f.native, fetch: fetchImpl },
       )
       await response.text()
     }
@@ -5729,7 +5729,6 @@ for (const scenario of [
   'auxiliary',
   'auxiliary without cache',
   'metered',
-  'off',
 ] as const) {
   test(`Pi billing reports the physical refusal fallback cache chain: ${scenario}`, async () => {
     const metered = scenario === 'metered'
@@ -5856,7 +5855,6 @@ for (const scenario of [
       {
         native: f.native,
         fetch: fetchImpl,
-        publishCacheChain: scenario !== 'off',
       },
     )
     expect(await response.text()).toContain('fallback answer')
@@ -5903,10 +5901,8 @@ for (const scenario of [
         expect(report.cache).not.toHaveProperty('ttl_ms')
     if (metered)
       expect(billing.reports[0]?.cache).toEqual({ warming: { on: false } })
-    for (const report of billing.reports) {
+    for (const report of billing.reports)
       expect(report).not.toHaveProperty('cacheChain')
-      expect(report).not.toHaveProperty('publishCacheChain')
-    }
   })
 }
 
@@ -7808,7 +7804,11 @@ test('Pi keep-warm billing reports the shortest lifetime in a mixed sent body', 
     expect.objectContaining({
       request_kind: 'keep_warm',
       outcome: 'completed',
-      cache: { ttl_ms: 300_000, warming: { on: true } },
+      cache: {
+        ttl_ms: 300_000,
+        warming: { on: true },
+        chain: { continued: false, reason: 'not_chained' },
+      },
     }),
   ])
 })

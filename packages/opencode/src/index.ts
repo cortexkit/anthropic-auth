@@ -1248,7 +1248,6 @@ type PluginRuntimeOverrides = Partial<{
   /** How long /claude waits for a TUI to take its menu; see CLAUDE_MENU_TUI_PICKUP_MS. */
   tuiPickupTimeoutMs: number
   beforeSidebarAccountReload: () => void | Promise<void>
-  publishCacheChain: boolean
 }>
 
 function getConfiguredClaustrumConnectionFile(): string | undefined {
@@ -1860,7 +1859,6 @@ const anthropicAuthPlugin = async (
       requestKind,
       chargeBasis,
       cacheChain,
-      publishCacheChain: runtimeOverrides.publishCacheChain,
       ...(ttlMs > 0 && { cache: { ttlMs } }),
     }
   }
@@ -8086,7 +8084,6 @@ const anthropicAuthPlugin = async (
                   requestKind: billingRequestKind,
                   chargeBasis: 'subscription_included',
                   cacheChain,
-                  publishCacheChain: runtimeOverrides.publishCacheChain,
                 },
                 authorize: async ({ model, signal }) => {
                   await requireCurrentNativeActivation(separateLocalLogin)

@@ -6907,6 +6907,7 @@ describe('OC2 installed quota reroutes', () => {
           status: 429,
           provider_request_id: 'req_scoped_fable_limit',
           outcome: 'failed',
+          cache: { chain: { continued: false, reason: 'first' } },
         },
       ])
     },
@@ -11021,7 +11022,6 @@ test('real OC2 vault source bills recovery sends even when the host ends the ori
     runtime: f.runtime,
     paths: f.paths,
     requestOptions: () => ({}),
-    publishCacheChain: true,
   })
   cleanups.push(() => native.close())
   const billingInputs = spyOn(native, 'billingRequest')

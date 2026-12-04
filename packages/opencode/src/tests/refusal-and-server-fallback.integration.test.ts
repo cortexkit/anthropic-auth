@@ -561,7 +561,6 @@ describe('auth.loader', () => {
     'stateless',
     'auxiliary',
     'auxiliary with cache',
-    'off',
   ] as const)(
     'client refusal retry bills each cache chain: %s',
     async (scenario) => {
@@ -695,10 +694,8 @@ describe('auth.loader', () => {
         ),
       ) as unknown as typeof fetch
 
-      const runtimeOverrides = { publishCacheChain: scenario !== 'off' }
       const plugin = await getPlugin(undefined, undefined, {
         now: () => Date.now(),
-        ...runtimeOverrides,
       })
       if (rosterChanges) {
         const { nativeAccounts } = getPluginTestHandles(plugin)
@@ -807,15 +804,10 @@ describe('auth.loader', () => {
                   [200, undefined],
                   [429, undefined],
                 ]
-            : scenario === 'off'
-              ? [
-                  [200, undefined],
-                  [429, undefined],
-                ]
-              : [
-                  [200, first],
-                  [429, first],
-                ],
+            : [
+                [200, first],
+                [429, first],
+              ],
       )
       const [refused, failed] = reports.slice(-2)
       const billingId = (
@@ -853,10 +845,7 @@ describe('auth.loader', () => {
         expect(secondId).not.toBe(firstId)
         expect(billingId).toBe(firstId)
       }
-      for (const row of reports) {
-        expect(row).not.toHaveProperty('cacheChain')
-        expect(row).not.toHaveProperty('publishCacheChain')
-      }
+      for (const row of reports) expect(row).not.toHaveProperty('cacheChain')
     },
   )
 

@@ -1479,7 +1479,6 @@ async function sendAnthropicRequestAttempt(
     fetch?: typeof fetch
     cacheKeep?: CacheKeepManager
     native?: PiNativeRuntime
-    publishCacheChain?: boolean
   } = {},
 ): Promise<Response> {
   // Relay callbacks may run outside the request's async context. Keep the
@@ -1786,7 +1785,6 @@ async function sendAnthropicRequestAttempt(
       requestKind: options.requestOrigin === 'direct' ? 'generate' : 'primary',
       chargeBasis: options.apiAccount ? 'metered_api' : 'subscription_included',
       cacheChain,
-      publishCacheChain: deps.publishCacheChain,
       ...(serverSideFallbackSent && {
         serverFallbackBilling: {
           hostRequestId: options.hostRequestId,

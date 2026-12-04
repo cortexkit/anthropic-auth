@@ -403,7 +403,6 @@ test('refused continuation sends full source shape as a target create', async ()
     fullBodyText: JSON.stringify(full),
   })
   options.billing.cacheChain = { continued: true }
-  options.billing.publishCacheChain = true
   await dispatchRefusalFallback(origin(), options).text()
   expect(sends).toHaveLength(1)
   const { system, ...rest } = JSON.parse(at(sends).bodyText)
@@ -454,7 +453,6 @@ test.each([
       ...options.billing,
       chargeBasis,
       cacheChain,
-      publishCacheChain: true,
       cacheWarmingAfter: () => Promise.resolve(),
       cacheWarming: () => ({ on: true }),
     }

@@ -4,7 +4,7 @@ import {
   type ReportRoutingInput,
   reportRouting,
 } from '@cortexkit/common-auth/routing-accessor'
-import { CACHE_CHAIN_PUBLISHED, type CacheChain } from './cache-chain.ts'
+import type { CacheChain } from './cache-chain.ts'
 import { logger } from './logger.ts'
 import type { createRefusalBillingFacts } from './refusal-fallback-billing.ts'
 import { createServerFallbackBilling } from './server-fallback.ts'
@@ -34,8 +34,6 @@ export type AnthropicBillingRequest = Omit<
   cache?: Omit<BillingCache, 'chain'> & { chain?: never }
   /** The chain of this physical request, set only for a prepared conversation. */
   cacheChain?: CacheChain
-  /** Override the publication default for this publisher's requests. */
-  publishCacheChain?: boolean
   /**
    * Read once a completed response finishes, after the host has let CacheKeep
    * track or refuse it, so the report carries the keep-warm state that request
@@ -168,7 +166,6 @@ function detachReport(
 
 function identity({
   cacheChain: _chain,
-  publishCacheChain: _publishChain,
   cacheWarming: _,
   cacheWarmingAfter: _after,
   refusalBilling: _refusal,
@@ -186,13 +183,9 @@ function identity({
 
 function publishedCache(
   cache: AnthropicBillingRequest['cache'],
-  {
-    cacheChain,
-    chargeBasis,
-    publishCacheChain = CACHE_CHAIN_PUBLISHED,
-  }: AnthropicBillingRequest,
+  { cacheChain, chargeBasis }: AnthropicBillingRequest,
 ): BillingReport['cache'] {
-  if (!publishCacheChain || chargeBasis === 'metered_api') return cache
+  if (chargeBasis === 'metered_api') return cache
   if (cacheChain) return { ...cache, chain: cacheChain }
   if (cache)
     return { ...cache, chain: { continued: false, reason: 'not_chained' } }

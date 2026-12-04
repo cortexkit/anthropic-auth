@@ -508,7 +508,6 @@ export interface NativeSourceOptions {
     sessionID: string
     route: string
   }) => AnthropicBillingWarming | undefined
-  readonly publishCacheChain?: boolean
   readonly fetch?: typeof fetch
   readonly routingWaitClock?: RoutingWaitClock
   /** Resolve a host model alias to the upstream ID before request-local policy. */
@@ -2131,7 +2130,6 @@ export function createNativeAnthropicSource(
         requestKind: input.agent === 'cachekeep' ? 'keep_warm' : input.kind,
         chargeBasis:
           input.route === 'api' ? 'metered_api' : 'subscription_included',
-        publishCacheChain: options.publishCacheChain,
         ...(input.agent !== 'cachekeep' &&
           options.billingWarming && {
             cacheWarming: () =>

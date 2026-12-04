@@ -347,7 +347,10 @@ test.each(['EOF', 'read error', 'cancel'] as const)(
         expect.objectContaining({
           outcome: 'cut',
           usage: { input: 12, output: 7 },
-          cache: { ttl_ms: 300_000 },
+          cache: {
+            ttl_ms: 300_000,
+            chain: { continued: false, reason: 'not_chained' },
+          },
         }),
       ],
       warmingReads: 0,
@@ -460,7 +463,6 @@ test('all conversation chain values reach the routing accessor unchanged', async
       {
         ...request,
         attemptId: `chain-${index}`,
-        publishCacheChain: true,
         cacheChain,
         cache,
         onReport: published.resolve,
@@ -470,7 +472,6 @@ test('all conversation chain values reach the routing accessor unchanged', async
     const local = await published.promise
     expect(local.cache).toEqual({ ...cache, chain: cacheChain })
     expect(local).not.toHaveProperty('cacheChain')
-    expect(local).not.toHaveProperty('publishCacheChain')
   }
   expect(reports.map(({ attempt_id, cache }) => [attempt_id, cache])).toEqual(
     chains.map((chain, index) => [
@@ -492,11 +493,7 @@ test.each(['transport', 'HTTP', 'SSE'] as const)(
     }
     const cacheChain: CacheChain = { continued: true }
     const results: AnthropicBillingReport[] = []
-    for (const fields of [
-      {},
-      { cacheChain },
-      { cacheChain, publishCacheChain: true },
-    ]) {
+    for (const fields of [{}, { cacheChain }]) {
       const published = Promise.withResolvers<AnthropicBillingReport>()
       const billing = { ...baseline, ...fields, onReport: published.resolve }
       if (kind === 'transport') reportAnthropicBillingFailure(billing)
@@ -509,84 +506,76 @@ test.each(['transport', 'HTTP', 'SSE'] as const)(
         ).text()
       results.push(await published.promise)
     }
-    const [parent, off, on] = reports
+    const [parent, on] = reports
     expect(parent?.outcome).toBe('failed')
     expect(parent).not.toHaveProperty('cache')
-    expect(JSON.stringify(off)).toBe(JSON.stringify(parent))
     expect(on).toEqual({ ...parent, cache: { chain: cacheChain } })
-    const [parentResult, offResult, onResult] = results
+    const [parentResult, onResult] = results
     if (!parentResult) throw new Error('Missing baseline billing report')
-    expect(offResult).toEqual(parentResult)
     expect(onResult).toEqual({ ...parentResult, cache: { chain: cacheChain } })
   },
 )
 
-test.each([false, true])(
-  'deferred warming keeps its chain switch (%s) while another publisher reports',
-  async (publishCacheChain) => {
-    const reports = capture()
-    const warming = Promise.withResolvers<void>()
-    const lateReport = Promise.withResolvers<AnthropicBillingReport>()
-    const events = [
-      start,
-      {
-        type: 'message_delta',
-        delta: { stop_reason: 'end_turn' },
-        usage: { output_tokens: 4 },
-      },
-      { type: 'message_stop' },
-    ]
-    const billing: AnthropicBillingRequest = {
-      ...request,
-      requestKind: 'title',
-      attemptId: 'same-attempt',
-      cacheWarming: () => ({ on: true }),
-    }
+test('deferred warming keeps its chain while another publisher reports', async () => {
+  const reports = capture()
+  const warming = Promise.withResolvers<void>()
+  const lateReport = Promise.withResolvers<AnthropicBillingReport>()
+  const events = [
+    start,
+    {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn' },
+      usage: { output_tokens: 4 },
+    },
+    { type: 'message_stop' },
+  ]
+  const billing: AnthropicBillingRequest = {
+    ...request,
+    requestKind: 'title',
+    attemptId: 'same-attempt',
+    cacheWarming: () => ({ on: true }),
+  }
+  await observeAnthropicBillingResponse(
+    {
+      ...billing,
+      cacheWarmingAfter: () => warming.promise,
+      onReport: lateReport.resolve,
+    },
+    response(events),
+  ).text()
+
+  async function publish(fields: Partial<AnthropicBillingRequest>) {
+    const published = Promise.withResolvers<AnthropicBillingReport>()
     await observeAnthropicBillingResponse(
-      {
-        ...billing,
-        publishCacheChain,
-        cacheWarmingAfter: () => warming.promise,
-        onReport: lateReport.resolve,
-      },
+      { ...billing, ...fields, onReport: published.resolve },
       response(events),
     ).text()
+    return await published.promise
+  }
 
-    async function publish(fields: Partial<AnthropicBillingRequest>) {
-      const published = Promise.withResolvers<AnthropicBillingReport>()
-      await observeAnthropicBillingResponse(
-        { ...billing, ...fields, onReport: published.resolve },
-        response(events),
-      ).text()
-      return await published.promise
-    }
+  await publish({})
+  await publish({})
+  expect(reports).toHaveLength(2)
+  warming.resolve()
+  await lateReport.promise
 
-    await publish({})
-    await publish({ publishCacheChain: !publishCacheChain })
-    expect(reports).toHaveLength(2)
-    warming.resolve()
-    await lateReport.promise
+  const [first, second, deferred] = reports
+  const cache = { warming: { on: true } }
+  const chain = { continued: false, reason: 'not_chained' }
+  // Every conversation report carries its chain alongside warming.
+  for (const report of [first, second, deferred])
+    expect(report?.cache).toEqual({ ...cache, chain })
+  expect(JSON.stringify(second)).toBe(JSON.stringify(first))
+  expect(JSON.stringify(deferred)).toBe(JSON.stringify(first))
 
-    const [parent, immediate, deferred] = reports
-    const cache = { warming: { on: true } }
-    const chain = { continued: false, reason: 'not_chained' }
-    expect(parent?.cache).toEqual(cache)
-    const [off, on] = publishCacheChain
-      ? [immediate, deferred]
-      : [deferred, immediate]
-    expect(JSON.stringify(off)).toBe(JSON.stringify(parent))
-    expect(on).toEqual({ ...parent, cache: { ...cache, chain } })
-
-    await publish({ publishCacheChain: true, cacheWarming: undefined })
-    expect(reports[3]).not.toHaveProperty('cache')
-    await publish({
-      publishCacheChain: true,
-      chargeBasis: 'metered_api',
-      cacheChain: { continued: true },
-    })
-    expect(reports[4]?.cache).toEqual(cache)
-  },
-)
+  await publish({ cacheWarming: undefined })
+  expect(reports[3]).not.toHaveProperty('cache')
+  await publish({
+    chargeBasis: 'metered_api',
+    cacheChain: { continued: true },
+  })
+  expect(reports[4]?.cache).toEqual(cache)
+})
 
 test('no accessor leaves the response untouched and sends nothing', async () => {
   delete globals[key]
@@ -779,9 +768,19 @@ test.each(['count-cap', 'deadline-missed'] as const)(
     expect(reports.map((report) => [report.outcome, report.cache])).toEqual([
       [
         'completed',
-        { ttl_ms: 300_000, warming: { on: false, stop_reason: stopReason } },
+        {
+          ttl_ms: 300_000,
+          warming: { on: false, stop_reason: stopReason },
+          chain: { continued: false, reason: 'not_chained' },
+        },
       ],
-      ['cut', { ttl_ms: 300_000 }],
+      [
+        'cut',
+        {
+          ttl_ms: 300_000,
+          chain: { continued: false, reason: 'not_chained' },
+        },
+      ],
       ['failed', undefined],
     ])
   },

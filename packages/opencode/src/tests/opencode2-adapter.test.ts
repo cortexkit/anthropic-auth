@@ -1322,7 +1322,6 @@ test.each(['continue', 'recovery create', 'recovery stateless'] as const)(
         requestKind: input.kind,
         model: input.modelID,
         chargeBasis: 'subscription_included',
-        publishCacheChain: true,
       }),
     })
     const native = createNativeAnthropicAdapter({
@@ -1626,7 +1625,6 @@ test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
         requestKind: input.kind,
         model: input.modelID,
         chargeBasis: 'subscription_included',
-        publishCacheChain: true,
         cacheWarming: () => (scenario === 'answer' ? { on: true } : undefined),
       }),
     })
@@ -2133,10 +2131,10 @@ function sseResponse(text: string, onCancel?: (reason: unknown) => void) {
   })
 }
 
-test.each(['completed', 'cut', 'failed', 'transport', 'off'] as const)(
+test.each(['completed', 'cut', 'failed', 'transport'] as const)(
   'bills the physical OpenCode 2 attempt, including cache chain: %s',
   async (outcome) => {
-    const completed = outcome === 'completed' || outcome === 'off'
+    const completed = outcome === 'completed'
     const reports: Record<string, unknown>[] = []
     const sessionID = `ses_physical_billing_${outcome}`
     globals[routingKey] = (sessionId: string) => ({
@@ -2153,7 +2151,6 @@ test.each(['completed', 'cut', 'failed', 'transport', 'off'] as const)(
         model: input.modelID,
         requestKind: input.kind,
         chargeBasis: 'subscription_included',
-        publishCacheChain: outcome !== 'off',
       }),
     })
     const native = createNativeAnthropicAdapter({ source })
@@ -2216,14 +2213,9 @@ test.each(['completed', 'cut', 'failed', 'transport', 'off'] as const)(
           : outcome === 'transport'
             ? 'failed'
             : outcome,
-        ...(outcome !== 'off' && {
-          cache: { chain: { continued: false, reason: 'first' } },
-        }),
+        cache: { chain: { continued: false, reason: 'first' } },
       })
-      if (outcome === 'off')
-        expect(reports[0]?.cache).not.toHaveProperty('chain')
       expect(reports[0]).not.toHaveProperty('cacheChain')
-      expect(reports[0]).not.toHaveProperty('publishCacheChain')
       if (outcome === 'failed' || outcome === 'transport')
         expect(reports[0]?.cache).toEqual({
           chain: { continued: false, reason: 'first' },
@@ -2260,7 +2252,6 @@ test('a same-login OpenCode 2 retry that prepares again still reports the failed
       model: input.modelID,
       requestKind: input.kind,
       chargeBasis: 'subscription_included',
-      publishCacheChain: true,
     }),
   })
   const native = createNativeAnthropicAdapter({ source })
