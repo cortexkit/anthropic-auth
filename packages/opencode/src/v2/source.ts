@@ -912,9 +912,10 @@ export function createNativeAnthropicSource(
         }
       : current
   }
-  // Keep the paid probe's positive reading through reselect and authorization
-  // even when its detached save failed. It only augments the same login's
-  // fresh quota; no other slot or replacement login inherits it.
+  // When the usage check made before opening a paid key shows that main still
+  // has room, keep that reading through reselection and authorization, even if
+  // its background save failed. It only adds to the same login's fresh quota;
+  // no other slot or replacement login inherits it.
   let mainDisproof: PaidReading | undefined
   const recordMainDisproof = (
     lineage: string,

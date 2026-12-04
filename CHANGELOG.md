@@ -46,7 +46,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - OpenCode 2: a newer response showing any room in the proved window drops the paid-key proof, even when the shown usage rounds to 100%. On OpenCode 1 and Pi, a newer response showing between 99.5% and 100% used still counts as agreeing.
 - Pi sticky routing switches subscriptions without waiting for the refused response to close.
 - OpenCode 2: a newer reading of one limit window no longer erases the room this request's own usage check saw in the other window. A new sign-in to the same Claude account counts as a new login, so it can serve after the old login refused.
-- OpenCode 1 in main-first or fallback-first local routing can use a newly signed-in main login when a request no longer qualifies for the paid key, without retrying the login that already refused it.
+- OpenCode 1 with the `main-first` or `fallback-first` routing mode (not `sticky-balanced`, and not under Thalamus) can use a newly signed-in main login when a request no longer qualifies for the paid key, without retrying the login that already refused it.
 - Pi: when the vault's main account changes while a request is being placed, routing's answer is matched against the refreshed account list. The session is pinned only to the login routing chose, even if that login moved to another slot, and a failure counts against the login that actually answered.
 - Pi skips an account whose limit for the requested model is used up, even when that account reported no general limits.
 - Pi: `/claude` → Extras → Fire lane start warms the session's cache again. It showed "Action failed." whenever a Claude model from this plugin was selected.
