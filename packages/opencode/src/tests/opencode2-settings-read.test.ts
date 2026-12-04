@@ -329,7 +329,19 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
   const registrations = new Map<string, 'oauth'>()
   let transform: Parameters<Plugin.Context['model']['transform']>[0] | undefined
   let publish: ((event: unknown) => void) | undefined
-  let reloaded = Promise.withResolvers<void>()
+  let reloads = 0
+  let onReload: (() => void) | undefined
+  const expectReload = () => {
+    const before = reloads
+    const reloaded = Promise.withResolvers<void>()
+    onReload = reloaded.resolve
+    return async () => {
+      await Promise.race([reloaded.promise, Bun.sleep(2_000)])
+      // Let a second reload from the same action land before the count check.
+      await Bun.sleep(20)
+      expect(reloads).toBe(before + 1)
+    }
+  }
   const registration = { dispose: async () => {} }
   const host = {
     model: {
@@ -337,7 +349,10 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
         transform = apply
         return registration
       },
-      reload: async () => reloaded.resolve(),
+      reload: async () => {
+        reloads++
+        onReload?.()
+      },
     },
     integration: {
       transform: async (
@@ -387,46 +402,65 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
     },
   ]
   const zeroPrice = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
-  const price = () => {
+  const prices = () => {
     // OpenCode runs each projection against the original catalogue, not the
     // result of the previous projection.
-    const model = {
-      id: 'claude-haiku-5-5',
-      modelID: 'claude-haiku-5-5',
+    const row = (providerID: string, modelID: string) => ({
+      providerID,
+      id: modelID,
+      modelID,
       variants: [],
       cost: structuredClone(listPrice),
-    }
+    })
+    const known = row('anthropic', 'claude-haiku-5-5')
+    const unknown = row('anthropic', 'claude-unlisted')
+    const other = row('other', known.modelID)
+    const models = [known, unknown, other]
     transform!({
-      list: () => [model],
+      list: (provider?: string) =>
+        models.filter(
+          (model) => provider === undefined || provider === model.providerID,
+        ),
       update: (
-        _provider: string,
-        _id: string,
-        update: (value: typeof model) => void,
-      ) => update(model),
+        provider: string,
+        id: string,
+        update: (value: typeof known) => void,
+      ) => {
+        const model = models.find(
+          (row) => row.providerID === provider && row.id === id,
+        )
+        if (model) update(model)
+      },
     } as never)
-    return model.cost
+    return { known: known.cost, unknown: unknown.cost, other: other.cost }
   }
+  const price = () => prices().known
   const connection = (id: string, method: 'oauth' | 'key' | undefined) =>
     ({ type: 'credential', id, label: id, method }) as Connection
   const select = async (next: Connection, event?: unknown) => {
     active = Promise.resolve(next)
-    reloaded = Promise.withResolvers<void>()
+    const checkReload = expectReload()
     publish!(
       event ?? {
         type: 'credential.switched',
         data: { integrationID: 'anthropic' },
       },
     )
-    await reloaded.promise
+    await checkReload()
   }
   expect(price()).toEqual(listPrice)
   expect(registrations.get(CLAUDE_POOL_LOGIN_METHOD_ID)).toBe('oauth')
   expect(registrations.get(CLAUDE_VAULT_ACTIVATION_METHOD_ID)).toBe('oauth')
+  const checkInitialReload = expectReload()
   initial.resolve(
     connection('pool', registrations.get(CLAUDE_POOL_LOGIN_METHOD_ID)),
   )
-  await Bun.sleep(0)
-  expect(price()).toEqual(zeroPrice)
+  await checkInitialReload()
+  expect(prices()).toEqual({
+    known: zeroPrice,
+    unknown: zeroPrice,
+    other: listPrice,
+  })
 
   const failedRead = Promise.withResolvers<Connection>()
   active = failedRead.promise
@@ -447,6 +481,9 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
     connection('vault', registrations.get(CLAUDE_VAULT_ACTIVATION_METHOD_ID)),
   )
   expect(price()).toEqual(zeroPrice)
+  await select(connection('method-unknown', undefined))
+  expect(price()).toEqual(listPrice)
+  await select(connection('vault', 'oauth'))
   await select({ type: 'env', name: 'ANTHROPIC_API_KEY' } as Connection, {
     type: 'credential.updated',
     data: {},
@@ -454,10 +491,10 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
   expect(price()).toEqual(listPrice)
 
   await select(connection('pool', 'oauth'))
-  reloaded = Promise.withResolvers<void>()
+  const checkSettingsReload = expectReload()
   await put(f.target, { cost_zeroing_enabled: false })
   await f.changed()
-  await reloaded.promise
+  await checkSettingsReload()
   expect(price()).toEqual(listPrice)
 })
 

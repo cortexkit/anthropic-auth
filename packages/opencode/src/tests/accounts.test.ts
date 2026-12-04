@@ -41,6 +41,7 @@ import {
   quotaSnapshotPassesPolicy,
   shouldFallbackStatus,
 } from '@cortexkit/anthropic-auth-core'
+import { nativeAccountSettings } from '../../../core/src/native-account-view.ts'
 import { readLegacyJson } from '../../../core/src/tests/legacy-account-fixture.ts'
 
 const providerUuid = (value: string) => value as ProviderAccountUuid
@@ -230,6 +231,14 @@ describe('isCostZeroingEnabled', () => {
 
   test('stays enabled when explicitly enabled', () => {
     expect(isCostZeroingEnabled({ costZeroing: { enabled: true } })).toBe(true)
+  })
+
+  test.each([0, '', null])('ignores non-boolean legacy value %j', (enabled) => {
+    const settings = nativeAccountSettings({ costZeroing: { enabled } })
+    expect(settings.costZeroing).toEqual({ enabled })
+    expect(
+      isCostZeroingEnabled(settings as Pick<AccountStorage, 'costZeroing'>),
+    ).toBe(true)
   })
 
   test('is disabled only when explicitly set to false', () => {
