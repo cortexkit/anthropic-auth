@@ -40,6 +40,7 @@ const target = fixtureFallback
 const sentinel = 'secret-fixture-credit-nJ8K4-r1'
 const relayToken = 'synthetic-refusal-relay-fixture'
 const beta = 'server-side-fallback-2026-07-01'
+const oc2ModelCost = { input: 4, output: 20, cache: { read: 1, write: 5 } }
 const text = (value: string) => ({ type: 'text', text: value })
 const block = (value: string) => ({ block: text(value) })
 const finishRefusal = { oc1: 'content-filter', oc2: 'refusal', pi: 'error' }
@@ -281,7 +282,7 @@ for (const host of Object.keys(launch) as Host[]) {
         ) => Promise<void>,
         options: Pick<
           HostFixture,
-          'mode' | 'model' | 'hybridCache' | 'overlap' | 'dump'
+          'mode' | 'model' | 'oc2ModelCost' | 'hybridCache' | 'overlap' | 'dump'
         > & { viaRelay?: boolean; captureBilling?: boolean } = {},
       ) {
         test(name, async () => {
@@ -1225,7 +1226,8 @@ for (const host of Object.keys(launch) as Host[]) {
 
       scenario(
         'server mode round-trips the boundary and does not replay usage markers',
-        async (session, mock) => {
+        async (session, mock, directory) => {
+          const requestId = 'req_bill_server_boundary'
           mock.server.script([
             {
               type: 'server_fallback',
@@ -1234,6 +1236,12 @@ for (const host of Object.keys(launch) as Host[]) {
               partialText: 'Server source prefix.',
               thinkingText: 'Server target thinking.',
               text: 'Server target suffix.',
+              ...(host === 'oc2' && {
+                headers: { 'request-id': requestId },
+                // Bill the cache tokens on the source iteration without
+                // increasing the fallback iteration's context size.
+                includeSourceCacheInIterations: true,
+              }),
               usage: {
                 input_tokens: 67,
                 output_tokens: 19,
@@ -1259,12 +1267,27 @@ for (const host of Object.keys(launch) as Host[]) {
             expect(headers['anthropic-beta']?.split(',')).toContain(beta)
           }
           const stored = assistantSteps(host, joined.stored).at(-1)
-          expect(stored?.usage).toEqual([
-            host === 'oc2' ? 134 : 67,
-            19,
-            777,
-            53,
-          ])
+          if (host === 'oc2') {
+            const entries = await waitForBilling(
+              join(directory, 'routing.jsonl'),
+              requestId,
+            )
+            expect(billingRow(entries, requestId)?.report?.usage).toEqual({
+              input: 134,
+              output: 19,
+              cache_read: 777,
+              cache_write: 53,
+            })
+            // OpenCode 2 stores the final iteration's 67-token context,
+            // scaling the cache split, but computes cost from billed usage.
+            expect(stored?.usage).toEqual([9, 19, 54, 4])
+            expect(joined.sessionCost).toBeCloseTo(
+              (134 * 4 + 19 * 20 + 777 * 1 + 53 * 5) / 1_000_000,
+              12,
+            )
+          } else {
+            expect(stored?.usage).toEqual([67, 19, 777, 53])
+          }
           if (host !== 'pi') {
             const marker = stored?.parts.find(({ signature }) =>
               signature?.startsWith('cortexkit-server-fallback-usage-v1:'),
@@ -1283,6 +1306,10 @@ for (const host of Object.keys(launch) as Host[]) {
                   model: source,
                   input_tokens: 67,
                   output_tokens: 0,
+                  ...(host === 'oc2' && {
+                    cache_read_input_tokens: 777,
+                    cache_creation_input_tokens: 53,
+                  }),
                 },
                 {
                   type: 'fallback_message',
@@ -1322,7 +1349,11 @@ for (const host of Object.keys(launch) as Host[]) {
             sentinel,
           )
         },
-        { mode: 'server' },
+        {
+          mode: 'server',
+          captureBilling: host === 'oc2',
+          oc2ModelCost: host === 'oc2' ? oc2ModelCost : undefined,
+        },
       )
 
       scenario(

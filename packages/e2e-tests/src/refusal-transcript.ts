@@ -1,3 +1,4 @@
+import type { Oc2Row } from './refusal-host-sessions'
 import type { Host } from './refusal-hosts'
 
 type Part = {
@@ -28,9 +29,7 @@ type OcMessage = {
   parts?: Part[]
   info: { role?: string; tokens: Tokens; finish?: string }
 }
-type Oc2Row = { type: string; data: string }
 type Oc2Message = {
-  content: Part[]
   tokens: Tokens
   finish?: string
   rawFinish?: string
@@ -110,12 +109,12 @@ export function assistantSteps(host: Host, stored: unknown[]) {
           : [],
       )
     case 'oc2':
-      return (stored as Oc2Row[]).flatMap(({ type, data }) => {
+      return (stored as Oc2Row[]).flatMap(({ type, data, parts }) => {
         if (type !== 'assistant') return []
         const message: Oc2Message = JSON.parse(data)
         return [
           {
-            parts: hostParts(message.content),
+            parts: hostParts(JSON.parse(parts)),
             usage: tokens(message.tokens),
             finish: message.rawFinish ?? message.finish,
           },

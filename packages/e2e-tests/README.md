@@ -18,7 +18,7 @@ These tests require the `opencode` CLI on `PATH`.
 
 ## Refusal replies and rounds on real hosts
 
-The joined-reply tests install and verify OpenCode 1.19.6, OpenCode 2.3.2 and
+The joined-reply tests install and verify OpenCode 1.19.6, OpenCode 2.4.5 and
 Pi 1.6.0. Run them on Linux x64 or arm64 with Bun 1.3.14, Node 24, npm registry
 access, Python 3 and a kernel with Landlock TCP restrictions (ABI 4 or newer):
 

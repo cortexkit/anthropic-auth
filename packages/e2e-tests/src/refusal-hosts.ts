@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import { chmod, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -13,9 +15,24 @@ import { newerPrimaryControl } from './refusal-newer-primary'
 export const repo = resolve(import.meta.dir, '../../..')
 export const hosts = {
   oc1: { pkg: 'opencode-ai', version: '1.19.6', bin: 'opencode' },
-  oc2: { pkg: '@opencode/cli', version: '2.3.2', bin: 'opencode' },
+  oc2: { pkg: '@opencode/cli', version: '2.4.5', bin: 'opencode' },
   pi: { pkg: '@earendil-works/pi-coding-agent', version: '1.6.0', bin: 'pi' },
 } as const
+const oc2PlatformPackages = {
+  x64: {
+    pkg: '@opencode/cli-linux-x64',
+    integrity:
+      'sha512-Y5N2G9CK3OyyNA32y4kI/zuQytLAeOJAWBJB/GGJVtSz7cZ1w2HM+mRd1GKuU51+8tQUrhLEmq96uaCfJF0mMQ==',
+    sha256: '2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181',
+  },
+  arm64: {
+    pkg: '@opencode/cli-linux-arm64',
+    integrity:
+      'sha512-FmY8zIyPf9D2S6XepCmZPWxkIm6f7KR4Jgj8D5J2XKX4JH1A+pbxgzFDyXLM+haJOJWIukOg7XqIRXog0+hqiA==',
+    sha256: '13b0607f3bf1f062866a84e657d8654e82c534c3e0c45cb39e5f72858e607a4e',
+  },
+} as const
+
 // npm resolves each host's dependencies from packages published before this
 // time. Without it, a dependency published minutes before a run can be picked
 // while its tarball is not yet downloadable, and the install fails with a 404.
@@ -80,25 +97,67 @@ export async function mustRun(
   return result.stdout
 }
 
-export async function installHost(host: Host, root: string) {
-  const { pkg, version, bin } = hosts[host]
-  const dir = join(root, host)
-  const env = await hostEnv(dir)
-  await writeFile(join(dir, 'package.json'), JSON.stringify({ private: true }))
+async function installOc2(dir: string, env: Env) {
+  const { platform, arch } = process
+  if (platform !== 'linux' || (arch !== 'x64' && arch !== 'arm64'))
+    throw new Error(
+      `OpenCode 2 refusal fixture does not support ${platform}/${arch}`,
+    )
+  const { pkg, integrity, sha256 } = oc2PlatformPackages[arch]
+  const { version, bin } = hosts.oc2
+  // npm verifies the tarball against the lockfile integrity. Install the
+  // platform binary directly so no wrapper postinstall can select another one.
   await mustRun(
     [
       'npm',
       'install',
       '--no-audit',
       '--no-fund',
-      `--before=${RESOLVE_BEFORE}`,
+      '--ignore-scripts',
       `${pkg}@${version}`,
     ],
     dir,
     env,
     120_000,
   )
-  const executable = join(dir, 'node_modules/.bin', bin)
+  const lock = JSON.parse(
+    await readFile(join(dir, 'package-lock.json'), 'utf8'),
+  )
+  const path = `node_modules/${pkg}`
+  if (lock.packages?.[path]?.integrity !== integrity)
+    throw new Error(`Tarball integrity mismatch for ${pkg}@${version}`)
+  const executable = join(dir, path, 'bin', bin)
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(executable)) hash.update(chunk)
+  if (hash.digest('hex') !== sha256)
+    throw new Error(`Binary SHA-256 mismatch for ${pkg}@${version}`)
+  return executable
+}
+
+export async function installHost(host: Host, root: string) {
+  const { pkg, version, bin } = hosts[host]
+  const dir = join(root, host)
+  const env = await hostEnv(dir)
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ private: true }))
+  let executable: string
+  if (host === 'oc2') {
+    executable = await installOc2(dir, env)
+  } else {
+    await mustRun(
+      [
+        'npm',
+        'install',
+        '--no-audit',
+        '--no-fund',
+        `--before=${RESOLVE_BEFORE}`,
+        `${pkg}@${version}`,
+      ],
+      dir,
+      env,
+      120_000,
+    )
+    executable = join(dir, 'node_modules/.bin', bin)
+  }
   const reported = (await mustRun([executable, '--version'], dir, env))
     .trim()
     .replace(/^opencode v/, '')
@@ -208,6 +267,11 @@ export type HostFixture = {
   persistent?: boolean
   mode?: 'client' | 'server' | 'off'
   model?: string
+  oc2ModelCost?: {
+    input: number
+    output: number
+    cache: { read: number; write: number }
+  }
   hybridCache?: boolean
   overlap?: boolean
   relay?: { url: string; token: string; port: number }
@@ -242,6 +306,7 @@ export function parseCompleteJsonLines<T = unknown>(contents: string): T[] {
 export type Outcome = {
   raw: unknown
   stored: unknown[]
+  sessionCost?: number
   diagnostics: string
 }
 
