@@ -1298,6 +1298,7 @@ export function quotaSnapshotPassesModelScope(
 export function quotaSnapshotPassesPolicy(
   quota: OAuthQuotaSnapshot | undefined,
   storage: AccountSettingsReaderInput | null,
+  includeWindow?: (window: AccountQuotaWindow | undefined) => boolean,
 ) {
   if (!quotaEnabled(storage)) return true
   const thresholds = getQuotaMinimumRemainingThresholds(storage)
@@ -1305,6 +1306,7 @@ export function quotaSnapshotPassesPolicy(
   for (const key of ['five_hour', 'seven_day'] as const) {
     if (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota)) continue
     const window = quota?.[key]
+    if (includeWindow && !includeWindow(window)) continue
     if (!window || !Number.isFinite(window.remainingPercent)) {
       sawUnknownWindow = true
       continue
@@ -1407,6 +1409,7 @@ export function killswitchPassesPolicy(
   accountId?: string,
   modelId?: string,
   now = Date.now(),
+  includeWindow?: (window: AccountQuotaWindow | undefined) => boolean,
 ) {
   if (!isKillswitchEnabled(storage)) return true
   const thresholds = getKillswitchThresholdsForAccount(storage, accountId)
@@ -1414,6 +1417,7 @@ export function killswitchPassesPolicy(
   for (const key of ['five_hour', 'seven_day'] as const) {
     if (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota)) continue
     const window = quota?.[key]
+    if (includeWindow && !includeWindow(window)) continue
     // Each configured floor needs its own reading. A present window below
     // its floor blocks even when the other window has no enabled floor.
     if (!window || !Number.isFinite(window.remainingPercent)) {
@@ -1431,9 +1435,10 @@ export function killswitchPassesPolicy(
   if (modelId) {
     // An explicit empty scope list proves there is no model carve-out;
     // absent scope metadata cannot prove a configured model floor is met.
-    if (thresholds.scoped > 0 && quota?.scoped === undefined) return false
+    if (!includeWindow && thresholds.scoped > 0 && quota?.scoped === undefined)
+      return false
     const scopedWindow = getScopedQuotaWindowForModel(quota, modelId)
-    if (scopedWindow) {
+    if (scopedWindow && (!includeWindow || includeWindow(scopedWindow))) {
       if (quotaWindowHasReset(scopedWindow, now)) {
         if (thresholds.scoped > 0) return false
         sawUnknownWindow = true

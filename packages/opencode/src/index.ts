@@ -4068,6 +4068,13 @@ const anthropicAuthPlugin = async (
     if (resolution.stale && credential.credentialAccountId !== undefined) {
       throw new Error('Main account identity changed before the prime refresh')
     }
+    // The quota manager may already know about a cooldown that has not been
+    // published to the account snapshot. This is a skipped check, not a failure.
+    if (quotaManager.isBackedOff())
+      return {
+        quota: quotaManager.getMain(mainQuotaAccountId)?.quota ?? {},
+        fresh: false,
+      }
     // The usage poll independently validates local credentials or obtains vault
     // authorization. Report a 401 against the tokens used for that actual poll,
     // not the tokens obtained above to resolve the main account's identity.

@@ -430,7 +430,7 @@ async function duePrime(logs: LogCapture, overrides: Partial<PrimeOptions>) {
     storagePath: join(root, 'accounts.json'),
     markerDir: join(root, 'markers'),
     loadStorage: async () => primeStorage,
-    getAccountEvidence: async () => ({ lineage: '0123456789abcdef' }),
+    getAccountEvidence: async () => ({ lineage: root }),
     refreshQuota: async () => passedReset,
     sendPrime: async () => ({ ok: true, status: 200, ms: 1 }),
     recordSuccess: async () => ({
@@ -488,7 +488,7 @@ test('Prime fire results log the closed reason and status, never the sender erro
   expectNoEcho(JSON.stringify(logs.records))
 })
 
-test('Prime caught exceptions log fixed stages with the account label only', async () => {
+test('Prime exceptions log safe refresh codes or fixed stages, never exception text', async () => {
   const logs = captureLogs()
 
   await (await duePrime(logs, { refreshQuota: rejectWithEcho })).tick()
@@ -527,13 +527,17 @@ test('Prime caught exceptions log fixed stages with the account label only', asy
 
   const payloads = (message: string) =>
     logs.find('prime', message).map((r) => r.payload)
-  expect(payloads('refresh failed')).toEqual([{ account: 'main' }])
+  expect(payloads('refresh failed')).toEqual([
+    { account: 'main', code: 'unknown' },
+  ])
   expect(payloads('account evaluation failed')).toEqual([
     { account: 'main', stage: 'fingerprint' },
   ])
   expect(payloads('prime fire threw')).toEqual([{ account: 'main' }])
   expect(payloads('recordSuccess failed')).toEqual([{ account: 'main' }])
-  expect(payloads('post-fire refresh failed')).toEqual([{ account: 'main' }])
+  expect(payloads('post-fire refresh failed')).toEqual([
+    { account: 'main', code: 'unknown' },
+  ])
   expect(payloads('tick failed')).toEqual([undefined])
   expectNoEcho(JSON.stringify(logs.records))
 })

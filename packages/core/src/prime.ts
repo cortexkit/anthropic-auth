@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { canonicalFilePathSync } from '@cortexkit/common-auth/fs'
 
 import {
+  type AccountOperationError,
   type AccountQuotaWindow,
   type AccountStorage,
   type FallbackAccount,
@@ -14,7 +15,9 @@ import {
   killswitchPassesPolicy,
   type OAuthQuotaSnapshot,
   type PrimeUsageCounters,
+  quotaBackoffActive,
   quotaSnapshotOmitsFiveHour,
+  quotaSnapshotPassesPolicy,
 } from './accounts.ts'
 import { getHostDataHome } from './host-paths.ts'
 import { logger } from './logger.ts'
@@ -24,10 +27,12 @@ import {
 } from './models.ts'
 import type { NativeAccountRuntime } from './native-account-runtime.ts'
 import { nativeAccountCanServe } from './native-account-view.ts'
+import { classifySafeErrorForLog } from './native-usage-publication.ts'
 import {
   ensureHolderDirectory,
   ensureWindowsOwnerOnlyDirectory,
 } from './owner-only.ts'
+import { beginPrimeQuotaCheck } from './prime-refresh-backoff.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
 import { tokenFingerprint } from './token-fingerprint.ts'
 
@@ -347,6 +352,7 @@ export type PrimeEligibilityReason =
   | 'disabled'
   | 'needs-reauth'
   | 'killswitch'
+  | 'quota-floor'
 
 export type PrimeEligibilityResult =
   | { eligible: true }
@@ -357,13 +363,13 @@ const ELIGIBILITY_REASON_LABEL: Record<PrimeEligibilityReason, string> = {
   disabled: 'disabled',
   'needs-reauth': 'needs re-login',
   killswitch: 'killswitch',
+  'quota-floor': 'quota floor',
 }
 
 /**
  * Eligibility check shared by the manager tick and the dialog preview.
- * Returns a discriminated result so the manager can log a specific reason
- * per the spec's Logging table. Quota policy is evaluated authoritatively on
- * the fresh snapshot immediately before claim.
+ * The manager logs why it skips accounts and checks quota policy separately:
+ * a saved window can only block while its reset is still ahead.
  */
 export function primeIsEligible(input: {
   storage: AccountStorage | null
@@ -425,6 +431,7 @@ type AccountEvaluation = {
   isEnabled: boolean
   hasPermanentRefreshError: boolean
   storedQuota?: OAuthQuotaSnapshot
+  quotaError?: AccountOperationError
   storedFiveHour?: AccountQuotaWindow
 }
 
@@ -545,19 +552,7 @@ function primeAccountLabel(
  * the actual fire decision happens via `primeIsEligible`.
  */
 function evaluateAccounts(storage: AccountStorage): AccountEvaluation[] {
-  const evaluations: AccountEvaluation[] = []
-  const mainRefreshError = storage.refresh?.mainLastRefreshError
-  evaluations.push({
-    id: 'main',
-    label: 'main',
-    isOAuth: true,
-    isEnabled:
-      getClaustrumMode(storage) !== 'claustrum' ||
-      nativeAccountCanServe(storage.claustrum?.primaryAccount),
-    hasPermanentRefreshError: isPermanentRefreshError(mainRefreshError),
-    storedQuota: storage.quota?.mainQuota,
-    storedFiveHour: storage.quota?.mainQuota?.five_hour,
-  })
+  const evaluations = [evaluateAccount(storage)]
   for (const account of storage.accounts ?? []) {
     if (account.id === 'main') {
       logger.debug('prime', 'ineligible', {
@@ -566,32 +561,115 @@ function evaluateAccounts(storage: AccountStorage): AccountEvaluation[] {
       })
       continue
     }
-    if (!isOAuthAccount(account)) {
-      // API-key accounts are surfaced here so the eligibility-skip debug
-      // log fires once per tick and an operator can confirm the
-      // account won't prime. The check itself is in `primeIsEligible`.
-      evaluations.push({
-        id: account.id,
-        label: primeAccountLabel(account.id, account),
-        isOAuth: false,
-        isEnabled: nativeAccountCanServe(account),
-        hasPermanentRefreshError: false,
-      })
-      continue
-    }
-    evaluations.push({
-      id: account.id,
-      label: primeAccountLabel(account.id, account),
-      isOAuth: true,
-      isEnabled: nativeAccountCanServe(account),
-      hasPermanentRefreshError: isPermanentRefreshError(
-        account.lastRefreshError,
-      ),
-      storedQuota: account.quota,
-      storedFiveHour: account.quota?.five_hour,
-    })
+    evaluations.push(evaluateAccount(storage, account))
   }
   return evaluations
+}
+
+function evaluateAccount(
+  storage: AccountStorage,
+  account?: FallbackAccount,
+): AccountEvaluation {
+  if (!account) {
+    return {
+      id: 'main',
+      label: 'main',
+      isOAuth: true,
+      isEnabled:
+        getClaustrumMode(storage) !== 'claustrum' ||
+        nativeAccountCanServe(storage.claustrum?.primaryAccount),
+      hasPermanentRefreshError: isPermanentRefreshError(
+        storage.refresh?.mainLastRefreshError,
+      ),
+      storedQuota: storage.quota?.mainQuota,
+      storedFiveHour: storage.quota?.mainQuota?.five_hour,
+      quotaError: storage.quota?.mainLastQuotaApiError,
+    }
+  }
+  const oauth = isOAuthAccount(account) ? account : undefined
+  return {
+    id: account.id,
+    label: primeAccountLabel(account.id, account),
+    isOAuth: oauth !== undefined,
+    isEnabled: nativeAccountCanServe(account),
+    hasPermanentRefreshError: isPermanentRefreshError(oauth?.lastRefreshError),
+    storedQuota: oauth?.quota,
+    storedFiveHour: oauth?.quota?.five_hour,
+    quotaError: oauth?.lastQuotaRefreshError,
+  }
+}
+
+function hasMeasuredRemainingQuota(
+  window: AccountQuotaWindow | undefined,
+): window is AccountQuotaWindow {
+  return !!window && Number.isFinite(window.remainingPercent)
+}
+
+function primeQuotaBlock(
+  quota: OAuthQuotaSnapshot | undefined,
+  storage: AccountStorage,
+  accountId: string,
+  now: number,
+  includeWindow?: (window: AccountQuotaWindow | undefined) => boolean,
+): PrimeEligibilityReason | undefined {
+  if (
+    !killswitchPassesPolicy(
+      quota,
+      storage,
+      accountId,
+      CLAUDE_HAIKU_4_5_MODEL_ID,
+      now,
+      includeWindow,
+    )
+  )
+    return 'killswitch'
+  // A partial fresh check can still identify an idle window. The host
+  // handles unknown quota when authorizing the actual Prime request.
+  if (
+    !quotaSnapshotPassesPolicy(
+      quota,
+      storage,
+      includeWindow ?? hasMeasuredRemainingQuota,
+    )
+  )
+    return 'quota-floor'
+}
+
+function primeCanCheckQuota(
+  evaluation: AccountEvaluation,
+  storage: AccountStorage,
+  now: number,
+): boolean {
+  const eligibility = primeIsEligible({
+    ...evaluation,
+    storage,
+    accountId: evaluation.id,
+  })
+  // A passed or missing reset cannot prove the account still has too little
+  // quota. Only a measured window that has not reset can rule out a poll.
+  const reason = eligibility.eligible
+    ? primeQuotaBlock(
+        evaluation.storedQuota,
+        storage,
+        evaluation.id,
+        now,
+        (window) =>
+          hasMeasuredRemainingQuota(window) &&
+          (storedResetMs(window) ?? 0) > now,
+      )
+    : eligibility.reason
+  if (reason) {
+    logger.debug('prime', 'ineligible', {
+      account: evaluation.label,
+      reason: primeEligibilityReasonLabel(reason),
+    })
+    return false
+  }
+  if (quotaSnapshotOmitsFiveHour(evaluation.storedQuota)) {
+    logger.debug('prime', 'no five-hour limit', { account: evaluation.label })
+    return false
+  }
+  return !quotaBackoffActive(evaluation.quotaError, now)
 }
 
 function storedResetMs(window?: AccountQuotaWindow): number | undefined {
@@ -799,33 +877,7 @@ export class PrimeManager {
     try {
       if (this.stopped) return
 
-      const eligibility = primeIsEligible({
-        storage,
-        accountId: evaluation.id,
-        isOAuth: evaluation.isOAuth,
-        isEnabled: evaluation.isEnabled,
-        hasPermanentRefreshError: evaluation.hasPermanentRefreshError,
-        quota: evaluation.storedQuota,
-      })
-      if (!eligibility.eligible) {
-        // Per spec Logging table: every stored-state ineligible case (disabled /
-        // needs-reauth / API-key) emits a debug log carrying
-        // the account's display label and the specific reason. `trace`
-        // would hide this from operators troubleshooting "why isn't prime
-        // firing for my X account".
-        logger.debug('prime', 'ineligible', {
-          account: evaluation.label,
-          reason: primeEligibilityReasonLabel(eligibility.reason),
-        })
-        return
-      }
-
-      if (quotaSnapshotOmitsFiveHour(evaluation.storedQuota)) {
-        logger.debug('prime', 'no five-hour limit', {
-          account: evaluation.label,
-        })
-        return
-      }
+      if (!primeCanCheckQuota(evaluation, storage, now)) return
 
       const storedResetEpoch = storedResetMs(evaluation.storedFiveHour)
       if (
@@ -905,19 +957,13 @@ export class PrimeManager {
       ) {
         return
       }
-      this.lastForcedCheck.set(claimIdentity, {
-        at: now,
-        resetEpoch: storedResetEpoch,
-      })
-
-      let refreshed: PrimeRefreshResult
-      try {
-        refreshed = await this.options.refreshQuota(evaluation.id)
-      } catch {
-        // Quota fresh-check failure: skip this tick without consuming a claim.
-        logger.warn('prime', 'refresh failed', { account: evaluation.label })
-        return
-      }
+      const refreshed = await this.checkQuota(evaluation, evidence, 'fresh')
+      if (!refreshed) return
+      if (refreshed.fresh)
+        this.lastForcedCheck.set(claimIdentity, {
+          at: now,
+          resetEpoch: storedResetEpoch,
+        })
       // Re-check stop + persist opt-in after every await boundary so
       // an `/claude-prime off` (or a newer plugin instance's stop())
       // aborts the cycle BEFORE claim or send.
@@ -945,17 +991,11 @@ export class PrimeManager {
         return
       }
 
-      if (
-        !killswitchPassesPolicy(
-          fresh,
-          reloaded,
-          evaluation.id,
-          CLAUDE_HAIKU_4_5_MODEL_ID,
-        )
-      ) {
+      const quotaBlock = primeQuotaBlock(fresh, reloaded, evaluation.id, now)
+      if (quotaBlock) {
         logger.debug('prime', 'ineligible', {
           account: evaluation.label,
-          reason: primeEligibilityReasonLabel('killswitch'),
+          reason: primeEligibilityReasonLabel(quotaBlock),
         })
         return
       }
@@ -1259,7 +1299,7 @@ export class PrimeManager {
           outputTokens: counters.outputTokens,
         },
       })
-      this.schedulePostFireRefresh(evaluation)
+      this.schedulePostFireRefresh(evaluation, evidence)
     } catch {
       // Persisting usage counters failed. Log the failed step, but keep the
       // claim marker file so this quota window still counts as attempted;
@@ -1274,22 +1314,60 @@ export class PrimeManager {
     }
   }
 
-  private schedulePostFireRefresh(evaluation: AccountEvaluation): void {
+  private async checkQuota(
+    evaluation: AccountEvaluation,
+    evidence: PrimeAccountEvidence,
+    purpose: 'fresh' | 'post-fire',
+  ): Promise<PrimeRefreshResult | undefined> {
+    const now = this.options.now ?? Date.now
+    const finish = beginPrimeQuotaCheck(evidence.lineage, now())
+    if (!finish) return
+    let outcome: Parameters<typeof finish>[0] = 'skipped'
+    try {
+      // Another manager or background poll may have published a cooldown
+      // while this tick was checking credentials and markers.
+      const storage = await this.options.loadStorage()
+      if (this.stopped || storage?.prime?.enabled !== true) return
+      const account =
+        evaluation.id === 'main'
+          ? undefined
+          : storage.accounts.find((row) => row.id === evaluation.id)
+      if (evaluation.id !== 'main' && !account) return
+      if (
+        !primeCanCheckQuota(evaluateAccount(storage, account), storage, now())
+      )
+        return
+      if (purpose === 'post-fire') {
+        const current = await this.options.getAccountEvidence(evaluation.id)
+        if (this.stopped || !primeAccountMatches(evidence, current)) return
+      }
+      const refreshed = await this.options.refreshQuota(evaluation.id)
+      if (refreshed.fresh) outcome = 'success'
+      return refreshed
+    } catch (error) {
+      const { code } = classifySafeErrorForLog(error)
+      // The usage check owns the 429 deadline; a Prime timer could delay its
+      // retry even after the usage check is allowed again.
+      if (code !== 'HTTP_429') outcome = 'failure'
+      const payload = { account: evaluation.label, code }
+      if (purpose === 'fresh') logger.warn('prime', 'refresh failed', payload)
+      else logger.debug('prime', 'post-fire refresh failed', payload)
+    } finally {
+      finish(outcome, now())
+    }
+  }
+
+  private schedulePostFireRefresh(
+    evaluation: AccountEvaluation,
+    evidence: PrimeAccountEvidence,
+  ): void {
     // Unified fire-response headers can arm the window instantly on newer
     // trees. This branch predates header harvesting, so a delayed poll captures
     // the reset after the usage API's observed propagation lag.
     const timer = this.setTimeoutImpl(() => {
       this.postFireRefreshTimers.delete(timer)
       if (this.stopped) return
-      void (async () => {
-        const storage = await this.options.loadStorage()
-        if (this.stopped || storage?.prime?.enabled !== true) return
-        await this.options.refreshQuota(evaluation.id)
-      })().catch(() => {
-        logger.debug('prime', 'post-fire refresh failed', {
-          account: evaluation.label,
-        })
-      })
+      void this.checkQuota(evaluation, evidence, 'post-fire')
     }, PRIME_POST_FIRE_REFRESH_MS)
     this.postFireRefreshTimers.add(timer)
     if (typeof timer === 'object' && 'unref' in timer) {
