@@ -7,6 +7,8 @@ export {
   askRouting,
   type ReportRoutingInput,
   reportRouting,
+  SELECTION_WAIT_ENDED_MESSAGE,
+  SIGN_IN_REQUIRED_MESSAGE,
 } from '@cortexkit/common-auth/routing-accessor'
 export type {
   CommandResult,
@@ -39,6 +41,7 @@ export * from './api-key-request.ts'
 export { applyAnthropicApiBaseUrl } from './api-route-url.ts'
 export * from './auth.ts'
 export * from './billing.ts'
+export * from './cache-chain.ts'
 export * from './cache-diagnostics.ts'
 export * from './cache1h.ts'
 export * from './cachekeep.ts'
@@ -50,6 +53,7 @@ export * from './claude-code.ts'
 export * from './claustrum.ts'
 export * from './claustrum-enrollment.ts'
 export * from './commands/account.ts'
+export * from './confirmed-refusals.ts'
 export * from './constants.ts'
 export * from './custom-headers.ts'
 export * from './dump.ts'
@@ -370,6 +374,7 @@ export * from './quota-join.ts'
 export * from './quota-manager.ts'
 export * from './quota-refusal.ts'
 export * from './quotas.ts'
+export { createRefusalBillingFacts } from './refusal-fallback-billing.ts'
 export * from './refusal-fallback-dispatch.ts'
 export * from './refusal-fallback-round.ts'
 export * from './refusal-fallback-stream.ts'
@@ -384,6 +389,7 @@ export * from './relocation-guard.ts'
 export * from './request-abort.ts'
 export * from './request-gzip.ts'
 export * from './request-history.ts'
+export { parseQuotaResetTime, quotaResetsMatch } from './reset-time.ts'
 export * from './routing.ts'
 export * from './routing-peek.ts'
 export * from './routing-relay.ts'

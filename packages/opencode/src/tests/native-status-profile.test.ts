@@ -222,6 +222,10 @@ async function start(
   options: {
     claustrumScopedConnect?: () => Promise<NativeCustodyClient>
     beforePlugin?: (paths: NativePoolPaths) => Promise<void>
+    timers?: {
+      setTimeout: typeof globalThis.setTimeout
+      clearTimeout: typeof globalThis.clearTimeout
+    }
   } = {},
 ): Promise<Started> {
   const savedFetch = globalThis.fetch
@@ -293,6 +297,7 @@ async function start(
       // waiting the real two seconds for a TUI to take the menu.
       tuiPickupTimeoutMs: 0,
       nativeLocal: nativeLocal(),
+      ...options.timers,
       ...(options.claustrumScopedConnect && {
         claustrumScopedConnect: options.claustrumScopedConnect,
       }),
@@ -691,9 +696,31 @@ test('a profile read for a replaced account is not shown or saved for its succes
   )
 })
 test('an expired unidentified profile attempt cannot replace its successor account request', async () => {
+  let captureDeadline = false
+  let expireFirstDisplay: (() => void) | undefined
+  const manualTimer = { unref() {} } as unknown as ReturnType<typeof setTimeout>
   const s = await start(
     { legacyConfig: localLegacyConfig(), hostAuth: localHostAuth() },
     {
+      timers: {
+        setTimeout: ((
+          callback: (...args: unknown[]) => void,
+          delay?: number,
+          ...args: unknown[]
+        ) => {
+          if (!captureDeadline || delay !== 3_000)
+            return setTimeout(callback, delay, ...args)
+          // Only hold the first menu deadline. Startup and later reads should
+          // keep their normal timers.
+          captureDeadline = false
+          expireFirstDisplay = () => callback(...args)
+          return manualTimer
+        }) as typeof setTimeout,
+        clearTimeout: (timer) => {
+          if (timer === manualTimer) expireFirstDisplay = undefined
+          else clearTimeout(timer as ReturnType<typeof setTimeout>)
+        },
+      },
       beforePlugin: async (paths) => {
         await seedProfile(
           paths,
@@ -705,22 +732,22 @@ test('an expired unidentified profile attempt cannot replace its successor accou
     },
   )
   const release = gate()
-  const expired = gate()
   let firstSignal: AbortSignal | undefined
   s.network.respond = async (account, signal) => {
     if (account !== fallbackIdentity || firstSignal) return undefined
     if (!signal) throw new Error('Profile request has no deadline signal')
     firstSignal = signal
-    signal.addEventListener('abort', () => expired.open(), { once: true })
+    if (!expireFirstDisplay) throw new Error('Menu deadline was not scheduled')
+    // Expire the display only after its request starts, without waiting for
+    // the real deadline while the transport stays pending.
+    expireFirstDisplay()
     // Ignore cancellation until teardown so the expired attempt remains
     // pending when a later display has to choose the successor's request.
     await release.wait
     return undefined
   }
-  const firstMenu = s.readMenu()
-  trackDetached(firstMenu)
-  await expired.wait
-  await firstMenu
+  captureDeadline = true
+  await s.readMenu()
   expect(firstSignal?.aborted).toBe(true)
 
   const runtime = createNativeAccountRuntime({

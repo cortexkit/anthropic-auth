@@ -103,8 +103,8 @@ export interface SettingsMoveStartupResult {
   move?: MoveResult
   blockers?: SettingsMoveBlockerIdentity[]
   sourceReason?: SettingsMoveDiagnostic['sourceReason']
-  /** The file changed under the writer lock; this start kept its legacy store. */
-  importRaceLost?: true
+  /** This start could not write the legacy protection and kept its legacy store. */
+  importRefused?: true
   /**
    * In user-file mode: the file is missing and this host's legacy store was
    * never imported. The host uses the file (its protection comes from this
@@ -138,12 +138,6 @@ export type SettingsHostImportOutcome =
   /** This host's legacy store could not be read, so its protection is unknown. */
   | 'unknown'
 
-class StaleSettingsImportPlan extends SettingsRefusal {
-  constructor() {
-    super('settings-busy', 'Protection changed before import')
-  }
-}
-
 /**
  * The one check a host passes before it starts using a settings file it did
  * not move itself, at startup and when a running legacy host notices the
@@ -160,7 +154,6 @@ export async function importSettingsHostStore(
   options: SettingsMoveSourcesOptions & {
     paths: SettingsPaths
     authority?: SettingsMoveStartupOptions['authority']
-    onStalePlan?: () => void
   },
   service: SettingsService,
   warn: (message: string) => void,
@@ -240,15 +233,17 @@ export async function importSettingsHostStore(
                 ),
             )
           )
-            throw new StaleSettingsImportPlan()
+            throw new SettingsRefusal(
+              'settings-busy',
+              'Protection changed before import',
+            )
           return plan.edits
         },
         host,
         // The import check runs before this host adopts the file.
         { importing: true },
       )
-    } catch (error) {
-      if (error instanceof StaleSettingsImportPlan) options.onStalePlan?.()
+    } catch {
       warn(
         `Settings file ${paths.target} is not used by ${host}: writing its legacy protection for ${plan.keys.join(', ')} failed. ${host} keeps its legacy settings and will retry the import ${retry}.`,
       )
@@ -363,25 +358,17 @@ async function runSettingsMove(
           )
         }
       }
-      let importRaceLost = false
       const imported = await importSettingsHostStore(
-        {
-          ...options,
-          paths,
-          onStalePlan: () => {
-            importRaceLost = true
-          },
-        },
+        { ...options, paths },
         service,
         warn,
         'at the next start',
       )
       if (imported === 'refused') {
-        // An import record for this host need not represent this start's
-        // legacy store. Keep serving that store until the next start.
-        const refused = result('legacy', 'import-refused')
-        if (importRaceLost) refused.importRaceLost = true
-        return refused
+        // Don't open a service to retry this startup import. Keep serving
+        // the legacy store until restart, even if another plugin start
+        // finishes its import of the same settings file meanwhile.
+        return { ...result('legacy', 'import-refused'), importRefused: true }
       }
       // The runtime keeps its service in legacy mode and checks again off the
       // request path, so a store that becomes readable is imported then.

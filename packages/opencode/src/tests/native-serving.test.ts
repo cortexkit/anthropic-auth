@@ -2447,16 +2447,17 @@ test('OC1 sends its pinned vault warm credential without changing model request 
   f.noAdvice()
   expect((await sendNative(f.plugin)).status).toBe(200)
   const plain = expectedVaultRoutingAsk(true)
+  // Only the first ask comes from a session with no pinned account.
   expect(f.requests).toEqual([
-    plain,
+    { ...plain, waits_for_selection: true },
     { ...plain, warm_credential: 'oauth:anthropic' },
   ])
   expect(f.bodies).toHaveLength(2)
   expect(f.bodies[1]).toBe(f.bodies[0])
 })
 
-for (const condition of ['disabled', 'signed out', 'unservable']) {
-  test(`OC1 omits the warm hint for a pinned account that is ${condition}`, async () => {
+for (const condition of ['disabled', 'signed out', 'unservable', 'departed']) {
+  test(`OC1 waits for selection when its pinned account is ${condition}`, async () => {
     const f = await vaultWarmHintFixture()
     expect((await sendNative(f.plugin)).status).toBe(200)
     f.noAdvice()
@@ -2469,23 +2470,27 @@ for (const condition of ['disabled', 'signed out', 'unservable']) {
         return {
           ...result,
           view: `changed-${condition}`,
-          rows: result.rows.map((row) =>
-            row.id === 'oauth:anthropic'
-              ? {
-                  ...row,
-                  state:
-                    condition === 'signed out' ? 'needs_reauth' : 'expired',
-                }
-              : row,
-          ),
+          rows: result.rows
+            .filter(
+              (row) => condition !== 'departed' || row.id !== 'oauth:anthropic',
+            )
+            .map((row) =>
+              row.id === 'oauth:anthropic'
+                ? {
+                    ...row,
+                    state:
+                      condition === 'signed out' ? 'needs_reauth' : 'expired',
+                  }
+                : row,
+            ),
         }
       }
       await f.runtime.vault.refresh()
     }
     expect((await sendNative(f.plugin)).status).toBe(200)
     expect(f.requests).toEqual([
-      expectedVaultRoutingAsk(true),
-      expectedVaultRoutingAsk(false),
+      { ...expectedVaultRoutingAsk(true), waits_for_selection: true },
+      { ...expectedVaultRoutingAsk(false), waits_for_selection: true },
     ])
   })
 }
@@ -3305,6 +3310,70 @@ async function tickPrime(plugin: PluginHooks) {
     prime.stop()
   }
 }
+
+test('OpenCode 1 prepares then reports a kept 401 without replaying or discarding v2', async () => {
+  const fixture = await migrateServingFixture('claustrum')
+  const plugin = await createPlugin({
+    claustrumScopedConnect: async () => fixture.scopedClient,
+  })
+  const vault = getPluginTestHandles(plugin).nativeAccounts.vault
+  const prepare = spyOn(vault, 'prepareRetry')
+  const reportFailure = vault.reportFailure
+  const preparesAtReport: number[] = []
+  const report = spyOn(vault, 'reportFailure').mockImplementation((...args) => {
+    preparesAtReport.push(prepare.mock.calls.length)
+    return reportFailure(...args)
+  })
+  lifetimes.deferCleanup(() => prepare.mockRestore())
+  lifetimes.deferCleanup(() => report.mockRestore())
+  const get = fixture.scopedClient.getScoped
+  let down = false
+  let expectNoRead = false
+  fixture.scopedClient.getScoped = async (input) => {
+    if (expectNoRead) throw new Error('Unexpected vault read after kept 401')
+    if (down) throw Object.assign(new Error('Outage'), { code: 'ECONNRESET' })
+    return get(input)
+  }
+  const sent: (string | null)[] = []
+  network.mockImplementation(async (input, init) => {
+    const url = input instanceof Request ? input.url : input.toString()
+    if (url.includes('/v1/messages')) {
+      sent.push(new Headers(init?.headers).get('authorization'))
+      if (sent.length === 2) {
+        await vault.refresh()
+        down = false
+        fixture.rotateVault()
+        expect(await vault.authorize('main')).toMatchObject({
+          recordVersion: 2,
+        })
+        down = true
+        expect(await vault.authorize('main')).toMatchObject({
+          recordVersion: 2,
+          fromKeptReceipt: true,
+        })
+        expectNoRead = true
+        return new Response('rejected kept credential', { status: 401 })
+      }
+    }
+    return fixture.fetchProvider(input, init)
+  })
+  expect((await sendNative(plugin)).status).toBe(200)
+  down = true
+  expect((await sendNative(plugin)).status).toBe(401)
+  expect(sent).toEqual([
+    'Bearer sk-ant-oat01-vault-main-v1',
+    'Bearer sk-ant-oat01-vault-main-v1',
+  ])
+  expect(preparesAtReport).toEqual([1])
+  const served = report.mock.calls[0]?.[0]
+  expect(served).toMatchObject({ recordVersion: 1, fromKeptReceipt: true })
+  expect(prepare.mock.calls[0]?.[0]).toBe(served)
+  expect(fixture.scopedReports).toEqual([])
+
+  expect((await sendNative(plugin)).status).toBe(200)
+  expect(sent).toHaveLength(3)
+  expect(sent[2]).toBe('Bearer sk-ant-oat01-vault-main-v2')
+})
 
 for (const scenario of final401Cases) {
   test(`vault direct model 401 reports only the final record when the ${scenario.outcome}`, async () => {

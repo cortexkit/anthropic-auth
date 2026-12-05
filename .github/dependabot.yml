@@ -6,6 +6,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    ignore:
+      # The sidebar runs in OpenCode's terminal UI, which provides solid-js 1.x; wait for OpenCode before bumping the major version.
+      - dependency-name: "solid-js"
+        update-types: ["version-update:semver-major"]
     groups:
       # @opentui/solid pins an exact @opentui/core version. Bumping one
       # without the other installs a second, nested core whose types don't

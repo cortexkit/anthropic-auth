@@ -812,6 +812,8 @@ class SharedSettingsService {
   }
 
   private async resolveContexts() {
+    // The values and report must describe a fresh read of the settings file.
+    await this.handle.read()
     const contexts = {} as Record<SettingsHost, SettingsContextValues>
     for (const host of hosts) {
       const read = async (model?: string) => {

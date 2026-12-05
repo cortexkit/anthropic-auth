@@ -4,8 +4,8 @@
 // The shared rules run twice: with `nativeQuotaCodec`, which production uses, and
 // with common-auth's own `quotaCodec` as a control, to tell a failure of the
 // coalescer apart from a mismatch between the coalescer and Core's codec.
-// Native snapshots keep legacy whole-snapshot precedence. A late older poll
-// may therefore lose poll-only fields; the library codec is a per-field control.
+// The native codec joins readings field by field, including poll-only fields
+// that can arrive after newer response headers.
 import { afterEach, describe, expect, test } from 'bun:test'
 import {
   mkdir,

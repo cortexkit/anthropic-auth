@@ -85,13 +85,47 @@ export function runWithRequestSignal<T>(
   signal: AbortSignal | null | undefined,
   operation: () => Promise<T>,
 ): Promise<T> {
+  return runRequestScope(signal, operation)
+}
+
+/**
+ * Run with a narrower abort signal inside an enclosing request scope. Changes
+ * deferred through commitRequestChange are handed to the enclosing scope, so
+ * they are still applied only after the enclosing request succeeds, and are
+ * dropped if this narrower signal aborts first.
+ */
+export function runWithChildRequestSignal<T>(
+  signal: AbortSignal,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const parent = requests.getStore()
+  return runRequestScope(
+    parent?.signal && parent.signal !== signal
+      ? AbortSignal.any([parent.signal, signal])
+      : signal,
+    operation,
+    parent,
+  )
+}
+
+function runRequestScope<T>(
+  signal: AbortSignal | null | undefined,
+  operation: () => Promise<T>,
+  parent?: NonNullable<ReturnType<typeof requests.getStore>>,
+): Promise<T> {
   const request = { signal, commits: [] as Array<() => void> }
   return raceWithSignal(signal, () =>
     requests.run(request, async () => {
       try {
         const result = await operation()
         signal?.throwIfAborted()
-        for (const commit of request.commits) commit()
+        for (const commit of request.commits) {
+          if (parent) {
+            parent.commits.push(() => {
+              if (!signal?.aborted) commit()
+            })
+          } else commit()
+        }
         return result
       } finally {
         request.commits.length = 0

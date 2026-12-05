@@ -6,6 +6,7 @@ import {
   readFile,
   rm,
   stat,
+  utimes,
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -80,6 +81,44 @@ test('reader keeps a fresh record belonging to another instance', async () => {
 
   expect(await reader.list()).toEqual([fresh])
   expect(await readdir(directory)).toEqual(['active.json'])
+})
+
+test('sweeps only expired registry temporary files for dead processes', async () => {
+  const directory = await makeDirectory()
+  const now = 10_000_000
+  const leaseMs = 5000
+  const uuid = '12345678-1234-4123-8123-123456789abc'
+  const temp = (pid: number, suffix: string) =>
+    `${pid}-instance.json.${uuid}.${suffix}`
+  const expired = [temp(42, 'tmp'), temp(42, 'sweep')]
+  const preserved = [
+    temp(43, 'tmp'),
+    temp(43, 'sweep'),
+    temp(44, 'tmp'),
+    temp(45, 'sweep'),
+    `no-pid.json.${uuid}.sweep`,
+    '42-instance.json.not-a-uuid.tmp',
+    `${temp(42, 'sweep')}.bak`,
+  ]
+  for (const name of [...expired, ...preserved]) {
+    const path = join(directory, name)
+    await writeFile(path, JSON.stringify(record(now, [session('ignored')])))
+    const modified = name.startsWith('44-')
+      ? now - leaseMs + 1000
+      : name.startsWith('45-')
+        ? now - leaseMs
+        : now - leaseMs - 1000
+    await utimes(path, modified / 1000, modified / 1000)
+  }
+  const registry = new CacheKeepSessionRegistry({
+    directory,
+    now: () => now,
+    leaseMs,
+    liveness: { pidAlive: (pid) => pid === 43, incarnation: async () => null },
+  })
+
+  expect(await registry.list()).toEqual([])
+  expect((await readdir(directory)).sort()).toEqual(preserved.sort())
 })
 
 test('a record republished while a sweep runs is kept', async () => {
@@ -425,3 +464,59 @@ test('registry publication uses the native owner-only file creation path on Wind
   expect(verified).toContain(directory)
   expect(await readdir(directory)).toEqual(['windows.json'])
 })
+
+test.each([true, false])(
+  'coalesces pending registry snapshots (latest is empty: %s)',
+  async (empty) => {
+    const directory = await makeDirectory()
+    const writes: string[] = []
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const startedNext = Promise.withResolvers<void>()
+    const releaseNext = Promise.withResolvers<void>()
+    const privateFiles = {
+      verifySafeParent: async () => ({ ok: true }),
+      verifyOwnerOnly: async () => ({ ok: true }),
+      createPrivateFile: async (path: string, bytes: string | Uint8Array) => {
+        const { sessions } = JSON.parse(bytes.toString()) as {
+          sessions: CacheKeepTrackedSession[]
+        }
+        writes.push(sessions[0]!.id)
+        if (writes.length === 1) {
+          started.resolve()
+          await release.promise
+        } else if (!empty && writes.length === 2) {
+          startedNext.resolve()
+          await releaseNext.promise
+        }
+        await writeFile(path, bytes, { flag: 'wx', mode: 0o600 })
+      },
+    } as unknown as OwnerOnlyOptions['privateFiles']
+    const registry = new CacheKeepSessionRegistry({
+      directory,
+      instanceId: 'publisher',
+      ownerOnly: { platform: 'win32', privateFiles },
+    })
+    const first = registry.publish([session('first')])
+    await started.promise
+    let supersededDone = false
+    const superseded = registry.publish([session('superseded')]).then(() => {
+      supersededDone = true
+    })
+    const latest = registry.publish(empty ? [] : [session('latest')])
+    const listed = registry.list()
+    release.resolve()
+    try {
+      if (!empty) {
+        await startedNext.promise
+        expect(supersededDone).toBe(false)
+      }
+    } finally {
+      releaseNext.resolve()
+      await Promise.all([first, superseded, latest])
+    }
+    expect((await listed).map(({ id }) => id)).toEqual(empty ? [] : ['latest'])
+    expect(await readdir(directory)).toEqual(empty ? [] : ['publisher.json'])
+    expect(writes).toEqual(empty ? ['first'] : ['first', 'latest'])
+  },
+)

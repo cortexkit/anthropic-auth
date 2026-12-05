@@ -264,8 +264,17 @@ describe('scoped enrollment is explicit', () => {
     })
   }
 
-  test('account dialog reports approved enrollment without false setup guidance for a vault-served main', async () => {
+  test('OC1 Accounts status reports approved enrollment and an incomplete vault list without false setup guidance', async () => {
     const vault = mainOnlyVault()
+    const listScoped = vault.listScoped.bind(vault)
+    let defaultState = 'active'
+    vault.listScoped = async (...args) => {
+      const listing = await listScoped(...args)
+      return {
+        ...listing,
+        rows: listing.rows.map((row) => ({ ...row, state: defaultState })),
+      }
+    }
     const fixture = await useVaultAccountFile(
       createFallbackStorage({
         accounts: [],
@@ -296,6 +305,26 @@ describe('scoped enrollment is explicit', () => {
     expect(status).toContain('approved as enrolled:anthropic-auth-opencode')
     expect(status).not.toContain('scoped serving not active yet')
     expect(status).not.toContain('Quit the host and run')
+    const notice = 'The vault account list is incomplete.'
+    expect(status).not.toContain(notice)
+
+    defaultState = ''
+    const runtime = createNativeAccountRuntime({
+      paths: fixture.paths,
+      host: 'opencode',
+      vault: { env: fixture.env, connect: async () => vault },
+    })
+    try {
+      expect(await runtime.vault.refresh()).toMatchObject({ complete: false })
+      const incomplete = await openClaudeMenu(plugin, sessionId)
+      expect(
+        incomplete.menu.sections
+          .find((section) => section.id === 'Accounts')
+          ?.lines.join('\n'),
+      ).toContain(notice)
+    } finally {
+      await runtime.close()
+    }
   })
 
   test('boot and account status are read-only for an unscoped Claustrum configuration', async () => {

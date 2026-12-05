@@ -28,9 +28,11 @@ import {
   type HostFixture,
   type HostSession,
   mustRun,
+  parseCompleteJsonLines,
   readFixtureDumps,
   repo,
   requireHostEnv,
+  routingCaptureSource,
   run,
 } from './refusal-hosts'
 import { newerPrimaryControl } from './refusal-newer-primary'
@@ -38,6 +40,8 @@ import { newerPrimaryControl } from './refusal-newer-primary'
 const oc2Token = 'sk-ant-oat01-oc2-fixture-only'
 const oc2Identity =
   '11111111-2222-4333-8444-555555555555' as ProviderAccountUuid
+
+export type Oc2Row = { type: string; data: string; parts: string }
 
 async function writeClientSettings(directory: string, fixture: HostFixture) {
   const path = join(directory, 'anthropic-auth-settings.jsonc')
@@ -47,6 +51,8 @@ async function writeClientSettings(directory: string, fixture: HostFixture) {
       refusal_fallback: fixture.mode ?? 'client',
       quota_enabled: 'off',
       refresh_enabled: false,
+      // The OAuth default zeroes displayed model prices.
+      ...(fixture.oc2ModelCost && { cost_zeroing_enabled: false }),
       ...(fixture.dump && { dump_enabled: true }),
       ...(fixture.hybridCache && {
         claude_cache_enabled: 'on',
@@ -161,6 +167,7 @@ export async function startOc2(fixture: HostFixture): Promise<HostSession> {
     join(plugin, 'server.js'),
     `import native, { setupAnthropicAuth } from ${JSON.stringify(native)};
 ${newer?.source ?? ''}
+ ${routingCaptureSource(fixture.routingCapture)}
  globalThis[Symbol.for('cortexkit.anthropic-auth.test-oauth-loopback-origin')] = ${JSON.stringify(origin)};
  globalThis[Symbol.for('cortexkit.anthropic-auth.test-only.relay-account-home')] = 'unchecked';
  export default { ...native, async setup(ctx) {
@@ -242,6 +249,7 @@ ${newer?.source ?? ''}
             [model]: {
               name: model,
               limit: { context: 2_000_000, output: 4096 },
+              cost: fixture.oc2ModelCost,
             },
           },
         },
@@ -373,10 +381,20 @@ ${newer?.source ?? ''}
           return {
             raw,
             stored: db
-              .query(
-                'SELECT type, data FROM session_message WHERE session_id = ? ORDER BY seq',
+              .query<Oc2Row, [string]>(
+                `SELECT message.type, message.data, (
+                   SELECT json_group_array(json(part.data) ORDER BY part.ordinal)
+                   FROM session_part AS part WHERE part.message_id = message.id
+                 ) AS parts
+                 FROM session_message AS message
+                 WHERE message.session_id = ? ORDER BY message.seq`,
               )
               .all(id),
+            sessionCost: db
+              .query<{ cost: number }, [string]>(
+                'SELECT cost FROM session_v2 WHERE id = ?',
+              )
+              .get(id)?.cost,
             diagnostics: await readDiagnostics(),
           }
         } finally {
@@ -388,23 +406,24 @@ ${newer?.source ?? ''}
         const db = new Database(requireHostEnv(env, 'OPENCODE_DB'))
         try {
           const latest = db
-            .query<{ seq: number; data: string }, [string]>(
-              `SELECT seq, data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq DESC LIMIT 1`,
+            .query<{ id: string }, [string]>(
+              `SELECT id FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq DESC LIMIT 1`,
             )
             .get(id)
           if (!latest) throw new Error('Fixture reply not found in OpenCode 2')
-          const data = JSON.parse(latest.data) as {
-            content: { type: string; text?: string }[]
-          }
-          const part = data.content.find(
-            ({ type, text }) => type === 'text' && text === from,
-          )
+          const part = db
+            .query<{ ordinal: number }, [string, string]>(
+              `SELECT ordinal FROM session_part
+               WHERE message_id = ? AND type = 'text' AND json_extract(data, '$.text') = ?
+               ORDER BY ordinal LIMIT 1`,
+            )
+            .get(latest.id, from)
           if (!part)
             throw new Error('Fixture reply part not found in OpenCode 2')
-          part.text = to
           db.run(
-            'UPDATE session_message SET data = ? WHERE session_id = ? AND seq = ?',
-            [JSON.stringify(data), id, latest.seq],
+            `UPDATE session_part SET data = json_set(data, '$.text', ?)
+             WHERE message_id = ? AND ordinal = ?`,
+            [to, latest.id, part.ordinal],
           )
         } finally {
           db.close()
@@ -453,7 +472,8 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
 `
         : "import { existsSync, readFileSync, unlinkSync } from 'node:fs';"
     }
- export default async function (pi) {
+ ${routingCaptureSource(fixture.routingCapture)}
+  export default async function (pi) {
    globalThis[Symbol.for('cortexkit.anthropic-auth.test-only.relay-account-home')] = 'unchecked';
    const file = ${JSON.stringify(edit)};
    pi.on('context', (event) => {
@@ -589,11 +609,7 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
     )
     return {
       raw,
-      stored: stored
-        .trim()
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => JSON.parse(line)),
+      stored: parseCompleteJsonLines(stored),
       diagnostics: await readDiagnostics(),
     }
   }

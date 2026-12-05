@@ -37,6 +37,8 @@ import {
   nativeAccountReadError,
   nativeLocalRouteAwaitsTornWrite,
   nativeQuotaFailure,
+  nativeVaultPrimaryPin,
+  nativeVaultPrimaryRow,
   projectNativeAccountViews,
 } from './native-account-view.ts'
 import {
@@ -82,6 +84,7 @@ import {
   type NativeRuntimeState,
   readNativeRuntime,
   updateNativeRuntime,
+  updateNativeRuntimeMetadata,
 } from './native-runtime.ts'
 import {
   NativeRuntimeRegistry,
@@ -256,6 +259,7 @@ export interface NativeAccountRuntime {
    */
   getRelayStatusNotes?(): string[]
   read(model?: string): Promise<NativeAccountSnapshot>
+  readDumpEnabled(): Promise<boolean>
   /** Memory-only policy settings for a tracked target; never persist the returned record. */
   resolveSettings?(stored: AccountStorage, model?: string): AccountStorage
   /** No-model settings and every explicit model override, for /claude status. */
@@ -355,13 +359,17 @@ export interface NativeAccountRuntime {
     fence: NativeKnownCredentialSubject | NativeCustodyReceipt,
     delta?: PrimeUsageDelta,
   ): Promise<boolean>
-  /** `purpose` applies to vault accounts only; local accounts always poll. */
+  /**
+   * `purpose` applies to vault accounts only; local accounts always poll.
+   * `onPollReply` sees only this call's usage reading, not the joined view.
+   */
   fetchQuota(
     routeId: string,
     fetchImpl?: typeof fetch,
     signal?: AbortSignal,
     dispatch?: QuotaRequestDispatch,
     purpose?: NativeVaultQuotaPurpose,
+    onPollReply?: (reply: OAuthQuotaSnapshot) => void,
   ): Promise<OAuthQuotaSnapshot>
   fetchProfile(
     routeId: string,
@@ -431,6 +439,7 @@ export function acquireNativeAccountRuntime(
     updateRelay: (patch) => use().updateRelay(patch),
     getRelayStatusNotes: () => use().getRelayStatusNotes?.() ?? [],
     read: (model) => use().read(model),
+    readDumpEnabled: () => use().readDumpEnabled(),
     resolveSettings: (stored, model) =>
       use().resolveSettings?.(stored, model) ?? stored,
     getSettingsStatus: () => use().getSettingsStatus?.(),
@@ -463,8 +472,8 @@ export function acquireNativeAccountRuntime(
       use().getOrCreateAuthLineage(id, fence),
     incrementPrimeUsage: (id, fence, delta) =>
       use().incrementPrimeUsage(id, fence, delta),
-    fetchQuota: (id, transport, signal, dispatch, purpose) =>
-      use().fetchQuota(id, transport, signal, dispatch, purpose),
+    fetchQuota: (id, transport, signal, dispatch, purpose, onPollReply) =>
+      use().fetchQuota(id, transport, signal, dispatch, purpose, onPollReply),
     fetchProfile: (id, transport, signal) =>
       use().fetchProfile(id, transport, signal),
     fetchProfileForDisplay: (id, transport, signal) =>
@@ -590,6 +599,10 @@ function buildNativeAccountRuntime(
   const shutdown = new AbortController()
   let closing: Promise<void> | undefined
   const quotaPublications = createNativeUsagePublisher('quota')
+  const pendingLocalQuotaErrors = new Map<
+    string,
+    NonNullable<NativeAccountMetadataPatch['lastQuotaRefreshError']>
+  >()
   const metadataPublications = acquireNativeLocalPublisher(paths.runtime)
   const store = createNativePoolStore({
     paths,
@@ -680,7 +693,7 @@ function buildNativeAccountRuntime(
     change: (
       entry: NativeRuntimeEntry,
       previous?: NativeRuntimeEntry,
-    ) => NativeRuntimeEntry,
+    ) => NativeRuntimeEntry | 'unchanged',
     exactAccess: boolean | 'binding' = true,
   ): Promise<boolean> {
     if ((await authority()) !== 'local') return false
@@ -714,6 +727,7 @@ function buildNativeAccountRuntime(
       )
     }
     const [config, state] = nativePoolStoreLocks(paths)
+    const unchanged = new NativeRuntimeError('publication-refused')
     try {
       return await withLock(
         config.path,
@@ -732,10 +746,18 @@ function buildNativeAccountRuntime(
             },
             async (stateLease) => {
               if (!(await matches())) return false
+              const checkPublication = async () => {
+                if (!(await matches()))
+                  throw new NativeRuntimeError('publication-refused')
+                await configLease.assertOwned()
+                await stateLease.assertOwned()
+                // Binding and lease checks yield; custody must be checked last.
+                await localAuthority()
+              }
               await updateNativeRuntime(
                 paths.runtime,
                 paths.storageId,
-                (current) => {
+                async (current) => {
                   const old = current.accounts[binding.rowId]
                   const previous = old?.binding
                   const same =
@@ -743,22 +765,20 @@ function buildNativeAccountRuntime(
                     previous.rowId === binding.rowId &&
                     previous.identity === binding.identity &&
                     previous.credentialEpoch === binding.credentialEpoch
-                  current.accounts[binding.rowId] = change(
-                    same && old ? old : { binding },
-                    old,
-                  )
+                  const next = change(same && old ? old : { binding }, old)
+                  if (next === 'unchanged') {
+                    await checkPublication()
+                    assertHostAuthorityStable()
+                    // The writer holds the runtime lock here. Exit before it
+                    // stages a file, not at the pre-rename check.
+                    throw unchanged
+                  }
+                  current.accounts[binding.rowId] = next
                   return current
                 },
                 {
                   onLockEvent: options.local?.onLockEvent,
-                  beforeRename: async () => {
-                    if (!(await matches()))
-                      throw new NativeRuntimeError('publication-refused')
-                    await configLease.assertOwned()
-                    await stateLease.assertOwned()
-                    // Binding and lease checks yield; custody must be checked last.
-                    await localAuthority()
-                  },
+                  beforeRename: checkPublication,
                   beforePublish: () => localAuthority(),
                 },
               )
@@ -767,6 +787,7 @@ function buildNativeAccountRuntime(
           ),
       )
     } catch (error) {
+      if (error === unchanged) return true
       if (
         (error instanceof NativeRuntimeError &&
           error.code === 'runtime-conflict') ||
@@ -814,7 +835,7 @@ function buildNativeAccountRuntime(
     await localAuthority()
     if (!matches) return false
     try {
-      await updateNativeRuntime(
+      await updateNativeRuntimeMetadata(
         paths.runtime,
         paths.storageId,
         (current) => {
@@ -885,14 +906,14 @@ function buildNativeAccountRuntime(
           }
     const kept = await localWrite(
       subject,
-      (entry, previous) => {
+      (_entry, previous) => {
         const old = previous?.binding
         if (
           old?.kind === 'local' &&
           old.credentialEpoch === binding.credentialEpoch &&
           old.identity === binding.identity
         )
-          return entry
+          return 'unchanged'
         // A new credentialEpoch identifies replacement credentials, not an ordinary
         // token refresh. Discard old identity validation and token backoff. Give OAuth
         // a new Prime deduplication key so a previous credential's quota-start claim
@@ -990,6 +1011,8 @@ function buildNativeAccountRuntime(
           : undefined,
       )
     check()
+    const primaryPin = nativeVaultPrimaryPin(snapshot.settings)
+    const primaryRouteId = nativeVaultPrimaryRow(roster, primaryPin)?.routeId
     for (const account of snapshot.accounts) {
       const lineage =
         mode === 'local'
@@ -998,6 +1021,8 @@ function buildNativeAccountRuntime(
               account.id,
               account.credentialId,
               account.accountIdentity,
+              roster,
+              primaryPin,
             )
       const pending = vault.quotaObservations.quota(
         lineage,
@@ -1006,24 +1031,41 @@ function buildNativeAccountRuntime(
         snapshot.policyStorage,
         now(),
       )
-      if (!pending) continue
-      account.quota = pending.quota
-      if (pending.clearAt) {
+      const vaultRouteId = account.id === 'main' ? primaryRouteId : account.id
+      const heldError =
+        mode === 'local'
+          ? lineage && pendingLocalQuotaErrors.get(lineage)
+          : vaultRouteId
+            ? vault.pendingQuotaFailure(
+                vaultRouteId,
+                account.credentialId,
+                account.accountIdentity,
+              )
+            : undefined
+      if (!pending && !heldError) continue
+      if (pending) account.quota = pending.quota
+      if (
+        heldError &&
+        heldError.checkedAt >= (account.lastQuotaRefreshError?.checkedAt ?? -1)
+      )
+        account.lastQuotaRefreshError = heldError
+      if (pending?.clearAt) {
         account.quotaErrorClearedAt = Math.max(
           account.quotaErrorClearedAt ?? 0,
           pending.clearAt,
         )
-        if (
-          (account.lastQuotaRefreshError?.checkedAt ?? Infinity) <=
-          account.quotaErrorClearedAt
-        )
-          delete account.lastQuotaRefreshError
       }
+      if (
+        account.lastQuotaRefreshError &&
+        account.lastQuotaRefreshError.checkedAt <=
+          (account.quotaErrorClearedAt ?? -1)
+      )
+        delete account.lastQuotaRefreshError
       if (account.id === 'main')
         snapshot.policyStorage.quota = {
           ...snapshot.policyStorage.quota,
           mainQuota: account.quota,
-          mainQuotaCheckedAt: account.quota.checkedAt,
+          mainQuotaCheckedAt: account.quota?.checkedAt,
           mainQuotaErrorClearedAt: account.quotaErrorClearedAt,
           mainLastQuotaApiError: account.lastQuotaRefreshError,
         }
@@ -1281,6 +1323,25 @@ function buildNativeAccountRuntime(
       projectedFrom.set(view.snapshot, view)
       lastSnapshot = view.snapshot
       return view.snapshot
+    },
+    async readDumpEnabled() {
+      const { mode, store: selectedStore } = await selectedStorage()
+      const settings = await readNativePoolSettings(
+        selectedStore.readSettings(),
+      )
+      if (settings.status !== 'ready')
+        throw new NativeRuntimeError('publication-refused')
+      // Recheck the custody mode (local accounts or the vault) after reading
+      // vault settings, so a mode switch cannot enable a dump from the old store.
+      if (mode === 'claustrum') await requireMode(mode)
+      check()
+      const { dump } = runtimeSettings.resolve({ dump: settings.settings.dump })
+      return (
+        dump !== null &&
+        typeof dump === 'object' &&
+        !Array.isArray(dump) &&
+        Object.getOwnPropertyDescriptor(dump, 'enabled')?.value === true
+      )
     },
     peek: () => lastSnapshot,
     async authorizeLocal(routeId, request = {}) {
@@ -1637,7 +1698,11 @@ function buildNativeAccountRuntime(
       const selected = await selectedStorage()
       const service = await runtimeSettings.prepareWrite()
       const fallbackFile = runtimeSettings.fallbackFile()
-      if (!service && fallbackFile !== undefined) {
+      if (
+        !service &&
+        fallbackFile !== undefined &&
+        !runtimeSettings.legacyImportRefused()
+      ) {
         // The settings file is in charge but unavailable; a legacy write would be lost.
         const stored = await selected.store.readSettings()
         return {
@@ -1758,16 +1823,17 @@ function buildNativeAccountRuntime(
           return settings
         }
         captured.before = captureNativeSettingsEffectFields(settings)
-        if (!options.settingsDiagnostic?.importRaceLost)
-          return legacyNativeSettings(await mutate(settings))
-        // Keep the original intact until we know none of the changed fields
-        // will be ignored after the next start adopts the settings file.
+        // Keep the original intact: the import can fail while the mutator
+        // runs. A file-managed edit to the legacy store would be lost on
+        // adoption, even if the import record has not been written yet.
         const next = await mutate(structuredClone(settings))
         if (
-          changesNativeFileSettings(settings, next) &&
-          (await runtimeSettings.racedImportBlocksFileWrite())
+          options.settingsDiagnostic?.importRefused &&
+          changesNativeFileSettings(settings, next)
         ) {
-          restartRequired = true
+          restartRequired = runtimeSettings.legacyImportRefused()
+          // An in-process import may have succeeded while the mutator ran.
+          redirected = !restartRequired
           return settings
         }
         return legacyNativeSettings(next)
@@ -1781,7 +1847,10 @@ function buildNativeAccountRuntime(
       if (redirected) {
         // Adopt the user file, then write there; the legacy store is untouched.
         await runtimeSettings.prepareAction()
-        if (!(await runtimeSettings.prepareWrite()))
+        if (
+          !(await runtimeSettings.prepareWrite()) &&
+          !runtimeSettings.legacyImportRefused()
+        )
           // The file is in charge, but this host's import check has not
           // passed yet: neither source may take the write.
           return {
@@ -2099,10 +2168,24 @@ function buildNativeAccountRuntime(
         })),
       )
     },
-    async fetchQuota(routeId, fetchImpl = fetch, signal, dispatch, purpose) {
+    async fetchQuota(
+      routeId,
+      fetchImpl = fetch,
+      signal,
+      dispatch,
+      purpose,
+      onPollReply,
+    ) {
       const snapshot = await runtime.read()
       if (snapshot.mode === 'claustrum')
-        return vault.fetchQuota(routeId, fetchImpl, signal, dispatch, purpose)
+        return vault.fetchQuota(
+          routeId,
+          fetchImpl,
+          signal,
+          dispatch,
+          purpose,
+          onPollReply,
+        )
       if (purpose === 'background-cache') throw new QuotaRefreshDeferred()
       const before = snapshot.accounts.find((row) => row.id === routeId)
       const result = await fetchReading(
@@ -2115,7 +2198,7 @@ function buildNativeAccountRuntime(
             fetchImpl: transport,
             now,
           }),
-        async (error, attempt) => {
+        (error, attempt) => {
           const matched =
             before?.binding &&
             before.binding.rowId === attempt.binding.rowId &&
@@ -2131,6 +2214,14 @@ function buildNativeAccountRuntime(
             matched?.lastQuotaRefreshError,
           )
           if (failure) {
+            // Keep the new backoff visible while a separate publication waits on disk.
+            const lineage = nativeLocalQuotaLineage(attempt.binding)
+            if (
+              lineage &&
+              failure.checkedAt >=
+                (pendingLocalQuotaErrors.get(lineage)?.checkedAt ?? -1)
+            )
+              pendingLocalQuotaErrors.set(lineage, failure)
             const pending = runtime.publishLocal(
               attempt.subject,
               {
@@ -2138,8 +2229,12 @@ function buildNativeAccountRuntime(
               },
               quotaPublications.signal,
             )
-            void quotaPublications.observe(pending)
-            await pending
+            void quotaPublications.observe(
+              pending.finally(() => {
+                if (lineage && pendingLocalQuotaErrors.get(lineage) === failure)
+                  pendingLocalQuotaErrors.delete(lineage)
+              }),
+            )
           }
         },
         dispatch,
@@ -2184,6 +2279,7 @@ function buildNativeAccountRuntime(
             publicationSignal,
           ),
       )
+      onPollReply?.(quota)
       // Callers act on the returned quota at once, so return the reading
       // joined with the account's current quota rather than the raw reading.
       return matched?.quota !== undefined &&
@@ -2241,7 +2337,7 @@ function buildNativeAccountRuntime(
       // Release this vault lease synchronously, as callers of the shared
       // registry rely on the last close releasing its consumer immediately.
       const vaultClosing = vault.close()
-      closing = Promise.all([draining, vaultRouter.drain(), vaultClosing])
+      closing = Promise.all([draining, vaultRouter.close(), vaultClosing])
         .finally(() => Promise.all([store.close(), vaultStore.close()]))
         .then(() => {})
         .finally(() => {
@@ -2277,7 +2373,7 @@ function buildNativeAccountRuntime(
     onFailure?: (
       error: unknown,
       attempt: Extract<NativeRefreshResult, { status: 'usable' }>,
-    ) => Promise<void>,
+    ) => void,
     dispatch?: QuotaRequestDispatch,
   ) {
     const combined = AbortSignal.any([
@@ -2369,7 +2465,7 @@ function buildNativeAccountRuntime(
         error instanceof NativeRuntimeError
           ? error
           : nativeAccountReadError(error, responseStatus)
-      await onFailure?.(safe, served)
+      onFailure?.(safe, served)
       throw safe
     }
     check(combined)

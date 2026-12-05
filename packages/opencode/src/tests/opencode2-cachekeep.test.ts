@@ -943,7 +943,7 @@ test('OpenCode 2 aborted attempt ends its old target even if late 2xx headers ar
   await f.live()
 
   const manager = keeperFor(f.paths.storageId).manager
-  const before = manager.trackedRequest('ses_oc2_keep')
+  expect(manager.trackedRequest('ses_oc2_keep')).toBeDefined()
   const abort = new AbortController()
   const draft = await f.prepare(
     undefined,
@@ -952,8 +952,8 @@ test('OpenCode 2 aborted attempt ends its old target even if late 2xx headers ar
     abort.signal,
   )
   abort.abort()
-  await f.respond(draft)
-  expect(before).toBeDefined()
+  expect(manager.trackedRequest('ses_oc2_keep')).toBeUndefined()
+  await expect(f.respond(draft)).rejects.toBe(abort.signal.reason)
   expect(manager.trackedRequest('ses_oc2_keep')).toBeUndefined()
 })
 
@@ -1040,7 +1040,7 @@ test('an older OC2 abort cannot unblock or replace a newer in-flight real turn',
   await f.timers.fire()
   expect(f.sent).toHaveLength(0)
   await f.respond(newer)
-  await f.respond(older)
+  await expect(f.respond(older)).rejects.toBe(abort.signal.reason)
 
   const manager = keeperFor(f.paths.storageId).manager
   expect(manager.trackedRequest('ses_oc2_keep')?.bodyText).toContain(
@@ -2048,7 +2048,14 @@ test('OpenCode 2 saves pending recovery thinking before server disposal returns'
 })
 
 async function exerciseRoundKeepWarm(
-  end: 'restart' | 'idle' | 'account' | 'concurrent',
+  end:
+    | 'restart'
+    | 'idle'
+    | 'account'
+    | 'concurrent'
+    | 'target-400-touch'
+    | 'round-touch'
+    | 'regenerate-usage',
 ) {
   const f = await fixture()
   await f.setQuota('first')
@@ -2069,9 +2076,12 @@ async function exerciseRoundKeepWarm(
   const sessionID = 'ses_oc2_round_warm'
   const credit = 'credit-sentinel-oc2-warm'
   const usage = { input_tokens: 20, cache_read_input_tokens: 300 }
-  const reply = (model: string, refused = false) => {
+  const reply = (model: string, refused = false, responseUsage = usage) => {
     const frames = [
-      { type: 'message_start', message: { id: `msg_${model}`, model, usage } },
+      {
+        type: 'message_start',
+        message: { id: `msg_${model}`, model, usage: responseUsage },
+      },
       ...(!refused
         ? [
             {
@@ -2107,8 +2117,13 @@ async function exerciseRoundKeepWarm(
   }
   const warmStarted = Promise.withResolvers<AbortSignal>()
   const warmRelease = Promise.withResolvers<void>()
+  let resendAcceptedAt: number | undefined
   const send = async (request: Request) => {
     const body = (await request.json()) as { model: string; max_tokens: number }
+    if (end === 'target-400-touch' && body.model === source) {
+      f.advance(1_000)
+      resendAcceptedAt = f.now()
+    }
     if (end === 'concurrent' && body.max_tokens === 0) {
       warmStarted.resolve(request.signal)
       await warmRelease.promise
@@ -2121,7 +2136,13 @@ async function exerciseRoundKeepWarm(
           content: [],
           stop_reason: 'end_turn',
         })
-      : reply(body.model)
+      : reply(
+          body.model,
+          false,
+          end === 'regenerate-usage'
+            ? { input_tokens: 47, cache_read_input_tokens: 911 }
+            : usage,
+        )
   }
   f.setSend(send)
   // The native adapter's extra physical sends use the host fetch. Warm sends
@@ -2152,8 +2173,45 @@ async function exerciseRoundKeepWarm(
     { role: 'assistant', content: 'answer' },
     { role: 'user', content },
   ]
+  if (end === 'regenerate-usage') {
+    const rewrite = wireTransform.rewriteRequestBody
+    // Omit the previous reply ID so regenerating can send the same signed body.
+    const spy = spyOn(wireTransform, 'rewriteRequestBody').mockImplementation(
+      (body, options) =>
+        rewrite(body, {
+          ...options,
+          cacheDiagnosticsPreviousMessageId: undefined,
+        }),
+    )
+    cleanups.push(() => spy.mockRestore())
+  }
   const original = await prepare(first)
   await f.respond(original, reply(source))
+  if (end === 'regenerate-usage') {
+    const { manager } = keeperFor(f.paths.storageId)
+    for (let i = 0; i < 100 && !manager.trackedRequest(sessionID); i++)
+      await Bun.sleep(10)
+    const tracked = manager.trackedRequest(sessionID)
+    expect(tracked).toBeDefined()
+    const record = spyOn(manager, 'recordAcceptedUsage')
+    cleanups.push(() => record.mockRestore())
+    const regenerated = await prepare(first)
+    const joined = await f.respond(regenerated, reply(source, true), false)
+    expect(await joined.text()).toContain('answer')
+    const retry = await f.sent.at(-1)?.clone().json()
+    expect(retry).toMatchObject({ model: target })
+    expect(record.mock.calls).toContainEqual([
+      sessionID,
+      tracked?.bodyText,
+      expect.objectContaining(usage),
+    ])
+    expect(manager.trackedRequest(sessionID)?.bodyText).toBe(tracked?.bodyText)
+    expect(manager.trackedPolicyState(sessionID)).toMatchObject({
+      prefixTokens: 300,
+      inputTokens: 320,
+    })
+    return
+  }
   const refused = append(first, 'refused suffix')
   const refusedSend = await prepare(refused)
   const joined = await f.respond(refusedSend, reply(source, true), false)
@@ -2180,6 +2238,14 @@ async function exerciseRoundKeepWarm(
     }
     return
   }
+  const reports: Array<Record<string, unknown>> = []
+  if (end === 'target-400-touch' || end === 'round-touch') {
+    const policies = runnerPolicies(reports)
+    policies.set(sessionID, {
+      ttl: 'long',
+      ...(end === 'target-400-touch' && { keep_warm: 'off' }),
+    })
+  }
   const round = await prepare(append(refused, 'new primary on round'))
   const roundBody = await round.request.clone().text()
   expect(JSON.parse(roundBody)).toMatchObject({
@@ -2187,9 +2253,42 @@ async function exerciseRoundKeepWarm(
     thread: { type: 'create' },
   })
   expect(await hasValidRequestBodySignature(roundBody)).toBe(true)
-  await f.respond(round, reply(target))
-
+  if (end === 'target-400-touch') {
+    reports.length = 0
+    const recovered = await f.respond(
+      round,
+      new Response('bad request', { status: 400 }),
+      false,
+    )
+    expect(recovered.status).toBe(200)
+    expect(resendAcceptedAt).toBeDefined()
+    f.advance(1_000)
+    expect(await recovered.text()).toContain('answer')
+    await Bun.sleep(10)
+    expect(reports.filter((row) => row.kind === 'billing')).toContainEqual(
+      expect.objectContaining({
+        outcome: 'completed',
+        status: 200,
+        model: source,
+      }),
+    )
+    expect(reports.filter((row) => row.kind === 'cache_touch')).toEqual([
+      {
+        kind: 'cache_touch',
+        at: resendAcceptedAt,
+        ttl_ms: 3_600_000,
+        source: 'response',
+      },
+    ])
+    return
+  }
+  reports.length = 0
   const owner = keeperFor(f.paths.storageId)
+  const requestedModelState = owner.manager.trackedPolicyState(sessionID)
+  await f.respond(
+    round,
+    reply(target, false, { input_tokens: 47, cache_read_input_tokens: 911 }),
+  )
   expect(owner.roundNotices.snapshot()).toContainEqual(
     expect.objectContaining({
       sessionId: sessionID,
@@ -2205,6 +2304,23 @@ async function exerciseRoundKeepWarm(
   expect(owner.manager.trackedRequest(sessionID)?.bodyText).not.toContain(
     'refused suffix',
   )
+  if (end === 'round-touch') {
+    await Bun.sleep(10)
+    expect(reports.filter((row) => row.kind === 'cache_touch')).toEqual([
+      {
+        kind: 'cache_touch',
+        at: expect.any(Number),
+        ttl_ms: 3_600_000,
+        source: 'response',
+      },
+    ])
+    expect(requestedModelState?.prefixTokens).toBe(300)
+    expect(owner.manager.trackedPolicyState(sessionID)).toMatchObject({
+      prefixTokens: 300,
+      inputTokens: 320,
+      lastRealRequestAt: requestedModelState?.lastRealRequestAt,
+    })
+  }
   f.due()
   await f.timers.fire()
   const warmByModel = new Map<string, { wire: string; headers: Headers }>()
@@ -2220,6 +2336,7 @@ async function exerciseRoundKeepWarm(
   expect(warmByModel.get(source)?.wire).toContain('clean source prefix only')
   expect(warmByModel.get(source)?.wire).not.toContain('refused suffix')
   expect([...warmByModel.keys()]).toEqual([source])
+  if (end === 'round-touch') return
   if (end === 'account') {
     const before = f.sent.length
     await f.store.remove('first')
@@ -2324,6 +2441,12 @@ test('OpenCode 2 stops warming the requested-model prefix if the account disappe
   exerciseRoundKeepWarm('account'))
 test('OpenCode 2 does not abort an in-flight requested-model warm when a round step starts', () =>
   exerciseRoundKeepWarm('concurrent'))
+test('OC2 target 400 recovered to a completed 200 reports a touch', () =>
+  exerciseRoundKeepWarm('target-400-touch'))
+test('OC2 a live round response touch leaves keep-warm on the requested-model prefix', () =>
+  exerciseRoundKeepWarm('round-touch'))
+test('OC2 a regenerated request does not apply the in-stream retry usage to the source template', () =>
+  exerciseRoundKeepWarm('regenerate-usage'))
 
 const CACHE_KEEP_SLOT = Symbol.for(
   'cortexkit.anthropic-auth.opencode2.cachekeep.v3',
@@ -4339,6 +4462,132 @@ function runnerPolicies(reports: Array<Record<string, unknown>>) {
   return policies
 }
 
+async function prepareClientModeOpus() {
+  const reports: Array<Record<string, unknown>> = []
+  const policies = runnerPolicies(reports)
+  const sessionID = 'ses_oc2_keep'
+  const model = 'claude-opus-5-5'
+  policies.set(sessionID, { ttl: 'long', keep_warm: 'off' })
+  const f = await fixture()
+  await f.setQuota('first')
+  const draft = await f.prepare(undefined, { model, stream: true }, sessionID)
+  expect(draft.request.headers.get('x-client-request-id')).toBeTruthy()
+  expect(draft.request.headers.get('anthropic-beta')).toContain(
+    SERVER_SIDE_FALLBACK_BETA,
+  )
+  const wireBody = await draft.request.clone().json()
+  expect(wireBody).toMatchObject({ model, stream: true })
+  expect(wireBody).not.toHaveProperty('fallbacks')
+  return { f, draft, model, reports }
+}
+
+function clientModeOpusReply(
+  model: string,
+  stopReason: 'end_turn' | 'refusal',
+) {
+  const frames = [
+    {
+      type: 'message_start',
+      message: {
+        id: 'msg_ordinary',
+        model,
+        usage: { input_tokens: 2, cache_read_input_tokens: 128 },
+      },
+    },
+    {
+      type: 'content_block_start',
+      index: 0,
+      content_block: { type: 'text', text: 'answer' },
+    },
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'message_delta',
+      delta: { stop_reason: stopReason },
+      usage: { output_tokens: 2 },
+    },
+    { type: 'message_stop' },
+  ]
+  return new Response(
+    frames
+      .map(
+        (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+      )
+      .join(''),
+    { headers: { 'content-type': 'text/event-stream' } },
+  )
+}
+
+test('OC2 ordinary client-mode Opus 5.5 acceptance reports a response touch', async () => {
+  const { f, draft, model, reports } = await prepareClientModeOpus()
+  const accepted = await f.respond(
+    draft,
+    clientModeOpusReply(model, 'end_turn'),
+    false,
+  )
+  expect(accepted.status).toBe(200)
+  expect(await accepted.text()).toContain('answer')
+  expect(f.sent).toHaveLength(0)
+  for (
+    let i = 0;
+    i < 100 && !reports.some((row) => row.kind === 'billing');
+    i++
+  )
+    await Bun.sleep(10)
+  expect(reports.filter((row) => row.kind === 'billing')).toContainEqual(
+    expect.objectContaining({
+      kind: 'billing',
+      outcome: 'completed',
+      status: 200,
+    }),
+  )
+  expect(reports.filter((row) => row.kind === 'cache_touch')).toEqual([
+    {
+      kind: 'cache_touch',
+      at: expect.any(Number),
+      ttl_ms: 3_600_000,
+      source: 'response',
+    },
+  ])
+})
+
+test('OC2 an upstream 200 refusal that serves no retry still reports a response touch', async () => {
+  const { f, draft, model, reports } = await prepareClientModeOpus()
+  const fetch = spyOn(globalThis, 'fetch')
+  cleanups.push(() => fetch.mockRestore())
+  const accepted = await f.respond(
+    draft,
+    clientModeOpusReply(model, 'refusal'),
+    false,
+  )
+  expect(accepted.status).toBe(200)
+  const body = await accepted.text()
+  expect(body).toContain('answer')
+  expect(body).toContain('"stop_reason":"refusal"')
+  expect(
+    fetch.mock.calls.filter(([url]) => String(url).endsWith('/v1/messages')),
+  ).toHaveLength(0)
+  await Bun.sleep(10)
+  expect(reports.filter((row) => row.kind === 'cache_touch')).toEqual([
+    {
+      kind: 'cache_touch',
+      at: expect.any(Number),
+      ttl_ms: 3_600_000,
+      source: 'response',
+    },
+  ])
+})
+
+test('OC2 a client-mode request that returns an upstream non-2xx reports no response touch', async () => {
+  const { f, draft, reports } = await prepareClientModeOpus()
+  const rejected = await f.respond(
+    draft,
+    new Response('bad request', { status: 400 }),
+  )
+  expect(rejected.status).toBe(400)
+  await Bun.sleep(10)
+  expect(reports.filter((row) => row.kind === 'cache_touch')).toEqual([])
+})
+
 /** A runner hours window six hours from now, so no warm can fall inside it. */
 function hoursAway() {
   const hhmm = (at: number) => new Date(at).toISOString().slice(11, 16)
@@ -4427,14 +4676,15 @@ test('OC2 model-request billing carries the keep-warm state each step leaves', a
     cache: { ttl_ms: 3_600_000, warming: { on: true } },
   })
 
-  // A failed attempt still carries no cache facts, warming included.
+  // A failed attempt carries no cache lifetime or warming facts. Its only
+  // cache fact is the thread decision for the request it tried to send.
   const failed = await f.prepare()
   await f
     .respond(failed, Response.json({ type: 'error' }, { status: 500 }))
     .catch(() => {})
   const [refused] = await modelBilling(reports)
   expect(refused).toMatchObject({ outcome: 'failed' })
-  expect(refused?.cache).toBeUndefined()
+  expect(Object.keys(refused?.cache ?? {})).toEqual(['chain'])
 
   policies.set('ses_oc2_keep', { keep_warm: 'hours', hours: hoursAway() })
   await f.live()

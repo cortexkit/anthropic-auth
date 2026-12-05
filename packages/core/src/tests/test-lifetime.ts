@@ -103,34 +103,26 @@ export class TestLifetime {
 /** Associate each test's fixtures with its async body so a late cleanup cannot remove another test's files. */
 export function createTestLifetimeSuite() {
   const context = new AsyncLocalStorage<TestLifetime>()
-  const lifetimes = new Set<TestLifetime>()
+  let awaitingTeardown: TestLifetime | undefined
   const current = () => {
     const lifetime = context.getStore()
     if (!lifetime) throw new Error('Test fixture has no body lifetime')
     return lifetime
   }
   afterEach(async () => {
-    const results = await Promise.allSettled(
-      [...lifetimes].map(async (lifetime) => {
-        try {
-          await lifetime.finish()
-        } finally {
-          lifetimes.delete(lifetime)
-        }
-      }),
-    )
-    const failures = results.filter((result) => result.status === 'rejected')
-    if (failures.length)
-      throw new AggregateError(
-        failures.map((result) => result.reason),
-        'Test fixture teardown failed',
-      )
+    const lifetime = awaitingTeardown
+    // Bun can advance to the next case without cancelling a timed-out hook.
+    // Clear the slot before waiting so a later hook cannot wait for this case.
+    awaitingTeardown = undefined
+    await lifetime?.finish()
   })
   const wrapBody =
     <Args extends unknown[]>(body: (...args: Args) => unknown) =>
     (...args: Args) => {
+      if (awaitingTeardown)
+        throw new Error('Test lifetimes require serial cases')
       const lifetime = new TestLifetime()
-      lifetimes.add(lifetime)
+      awaitingTeardown = lifetime
       return context.run(lifetime, () => lifetime.runBody(() => body(...args)))
     }
   return {

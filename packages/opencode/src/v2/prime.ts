@@ -1,4 +1,5 @@
 import {
+  AUXILIARY_REQUEST_TIMEOUT_MS,
   buildPrimeRequestBody,
   effectiveRelayTransport,
   type NativeAccountRuntime,
@@ -9,6 +10,7 @@ import {
   type PrimeSendResult,
   primeAccountEvidence,
   primeAccountMatches,
+  raceWithSignal,
 } from '@cortexkit/anthropic-auth-core'
 import type { Attempt, RequestScope } from '@cortexkit/common-auth/opencode2'
 import {
@@ -87,6 +89,8 @@ export function createNativePrime(options: {
         let status: number | undefined
         let delivered = false
         let discarded = false
+        let deadline: AbortSignal | undefined
+        let signal: AbortSignal | undefined
         // Prime never reads an error body it does not classify. Cancelling the
         // adapter's response body retires this send's credentials before the
         // cancel reaches the connection, so Prime does not wait for the
@@ -125,7 +129,10 @@ export function createNativePrime(options: {
             if (value === null) headers.delete(name)
             else headers.set(name, value)
           }
-          const final = new Request(request, { headers })
+          request.signal.throwIfAborted()
+          deadline = AbortSignal.timeout(AUXILIARY_REQUEST_TIMEOUT_MS)
+          signal = AbortSignal.any([request.signal, deadline])
+          const final = new Request(request, { headers, signal })
           const physical = await (options.fetch ?? fetch)(final)
           dispatched ||=
             attempt.data?.dispatch !== 'http-relay' ||
@@ -155,9 +162,11 @@ export function createNativePrime(options: {
             : await native.adapter.limitFromResponse?.({
                 status: response.status,
                 headers: response.headers,
-                body: () => response.clone().text(),
+                body: () =>
+                  raceWithSignal(signal, () => response.clone().text()),
                 attempt,
               })
+          signal.throwIfAborted()
           if (
             limit &&
             /^(vault-newer|local-newer|relay-direct):/.test(limit.reason) &&
@@ -193,7 +202,9 @@ export function createNativePrime(options: {
               error: 'Native Prime upstream refused the request',
             }
           }
-          const data = record(await response.json())
+          const data = record(
+            await raceWithSignal(signal, () => response.json()),
+          )
           const usage = record(data.usage)
           const delta = {
             inputTokens:
@@ -227,6 +238,12 @@ export function createNativePrime(options: {
             ms: performance.now() - started,
             usage: delta,
           }
+        } catch (error) {
+          // The upstream can receive Prime even if no headers come back.
+          // Mark the expired send as dispatched so the quota window isn't primed twice.
+          if (deadline?.aborted && signal?.reason === deadline.reason)
+            dispatched = true
+          throw error
         } finally {
           await native.adapter.onAttemptEnd?.(attempt, {
             status,

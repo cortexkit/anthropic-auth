@@ -6,6 +6,7 @@ import { gunzipSync } from 'node:zlib'
 import {
   __setLogTestSink,
   type AccountStorage,
+  CLAUDE_SONNET_5_5_MODEL_ID,
   getLogLevel,
   PROMPT_CACHE_DEFAULT_TTL_MS,
   PrimeManager,
@@ -19,6 +20,7 @@ import {
   stickyRouteFamilyForModel,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
+import type { Provider } from '@earendil-works/pi-ai'
 import {
   type ExtensionAPI,
   type ExtensionCommandContext,
@@ -50,7 +52,7 @@ let now: number
 let sends: Array<{ headers: Headers; text: string }>
 let polls: number
 let quotaResponse: () => Promise<Response>
-let messageResponse: () => Response
+let messageResponse: (signal: AbortSignal) => Response
 const intervals = new Set<ReturnType<typeof setInterval>>()
 const timeouts = new Map<
   ReturnType<typeof setTimeout>,
@@ -152,7 +154,7 @@ beforeEach(async () => {
           },
         )
       }
-      return messageResponse()
+      return messageResponse(request.signal)
     },
     { preconnect: originalFetch.preconnect },
   )
@@ -269,6 +271,47 @@ test('Pi Prime enabled with a due account fires once through the signed model tr
   expect([...timeouts.values()].map((timer) => timer.ms)).toEqual([90_000])
 })
 
+test('Pi Prime aborts a stalled success body at the physical send deadline without resending', async () => {
+  const native = await fixture()
+  const manager = native.prime!.manager
+  const evidence = (await manager.options.getAccountEvidence('main'))!
+  const deadline = new AbortController()
+  const reachedBody = Promise.withResolvers<AbortSignal>()
+  let closeBody: (() => void) | undefined
+  messageResponse = (signal) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"usage":'))
+          const abort = () => controller.error(signal.reason)
+          signal.addEventListener('abort', abort, { once: true })
+          closeBody = () => {
+            signal.removeEventListener('abort', abort)
+            if (!signal.aborted) controller.close()
+          }
+        },
+        pull() {
+          reachedBody.resolve(signal)
+        },
+      }),
+    )
+  const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
+  const outcome = manager.options.sendPrime('main', evidence)
+  try {
+    const signal = await reachedBody.promise
+    expect(timeout).toHaveBeenCalledWith(30_000)
+    expect(signal.aborted).toBe(false)
+    deadline.abort(new DOMException('Deadline', 'TimeoutError'))
+    expect(signal.aborted).toBe(true)
+    expect(await outcome).toMatchObject({ ok: false, dispatched: true })
+    expect(sends).toHaveLength(1)
+  } finally {
+    timeout.mockRestore()
+    closeBody?.()
+    await outcome
+  }
+})
+
 for (const changed of [false, true]) {
   test(`Pi Prime checks the lineage on direct 401 retry (${changed ? 'changed' : 'same'})`, async () => {
     const native = await fixture()
@@ -382,6 +425,25 @@ test('Pi Prime uses direct dispatch even with a configured relay', async () => {
   }
 })
 
+test('Pi /claude queues lane start for the registered Anthropic model, not the legacy API', async () => {
+  await fixture(false)
+  const transcript = SessionManager.create(
+    directory,
+    join(directory, 'transcripts'),
+  )
+  const { invoke, model, queued } = await laneStartCommand(transcript)
+
+  expect(await invoke(model)).toContain(
+    'Claude lane start queued in this session.',
+  )
+  expect(queued).toHaveLength(1)
+
+  const refusal = await invoke({ ...model, api: 'anthropic-messages' })
+  expect(refusal).toBeTruthy()
+  expect(refusal).not.toContain('Claude lane start queued in this session.')
+  expect(queued).toHaveLength(1)
+})
+
 test.each(['string', 'single-block'] as const)(
   'Pi /claude queues lane start as a visible turn that warms the session cache (%s)',
   (shape) => runLaneStart(shape),
@@ -392,6 +454,60 @@ test('Pi answers a lane delivery with other content as a normal turn', () =>
 
 test('Pi lane stays out of the thread and predecessor when a human prompt arrives during routing', () =>
   runLaneStart('single-block', true))
+
+async function laneStartCommand(transcript: SessionManager) {
+  let anthropic: Provider | undefined
+  const commands = new Map<
+    string,
+    Parameters<ExtensionAPI['registerCommand']>[1]
+  >()
+  const queued: Parameters<ExtensionAPI['sendUserMessage']>[] = []
+  const handlers = new Map<
+    string,
+    (event: unknown, context: unknown) => Promise<void>
+  >()
+  await cortexKitPiAnthropicAuth({
+    on: (
+      name: string,
+      handler: (event: unknown, context: unknown) => Promise<void>,
+    ) => handlers.set(name, handler),
+    registerProvider(provider: Provider) {
+      if (provider.id === 'anthropic') anthropic = provider
+    },
+    registerCommand: (
+      name: string,
+      definition: Parameters<ExtensionAPI['registerCommand']>[1],
+    ) => commands.set(name, definition),
+    sendUserMessage: (...args: Parameters<ExtensionAPI['sendUserMessage']>) => {
+      queued.push(args)
+    },
+  } as unknown as ExtensionAPI)
+  const model = anthropic
+    ?.getModels()
+    .find((candidate) => candidate.id === CLAUDE_SONNET_5_5_MODEL_ID)
+  if (!model) throw new Error('Pi did not register the Anthropic model')
+  async function invoke(model?: ExtensionCommandContext['model']) {
+    const notices: string[] = []
+    let picked = false
+    await commands.get('claude')?.handler('', {
+      model,
+      hasUI: true,
+      sessionManager: transcript,
+      ui: {
+        notify: (text: string) => notices.push(text),
+        async select(title: string, choices: string[]) {
+          if (picked) return undefined
+          if (title === 'Claude')
+            return choices.find((choice) => choice.startsWith('Extras'))
+          picked = true
+          return choices.find((choice) => choice === 'Fire lane start')
+        },
+      },
+    } as unknown as ExtensionCommandContext)
+    return notices.join('\n')
+  }
+  return { invoke, model, queued, handlers }
+}
 
 async function runLaneStart(
   shape: 'string' | 'single-block' | 'mixed',
@@ -409,7 +525,7 @@ async function runLaneStart(
       },
     ],
   })
-  const modelId = 'claude-sonnet-5-5'
+  const modelId = CLAUDE_SONNET_5_5_MODEL_ID
   const transcript = SessionManager.create(
     directory,
     join(directory, 'transcripts'),
@@ -431,50 +547,7 @@ async function runLaneStart(
     }),
   ).toMatchObject({ accountId: 'fallback' })
   await router.drain()
-
-  const commands = new Map<
-    string,
-    Parameters<ExtensionAPI['registerCommand']>[1]
-  >()
-  const queued: Parameters<ExtensionAPI['sendUserMessage']>[] = []
-  const handlers = new Map<
-    string,
-    (event: unknown, context: unknown) => Promise<void>
-  >()
-  await cortexKitPiAnthropicAuth({
-    on: (
-      name: string,
-      handler: (event: unknown, context: unknown) => Promise<void>,
-    ) => handlers.set(name, handler),
-    registerProvider() {},
-    registerCommand: (
-      name: string,
-      definition: Parameters<ExtensionAPI['registerCommand']>[1],
-    ) => commands.set(name, definition),
-    sendUserMessage: (...args: Parameters<ExtensionAPI['sendUserMessage']>) => {
-      queued.push(args)
-    },
-  } as unknown as ExtensionAPI)
-  async function invoke(model?: ExtensionCommandContext['model']) {
-    const notices: string[] = []
-    let picked = false
-    await commands.get('claude')?.handler('', {
-      model,
-      hasUI: true,
-      sessionManager: transcript,
-      ui: {
-        notify: (text: string) => notices.push(text),
-        async select(title: string, choices: string[]) {
-          if (picked) return undefined
-          if (title === 'Claude')
-            return choices.find((choice) => choice.startsWith('Extras'))
-          picked = true
-          return choices.find((choice) => choice === 'Fire lane start')
-        },
-      },
-    } as unknown as ExtensionCommandContext)
-    return notices.join('\n')
-  }
+  const { invoke, model, queued, handlers } = await laneStartCommand(transcript)
 
   const refusal = await invoke()
   expect(refusal).toBeTruthy()
@@ -482,18 +555,6 @@ async function runLaneStart(
   expect(queued).toHaveLength(0)
   expect(sends).toHaveLength(0)
 
-  const model: NonNullable<ExtensionCommandContext['model']> = {
-    id: modelId,
-    name: 'Claude Sonnet 5.5',
-    api: 'anthropic-messages',
-    provider: 'anthropic',
-    baseUrl: 'https://api.anthropic.com',
-    reasoning: true,
-    input: ['text'],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 200_000,
-    maxTokens: 64_000,
-  }
   const notice = await invoke(model)
   const marker = '[lane start] — automated cache warm; no response needed.'
   expect(queued).toEqual([

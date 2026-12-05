@@ -4,14 +4,21 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import {
+  ClaustrumCredentialError,
   mutateVaultRoster,
   readVaultRoster,
 } from '@cortexkit/common-auth/claustrum'
 import { acquireRefreshFileLock, lockPathFor } from '@cortexkit/common-auth/fs'
+import { logger } from '../logger.ts'
 import {
   acquireNativeAccountRuntime,
   createNativeAccountRuntime,
 } from '../native-account-runtime.ts'
+import {
+  applyNativeMetadataPatch,
+  type NativeAccountMetadataPatch,
+  nativeQuotaFailure,
+} from '../native-account-view.ts'
 import type {
   NativeCustodyClient,
   NativeCustodyReceipt,
@@ -25,6 +32,7 @@ import {
   updateNativeRuntime,
   updateNativeRuntimeOptional,
 } from '../native-runtime.ts'
+import { createNativeUsagePublisher } from '../native-usage-publication.ts'
 import { nativeVaultPaths } from '../native-vault-paths.ts'
 import {
   createNativeVaultRuntime,
@@ -33,8 +41,10 @@ import {
 } from '../native-vault-runtime.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
 import { createNativePoolStore } from '../pool-store.ts'
+import { QuotaManager } from '../quota-manager.ts'
 import { initializeNativeTestAuthority } from './native-authority-fixture.ts'
 import { createTestLifetimeSuite } from './test-lifetime.ts'
+import { vaultOutageClock } from './vault-outage-clock.ts'
 
 const { test, deferCleanup, gate, trackDetached } = createTestLifetimeSuite()
 const uuid = '11111111-2222-4333-8444-555555555555'
@@ -133,6 +143,7 @@ async function fixture() {
   return {
     vaultPaths,
     enrollmentFile,
+    client,
     options,
     runtime,
     store,
@@ -344,6 +355,481 @@ async function runtimeEntry(f: Fixture) {
   expect(entries).toHaveLength(1)
   return entries[0]
 }
+
+function quotaFailure(status: number) {
+  return nativeQuotaFailure(
+    Object.assign(new Error('synthetic quota failure'), { status }),
+    uuid,
+    now + 100,
+  )
+}
+
+test('a held vault rename publishes twenty ordered mixed usage patches in two writes', async () => {
+  const f = await fixture()
+  const receipt = await f.runtime.authorize('main')
+  await f.runtime.publish(receipt, { lastUsed: now - 1 })
+  const initial = await runtimeEntry(f)
+  if (!initial) throw new Error('Missing fixture runtime entry')
+  const patches = Array.from(
+    { length: 20 },
+    (_, i): NativeAccountMetadataPatch => {
+      const window = {
+        checkedAt: now + i,
+        usedPercent: i,
+        remainingPercent: 100 - i,
+      }
+      return {
+        lastUsed: now + i,
+        quota: {
+          accountIdentity: uuid,
+          source: 'headers',
+          checkedAt: now + i,
+          ...(i % 2 === 0 ? { five_hour: window } : { seven_day: window }),
+        },
+        quotaErrorClearedAt: now + i,
+        quotaErrorGeneration: i,
+        lastQuotaRefreshError: quotaFailure(i % 2 === 0 ? 429 : 503),
+      }
+    },
+  )
+  const expected = patches.reduce(applyNativeMetadataPatch, initial)
+  const entered = gate()
+  const release = gate()
+  let renames = 0
+  const rename = filesystem.rename
+  const spy = spyOn(filesystem, 'rename').mockImplementation(
+    async (src, dest) => {
+      if (dest === f.vaultPaths.runtime && ++renames === 1) {
+        entered.open()
+        await release.wait
+      }
+      return rename(src, dest)
+    },
+  )
+  deferCleanup(() => spy.mockRestore())
+  const first = f.runtime.publish(receipt, patches[0]!)
+  trackDetached(first)
+  try {
+    await Promise.race([entered.wait, first])
+    expect(renames).toBe(1)
+    const burst = Promise.all(
+      patches.slice(1).map((patch) => f.runtime.publish(receipt, patch)),
+    )
+    trackDetached(burst)
+    release.open()
+    expect(await first).toBe(true)
+    expect(await burst).toEqual(Array(19).fill(true))
+    expect(await runtimeEntry(f)).toEqual(expected)
+    expect(renames).toBe(2)
+  } finally {
+    release.open()
+  }
+}, 15_000)
+
+async function fixtureWithRuntimeDeadline() {
+  const f = await fixture()
+  const clock = vaultOutageClock(now)
+  let jump = false
+  let restore = () => {}
+  let attempts = 0
+  const runtime = createNativeVaultRuntime({
+    ...f.options,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    onLockEvent(event) {
+      if (event.name !== 'native-runtime' || event.type !== 'acquiring') return
+      attempts++
+      if (!jump) return
+      jump = false
+      let first = true
+      const currentTime = performance.now.bind(performance)
+      const clockSpy = spyOn(performance, 'now').mockImplementation(() => {
+        if (!first) return currentTime() + 16_000
+        first = false
+        return currentTime()
+      })
+      restore = () => clockSpy.mockRestore()
+    },
+  })
+  deferCleanup(() => runtime.close())
+  deferCleanup(() => restore())
+  const receipt = await runtime.authorize('main')
+  await runtime.publish(receipt, { lastUsed: now - 1 })
+  const lock = await acquireRefreshFileLock({
+    path: f.vaultPaths.runtime,
+    name: 'native-runtime',
+    ttlMs: 60_000,
+  })
+  if (!lock) throw new Error('Fixture lock not acquired')
+  deferCleanup(() => lock.release())
+  return {
+    f,
+    receipt,
+    runtime,
+    clock,
+    lock,
+    attempts: () => attempts,
+    async retryTimeout(ms: number) {
+      jump = true
+      try {
+        clock.run(ms)
+        await runtime.drainQuotaPublications()
+      } finally {
+        restore()
+      }
+    },
+    async timeout(): Promise<unknown> {
+      jump = true
+      try {
+        return await runtime
+          .publish(receipt, {
+            lastUsed: now + 5,
+            lastQuotaRefreshError: quotaFailure(429),
+          })
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          )
+      } finally {
+        restore()
+      }
+    },
+  }
+}
+
+test('vault usage retains a timed-out patch and retries it ahead of new usage', async () => {
+  const t = await fixtureWithRuntimeDeadline()
+  expect(await t.timeout()).toBeInstanceOf(NativeRuntimeError)
+  await t.lock.release()
+  const next = t.runtime.publish(t.receipt, {
+    lastQuotaRefreshError: quotaFailure(503),
+  })
+  trackDetached(next)
+  t.clock.run(2_000)
+  expect(await next).toBe(true)
+  expect(await runtimeEntry(t.f)).toMatchObject({
+    lastUsed: now + 5,
+    lastQuotaRefreshError: { status: 503 },
+  })
+})
+
+test('a vault usage lock deadline reports runtime-busy and does not report an I/O failure', async () => {
+  const t = await fixtureWithRuntimeDeadline()
+  const warn = spyOn(logger, 'warn')
+  deferCleanup(() => warn.mockRestore())
+  expect(await t.timeout()).toMatchObject({ code: 'runtime-busy' })
+  expect(warn.mock.calls).toContainEqual([
+    'quota',
+    'Account usage publication unavailable: waiting for the account file lock',
+    { name: 'NativeRuntimeError', code: 'runtime-busy' },
+  ])
+})
+
+test('a superseded vault usage retry stops without acquiring the runtime lock', async () => {
+  const t = await fixtureWithRuntimeDeadline()
+  expect(await t.timeout()).toBeInstanceOf(NativeRuntimeError)
+  const pending = t.runtime.publish(t.receipt, { lastUsed: now + 10 })
+  trackDetached(pending)
+  await t.f.advance(2, t.runtime)
+  const newer = await t.runtime.authorize('main')
+  expect(newer.recordVersion).toBe(2)
+  const attempts = t.attempts()
+  try {
+    t.clock.run(2_000)
+    expect(await pending).toBe(false)
+  } finally {
+    await t.lock.release()
+  }
+  expect(t.attempts()).toBe(attempts)
+  expect(await runtimeEntry(t.f)).toMatchObject({ lastUsed: now - 1 })
+  expect(() => t.clock.run(8_000)).toThrow('No vault timer')
+})
+
+test('vault usage retries at 2, 8, and 30 seconds, warns once, and counts retained data on close', async () => {
+  const t = await fixtureWithRuntimeDeadline()
+  const warn = spyOn(logger, 'warn')
+  const debug = spyOn(logger, 'debug')
+  deferCleanup(() => warn.mockRestore())
+  deferCleanup(() => debug.mockRestore())
+  expect(await t.timeout()).toMatchObject({ code: 'runtime-busy' })
+  const attempts = t.attempts()
+  for (const delay of [2_000, 8_000, 30_000, 30_000])
+    await t.retryTimeout(delay)
+  expect(t.attempts() - attempts).toBe(4)
+  expect(
+    warn.mock.calls.filter((call) =>
+      call[1].includes('waiting for the account file lock'),
+    ),
+  ).toHaveLength(1)
+  await t.runtime.close()
+  expect(
+    debug.mock.calls.filter(
+      (call) => call[1] === 'Account usage publications dropped at shutdown',
+    ),
+  ).toEqual([
+    ['quota', 'Account usage publications dropped at shutdown', { count: 1 }],
+  ])
+  expect(() => t.clock.run(30_000)).toThrow('No vault timer')
+})
+
+test('vault usage overflow drops a superseded recency patch and logs its count', async () => {
+  const f = await fixture()
+  const receipt = await f.runtime.authorize('main')
+  await f.runtime.publish(receipt, { lastUsed: now - 1 })
+  const held = holdNextRuntimeStage(f.vaultPaths.runtime)
+  const debug = spyOn(logger, 'debug')
+  deferCleanup(() => debug.mockRestore())
+  const inFlight = f.runtime.publish(receipt, { lastUsed: now })
+  trackDetached(inFlight)
+  try {
+    await Promise.race([held.staged, inFlight])
+    expect(held.holds()).toBe(1)
+    const oldest = f.runtime.publish(receipt, { lastUsed: now + 999 })
+    const pending = Promise.all(
+      Array.from({ length: 256 }, (_, i) =>
+        f.runtime.publish(receipt, { lastUsed: now + i }),
+      ),
+    )
+    trackDetached(oldest)
+    trackDetached(pending)
+    held.release()
+    expect(await oldest).toBe(true)
+    expect(await pending).toEqual([false, ...Array(255).fill(true)])
+    expect(await runtimeEntry(f)).toMatchObject({ lastUsed: now + 999 })
+    expect(
+      debug.mock.calls.filter(
+        (call) =>
+          call[1] === 'Account usage publications dropped at queue limit',
+      ),
+    ).toEqual([
+      [
+        'quota',
+        'Account usage publications dropped at queue limit',
+        { count: 1 },
+      ],
+    ])
+  } finally {
+    held.release()
+  }
+}, 25_000)
+
+test('vault usage overflow keeps pending quota and backoff ahead of recency patches', async () => {
+  const f = await fixture()
+  const receipt = await f.runtime.authorize('main')
+  await f.runtime.publish(receipt, { lastUsed: now - 1 })
+  const roster = await readVaultRoster(f.vaultPaths.roster)
+  const routeId = roster?.rows[0]?.routeId
+  if (!routeId) throw new Error('Missing fixture route')
+  const held = holdNextRuntimeStage(f.vaultPaths.runtime)
+  const inFlight = f.runtime.publish(receipt, { lastUsed: now })
+  trackDetached(inFlight)
+  try {
+    await Promise.race([held.staged, inFlight])
+    expect(held.holds()).toBe(1)
+    const error = quotaFailure(429)
+    const quota = f.runtime.publish(receipt, {
+      quota: { scoped: [], checkedAt: now, accountIdentity: uuid },
+      lastQuotaRefreshError: error,
+    })
+    const pending = Promise.all(
+      Array.from({ length: 256 }, (_, i) =>
+        f.runtime.publish(receipt, { lastUsed: now + i }),
+      ),
+    )
+    trackDetached(quota)
+    trackDetached(pending)
+    expect(
+      f.runtime.pendingQuotaFailure(routeId, receipt.credentialId, uuid),
+    ).toEqual(error)
+  } finally {
+    held.release()
+  }
+})
+
+test('closing one usage publisher preserves the other lease’s queued patch', async () => {
+  const f = await fixture()
+  const waiting = gate()
+  let watch = false
+  let acquisitions = 0
+  const options = {
+    paths: f.options.paths,
+    host: 'opencode' as const,
+    vault: {
+      ...f.options,
+      onLockEvent(event: { name: string; type: string }) {
+        if (
+          watch &&
+          event.name === 'native-runtime' &&
+          event.type === 'acquiring'
+        ) {
+          acquisitions++
+          waiting.open()
+        }
+      },
+    },
+  }
+  const a = acquireNativeAccountRuntime(options)
+  const b = acquireNativeAccountRuntime(options)
+  deferCleanup(() => a.close())
+  deferCleanup(() => b.close())
+  const receipt = await a.vault.authorize('main')
+  await a.vault.publish(receipt, { lastUsed: now - 1 })
+  const lock = await acquireRefreshFileLock({
+    name: 'native-runtime',
+    path: f.vaultPaths.runtime,
+    ttlMs: 60_000,
+  })
+  if (!lock) throw new Error('Fixture lock not acquired')
+  const firstPublisher = createNativeUsagePublisher('quota')
+  const otherPublisher = createNativeUsagePublisher('quota')
+  watch = true
+  const first = a.vault.publish(
+    receipt,
+    { lastUsed: now + 999 },
+    firstPublisher.signal,
+  )
+  void firstPublisher.observe(first)
+  const other = b.vault.publish(
+    receipt,
+    { lastUsed: now + 5 },
+    otherPublisher.signal,
+  )
+  void otherPublisher.observe(other)
+  try {
+    await waiting.wait
+    await firstPublisher.close()
+    await expect(first).rejects.toBe(firstPublisher.signal.reason)
+    await a.close()
+  } finally {
+    await lock.release()
+  }
+  expect(await other).toBe(true)
+  await otherPublisher.close()
+  expect(acquisitions).toBe(1)
+  expect(await runtimeEntry(f)).toMatchObject({ lastUsed: now + 5 })
+})
+
+test('ordered usage keeps primary, explicit route and reconnected custody authorities separate', async () => {
+  const f = await fixture()
+  const roster = await f.runtime.refresh()
+  const routeId = roster?.rows[0]?.routeId
+  if (!routeId || routeId === 'main')
+    throw new Error('Missing explicit fixture route')
+  const primary = await f.runtime.authorize('main')
+  const explicit = await f.runtime.authorize(routeId)
+  expect(primary.recordVersion).toBe(explicit.recordVersion)
+  await f.runtime.publish(primary, { lastUsed: now - 1 })
+  const held = holdNextRuntimeStage(f.vaultPaths.runtime)
+  const inFlight = f.runtime.publish(primary, { lastUsed: now })
+  trackDetached(Promise.allSettled([inFlight]))
+  try {
+    await Promise.race([held.staged, inFlight])
+    expect(held.holds()).toBe(1)
+    const queuedPrimary = f.runtime.publish(primary, { lastUsed: now + 999 })
+    const queuedExplicit = f.runtime.publish(explicit, { lastUsed: now + 998 })
+    const queued = Promise.allSettled([queuedPrimary, queuedExplicit])
+    trackDetached(queued)
+    const getScoped = f.client.getScoped
+    f.client.getScoped = async (input) => {
+      f.client.getScoped = getScoped
+      throw new ClaustrumCredentialError(
+        'enrollment_revoked',
+        'permanent',
+        'gone',
+      )
+    }
+    await expect(f.runtime.authorize('main')).rejects.toMatchObject({
+      code: 'unavailable',
+    })
+    const reconnected = await f.runtime.authorize('main')
+    expect(reconnected.recordVersion).toBe(primary.recordVersion)
+    const successor = f.runtime.publish(reconnected, { lastUsed: now + 5 })
+    trackDetached(successor)
+    held.release()
+    await expect(inFlight).rejects.toMatchObject({
+      code: 'publication-refused',
+    })
+    for (const result of await queued)
+      expect(result).toMatchObject({
+        status: 'rejected',
+        reason: { code: 'route-unavailable' },
+      })
+    expect(await successor).toBe(true)
+    expect(await runtimeEntry(f)).toMatchObject({ lastUsed: now + 5 })
+  } finally {
+    held.release()
+  }
+})
+
+test('a held quota failure backoff reaches new QuotaManagers before its save', async () => {
+  const f = await fixture()
+  const waiting = gate()
+  let watch = false
+  const accountRuntime = createNativeAccountRuntime({
+    paths: f.options.paths,
+    host: 'opencode',
+    vault: {
+      ...f.options,
+      onLockEvent(event) {
+        if (
+          watch &&
+          event.name === 'native-runtime' &&
+          event.type === 'acquiring'
+        )
+          waiting.open()
+      },
+    },
+  })
+  deferCleanup(() => accountRuntime.close())
+  await accountRuntime.vault.refresh()
+  const holder = await acquireRefreshFileLock({
+    name: 'native-runtime',
+    path: f.vaultPaths.runtime,
+    ttlMs: 60_000,
+  })
+  if (!holder) throw new Error('Fixture lock not acquired')
+  let requests = 0
+  const transport: typeof fetch = Object.assign(
+    async () => {
+      requests++
+      return new Response('quota refused', { status: 429 })
+    },
+    { preconnect: fetch.preconnect },
+  )
+  watch = true
+  const first = accountRuntime.vault
+    .fetchQuota('main', transport)
+    .catch((error: unknown) => error)
+  trackDetached(first)
+  try {
+    expect(await Promise.race([first, waiting.wait])).toMatchObject({
+      status: 429,
+    })
+    await waiting.wait
+    const snapshot = await accountRuntime.read()
+    expect(
+      snapshot.accounts.find((account) => account.id === 'main')
+        ?.lastQuotaRefreshError,
+    ).toMatchObject({ status: 429, nextRetryAt: now + 60_000 })
+    const manager = new QuotaManager({
+      now: () => now,
+      storage: snapshot.policyStorage,
+      fetchQuotaSnapshot: () =>
+        accountRuntime.vault.fetchQuota('main', transport),
+    })
+    await expect(manager.refreshMainWithMetadata('main')).rejects.toThrow(
+      'rate-limited',
+    )
+    expect(requests).toBe(1)
+    await holder.assertOwned()
+  } finally {
+    await holder.release()
+  }
+  await accountRuntime.drainQuotaPublications()
+  expect(await runtimeEntry(f)).toMatchObject({
+    lastQuotaRefreshError: { status: 429 },
+  })
+})
 
 function expectRefused(outcome: PromiseSettledResult<unknown>) {
   expect(outcome.status).toBe('rejected')

@@ -78,18 +78,18 @@
   "dependencies": {
     "@clack/prompts": "^1.9.0",
     "@cortexkit/anthropic-auth-core": "2.18.0",
-    "@cortexkit/claustrum-client": "0.21.0",
+    "@cortexkit/claustrum-client": "0.24.0",
     "@cortexkit/private-files": "0.2.2",
-    "@cortexkit/subc-client": "^0.24",
-    "@opentui/core": "0.9.7",
-    "@opentui/solid": "0.9.7",
+    "@cortexkit/subc-client": "^0.28.0",
+    "@opentui/core": "0.9.9",
+    "@opentui/solid": "0.9.9",
     "jsonc-parser": "^3.3.1",
     "solid-js": "1.9.17",
     "xxhash-wasm": "^1.1.0"
   },
   "devDependencies": {
-    "@ai-sdk/anthropic": "4.0.105",
+    "@ai-sdk/anthropic": "4.0.111",
     "@cortexkit/opencode-sidebar": "0.3.0",
-    "@opencode/plugin": "2.3.2"
+    "@opencode/plugin": "2.4.2"
   }
 }

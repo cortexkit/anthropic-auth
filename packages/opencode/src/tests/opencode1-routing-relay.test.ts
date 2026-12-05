@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn } from 'bun:test'
+import * as timers from 'node:timers/promises'
 import { gunzipSync } from 'node:zlib'
 import {
+  SELECTION_WAIT_ENDED_MESSAGE,
   sessionCacheActivity,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
@@ -374,6 +376,9 @@ describe('OC1 shared routing relay', () => {
                   : {
                       five_hour: {
                         utilization: paidBackup ? 100 : 0,
+                        ...(paidBackup && {
+                          resets_at: new Date(now + 3600_000).toISOString(),
+                        }),
                       },
                       seven_day: { utilization: 0 },
                     },
@@ -459,6 +464,53 @@ describe('OC1 shared routing relay', () => {
   const mainBearer = 'Bearer sk-ant-oat01-main-access'
   const fallbackBearer = 'Bearer sk-ant-oat01-fallback-access'
   const healthyFallbackBearer = 'Bearer sk-ant-oat01-third-access'
+
+  test('OC1 stops a selection wait that wakes after the request deadline', async () => {
+    const f = await fixture()
+    let now = Date.now()
+    let asks = 0
+    const date = spyOn(Date, 'now').mockImplementation(() => now)
+    const realSleep = timers.setTimeout
+    const sleep = spyOn(timers, 'setTimeout').mockImplementation(
+      <T>(
+        ms?: number,
+        value?: T,
+        options?: Parameters<typeof realSleep>[2],
+      ) => {
+        if (ms !== 1_000 || asks !== 1) return realSleep<T>(ms, value, options)
+        now += 240_001
+        return realSleep<T>(0, value, options)
+      },
+    )
+    setRouting(() => ({
+      accountFor: async () => {
+        if (++asks === 1)
+          return {
+            refused: {
+              code: 'account_selection_refused',
+              routing_code: 'account_selection_unavailable',
+              retry_after_secs: 1,
+            },
+          }
+        // If a second ask escapes the deadline, restore the credential clock
+        // so the test fails on the extra ask, not on token expiry.
+        date.mockRestore()
+        return { account_id: syntheticMainAccountUuid, credential_id: 'local' }
+      },
+    }))
+    try {
+      const response = await f.send()
+      expect(asks).toBe(1)
+      expect(response.status).toBe(403)
+      expect(await response.json()).toMatchObject({
+        error: { message: SELECTION_WAIT_ENDED_MESSAGE },
+      })
+      expect(f.sends).toEqual([])
+    } finally {
+      sleep.mockRestore()
+      date.mockRestore()
+    }
+  })
 
   for (const mode of ['main-first', 'fallback-first'] as const) {
     test.each(['poll', 'rounded headers', 'past reset', 'stale poll'] as const)(

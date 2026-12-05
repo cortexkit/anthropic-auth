@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { gunzipSync } from 'node:zlib'
+import type { CacheChain } from '../cache-chain.ts'
 import {
   extractBillingHeaderCCH,
   hasValidRequestBodySignature,
@@ -9,8 +10,13 @@ import { FALLBACK_CREDIT_PLACEHOLDER } from '../fallback-credit.ts'
 import {
   dispatchRefusalFallback,
   type RefusalFallbackDispatchOptions,
+  resendRefusalFallbackSource,
 } from '../refusal-fallback-dispatch.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from '../server-fallback-usage.ts'
+
+type ChargeBasis = NonNullable<
+  RefusalFallbackDispatchOptions['billing']['chargeBasis']
+>
 
 const fable = 'claude-fable-5-2'
 const opus5 = 'claude-opus-5'
@@ -104,6 +110,7 @@ async function setup(
   const reports: Parameters<
     NonNullable<RefusalFallbackDispatchOptions['onBillingReport']>
   >[] = []
+  const twoReports = Promise.withResolvers<void>()
   const options: RefusalFallbackDispatchOptions = {
     sourceModel: fable,
     origin: {
@@ -132,9 +139,19 @@ async function setup(
       sessionId: 'session',
       requestKind: 'primary',
     },
-    onBillingReport: (...report) => reports.push(report),
+    onBillingReport: (...report) => {
+      reports.push(report)
+      if (reports.length === 2) twoReports.resolve()
+    },
   }
-  return { options, sends, replies, admissions, reports }
+  return {
+    options,
+    sends,
+    replies,
+    admissions,
+    reports,
+    twoReports: twoReports.promise,
+  }
 }
 
 function at<T>(list: T[], index = 0): T {
@@ -381,10 +398,11 @@ test('refused continuation sends full source shape as a target create', async ()
       ...short.messages,
     ],
   }
-  const { options, sends } = await setup({
+  const { options, sends, reports, twoReports } = await setup({
     bodyText: await signRequestBody(JSON.stringify(short)),
     fullBodyText: JSON.stringify(full),
   })
+  options.billing.cacheChain = { continued: true }
   await dispatchRefusalFallback(origin(), options).text()
   expect(sends).toHaveLength(1)
   const { system, ...rest } = JSON.parse(at(sends).bodyText)
@@ -398,10 +416,173 @@ test('refused continuation sends full source shape as a target create', async ()
   })
   expect(system[0].text).toStartWith('x-anthropic-billing-header:')
   expect(await hasValidRequestBodySignature(at(sends).bodyText)).toBe(true)
+  await twoReports
+  expect(
+    reports.find(([, attempt]) => !attempt.refusalRetry)?.[0].cache,
+  ).toEqual({
+    chain: { continued: true },
+  })
+  expect(
+    reports.find(([, attempt]) => attempt.refusalRetry)?.[0].cache,
+  ).toEqual({
+    chain: { continued: false, reason: 'request_changed' },
+  })
 })
 
+test.each([
+  [
+    'create',
+    'subscription_included',
+    { continued: false, reason: 'history_changed' },
+  ],
+  [
+    undefined,
+    'subscription_included',
+    { continued: false, reason: 'rejected' },
+  ],
+  ['create', 'subscription_included', undefined],
+  [undefined, 'metered_api', undefined],
+] satisfies [string | undefined, ChargeBasis, CacheChain | undefined][])(
+  'same-shape refusal retry (%s, %s, %j) only carries a source conversation chain',
+  async (thread, chargeBasis, cacheChain) => {
+    const body = { ...input, ...(thread && { thread: { type: thread } }) }
+    const { options, sends, reports, twoReports } = await setup({
+      bodyText: await signRequestBody(JSON.stringify(body)),
+    })
+    options.billing = {
+      ...options.billing,
+      chargeBasis,
+      cacheChain,
+      cacheWarmingAfter: () => Promise.resolve(),
+      cacheWarming: () => ({ on: true }),
+    }
+    await dispatchRefusalFallback(origin(), options).text()
+    await twoReports
+    expect(sends).toHaveLength(1)
+    expect(JSON.parse(at(sends).bodyText).thread).toEqual(body.thread)
+    const refused = reports.find(([, attempt]) => !attempt.refusalRetry)?.[0]
+    const retried = reports.find(([, attempt]) => attempt.refusalRetry)?.[0]
+    expect(refused?.cache).toEqual(
+      cacheChain ? { chain: cacheChain } : undefined,
+    )
+    expect(retried?.cache).toEqual({
+      warming: { on: true },
+      ...(chargeBasis !== 'metered_api' && {
+        chain: cacheChain ?? { continued: false, reason: 'not_chained' },
+      }),
+    })
+  },
+)
+
+test.each([
+  ['success', { continued: false, reason: 'first' }, 'subscription_included'],
+  ['failure', { continued: true }, 'subscription_included'],
+  ['success', undefined, 'subscription_included'],
+  ['success', { continued: true }, 'metered_api'],
+] satisfies [string, CacheChain | undefined, ChargeBasis][])(
+  'threadless requested-model resend reports its own chain on %s (%j, %s)',
+  async (outcome, cacheChain, chargeBasis) => {
+    const { options, sends, replies } = await setup()
+    const callbacks: [string, string, CacheChain | undefined][] = []
+    const original = rejected('target rejected')
+    if (outcome === 'failure') {
+      replies.push(() => {
+        throw new Error('transport failed')
+      })
+    }
+    const resent = await resendRefusalFallbackSource(
+      original,
+      JSON.stringify({ ...input, thread: { type: 'create' } }),
+      {
+        ...options,
+        billing: { cacheChain, chargeBasis },
+        observeResendResponse(response, model, chain) {
+          callbacks.push(['success', model, chain])
+          return response
+        },
+        onResendFailure(model, chain) {
+          callbacks.push(['failure', model, chain])
+        },
+      },
+      () => true,
+      () => {},
+      () => true,
+    )
+    await resent.text()
+    expect(sends).toHaveLength(1)
+    expect(JSON.parse(at(sends).bodyText)).not.toHaveProperty('thread')
+    expect(callbacks).toEqual([
+      [
+        outcome,
+        fable,
+        cacheChain && chargeBasis !== 'metered_api'
+          ? { continued: false, reason: 'not_chained' }
+          : undefined,
+      ],
+    ])
+  },
+)
+
+// A send rejected by a local check before its transport started sent nothing.
+test.each([true, false])(
+  'a refusal retry rejected with wasSent %p records a failed row only if it was sent',
+  async (wasSent) => {
+    const { options, replies, reports } = await setup()
+    const rejection = new Error('rejected before a response')
+    replies.push(() => {
+      throw rejection
+    })
+    options.wasSent = (error) => {
+      expect(error).toBe(rejection)
+      return wasSent
+    }
+    await dispatchRefusalFallback(origin(), options).text()
+    // Reports are delivered on timers in order; the retry's would come first.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(
+      reports.flatMap(([report, attempt]) =>
+        attempt.refusalRetry ? [report] : [],
+      ),
+    ).toEqual(wasSent ? [expect.objectContaining({ outcome: 'failed' })] : [])
+  },
+)
+
+test.each([true, false])(
+  'a source resend rejected with wasSent %p reports a failure only if it was sent',
+  async (wasSent) => {
+    const { options, sends, replies } = await setup()
+    const rejection = new Error('rejected before a response')
+    replies.push(() => {
+      throw rejection
+    })
+    const failures: string[] = []
+    const original = rejected('target rejected')
+    const resent = await resendRefusalFallbackSource(
+      original,
+      JSON.stringify(input),
+      {
+        ...options,
+        wasSent: (error) => {
+          expect(error).toBe(rejection)
+          return wasSent
+        },
+        onResendFailure(model) {
+          failures.push(model)
+        },
+      },
+      () => true,
+      () => {},
+      () => true,
+    )
+    expect(resent).toBe(original)
+    expect(sends).toHaveLength(1)
+    expect(failures).toEqual(wasSent ? [fable] : [])
+  },
+)
 test('wrong-model credit error moves to the next target under fresh authority', async () => {
   const { options, sends, admissions, replies, reports } = await setup()
+  options.hostRequestId = 'host-request'
+  options.billing.attemptId = 'origin-attempt'
   replies.push(
     () =>
       Response.json(
@@ -444,11 +625,64 @@ test('wrong-model credit error moves to the next target under fresh authority', 
   expect(errorBody).toContain(FALLBACK_CREDIT_PLACEHOLDER)
   expect(errorBody).not.toContain(credit)
   await Bun.sleep(10)
-  expect(reports.map(([report]) => [report.model, report.outcome])).toEqual([
-    [fable, 'completed'],
-    [opus48, 'failed'],
-    [opus5, 'completed'],
-  ])
+  const rows = reports.map(([report]) => report)
+  expect(reports).toHaveLength(1 + sends.length)
+  const refused = rows.find((row) => row.model === fable)
+  const rejected = rows.find((row) => row.model === opus48)
+  const answered = rows.find((row) => row.model === opus5)
+  expect(refused).toMatchObject({
+    attemptId: 'origin-attempt',
+    model: fable,
+    outcome: 'completed',
+    fallback: {
+      hostRequestId: 'host-request',
+      requestedModel: fable,
+      role: 'refused',
+      by: 'client',
+      category: 'cyber',
+    },
+  })
+  expect(rejected).toMatchObject({
+    attemptId: expect.any(String),
+    model: opus48,
+    outcome: 'failed',
+  })
+  expect(rejected).not.toHaveProperty('fallback')
+  expect(answered).toMatchObject({
+    attemptId: expect.any(String),
+    model: opus5,
+    outcome: 'completed',
+    fallback: {
+      hostRequestId: 'host-request',
+      requestedModel: fable,
+      role: 'answer',
+      by: 'client',
+      cause: 'refused_here',
+      category: 'cyber',
+      credited: true,
+    },
+  })
+  expect(new Set(rows.map((row) => row.attemptId)).size).toBe(3)
+})
+
+test('a send-error target reports a failed row without fallback facts or credit bytes', async () => {
+  const { options, reports, replies, sends, twoReports } = await setup()
+  options.hostRequestId = 'host-request'
+  replies.push(() => {
+    throw new Error(`gateway echoed ${credit}`)
+  })
+  assertStandingRefusal(await dispatchRefusalFallback(origin(), options).text())
+  expect(JSON.parse(at(sends).bodyText).fallback_credit_token).toBe(credit)
+  await twoReports
+  const rows = reports.map(([row]) => row)
+  expect(rows.find((row) => row.model === fable)).toMatchObject({
+    outcome: 'completed',
+    fallback: { hostRequestId: 'host-request', role: 'refused' },
+  })
+  const failed = rows.find((row) => row.model === opus48)
+  expect(failed).toMatchObject({ outcome: 'failed' })
+  expect(failed).not.toHaveProperty('fallback')
+  expect(JSON.stringify(rows)).not.toContain(credit)
 })
 
 test('exhausted unchanged targets get one folded retry on the first unused model', async () => {

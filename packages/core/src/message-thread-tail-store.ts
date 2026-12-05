@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants, type Stats } from 'node:fs'
 import { lstat, mkdir, open, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { getHostDataHome } from './host-paths.ts'
 import {
   createWindowsOwnerOnly,
@@ -17,6 +18,9 @@ const HASH = /^[a-f0-9]{64}$/
 const MAX_RECORD_BYTES = 4096
 const MAX_SESSIONS = 1024
 const READ_TIMEOUT_MS = 50
+const WRITE_RETRY_MS = 100
+const DRAIN_TIMEOUT_MS = 400
+const WRITE_LEASE_MS = 10_000
 const SWEEP_INTERVAL_MS = 60_000
 const LONG_LIFETIME_MS = 3_600_000
 
@@ -34,6 +38,38 @@ export interface FullCacheTail {
 interface Entry {
   continued: boolean
   tail: FullCacheTail
+}
+
+type AssertOwned = () => Promise<void>
+type ActiveSave = { path: string; published?: Stats }
+type DeleteBoundary = {
+  queuedAt: number
+  activeSave?: ActiveSave
+  priorSave?: Stats
+  priorRead?: Stats
+  target?: { stat: Stats | undefined }
+}
+type Change = {
+  run: (retry?: { previous: Stats | undefined }) => Promise<void>
+  deletion?: DeleteBoundary
+}
+type ParkedRetry = { ready: Promise<void>; cancel: () => void }
+
+function sameEntry(stat: Stats, other: Stats | undefined): boolean {
+  return (
+    stat.dev === other?.dev &&
+    stat.ino === other.ino &&
+    stat.ctimeMs === other.ctimeMs
+  )
+}
+
+function rememberEntry(entries: Map<string, Stats>, path: string, stat: Stats) {
+  entries.delete(path)
+  entries.set(path, stat)
+  const oldest = entries.keys().next().value
+  if (entries.size > MAX_SESSIONS && oldest !== undefined) {
+    entries.delete(oldest)
+  }
 }
 
 export function fullCacheTailExpired(
@@ -96,6 +132,14 @@ function entryFromBytes(bytes: Buffer): Entry | undefined {
 export class MessageThreadTailStore {
   readonly directory: string
   private writes: Promise<void> = Promise.resolve()
+  private readonly pending = new Set<string>()
+  private readonly changes = new Map<string, Change>()
+  private readonly retries = new Map<string, ParkedRetry>()
+  private readonly published = new Map<string, Stats>()
+  private readonly observed = new Map<string, Stats>()
+  private activeSave?: ActiveSave
+  private writeGeneration = 0
+  private closed = false
   private nextSweep = 0
 
   constructor(
@@ -169,13 +213,20 @@ export class MessageThreadTailStore {
 
   async load(session: string): Promise<Entry | undefined> {
     const path = this.pathFor(session)
+    const generation = this.writeGeneration
     const read = async () => {
       if (!(await this.directoryReady(false))) return undefined
       const stat = await lstat(path)
       const entry = await this.read(path, stat)
+      if (entry && this.isLive(generation))
+        rememberEntry(this.observed, path, stat)
       // Return expired records so request preparation still logs `expired`.
       if (entry && fullCacheTailExpired(entry.tail, this.now()))
-        this.enqueue(() => this.removeUnchanged(path, stat))
+        this.enqueue(generation, async () => {
+          await this.withWriteLock(generation, (assertOwned) =>
+            this.removeUnchanged(path, stat, assertOwned),
+          )
+        })
       return entry
     }
     let cancelTimeout: (() => void) | undefined
@@ -193,8 +244,45 @@ export class MessageThreadTailStore {
     }
   }
 
-  private enqueue(action: () => Promise<void>): void {
-    this.writes = this.writes.then(action).catch(() => {})
+  private isLive(generation: number): boolean {
+    return !this.closed && generation === this.writeGeneration
+  }
+
+  private assertLive(generation: number): void {
+    if (!this.isLive(generation))
+      throw new Error('Thread tail work was retired')
+  }
+
+  private enqueue(generation: number, action: () => Promise<void>): void {
+    this.writes = this.writes
+      .then(() => (this.isLive(generation) ? action() : undefined))
+      .catch(() => {})
+  }
+
+  private async withWriteLock(
+    generation: number,
+    action: (assertOwned: AssertOwned) => Promise<void>,
+  ) {
+    // Serialize background saves and cleanup across cooperating hosts. Older
+    // hosts ignore the lease, and a process paused past expiry can lose it.
+    this.assertLive(generation)
+    const lock = await acquireRefreshFileLock({
+      path: join(this.directory, 'tails'),
+      name: 'write',
+      ttlMs: WRITE_LEASE_MS,
+      renew: true,
+    })
+    if (!lock) return false
+    try {
+      this.assertLive(generation)
+      await action(async () => {
+        await lock.assertOwned()
+        this.assertLive(generation)
+      })
+      return true
+    } finally {
+      await lock.release()
+    }
   }
 
   changed(
@@ -202,43 +290,199 @@ export class MessageThreadTailStore {
     tail: FullCacheTail | undefined,
     continued: boolean,
   ) {
+    if (this.closed) return
     const path = this.pathFor(session)
-    this.enqueue(async () => {
-      if (!(await this.directoryReady(Boolean(tail)))) return
-      const now = this.now()
-      if (tail && !fullCacheTailExpired(tail, now)) {
-        const data = JSON.stringify({ v: 1, continued, tail })
-        if (Buffer.byteLength(data) <= MAX_RECORD_BYTES)
-          await this.publish(path, data)
-        else await rm(path, { force: true })
-      } else await rm(path, { force: true })
-      await this.prune(now)
+    const queuedAt = Date.now()
+    const generation = this.writeGeneration
+    const deletion: DeleteBoundary | undefined = tail
+      ? this.changes.get(path)?.deletion
+      : {
+          queuedAt,
+          activeSave:
+            this.activeSave?.path === path ? this.activeSave : undefined,
+          priorSave: this.published.get(path),
+          priorRead: this.observed.get(path),
+        }
+    this.retries.get(path)?.cancel()
+    const run: Change['run'] = async (retry) => {
+      const canRetry = () =>
+        this.isLive(generation) && this.changes.get(path) === change
+      if (retry && !canRetry()) return
+      const activeSave: ActiveSave | undefined = tail ? { path } : undefined
+      this.activeSave = activeSave
+      let parked = false
+      try {
+        if (!(await this.directoryReady(Boolean(tail)))) return
+        const previous = retry ? retry.previous : await this.entryStat(path)
+        // Keep the first observation even if acquiring the lease fails. A
+        // replacing save must not rebind the delete to a different file.
+        if (deletion && !deletion.target) {
+          // Filesystem ctime can lag the wall clock across milliseconds.
+          // Don't use a finer clock to guess at order within the same tick;
+          // keep a same-tick peer file unless we already saw its identity.
+          deletion.target = {
+            stat:
+              previous &&
+              (previous.ctimeMs < deletion.queuedAt ||
+                sameEntry(previous, deletion.activeSave?.published) ||
+                sameEntry(previous, deletion.priorSave) ||
+                sameEntry(previous, deletion.priorRead))
+                ? previous
+                : undefined,
+          }
+        }
+        const target = deletion?.target?.stat
+        const acquired = await this.withWriteLock(
+          generation,
+          async (assertOwned) => {
+            const assertLive = async () => {
+              await assertOwned()
+              if (retry && !canRetry())
+                throw new Error('Thread tail retry was canceled')
+            }
+            const assertCurrent = async () => {
+              if (retry) {
+                // A delayed save must not replace a peer's file. The delete
+                // boundary has its own identity check instead of this time test.
+                const current = await this.entryStat(path)
+                if (
+                  current &&
+                  (current.ctimeMs >= queuedAt || !sameEntry(current, previous))
+                )
+                  throw new Error('Thread tail retry was superseded')
+              }
+              await assertLive()
+            }
+            const now = this.now()
+            let published = false
+            try {
+              if (!tail) {
+                if (target) await this.removeUnchanged(path, target, assertLive)
+              } else {
+                if (retry) await assertCurrent()
+                if (!fullCacheTailExpired(tail, now)) {
+                  const data = JSON.stringify({ v: 1, continued, tail })
+                  if (
+                    activeSave &&
+                    Buffer.byteLength(data) <= MAX_RECORD_BYTES
+                  ) {
+                    await this.publish(path, data, assertCurrent, activeSave)
+                    published = true
+                  } else if (!deletion) await this.remove(path, assertCurrent)
+                }
+              }
+            } finally {
+              // A save only supersedes a delete boundary once it publishes.
+              if (tail && target && !published)
+                await this.removeUnchanged(path, target, assertLive)
+            }
+            if (!retry || canRetry()) await this.prune(now, assertLive)
+          },
+        )
+        if (!acquired && canRetry()) {
+          this.parkRetry(path, generation, () => run({ previous }))
+          parked = true
+        }
+      } finally {
+        this.activeSave = undefined
+        if (!parked && this.changes.get(path) === change)
+          this.changes.delete(path)
+      }
+    }
+    const change: Change = { run, deletion }
+    // Keep the latest change visible while its queue slot runs or retries.
+    this.changes.set(path, change)
+    if (!this.pending.has(path)) {
+      this.pending.add(path)
+      this.enqueue(generation, async () => {
+        // Once the job starts, a new change gets its own place in the queue.
+        const latest = this.changes.get(path)
+        this.pending.delete(path)
+        await latest?.run()
+      })
+    }
+  }
+
+  private async entryStat(path: string): Promise<Stats | undefined> {
+    return lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return undefined
     })
   }
 
-  private async publish(path: string, data: string): Promise<void> {
+  private parkRetry(
+    path: string,
+    generation: number,
+    run: () => Promise<void>,
+  ) {
+    const { promise: ready, resolve } = Promise.withResolvers<void>()
+    const finish = () => {
+      this.retries.delete(path)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      this.enqueue(generation, run)
+      finish()
+    }, WRITE_RETRY_MS)
+    timer.unref()
+    this.retries.set(path, {
+      ready,
+      cancel: () => {
+        clearTimeout(timer)
+        finish()
+      },
+    })
+  }
+
+  private async publish(
+    path: string,
+    data: string,
+    assertOwned: AssertOwned,
+    activeSave: ActiveSave,
+  ): Promise<void> {
     const temp = `${path}.${randomUUID()}.tmp`
     try {
       if (!(await createWindowsOwnerOnly(temp, data)))
         await writeFile(temp, data, { flag: 'wx', mode: 0o600 })
-      await renameWithWindowsSharingRetry(temp, path)
+      const staged = await lstat(temp).catch(() => undefined)
+      await assertOwned()
+      await renameWithWindowsSharingRetry(temp, path, {}, async () => {
+        await assertOwned()
+        return 'publish'
+      })
+      // Older peers can publish without the lease. Only record a file that
+      // matches our staging inode, not just whatever is now at the destination.
+      if (staged) {
+        const current = await lstat(path).catch(() => undefined)
+        if (current?.dev === staged.dev && current.ino === staged.ino) {
+          activeSave.published = current
+          // A local publication can precede a delete in the same clock tick.
+          rememberEntry(this.published, path, current)
+        }
+      }
     } finally {
       await rm(temp, { force: true })
     }
   }
 
-  private async removeUnchanged(path: string, stat: Stats): Promise<void> {
-    const current = await lstat(path).catch(() => undefined)
-    // Another host process may have published a newer file since the scan.
-    if (
-      current?.dev === stat.dev &&
-      current.ino === stat.ino &&
-      current.ctimeMs === stat.ctimeMs
-    )
-      await rm(path, { force: true })
+  private async remove(path: string, assertOwned: AssertOwned): Promise<void> {
+    await assertOwned()
+    await rm(path, { force: true })
+    this.published.delete(path)
+    this.observed.delete(path)
   }
 
-  private async prune(now: number): Promise<void> {
+  private async removeUnchanged(
+    path: string,
+    stat: Stats,
+    assertOwned: AssertOwned,
+  ): Promise<void> {
+    const current = await lstat(path).catch(() => undefined)
+    // Another host process may have published a newer file since the scan.
+    if (sameEntry(stat, current)) await this.remove(path, assertOwned)
+  }
+
+  private async prune(now: number, assertOwned: AssertOwned): Promise<void> {
     const names = await readdir(this.directory)
     const files = names.filter((name) => FILE.test(name))
     const sweep = now >= this.nextSweep
@@ -256,13 +500,13 @@ export class MessageThreadTailStore {
           if (!stat?.isFile()) return
           if (TEMP.test(name)) {
             if (stat.mtimeMs <= Date.now() - LONG_LIFETIME_MS)
-              await this.removeUnchanged(path, stat)
+              await this.removeUnchanged(path, stat, assertOwned)
             return
           }
           if (sweep) {
             const entry = await this.read(path, stat)
             if (!entry || fullCacheTailExpired(entry.tail, now)) {
-              await this.removeUnchanged(path, stat)
+              await this.removeUnchanged(path, stat, assertOwned)
               return
             }
           }
@@ -272,10 +516,51 @@ export class MessageThreadTailStore {
     }
     live.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)
     for (const { path, stat } of live.slice(MAX_SESSIONS))
-      await this.removeUnchanged(path, stat)
+      await this.removeUnchanged(path, stat, assertOwned)
+  }
+
+  private retireWrites() {
+    this.writeGeneration++
+    this.pending.clear()
+    this.changes.clear()
+    for (const retry of this.retries.values()) retry.cancel()
+  }
+
+  close(): void {
+    this.closed = true
+    this.retireWrites()
   }
 
   async drain(): Promise<void> {
-    await this.writes
+    let done = false
+    const settled = async () => {
+      while (!done) {
+        const writes = this.writes
+        await writes
+        if (done) return
+        if (writes !== this.writes) continue
+        if (!this.retries.size) return
+        await Promise.race(
+          [...this.retries.values()].map((retry) => retry.ready),
+        )
+      }
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        settled(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            // Timed-out work must not start a new rename or removal,
+            // even if it already holds the lease.
+            this.retireWrites()
+            resolve()
+          }, DRAIN_TIMEOUT_MS)
+        }),
+      ])
+    } finally {
+      done = true
+      clearTimeout(timer)
+    }
   }
 }

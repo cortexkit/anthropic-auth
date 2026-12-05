@@ -1,4 +1,6 @@
 import { describe, expect, spyOn, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import * as filesystem from 'node:fs/promises'
 import {
   mkdtemp,
   readdir,
@@ -10,8 +12,12 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as lockFs from '@cortexkit/common-auth/fs'
 import { logger } from '../logger.ts'
-import { MessageThreadTailStore } from '../message-thread-tail-store.ts'
+import {
+  type FullCacheTail,
+  MessageThreadTailStore,
+} from '../message-thread-tail-store.ts'
 import {
   type MessageThreadInput,
   MessageThreadTracker,
@@ -19,6 +25,681 @@ import {
   messageThreadCachePrefix,
   prepareMessageThreadRequest,
 } from '../message-threads.ts'
+
+const boundaryTail: FullCacheTail = {
+  identity: 'a'.repeat(64),
+  messageIndex: 0,
+  blockPath: [0],
+  prefix: 'b'.repeat(64),
+  control: { type: 'ephemeral' },
+  acceptedAt: 1_000,
+}
+const boundaryName = `${createHash('sha256').update('session').digest('hex')}.json`
+const replacementTail = { ...boundaryTail, acceptedAt: 1_001 }
+
+test.each(['observed', 'unobserved'] as const)(
+  'a plain delete respects a same-millisecond peer tail that was %s before submission',
+  async (order) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-plain-delete-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const peer = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const path = join(store.directory, boundaryName)
+    try {
+      peer.changed('session', boundaryTail, false)
+      await peer.drain()
+      if (order === 'observed')
+        expect(await store.load('session')).toEqual({
+          continued: false,
+          tail: boundaryTail,
+        })
+      const { ctimeMs } = await stat(path)
+
+      const clock = spyOn(Date, 'now').mockReturnValue(Math.floor(ctimeMs))
+      try {
+        store.changed('session', undefined, false)
+      } finally {
+        clock.mockRestore()
+      }
+      await store.drain()
+
+      expect(await readdir(store.directory)).toEqual(
+        order === 'observed' ? [] : [boundaryName],
+      )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test('a plain delete leaves a same-millisecond peer replacement published after submission', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-plain-delete-peer-'))
+  const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+  const peer = new MessageThreadTailStore('opencode2', root, () => 1_010)
+  const path = join(store.directory, boundaryName)
+  const staged = `${path}.peer`
+  try {
+    peer.changed('session', boundaryTail, false)
+    await peer.drain()
+    expect(await store.load('session')).toEqual({
+      continued: false,
+      tail: boundaryTail,
+    })
+    await writeFile(
+      staged,
+      JSON.stringify({ v: 1, continued: true, tail: replacementTail }),
+      { mode: 0o600 },
+    )
+
+    const submittedAt = Date.now()
+    const lstat = filesystem.lstat
+    let replaced = false
+    const statAfterPublish = async (...args: Parameters<typeof lstat>) => {
+      if (args[0] !== path) return lstat(...args)
+      // Simulate a writer without the lease publishing after submission
+      // but before the delete observes the path.
+      if (!replaced) {
+        await filesystem.rename(staged, path)
+        replaced = true
+      }
+      const current = await lstat(...args)
+      if (typeof current.ctimeMs === 'number')
+        current.ctimeMs = submittedAt + 0.5
+      return current
+    }
+    const inspect = spyOn(filesystem, 'lstat').mockImplementation(
+      statAfterPublish as typeof lstat,
+    )
+    try {
+      const clock = spyOn(Date, 'now').mockReturnValue(submittedAt)
+      try {
+        store.changed('session', undefined, false)
+      } finally {
+        clock.mockRestore()
+      }
+      await store.drain()
+    } finally {
+      inspect.mockRestore()
+    }
+
+    expect(await store.load('session')).toEqual({
+      continued: true,
+      tail: replacementTail,
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test.each(['in flight', 'parked'] as const)(
+  'a failed replacing save honors a delete that is %s',
+  async (state) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-delete-boundary-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const path = join(store.directory, boundaryName)
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const acquire = lockFs.acquireRefreshFileLock
+    const write = filesystem.writeFile
+    let attempts = 0
+    let failed = false
+    try {
+      store.changed('session', boundaryTail, false)
+      await store.drain()
+      const { ctimeMs } = await stat(path)
+      while (Date.now() <= ctimeMs) await Bun.sleep(1)
+
+      const lock = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+        async (options) => {
+          if (
+            options.path === join(store.directory, 'tails') &&
+            ++attempts === 1
+          ) {
+            entered.resolve()
+            if (state === 'in flight') await release.promise
+            return null
+          }
+          return acquire(options)
+        },
+      )
+      const stage = spyOn(filesystem, 'writeFile').mockImplementation(
+        async (target, data, options) => {
+          if (typeof target === 'string' && target.startsWith(`${path}.`)) {
+            failed = true
+            throw new Error('Cannot stage the replacing tail')
+          }
+          return write(target, data, options)
+        },
+      )
+      try {
+        store.changed('session', undefined, false)
+        await entered.promise
+        // Let the denied lease settle and schedule its retry before replacing it.
+        if (state === 'parked')
+          await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        expect(attempts).toBe(1)
+        store.changed('session', replacementTail, true)
+        release.resolve()
+        await store.drain()
+
+        expect(failed).toBe(true)
+        expect(await store.load('session')).toBeUndefined()
+      } finally {
+        release.resolve()
+        await store.drain()
+        stage.mockRestore()
+        lock.mockRestore()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test.each(['this store', 'a peer store'] as const)(
+  'a failed replacing save distinguishes a same-millisecond publication by %s',
+  async (publisher) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-same-millisecond-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const prior =
+      publisher === 'this store'
+        ? store
+        : new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const path = join(store.directory, boundaryName)
+    const write = filesystem.writeFile
+    let failed = false
+    try {
+      prior.changed('session', boundaryTail, false)
+      await prior.drain()
+      const { ctimeMs } = await stat(path)
+      const stage = spyOn(filesystem, 'writeFile').mockImplementation(
+        async (target, data, options) => {
+          if (typeof target === 'string' && target.startsWith(`${path}.`)) {
+            failed = true
+            throw new Error('Cannot stage the replacing tail')
+          }
+          return write(target, data, options)
+        },
+      )
+      try {
+        const clock = spyOn(Date, 'now').mockReturnValue(Math.floor(ctimeMs))
+        try {
+          store.changed('session', undefined, false)
+          store.changed('session', replacementTail, true)
+        } finally {
+          clock.mockRestore()
+        }
+        await store.drain()
+
+        expect(failed).toBe(true)
+        expect(await store.load('session')).toEqual(
+          publisher === 'this store'
+            ? undefined
+            : { continued: false, tail: boundaryTail },
+        )
+      } finally {
+        stage.mockRestore()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test.each(['failed', 'successful'] as const)(
+  'a %s replacing save preserves the queued delete boundary for a settled tail',
+  async (replacement) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-replacing-save-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const path = join(store.directory, boundaryName)
+    const write = filesystem.writeFile
+    let stagingAttempts = 0
+    const stage = spyOn(filesystem, 'writeFile').mockImplementation(
+      async (target, data, options) => {
+        if (
+          typeof target === 'string' &&
+          target.startsWith(`${path}.`) &&
+          target.endsWith('.tmp')
+        ) {
+          stagingAttempts++
+          if (stagingAttempts === 2 && replacement === 'failed')
+            throw new Error('Cannot stage the replacing tail')
+        }
+        return write(target, data, options)
+      },
+    )
+    const remove = spyOn(filesystem, 'rm')
+    const rename = spyOn(filesystem, 'rename')
+    try {
+      store.changed('session', boundaryTail, false)
+      await store.drain()
+      expect(await store.load('session')).toEqual({
+        continued: false,
+        tail: boundaryTail,
+      })
+      const { ctimeMs } = await stat(path)
+      // The store treats a file from the same millisecond as ambiguous.
+      while (Date.now() <= ctimeMs) await Bun.sleep(1)
+
+      store.changed('session', undefined, false)
+      store.changed('session', replacementTail, true)
+      await store.drain()
+
+      expect(stagingAttempts).toBe(2)
+      if (replacement === 'failed') {
+        expect(await store.load('session')).toBeUndefined()
+        expect(await readdir(store.directory)).toEqual([])
+      } else {
+        expect(await store.load('session')).toEqual({
+          continued: true,
+          tail: replacementTail,
+        })
+        expect(await readdir(store.directory)).toEqual([boundaryName])
+        expect(rename.mock.calls.filter(([, to]) => to === path)).toHaveLength(
+          2,
+        )
+        expect(remove.mock.calls.some(([target]) => target === path)).toBe(
+          false,
+        )
+      }
+    } finally {
+      await store.drain()
+      rename.mockRestore()
+      remove.mockRestore()
+      stage.mockRestore()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test.each(['the active local save', 'a newer peer save'] as const)(
+  'a failed replacing rename honors the queued delete boundary for %s',
+  async (lastWriter) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-replacing-rename-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const peer = new MessageThreadTailStore(
+      'opencode2',
+      join(root, 'peer'),
+      () => 1_010,
+    )
+    const path = join(store.directory, boundaryName)
+    const peerTail = { ...boundaryTail, acceptedAt: 1_002 }
+    const entered = Promise.withResolvers<boolean>()
+    const release = Promise.withResolvers<void>()
+    const rename = filesystem.rename
+    const peerWrites = lastWriter === 'a newer peer save'
+    let attempts = 0
+    let published = false
+    const move = spyOn(filesystem, 'rename').mockImplementation(
+      async (src, dest) => {
+        if (dest !== path) return rename(src, dest)
+        if (++attempts !== 1)
+          throw new Error('Cannot rename the replacing tail')
+        entered.resolve(true)
+        await release.promise
+        await rename(src, dest)
+        published = true
+        // An older host can replace the file without taking the write lease.
+        if (peerWrites) await rename(join(peer.directory, boundaryName), path)
+      },
+    )
+    try {
+      if (peerWrites) {
+        peer.changed('session', peerTail, true)
+        await peer.drain()
+      }
+      store.changed('session', boundaryTail, false)
+      expect(
+        await Promise.race([entered.promise, store.drain().then(() => false)]),
+      ).toBe(true)
+
+      store.changed('session', undefined, false)
+      store.changed('session', replacementTail, true)
+      const submittedAt = Date.now()
+      while (Date.now() <= submittedAt + 1) await Bun.sleep(1)
+      release.resolve()
+      await store.drain()
+
+      expect(published).toBe(true)
+      expect(attempts).toBe(2)
+      if (peerWrites) {
+        expect((await stat(path)).ctimeMs).toBeGreaterThan(submittedAt)
+        expect(await store.load('session')).toEqual({
+          continued: true,
+          tail: peerTail,
+        })
+        expect(await readdir(store.directory)).toEqual([boundaryName])
+      } else {
+        expect(await store.load('session')).toBeUndefined()
+        expect(await readdir(store.directory)).toEqual([])
+      }
+    } finally {
+      release.resolve()
+      await Promise.all([store.drain(), peer.drain()])
+      move.mockRestore()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test('a held tail rename writes only the first and newest tails in a burst', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-coalescing-'))
+  const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const renamed: number[] = []
+  const rename = filesystem.rename
+  const spy = spyOn(filesystem, 'rename').mockImplementation(
+    async (src, dest) => {
+      if (typeof dest === 'string' && dest.startsWith(`${store.directory}/`)) {
+        const { tail } = JSON.parse(await readFile(src, 'utf8'))
+        renamed.push(tail.acceptedAt)
+        if (renamed.length === 1) {
+          entered.resolve()
+          await release.promise
+        }
+      }
+      return rename(src, dest)
+    },
+  )
+  const tail = (acceptedAt: number): FullCacheTail => ({
+    identity: 'a'.repeat(64),
+    messageIndex: 0,
+    blockPath: [0],
+    prefix: 'b'.repeat(64),
+    control: { type: 'ephemeral' },
+    acceptedAt,
+  })
+  try {
+    store.changed('session', tail(1_000), false)
+    await Promise.race([entered.promise, store.drain()])
+    expect(renamed).toEqual([1_000])
+    for (let i = 1; i < 10; i++) store.changed('session', tail(1_000 + i), true)
+    release.resolve()
+    await store.drain()
+    expect(await store.load('session')).toEqual({
+      continued: true,
+      tail: tail(1_009),
+    })
+    expect(renamed).toEqual([1_000, 1_009])
+  } finally {
+    release.resolve()
+    await store.drain()
+    spy.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test.each(['save', 'delete'] as const)(
+  'a contended tail %s retry leaves a newer peer boundary intact',
+  async (change) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-retry-recency-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const peer = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const original: FullCacheTail = {
+      identity: 'a'.repeat(64),
+      messageIndex: 0,
+      blockPath: [0],
+      prefix: 'b'.repeat(64),
+      control: { type: 'ephemeral' },
+      acceptedAt: 1_000,
+    }
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const retried = Promise.withResolvers<void>()
+    const acquire = lockFs.acquireRefreshFileLock
+    let attempts = 0
+    store.changed('session', original, false)
+    await store.drain()
+    const spy = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+      async (options) => {
+        if (options.path === join(store.directory, 'tails')) {
+          attempts++
+          if (attempts === 1) {
+            entered.resolve()
+            await release.promise
+            return null
+          }
+          if (attempts === 3) retried.resolve()
+        }
+        return acquire(options)
+      },
+    )
+    try {
+      const old = { ...original, acceptedAt: 1_001 }
+      store.changed('session', change === 'save' ? old : undefined, false)
+      await entered.promise
+      const fresh = { ...original, acceptedAt: 1_002 }
+      peer.changed('session', fresh, true)
+      await peer.drain()
+      release.resolve()
+      await retried.promise
+      await store.drain()
+      expect(await store.load('session')).toEqual({
+        continued: true,
+        tail: fresh,
+      })
+    } finally {
+      release.resolve()
+      await Promise.all([store.drain(), peer.drain()])
+      spy.mockRestore()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test.each(['drain', 'close'] as const)(
+  'tail store %s stops retrying after its completion',
+  async (stop) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-retry-stop-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const first = Promise.withResolvers<void>()
+    const acquire = lockFs.acquireRefreshFileLock
+    let attempts = 0
+    const spy = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+      async (options) => {
+        if (options.path === join(store.directory, 'tails')) {
+          attempts++
+          first.resolve()
+          return null
+        }
+        return acquire(options)
+      },
+    )
+    try {
+      store.changed(
+        'session',
+        {
+          identity: 'a'.repeat(64),
+          messageIndex: 0,
+          blockPath: [0],
+          prefix: 'b'.repeat(64),
+          control: { type: 'ephemeral' },
+          acceptedAt: 1_000,
+        },
+        false,
+      )
+      await first.promise
+      await store[stop]()
+      const attemptsAtStop = attempts
+      await Bun.sleep(200)
+      expect(attempts).toBe(attemptsAtStop)
+    } finally {
+      spy.mockRestore()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test('a first save waiting for its lease cannot publish after drain times out', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-first-save-drain-'))
+  const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+  const peer = new MessageThreadTailStore('opencode2', root, () => 1_010)
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const acquire = lockFs.acquireRefreshFileLock
+  let hold = true
+  const lock = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+    async (options) => {
+      if (options.path === join(store.directory, 'tails') && hold) {
+        hold = false
+        entered.resolve()
+        await resume.promise
+      }
+      return acquire(options)
+    },
+  )
+  try {
+    store.changed('session', boundaryTail, false)
+    await entered.promise
+    await store.drain()
+    peer.changed('session', replacementTail, true)
+    await peer.drain()
+    resume.resolve()
+    await store.drain()
+
+    expect(await store.load('session')).toEqual({
+      continued: true,
+      tail: replacementTail,
+    })
+  } finally {
+    resume.resolve()
+    await Promise.all([store.drain(), peer.drain()])
+    lock.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a retry already sweeping cannot prune after drain times out', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-sweep-drain-'))
+  const now = 301_010
+  const store = new MessageThreadTailStore('opencode2', root, () => now)
+  const peer = new MessageThreadTailStore(
+    'opencode2',
+    join(root, 'peer'),
+    () => 1_010,
+  )
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const acquire = lockFs.acquireRefreshFileLock
+  const list = filesystem.readdir
+  const path = join(store.directory, boundaryName)
+  let attempts = 0
+  const lock = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+    async (options) => {
+      if (options.path === join(store.directory, 'tails') && ++attempts === 1)
+        return null
+      return acquire(options)
+    },
+  )
+  const scan = spyOn(filesystem, 'readdir').mockImplementation(
+    async (target, options) => {
+      if (target === store.directory) {
+        entered.resolve()
+        await resume.promise
+      }
+      return Reflect.apply(list, filesystem, [target, options])
+    },
+  )
+  try {
+    peer.changed('session', boundaryTail, true)
+    await peer.drain()
+    store.changed('other', { ...replacementTail, acceptedAt: now }, false)
+    await entered.promise
+    expect(attempts).toBe(2)
+    await store.drain()
+
+    // Older hosts can publish while another process still holds the lease.
+    await filesystem.rename(join(peer.directory, boundaryName), path)
+    resume.resolve()
+    await store.drain()
+    expect(JSON.parse(await readFile(path, 'utf8'))).toMatchObject({
+      continued: true,
+      tail: boundaryTail,
+    })
+  } finally {
+    resume.resolve()
+    await Promise.all([store.drain(), peer.drain()])
+    scan.mockRestore()
+    lock.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('expired tail cleanup cannot delete a peer save at the same path', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-cleanup-race-'))
+  let now = 1_010
+  const store = new MessageThreadTailStore('opencode2', root, () => now)
+  const peer = new MessageThreadTailStore('opencode2', root, () => now)
+  const tail: FullCacheTail = {
+    identity: 'a'.repeat(64),
+    messageIndex: 0,
+    blockPath: [0],
+    prefix: 'b'.repeat(64),
+    control: { type: 'ephemeral' },
+    acceptedAt: 1_000,
+  }
+  const deleting = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const published = Promise.withResolvers<boolean>()
+  const contended = Promise.withResolvers<void>()
+  const acquire = lockFs.acquireRefreshFileLock
+  const remove = filesystem.rm
+  const rename = filesystem.rename
+  let path: string | undefined
+  let saved = false
+  const unlinkSpy = spyOn(filesystem, 'rm').mockImplementation(
+    async (target, options) => {
+      if (target === path) {
+        deleting.resolve()
+        await release.promise
+      }
+      return remove(target, options)
+    },
+  )
+  const renameSpy = spyOn(filesystem, 'rename').mockImplementation(
+    async (src, dest) => {
+      await rename(src, dest)
+      if (dest === path) {
+        saved = true
+        published.resolve(true)
+      }
+    },
+  )
+  const lockSpy = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+    async (options) => {
+      const lock = await acquire(options)
+      if (options.path === join(peer.directory, 'tails') && !lock)
+        contended.resolve()
+      return lock
+    },
+  )
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  try {
+    store.changed('session', tail, false)
+    await store.drain()
+    path = join(store.directory, (await readdir(store.directory))[0]!)
+    now += 3_600_000
+    expect(await store.load('session')).toEqual({ continued: false, tail })
+    await Promise.race([deleting.promise, store.drain()])
+    const fresh = { ...tail, acceptedAt: now }
+    peer.changed('session', fresh, true)
+    await contended.promise
+    expect(saved).toBe(false)
+    release.resolve()
+    await store.drain()
+    timeout = setTimeout(() => published.resolve(false), 2_000)
+    expect(await published.promise).toBe(true)
+    expect(await peer.load('session')).toEqual({ continued: true, tail: fresh })
+  } finally {
+    clearTimeout(timeout)
+    release.resolve()
+    await Promise.all([store.drain(), peer.drain()])
+    unlinkSpy.mockRestore()
+    renameSpy.mockRestore()
+    lockSpy.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 type Block = Record<string, unknown>
 type Message = { role: string; content: Block[] }

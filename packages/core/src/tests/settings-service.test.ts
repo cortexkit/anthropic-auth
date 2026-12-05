@@ -10,7 +10,11 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openSettings } from '@cortexkit/common-auth/settings'
+import {
+  type GetOptions,
+  openSettings,
+  type ValueOf,
+} from '@cortexkit/common-auth/settings'
 import { __setLogTestSink, type LogTestRecord } from '../logger.ts'
 import { CLAUDE_MODEL_CAPABILITIES } from '../model-capabilities.ts'
 import { acquireNativeAccountRuntime } from '../native-account-runtime.ts'
@@ -33,6 +37,9 @@ import {
   type SettingsServiceOptions,
 } from '../settings-service.ts'
 import { settingsTestPaths } from './settings-record-paths-fixture.ts'
+
+type Settings = typeof settingsDefinition.settings
+type SettingValue<K extends keyof Settings> = ValueOf<Settings[K]['value']>
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -62,6 +69,7 @@ async function fixture(source = '{}', realWatch = false) {
   const counts = {
     opens: 0,
     reads: 0,
+    snapshotReads: 0,
     gets: 0,
     watches: 0,
     stops: 0,
@@ -87,20 +95,39 @@ async function fixture(source = '{}', realWatch = false) {
         expect(options.log.warn('dependency output')).toBeUndefined()
         expect(options.log.info('dependency output')).toBeUndefined()
         const handle = openSettings(settingsDefinition, options)
+        function get<K extends keyof Settings>(
+          key: K,
+          context: GetOptions & { fallback: false },
+        ): Promise<SettingValue<K> | undefined>
+        function get<K extends keyof Settings>(
+          key: K,
+          context: GetOptions & { fallback?: true },
+        ): Promise<SettingValue<K>>
+        async function get<K extends keyof Settings>(
+          key: K,
+          context: GetOptions & { fallback?: boolean },
+        ): Promise<SettingValue<K> | undefined> {
+          expect(context.project).toBeUndefined()
+          counts.gets++
+          counts.active++
+          counts.maxActive = Math.max(counts.maxActive, counts.active)
+          try {
+            const value =
+              context.fallback === false
+                ? await handle.get(key, { ...context, fallback: false })
+                : await handle.get(key, { ...context, fallback: true })
+            await onGet?.(key, counts.gets)
+            return value
+          } finally {
+            counts.active--
+          }
+        }
         return {
           ...handle,
-          async get(key, context) {
-            expect(context.project).toBeUndefined()
-            counts.gets++
-            counts.active++
-            counts.maxActive = Math.max(counts.maxActive, counts.active)
-            try {
-              const value = await handle.get(key, context)
-              await onGet?.(key, counts.gets)
-              return value
-            } finally {
-              counts.active--
-            }
+          get,
+          read(...args) {
+            counts.snapshotReads++
+            return handle.read(...args)
           },
           watch(change) {
             counts.watches++
@@ -295,6 +322,27 @@ test('an old quota header feed setting is ignored without losing other settings'
   expect(await readFile(f.file, 'utf8')).toBe(source)
 })
 
+test('refresh reads the new settings before resolving values without a watch event', async () => {
+  const f = await fixture('{"dump_enabled":false}')
+  const service = await f.open()
+  expect(service.resolve('opencode').dump_enabled).toBe(false)
+  expect(service.resolve('pi').dump_enabled).toBe(false)
+  await writeFile(f.file, '{"dump_enabled":true,"unknown_preference":0}')
+  const previous = f.counts.snapshotReads
+  f.onGet(async () => {
+    expect(f.counts.snapshotReads).toBeGreaterThan(previous)
+  })
+
+  await service.refresh()
+  expect(service.resolve('opencode').dump_enabled).toBe(true)
+  expect(service.resolve('pi').dump_enabled).toBe(true)
+  expect(service.snapshot().report).toContainEqual({
+    file: { kind: 'user', path: f.file },
+    keyPath: ['unknown_preference'],
+    reason: 'unknown-key',
+  })
+})
+
 for (const restore of [false, true]) {
   test(`a change between two gets${restore ? ' restored with the same size and timestamps' : ''} never publishes mixed values`, async () => {
     const old =
@@ -333,7 +381,8 @@ for (const restore of [false, true]) {
     })
     const reads = f.counts.reads
     await service.refresh()
-    expect(f.counts.reads - reads).toBeGreaterThanOrEqual(6)
+    if (restore) expect(f.counts.reads - reads).toBe(4)
+    else expect(f.counts.reads - reads).toBeGreaterThanOrEqual(6)
     expect(phase).toBe(restore ? 2 : 1)
     for (const generation of [service.snapshot(), ...seen]) {
       for (const host of ['opencode', 'pi'] as const) {
@@ -1278,6 +1327,7 @@ test('a separate install opens no handle and reads or watches no user file', asy
   expect(f.counts).toEqual({
     opens: 0,
     reads: 0,
+    snapshotReads: 0,
     gets: 0,
     watches: 0,
     stops: 0,

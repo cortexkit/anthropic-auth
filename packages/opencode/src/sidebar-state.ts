@@ -136,6 +136,7 @@ import {
   formatQuota,
   isQuotaStale,
   logger,
+  parseQuotaResetTime,
   quotaDisplayProjection,
   quotaWindowParts,
   resolveClaudeModelCapabilities,
@@ -485,6 +486,7 @@ const SIDEBAR_LOCK_RETRY_MIN_MS = 5
 const SIDEBAR_LOCK_RETRY_MAX_MS = 15
 
 interface SidebarStateWriteTestHooks {
+  onEnqueue?: (routingAuthoritative: boolean) => void
   afterMergeRead?: (stateFile: string) => void | Promise<void>
   beforeRename?: (stateFile: string, tempFile: string) => void | Promise<void>
   afterRename?: (stateFile: string) => void | Promise<void>
@@ -817,6 +819,9 @@ export async function setSidebarState(
       options.onError?.()
     })
 
+  sidebarStateWriteHooksFor(stateFile)?.onEnqueue?.(
+    options.routingAuthoritative !== false,
+  )
   return writeChain
 }
 
@@ -1215,7 +1220,7 @@ export function computeQuotaPacing(
   now: number,
 ): QuotaPacing | null {
   if (!window.resetsAt) return null
-  const resetsAt = new Date(window.resetsAt).getTime()
+  const resetsAt = parseQuotaResetTime(window.resetsAt)
   if (!Number.isFinite(resetsAt)) return null
   const start = resetsAt - windowMs
   const elapsed = now - start

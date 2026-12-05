@@ -16,7 +16,7 @@ afterEach(async () => {
 async function instance(
   key: string,
   label: string,
-  end: () => Promise<void> = async () => {},
+  end: (signal?: AbortSignal) => Promise<void> = async () => {},
   compatibility: {
     version?: string
     before?: ReadonlyArray<keyof SessionHooks>
@@ -36,7 +36,18 @@ async function instance(
   )
   let closed = false
   const events: string[] = []
+  let finishedTurns = 0
   const source: NativeAnthropicSource<never, string> = {
+    beginRealTurn: () => ({
+      active: true,
+      excludeWarms() {},
+      allowWarms() {},
+      track: () => ({ tracked: true }),
+      finish() {
+        finishedTurns++
+      },
+      pause() {},
+    }),
     chooseAccount() {
       events.push('choose')
       return 'main'
@@ -67,7 +78,7 @@ async function instance(
       events.push(
         `end:${input.provenance}:${outcome.error?.reason ?? 'complete'}`,
       )
-      await end()
+      await end(input.signal)
     },
   }
   const extraHooks = async (names: ReadonlyArray<keyof SessionHooks> = []) => {
@@ -129,9 +140,16 @@ async function instance(
       response,
     }
     await run('http.response', answered)
-    return answered.response.text()
+    return answered.response
   }
-  return { events, dispose, prepare, respond, run }
+  return {
+    events,
+    dispose,
+    prepare,
+    respond,
+    run,
+    finishedTurns: () => finishedTurns,
+  }
 }
 
 test('forwarded request response and attempt end use the successor source', async () => {
@@ -166,28 +184,31 @@ test('forwarded request response and attempt end use the successor source', asyn
 
 test('dispose joins abandonment on A and a late response never reaches B', async () => {
   const key = crypto.randomUUID()
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
+  const gate = Promise.withResolvers<void>()
+  let endSignal: AbortSignal | undefined
+  const a = await instance(key, 'A', (signal) => {
+    endSignal = signal
+    return gate.promise
   })
-  const a = await instance(key, 'A', () => gate)
   const request = await a.prepare()
   const b = await instance(key, 'B')
-  let disposed = false
-  const cleanup = a.dispose().then(() => {
-    disposed = true
-  })
-  // Abandonment starts synchronously in common-auth's dispose.
-  expect(a.events).toContain('end:A:abandoned')
-  await Promise.resolve()
-  expect(disposed).toBe(false)
-  release()
-  await cleanup
-  expect(disposed).toBe(true)
-  await expect(a.respond(request)).rejects.toThrow(
-    'Native custody refused: closed',
-  )
-  expect(a.events).toContain('rewriteResponse:A')
+  const cleanup = a.dispose()
+  try {
+    expect(a.events).toContain('end:A:abandoned')
+    expect(endSignal?.aborted).toBe(true)
+    // The local finisher must run while the optional observer is still stalled.
+    await cleanup
+    expect(a.finishedTurns()).toBe(1)
+  } finally {
+    gate.resolve()
+    await cleanup
+  }
+  const late = await a.respond(request)
+  expect(late.status).toBe(503)
+  expect(late.headers.get('retry-after')).toBe('0')
+  expect(late.headers.get('content-type')).toBe('text/plain; charset=utf-8')
+  expect(await late.text()).toBe('The authentication installation has closed.')
+  expect(a.events).not.toContain('rewriteResponse:A')
   expect(a.events.filter((event) => event.startsWith('end:'))).toEqual([
     'end:A:abandoned',
   ])
@@ -200,7 +221,7 @@ test('forwarded provider errors are scrubbed by the successor redaction scope', 
   const b = await instance(key, 'B')
   await a.dispose()
   const request = await a.prepare()
-  const body = await a.respond(
+  const response = await a.respond(
     request,
     Response.json(
       {
@@ -210,7 +231,7 @@ test('forwarded provider errors are scrubbed by the successor redaction scope', 
       { status: 500 },
     ),
   )
-  expect(body).not.toContain('sk-ant-oat01-B')
+  expect(await response.text()).not.toContain('sk-ant-oat01-B')
   expect(b.events).toContain('rewriteResponse:B')
   expect(a.events).toEqual([])
 })

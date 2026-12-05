@@ -2,12 +2,21 @@ import { afterEach, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as routingAccessor from '@cortexkit/common-auth/routing-accessor'
+import * as core from '../index.ts'
+import { logger } from '../logger.ts'
 import type { NativeAccountView } from '../native-account-view.ts'
 import {
+  chooseExhaustedWindow,
   createRoutingRelay,
   RoutingRefusalError,
+  type RoutingWaitClock,
   routingWarmCredential,
 } from '../routing-relay.ts'
+import {
+  type ProvedLimitWindows,
+  provedLimitWindows,
+} from '../routing-reports.ts'
 import { sessionCacheActivity } from '../session-cache-activity.ts'
 import { StickySessionRouter } from '../sticky-routing.ts'
 
@@ -167,6 +176,244 @@ test('routing refusal uses fixed text and explicit retry seconds before reset ti
   })
 })
 
+const selectionUnavailable = (retryAfterSecs?: number) => ({
+  refused: {
+    code: 'account_selection_refused',
+    routing_code: 'account_selection_unavailable',
+    ...(retryAfterSecs !== undefined && { retry_after_secs: retryAfterSecs }),
+  },
+})
+
+test('only an ask from a run without an account asks routing to wait for a selection', async () => {
+  const requests: Record<string, unknown>[] = []
+  globals[key] = () => ({
+    accountFor: async (request: Record<string, unknown>) => {
+      requests.push(request)
+      return capacitySelection
+    },
+  })
+  const { clock } = fakeClock()
+  const relay = createRoutingRelay(undefined, clock)
+  const options = { capacityWait: { maxInRequestMs: 240_000 } } as const
+  await relay.accountFor('session', 'model', [capacityAccount], {
+    ...options,
+    waitsForSelection: true,
+  })
+  await relay.accountFor('session', 'model', [capacityAccount], options)
+  // A continue ask always comes from a run that holds an account, even if a
+  // caller passes the flag through a wider options object.
+  await relay.continueAfterLimit(
+    'session',
+    'model',
+    [capacityAccount],
+    { ...capacityAccount, limitWindow: 'five_hour' },
+    { ...options, waitsForSelection: true } as typeof options,
+  )
+  expect(requests.map((request) => request.waits_for_selection)).toEqual([
+    true,
+    undefined,
+    undefined,
+  ])
+  expect(requests[2]?.mode).toBe('continue')
+})
+
+test('a selection refusal is asked again after its retry time, and later silence never falls back to a local choice', async () => {
+  const requests: Record<string, unknown>[] = []
+  const notices: string[] = []
+  const answers: unknown[] = [
+    selectionUnavailable(7),
+    selectionUnavailable(120),
+    null,
+    capacitySelection,
+  ]
+  globals[key] = () => ({
+    accountFor: async (request: Record<string, unknown>) => {
+      requests.push(request)
+      return answers.shift()
+    },
+  })
+  const { clock, sleeps } = fakeClock()
+  const relay = createRoutingRelay(undefined, clock)
+  expect(
+    await relay.accountFor('session', 'model', [capacityAccount], {
+      capacityWait: 'wait',
+      maxNoAnswerWaitMs: 240_000,
+      waitsForSelection: true,
+      onCapacityWait: (reason) => {
+        notices.push(reason ?? 'capacity')
+        return () => {
+          notices.push('clear')
+        }
+      },
+    }),
+  ).toEqual(capacitySelection)
+  // 120 seconds is clamped to routing's 30-second maximum; silence after a
+  // refusal is asked again after one second.
+  expect(sleeps).toEqual([7_000, 30_000, 1_000])
+  expect(requests).toHaveLength(4)
+  expect(requests).toEqual(Array(requests.length).fill(requests[0]))
+  expect(relay.admitted('session', capacityAccount)).toBe(true)
+  expect(notices).toEqual(['selection', 'clear'])
+})
+
+test('the caller bound ends a selection wait with the shared message and no capacity reset', async () => {
+  let asks = 0
+  globals[key] = () => ({
+    accountFor: async () => {
+      asks++
+      return selectionUnavailable(30)
+    },
+  })
+  const { clock, sleeps } = fakeClock()
+  const start = clock.now()
+  const error = await createRoutingRelay(undefined, clock)
+    .accountFor('session', 'model', [capacityAccount], {
+      capacityWait: { maxInRequestMs: 240_000, stopWithinBudget: true },
+      waitsForSelection: true,
+    })
+    .then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+  expect(error).toBeInstanceOf(RoutingRefusalError)
+  expect(error).toMatchObject({
+    message: routingAccessor.SELECTION_WAIT_ENDED_MESSAGE,
+    code: 'account_selection_refused',
+    reason: 'selection_wait_ended',
+    status: 403,
+    resetsAtMs: undefined,
+    retryAfterSecs: undefined,
+  })
+  // The last 30-second wait would leave no room to ask before the bound.
+  expect(sleeps).toEqual(Array(7).fill(30_000))
+  expect(asks).toBe(8)
+  expect(clock.now() - start).toBe(210_000)
+  const body = (await (error as RoutingRefusalError).response().json()) as {
+    error: { message: string }
+  }
+  expect(body.error.message).toBe(routingAccessor.SELECTION_WAIT_ENDED_MESSAGE)
+})
+
+test('a selection re-ask rotates the request id when only the warm hint changes', async () => {
+  const requests: Record<string, unknown>[] = []
+  const { clock } = fakeClock()
+  globals[key] = () => ({
+    accountFor: async (request: Record<string, unknown>) => {
+      requests.push(request)
+      if (requests.length === 1) return selectionUnavailable(1)
+      if (requests.length === 2) return null
+      return capacitySelection
+    },
+  })
+  const candidates = [capacityAccount]
+  const options = {
+    capacityWait: 'wait',
+    waitsForSelection: true,
+    requestId: 'original-ask',
+    refreshSelectionOffer: async () => ({
+      candidates,
+      warmCredentialId: capacityAccount.credentialId,
+    }),
+  } as const
+  await expect(
+    createRoutingRelay(undefined, clock).accountFor(
+      'session',
+      'model',
+      candidates,
+      options,
+    ),
+  ).resolves.toEqual(capacitySelection)
+  expect(requests[0]?.request_id).toBe('original-ask')
+  expect(requests[0]).not.toHaveProperty('warm_credential')
+  expect(requests[1]).toMatchObject({
+    request_id: expect.any(String),
+    warm_credential: capacityAccount.credentialId,
+  })
+  expect(requests[1]?.request_id).not.toBe('original-ask')
+  expect(requests[2]).toEqual(requests[1])
+})
+
+test.each(['abort', 'deadline'] as const)(
+  'a stalled selection offer refresh ends at %s without asking again',
+  async (stop) => {
+    let asks = 0
+    globals[key] = () => ({
+      accountFor: async () => {
+        asks++
+        return selectionUnavailable(1)
+      },
+    })
+    const entered = Promise.withResolvers<void>()
+    const releaseDeadline = Promise.withResolvers<void>()
+    const controller = new AbortController()
+    const { clock } = fakeClock()
+    const start = clock.now()
+    const relay = createRoutingRelay(undefined, {
+      now: clock.now,
+      sleep: (ms) => (ms === 1_000 ? clock.sleep(ms) : releaseDeadline.promise),
+    })
+    let cleared = false
+    const result = relay
+      .accountFor('session', 'model', [capacityAccount], {
+        capacityWait: { maxInRequestMs: 240_000 },
+        waitsForSelection: true,
+        signal: controller.signal,
+        onCapacityWait: () => () => {
+          cleared = true
+        },
+        refreshSelectionOffer: () => {
+          entered.resolve()
+          return new Promise(() => {})
+        },
+      })
+      .catch((error: unknown) => error)
+    await entered.promise
+    if (stop === 'abort') controller.abort()
+    else {
+      clock.advance(start + 240_000 - clock.now())
+      releaseDeadline.resolve()
+    }
+    try {
+      expect(
+        await Promise.race([
+          result,
+          Bun.sleep(100).then(() => 'still waiting'),
+        ]),
+      ).toMatchObject(
+        stop === 'abort'
+          ? { name: 'AbortError' }
+          : { status: 403, reason: 'selection_wait_ended' },
+      )
+      expect(asks).toBe(1)
+      expect(cleared).toBe(true)
+    } finally {
+      releaseDeadline.resolve()
+    }
+  },
+)
+
+test('a final refusal that needs a new sign-in carries the shared sign-in message', async () => {
+  globals[key] = () => ({
+    accountFor: async () => ({
+      refused: {
+        code: 'account_selection_final',
+        routing_code: 'auth_required',
+      },
+    }),
+  })
+  await expect(
+    createRoutingRelay().accountFor('session', 'model', [capacityAccount], {
+      capacityWait: 'wait',
+      waitsForSelection: true,
+    }),
+  ).rejects.toMatchObject({
+    code: 'account_selection_final',
+    routingCode: 'auth_required',
+    status: 403,
+    message: routingAccessor.SIGN_IN_REQUIRED_MESSAGE,
+  })
+})
+
 const capacityAccount = {
   accountIdentity: 'account',
   credentialId: 'credential',
@@ -265,6 +512,144 @@ test('capacity wait beyond the in-request budget returns the refusal with its re
   }
 })
 
+const capacityWaitCases: [
+  string,
+  {
+    budgetMs: number
+    capacitySleeps?: number[]
+    noAnswerSleeps: number[]
+    stopWithinBudget?: boolean
+    overshootMs?: number
+    expectedSleeps: number[]
+    expectedReasks?: number
+    expectedResetDelayMs?: number
+  },
+][] = [
+  [
+    'the next retry leaves no ask window',
+    {
+      budgetMs: 6_000,
+      noAnswerSleeps: [1_000, 1_000, 1_000],
+      expectedSleeps: [1_000, 1_000, 1_000],
+    },
+  ],
+  [
+    'the budget ends during a no-answer sleep',
+    {
+      budgetMs: 6_000,
+      noAnswerSleeps: [1_000],
+      overshootMs: 4_000,
+      expectedSleeps: [1_000, 1_000],
+    },
+  ],
+  [
+    'a late wake leaves no ask window before the deadline',
+    {
+      budgetMs: 6_000,
+      noAnswerSleeps: [1_000],
+      overshootMs: 2_000,
+      expectedSleeps: [1_000, 1_000],
+    },
+  ],
+  [
+    'a no-answer sleep would cross the hard deadline without an ask window check',
+    {
+      budgetMs: 2_400,
+      noAnswerSleeps: [1_500],
+      stopWithinBudget: false,
+      expectedSleeps: [1_000],
+    },
+  ],
+  [
+    'a second capacity refusal gives a later reset',
+    {
+      budgetMs: 6_000,
+      capacitySleeps: [1_000, 2_000],
+      noAnswerSleeps: [1_000],
+      expectedSleeps: [1_000, 2_000],
+      expectedResetDelayMs: 3_000,
+    },
+  ],
+  [
+    'the next answer arrives at the budget deadline',
+    {
+      budgetMs: 5_500,
+      noAnswerSleeps: [1_000, 1_000],
+      expectedSleeps: [1_000, 1_000, 1_000],
+      expectedReasks: 1,
+    },
+  ],
+]
+
+test.each(capacityWaitCases)(
+  'capacity wait retains the router reset when %s',
+  async (_name, {
+    budgetMs,
+    capacitySleeps = [1_000],
+    noAnswerSleeps,
+    stopWithinBudget = true,
+    overshootMs = 0,
+    expectedSleeps,
+    expectedReasks = 0,
+    expectedResetDelayMs = 1_000,
+  }) => {
+    let now = 1_800_000_000_000
+    const resetsAtMs = now + expectedResetDelayMs
+    let reasks = 0
+    const controller = new AbortController()
+    const sleeps: number[] = []
+    const notices: string[] = []
+    const relay = createRoutingRelay(undefined, {
+      now: () => now,
+      sleep: async (ms, signal) => {
+        expect(signal).toBe(controller.signal)
+        sleeps.push(ms)
+        now +=
+          ms + (sleeps.length === capacitySleeps.length + 1 ? overshootMs : 0)
+      },
+    })
+    const ask = spyOn(routingAccessor, 'askRoutingUntilCapacity')
+    ask.mockImplementation(async (_input, { sleep, signal }) => {
+      if (!sleep) throw new Error('expected a capacity sleep callback')
+      const sleepWithReason: (
+        ms: number,
+        signal: AbortSignal | undefined,
+        details: { reason: 'capacity' | 'no_answer' },
+      ) => Promise<void> = sleep
+      for (const ms of capacitySleeps)
+        await sleepWithReason(ms, signal, { reason: 'capacity' })
+      for (const ms of noAnswerSleeps)
+        await sleepWithReason(ms, signal, { reason: 'no_answer' })
+      reasks++
+      if (!stopWithinBudget)
+        return { refused: { code: 'concurrency_full', resetsAtMs } }
+      now += 2_500
+      return { refused: { code: 'account_selection_final' } }
+    })
+    try {
+      await expect(
+        relay.accountFor('session', 'model', [capacityAccount], {
+          capacityWait: {
+            maxInRequestMs: budgetMs,
+            ...(stopWithinBudget ? { stopWithinBudget: true as const } : {}),
+          },
+          signal: controller.signal,
+          onCapacityWait: () => {
+            notices.push('started')
+            return () => notices.push('ended')
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'concurrency_full', resetsAtMs })
+      expect(sleeps).toEqual(expectedSleeps)
+      expect(reasks).toBe(expectedReasks)
+      expect(notices).toEqual(['started', 'ended'])
+      expect(relay.admitted('session', capacityAccount)).toBe(false)
+    } finally {
+      ask.mockRestore()
+    }
+  },
+)
+
 test.each(['timeout', 'outage'])(
   'routing %s falls back to local choice without a capacity wait',
   async (failure) => {
@@ -359,4 +744,615 @@ test('host retry cap bounds routing refusals and hosted holds to fifteen minutes
       { capacityWait: 'wait' },
     ),
   ).toMatchObject({ hold: { retry_after_ms: 900_000 } })
+})
+
+type WireLogin = { account_id: string; credential_id: string }
+type WireAsk = {
+  mode?: 'continue'
+  request_id?: string
+  warm_credential?: string
+  candidates?: { accounts: WireLogin[] }
+  exhausted?: { account: string; credential_id: string }
+}
+type ScriptedAnswer =
+  | 'failed-without-hold'
+  | 'outside-candidates'
+  | 'no-answer'
+  | { hold: WireLogin; retryAfterMs: number }
+  | { refused: string; resetsAtMs?: number }
+
+/**
+ * A routing double that answers as a once-per-run router does. It keeps one
+ * run login per session: an ordinary ask reuses it while it is offered, and a
+ * `continue` ask moves the run to the first other offered login. A test can
+ * script the next answer, and every ask and report lands in one ordered log.
+ */
+function installFakeRouting(clock?: { advance: (ms: number) => void }) {
+  const log: Array<
+    | {
+        ask: {
+          mode: 'continue' | 'ordinary'
+          requestId?: string
+          candidates: WireLogin[]
+          warmCredentialId?: string
+          exhausted?: unknown
+        }
+      }
+    | { report: Record<string, unknown> }
+  > = []
+  const runLogins = new Map<string, WireLogin>()
+  const script: ScriptedAnswer[] = []
+  const same = (a: WireLogin, b: { account: string; credential_id: string }) =>
+    a.account_id === b.account && a.credential_id === b.credential_id
+  globals[key] = (sessionId: string) => ({
+    accountFor: async (
+      request: WireAsk,
+      options: { deadlineMs: number; signal?: AbortSignal },
+    ) => {
+      const candidates = request.candidates?.accounts ?? []
+      log.push({
+        ask: {
+          mode: request.mode ?? 'ordinary',
+          requestId: request.request_id,
+          candidates,
+          warmCredentialId: request.warm_credential,
+          exhausted: request.exhausted,
+        },
+      })
+      const scripted = script.shift()
+      if (scripted === 'no-answer') {
+        // Routing stays silent until the ask's deadline passes.
+        clock?.advance(options.deadlineMs)
+        return null
+      }
+      if (scripted === 'outside-candidates')
+        return { account_id: 'unoffered', credential_id: 'unoffered' }
+      if (scripted === 'failed-without-hold' && request.exhausted)
+        return {
+          account_id: request.exhausted.account,
+          credential_id: request.exhausted.credential_id,
+        }
+      if (typeof scripted === 'object' && 'refused' in scripted)
+        return {
+          refused: {
+            code: scripted.refused,
+            ...(scripted.resetsAtMs !== undefined && {
+              resets_at_ms: scripted.resetsAtMs,
+            }),
+          },
+        }
+      if (typeof scripted === 'object')
+        return {
+          ...scripted.hold,
+          hold: { retry_after_ms: scripted.retryAfterMs },
+        }
+      const run = runLogins.get(sessionId)
+      const exhausted = request.exhausted
+      const answer = exhausted
+        ? (candidates.find((login) => !same(login, exhausted)) ??
+          candidates.find((login) => same(login, exhausted)))
+        : run &&
+            candidates.some(
+              (login) =>
+                login.account_id === run.account_id &&
+                login.credential_id === run.credential_id,
+            )
+          ? run
+          : candidates[0]
+      if (!answer) return null
+      runLogins.set(sessionId, answer)
+      return answer
+    },
+    report: (report: Record<string, unknown>) => log.push({ report }),
+  })
+  return {
+    log,
+    script,
+    asks: () => log.flatMap((entry) => ('ask' in entry ? [entry.ask] : [])),
+    reports: () =>
+      log.flatMap((entry) => ('report' in entry ? [entry.report] : [])),
+  }
+}
+
+function fakeClock(start = 1_800_000_000_000) {
+  let now = start
+  const sleeps: number[] = []
+  const clock: RoutingWaitClock & { advance: (ms: number) => void } = {
+    now: () => now,
+    sleep: async (ms) => {
+      sleeps.push(ms)
+      now += ms
+    },
+    advance: (ms) => {
+      now += ms
+    },
+  }
+  return { clock, sleeps }
+}
+
+const failedLogin = { accountIdentity: 'failed', credentialId: 'failed-cred' }
+const otherLogin = { accountIdentity: 'other', credentialId: 'other-cred' }
+const failedWire = { account_id: 'failed', credential_id: 'failed-cred' }
+const otherWire = { account_id: 'other', credential_id: 'other-cred' }
+const sevenDayExhausted = {
+  ...failedLogin,
+  limitWindow: 'seven_day' as const,
+  pool: 'fable',
+  resetsAtMs: 1_800_000_600_000,
+  retryAfterS: 30,
+}
+const UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+test('continue after a limit offers the failed login and names its exhausted window with a fresh request id each time', async () => {
+  const { clock } = fakeClock()
+  const routing = installFakeRouting(clock)
+  const relay = createRoutingRelay(undefined, clock)
+  const candidates = [failedLogin, otherLogin]
+  const options = {
+    capacityWait: { maxInRequestMs: 0 },
+    warmCredentialId: 'other-cred',
+  } as const
+  expect(
+    await relay.continueAfterLimit(
+      'session',
+      'claude-fable-5',
+      candidates,
+      sevenDayExhausted,
+      options,
+    ),
+  ).toEqual(otherWire)
+  await relay.continueAfterLimit(
+    'session',
+    'claude-fable-5',
+    candidates,
+    { ...failedLogin, limitWindow: 'five_hour', observedAtMs: 1_700_000_000 },
+    options,
+  )
+  const asks = routing.asks()
+  expect(asks).toEqual([
+    {
+      mode: 'continue',
+      requestId: expect.stringMatching(UUID),
+      candidates: [failedWire, otherWire],
+      warmCredentialId: 'other-cred',
+      exhausted: {
+        account: 'failed',
+        credential_id: 'failed-cred',
+        limit_window: 'seven_day',
+        observed_at_ms: 1_800_000_000_000,
+        pool: 'fable',
+        resets_at_ms: 1_800_000_600_000,
+        retry_after_s: 30,
+      },
+    },
+    {
+      mode: 'continue',
+      requestId: expect.stringMatching(UUID),
+      candidates: [failedWire, otherWire],
+      warmCredentialId: 'other-cred',
+      exhausted: {
+        account: 'failed',
+        credential_id: 'failed-cred',
+        limit_window: 'five_hour',
+        observed_at_ms: 1_700_000_000,
+      },
+    },
+  ])
+  expect(asks[0]?.requestId).not.toBe(asks[1]?.requestId)
+})
+
+test('continue after a limit clears the earlier admission and report silence on entry', async () => {
+  const { clock } = fakeClock()
+  const routing = installFakeRouting(clock)
+  const relay = createRoutingRelay(undefined, clock)
+  const options = { capacityWait: { maxInRequestMs: 0 } } as const
+  await relay.accountFor('session', 'model', [failedLogin], options)
+  expect(relay.admitted('session', failedLogin)).toBe(true)
+  routing.script.push({ refused: 'account_limit_exhausted' })
+  await expect(
+    relay.continueAfterLimit(
+      'session',
+      'model',
+      [failedLogin, otherLogin],
+      sevenDayExhausted,
+      options,
+    ),
+  ).rejects.toBeInstanceOf(RoutingRefusalError)
+  expect(relay.admitted('session', failedLogin)).toBe(false)
+
+  await relay.accountFor('session', 'model', [failedLogin], options)
+  relay.override('session', 'local check rejected the answer')
+  expect(relay.shouldReport('session')).toBe(false)
+  expect(
+    await relay.continueAfterLimit(
+      'session',
+      'model',
+      [failedLogin, otherLogin],
+      sevenDayExhausted,
+      options,
+    ),
+  ).toEqual(otherWire)
+  expect(relay.shouldReport('session')).toBe(true)
+  expect(relay.admitted('session', otherLogin)).toBe(true)
+  expect(relay.admitted('session', failedLogin)).toBe(false)
+})
+
+test('continue after a limit admits an answer, including a hold on the failed login', async () => {
+  const { clock } = fakeClock()
+  const routing = installFakeRouting(clock)
+  const relay = createRoutingRelay(undefined, clock)
+  const ask = () =>
+    relay.continueAfterLimit(
+      'session',
+      'model',
+      [failedLogin, otherLogin],
+      sevenDayExhausted,
+      { capacityWait: { maxInRequestMs: 0 } },
+    )
+  routing.script.push({ hold: failedWire, retryAfterMs: 4_000 })
+  expect(await ask()).toEqual({
+    ...failedWire,
+    hold: { retry_after_ms: 4_000 },
+  })
+  expect(relay.admitted('session', failedLogin)).toBe(true)
+  routing.script.push('failed-without-hold')
+  expect(await ask()).toEqual(failedWire)
+  expect(relay.admitted('session', failedLogin)).toBe(true)
+  expect(relay.shouldReport('session')).toBe(true)
+})
+
+test('continue after a limit throws a routing refusal', async () => {
+  const { clock } = fakeClock()
+  const routing = installFakeRouting(clock)
+  routing.script.push({ refused: 'account_limit_exhausted' })
+  await expect(
+    createRoutingRelay(undefined, clock).continueAfterLimit(
+      'session',
+      'model',
+      [failedLogin, otherLogin],
+      sevenDayExhausted,
+      { capacityWait: { maxInRequestMs: 0 } },
+    ),
+  ).rejects.toMatchObject({
+    name: 'RoutingRefusalError',
+    code: 'account_limit_exhausted',
+  })
+})
+
+test.each(['no-answer', 'outside-candidates'] as const)(
+  'continue after a limit with %s uses the local choice and keeps reporting',
+  async (scripted) => {
+    const { clock } = fakeClock()
+    const routing = installFakeRouting(clock)
+    const relay = createRoutingRelay(undefined, clock)
+    const debug = spyOn(logger, 'debug')
+    try {
+      await relay.accountFor('session', 'model', [failedLogin], {
+        capacityWait: 'wait',
+      })
+      routing.script.push(scripted)
+      expect(
+        await relay.continueAfterLimit(
+          'session',
+          'model',
+          [failedLogin, otherLogin],
+          sevenDayExhausted,
+          { capacityWait: { maxInRequestMs: 0 } },
+        ),
+      ).toBeUndefined()
+      expect(debug).toHaveBeenCalledWith(
+        'routing-relay',
+        'Using local account choice',
+        {
+          sessionId: 'session',
+          reason: 'no valid answer within routing deadline',
+        },
+      )
+      expect(relay.shouldReport('session')).toBe(true)
+      expect(relay.admitted('session', failedLogin)).toBe(false)
+      expect(routing.asks()).toHaveLength(2)
+    } finally {
+      debug.mockRestore()
+    }
+  },
+)
+
+test('continue after a limit rethrows a caller abort without using the local choice', async () => {
+  const { clock } = fakeClock()
+  const controller = new AbortController()
+  let asks = 0
+  globals[key] = () => ({
+    accountFor: async () => {
+      asks++
+      // The caller gives up while routing is answering.
+      controller.abort()
+      return otherWire
+    },
+  })
+  const relay = createRoutingRelay(undefined, clock)
+  const debug = spyOn(logger, 'debug')
+  try {
+    await expect(
+      relay.continueAfterLimit(
+        'session',
+        'model',
+        [failedLogin, otherLogin],
+        sevenDayExhausted,
+        { capacityWait: { maxInRequestMs: 0 }, signal: controller.signal },
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' })
+    expect(asks).toBe(1)
+    expect(debug).not.toHaveBeenCalledWith(
+      'routing-relay',
+      'Using local account choice',
+      expect.anything(),
+    )
+    expect(relay.admitted('session', otherLogin)).toBe(false)
+  } finally {
+    debug.mockRestore()
+  }
+})
+
+test('continue after a limit with no in-request capacity wait surfaces a concurrency refusal after one ask', async () => {
+  const { clock, sleeps } = fakeClock()
+  const routing = installFakeRouting(clock)
+  const resetsAtMs = 1_800_000_060_000
+  routing.script.push(
+    { refused: 'concurrency_full', resetsAtMs },
+    { refused: 'concurrency_full', resetsAtMs },
+  )
+  const relay = createRoutingRelay(undefined, clock)
+  await expect(
+    relay.continueAfterLimit(
+      'session',
+      'model',
+      [failedLogin, otherLogin],
+      sevenDayExhausted,
+      { capacityWait: { maxInRequestMs: 0 } },
+    ),
+  ).rejects.toMatchObject({
+    name: 'RoutingRefusalError',
+    code: 'concurrency_full',
+    resetsAtMs,
+    status: 429,
+  })
+  expect(routing.asks()).toHaveLength(1)
+  expect(sleeps).toEqual([])
+  expect(relay.admitted('session', otherLogin)).toBe(false)
+})
+
+const resetSecs = 1_800_003_600
+const exhaustedReports = (reports: Record<string, unknown>[]) =>
+  reports.filter((report) => report.outcome === 'exhausted')
+const flushReports = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+test('proved limit windows name a Fable weekly header with the pool its exhausted report sends', async () => {
+  const routing = installFakeRouting()
+  const headers = new Headers({
+    'anthropic-ratelimit-unified-status': 'rejected',
+    'anthropic-ratelimit-unified-7d_fable-status': 'rejected',
+    'anthropic-ratelimit-unified-7d_fable-reset': String(resetSecs),
+    'retry-after': '42',
+  })
+  const proved = provedLimitWindows(headers, undefined, 'claude-fable-5')
+  expect(proved).toStrictEqual({
+    windows: [
+      { window: 'scoped', pool: 'fable', resetsAtMs: resetSecs * 1000 },
+    ],
+    retryAfterS: 42,
+  })
+  createRoutingRelay().report(
+    'session',
+    failedLogin,
+    headers,
+    429,
+    'claude-fable-5',
+  )
+  await flushReports()
+  const reports = exhaustedReports(routing.reports())
+  expect(reports).toHaveLength(1)
+  expect(reports[0]?.pool).toBe('fable')
+  expect(chooseExhaustedWindow(proved, 1_800_000_000_000)?.pool).toBe(
+    reports[0]?.pool as string,
+  )
+})
+
+test('proved limit windows drop an unnamed rejected scope outside the Fable family', async () => {
+  const routing = installFakeRouting()
+  const headers = new Headers({
+    'anthropic-ratelimit-unified-status': 'rejected',
+    'anthropic-ratelimit-unified-7d_omelette-status': 'rejected',
+    'anthropic-ratelimit-unified-7d_omelette-reset': String(resetSecs),
+  })
+  expect(
+    provedLimitWindows(headers, undefined, 'claude-sonnet-4-5'),
+  ).toStrictEqual({ windows: [] })
+  // The Fable family has a pool for a scope its model id does not spell out.
+  expect(
+    provedLimitWindows(headers, undefined, 'claude-fable-5'),
+  ).toStrictEqual({
+    windows: [
+      { window: 'scoped', pool: 'fable', resetsAtMs: resetSecs * 1000 },
+    ],
+  })
+  const relay = createRoutingRelay()
+  relay.report('session', failedLogin, headers, 429, 'claude-sonnet-4-5')
+  relay.report('fable-session', failedLogin, headers, 429, 'claude-fable-5')
+  await flushReports()
+  expect(exhaustedReports(routing.reports())).toEqual([
+    expect.objectContaining({ pool: 'fable' }),
+  ])
+})
+
+test('proved limit windows include a polled five-hour limit that sends no exhausted report', async () => {
+  const routing = installFakeRouting()
+  const now = 1_800_000_000_000
+  const resetsAt = new Date(now + 3_600_000).toISOString()
+  const quota = {
+    source: 'poll' as const,
+    checkedAt: now,
+    five_hour: {
+      usedPercent: 100,
+      remainingPercent: 0,
+      resetsAt,
+      checkedAt: now,
+    },
+    seven_day: { usedPercent: 40, remainingPercent: 60, checkedAt: now },
+  }
+  const headers = new Headers({
+    'anthropic-ratelimit-unified-status': 'rejected',
+  })
+  const expected: ProvedLimitWindows = {
+    windows: [{ window: 'five_hour', resetsAtMs: now + 3_600_000 }],
+  }
+  expect(
+    provedLimitWindows(headers, quota, 'claude-sonnet-4-5', now),
+  ).toStrictEqual(expected)
+  expect(
+    provedLimitWindows(
+      headers,
+      { kind: 'known', quota },
+      'claude-sonnet-4-5',
+      now,
+    ),
+  ).toStrictEqual(expected)
+  // A display-rounded reading stored from earlier headers proves nothing.
+  expect(
+    provedLimitWindows(
+      headers,
+      { ...quota, source: 'headers' as const },
+      'claude-sonnet-4-5',
+      now,
+    ),
+  ).toStrictEqual({ windows: [] })
+  createRoutingRelay().report(
+    'session',
+    failedLogin,
+    headers,
+    429,
+    'claude-sonnet-4-5',
+  )
+  await flushReports()
+  expect(exhaustedReports(routing.reports())).toEqual([])
+})
+
+test('Core exports the continue window helpers', () => {
+  expect(core.provedLimitWindows).toBe(provedLimitWindows)
+  expect(core.chooseExhaustedWindow).toBe(chooseExhaustedWindow)
+})
+
+const chooseNow = 1_000_000
+const choiceCases: [
+  string,
+  ProvedLimitWindows,
+  ReturnType<typeof chooseExhaustedWindow>,
+][] = [
+  [
+    'the later of two known resets',
+    {
+      windows: [
+        { window: 'five_hour', resetsAtMs: chooseNow + 9_000 },
+        { window: 'seven_day', resetsAtMs: chooseNow + 5_000 },
+      ],
+    },
+    { limitWindow: 'five_hour', resetsAtMs: chooseNow + 9_000 },
+  ],
+  [
+    'an unknown reset over a known one',
+    {
+      windows: [
+        { window: 'seven_day', resetsAtMs: chooseNow + 5_000 },
+        { window: 'five_hour' },
+      ],
+    },
+    { limitWindow: 'five_hour' },
+  ],
+  [
+    'a scoped pool first among unknown resets',
+    {
+      windows: [
+        { window: 'five_hour' },
+        { window: 'seven_day' },
+        { window: 'scoped', pool: 'fable' },
+      ],
+    },
+    { limitWindow: 'seven_day', pool: 'fable' },
+  ],
+  [
+    'the weekly window before the five-hour one among unknown resets',
+    { windows: [{ window: 'five_hour' }, { window: 'seven_day' }] },
+    { limitWindow: 'seven_day' },
+  ],
+  [
+    'the five-hour window when it is the only unknown reset',
+    { windows: [{ window: 'five_hour' }] },
+    { limitWindow: 'five_hour' },
+  ],
+  [
+    'a scoped pool on the weekly window at the same known reset',
+    {
+      windows: [
+        { window: 'seven_day', resetsAtMs: chooseNow + 5_000 },
+        { window: 'scoped', pool: 'fable', resetsAtMs: chooseNow + 5_000 },
+      ],
+    },
+    { limitWindow: 'seven_day', pool: 'fable', resetsAtMs: chooseNow + 5_000 },
+  ],
+  [
+    'the weekly window over the five-hour one at the same known reset',
+    {
+      windows: [
+        { window: 'five_hour', resetsAtMs: chooseNow + 5_000 },
+        { window: 'seven_day', resetsAtMs: chooseNow + 5_000 },
+      ],
+    },
+    { limitWindow: 'seven_day', resetsAtMs: chooseNow + 5_000 },
+  ],
+  [
+    'a reset at now as unknown',
+    {
+      windows: [
+        { window: 'seven_day', resetsAtMs: chooseNow + 5_000 },
+        { window: 'five_hour', resetsAtMs: chooseNow },
+      ],
+    },
+    { limitWindow: 'five_hour' },
+  ],
+  [
+    'a past reset as unknown',
+    {
+      windows: [
+        { window: 'seven_day', resetsAtMs: chooseNow + 5_000 },
+        { window: 'scoped', pool: 'fable', resetsAtMs: chooseNow - 1 },
+      ],
+    },
+    { limitWindow: 'seven_day', pool: 'fable' },
+  ],
+  [
+    'retry-after with a known reset',
+    {
+      windows: [{ window: 'five_hour', resetsAtMs: chooseNow + 5_000 }],
+      retryAfterS: 0,
+    },
+    { limitWindow: 'five_hour', resetsAtMs: chooseNow + 5_000, retryAfterS: 0 },
+  ],
+  [
+    'retry-after with an unknown reset',
+    { windows: [{ window: 'seven_day' }], retryAfterS: 12 },
+    { limitWindow: 'seven_day', retryAfterS: 12 },
+  ],
+]
+
+test.each(choiceCases)(
+  'the exhausted window choice takes %s',
+  (_name, proved, expected) => {
+    expect(chooseExhaustedWindow(proved, chooseNow)).toStrictEqual(expected)
+  },
+)
+
+test('the exhausted window choice is empty without a proved window', () => {
+  expect(
+    chooseExhaustedWindow({ windows: [], retryAfterS: 5 }, chooseNow),
+  ).toBeUndefined()
 })

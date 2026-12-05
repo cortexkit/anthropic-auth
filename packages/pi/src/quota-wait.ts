@@ -2,7 +2,9 @@ import {
   clampHostRetryMs,
   createQuotaRefusalResponse,
   hostRetryResponse,
+  isPaidKeyProofRefusal,
   quotaRefusalDetails,
+  type RoutingChoice,
   resetWaitDelayMs,
   startRoutingWait,
 } from '@cortexkit/anthropic-auth-core'
@@ -19,6 +21,7 @@ export type PiAccountHold = {
   accountIdentity?: string
   resetAt: number
   reason?: 'account_limit' | 'routing_hold'
+  refusedLoginChoice?: RoutingChoice
 }
 
 const holds = new WeakMap<Response, PiAccountHold>()
@@ -26,6 +29,19 @@ const holds = new WeakMap<Response, PiAccountHold>()
 export function markPiAccountHold(response: Response, hold: PiAccountHold) {
   holds.set(response, hold)
   return response
+}
+
+// Errors from a physical send that was actually attempted (a fetch or relay
+// post that failed in transport), as opposed to a local refusal before any
+// send. Only these belong to the host's retry path after a routing hold.
+const sendFailures = new WeakSet<object>()
+
+export function markPiSendFailure(error: unknown) {
+  if (typeof error === 'object' && error !== null) sendFailures.add(error)
+}
+
+export function isPiSendFailure(error: unknown) {
+  return typeof error === 'object' && error !== null && sendFailures.has(error)
 }
 
 export function formatPiQuotaTime(when: number): string {
@@ -82,6 +98,7 @@ export async function withPiQuotaWait(input: {
   sessionId?: string
 }) {
   const original = await input.run()
+  if (isPaidKeyProofRefusal(original)) return original
   const hold = holds.get(original)
   const refusal = quotaRefusalDetails(original)
   const response = hostRetryResponse(
@@ -97,7 +114,14 @@ export async function withPiQuotaWait(input: {
   )
     return response
   const options = input.wait ?? {}
-  const waitMs = resetWaitDelayMs(original) ?? clampHostRetryMs(delay)
+  const now = options.now?.() ?? Date.now()
+  // A routing hold waits exactly the duration it granted. Deriving it again
+  // from the hold's reset time would read the clock twice and drop the
+  // milliseconds that passed between the two reads.
+  const routingHoldMs = hold?.refusedLoginChoice?.hold?.retry_after_ms
+  const waitMs = hold?.refusedLoginChoice
+    ? Math.max(0, routingHoldMs ?? hold.resetAt - now)
+    : (resetWaitDelayMs(original) ?? clampHostRetryMs(delay))
   void response.body?.cancel().catch(() => {})
   input.signal?.throwIfAborted()
   // An unknown reset's retry hint is not evidence that waiting can help this request.
@@ -110,26 +134,40 @@ export async function withPiQuotaWait(input: {
     sessionId: input.sessionId,
     reason: hold?.reason ?? (hold ? 'account_limit' : 'account_free'),
     delayMs: waitMs,
-    nextMs: (options.now?.() ?? Date.now()) + waitMs,
+    nextMs: now + waitMs,
   })
   let outcome: 'resumed' | 'cancelled' | 'abandoned' = 'abandoned'
   try {
-    await waitForReset(
-      waitMs,
-      hold?.resetAt ?? refusal?.timing.resetAt,
-      input.signal,
-      options,
-    )
+    if (waitMs > 0)
+      await waitForReset(
+        waitMs,
+        hold?.resetAt ?? refusal?.timing.resetAt,
+        input.signal,
+        options,
+      )
     input.signal?.throwIfAborted()
     let next: Response | undefined
     try {
       next = await input.resume(hold)
-      if (next.ok || next.status === 401) {
+      // The reserved send has its own outcome, independent of the hold that
+      // preceded it. Let the host handle it as it would any other send.
+      if (
+        isPaidKeyProofRefusal(next) ||
+        hold?.refusedLoginChoice ||
+        next.ok ||
+        next.status === 401
+      ) {
         outcome = 'resumed'
         return hostRetryResponse(next, options.now?.() ?? Date.now())
       }
     } catch (error) {
       if (input.signal?.aborted) throw error
+      // A reserved send that failed in transport goes to the host's retry
+      // path. A local refusal before any send keeps the manual refusal below.
+      if (hold?.refusedLoginChoice && isPiSendFailure(error)) {
+        outcome = 'resumed'
+        throw error
+      }
     }
     const latest = next && quotaRefusalDetails(next)
     void next?.body?.cancel().catch(() => {})

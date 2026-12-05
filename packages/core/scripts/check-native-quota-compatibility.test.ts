@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import type { readVaultRoster } from '@cortexkit/common-auth/claustrum'
 import type { QuotaCodec } from '@cortexkit/common-auth/quota'
 import type { OAuthQuotaSnapshot } from '../src/accounts.ts'
 import { normalizeInsulaClaudeQuota } from '../src/insula-quota.ts'
@@ -11,9 +12,15 @@ import {
   nativeQuotaCodec,
   toNativeQuotaMap,
 } from '../src/native-quota-codec.ts'
+import type { decodeNativeRuntime } from '../src/native-runtime.ts'
 import { resolveNativePoolPaths } from '../src/pool-paths.ts'
 import { createNativePoolStore } from '../src/pool-store.ts'
 import { joinQuota } from '../src/quota-join.ts'
+import {
+  createVaultPruningFixture,
+  day,
+  pruneNow,
+} from '../src/tests/native-vault-pruning-fixture.ts'
 
 async function run(command: string[], cwd: string) {
   const child = Bun.spawn(command, { cwd, stdout: 'pipe', stderr: 'pipe' })
@@ -27,61 +34,70 @@ async function run(command: string[], cwd: string) {
   return stdout
 }
 
-async function checkPublishedQuotaCodec(version: string) {
+async function publishedCoreRoot(version: string) {
   const scratch = new URL('../../../target/scratch/', import.meta.url).pathname
   await mkdir(scratch, { recursive: true })
-  const root = await mkdtemp(join(scratch, `quota-format-${version}-`))
-  try {
-    // npm 11 prints an array of records, npm 12 an object keyed by package name.
-    const packed: unknown = JSON.parse(
-      await run(
-        [
-          'npm',
-          'pack',
-          `@cortexkit/anthropic-auth-core@${version}`,
-          '--json',
-          '--pack-destination',
-          root,
-        ],
+  return mkdtemp(join(scratch, `rollback-${version}-`))
+}
+
+async function loadPublishedCore<T>(
+  root: string,
+  version: string,
+  names: string,
+) {
+  // npm 11 prints an array of records, npm 12 an object keyed by package name.
+  const packed: unknown = JSON.parse(
+    await run(
+      [
+        'npm',
+        'pack',
+        `@cortexkit/anthropic-auth-core@${version}`,
+        '--json',
+        '--pack-destination',
         root,
-      ),
-    )
-    const [pack] = (
-      Array.isArray(packed) ? packed : Object.values(packed as object)
-    ) as Array<{ filename: string; version: string; shasum: string }>
-    if (pack?.version !== version)
-      throw new Error('Wrong compatibility release')
-    console.log(
-      'QUOTA_COMPATIBILITY_PACK',
-      JSON.stringify({ version: pack.version, shasum: pack.shasum }),
-    )
-    const consumer = join(root, 'consumer')
-    await mkdir(consumer)
-    await writeFile(
-      join(consumer, 'package.json'),
-      JSON.stringify({
-        private: true,
-        type: 'module',
-        dependencies: {
-          '@cortexkit/anthropic-auth-core': `file:${join(root, pack.filename)}`,
-        },
-      }),
-    )
-    await run([process.execPath, 'install'], consumer)
-    const dist = join(
-      consumer,
-      'node_modules/@cortexkit/anthropic-auth-core/dist',
-    )
-    const source = await readFile(join(dist, 'index.js'), 'utf8')
-    // Expose the private validator without changing any of the packed code.
-    const hook = join(dist, 'compatibility-codec.js')
-    await writeFile(
-      hook,
-      `${source}\nexport {nativeQuotaCodec as legacyNativeQuotaCodec};\n`,
-    )
-    const { legacyNativeQuotaCodec } = (await import(
-      pathToFileURL(hook).href
-    )) as { legacyNativeQuotaCodec: QuotaCodec }
+      ],
+      root,
+    ),
+  )
+  const [pack] = (
+    Array.isArray(packed) ? packed : Object.values(packed as object)
+  ) as Array<{ filename: string; version: string; shasum: string }>
+  if (pack?.version !== version) throw new Error('Wrong compatibility release')
+  console.log(
+    'QUOTA_COMPATIBILITY_PACK',
+    JSON.stringify({ version: pack.version, shasum: pack.shasum }),
+  )
+  const consumer = join(root, 'consumer')
+  await mkdir(consumer)
+  await writeFile(
+    join(consumer, 'package.json'),
+    JSON.stringify({
+      private: true,
+      type: 'module',
+      dependencies: {
+        '@cortexkit/anthropic-auth-core': `file:${join(root, pack.filename)}`,
+      },
+    }),
+  )
+  await run([process.execPath, 'install'], consumer)
+  const dist = join(
+    consumer,
+    'node_modules/@cortexkit/anthropic-auth-core/dist',
+  )
+  const source = await readFile(join(dist, 'index.js'), 'utf8')
+  // Expose the private readers without changing any of the packed code.
+  const hook = join(dist, 'compatibility-codec.js')
+  await writeFile(hook, `${source}\nexport {${names}};\n`)
+  return (await import(pathToFileURL(hook).href)) as T
+}
+
+async function checkPublishedQuotaCodec(version: string) {
+  const root = await publishedCoreRoot(version)
+  try {
+    const { nativeQuotaCodec: legacyNativeQuotaCodec } =
+      await loadPublishedCore<{
+        nativeQuotaCodec: QuotaCodec
+      }>(root, version, 'nativeQuotaCodec')
     const identity = '11111111-1111-4111-8111-111111111111'
     const poll: OAuthQuotaSnapshot = {
       accountIdentity: identity,
@@ -252,5 +268,53 @@ async function checkPublishedQuotaCodec(version: string) {
 test.each(['2.2.7', '2.16.4'])(
   'quota maps written by the shared store remain accepted by the published Core %s codec',
   checkPublishedQuotaCodec,
+  60_000,
+)
+
+test.each(['2.17.1', '2.18.0'])(
+  'vault runtime after pruning and its roster remain readable by published Core %s',
+  async (version) => {
+    const root = await publishedCoreRoot(version)
+    try {
+      const core = await loadPublishedCore<{
+        decodeNativeRuntime: typeof decodeNativeRuntime
+        readVaultRoster: typeof readVaultRoster
+      }>(root, version, 'decodeNativeRuntime, readVaultRoster')
+      const fixture = await createVaultPruningFixture(root)
+      try {
+        const lastUsed = pruneNow - 31 * day
+        await fixture.seed({ 1: { lastUsed }, 9: { lastUsed } })
+        const roster = await fixture.refresh()
+        const before = await readFile(fixture.vaultPaths.roster, 'utf8')
+        await fixture.waitForPrune()
+        const runtime: unknown = JSON.parse(
+          await readFile(fixture.vaultPaths.runtime, 'utf8'),
+        )
+        const decoded = core.decodeNativeRuntime(
+          runtime,
+          fixture.vaultPaths.storageId,
+        )
+        const current = fixture.rowFor(9)
+        expect(Object.keys(decoded.accounts)).toEqual([current.routeId])
+        expect(decoded.accounts[current.routeId]).toMatchObject({
+          binding: {
+            kind: 'custody',
+            credentialId: current.credentialId,
+            accountIdentity: current.accountIdentity,
+            recordVersion: 1,
+          },
+          lastUsed,
+        })
+        expect(await core.readVaultRoster(fixture.vaultPaths.roster)).toEqual(
+          roster,
+        )
+        expect(await readFile(fixture.vaultPaths.roster, 'utf8')).toBe(before)
+      } finally {
+        await fixture.close()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
   60_000,
 )

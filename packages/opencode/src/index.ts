@@ -23,6 +23,7 @@ import {
   buildFallbackQuotaSummaries,
   buildPrimeRequestBody,
   CACHE_KEEP_EXTENDED_TTL_BETA,
+  type CacheChain,
   CacheKeepManager,
   CacheKeepSessionRegistry,
   CacheKeepWarmRefusal,
@@ -58,8 +59,10 @@ import {
   createNativeLocalNoRouteError,
   createNativeUsagePublisher,
   createNativeVaultNoRouteResponse,
+  createPaidKeyProofRefusal,
   createProviderErrorResponseScope,
   createQuotaRefusalResponse,
+  createRefusalBillingFacts,
   createSseFramer,
   createStickyNoRouteResponse,
   custodyTombstoneOAuth,
@@ -133,6 +136,7 @@ import {
   isKillswitchEnabled,
   isNativeTransientAccountError,
   isOAuthAccount,
+  isPaidKeyProofRefusal,
   isPermanentRefreshError,
   isPrimePersistentlyEnabled,
   isQuotaBearingHeaderFrame,
@@ -150,6 +154,7 @@ import {
   MessageThreadTracker,
   markResetWaitResponse,
   mergeAnthropicBetas,
+  messageThreadCacheChain,
   NativeAccountRefusal,
   type NativeAccountRuntime,
   type NativeAccountRuntimeOptions,
@@ -195,6 +200,7 @@ import {
   parseLaneStartCommandAction,
   parseLoggingCommandAction,
   parsePrimeCommandAction,
+  parseQuotaResetTime,
   parseRoutingCommandAction,
   parseSseFrame,
   peekRoutingAccount,
@@ -209,7 +215,10 @@ import {
   type QuotaReadingPurpose,
   type QuotaState,
   quotaExhaustionFromHeaders,
+  quotaFieldSource,
+  quotaPollProvesGeneralExhaustion,
   quotaRefusalTiming,
+  quotaResetsMatch,
   quotaSnapshotCheckedAt,
   quotaSnapshotHasStandardWindows,
   quotaSnapshotModelScopeIsExhausted,
@@ -242,6 +251,7 @@ import {
   resolveClaudeModelCapabilities,
   resolveNativePoolPaths,
   rewriteApiKeyRequestBody,
+  routingHasHeldAccount,
   STICKY_ROUTING_MAIN_ACCOUNT_ID,
   type StickyQuotaBlocker,
   StickyQuotaRetryCounter,
@@ -1790,7 +1800,7 @@ const anthropicAuthPlugin = async (
       closeSidebarRouteWrites(),
     ])
     await Promise.all(
-      [...stickySessionRouters.values()].map((router) => router.drain()),
+      [...stickySessionRouters.values()].map((router) => router.close()),
     )
     await nativeAccounts.drainRoutingPublications()
     await nativeAccounts.close()
@@ -1836,6 +1846,7 @@ const anthropicAuthPlugin = async (
     payer: Pick<AnthropicBillingRequest, 'accountId' | 'credentialId'>,
     requestKind: AnthropicBillingRequest['requestKind'],
     chargeBasis: AnthropicBillingRequest['chargeBasis'],
+    cacheChain?: CacheChain,
   ): AnthropicBillingRequest | undefined {
     if (!sessionId || typeof body !== 'string' || !hasSharedRouting()) return
     const model = parseRequestModel(body)
@@ -1847,6 +1858,7 @@ const anthropicAuthPlugin = async (
       model,
       requestKind,
       chargeBasis,
+      cacheChain,
       ...(ttlMs > 0 && { cache: { ttlMs } }),
     }
   }
@@ -2225,6 +2237,7 @@ const anthropicAuthPlugin = async (
         undefined,
         dispatch,
         request.purpose,
+        request.onPollReply,
       )
     },
   })
@@ -2260,7 +2273,7 @@ const anthropicAuthPlugin = async (
       error.nextRetryAt > now
     ) {
       return {
-        exhausted: false,
+        exhausted: false as const,
         message: formatQuotaBackoffMessage(error, now),
         retryAfter: Math.max(1, Math.ceil((error.nextRetryAt - now) / 1000)),
       }
@@ -2278,30 +2291,7 @@ const anthropicAuthPlugin = async (
       getQuotaNextRefreshAt(quota, storage, checkedAt) <= now
     )
       return undefined
-    const resetTimes = (['five_hour', 'seven_day'] as const).flatMap((key) => {
-      const window = quota[key]
-      const reset = window?.resetsAt ? Date.parse(window.resetsAt) : Number.NaN
-      return window &&
-        window.remainingPercent <= 0 &&
-        Number.isFinite(reset) &&
-        reset > now
-        ? [reset]
-        : []
-    })
-    return {
-      exhausted: true,
-      message: 'Claude OAuth quota is exhausted for this account.',
-      retryAfter: Math.max(
-        1,
-        Math.ceil(
-          ((resetTimes.length
-            ? Math.max(...resetTimes)
-            : now + getQuotaCheckIntervalMs(storage)) -
-            now) /
-            1000,
-        ),
-      ),
-    }
+    return { exhausted: true as const }
   }
   async function reconcileMainQuotaAccountIdentity(
     accessToken: string,
@@ -2882,6 +2872,21 @@ const anthropicAuthPlugin = async (
     return current
   }
 
+  async function readNativeSnapshotForMenu(): Promise<NativeAccountSnapshot> {
+    const deadline = new AbortController()
+    const timer = runtimeTimers.setTimeout(() => {
+      deadline.abort(
+        new DOMException('The operation timed out.', 'TimeoutError'),
+      )
+    }, 3_000)
+    timer.unref?.()
+    try {
+      return await readNativeSnapshotForDisplay(deadline.signal)
+    } finally {
+      runtimeTimers.clearTimeout(timer)
+    }
+  }
+
   async function ensureProfilesForQuotaDisplay(
     storage: AccountStorage,
     _mainAccessToken?: string,
@@ -3254,6 +3259,19 @@ const anthropicAuthPlugin = async (
     void refreshSidebarQuota().catch(() => {})
     return unavailable
   }
+  function fallbackQuotaAllowsRouting(
+    account: OAuthAccount,
+    quota: OAuthQuotaSnapshot | undefined,
+    storage: AccountStorage | null,
+    modelId?: string,
+  ) {
+    return (
+      quotaSnapshotPassesPolicy(quota, storage) &&
+      quotaSnapshotPassesModelScope(quota, modelId, storage) &&
+      (!isKillswitchEnabled(storage) ||
+        killswitchPassesPolicy(quota, storage, account.id, modelId))
+    )
+  }
   const fallbackManager = {
     refreshQuotaForDueAccounts: async () => {
       await refreshFallbackQuotas()
@@ -3328,15 +3346,7 @@ const anthropicAuthPlugin = async (
             : committedQuota
         if (
           options?.skipProviderBlocked?.(account, quota) ||
-          !quotaSnapshotPassesPolicy(quota, storage) ||
-          !quotaSnapshotPassesModelScope(quota, options?.modelId, storage) ||
-          (isKillswitchEnabled(storage) &&
-            !killswitchPassesPolicy(
-              quota,
-              storage,
-              account.id,
-              options?.modelId,
-            ))
+          !fallbackQuotaAllowsRouting(account, quota, storage, options?.modelId)
         )
           continue
         if (isScopedCustodyActive(storage)) {
@@ -4534,6 +4544,7 @@ const anthropicAuthPlugin = async (
     activeId: 'main',
     route: 'main',
   }
+  let authoritativeSidebarRoutingGeneration = 0
   const sidebarStateFile = getSidebarStateFile()
   const sidebarRouteWrites = new Set<Promise<void>>()
   let sidebarRequestSequence = 0
@@ -4742,11 +4753,13 @@ const anthropicAuthPlugin = async (
       if (options.isCurrent && !options.isCurrent()) return Promise.resolve()
       const state = buildSidebarState(displayStorage, options)
       if (routingAuthoritative) {
+        authoritativeSidebarRoutingGeneration++
         lastSidebarRouting = {
           activeId: options.activeId,
           route: options.route,
         }
       }
+      const routingGeneration = authoritativeSidebarRoutingGeneration
       return setSidebarState(state, sidebarStateFile, {
         routingAuthoritative,
         onError: routingAuthoritative ? warnSidebarWriteFailure : undefined,
@@ -4778,7 +4791,10 @@ const anthropicAuthPlugin = async (
         onRoutingResolved: routingAuthoritative
           ? undefined
           : (routing) => {
-              lastSidebarRouting = routing
+              // An older quota write can finish after a request has queued a
+              // new route. Keep that request's route as the in-memory fallback.
+              if (routingGeneration === authoritativeSidebarRoutingGeneration)
+                lastSidebarRouting = routing
             },
       })
     }
@@ -4907,9 +4923,7 @@ const anthropicAuthPlugin = async (
       }
       await refreshFallbackQuotas(true)
     }
-    const snapshot = await readNativeSnapshotForDisplay(
-      AbortSignal.timeout(3_000),
-    )
+    const snapshot = await readNativeSnapshotForMenu()
     quotaManager.updateStorage(snapshot.policyStorage)
     quotaManager.seedMainFromStorage(snapshot.policyStorage, mainQuotaAccountId)
     quotaManager.seedFallbacksFromAccounts(
@@ -5998,9 +6012,11 @@ const anthropicAuthPlugin = async (
   ) => {
     await nativeAccounts.prepareSettingsAction?.()
     if (command === 'account') {
-      const snapshot = await readNativeSnapshotForDisplay(
-        AbortSignal.timeout(3_000),
-      )
+      const snapshot = await readNativeSnapshotForMenu()
+      const roster =
+        snapshot.mode === 'claustrum'
+          ? await nativeAccounts.vault.read()
+          : undefined
       const enrollment =
         snapshot.mode === 'claustrum' && !isVaultHosted()
           ? await readClaustrumEnrollmentStatus(
@@ -6025,6 +6041,9 @@ const anthropicAuthPlugin = async (
           (account) =>
             `${account.label ?? account.id} [${account.id === 'main' ? 'main' : 'fallback'}] ${account.enabled ? 'enabled' : 'disabled'} — ${account.source}${account.state ? ` (${formatNativeAccountState(account)})` : ''}${formatOAuthAccountTier(account.profile) ? ` — ${formatOAuthAccountTier(account.profile)}` : ''}`,
         ),
+        ...(roster?.complete === false
+          ? ['The vault account list is incomplete.']
+          : []),
       ].join('\n')
     }
     const modalNames = {
@@ -6137,7 +6156,7 @@ const anthropicAuthPlugin = async (
 
   function formatResetIn(resetsAt: string | undefined): string {
     if (!resetsAt) return ''
-    const ts = new Date(resetsAt).getTime()
+    const ts = parseQuotaResetTime(resetsAt)
     if (Number.isNaN(ts)) return ''
     const ms = ts - Date.now()
     if (ms <= 0) return 'resets now'
@@ -7099,72 +7118,16 @@ const anthropicAuthPlugin = async (
             applyCustomHeaders(headers)
           }
 
-          async function authorizePaidFallback(
-            routeId: string,
-            accessToken: string | undefined,
-            identity: MainQuotaIdentityBinding | undefined,
-            signal?: AbortSignal,
-          ) {
-            assertNativeEnvironment()
-            if (!accessToken) {
-              const general = routingMainQuotaEntry(identity)
-              if (
-                !identity?.providerAccountUuid ||
-                !general ||
-                general.refreshAfter <= Date.now() ||
-                !quotaSnapshotIsExhausted(general.quota)
-              ) {
-                throw new Error(
-                  'API fallback requires fresh general primary OAuth exhaustion',
-                )
-              }
-              // This primary authorization validates the existing general-quota
-              // gate for an API route. It does not permit the denied Claude model.
-              const primary = await authorizeOAuth('main', signal)
-              if (
-                primary.accountIdentity !== identity.providerAccountUuid ||
-                (identity.routingLineage &&
-                  headerRoutingLineage(
-                    primary.localSubject,
-                    primary.scopedAttempt,
-                  ) !== identity.routingLineage)
-              )
-                throw new Error('Primary identity changed before API fallback')
-              accessToken = primary.accessToken
-            }
-            const credential = await nativeAccounts.authorizeApi(
-              routeId,
-              signal,
-            )
-            // Recheck the primary account's fresh quota after obtaining the
-            // API credential. Only account-wide OAuth exhaustion permits API
-            // fallback; model-only limits, auth errors or an unknown account
-            // do not justify using a paid API route.
-            const currentPrimary = (await nativeAccounts.read()).accounts.find(
-              (row) => row.id === 'main',
-            )
-            if (
-              currentPrimary?.binding &&
-              localHeaderRoutingLineage(currentPrimary.binding) !==
-                identity?.routingLineage
-            )
-              throw new Error('Primary identity changed before API fallback')
-            if (!mainQuotaEntryIsFreshExhausted(accessToken, identity))
-              throw new Error(
-                'API fallback requires fresh general primary OAuth exhaustion',
-              )
-            return credential
-          }
           async function sendWithApiAccount(
             input: string | URL | Request,
             init: RequestInit | undefined,
             account: ApiKeyAccount,
-            trace?: PerfTrace,
-            route = 'api_fallback',
-            mainAccessToken?: string,
-            mainQuotaIdentity?: MainQuotaIdentityBinding,
+            proof: PaidFallbackProof,
+            routing: RequestRouting,
+            route: string,
           ) {
             const start = nowMs()
+            const { trace } = routing
             const requestHeaders = mergeHeaders(input, init)
             const directAffinity =
               requestHeaders.get('x-session-affinity') ||
@@ -7244,21 +7207,53 @@ const anthropicAuthPlugin = async (
               if (kept) requestHeaders.set('anthropic-beta', kept)
               else requestHeaders.delete('anthropic-beta')
             }
-            const betaInfo = getCacheDiagnosticsBetas(requestHeaders).catch(
-              () => null,
-            )
-            const apiCredential = await authorizePaidFallback(
+            assertNativeEnvironment()
+            if (!quotaPollProvesGeneralExhaustion(proof.reply)) return undefined
+            const apiCredential = await nativeAccounts.authorizeApi(
               account.id,
-              mainAccessToken,
-              mainQuotaIdentity,
               init?.signal ?? undefined,
             )
             account = { ...account, ...apiCredential }
             configureApiRouteHeaders(requestHeaders, account)
             const request = trace && cacheRequestByTrace.get(trace)
             const primary = request?.kind === 'primary' ? request : undefined
-            if (primary?.model && typeof body === 'string') {
+            if (primary?.model && typeof body === 'string')
               await rounds.loadThinking(primary.sessionId)
+            const snapshot = await nativeAccounts.read(routing.modelId)
+            const main = snapshot.accounts.find((row) => row.id === 'main')
+            if (main?.accountIdentity !== proof.accountUuid) return undefined
+            let lineage = localHeaderRoutingLineage(main.binding)
+            if (main.source === 'vault') {
+              try {
+                const receipt = await nativeAccounts.authorizeVault(
+                  'main',
+                  init?.signal ?? undefined,
+                )
+                lineage = headerRoutingLineage(undefined, receipt)
+              } catch (error) {
+                if (
+                  error instanceof NativeCustodyError &&
+                  (error.code === 'identity-changed' ||
+                    error.code === 'route-unavailable')
+                )
+                  return undefined
+                throw error
+              }
+            }
+            init?.signal?.throwIfAborted()
+            // Preparation can yield to quota or account updates. Check at
+            // the handoff, without requiring the poll's save to have landed.
+            if (
+              lineage !== proof.lineage ||
+              !paidProofStillExhaustsMain(proof, main.quota) ||
+              (routing.shared && !routing.shared.allowPaidFallback()) ||
+              hasUntriedSubscription(snapshot, routing)
+            )
+              return undefined
+            const betaInfo = getCacheDiagnosticsBetas(requestHeaders).catch(
+              () => null,
+            )
+            if (primary?.model && typeof body === 'string') {
               roundAccounts.delete(primary.sessionId)
               body = rounds.plan({
                 sessionId: primary.sessionId,
@@ -7291,6 +7286,7 @@ const anthropicAuthPlugin = async (
                 'metered_api',
               )
               if (primary) noteSessionRequestSent(trace)
+              routing.attemptedPaid.add(account.id)
               const send = () =>
                 fetch(rewritten.input, {
                   ...init,
@@ -7373,6 +7369,7 @@ const anthropicAuthPlugin = async (
           async function sendWithAccessToken(
             input: string | URL | Request,
             init: RequestInit | undefined,
+            hostRequestId: string,
             accessToken: string,
             refusalFallbackMode: RefusalFallbackMode,
             trace?: PerfTrace,
@@ -7509,12 +7506,14 @@ const anthropicAuthPlugin = async (
               requestStorage,
               modelForIdentity,
             )
+            const admissionIntent =
+              oauthAccountId === 'main' ? 'last-main' : 'serve'
             let nativeAuthorization = await authorizeOAuth(
               oauthAccountId,
               init?.signal ?? undefined,
               undefined,
               modelForIdentity,
-              oauthAccountId === 'main' ? 'last-main' : 'serve',
+              admissionIntent,
               undefined,
               relayAffinity ?? undefined,
             )
@@ -7765,7 +7764,7 @@ const anthropicAuthPlugin = async (
                 roundPlan?.kind === 'round' || roundPlan?.kind === 'routed'
                   ? roundPlan.servingModel
                   : modelForIdentity,
-                oauthAccountId === 'main' ? 'last-main' : 'serve',
+                admissionIntent,
                 undefined,
                 relayAffinity ?? undefined,
               )
@@ -7801,7 +7800,11 @@ const anthropicAuthPlugin = async (
             let lastSendRelayed = false
             let directAttempt = scopedAttempt
 
-            const billingFor = async (payer: NativeOAuthAuthorization) => {
+            let cacheChain: CacheChain | undefined
+            const billingFor = async (
+              payer: NativeOAuthAuthorization,
+              relayed = false,
+            ) => {
               const billing = modelBillingRequest(
                 relayAffinity,
                 typeof body === 'string'
@@ -7813,12 +7816,32 @@ const anthropicAuthPlugin = async (
                 },
                 billingRequestKind,
                 'subscription_included',
+                cacheChain,
               )
               if (billing) {
+                const refusalBilling =
+                  roundPlan?.request &&
+                  (roundPlan.kind === 'round' || roundPlan.kind === 'routed')
+                    ? rounds.billingForRound(
+                        roundPlan.request,
+                        hostRequestId,
+                        modelForIdentity,
+                      )
+                    : relayed && clientStreamSource && primary
+                      ? createRefusalBillingFacts(true)
+                      : undefined
                 const publication =
                   roundLifecycle(payer)?.cacheKeepTemplateSettled
                 return {
                   ...billing,
+                  ...(serverFallbackModel && {
+                    serverFallbackBilling: {
+                      hostRequestId,
+                      requestedModel: modelForIdentity ?? serverFallbackModel,
+                      sentModel: serverFallbackModel,
+                    },
+                  }),
+                  refusalBilling,
                   cacheWarming: () =>
                     !publication || isFresh(payer)
                       ? cacheKeepManager.warming(billing.sessionId)
@@ -8052,6 +8075,7 @@ const anthropicAuthPlugin = async (
                 resend ? !primary || isCurrentPrimary(payer) : isFresh(payer)
               let retryAuthorization: NativeOAuthAuthorization | undefined
               const options: RefusalFallbackDispatchOptions = {
+                hostRequestId,
                 sourceModel: model,
                 origin: {
                   accountId,
@@ -8070,6 +8094,7 @@ const anthropicAuthPlugin = async (
                     primary?.sessionId ?? relayAffinity ?? 'session-unknown',
                   requestKind: billingRequestKind,
                   chargeBasis: 'subscription_included',
+                  cacheChain,
                 },
                 authorize: async ({ model, signal }) => {
                   await requireCurrentNativeActivation(separateLocalLogin)
@@ -8309,6 +8334,7 @@ const anthropicAuthPlugin = async (
                   try {
                     markRoundSent()
                     noteSessionRequestSent(trace)
+                    reportRoundSend()
                     response = scope.redactResponse(
                       await fetchOAuthPhysical(gateway)(finalUrl(gateway), {
                         ...init,
@@ -8421,6 +8447,7 @@ const anthropicAuthPlugin = async (
             const prepareRoundAndThread = async () => {
               lifecycleForPlan = undefined
               threadRequest = undefined
+              cacheChain = undefined
               body = sourceBodyText
               const model = parseRequestModel(body)
               if (
@@ -8498,6 +8525,7 @@ const anthropicAuthPlugin = async (
                   },
                 )
                 body = threadRequest.bodyText
+                cacheChain = messageThreadCacheChain(threadRequest)
               } else if (typeof body === 'string') {
                 body = await signRequestBody(body)
               }
@@ -8526,6 +8554,10 @@ const anthropicAuthPlugin = async (
                 }
               }
               roundMarked = true
+            }
+            const reportRoundSend = () => {
+              if (roundPlan?.request)
+                rounds.reportRoundSend(roundPlan.request, hostRequestId)
             }
             await prepareRoundAndThread()
             const persistedFallbackAccount =
@@ -8615,7 +8647,7 @@ const anthropicAuthPlugin = async (
                   const cacheAcceptance = {}
                   relayCacheAcceptance = cacheAcceptance
                   const acceptedBody = body
-                  const billing = await billingFor(nextAuthorization)
+                  const billing = await billingFor(nextAuthorization, true)
                   let refusalCredit: string | undefined
                   if (typeof acceptedBody === 'string') {
                     relayOrigin = {
@@ -8632,6 +8664,7 @@ const anthropicAuthPlugin = async (
                   }
                   markRoundSent()
                   noteSessionRequestSent(trace)
+                  reportRoundSend()
                   return {
                     headers: relayHeaders,
                     billing,
@@ -8786,8 +8819,9 @@ const anthropicAuthPlugin = async (
               if (threadRequest) {
                 response = await threadRequest.recover(
                   response,
-                  async (createBody) => {
+                  async (createBody, resendChain) => {
                     body = createBody
+                    cacheChain = resendChain
                     return sendOnce()
                   },
                 )
@@ -8811,7 +8845,7 @@ const anthropicAuthPlugin = async (
                   // the resend's completion is reported by the round engine's
                   // lifecycle (handleTarget400), not by source retry dispatch.
                   roundLifecycle(payer)
-                  const resendBilling = (model: string) =>
+                  const resendBilling = (model: string, chain?: CacheChain) =>
                     modelBillingRequest(
                       relayAffinity,
                       JSON.stringify({ model }),
@@ -8821,6 +8855,7 @@ const anthropicAuthPlugin = async (
                       },
                       billingRequestKind,
                       'subscription_included',
+                      chain,
                     )
                   const resent = await rounds.handleTarget400(
                     handle,
@@ -8835,12 +8870,12 @@ const anthropicAuthPlugin = async (
                         return options.send(request)
                       },
                       isCurrentPrimary: () => isCurrentPrimary(payer),
-                      onResendFailure: (model) => {
-                        const billing = resendBilling(model)
+                      onResendFailure: (model, chain) => {
+                        const billing = resendBilling(model, chain)
                         if (billing) reportAnthropicBillingFailure(billing)
                       },
-                      observeResendResponse: (response, model) => {
-                        const billing = resendBilling(model)
+                      observeResendResponse: (response, model, chain) => {
+                        const billing = resendBilling(model, chain)
                         return billing
                           ? observeAnthropicBillingResponse(billing, response)
                           : response
@@ -9045,8 +9080,8 @@ const anthropicAuthPlugin = async (
               return false
             const entry = routingMainQuotaEntry(mainQuotaIdentity)
             // Native metadata can establish account-owned exhaustion before
-            // primary credential authorization. The API send still validates
-            // that credential and rechecks this quota before dispatch.
+            // primary credential authorization. An API send still needs its
+            // own poll and checks that proof again before dispatch.
             return Boolean(
               entry &&
                 (accessToken ||
@@ -9068,27 +9103,97 @@ const anthropicAuthPlugin = async (
             )
           }
 
-          async function refreshMainQuotaConfirmsExhausted(
+          type PaidFallbackProof = {
+            accountUuid: string
+            lineage: string
+            reply: OAuthQuotaSnapshot
+          }
+
+          function paidProofStillExhaustsMain(
+            proof: PaidFallbackProof,
+            currentQuota: OAuthQuotaSnapshot | undefined,
+          ) {
+            const observation = headerRoutingObservations.get('main')
+            const readings = [
+              observation?.lineage === proof.lineage
+                ? observation.entry.quota
+                : undefined,
+              currentQuota,
+              quotaManager.getMain(proof.accountUuid)?.quota,
+            ]
+            const now = Date.now()
+            // Each exhausted window can prove the subscription was blocked.
+            // An omitted window, or room in a different window, says nothing
+            // about the proved window. Compare timestamps per window: a merged
+            // reading can carry old values beside newer ones.
+            return (['five_hour', 'seven_day'] as const).some((key) => {
+              const window = proof.reply[key]
+              if (
+                !window?.resetsAt ||
+                quotaFieldSource(proof.reply, key) !== 'poll'
+              )
+                return false
+              const reset = parseQuotaResetTime(window.resetsAt)
+              if (window.remainingPercent > 0 || !(reset > now)) return false
+              return !readings.some((reading) => {
+                if (reading?.accountIdentity !== proof.accountUuid) return false
+                const newer = reading[key]
+                return (
+                  newer !== undefined &&
+                  (newer.checkedAt ?? 0) > (window.checkedAt ?? 0) &&
+                  (newer.remainingPercent > 0 ||
+                    (newer.resetsAt !== undefined &&
+                      !quotaResetsMatch(
+                        parseQuotaResetTime(newer.resetsAt),
+                        reset,
+                      )))
+                )
+              })
+            })
+          }
+
+          async function pollMainForPaidFallback(
             accessToken?: string,
             mainQuotaIdentity?: MainQuotaIdentityBinding,
-          ) {
-            // Native quota polling acquires the current credential itself. When
-            // no access token is supplied, only a poll bound to the known primary
-            // can permit a paid fallback.
-            if (!accessToken && !mainQuotaIdentity?.providerAccountUuid)
-              return false
+            signal?: AbortSignal,
+          ): Promise<PaidFallbackProof | undefined> {
             try {
+              let accountUuid: string | undefined =
+                mainQuotaIdentity?.providerAccountUuid
+              let lineage = mainQuotaIdentity?.routingLineage
+              if (!accessToken || !accountUuid || !lineage) {
+                // Bind a deferred or newly selected main login without
+                // granting admission for the refused model on that login.
+                const primary = await authorizeOAuth('main', signal)
+                const currentLineage = headerRoutingLineage(
+                  primary.localSubject,
+                  primary.scopedAttempt,
+                )
+                if (accountUuid && primary.accountIdentity !== accountUuid)
+                  return undefined
+                accountUuid = primary.accountIdentity
+                lineage ??= currentLineage
+                accessToken = primary.accessToken
+              }
+              if (!accountUuid || !lineage) return undefined
+              let reply: OAuthQuotaSnapshot | undefined
               await quotaManager.refreshMain(
-                mainQuotaIdentity?.quotaKey ?? mainQuotaAccountId,
-                accessToken ?? '',
-                mainQuotaIdentity?.generation,
-              )
-              return mainQuotaEntryIsFreshExhausted(
+                mainQuotaIdentity?.quotaKey ?? accountUuid,
                 accessToken,
-                mainQuotaIdentity,
+                mainQuotaIdentity?.generation,
+                undefined,
+                (raw) => {
+                  if (
+                    raw.accountIdentity === accountUuid &&
+                    quotaPollProvesGeneralExhaustion(raw)
+                  )
+                    reply = raw
+                },
               )
+              if (reply) return { accountUuid, lineage, reply }
             } catch {
-              return false
+              signal?.throwIfAborted()
+              return undefined
             }
           }
 
@@ -9627,6 +9732,7 @@ const anthropicAuthPlugin = async (
             refusal: ReturnType<typeof createRefusalOwner>
             attemptedPaid: Set<string>
             refusedOAuth: Set<string>
+            refusedOAuthIdentity: Map<string, string>
             fallbackRefusalHeaders: Map<
               string,
               { identity: string | undefined; headers: Headers }
@@ -9634,6 +9740,7 @@ const anthropicAuthPlugin = async (
             providerBlockers: Map<string, StickyQuotaBlocker>
             sessionId: string | null
             modelId: string | undefined
+            hostRequestId: string
             shared?: {
               afterRefusal: (
                 id: string,
@@ -9671,6 +9778,67 @@ const anthropicAuthPlugin = async (
             return Boolean(blocker)
           }
 
+          function hasUntriedSubscription(
+            snapshot: NativeAccountSnapshot,
+            routing: RequestRouting,
+          ) {
+            const storage = snapshot.policyStorage
+            const now = Date.now()
+            return storage.accounts.some((account) => {
+              if (
+                !isOAuthAccount(account) ||
+                subscriptionAlreadyTried(account, routing) ||
+                routing.shared?.skipLocal(account.id)
+              )
+                return false
+              const view = snapshot.accounts.find(
+                (row) => row.id === account.id,
+              )
+              if (!view || !nativeAccountCanServe(view)) return false
+              if (
+                view.source === 'local' &&
+                (!view.binding ||
+                  view.state === 'unsupported-access' ||
+                  view.localAuthDecline ||
+                  isPermanentRefreshError(view.lastRefreshError) ||
+                  refreshBackoffActive(
+                    view.lastRefreshError,
+                    view.accountIdentity,
+                    now,
+                    undefined,
+                  ))
+              )
+                return false
+              const quota = routingAccountQuota(
+                { ...view, quota: getFallbackQuota(account) ?? view.quota },
+                storage,
+              )
+              return (
+                fallbackQuotaAllowsRouting(
+                  account,
+                  quota,
+                  storage,
+                  routing.modelId,
+                ) && !fallbackProviderBlocked(account, storage, routing, quota)
+              )
+            })
+          }
+
+          function subscriptionAlreadyTried(
+            account: OAuthAccount,
+            routing: RequestRouting,
+          ) {
+            if (!routing.refusedOAuth.has(account.id)) return false
+            const refusedIdentity = routing.refusedOAuthIdentity.get(account.id)
+            const currentIdentity =
+              account.anthropicAccountUuid ?? account.authLineageId
+            return (
+              !currentIdentity ||
+              !refusedIdentity ||
+              currentIdentity === refusedIdentity
+            )
+          }
+
           async function tryUsableFallbackAccounts(
             input: string | URL | Request,
             init: RequestInit | undefined,
@@ -9682,6 +9850,7 @@ const anthropicAuthPlugin = async (
               returnLastOnExhausted?: boolean
               mainAccessToken?: string
               mainQuotaIdentity?: MainQuotaIdentityBinding
+              paidProof?: PaidFallbackProof
               onSuccess?: (account: { id: string; access?: string }) => void
               laneStartRequest?: boolean
             },
@@ -9692,7 +9861,8 @@ const anthropicAuthPlugin = async (
             const { trace, refusal, shared, attemptedPaid, refusedOAuth } =
               routing
             let attempted = false
-
+            let paidProof = options?.paidProof
+            let checkedPaidQuota = paidProof !== undefined
             const ordered = [...accounts]
             for (let index = 0; index < ordered.length; index++) {
               const pending = ordered[index]
@@ -9729,16 +9899,28 @@ const anthropicAuthPlugin = async (
               if (isApiKeyAccount(account)) {
                 if (shared && !shared.allowPaidFallback()) continue
                 if (attemptedPaid.has(account.id)) continue
-                attemptedPaid.add(account.id)
-                response = await sendWithApiAccount(
+                if (!checkedPaidQuota) {
+                  checkedPaidQuota = true
+                  paidProof = await pollMainForPaidFallback(
+                    options?.mainAccessToken,
+                    options?.mainQuotaIdentity,
+                    init?.signal ?? undefined,
+                  )
+                }
+                if (!paidProof) continue
+                const paidResponse = await sendWithApiAccount(
                   input,
                   init,
                   account,
-                  trace,
+                  paidProof,
+                  routing,
                   `api_fallback_${index}`,
-                  options?.mainAccessToken,
-                  options?.mainQuotaIdentity,
                 )
+                // End before inspecting or recording a provider response:
+                // OpenCode's retry will place the request again.
+                if (!paidResponse) return createPaidKeyProofRefusal()
+                attemptedPaid.add(account.id)
+                response = paidResponse
               } else if (
                 isScopedCustodyActive(storage) &&
                 account.claustrumScopedCredentialId
@@ -9763,6 +9945,7 @@ const anthropicAuthPlugin = async (
                 response = await sendWithAccessToken(
                   input,
                   init,
+                  routing.hostRequestId,
                   scopedAttempt.accessToken,
                   routing.refusalFallbackMode,
                   trace,
@@ -9781,6 +9964,7 @@ const anthropicAuthPlugin = async (
                 response = await sendWithAccessToken(
                   input,
                   init,
+                  routing.hostRequestId,
                   account.access,
                   routing.refusalFallbackMode,
                   trace,
@@ -9816,6 +10000,10 @@ const anthropicAuthPlugin = async (
               refusal.keep(response)
               if (isOAuthAccount(account)) {
                 refusedOAuth.add(account.id)
+                const identity =
+                  account.anthropicAccountUuid ?? account.authLineageId
+                if (identity)
+                  routing.refusedOAuthIdentity.set(account.id, identity)
                 if (
                   rateLimited &&
                   getRoutingMode(storage) !== 'sticky-balanced'
@@ -9921,6 +10109,7 @@ const anthropicAuthPlugin = async (
             }
             if (!hasPotentialFallbackRoute) return currentResponse
             let includeApiRoutes = false
+            let paidProof: PaidFallbackProof | undefined
             if (
               hasPotentialPaidRoute &&
               (!shared || shared.allowPaidFallback())
@@ -9932,10 +10121,12 @@ const anthropicAuthPlugin = async (
                 !includeApiRoutes &&
                 mainQuotaExhaustedByResponse
               ) {
-                includeApiRoutes = await refreshMainQuotaConfirmsExhausted(
+                paidProof = await pollMainForPaidFallback(
                   mainAccessToken,
                   mainQuotaIdentity,
+                  init?.signal ?? undefined,
                 )
+                includeApiRoutes = paidProof !== undefined
                 if (includeApiRoutes) preselectedAccounts = undefined
               }
             }
@@ -9987,6 +10178,7 @@ const anthropicAuthPlugin = async (
                   onSuccess: onFallbackSuccess,
                   mainAccessToken,
                   mainQuotaIdentity,
+                  paidProof,
                   laneStartRequest,
                 },
               )) ?? currentResponse
@@ -9996,6 +10188,7 @@ const anthropicAuthPlugin = async (
           const authTransport = withAbortableFetch({
             apiKey: '',
             fetch: withRefusalOwner(async (input, init, refusal) => {
+              const hostRequestId = randomUUID()
               const requestSequence = ++sidebarRequestSequence
               if (input instanceof Request && init?.signal === undefined)
                 init = { ...init, signal: input.signal }
@@ -10021,11 +10214,13 @@ const anthropicAuthPlugin = async (
                     : undefined,
               })
               const requestRouting: RequestRouting = {
+                hostRequestId,
                 trace,
                 refusalFallbackMode,
                 refusal,
                 attemptedPaid: new Set(),
                 refusedOAuth: new Set(),
+                refusedOAuthIdentity: new Map(),
                 fallbackRefusalHeaders: new Map(),
                 providerBlockers: new Map(),
                 sessionId,
@@ -10049,6 +10244,7 @@ const anthropicAuthPlugin = async (
                 })
               }
               const wrapResponse = (response: Response) => {
+                if (isPaidKeyProofRefusal(response)) return response
                 const serverFallbackModel =
                   serverFallbackResponses.get(response)
                 const diagnosticsContext =
@@ -10329,14 +10525,39 @@ const anthropicAuthPlugin = async (
                 const routing = await currentStickyRouting()
                 const assignment =
                   await routing.router.readAssignment(routingSessionId)
+                const candidates = routingCandidates(snapshot.accounts)
                 init?.signal?.throwIfAborted()
                 const probed = hasSharedRouting()
                 const advice = await routingRelay.accountFor(
                   routingSessionId,
                   routingModelId ?? '',
-                  routingCandidates(snapshot.accounts),
+                  candidates,
                   {
+                    requestId: hostRequestId,
                     capacityWait: { maxInRequestMs },
+                    waitsForSelection:
+                      maxInRequestMs > 0 &&
+                      !routingHasHeldAccount(
+                        assignment,
+                        candidates,
+                        snapshot.mode,
+                        routingModelId,
+                        requestModel,
+                      ),
+                    refreshSelectionOffer: async () => {
+                      const fresh = await nativeAccounts.read(routingModelId)
+                      const candidates = routingCandidates(fresh.accounts)
+                      return {
+                        candidates,
+                        warmCredentialId: routingWarmCredential(
+                          candidates,
+                          fresh.routingPath === snapshot.routingPath
+                            ? routing.router.peekAssignment(routingSessionId)
+                            : undefined,
+                          routingSessionId,
+                        ),
+                      }
+                    },
                     signal: init?.signal ?? undefined,
                     warmCredentialId: routingWarmCredential(
                       snapshot.accounts,
@@ -10557,6 +10778,7 @@ const anthropicAuthPlugin = async (
                       response = await sendWithAccessToken(
                         input,
                         init,
+                        hostRequestId,
                         '',
                         refusalFallbackMode,
                         trace,
@@ -10619,6 +10841,11 @@ const anthropicAuthPlugin = async (
                     judged.add(response)
                     refused.set(account.id, response.headers)
                     requestRouting.refusedOAuth.add(account.id)
+                    if (account.accountIdentity)
+                      requestRouting.refusedOAuthIdentity.set(
+                        account.id,
+                        account.accountIdentity,
+                      )
                     lastRefuser = account.id
                     refusal.keep(response, account.id === 'main')
                   }
@@ -11073,6 +11300,7 @@ const anthropicAuthPlugin = async (
                         return sendWithAccessToken(
                           input,
                           init,
+                          hostRequestId,
                           scopedAttempt.accessToken,
                           refusalFallbackMode,
                           trace,
@@ -11090,6 +11318,7 @@ const anthropicAuthPlugin = async (
                       return sendWithAccessToken(
                         input,
                         init,
+                        hostRequestId,
                         selected.access ?? '',
                         refusalFallbackMode,
                         trace,
@@ -11233,6 +11462,12 @@ const anthropicAuthPlugin = async (
                     if (!inspected.routeFailure) {
                       return completeRoute(route, inspected.response)
                     }
+                    requestRouting.refusedOAuth.add(route.id)
+                    if (route.identity.kind === 'known')
+                      requestRouting.refusedOAuthIdentity.set(
+                        route.id,
+                        route.identity.accountId,
+                      )
 
                     if (inspected.response.status === 401) {
                       const failure = nativeLocalRefreshFailures.get(
@@ -11470,6 +11705,8 @@ const anthropicAuthPlugin = async (
                             },
                           )
                           if (apiResponse) {
+                            if (isPaidKeyProofRefusal(apiResponse))
+                              return apiResponse
                             stickyQuotaRetries.clear(sessionId)
                             trace.done('return_sticky_api_fallback', {
                               status: apiResponse.status,
@@ -11690,6 +11927,7 @@ const anthropicAuthPlugin = async (
                     const response = await sendWithAccessToken(
                       input,
                       init,
+                      hostRequestId,
                       scopedAttempt.accessToken,
                       refusalFallbackMode,
                       trace,
@@ -12279,6 +12517,7 @@ const anthropicAuthPlugin = async (
                   await sendWithAccessToken(
                     input,
                     init,
+                    hostRequestId,
                     '',
                     refusalFallbackMode,
                     trace,
@@ -12294,6 +12533,7 @@ const anthropicAuthPlugin = async (
               const mainResponse = await sendWithAccessToken(
                 input,
                 init,
+                hostRequestId,
                 auth.access,
                 refusalFallbackMode,
                 trace,
@@ -12322,7 +12562,8 @@ const anthropicAuthPlugin = async (
                 laneStartRequest,
                 requestMainQuotaIdentity,
               )
-              if (!fallbackServed) writeCurrentSidebarState('main', 'main')
+              if (!fallbackServed && !isPaidKeyProofRefusal(response))
+                writeCurrentSidebarState('main', 'main')
 
               trace.done('return_response', { status: response.status })
               return wrapResponse(response)

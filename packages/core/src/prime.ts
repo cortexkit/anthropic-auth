@@ -28,6 +28,7 @@ import {
   ensureHolderDirectory,
   ensureWindowsOwnerOnlyDirectory,
 } from './owner-only.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 import { tokenFingerprint } from './token-fingerprint.ts'
 
 // Re-export pricing for downstream packages that import it through core's
@@ -210,7 +211,7 @@ export function buildPrimeAccountStatuses(
 
 function primeNextDueAt(window?: AccountQuotaWindow): number | undefined {
   if (!window?.resetsAt) return undefined
-  const ms = Date.parse(window.resetsAt)
+  const ms = parseQuotaResetTime(window.resetsAt)
   if (!Number.isFinite(ms)) return undefined
   return ms + PRIME_DUE_OFFSET_MS
 }
@@ -595,7 +596,7 @@ function evaluateAccounts(storage: AccountStorage): AccountEvaluation[] {
 
 function storedResetMs(window?: AccountQuotaWindow): number | undefined {
   if (!window?.resetsAt) return undefined
-  const ms = Date.parse(window.resetsAt)
+  const ms = parseQuotaResetTime(window.resetsAt)
   return Number.isFinite(ms) ? ms : undefined
 }
 
@@ -992,7 +993,17 @@ export class PrimeManager {
         return
       }
 
-      const postClaimStorage = await this.options.loadStorage()
+      let postClaimStorage: Awaited<
+        ReturnType<PrimeManagerOptions['loadStorage']>
+      >
+      try {
+        postClaimStorage = await this.options.loadStorage()
+      } catch {
+        await Promise.all(markerPaths.map((path) => rm(path, { force: true })))
+        this.lastForcedCheck.delete(claimIdentity)
+        logger.warn('prime', 'post-claim settings read failed')
+        return
+      }
       if (this.stopped || postClaimStorage?.prime?.enabled !== true) {
         await Promise.all(markerPaths.map((path) => rm(path, { force: true })))
         return

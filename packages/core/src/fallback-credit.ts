@@ -4,7 +4,7 @@ import {
   createSseFramer,
   DEFAULT_SSE_MAX_FRAME_BYTES,
   decodeSseFrame,
-  isTerminatedSseFrame,
+  finishSseFrame,
   parseSseFrame,
   SseFrameTooLargeError,
 } from './sse.ts'
@@ -357,10 +357,8 @@ export function protectFallbackCreditResponse(
             }
           }
           if (framer) {
-            const tail = framer.finish()
-            // A blank line ending in CR at EOF is only resolved by finish().
-            const clean =
-              tail && isTerminatedSseFrame(tail) && rewriteFrame(tail)
+            const tail = finishSseFrame(framer)
+            const clean = tail && rewriteFrame(tail)
             if (clean) controller.enqueue(clean)
           } else if (bodyBytes !== 0) {
             const bytes = new Uint8Array(bodyBytes)

@@ -1,11 +1,13 @@
 import { expect, spyOn } from 'bun:test'
 import * as filesystem from 'node:fs/promises'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as vaultRoster from '@cortexkit/common-auth/claustrum'
 import {
   ClaustrumCredentialError,
+  ClaustrumScopedCustody,
+  ClaustrumUnreachableError,
   mutateVaultRoster,
   projectVaultRoster,
   readVaultRoster,
@@ -18,6 +20,7 @@ import {
   setLogLevel,
 } from '../logger.ts'
 import { createNativeAccountRuntime } from '../native-account-runtime.ts'
+import { nativeVaultPrimaryPin } from '../native-account-view.ts'
 import {
   createNativeCustody,
   type NativeCustodyClient,
@@ -25,6 +28,8 @@ import {
 } from '../native-custody.ts'
 import { nativeQuotaCodec } from '../native-quota-codec.ts'
 import { readNativeRuntime, updateNativeRuntime } from '../native-runtime.ts'
+import { createNativeUsagePublisher } from '../native-usage-publication.ts'
+import { readNativeAccountsForRequest } from '../native-vault-admission.ts'
 import { disconnectNativeVaultForHost } from '../native-vault-connection.ts'
 import { nativeVaultPaths } from '../native-vault-paths.ts'
 import {
@@ -197,6 +202,319 @@ async function fixture(outageWait = false) {
     },
   }
 }
+
+test('vault quota lineage looks up only the current primary binding', async () => {
+  const f = await fixture()
+  const departed: Array<{ routeId: string; identity: string }> = []
+  for (let version = 1; version <= 8; version++) {
+    const identity = `11111111-2222-4333-8444-${String(version).padStart(12, '0')}`
+    f.rows([{ ...listed, accountId: identity, recordVersion: version }])
+    f.version(version)
+    const roster = await f.runtime.refresh(undefined, 'ready')
+    const settings = await f.store.readSettings()
+    if (!roster?.complete || settings.status !== 'ready')
+      throw new Error(
+        'Expected complete discovered roster and primary settings',
+      )
+    const pin = nativeVaultPrimaryPin(settings.settings)
+    if (!pin) throw new Error('Expected primary pin')
+    const receipt = await f.runtime.authorize('main')
+    expect(receipt.assertedAccountIdentity).toBe(identity)
+
+    if (version < 8) {
+      departed.push({ routeId: pin.routeId, identity })
+      continue
+    }
+
+    const iterator = spyOn(Map.prototype, Symbol.iterator)
+    let departedLineages: Array<string | undefined>
+    let currentLineage: string | undefined
+    let iterations: number
+    try {
+      departedLineages = departed.flatMap((row) => [
+        f.runtime.quotaLineage('main', id, row.identity, roster, pin),
+        f.runtime.quotaLineage(row.routeId, id, row.identity, roster, pin),
+      ])
+      currentLineage = f.runtime.quotaLineage('main', id, identity, roster, pin)
+      iterations = iterator.mock.calls.length
+    } finally {
+      iterator.mockRestore()
+    }
+    expect({
+      iterations,
+      departedLineages: departedLineages.filter(Boolean).length,
+      currentLineage,
+    }).toEqual({
+      iterations: 0,
+      departedLineages: 0,
+      currentLineage: JSON.stringify([id, identity, version]),
+    })
+
+    f.version(version + 1)
+    await f.runtime.authorize('main')
+    expect(await f.runtime.publish(receipt, { lastUsed: now })).toBe(false)
+  }
+})
+
+test('cold vault admission shares foreground discovery cooldown across requests', async () => {
+  const f = await fixture()
+  let lists = 0
+  const runtime = createNativeAccountRuntime({
+    paths: f.paths,
+    host: 'opencode',
+    vault: {
+      env: f.env,
+      connect: async () => ({
+        ...f.client,
+        listScoped: async () => {
+          lists++
+          throw new Error('synthetic listing failure')
+        },
+      }),
+    },
+  })
+  deferCleanup(() => runtime.close())
+  const admit = () =>
+    readNativeAccountsForRequest(runtime).catch((error) => error)
+  const first = await Promise.all([admit(), admit()])
+  for (const result of [...first, await admit()])
+    expect(result).toMatchObject({
+      name: 'NativeVaultNoAccountError',
+    })
+  // Each admission waits at most two seconds. The cooldown (250 ms doubling)
+  // lets four attempts into the first admissions' two seconds (0, 250, 750,
+  // 1750 ms), and only one more before the third admission's two seconds end.
+  expect(lists).toBeGreaterThan(1)
+  expect(lists).toBeLessThanOrEqual(5)
+}, 8000)
+
+test('successful vault discovery resets foreground cooldown to 250 ms', async () => {
+  const f = await fixture()
+  let failing = true
+  let lists = 0
+  const list = f.client.listScoped
+  f.client.listScoped = async (...args) => {
+    lists++
+    if (failing) throw new Error('synthetic listing failure')
+    return list(...args)
+  }
+  const fail = async () => {
+    await expect(f.runtime.refresh(undefined, 'ready')).rejects.toThrow()
+  }
+
+  await fail()
+  f.clock(now + 250)
+  await fail()
+  failing = false
+  f.clock(now + 750)
+  expect((await f.runtime.refresh())?.view).toBeDefined()
+
+  failing = true
+  await fail()
+  expect(lists).toBe(4)
+  f.clock(now + 999)
+  expect((await f.runtime.refresh(undefined, 'ready'))?.view).toBeDefined()
+  expect(lists).toBe(4)
+  f.clock(now + 1000)
+  await fail()
+  expect(lists).toBe(5)
+})
+
+test('cold vault admission takes a published roster during cooldown without coupling cancellation', async () => {
+  const f = await fixture()
+  let failing = true
+  let lists = 0
+  const list = f.client.listScoped
+  f.client.listScoped = async (...args) => {
+    lists++
+    if (failing) throw new Error('synthetic listing failure')
+    return list(...args)
+  }
+  const runtime = createNativeAccountRuntime({
+    paths: f.paths,
+    host: 'opencode',
+    vault: f.options,
+  })
+  deferCleanup(() => runtime.close())
+  await expect(runtime.vault.refresh(undefined, 'ready')).rejects.toThrow()
+
+  const refresh = runtime.vault.refresh
+  const waiting = gate()
+  let waits = 0
+  runtime.vault.refresh = (signal, admission) => {
+    if (admission === 'cold' && ++waits === 2) waiting.open()
+    return refresh(signal, admission)
+  }
+  const caller = new AbortController()
+  const stopped = new Error('caller cancelled')
+  const abandoned = readNativeAccountsForRequest(runtime, caller.signal).catch(
+    (error) => error,
+  )
+  const admission = readNativeAccountsForRequest(runtime)
+  trackDetached(admission.catch(() => {}))
+  await waiting.wait
+  caller.abort(stopped)
+  expect(await abandoned).toBe(stopped)
+
+  failing = false
+  // The fixture's separate runtime can publish while this runtime cools down.
+  expect((await f.runtime.refresh())?.view).toBeDefined()
+  expect((await admission).accounts).toContainEqual(
+    expect.objectContaining({ source: 'vault', state: 'active' }),
+  )
+  expect(lists).toBe(2)
+})
+
+test('vault authorization does not restart failed discovery during admission cooldown', async () => {
+  const f = await fixture()
+  let lists = 0
+  f.client.listScoped = async () => {
+    lists++
+    throw new Error('synthetic listing failure')
+  }
+  await expect(f.runtime.refresh(undefined, 'ready')).rejects.toThrow()
+
+  const results = []
+  for (let i = 0; i < 3; i++) {
+    const signal = AbortSignal.timeout(150)
+    const result = await f.runtime.authorize('main', signal).catch((e) => e)
+    results.push({ result, signal })
+  }
+  expect(lists).toBe(1)
+  for (const { result, signal } of results) expect(result).toBe(signal.reason)
+})
+
+test('cold vault authorization reports vault-unreachable when its discovery deadline expires', async () => {
+  const f = await fixture()
+  let lists = 0
+  f.client.listScoped = async () => {
+    lists++
+    throw new Error('synthetic listing failure')
+  }
+  for (const elapsed of [0, 250, 750, 1750, 3750, 7750]) {
+    f.clock(now + elapsed)
+    await expect(f.runtime.refresh(undefined, 'ready')).rejects.toThrow()
+  }
+
+  await expect(f.runtime.authorize('main')).rejects.toMatchObject({
+    code: 'vault-unreachable',
+    message:
+      'The vault could not be reached. Claude requests fail until it answers again.',
+  })
+  expect(lists).toBe(6)
+})
+
+test('vault polling does not restart failed discovery during a five-second admission cooldown', async () => {
+  const f = await fixture()
+  let lists = 0
+  const list = f.client.listScoped
+  f.client.listScoped = async (...args) => {
+    if (++lists <= 6) throw new Error('synthetic listing failure')
+    return list(...args)
+  }
+  for (const elapsed of [0, 250, 750, 1750, 3750, 7750]) {
+    f.clock(now + elapsed)
+    await expect(f.runtime.refresh(undefined, 'ready')).rejects.toThrow()
+  }
+
+  let tick: (() => void) | undefined
+  const refreshed = gate()
+  f.clock(now + 12_000)
+  const watch = f.runtime.watch({
+    intervalMs: 60_000,
+    setInterval: ((fn: () => void, ms: number) => {
+      tick = fn
+      return setInterval(fn, ms)
+    }) as typeof setInterval,
+    onRefresh: refreshed.open,
+  })
+  deferCleanup(() => watch.close())
+  await watch.ready
+  expect(lists).toBe(6)
+
+  f.clock(now + 12_750)
+  if (!tick) throw new Error('Missing vault poll interval')
+  tick()
+  await refreshed.wait
+  expect(lists).toBe(7)
+  expect((await f.runtime.read())?.view).toBeDefined()
+})
+
+test('vault authorization fallback joins discovery through primary pin publication', async () => {
+  const f = await fixture()
+  f.rows([{ ...listed, accountId: uuid2 }])
+  const listing = gate()
+  const releaseList = gate()
+  const list = f.client.listScoped
+  f.client.listScoped = async (...args) => {
+    listing.open()
+    await releaseList.wait
+    return list(...args)
+  }
+  const pinWriting = gate()
+  const releasePin = gate()
+  const originalRename = filesystem.rename
+  const rename = spyOn(filesystem, 'rename').mockImplementation(
+    async (from, to) => {
+      if (to === f.vaultPaths.config) {
+        pinWriting.open()
+        await releasePin.wait
+      }
+      return originalRename(from, to)
+    },
+  )
+  deferCleanup(() => rename.mockRestore())
+
+  const discovery = f.runtime.refresh()
+  trackDetached(discovery)
+  await listing.wait
+  const rosterMissing = gate()
+  const releaseRead = gate()
+  let reads = 0
+  const originalRead = readVaultRoster
+  const readRoster = spyOn(vaultRoster, 'readVaultRoster').mockImplementation(
+    async (path) => {
+      const roster = await originalRead(path)
+      // Let both callers observe the missing file, but keep them from entering
+      // the fallback until discovery has published the roster without its pin.
+      if (path === f.vaultPaths.roster && !roster && ++reads <= 2) {
+        if (reads === 2) rosterMissing.open()
+        await releaseRead.wait
+      }
+      return roster
+    },
+  )
+  deferCleanup(() => readRoster.mockRestore())
+
+  const caller = new AbortController()
+  const cancelled = f.runtime.authorize('main', caller.signal).catch((e) => e)
+  const authorized = f.runtime.authorize('main').catch((e) => e)
+  trackDetached(Promise.all([cancelled, authorized]))
+  await rosterMissing.wait
+  releaseList.open()
+  await pinWriting.wait
+  try {
+    expect((await readVaultRoster(f.vaultPaths.roster))?.rows[0]).toMatchObject(
+      {
+        accountIdentity: uuid2,
+      },
+    )
+    releaseRead.open()
+    const stop = new Error('caller cancelled before the pin was ready')
+    const timer = setTimeout(() => caller.abort(stop), 150)
+    try {
+      expect(await cancelled).toBe(stop)
+      expect(f.counts.gets).toBe(0)
+    } finally {
+      clearTimeout(timer)
+    }
+  } finally {
+    releasePin.open()
+  }
+  expect(await authorized).toMatchObject({ accountIdentity: uuid2 })
+  expect(f.counts.lists).toBe(1)
+  expect(f.counts.gets).toBe(1)
+})
 
 test('delayed vault fallback GET rejects a newly expired or revoked roster row before HTTP dispatch', async () => {
   for (const state of ['expired', 'revoked']) {
@@ -423,6 +741,59 @@ for (const alreadyPinned of [false, true])
       if (alreadyPinned) expect(after).toBe(before)
     },
   )
+
+test('a stale default keeps its primary pin until the default is absent', async () => {
+  const f = await fixture()
+  const fresh = await f.runtime.refresh()
+  expect(fresh).toMatchObject({ complete: true })
+  const file = async (path: string) => ({
+    bytes: await readFile(path, 'utf8'),
+    inode: (await lstat(path, { bigint: true })).ino,
+  })
+  const config = await file(f.vaultPaths.config)
+  expect(JSON.parse(config.bytes)).toMatchObject({
+    mainAccountId: f.primaryRouteId,
+    claustrum: { primaryAccount: { credentialId: id, accountId: uuid } },
+  })
+
+  f.rows([{ ...listed, state: '' }])
+  const stale = await f.runtime.refresh()
+  expect(stale).toMatchObject({
+    complete: false,
+    rows: [{ credentialId: id, routeId: f.primaryRouteId, stale: true }],
+  })
+  expect(await file(f.vaultPaths.config)).toEqual(config)
+  const roster = await file(f.vaultPaths.roster)
+  expect(JSON.parse(roster.bytes)).toEqual(stale)
+
+  await f.runtime.refresh()
+  expect(await file(f.vaultPaths.config)).toEqual(config)
+  expect(await file(f.vaultPaths.roster)).toEqual(roster)
+
+  f.rows([])
+  expect(await f.runtime.refresh()).toMatchObject({ complete: true, rows: [] })
+  const unpinned = JSON.parse((await file(f.vaultPaths.config)).bytes)
+  expect(unpinned).not.toHaveProperty('mainAccountId')
+  expect(unpinned).not.toHaveProperty('claustrum')
+})
+
+test('a stale default cannot install a primary pin over a different one', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  await f.store.updateSettings((settings) => {
+    settings.mainAccountId = 'previous-primary'
+    settings.claustrum = {
+      primaryAccount: { credentialId: id, accountId: uuid2 },
+    }
+  })
+  const before = await readFile(f.vaultPaths.config, 'utf8')
+  f.rows([{ ...listed, state: '' }])
+  expect(await f.runtime.refresh()).toMatchObject({
+    complete: false,
+    rows: [{ accountIdentity: uuid, stale: true }],
+  })
+  expect(await readFile(f.vaultPaths.config, 'utf8')).toBe(before)
+})
 
 test('a released observer with a pending notification cannot stop the surviving vault poller', async () => {
   const f = await fixture()
@@ -1010,6 +1381,7 @@ test('vault quota auth failures never arm quota backoff while 429 still does', a
     await expect(f.runtime.fetchQuota('main', transport)).rejects.toMatchObject(
       { status },
     )
+    await f.runtime.drainQuotaPublications()
     const state = await readNativeRuntime(
       f.vaultPaths.runtime,
       f.vaultPaths.storageId,
@@ -1727,6 +2099,43 @@ for (const change of ['mode', 'subject'] as const) {
   })
 }
 
+test('vault poll does not prove exhaustion from a saved header zero', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  const receipt = await f.runtime.authorize('main')
+  expect(
+    await f.runtime.publish(receipt, {
+      quota: {
+        accountIdentity: uuid,
+        source: 'headers',
+        checkedAt: now - 1,
+        seven_day: {
+          usedPercent: 100,
+          remainingPercent: 0,
+          checkedAt: now - 1,
+        },
+      },
+    }),
+  ).toBe(true)
+  const native = accountRuntime(f)
+  const replies: Array<number | undefined> = []
+  const view = await native.fetchQuota(
+    'main',
+    Object.assign(
+      async () => Response.json({ five_hour: { utilization: 50 } }),
+      { preconnect: fetch.preconnect },
+    ),
+    undefined,
+    undefined,
+    undefined,
+    (reply) => replies.push(reply.seven_day?.remainingPercent),
+  )
+  expect(view.five_hour?.remainingPercent).toBe(50)
+  expect(view.seven_day?.remainingPercent).toBe(0)
+  expect(native.quotaObservations.get('main')?.generalExhausted).toBe(false)
+  expect(replies).toEqual([undefined])
+})
+
 test('vault poll returns and native views use its reading before runtime sync while drain waits', async () => {
   const f = await fixture()
   await f.runtime.refresh()
@@ -1816,6 +2225,70 @@ test('vault outage serves the last validated receipt without local fallback', as
   expect(JSON.stringify(kept)).not.toContain(first.accessToken)
 })
 
+test('direct vault logs one notice per outage and recovers through the idle probe', async () => {
+  const f = await fixture(true)
+  const previousLevel = getLogLevel()
+  const records: LogTestRecord[] = []
+  const recoveries = [gate(), gate()]
+  let recoveryCount = 0
+  setLogLevel('info')
+  __setLogTestSink((record) => {
+    if (record.channel !== 'claustrum') return
+    records.push(record)
+    if (record.level === 'info') recoveries[recoveryCount++]?.open()
+  })
+  deferCleanup(() => {
+    __setLogTestSink(null)
+    setLogLevel(previousLevel)
+  })
+  const outage: LogTestRecord = {
+    level: 'warn',
+    channel: 'claustrum',
+    message: 'vault unreachable; Claude requests fail until it answers',
+    payload: { class: 'vault-unreachable' },
+  }
+  const recovery: LogTestRecord = {
+    level: 'info',
+    channel: 'claustrum',
+    message: 'vault reachable again',
+    payload: { downMs: 2_000 },
+  }
+  const failure = Object.assign(new Error('synthetic private vault detail'), {
+    code: 'ECONNREFUSED',
+  })
+  const listScoped = f.client.listScoped
+  let offline = false
+  f.client.listScoped = async (...args) => {
+    if (offline) throw failure
+    return listScoped(...args)
+  }
+
+  await f.runtime.refresh()
+  await f.runtime.authorize('main')
+  const expected: LogTestRecord[] = []
+  for (const [episode, recovered] of recoveries.entries()) {
+    offline = true
+    f.failure(failure)
+    for (let send = 0; send < 3; send++) {
+      const receipt = await f.runtime.authorize('main')
+      expect(receipt.fromKeptReceipt).toBe(true)
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expected.push(outage)
+    expect(records).toEqual(expected)
+
+    offline = false
+    f.failure(undefined)
+    const listsBeforeProbe = f.counts.lists
+    f.runTimer(2_000)
+    await recovered.wait
+    expected.push(recovery)
+    expect(records).toEqual(expected)
+    expect(f.counts.lists).toBe(listsBeforeProbe + 1)
+    expect(f.counts.gets).toBe(episode + 2)
+  }
+})
+
 for (const remaining of [59_999, 60_000]) {
   test(`vault kept receipt refuses with ${remaining} ms remaining`, async () => {
     const f = await fixture(true)
@@ -1824,7 +2297,7 @@ for (const remaining of [59_999, 60_000]) {
     f.clock(now + 3_600_000 - remaining)
     f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
     await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-      code: 'unavailable',
+      code: 'vault-unreachable',
     })
   })
 }
@@ -1840,7 +2313,7 @@ test('vault explicit refusal and unknown failure discard the kept receipt', asyn
     })
     f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
     await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-      code: 'unavailable',
+      code: 'vault-unreachable',
     })
   }
 })
@@ -1855,7 +2328,7 @@ test('vault roster removal forgets a receipt even if the same binding returns', 
   await f.runtime.refresh()
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1867,7 +2340,7 @@ test('vault decline forgets a receipt even if reenabled before the next send', a
   await f.runtime.setEnabled('main', true)
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1881,7 +2354,7 @@ test('vault rebinding forgets a receipt even if the original account returns', a
   await f.runtime.refresh()
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1893,13 +2366,143 @@ test('vault kept receipt 401 neither retries nor reports and drops the receipt',
   const kept = await f.runtime.authorize('main')
   expect(kept.fromKeptReceipt).toBe(true)
   const gets = f.counts.gets
-  expect(await f.runtime.prepareRetry(kept)).toMatchObject({ retry: false })
+  expect(await f.runtime.prepareRetry(kept)).toEqual({
+    retry: false,
+    reason: 'reauthorize-failed',
+  })
   await f.runtime.reportFailure(kept, 401, 'direct')
   expect(f.counts.gets).toBe(gets)
   expect(f.reports).toHaveLength(0)
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
+})
+
+for (const order of ['prepare then report', 'report then prepare'] as const) {
+  test(`late kept v1 401 preserves kept v2 (${order})`, async () => {
+    const f = await fixture(true)
+    let primitive: ClaustrumScopedCustody | undefined
+    const authorize = ClaustrumScopedCustody.prototype.authorize
+    const spy = spyOn(
+      ClaustrumScopedCustody.prototype,
+      'authorize',
+    ).mockImplementation(function (this: ClaustrumScopedCustody, ...args) {
+      primitive = this
+      return authorize.apply(this, args)
+    })
+    deferCleanup(() => spy.mockRestore())
+    await f.runtime.refresh()
+    f.version(1)
+    expect(await f.runtime.authorize('main')).toMatchObject({
+      recordVersion: 1,
+    })
+    f.failure(new ClaustrumUnreachableError())
+    const served = await f.runtime.authorize('main')
+    expect(served).toMatchObject({ recordVersion: 1, fromKeptReceipt: true })
+    if (!primitive) throw new Error('Missing custody primitive')
+
+    // Install the replacement directly, with no runtime-issued receipt for it.
+    primitive.reachable()
+    f.failure(undefined)
+    f.version(2)
+    expect(
+      await primitive.authorize({
+        credentialId: id,
+        accountIdentity: uuid,
+        credentialType: 'oauth',
+      }),
+    ).toMatchObject({ recordVersion: 2 })
+    f.failure(new ClaustrumUnreachableError())
+    primitive.transportLost()
+    const forget = spyOn(primitive, 'forget')
+    deferCleanup(() => forget.mockRestore())
+    const gets = f.counts.gets
+    const result = { retry: false, reason: 'reauthorize-failed' } as const
+    if (order === 'report then prepare')
+      await f.runtime.reportFailure(served, 401, 'direct')
+    expect(await f.runtime.prepareRetry(served)).toEqual(result)
+    expect(forget).not.toHaveBeenCalled()
+    if (order === 'prepare then report')
+      await f.runtime.reportFailure(served, 401, 'direct')
+    expect(await f.runtime.prepareRetry(served)).toEqual(result)
+    expect(forget).not.toHaveBeenCalled()
+    expect(f.counts.gets).toBe(gets)
+    expect(f.reports).toEqual([])
+
+    expect(await f.runtime.authorize('main')).toMatchObject({
+      recordVersion: 2,
+      fromKeptReceipt: true,
+    })
+    expect(f.counts.gets).toBe(gets)
+  })
+}
+
+test('late kept v1 401 evicts v1 after a fresh v0 was not kept', async () => {
+  const f = await fixture(true)
+  let primitive: ClaustrumScopedCustody | undefined
+  const authorize = ClaustrumScopedCustody.prototype.authorize
+  const spy = spyOn(
+    ClaustrumScopedCustody.prototype,
+    'authorize',
+  ).mockImplementation(function (this: ClaustrumScopedCustody, ...args) {
+    primitive = this
+    return authorize.apply(this, args)
+  })
+  deferCleanup(() => spy.mockRestore())
+  await f.runtime.refresh()
+  f.version(1)
+  expect(await f.runtime.authorize('main')).toMatchObject({
+    recordVersion: 1,
+  })
+  f.failure(new ClaustrumUnreachableError())
+  const served = await f.runtime.authorize('main')
+  expect(served).toMatchObject({ recordVersion: 1, fromKeptReceipt: true })
+  if (!primitive) throw new Error('Missing custody primitive')
+
+  // A fresh read of an older version serves its own caller but never replaces
+  // the newer kept entry, so the outage below still reuses v1.
+  primitive.reachable()
+  f.failure(undefined)
+  f.version(0)
+  expect(
+    await primitive.authorize({
+      credentialId: id,
+      accountIdentity: uuid,
+      credentialType: 'oauth',
+    }),
+  ).toMatchObject({ recordVersion: 0 })
+  f.failure(new ClaustrumUnreachableError())
+  primitive.transportLost()
+  expect(await f.runtime.authorize('main')).toMatchObject({
+    recordVersion: 1,
+    fromKeptReceipt: true,
+  })
+  const forget = spyOn(primitive, 'forget')
+  deferCleanup(() => forget.mockRestore())
+  const gets = f.counts.gets
+  const result = { retry: false, reason: 'reauthorize-failed' } as const
+  expect(await f.runtime.prepareRetry(served)).toEqual(result)
+  await f.runtime.reportFailure(served, 401, 'direct')
+  expect(await f.runtime.prepareRetry(served)).toEqual(result)
+  // The kept-receipt 401 evicts only the exact served version, exactly once.
+  expect(forget).toHaveBeenCalledTimes(1)
+  expect(f.counts.gets).toBe(gets)
+  expect(f.reports).toEqual([])
+
+  // The rejected v1 is never reused: the next authorization during the ongoing
+  // outage fails instead of serving the evicted receipt.
+  await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
+    code: 'vault-unreachable',
+  })
+  // After recovery, the next authorization fetches fresh.
+  primitive.reachable()
+  f.failure(undefined)
+  f.version(2)
+  const getsBeforeRecovery = f.counts.gets
+  expect(await f.runtime.authorize('main')).toMatchObject({
+    recordVersion: 2,
+  })
+  expect(f.counts.gets).toBe(getsBeforeRecovery + 1)
 })
 
 for (const failedReport of [false, true]) {
@@ -1915,7 +2518,7 @@ for (const failedReport of [false, true]) {
     expect(f.reports).toHaveLength(failedReport ? 0 : 1)
     f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
     await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-      code: 'unavailable',
+      code: 'vault-unreachable',
     })
   })
 }
@@ -1929,7 +2532,7 @@ test('fresh vault runtime has no kept receipt after host restart', async () => {
   deferCleanup(() => restarted.close())
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(restarted.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1943,7 +2546,7 @@ test('adapter shutdown closed is not a vault outage', async () => {
   })
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNREFUSED' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1960,7 +2563,7 @@ test('vault disconnect closes retained custody before reenrollment', async () =>
   await writeFile(tokenPath, token, { mode: 0o600 })
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNREFUSED' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1976,7 +2579,7 @@ test('roster publication invalidates other live vault runtimes', async () => {
   await publisher.refresh()
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -1989,7 +2592,7 @@ test('kept receipt retry admission forgets before any later 401 reporting', asyn
   expect(await f.runtime.prepareRetry(kept)).toMatchObject({ retry: false })
   expect(f.reports).toHaveLength(0)
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -2006,7 +2609,7 @@ test('vault enrollment revocation closes custody and forgets its receipt', async
   expect(f.counts.closes).toBe(1)
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -2095,7 +2698,7 @@ test('observed roster credential type change forgets the OAuth receipt', async (
   })
   f.failure(Object.assign(new Error('outage'), { code: 'ECONNRESET' }))
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
-    code: 'unavailable',
+    code: 'vault-unreachable',
   })
 })
 
@@ -2110,20 +2713,242 @@ const unreachable = () =>
 /** Let the settled vault call's continuations run (all microtasks drain before a timer). */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 
+type OutageFixture = Awaited<ReturnType<typeof fixture>>
+
+function outageAccountRuntime(f: OutageFixture, onBackoff: () => void) {
+  const runtime = createNativeAccountRuntime({
+    paths: f.paths,
+    host: 'opencode',
+    vault: {
+      ...f.options,
+      setTimeout: ((fn: () => void, ms = 0) => {
+        const timer = f.options.setTimeout!(fn, ms)
+        if (ms === 250) onBackoff()
+        return timer
+      }) as typeof setTimeout,
+    },
+  })
+  deferCleanup(() => runtime.close())
+  return runtime
+}
+
+const authorizationResult = <T>(pending: Promise<T>) =>
+  pending.then(
+    (receipt) => ({ receipt }),
+    (error: unknown) => ({
+      code: error instanceof NativeCustodyError ? error.code : String(error),
+    }),
+  )
+
+for (const snapshot of ['absent', 'v1'] as const) {
+  test(`a timed-out ${snapshot} custody snapshot cannot forget v2`, async () => {
+    const f = await fixture(true)
+    const cold = gate()
+    const runtime = outageAccountRuntime(f, cold.open)
+    await runtime.vault.refresh()
+    if (snapshot === 'v1') {
+      f.version(1)
+      expect((await runtime.authorizeVault('main')).recordVersion).toBe(1)
+    }
+    f.version(2)
+    const entered = gate()
+    const release = gate()
+    const get = f.client.getScoped
+    let gets = 0
+    f.client.getScoped = async (input) => {
+      if (++gets === 1) {
+        entered.open()
+        await release.wait
+        throw new ClaustrumUnreachableError()
+      }
+      if (gets === 2) return get(input)
+      throw new ClaustrumUnreachableError()
+    }
+    f.client.listScoped = async () => {
+      throw new ClaustrumUnreachableError()
+    }
+
+    const stale = authorizationResult(runtime.authorizeVault('main'))
+    await entered.wait
+    f.clock(now + 100)
+    const v2 = await runtime.authorizeVault('main')
+    expect(v2.recordVersion).toBe(2)
+    expect(v2.fromKeptReceipt).toBeUndefined()
+
+    const publishGate = gate()
+    const usage = createNativeUsagePublisher('timeout-snapshot')
+    const publication = publishGate.wait.then(() =>
+      runtime.vault.publish(v2, { lastUsed: now + 100 }),
+    )
+    usage.observe(publication)
+    expect(usage.hasPending()).toBe(true)
+
+    f.runTimer(9_900)
+    expect(await stale).toEqual({ code: 'vault-unreachable' })
+    release.open()
+    publishGate.open()
+    await usage.drain()
+    expect(await publication).toBe(true)
+    const written = await readNativeRuntime(
+      f.vaultPaths.runtime,
+      f.vaultPaths.storageId,
+    )
+    expect(written.status).toBe('ready')
+    if (written.status !== 'ready') throw new Error('Missing published binding')
+    expect(written.state.accounts[f.primaryRouteId]).toMatchObject({
+      lastUsed: now + 100,
+      binding: { recordVersion: 2 },
+    })
+
+    const next = authorizationResult(runtime.authorizeVault('main'))
+    if (
+      await Promise.race([cold.wait.then(() => true), next.then(() => false)])
+    )
+      f.runTimer(10_000)
+    expect(gets).toBe(3)
+    expect(await next).toMatchObject({
+      receipt: { recordVersion: 2, fromKeptReceipt: true },
+    })
+  })
+}
+
+test('a second custody outage owns its one attempt despite the first deadline', async () => {
+  const f = await fixture(true)
+  const records: LogTestRecord[] = []
+  const previousLevel = getLogLevel()
+  setLogLevel('info')
+  __setLogTestSink((record) => {
+    if (record.channel === 'claustrum') records.push(record)
+  })
+  deferCleanup(() => {
+    __setLogTestSink(null)
+    setLogLevel(previousLevel)
+  })
+  const loss: LogTestRecord = {
+    level: 'warn',
+    channel: 'claustrum',
+    message: 'vault unreachable; Claude requests fail until it answers',
+    payload: { class: 'vault-unreachable' },
+  }
+  const recovery = (downMs: number): LogTestRecord => ({
+    level: 'info',
+    channel: 'claustrum',
+    message: 'vault reachable again',
+    payload: { downMs },
+  })
+  const firstBackoff = gate()
+  const secondBackoff = gate()
+  const extraBackoff = gate()
+  const backoffs = [firstBackoff, secondBackoff, extraBackoff]
+  const runtime = outageAccountRuntime(f, () => backoffs.shift()?.open())
+  await runtime.vault.refresh()
+  const firstRead = gate()
+  const releaseFirst = gate()
+  const secondRead = gate()
+  const releaseSecond = gate()
+  const recovered = gate()
+  const list = f.client.listScoped
+  const get = f.client.getScoped
+  let gets = 0
+  let idleLists = 0
+  f.version(2)
+  f.client.listScoped = async (token) => {
+    if (++idleLists !== 1) throw new ClaustrumUnreachableError()
+    const result = await list(token)
+    recovered.open()
+    return result
+  }
+  f.client.getScoped = async (input) => {
+    switch (++gets) {
+      case 2:
+        firstRead.open()
+        await releaseFirst.wait
+        throw new ClaustrumUnreachableError()
+      case 4:
+        secondRead.open()
+        await releaseSecond.wait
+        return get(input)
+      default:
+        throw new ClaustrumUnreachableError()
+    }
+  }
+
+  const first = authorizationResult(runtime.authorizeVault('main'))
+  expect(
+    await Promise.race([firstBackoff.wait.then(() => 'backoff'), first]),
+  ).toBe('backoff')
+  f.runTimer(250)
+  expect(await Promise.race([firstRead.wait.then(() => 'read'), first])).toBe(
+    'read',
+  )
+  f.runTimer(1_750)
+  await recovered.wait
+  await settle()
+
+  const second = authorizationResult(runtime.authorizeVault('main'))
+  const scheduled = await Promise.race([
+    secondBackoff.wait.then(() => true),
+    second.then(() => false),
+  ])
+  if (scheduled) {
+    f.runTimer(250)
+    expect(
+      await Promise.race([secondRead.wait.then(() => 'read'), second]),
+    ).toBe('read')
+  }
+  f.runTimer(scheduled ? 7_750 : 8_000)
+  expect(await first).toEqual({ code: 'vault-unreachable' })
+  releaseFirst.open()
+  expect(scheduled).toBe(true)
+
+  const controller = new AbortController()
+  const follower = authorizationResult(
+    runtime.authorizeVault('main', controller.signal),
+  )
+  const followerResult = await Promise.race([
+    extraBackoff.wait.then(() => 'backoff'),
+    follower,
+  ])
+  if (followerResult === 'backoff') controller.abort()
+  releaseSecond.open()
+  expect(await second).toMatchObject({ receipt: { recordVersion: 2 } })
+  expect(followerResult).toEqual({ code: 'vault-unreachable' })
+  expect(gets).toBe(4)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  // The old request's deadline falls during the second outage. It must not
+  // warn again or change that outage's original timestamp.
+  expect(records).toEqual([loss, recovery(2_000), loss, recovery(8_000)])
+})
+
 test('during a vault outage a second request serves the kept receipt without a vault read', async () => {
   const f = await fixture()
+  const records: LogTestRecord[] = []
+  const previousLevel = getLogLevel()
+  setLogLevel('debug')
+  __setLogTestSink((record) => {
+    if (record.channel === 'claustrum') records.push(record)
+  })
+  deferCleanup(() => {
+    __setLogTestSink(null)
+    setLogLevel(previousLevel)
+  })
+  f.rows([listed, { ...listed, id: 'private-skipped-record', accountId: '' }])
   await f.runtime.refresh()
+  f.rows([listed])
   const first = await f.runtime.authorize('main')
   f.failure(unreachable())
   // Hold the background probe's listing open, so the sends below can be seen
   // to complete without waiting for it.
   const probeEntered = gate()
   const probeRelease = gate()
-  f.client.listScoped = async () => {
-    f.counts.lists++
+  const probeAnswered = gate()
+  const listScoped = f.client.listScoped
+  f.client.listScoped = async (token) => {
+    const answer = await listScoped(token)
     probeEntered.open()
     await probeRelease.wait
-    throw unreachable()
+    probeAnswered.open()
+    return answer
   }
   // The send that finds the vault unreachable asks it once, then serves the kept receipt.
   const discovered = await f.runtime.authorize('main')
@@ -2147,10 +2972,39 @@ test('during a vault outage a second request serves the kept receipt without a v
   // While that probe runs (and within a second of it) no other probe starts.
   const third = await f.runtime.authorize('main')
   expect(third.fromKeptReceipt).toBe(true)
-  await settle()
+  await new Promise<void>((resolve) => setImmediate(resolve))
   expect(f.counts.gets).toBe(2)
   expect(f.counts.lists).toBe(lists + 1)
+  const beforeRecovery: LogTestRecord[] = [
+    {
+      level: 'warn',
+      channel: 'claustrum',
+      message: 'Native custody inventory record skipped',
+      payload: undefined,
+    },
+    {
+      level: 'warn',
+      channel: 'claustrum',
+      message: 'vault unreachable; Claude requests fail until it answers',
+      payload: { class: 'vault-unreachable' },
+    },
+  ]
+  expect(records).toEqual(beforeRecovery)
+  f.clock(now + 4_500)
   probeRelease.open()
+  await probeAnswered.wait
+  await settle()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  expect(f.counts.lists).toBe(lists + 1)
+  expect(records).toEqual([
+    ...beforeRecovery,
+    {
+      level: 'info',
+      channel: 'claustrum',
+      message: 'vault reachable again',
+      payload: { downMs: 4_500 },
+    },
+  ])
 })
 
 test('our own closed refusal is not a vault outage, so another account still reads the vault', async () => {
@@ -2270,9 +3124,13 @@ test('closing the runtime stops the outage probe and leaves no pending timer', a
   const before = timers.length
   expect((await runtime.authorize('main')).fromKeptReceipt).toBe(true)
 
-  // Outage mode scheduled exactly one probe, two seconds out, unref'd so it
-  // never keeps the process alive on its own.
-  const probes = timers.slice(before)
+  const outageTimers = timers.slice(before)
+  const cutoffs = outageTimers.filter((timer) => timer.ms === 10_000)
+  expect(cutoffs).toHaveLength(1)
+  expect(cutoffs[0]?.cleared).toBe(true)
+  // Only the idle probe is still pending. It is unref'd so it never keeps
+  // the process alive on its own.
+  const probes = outageTimers.filter((timer) => timer.ms !== 10_000)
   expect(probes).toHaveLength(1)
   expect(probes[0]?.ms).toBe(2_000)
   expect(probes[0]?.handle.hasRef()).toBe(false)
@@ -2497,7 +3355,7 @@ for (const code of ['not_found', 'enrollment_revoked'] as const) {
     f.failure(unreachable())
     expect(f.counts.closes).toBe(code === 'enrollment_revoked' ? 1 : 0)
     await expect(f.finish(w.runtime.authorize('main'))).rejects.toMatchObject({
-      code: 'unavailable',
+      code: 'vault-unreachable',
     })
   })
 }

@@ -8,12 +8,12 @@ import {
   quotaFieldSource,
 } from './accounts.ts'
 import { logger } from './logger.ts'
-import { resolveClaudeModelCapabilities } from './model-capabilities.ts'
 import {
+  classifyQuotaExhaustionFromHeaders,
   hasScopedQuotaExhaustionHeaders,
-  latestRejectedScopedQuotaWindow,
-  quotaExhaustionFromHeaders,
 } from './quota-headers.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
+import type { QuotaState } from './sticky-routing.ts'
 
 export type RoutingReportSubject = {
   accountIdentity?: string
@@ -45,6 +45,34 @@ function safeRateLimitHeaders(headers: Headers) {
         : null
   }
   return safe
+}
+
+/** The stored weekly scoped reading for the model, ignoring other scoped rows. */
+function storedScopedWindow(
+  stored: OAuthQuotaSnapshot | undefined,
+  modelId: string | undefined,
+) {
+  return getScopedQuotaWindowForModel(
+    {
+      scoped: stored?.scoped?.filter((row) =>
+        row.id.startsWith('claude-weekly-scoped-'),
+      ),
+    },
+    modelId,
+  )
+}
+
+/** The routing pool a stored scoped reading names, when routing accepts the name. */
+function storedRoutingPool(
+  scoped: ReturnType<typeof getScopedQuotaWindowForModel>,
+) {
+  const name = (scoped?.modelId ?? scoped?.modelName)?.trim().toLowerCase()
+  return name && ROUTING_POOL_NAME.test(name) ? name : undefined
+}
+
+/** Claude names the Fable pool explicitly in its weekly scoped header id. */
+function headerScopePool(id: string) {
+  return id === '7d_fable' || id === '7d-fable' ? FABLE_POOL : undefined
 }
 
 /** Pass serving or exhaustion evidence to routing without delaying or failing a send. */
@@ -98,7 +126,10 @@ export function reportRoutingResponse(
         send({ ...identity, outcome: 'served', headers: rateHeaders })
       }
       if (status !== 429) return
-      const quota = quotaExhaustionFromHeaders(headers, modelId)
+      const { quota, unnamed } = classifyQuotaExhaustionFromHeaders(
+        headers,
+        modelId,
+      )
       for (const [window, reading] of [
         ['5h', quota.five_hour],
         ['7d', quota.seven_day],
@@ -109,34 +140,27 @@ export function reportRoutingResponse(
             outcome: 'exhausted',
             window,
             ...(reading.resetsAt
-              ? { resetsAt: Date.parse(reading.resetsAt) }
+              ? { resetsAt: parseQuotaResetTime(reading.resetsAt) }
               : {}),
           })
       }
-      const scopedHeaders = quota.scoped ?? []
+      const scopedHeaders = unnamed?.pool ? [] : (quota.scoped ?? [])
       if (!scopedHeaders.length) {
         if (quota.five_hour || quota.seven_day || !upstreamHttp429 || !modelId)
           return
-        // With the general windows ruled out, a rejected scoped window
-        // explains the unified rejection even if its suffix isn't a model name.
-        const rejected =
-          headers.get('anthropic-ratelimit-unified-status') === 'rejected'
-            ? latestRejectedScopedQuotaWindow(headers)
-            : undefined
-        if (rejected) {
-          const family = resolveClaudeModelCapabilities(modelId)?.family
-          if (family !== FABLE_POOL) {
+        if (unnamed) {
+          if (!unnamed.pool) {
             noReportReason = 'unnamed_scope_no_pool'
-            unnamedScope = rejected.id
+            unnamedScope = unnamed.id
             return
           }
           send({
             ...identity,
             outcome: 'exhausted',
             window: '7d',
-            pool: FABLE_POOL,
-            ...(rejected.resetsAt !== undefined && {
-              resetsAt: rejected.resetsAt,
+            pool: unnamed.pool,
+            ...(unnamed.resetsAt !== undefined && {
+              resetsAt: unnamed.resetsAt,
             }),
           })
           return
@@ -152,16 +176,8 @@ export function reportRoutingResponse(
       } catch {
         noReportReason = 'quota_read_failed'
       }
-      const scoped = getScopedQuotaWindowForModel(
-        {
-          scoped: stored?.scoped?.filter((row) =>
-            row.id.startsWith('claude-weekly-scoped-'),
-          ),
-        },
-        modelId,
-      )
-      const name = (scoped?.modelId ?? scoped?.modelName)?.trim().toLowerCase()
-      const storedPool = name && ROUTING_POOL_NAME.test(name) ? name : undefined
+      const scoped = storedScopedWindow(stored, modelId)
+      const storedPool = storedRoutingPool(scoped)
       if (!scopedHeaders.length) {
         // A refusal plus a stored full usage reading is evidence of a blocked
         // pool; neither an unclassified 429 nor a stored reading alone is enough.
@@ -170,7 +186,9 @@ export function reportRoutingResponse(
             noReportReason = 'no_stored_scoped_usage'
           return
         }
-        const resetsAt = scoped.resetsAt ? Date.parse(scoped.resetsAt) : NaN
+        const resetsAt = scoped.resetsAt
+          ? parseQuotaResetTime(scoped.resetsAt)
+          : NaN
         if (scoped.remainingPercent !== 0 || !(resetsAt > Date.now())) {
           noReportReason = 'stored_scoped_usage_not_full_with_future_reset'
           return
@@ -193,11 +211,7 @@ export function reportRoutingResponse(
       for (const reading of scopedHeaders) {
         // Claude names the Fable pool explicitly in this weekly header.
         // Never use an unknown suffix or omit the pool for a scoped limit.
-        const pool =
-          storedPool ??
-          (reading.id === '7d_fable' || reading.id === '7d-fable'
-            ? FABLE_POOL
-            : undefined)
+        const pool = storedPool ?? headerScopePool(reading.id)
         if (!pool) {
           noReportReason = 'unknown_scoped_pool'
           continue
@@ -208,7 +222,7 @@ export function reportRoutingResponse(
           window: '7d',
           pool,
           ...(reading.resetsAt
-            ? { resetsAt: Date.parse(reading.resetsAt) }
+            ? { resetsAt: parseQuotaResetTime(reading.resetsAt) }
             : {}),
         })
       }
@@ -228,4 +242,93 @@ export function reportRoutingResponse(
       })
     })
     .catch(() => {})
+}
+
+/**
+ * One window that blocks a refused request. A scoped window always carries the
+ * routing pool it belongs to; `resetsAtMs` is absent when no reset is known.
+ */
+export type ProvedLimitWindow =
+  | { window: 'five_hour' | 'seven_day'; resetsAtMs?: number }
+  | { window: 'scoped'; pool: string; resetsAtMs?: number }
+
+export type ProvedLimitWindows = {
+  windows: ProvedLimitWindow[]
+  /** The 429's retry-after, in whole seconds, when it carried one. */
+  retryAfterS?: number
+}
+
+function retryAfterSeconds(headers: Headers, now: number) {
+  const value = headers.get('retry-after')?.trim()
+  if (!value) return undefined
+  const seconds = Number(value)
+  if (Number.isFinite(seconds))
+    return seconds < 0 ? undefined : Math.floor(seconds)
+  const date = Date.parse(value)
+  return Number.isFinite(date)
+    ? Math.max(0, Math.floor((date - now) / 1000))
+    : undefined
+}
+
+function resetMs(window: { resetsAt?: string } | undefined) {
+  const reset = window?.resetsAt ? parseQuotaResetTime(window.resetsAt) : NaN
+  return Number.isFinite(reset) ? { resetsAtMs: reset } : {}
+}
+
+/**
+ * The windows that block a 429's request, read from the same evidence as
+ * `decideStickyQuotaFailure`: the refusal's headers plus the stored quota the
+ * local decision used, with stored header readings dropped because their
+ * percentages are display-rounded. Scoped pools are named as the exhausted
+ * reports name them, so a later routing question about the same limit names the
+ * same pool. A blocking scoped window without a pool routing accepts is left
+ * out rather than sent as the account's whole weekly window, which would block
+ * every model on the account.
+ */
+export function provedLimitWindows(
+  headers: Headers,
+  quota: OAuthQuotaSnapshot | QuotaState | undefined,
+  modelId?: string,
+  now = Date.now(),
+): ProvedLimitWindows {
+  const stored =
+    quota && 'kind' in quota
+      ? quota.kind === 'known'
+        ? quota.quota
+        : undefined
+      : quota
+  const { quota: confirmed, unnamed } = classifyQuotaExhaustionFromHeaders(
+    headers,
+    modelId,
+    now,
+  )
+  const reading: OAuthQuotaSnapshot = { ...stored }
+  for (const key of ['five_hour', 'seven_day', 'scoped'] as const) {
+    if (quotaFieldSource(stored, key) === 'headers') delete reading[key]
+  }
+  const evidence: OAuthQuotaSnapshot = { ...reading, ...confirmed }
+  const blocks = (window: { remainingPercent: number } | undefined) =>
+    !!window &&
+    Number.isFinite(window.remainingPercent) &&
+    window.remainingPercent <= 0
+  const windows: ProvedLimitWindow[] = []
+  for (const key of ['five_hour', 'seven_day'] as const) {
+    if (blocks(evidence[key]))
+      windows.push({ window: key, ...resetMs(evidence[key]) })
+  }
+  const scoped = getScopedQuotaWindowForModel(evidence, modelId)
+  if (unnamed?.pool) {
+    windows.push({
+      window: 'scoped',
+      pool: unnamed.pool,
+      ...(unnamed.resetsAt !== undefined && { resetsAtMs: unnamed.resetsAt }),
+    })
+  } else if (scoped && blocks(scoped)) {
+    const pool =
+      storedRoutingPool(storedScopedWindow(stored, modelId)) ??
+      headerScopePool(scoped.id)
+    if (pool) windows.push({ window: 'scoped', pool, ...resetMs(scoped) })
+  }
+  const retryAfterS = retryAfterSeconds(headers, now)
+  return { windows, ...(retryAfterS !== undefined && { retryAfterS }) }
 }

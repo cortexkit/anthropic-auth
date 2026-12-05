@@ -2,6 +2,7 @@ import { describe, expect, mock, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import * as filesystem from 'node:fs/promises'
 import { readFile } from 'node:fs/promises'
+import { basename } from 'node:path'
 import * as Core from '@cortexkit/anthropic-auth-core'
 import {
   __setLogTestSink,
@@ -10,6 +11,7 @@ import {
   type LogTestRecord,
   type OAuthAccount,
   type OAuthQuotaSnapshot,
+  RefusalFallbackRoundEngine,
   setLogLevel,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
@@ -52,6 +54,14 @@ import {
   setSidebarWriteTestHooks as setSidebarWriteTestHooksWithCtx,
 } from './support/opencode1-test-context.ts'
 import { extractUrl, MESSAGES_URL, QUOTA_URL } from './test-fetch'
+
+// Quota metadata stages beside the runtime file as
+// "<runtime>.native-runtime-metadata.*"; other runtime writes use
+// "<runtime>.native-runtime.*". Compare names, since the metadata writer
+// resolves the folder's canonical path first.
+function isRuntimeStage(path: string, runtime: string) {
+  return basename(path).startsWith(`${basename(runtime)}.native-runtime`)
+}
 
 const testContext = createOpencode1TestContext()
 installOpencode1TestHooks(testContext)
@@ -195,6 +205,497 @@ describe('auth.loader', () => {
       authHeader: 'authorization-bearer' as const,
     }
 
+    for (const scenario of [
+      'backoff with cached zero',
+      'omitted window after reset',
+      'zero with expired reset',
+      'another caller’s poll is the only proof',
+      'a decision’s own poll after joining proves exhaustion',
+      'zero with future reset',
+    ] as const) {
+      test(`OC1 paid poll proof: ${scenario}`, async () => {
+        await useTempAccountFile(harvestStorage([apiFallbackForHeaderTests]))
+        const plugin = await getPlugin()
+        const { quotaManager } = getPluginTestHandles(plugin)
+        const mainId = poolMainIdentity()
+        const lifetime = bodyLifetime()
+        const entered = lifetime.gate()
+        const release = lifetime.gate()
+        const sends: Array<string | null> = []
+        const polls: string[] = []
+        const futureReset = new Date(Date.now() + 3600_000).toISOString()
+        const pastReset = new Date(Date.now() - 60_000).toISOString()
+        let reading = 'seed'
+        let unrelatedPoll: Promise<unknown> | undefined
+        let joinedRemaining: number | undefined
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              const url = extractUrl(input)
+              if (url === QUOTA_URL) {
+                polls.push(reading)
+                if (unrelatedPoll && polls.length === 2)
+                  joinedRemaining =
+                    quotaManager.getMain(mainId)?.quota.five_hour
+                      ?.remainingPercent
+                if (reading === 'backoff')
+                  return new Response('usage refused', { status: 429 })
+                if (reading === 'unrelated') {
+                  entered.open()
+                  await release.wait
+                  reading = 'decision'
+                  return Response.json({
+                    five_hour: { utilization: 100, resets_at: futureReset },
+                  })
+                }
+                if (scenario === 'omitted window after reset')
+                  return Response.json({
+                    five_hour: { utilization: 20, resets_at: futureReset },
+                    ...(reading === 'seed' && {
+                      seven_day: { utilization: 100, resets_at: pastReset },
+                    }),
+                  })
+                return Response.json({
+                  five_hour: {
+                    utilization:
+                      scenario === 'another caller’s poll is the only proof'
+                        ? 20
+                        : 100,
+                    resets_at:
+                      scenario === 'zero with expired reset'
+                        ? pastReset
+                        : futureReset,
+                  },
+                  seven_day: { utilization: 20, resets_at: futureReset },
+                })
+              }
+              const authorization = new Headers(init?.headers).get(
+                'authorization',
+              )
+              sends.push(authorization)
+              if (authorization === 'Bearer header-key')
+                return new Response('ok')
+              if (
+                scenario === 'another caller’s poll is the only proof' ||
+                scenario ===
+                  'a decision’s own poll after joining proves exhaustion'
+              ) {
+                reading = 'unrelated'
+                unrelatedPoll = quotaManager.refreshMain(
+                  mainId,
+                  'sk-ant-oat01-main-access',
+                  undefined,
+                  'admission',
+                )
+                lifetime.trackDetached(unrelatedPoll)
+                await entered.wait
+              }
+              return new Response('primary refused', { status: 429 })
+            },
+          ),
+        ) as unknown as typeof fetch
+        const loader = await plugin.auth.loader(
+          async () => ({ type: 'oauth' as const, ...syntheticMainHostAuth() }),
+          { models: {} },
+        )
+        if (
+          scenario === 'backoff with cached zero' ||
+          scenario === 'omitted window after reset'
+        ) {
+          await quotaManager.refreshMain(mainId, '')
+          const key =
+            scenario === 'omitted window after reset'
+              ? 'seven_day'
+              : 'five_hour'
+          expect(
+            quotaManager.getMain(mainId)?.quota[key]?.remainingPercent,
+          ).toBe(0)
+        }
+        if (scenario === 'backoff with cached zero') {
+          reading = 'backoff'
+          await expect(
+            quotaManager.refreshMain(mainId, ''),
+          ).rejects.toMatchObject({ status: 429 })
+          expect(quotaManager.isBackedOff()).toBe(true)
+        }
+        reading = 'decision'
+        const refresh = quotaManager.refreshMain.bind(quotaManager)
+        const spy = spyOn(quotaManager, 'refreshMain').mockImplementation(
+          (...args) => {
+            const pending = refresh(...args)
+            if (unrelatedPoll && args[4]) release.open()
+            return pending
+          },
+        )
+        lifetime.deferCleanup(() => spy.mockRestore())
+        try {
+          const response = await loader.fetch(MESSAGES_URL, EMPTY_POST)
+          expect(polls).toEqual(
+            scenario === 'backoff with cached zero'
+              ? ['seed', 'backoff']
+              : scenario === 'omitted window after reset'
+                ? ['seed', 'decision']
+                : unrelatedPoll
+                  ? ['unrelated', 'decision']
+                  : ['decision'],
+          )
+          const paid =
+            scenario === 'zero with future reset' ||
+            scenario === 'a decision’s own poll after joining proves exhaustion'
+          if (unrelatedPoll) expect(joinedRemaining).toBe(0)
+          expect(sends).toEqual([
+            'Bearer sk-ant-oat01-main-access',
+            ...(paid ? ['Bearer header-key'] : []),
+          ])
+          expect(response.status).toBe(paid ? 200 : 429)
+          expect(await response.text()).toBe(paid ? 'ok' : 'primary refused')
+        } finally {
+          release.open()
+        }
+      })
+    }
+
+    for (const change of [
+      'room in the proved window',
+      'room only in the other window',
+      'an agreeing whole-second reset',
+      'a changed reset',
+      'a replacement login for the same account',
+      'a replacement login under shared routing',
+      'a newly eligible fallback',
+      'a newly eligible fallback under sticky routing',
+      'a replacement login and a newly eligible fallback in fallback-first mode',
+      'a discarded quota save',
+    ] as const) {
+      test(`OC1 paid handoff rechecks ${change}`, async () => {
+        const sticky =
+          change === 'a newly eligible fallback under sticky routing'
+        const fallbackFirst =
+          change ===
+          'a replacement login and a newly eligible fallback in fallback-first mode'
+        const enableFallback =
+          sticky || fallbackFirst || change === 'a newly eligible fallback'
+        await useTempAccountFile(
+          harvestStorage(
+            [
+              ...(enableFallback
+                ? createFallbackStorage().accounts.map((account) => ({
+                    ...account,
+                    enabled: false,
+                  }))
+                : []),
+              apiFallbackForHeaderTests,
+            ],
+            sticky || fallbackFirst
+              ? {
+                  routing: {
+                    mode: sticky ? 'sticky-balanced' : 'fallback-first',
+                  },
+                  ...(sticky && { quota: { enabled: true } }),
+                }
+              : {},
+          ),
+        )
+        const lifetime = bodyLifetime()
+        const sharedRouting =
+          change === 'a replacement login under shared routing'
+        const replacement =
+          sharedRouting ||
+          fallbackFirst ||
+          change === 'a replacement login for the same account'
+        const advise = mock(async () => null)
+        const report = mock(() => {})
+        if (sharedRouting) {
+          const key = Symbol.for('cortexkit.routing')
+          const prior = Object.getOwnPropertyDescriptor(globalThis, key)
+          Reflect.set(globalThis, key, () => ({ accountFor: advise, report }))
+          lifetime.deferCleanup(() => {
+            if (prior) Object.defineProperty(globalThis, key, prior)
+            else Reflect.deleteProperty(globalThis, key)
+          })
+        }
+        let discardedSave = false
+        if (change === 'a discarded quota save') {
+          const factory = Core.createNativeAccountRuntime
+          const factorySpy = spyOn(
+            Core,
+            'createNativeAccountRuntime',
+          ).mockImplementation((options) => {
+            const runtime = factory(options)
+            const publish = runtime.publishLocal.bind(runtime)
+            runtime.publishLocal = (subject, patch, signal) => {
+              if (patch.quota?.source !== 'poll')
+                return publish(subject, patch, signal)
+              discardedSave = true
+              return Promise.resolve(false)
+            }
+            const authorize = runtime.authorizeApi.bind(runtime)
+            runtime.authorizeApi = async (...args) => {
+              await runtime.drainQuotaPublications()
+              quotaManager.clearMain()
+              return authorize(...args)
+            }
+            return runtime
+          })
+          lifetime.deferCleanup(() => factorySpy.mockRestore())
+        }
+        const plugin = await getPlugin()
+        const { quotaManager } = getPluginTestHandles(plugin)
+        let provingPolls = 0
+        const refreshMain = quotaManager.refreshMain.bind(quotaManager)
+        const refresh = spyOn(quotaManager, 'refreshMain').mockImplementation(
+          (...args) => {
+            if (args[4]) provingPolls++
+            return refreshMain(...args)
+          },
+        )
+        lifetime.deferCleanup(() => refresh.mockRestore())
+        const bill = spyOn(Core, 'withAnthropicBilling')
+        const harvest = spyOn(Core, 'quotaExhaustionFromHeaders')
+        const thread = spyOn(Core, 'prepareMessageThreadRequest')
+        const keep = spyOn(Core.CacheKeepManager.prototype, 'track')
+        const diagnostics = spyOn(Core, 'buildCacheDiagnosticsRecord')
+        const retain = spyOn(Core.StickyQuotaRetryCounter.prototype, 'retain')
+        const clear = spyOn(Core.StickyQuotaRetryCounter.prototype, 'clear')
+        const observers = [
+          bill,
+          harvest,
+          thread,
+          keep,
+          diagnostics,
+          retain,
+          clear,
+        ]
+        lifetime.deferCleanup(() => {
+          for (const observer of observers) observer.mockRestore()
+        })
+        const observations = () =>
+          [...observers, report].map(({ mock }) => mock.calls.length)
+        const entered = lifetime.gate()
+        const release = lifetime.gate()
+        const sends: Array<string | null> = []
+        const polls: Array<string | null> = []
+        const wholeSecondReset = Math.floor(Date.now() / 1000) * 1000 + 3600_000
+        const reset = new Date(wholeSecondReset + 321).toISOString()
+        const nextReset = new Date(Date.now() + 7200_000).toISOString()
+        const newerReset =
+          change === 'a changed reset'
+            ? nextReset
+            : change === 'an agreeing whole-second reset'
+              ? new Date(wholeSecondReset).toISOString()
+              : reset
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              const authorization = new Headers(init?.headers).get(
+                'authorization',
+              )
+              if (extractUrl(input) === QUOTA_URL) {
+                if (
+                  sticky &&
+                  authorization === 'Bearer sk-ant-oat01-fallback-access'
+                )
+                  return Response.json({
+                    five_hour: { utilization: 20, resets_at: reset },
+                    seven_day: { utilization: 20, resets_at: nextReset },
+                  })
+                polls.push(authorization)
+                return Response.json({
+                  five_hour: {
+                    utilization:
+                      sticky && sends.length === 0
+                        ? 20
+                        : polls.length > 1 &&
+                            (change === 'room in the proved window' ||
+                              replacement)
+                          ? 20
+                          : 100,
+                    resets_at: polls.length > 1 ? newerReset : reset,
+                  },
+                  ...((sticky || polls.length > 1) && {
+                    seven_day: { utilization: 20, resets_at: nextReset },
+                  }),
+                })
+              }
+              sends.push(authorization)
+              if (authorization === 'Bearer header-key')
+                return new Response('paid')
+              if (authorization === 'Bearer sk-ant-oat01-fallback-access')
+                return new Response('subscription')
+              if (authorization === 'Bearer sk-ant-oat01-new-epoch')
+                return new Response('replacement main')
+              if (sharedRouting || sticky)
+                return Response.json(
+                  {
+                    type: 'error',
+                    error: {
+                      type: 'rate_limit_error',
+                      message: 'primary refused',
+                    },
+                  },
+                  {
+                    status: 429,
+                    headers: sticky
+                      ? {
+                          'anthropic-ratelimit-unified-5h-status': 'rejected',
+                          'anthropic-ratelimit-unified-5h-reset': String(
+                            wholeSecondReset / 1000,
+                          ),
+                        }
+                      : { 'retry-after': '5' },
+                  },
+                )
+              return new Response('primary refused', { status: 429 })
+            },
+          ),
+        ) as unknown as typeof fetch
+        const loader = await plugin.auth.loader(
+          async () => ({ type: 'oauth' as const, ...syntheticMainHostAuth() }),
+          { models: {} },
+        )
+        const loadThinking = RefusalFallbackRoundEngine.prototype.loadThinking
+        let handedOff = false
+        const spy = spyOn(
+          RefusalFallbackRoundEngine.prototype,
+          'loadThinking',
+        ).mockImplementation(async function (
+          this: RefusalFallbackRoundEngine,
+          sessionId,
+        ) {
+          if (
+            provingPolls === 1 &&
+            !handedOff &&
+            change !== 'a discarded quota save'
+          ) {
+            handedOff = true
+            entered.open()
+            await release.wait
+          }
+          return loadThinking.call(this, sessionId)
+        })
+        lifetime.deferCleanup(() => spy.mockRestore())
+        const send = (): Promise<Response> =>
+          loader.fetch(MESSAGES_URL, {
+            method: 'POST',
+            headers: {
+              'x-session-affinity': 'ses_paid_recheck',
+              'x-cortexkit-request-class': 'main',
+            },
+            body: JSON.stringify({
+              model: 'claude-opus-4-8',
+              max_tokens: 64,
+              messages: [{ role: 'user', content: 'new question' }],
+            }),
+          })
+        const pending = send()
+        lifetime.trackDetached(pending)
+        let beforeHandoff: number[] | undefined
+        let asksAtHandoff = 0
+        try {
+          if (change !== 'a discarded quota save') await entered.wait
+          if (replacement) {
+            await replacePoolMainLogin(
+              {
+                access: 'sk-ant-oat01-new-epoch',
+                refresh: 'new-epoch-refresh',
+                expires: Date.now() + 8 * 60 * 60_000,
+              },
+              { sameAccount: true },
+            )
+          }
+          if (enableFallback) {
+            if (!testContext.migratedPool)
+              throw new Error('Missing serving pool')
+            const runtime = createNativeAccountRuntime({
+              paths: testContext.migratedPool.paths,
+              host: 'opencode',
+            })
+            try {
+              await runtime.setEnabled('fallback-1', true)
+              if (sticky) {
+                const fallback = await runtime.authorizeLocal('fallback-1')
+                if (fallback.status !== 'usable')
+                  throw new Error('Missing fallback login')
+                await runtime.fetchQuota('fallback-1', globalThis.fetch)
+                await runtime.drainQuotaPublications()
+              }
+            } finally {
+              runtime.close()
+            }
+          } else if (!replacement && change !== 'a discarded quota save') {
+            await quotaManager.refreshMain(poolMainIdentity(), '')
+            expect(polls).toHaveLength(2)
+          }
+          beforeHandoff = observations()
+          asksAtHandoff = advise.mock.calls.length
+        } finally {
+          release.open()
+        }
+        const response = await pending
+        const main = 'Bearer sk-ant-oat01-main-access'
+        switch (change) {
+          case 'room in the proved window':
+          case 'a changed reset':
+          case 'a replacement login for the same account':
+          case 'a replacement login under shared routing':
+          case 'a newly eligible fallback':
+          case 'a newly eligible fallback under sticky routing':
+          case 'a replacement login and a newly eligible fallback in fallback-first mode':
+            expect(sends).toEqual([main])
+            expect(provingPolls).toBe(1)
+            if (!sticky)
+              expect(polls).toEqual(
+                change === 'room in the proved window' ||
+                  change === 'a changed reset'
+                  ? [main, main]
+                  : [main],
+              )
+            expect(response.status).toBe(429)
+            expect(Object.fromEntries(response.headers)).toEqual({
+              'content-type': 'application/json',
+              'retry-after': '1',
+            })
+            expect(await response.json()).toEqual({
+              type: 'error',
+              error: {
+                type: 'rate_limit_error',
+                message:
+                  'Subscription usage changed before the paid API key was used; retrying with a fresh account choice.',
+              },
+            })
+            expect(observations()).toEqual(beforeHandoff!)
+            expect(advise).toHaveBeenCalledTimes(asksAtHandoff)
+            if (enableFallback || replacement || change === 'a changed reset') {
+              const next = await send()
+              expect(next.status).toBe(200)
+              expect(await next.text()).toBe(
+                enableFallback
+                  ? 'subscription'
+                  : replacement
+                    ? 'replacement main'
+                    : 'paid',
+              )
+              if (sharedRouting)
+                expect(advise.mock.calls.length).toBeGreaterThan(asksAtHandoff)
+              if (change === 'a changed reset') expect(provingPolls).toBe(2)
+            }
+            break
+          case 'room only in the other window':
+          case 'an agreeing whole-second reset':
+            expect(sends).toEqual([main, 'Bearer header-key'])
+            expect(polls).toEqual([main, main])
+            expect(await response.text()).toBe('paid')
+            break
+          case 'a discarded quota save':
+            expect(discardedSave).toBe(true)
+            expect(sends).toEqual([main, 'Bearer header-key'])
+            expect(polls).toEqual([main])
+            expect(await response.text()).toBe('paid')
+            break
+        }
+      })
+    }
+
     for (const exhausted of [true, false]) {
       test(`pending seven-day poll ${exhausted ? 'confirms general exhaustion for paid fallback' : 'with quota left cannot license paid fallback'} while runtime sync is held`, async () => {
         await useTempAccountFile(
@@ -219,16 +720,22 @@ describe('auth.loader', () => {
         })
         lifetime.deferCleanup(() => factorySpy.mockRestore())
         const authorizations: Array<string | null> = []
+        let polls = 0
         globalThis.fetch = mock(
           withNativeAdmission(
             (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-              if (extractUrl(input) === QUOTA_URL)
+              if (extractUrl(input) === QUOTA_URL) {
+                polls++
                 return Promise.resolve(
                   Response.json({
                     five_hour: { utilization: 20 },
-                    seven_day: { utilization: exhausted ? 100 : 20 },
+                    seven_day: {
+                      utilization: exhausted ? 100 : 20,
+                      resets_at: new Date(Date.now() + 3600_000).toISOString(),
+                    },
                   }),
                 )
+              }
               authorizations.push(
                 new Headers(init?.headers).get('authorization'),
               )
@@ -246,7 +753,7 @@ describe('auth.loader', () => {
         const openSpy = spyOn(filesystem, 'open').mockImplementation(
           async (path, flags, mode) => {
             const file = await realOpen(path, flags, mode)
-            if (String(path).startsWith(`${runtimePath}.native-runtime.`)) {
+            if (isRuntimeStage(String(path), runtimePath)) {
               const sync = file.sync.bind(file)
               file.sync = async () => {
                 const staged: {
@@ -275,6 +782,7 @@ describe('auth.loader', () => {
         expect(authorizations).toEqual([
           exhausted ? 'Bearer header-key' : 'Bearer sk-ant-oat01-main-access',
         ])
+        expect(polls).toBe(exhausted ? 2 : 1)
         // Polls replace the per-account entry also used by response headers.
         // Its exhaustion flag must mean no five-hour or seven-day quota remains;
         // rounding a display to 100% is not permission to spend on an API key.
@@ -294,9 +802,19 @@ describe('auth.loader', () => {
       )
       const pause = pauseHeaderPublication()
       const authorizations: Array<string | null> = []
+      let polls = 0
       globalThis.fetch = mock(
         withNativeAdmission(
           (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            if (extractUrl(input) === QUOTA_URL) {
+              polls++
+              return Response.json({
+                five_hour: {
+                  utilization: 100,
+                  resets_at: new Date(Date.now() + 3600_000).toISOString(),
+                },
+              })
+            }
             if (extractUrl(input).includes('/claude_cli/bootstrap'))
               return Promise.resolve(
                 Response.json({
@@ -343,7 +861,11 @@ describe('auth.loader', () => {
           'Bearer sk-ant-oat01-main-access',
           'Bearer header-key',
         ])
-        expect((await readAccountStorage())?.quota?.mainQuota).toBeUndefined()
+        expect(polls).toBe(1)
+        expect(
+          getPluginTestHandles(plugin).quotaManager.getMain(poolMainIdentity())
+            ?.quota.source,
+        ).toBe('poll')
       } finally {
         pause.release.open()
         await Promise.allSettled(pause.operations)
@@ -671,60 +1193,73 @@ describe('auth.loader', () => {
       expect(state.main.quota.accountIdentity).toBe(poolMainIdentity())
     })
 
-    test('fresh header exhaustion licenses API-key fallback on the next request', async () => {
-      await useTempAccountFile(
-        createFallbackStorage({
-          routing: { mode: 'fallback-first' },
-          accounts: [
-            {
-              id: 'kie-opus',
-              type: 'api',
-              apiKey: 'kie-key',
-              baseURL: 'https://api.kie.ai/claude',
-              authHeader: 'authorization-bearer',
-            },
-          ],
-          quota: { enabled: false },
-        }),
-      )
-      const authorizations: Array<string | null> = []
-      globalThis.fetch = mock(
-        withNativeAdmission(
-          (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-            if (extractUrl(input).includes('/claude_cli/bootstrap'))
+    for (const exhausted of [true, false]) {
+      test(`fresh header exhaustion needs poll proof for API-key fallback (confirmed: ${exhausted})`, async () => {
+        await useTempAccountFile(
+          createFallbackStorage({
+            routing: { mode: 'fallback-first' },
+            accounts: [
+              {
+                id: 'kie-opus',
+                type: 'api',
+                apiKey: 'kie-key',
+                baseURL: 'https://api.kie.ai/claude',
+                authHeader: 'authorization-bearer',
+              },
+            ],
+            quota: { enabled: false },
+          }),
+        )
+        const authorizations: Array<string | null> = []
+        let polls = 0
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              if (extractUrl(input) === QUOTA_URL) {
+                polls++
+                return Response.json({
+                  five_hour: {
+                    utilization: exhausted ? 100 : 20,
+                    resets_at: new Date(Date.now() + 3600_000).toISOString(),
+                  },
+                })
+              }
+              if (extractUrl(input).includes('/claude_cli/bootstrap'))
+                return Promise.resolve(
+                  Response.json({
+                    oauth_account: { account_uuid: poolMainIdentity() },
+                  }),
+                )
+              const authorization = new Headers(init?.headers).get(
+                'authorization',
+              )
+              authorizations.push(authorization)
               return Promise.resolve(
-                Response.json({
-                  oauth_account: { account_uuid: poolMainIdentity() },
+                new Response('ok', {
+                  headers:
+                    authorization === 'Bearer sk-ant-oat01-main-access'
+                      ? {
+                          ...quotaHeaders,
+                          'anthropic-ratelimit-unified-5h-utilization': '1',
+                        }
+                      : undefined,
                 }),
               )
-            const authorization = new Headers(init?.headers).get(
-              'authorization',
-            )
-            authorizations.push(authorization)
-            return Promise.resolve(
-              new Response('ok', {
-                headers:
-                  authorization === 'Bearer sk-ant-oat01-main-access'
-                    ? {
-                        ...quotaHeaders,
-                        'anthropic-ratelimit-unified-5h-utilization': '1',
-                      }
-                    : undefined,
-              }),
-            )
-          },
-        ),
-      ) as unknown as typeof fetch
-      const result = await loadFetch()
+            },
+          ),
+        ) as unknown as typeof fetch
+        const result = await loadFetch()
 
-      await result.fetch(MESSAGES_URL, EMPTY_POST)
-      await result.fetch(MESSAGES_URL, EMPTY_POST)
+        await result.fetch(MESSAGES_URL, EMPTY_POST)
+        await result.fetch(MESSAGES_URL, EMPTY_POST)
 
-      expect(authorizations).toEqual([
-        'Bearer sk-ant-oat01-main-access',
-        'Bearer kie-key',
-      ])
-    })
+        expect(authorizations).toEqual([
+          'Bearer sk-ant-oat01-main-access',
+          exhausted ? 'Bearer kie-key' : 'Bearer sk-ant-oat01-main-access',
+        ])
+        expect(polls).toBe(1)
+      })
+    }
 
     test('stale header exhaustion does not license API-key fallback', async () => {
       const checkedAt = Date.now() - 60 * 60 * 1000

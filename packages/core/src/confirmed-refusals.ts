@@ -1,0 +1,151 @@
+import { type OAuthQuotaSnapshot, quotaFieldSource } from './accounts.ts'
+import { localMessageThreadCredential } from './message-threads.ts'
+import {
+  type ClaudeModelFamily,
+  normalizeAnthropicModelId,
+} from './model-capabilities.ts'
+import type { NativeAccountView } from './native-account-view.ts'
+import { classifyQuotaExhaustionFromHeaders } from './quota-headers.ts'
+import type { StickyQuotaExhaustion } from './sticky-routing.ts'
+
+const MAX_LOGINS = 256
+const MAX_WINDOWS = 8
+const WINDOW_STATUS =
+  /^anthropic-ratelimit-unified-(5h|7d|7d[_-](fable|mythos|opus|sonnet|haiku))-status$/
+const MODEL_FAMILY =
+  /(?:^|[-_.\s])(fable|mythos|opus|sonnet|haiku)(?=$|[-_.\s])/
+
+type WindowKind = '5h' | '7d' | ClaudeModelFamily
+type Refusal = { resetAt: number; recordedAt: number }
+
+function modelFamily(model: string | undefined) {
+  return model === undefined
+    ? undefined
+    : MODEL_FAMILY.exec(normalizeAnthropicModelId(model.toLowerCase()))?.[1]
+}
+
+function covers(kind: WindowKind, family: string | undefined) {
+  return kind === '5h' || kind === '7d' || kind === family
+}
+
+function trimOldest<K, V>(entries: Map<K, V>, limit: number) {
+  if (entries.size <= limit) return
+  const oldest = entries.keys().next()
+  if (!oldest.done) entries.delete(oldest.value)
+}
+
+export function confirmedRefusalLogin(account: NativeAccountView) {
+  if (account.type !== 'oauth') return undefined
+  return account.source === 'vault'
+    ? account.credentialId
+    : account.binding && localMessageThreadCredential(account.binding)
+}
+
+/** For observations, the caller supplies the login that sent the authenticated request. */
+export class ConfirmedRefusals {
+  private readonly logins = new Map<string, Map<WindowKind, Refusal>>()
+
+  observeResponse(
+    login: string,
+    model: string | undefined,
+    status: number,
+    headers: Headers,
+    now = Date.now(),
+  ): void {
+    if (status >= 200 && status < 300) {
+      const windows = this.logins.get(login)
+      if (!windows) return
+      const family = modelFamily(model)
+      for (const kind of windows.keys())
+        if (covers(kind, family)) windows.delete(kind)
+      if (!windows.size) this.logins.delete(login)
+      return
+    }
+    if (status !== 429) return
+
+    let windows = this.logins.get(login)
+    let recorded = false
+    const record = (kind: WindowKind, resetAt: number) => {
+      if (!(resetAt > now)) return
+      windows ??= new Map()
+      windows.delete(kind)
+      windows.set(kind, { resetAt, recordedAt: now })
+      trimOldest(windows, MAX_WINDOWS)
+      recorded = true
+    }
+    for (const [name, value] of headers) {
+      if (value !== 'rejected') continue
+      const match = WINDOW_STATUS.exec(name)
+      if (!match) continue
+      const kind = (match[2] ?? match[1]) as WindowKind
+      const rawReset = headers.get(name.replace(/-status$/, '-reset'))
+      if (rawReset?.trim())
+        record(kind, new Date(Number(rawReset) * 1000).getTime())
+    }
+    const { unnamed } = classifyQuotaExhaustionFromHeaders(headers, model, now)
+    if (unnamed?.pool && unnamed.resetsAt !== undefined)
+      record(unnamed.pool, unnamed.resetsAt)
+    if (!recorded || !windows) return
+    this.logins.delete(login)
+    this.logins.set(login, windows)
+    trimOldest(this.logins, MAX_LOGINS)
+  }
+
+  blocker(
+    login: string | undefined,
+    model: string | undefined,
+    quota?: OAuthQuotaSnapshot,
+    now = Date.now(),
+  ): StickyQuotaExhaustion | undefined {
+    if (login === undefined) return undefined
+    const windows = this.logins.get(login)
+    if (!windows) return undefined
+    const family = modelFamily(model)
+    let blocker: StickyQuotaExhaustion | undefined
+    for (const [kind, refusal] of windows) {
+      const field =
+        kind === '5h' ? 'five_hour' : kind === '7d' ? 'seven_day' : 'scoped'
+      const readings =
+        field === 'scoped'
+          ? quota?.scoped?.filter(
+              (row) => modelFamily(row.modelId ?? row.modelName) === kind,
+            )
+          : [quota?.[field]]
+      if (
+        refusal.resetAt <= now ||
+        (quotaFieldSource(quota, field) === 'poll' &&
+          readings?.some(
+            (row) =>
+              row &&
+              row.checkedAt > refusal.recordedAt &&
+              Number.isFinite(row.remainingPercent) &&
+              row.remainingPercent > 0,
+          ))
+      ) {
+        windows.delete(kind)
+        continue
+      }
+      if (
+        covers(kind, family) &&
+        (!blocker || refusal.resetAt > blocker.resetAt)
+      )
+        blocker = {
+          resetAt: refusal.resetAt,
+          reason:
+            kind === '5h'
+              ? 'five-hour'
+              : kind === '7d'
+                ? 'seven-day'
+                : 'model-scoped',
+          limitName:
+            kind === '5h'
+              ? '5-hour'
+              : kind === '7d'
+                ? 'weekly'
+                : `${kind} weekly`,
+        }
+    }
+    if (!windows.size) this.logins.delete(login)
+    return blocker
+  }
+}
