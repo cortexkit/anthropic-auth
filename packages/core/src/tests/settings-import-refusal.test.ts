@@ -3,16 +3,24 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openSettings } from '@cortexkit/common-auth/settings'
+import { getLogLevel, setLogLevel } from '../logger.ts'
 import { createNativeAccountRuntime } from '../native-account-runtime.ts'
 import { nativeQuotaCodec } from '../native-quota-codec.ts'
 import { settingsImportRestartText } from '../native-runtime-settings.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
 import { createNativePoolStore } from '../pool-store.ts'
 import { settingsDefinition } from '../settings-definition.ts'
-import { hasSettingsImportRecord } from '../settings-mode.ts'
+import {
+  hasSettingsImportRecord,
+  writeSettingsMoveMarker,
+} from '../settings-mode.ts'
 import { __waitForSettingsRecordMirrorsForTest } from '../settings-paths.ts'
 import { openSettingsService } from '../settings-service.ts'
-import { type StartedSettings, startSettings } from '../settings-start.ts'
+import {
+  type StartedSettings,
+  type StartSettingsOptions,
+  startSettings,
+} from '../settings-start.ts'
 import { initializeNativeTestAuthority } from './native-authority-fixture.ts'
 import { settingsTestPaths } from './settings-record-paths-fixture.ts'
 
@@ -75,8 +83,9 @@ async function fixture() {
     store,
     interceptImport,
     writeFile: () => writeFile(file, '{"log_level":"warn"}'),
+    markMoved: () => writeSettingsMoveMarker(paths, { env, home: root }),
     hasImportRecord: () => hasSettingsImportRecord(paths, 'opencode'),
-    start: async () => {
+    start: async (start?: StartSettingsOptions['start']) => {
       const started = await startSettings({
         host: 'opencode',
         env,
@@ -86,6 +95,7 @@ async function fixture() {
         initializeVaultSettings: async () => {},
         fence: { registration: undefined },
         log: { warn: () => {}, info: () => {} },
+        start,
       })
       cleanup.push(() => started.service?.dispose())
       return started
@@ -122,9 +132,15 @@ test('a stale startup import refuses a file setting edit before the winning reco
     diagnostic: { outcome: 'import-refused' },
   })
   expect(await f.hasImportRecord()).toBe(false)
-  expect(await f.runtime(started).setLoggingLevel('debug')).toMatchObject(
-    restart,
-  )
+  const runtime = f.runtime(started)
+  const previousLevel = getLogLevel()
+  setLogLevel('info')
+  try {
+    expect(await runtime.setLoggingLevel('debug')).toMatchObject(restart)
+    expect(getLogLevel()).toBe('info')
+  } finally {
+    setLogLevel(previousLevel)
+  }
   expect(await f.store.readSettings()).toMatchObject({
     settings: { logging: { level: 'info' } },
   })
@@ -212,6 +228,42 @@ test('an account-store-only edit saves while this runtime keeps legacy settings 
   expect(result.outcome).toBe('updated')
   expect(await f.store.readSettings()).toMatchObject({
     settings: { nativeAccountOrder: ['legacy'] },
+  })
+  expect(await readFile(f.file, 'utf8')).toBe(before)
+})
+
+test('a refused import during fallback blocks only file-managed edits', async () => {
+  const f = await fixture()
+  await f.markMoved()
+  let canOpen = false
+  const started = await f.start({
+    open: async (options) => {
+      if (!canOpen) throw new Error('Settings service unavailable at start')
+      return openSettingsService(options)
+    },
+  })
+  expect(started.mode).toBe('user-file')
+  expect(started.fallback?.file).toBe(f.file)
+  expect(started.service).toBeUndefined()
+
+  await f.writeFile()
+  await f.interceptImport(() => {
+    throw new Error('Settings writer unavailable')
+  })
+  canOpen = true
+  const runtime = f.runtime(started)
+  await runtime.prepareSettingsAction?.()
+  expect(started.diagnostic?.outcome).toBe('import-refused')
+  expect(await f.hasImportRecord()).toBe(false)
+
+  const before = await readFile(f.file, 'utf8')
+  expect(await runtime.setLoggingLevel('debug')).toMatchObject(restart)
+  const order = await runtime.updateSettings((settings) => {
+    settings.nativeAccountOrder = ['legacy']
+  })
+  expect(order.outcome).toBe('updated')
+  expect(await f.store.readSettings()).toMatchObject({
+    settings: { logging: { level: 'info' }, nativeAccountOrder: ['legacy'] },
   })
   expect(await readFile(f.file, 'utf8')).toBe(before)
 })
