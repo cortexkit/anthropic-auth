@@ -8425,9 +8425,9 @@ describe('OC2 source over actual native services', () => {
     expect(api.headers['x-api-key']).toBe('synthetic-api-key')
   })
 
-  test.each(['past', 'future'] as const)(
-    'OpenCode 2 paid retry uses a raw usage poll with a %s reset',
-    async (reset) => {
+  test.each(['past reset', 'future reset', 'room and a failed save'] as const)(
+    'OpenCode 2 paid retry uses a raw usage poll: %s',
+    async (scenario) => {
       const fixture = await local()
       await fixture.runtime.addApi({
         routeId: 'paid',
@@ -8435,9 +8435,26 @@ describe('OC2 source over actual native services', () => {
         baseURL: 'https://api-route.invalid',
         authHeader: 'x-api-key',
       })
+      const room = scenario === 'room and a failed save'
       const resetsAt = new Date(
-        Date.now() + (reset === 'future' ? 3600_000 : -60_000),
+        Date.now() + (scenario === 'past reset' ? -60_000 : 3600_000),
       ).toISOString()
+      if (room) {
+        const { runtime } = fixture
+        const save = spyOn(runtime, 'publishLocal').mockResolvedValue(false)
+        const fetchQuota = runtime.fetchQuota.bind(runtime)
+        const poll = spyOn(runtime, 'fetchQuota').mockImplementation(
+          async (...args) => {
+            const reading = await fetchQuota(...args)
+            await runtime.drainQuotaPublications()
+            return reading
+          },
+        )
+        cleanups.push(() => {
+          poll.mockRestore()
+          save.mockRestore()
+        })
+      }
       const urls: string[] = []
       const native = createNativeAnthropicSource({
         runtime: fixture.runtime,
@@ -8447,7 +8464,10 @@ describe('OC2 source over actual native services', () => {
           async (input: Parameters<typeof fetch>[0]) => {
             urls.push(input instanceof Request ? input.url : String(input))
             return Response.json({
-              five_hour: { utilization: 100, resets_at: resetsAt },
+              five_hour: {
+                utilization: room ? 99.6 : 100,
+                resets_at: resetsAt,
+              },
               seven_day: { utilization: 50 },
             })
           },
@@ -8458,18 +8478,26 @@ describe('OC2 source over actual native services', () => {
       const route = await native.chooseAccount(paidRetry, 'poll-owner')
       expect(urls).toEqual([core.QUOTA_URL])
       const observation = fixture.runtime.quotaObservations.get('main')
-      expect(core.quotaFieldSource(observation?.entry.quota, 'five_hour')).toBe(
-        'poll',
-      )
-      expect(observation?.generalExhausted).toBe(true)
-      expect(route).toBe(reset === 'future' ? 'paid' : undefined)
+      if (room) {
+        expect(observation).toBeUndefined()
+        expect(
+          (await fixture.runtime.read()).accounts.find(({ id }) => id === 'main')
+            ?.quota?.five_hour,
+        ).toBeUndefined()
+      } else {
+        expect(core.quotaFieldSource(observation?.entry.quota, 'five_hour')).toBe(
+          'poll',
+        )
+        expect(observation?.generalExhausted).toBe(true)
+      }
+      expect(route).toBe(scenario === 'future reset' ? 'paid' : undefined)
       expect(
         await native.authorizeAccount(
           { ...scope, hostRequestId: 'other-request' },
           'paid',
         ),
       ).toBeUndefined()
-      if (reset === 'future') {
+      if (scenario === 'future reset') {
         const owner = { ...scope, hostRequestId: 'poll-owner' }
         expect((await native.authorizeAccount(owner, 'paid'))?.route).toBe(
           'api',
@@ -12225,8 +12253,11 @@ describe('OC2 Fable quota recovery', () => {
           }),
         ],
       )
-      const next = await host.send(input)
-      expect(next.headers.get('authorization')).toBe(
+      const next = await host.send(input).catch((error: unknown) => {
+        if (!(error instanceof NativeVaultQuotaPolicyError)) throw error
+        return undefined
+      })
+      expect(next?.headers.get('authorization')).toBe(
         'Bearer sk-ant-oat01-native-only',
       )
     })
