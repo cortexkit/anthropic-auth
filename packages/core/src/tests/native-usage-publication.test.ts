@@ -67,6 +67,12 @@ test('safe error classification exposes known network, HTTP and native refusal c
   expect(
     classifySafeErrorForLog(new NativeCustodyError('invalid-order')),
   ).toEqual({ name: 'NativeCustodyError', code: 'invalid-order' })
+  const outage = new NativeCustodyError('vault-unreachable')
+  outage.message = 'private vault detail'
+  expect(classifySafeErrorForLog(outage)).toEqual({
+    name: 'NativeCustodyError',
+    code: 'vault-unreachable',
+  })
   expect(
     classifySafeErrorForLog(
       Object.assign(new Error('credential secret'), {
