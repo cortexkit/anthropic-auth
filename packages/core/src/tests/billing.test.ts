@@ -722,6 +722,99 @@ test('deferred warming keeps its chain while another publisher reports', async (
   expect(reports[4]?.cache).toEqual(cache)
 })
 
+test('deferred billing keeps the original explicit cache chain', async () => {
+  const reports = capture()
+  const warming = Promise.withResolvers<void>()
+  const deferred = Promise.withResolvers<AnthropicBillingReport>()
+  const next = Promise.withResolvers<AnthropicBillingReport>()
+  const originalChain = { continued: false, reason: 'history_changed' } as const
+  const nextChain = { continued: true } as const
+
+  await observeAnthropicBillingResponse(
+    {
+      ...request,
+      attemptId: 'deferred-origin',
+      cacheChain: originalChain,
+      cacheWarmingAfter: () => warming.promise,
+      onReport: deferred.resolve,
+    },
+    response([
+      start,
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: { output_tokens: 4 },
+      },
+      { type: 'message_stop' },
+    ]),
+  ).text()
+
+  await observeAnthropicBillingResponse(
+    {
+      ...request,
+      attemptId: 'deferred-next',
+      cacheChain: nextChain,
+      onReport: next.resolve,
+    },
+    Response.json({ usage: { output_tokens: 1 } }),
+  ).text()
+  await next.promise
+  const beforeRelease = reports.map(({ attempt_id }) => attempt_id)
+  warming.resolve()
+  await deferred.promise
+
+  expect(beforeRelease).toEqual(['deferred-next'])
+  expect(
+    reports.map(({ attempt_id, outcome, cache }) => [
+      attempt_id,
+      outcome,
+      cache,
+    ]),
+  ).toEqual([
+    ['deferred-next', 'completed', { chain: nextChain }],
+    ['deferred-origin', 'completed', { chain: originalChain }],
+  ])
+})
+
+test('a request without cache activity does not inherit an in-flight cache chain', async () => {
+  const reports = capture()
+  const cached = Promise.withResolvers<AnthropicBillingReport>()
+  const uncached = Promise.withResolvers<AnthropicBillingReport>()
+  const cacheChain = { continued: true } as const
+  const cachedResponse = observeAnthropicBillingResponse(
+    {
+      ...request,
+      attemptId: 'in-flight-cached',
+      cacheChain,
+      onReport: cached.resolve,
+    },
+    Response.json({ usage: { output_tokens: 1 } }),
+  )
+
+  await observeAnthropicBillingResponse(
+    {
+      ...request,
+      attemptId: 'in-flight-uncached',
+      onReport: uncached.resolve,
+    },
+    Response.json({ usage: { output_tokens: 2 } }),
+  ).text()
+  await uncached.promise
+  await cachedResponse.text()
+  await cached.promise
+
+  expect(
+    reports.map(({ attempt_id, outcome, cache }) => [
+      attempt_id,
+      outcome,
+      cache,
+    ]),
+  ).toEqual([
+    ['in-flight-uncached', 'completed', undefined],
+    ['in-flight-cached', 'completed', { chain: cacheChain }],
+  ])
+})
+
 test('no accessor leaves the response untouched and sends nothing', async () => {
   delete globals[key]
   const original = Response.json({
