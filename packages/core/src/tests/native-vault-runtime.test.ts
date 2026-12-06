@@ -288,6 +288,37 @@ test('cold vault admission shares foreground discovery cooldown across requests'
   expect(lists).toBeLessThanOrEqual(5)
 }, 8000)
 
+test('cold vault admission reaches its own deadline before a later caller cancellation', async () => {
+  const f = await fixture()
+  let lists = 0
+  f.client.listScoped = async () => {
+    lists++
+    throw new Error('synthetic listing failure')
+  }
+  const runtime = createNativeAccountRuntime({
+    paths: f.paths,
+    host: 'opencode',
+    vault: f.options,
+  })
+  deferCleanup(() => runtime.close())
+
+  const caller = new AbortController()
+  const refresh = runtime.vault.refresh
+  let cancellation: ReturnType<typeof setTimeout> | undefined
+  runtime.vault.refresh = (signal, admission) => {
+    cancellation = setTimeout(() => caller.abort(), 2500)
+    return refresh(signal, admission)
+  }
+  try {
+    await expect(
+      readNativeAccountsForRequest(runtime, caller.signal),
+    ).rejects.toMatchObject({ name: 'NativeVaultNoAccountError' })
+    expect(lists).toBe(1)
+  } finally {
+    clearTimeout(cancellation)
+  }
+}, 8000)
+
 test('successful vault discovery resets foreground cooldown to 250 ms', async () => {
   const f = await fixture()
   let failing = true
@@ -313,11 +344,33 @@ test('successful vault discovery resets foreground cooldown to 250 ms', async ()
   await fail()
   expect(lists).toBe(4)
   f.clock(now + 999)
-  expect((await f.runtime.refresh(undefined, 'ready'))?.view).toBeDefined()
+  const duringCooldown = await f.runtime
+    .refresh(undefined, 'ready')
+    .catch(() => undefined)
   expect(lists).toBe(4)
+  expect(duringCooldown?.view).toBeDefined()
   f.clock(now + 1000)
   await fail()
   expect(lists).toBe(5)
+})
+
+test('an explicit vault refresh reuses the published roster during cooldown', async () => {
+  const f = await fixture()
+  const published = await f.runtime.refresh()
+  expect(published?.view).toBeDefined()
+
+  let failures = 0
+  f.client.listScoped = async () => {
+    failures++
+    throw new Error('synthetic listing failure')
+  }
+  await expect(f.runtime.refresh(undefined, 'ready')).rejects.toThrow()
+  expect(failures).toBe(1)
+
+  f.clock(now + 249)
+  const result = await f.runtime.refresh().catch((error: unknown) => error)
+  expect(failures).toBe(1)
+  expect(result).toMatchObject({ view: published?.view })
 })
 
 test('cold vault admission takes a published roster during cooldown without coupling cancellation', async () => {

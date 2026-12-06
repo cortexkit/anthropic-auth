@@ -399,3 +399,26 @@ test('legacy refresh backoff projection is stable across the retry deadline', ()
     clock.mockRestore()
   }
 })
+
+test('a legacy refresh backoff with only a short fingerprint cannot exceed one day', () => {
+  const checkedAt = 1000
+  const oneDay = 24 * 60 * 60 * 1000
+  const projectError = (delay: number) =>
+    source({
+      refresh: {
+        mainLastRefreshError: {
+          checkedAt,
+          nextRetryAt: checkedAt + delay,
+          status: 503,
+          permanent: false,
+          refreshTokenFingerprint: tokenFingerprint(hostAuth.anthropic.refresh),
+        },
+      },
+    }).accounts[0]?.runtime.lastRefreshError
+
+  expect(projectError(oneDay)).toMatchObject({
+    credentialFingerprint: expect.any(String),
+    nextRetryAt: checkedAt + oneDay,
+  })
+  expect(projectError(oneDay + 1)).toBeUndefined()
+})
