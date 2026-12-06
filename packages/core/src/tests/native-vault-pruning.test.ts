@@ -140,6 +140,28 @@ test('vault prune leaves incomplete and stale discovery alone', async () => {
   expect(await f.accounts()).toEqual({})
 })
 
+test('vault prune skips an incomplete roster with no stale rows', async () => {
+  const f = await fixture()
+  await f.seed({ 1: { lastUsed: old } })
+  const before = await f.accounts()
+  const roster = await f.refresh({
+    ...pruneInventory(9),
+    skipped: [
+      { credentialId: f.rowFor(2).credentialId, reason: 'empty state' },
+    ],
+  })
+  expect(roster?.complete).toBe(false)
+  expect(roster?.rows.map((row) => [row.routeId, Boolean(row.stale)])).toEqual([
+    [f.rowFor(9).routeId, false],
+  ])
+  await f.waitForPrune()
+  expect(await f.accounts()).toEqual(before)
+
+  expect((await f.refresh(pruneInventory(9)))?.complete).toBe(true)
+  await f.waitForPrune()
+  expect(await f.accounts()).toEqual({})
+})
+
 for (const interference of [
   'rejoining route',
   'stale roster',

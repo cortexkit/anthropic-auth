@@ -256,6 +256,45 @@ test('vault quota lineage looks up only the current primary binding', async () =
   }
 })
 
+for (const [name, change] of [
+  ['accepts a current credential alias', 'alias'],
+  ['rejects an unbound credential for the same account', 'credential'],
+  ['rejects an old identity on a reused route', 'identity'],
+] as const) {
+  test(`vault quota lineage ${name}`, async () => {
+    const f = await fixture()
+    const roster = await f.runtime.refresh(undefined, 'ready')
+    const row = roster?.rows[0]
+    if (!roster?.complete || !row) throw new Error('Missing fixture roster')
+    const receipt = await f.runtime.authorize('main')
+    const lineage = JSON.stringify([id, uuid, receipt.recordVersion])
+    expect(
+      f.runtime.quotaLineage(row.routeId, id, uuid, roster, undefined),
+    ).toBe(lineage)
+
+    const current = {
+      ...roster,
+      rows: [
+        {
+          ...row,
+          credentialId:
+            change === 'identity' ? id : 'oauth:anthropic:replacement',
+          accountIdentity: change === 'identity' ? uuid2 : uuid,
+          aliases: change === 'alias' ? [id] : [],
+        },
+      ],
+    }
+    const pin =
+      change === 'alias'
+        ? { routeId: row.routeId, credentialId: id, accountIdentity: uuid }
+        : undefined
+    const routeId = pin ? 'main' : row.routeId
+    expect(f.runtime.quotaLineage(routeId, id, uuid, current, pin)).toBe(
+      pin ? lineage : undefined,
+    )
+  })
+}
+
 test('cold vault admission shares foreground discovery cooldown across requests', async () => {
   const f = await fixture()
   let lists = 0
