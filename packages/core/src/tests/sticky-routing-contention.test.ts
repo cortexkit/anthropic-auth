@@ -907,6 +907,7 @@ async function refusedStickySave(
   return {
     f,
     router,
+    retryTimer: () => handles[0],
     waitingForRetry: retryWaiting.wait,
     attempts: () => attempts,
     async peer(at: number) {
@@ -1019,5 +1020,131 @@ lifetimes.test(
       await held.release()
     }
     await retry
+  },
+)
+
+lifetimes.test(
+  'a refused sticky assignment cannot replace a newer local assignment',
+  async () => {
+    const t = await refusedStickySave()
+    expect(
+      await t.router.resolve({
+        ...input('retry', 'other'),
+        excludeAccountIds: new Set(['main']),
+      }),
+    ).toMatchObject({ accountId: 'other', migrated: true })
+    await t.router.drain()
+    const attempts = t.attempts()
+    await t.fire()
+    expect(await t.diskPin()).toMatchObject({ accountId: 'other' })
+    expect(t.attempts()).toBe(attempts)
+  },
+)
+
+lifetimes.test(
+  'a request using a refused sticky assignment returns while its retry waits',
+  async () => {
+    const t = await refusedStickySave()
+    const writer = delayNextWriter(t.router)
+    const pending = t.router.resolve(input('retry', 'other'))
+    lifetimes.trackDetached(pending)
+    try {
+      await writer.waiting
+      const result = await Promise.race([
+        pending.then((route) => route?.accountId),
+        new Promise<string>((resolve) =>
+          setTimeout(() => resolve('publication still pending'), 0),
+        ),
+      ])
+      expect(result).toBe('main')
+    } finally {
+      writer.resume()
+      await t.router.drain()
+    }
+  },
+)
+
+lifetimes.test(
+  'closing a sticky router clears the refused sticky assignment timer',
+  async () => {
+    const t = await refusedStickySave()
+    const handle = t.retryTimer()
+    expect(handle).toBeDefined()
+    const clear = spyOn(globalThis, 'clearTimeout')
+    try {
+      await t.router.close()
+      expect(clear.mock.calls.some(([timer]) => timer === handle)).toBe(true)
+    } finally {
+      clear.mockRestore()
+    }
+  },
+)
+
+async function refuseStickyWrites(refusals: number) {
+  const f = await fixture()
+  const router = f.router()
+  const seam = router as unknown as {
+    writeState(...args: unknown[]): Promise<void>
+  }
+  const write = seam.writeState.bind(router)
+  let attempts = 0
+  seam.writeState = async (...args) => {
+    if (++attempts <= refusals)
+      throw new Error('synthetic private write refusal')
+    return write(...args)
+  }
+  const schedule = globalThis.setTimeout
+  const timers: { delay: number; fire: () => void }[] = []
+  const handles: ReturnType<typeof setTimeout>[] = []
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((
+    run: (...args: unknown[]) => void,
+    delay?: number,
+    ...args: unknown[]
+  ) => {
+    if (delay !== 2_000 && delay !== 8_000 && delay !== 30_000)
+      return schedule(run, delay, ...args)
+    const handle = schedule(() => {}, 60_000)
+    handles.push(handle)
+    timers.push({ delay, fire: () => run(...args) })
+    return handle
+  }) as unknown as typeof globalThis.setTimeout)
+  lifetimes.deferCleanup(() => {
+    timer.mockRestore()
+    for (const handle of handles) clearTimeout(handle)
+  })
+  expect(await router.resolve(input('write-refusal'))).toMatchObject({
+    accountId: 'main',
+  })
+  await router.drain()
+  return { f, router, timers, attempts: () => attempts }
+}
+
+lifetimes.test(
+  'a refused sticky assignment write retries without another request',
+  async () => {
+    const t = await refuseStickyWrites(1)
+    const reader = t.f.router()
+    expect(await reader.readAssignment('write-refusal')).toBeUndefined()
+    expect(t.timers.map((timer) => timer.delay)).toEqual([2_000])
+    t.timers[0]?.fire()
+    await t.router.drain()
+    expect(await reader.readAssignment('write-refusal')).toMatchObject({
+      accountId: 'main',
+    })
+    expect(t.attempts()).toBe(2)
+  },
+)
+
+lifetimes.test(
+  'a refused sticky assignment backs off and stops after three retries',
+  async () => {
+    const t = await refuseStickyWrites(Number.POSITIVE_INFINITY)
+    for (const [index, delay] of [2_000, 8_000, 30_000].entries()) {
+      expect(t.timers[index]?.delay).toBe(delay)
+      t.timers[index]?.fire()
+      await t.router.drain()
+    }
+    expect(t.attempts()).toBe(4)
+    expect(t.timers.map((timer) => timer.delay)).toEqual([2_000, 8_000, 30_000])
   },
 )
