@@ -8578,12 +8578,67 @@ describe('OC2 source over actual native services', () => {
             : undefined,
         ),
       ).toMatchObject({ retry: true })
+      const expectedPolls = scenario === 'same reset' ? 1 : 2
+      expect(polls).toBe(expectedPolls)
       const direct = await host.send()
       expect(direct.url).toStartWith('https://api-route.invalid/')
       expect(direct.headers.get('x-api-key')).toBe('synthetic-api-key')
-      expect(polls).toBe(scenario === 'same reset' ? 1 : 2)
+      expect(polls).toBe(expectedPolls)
     },
   )
+
+  test('a queued paid relay recovery belongs to its original request', async () => {
+    const fixture = await localWithPaidRoute()
+    await fixture.runtime.updateRelay({
+      enabled: true,
+      transport: 'http',
+      url: 'https://relay.invalid',
+      fallbackToDirect: true,
+      token: 'synthetic-relay-token',
+    })
+    const native = sourceWithQuotaReply(fixture)
+    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
+      'paid',
+    )
+    const first = await native.authorizeAccount(paidScope, 'paid')
+    expect(first?.dispatch?.kind).toBe('http-relay')
+    if (!first) throw new Error('Missing initial paid authorization')
+    const limit = await native.limitFromRelayFailure?.({
+      ...context(first.provenance),
+      hostRequestId: paidScope.hostRequestId,
+      accountId: 'paid',
+      route: 'api',
+      dispatch: 'http-relay',
+      status: 502,
+    })
+    expect(limit?.reason).toStartWith('relay-direct:')
+    if (!limit) throw new Error('Missing paid relay recovery')
+    expect(
+      await native.retrySameAccount?.({
+        ...sameAccountInput(limit, paidScope),
+        accountId: 'paid',
+      }),
+    ).toEqual({ accountId: 'paid' })
+
+    const other = { ...paidScope, hostRequestId: 'other-paid-request' }
+    expect(await native.authorizeAccount(other, 'paid')).toBeUndefined()
+    expect(await native.authorizeAccount(paidScope, 'paid')).toMatchObject({
+      route: 'api',
+      dispatch: { kind: 'direct' },
+      headers: { 'x-api-key': 'synthetic-api-key' },
+    })
+  })
+
+  test('ending a named request discards its unused paid choice', async () => {
+    const fixture = await localWithPaidRoute()
+    const native = sourceWithQuotaReply(fixture)
+    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
+      'paid',
+    )
+    native.endRequest?.(paidScope.sessionID, paidScope.hostRequestId)
+
+    expect(await native.authorizeAccount(paidScope, 'paid')).toBeUndefined()
+  })
 
   test('an overlapping unnamed source request cannot take another request’s paid proof', async () => {
     const fixture = await local()
