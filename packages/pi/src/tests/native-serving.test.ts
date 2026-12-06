@@ -963,6 +963,121 @@ test.each([
   ),
 )
 
+test.each([
+  'a new primary epoch',
+  'a newly enabled fallback',
+  'a proof at its exact reset',
+] as const)('native Pi paid poll proof: handoff refuses %s', (change) =>
+  trackPiTestBody(
+    (async () => {
+      if (change === 'a newly enabled fallback') {
+        await saveNativePiFixture(
+          {
+            version: 1,
+            accounts: [
+              {
+                type: 'oauth',
+                id: 'fallback',
+                refresh: 'synthetic-pi-paid-fallback-refresh',
+                enabled: false,
+                quota: localAuthFixtureQuota(90),
+              },
+            ],
+          },
+          storagePath,
+          { primary: false },
+        )
+      }
+      const native = getPiNativeRuntime(storagePath)
+      const runtime = await native.service()
+      const view = native.view.bind(native)
+      const authorize = runtime.authorizeApi.bind(runtime)
+      let apiAuthorized = false
+      let changedViews = 0
+      const seen: string[] = []
+      let now = Date.now()
+      const resetAt = now + 3600_000
+      const reset = new Date(resetAt).toISOString()
+      globalThis.fetch = Object.assign(
+        async (input: Parameters<typeof fetch>[0]) => {
+          const url = new URL(String(input))
+          if (url.pathname === '/api/oauth/usage')
+            return Response.json({
+              five_hour: { utilization: 100, resets_at: reset },
+            })
+          if (url.pathname !== '/v1/messages')
+            return new Response('{}', { status: 503 })
+          seen.push(url.hostname)
+          return url.hostname === 'paid.invalid'
+            ? success()
+            : new Response('primary refused', { status: 429 })
+        },
+        { preconnect: originalFetch.preconnect },
+      )
+      const authorization = spyOn(runtime, 'authorizeApi').mockImplementation(
+        async (...args) => {
+          const result = await authorize(...args)
+          if (change === 'a newly enabled fallback')
+            await runtime.setEnabled('fallback', true)
+          if (change === 'a proof at its exact reset') now = resetAt
+          apiAuthorized = true
+          return result
+        },
+      )
+      const snapshot = spyOn(native, 'view').mockImplementation(
+        async (...args) => {
+          const current = await view(...args)
+          if (!apiAuthorized) return current
+          if (change === 'a proof at its exact reset') {
+            if (Date.now() === resetAt) changedViews++
+            return current
+          }
+          if (change === 'a newly enabled fallback') {
+            if (
+              current.accounts.some(
+                (row) => row.id === 'fallback' && row.enabled,
+              )
+            )
+              changedViews++
+            return current
+          }
+          return {
+            ...current,
+            accounts: current.accounts.map((row) => {
+              if (row.id !== 'main' || !row.binding) return row
+              changedViews++
+              return {
+                ...row,
+                binding: {
+                  ...row.binding,
+                  credentialEpoch: row.binding.credentialEpoch + 1,
+                },
+              }
+            }),
+          }
+        },
+      )
+      const clock =
+        change === 'a proof at its exact reset'
+          ? spyOn(Date, 'now').mockImplementation(() => now)
+          : undefined
+      try {
+        const result = await streamCortexKitAnthropic(model, context, {
+          apiKey: 'synthetic-host-access',
+        }).result()
+        expect(authorization).toHaveBeenCalledTimes(1)
+        expect(changedViews).toBeGreaterThan(0)
+        expect(seen).toEqual(['api.anthropic.com'])
+        expect(result.errorMessage).toContain('Anthropic request not sent')
+      } finally {
+        clock?.mockRestore()
+        snapshot.mockRestore()
+        authorization.mockRestore()
+      }
+    })(),
+  ),
+)
+
 async function orderedProviderFixture(input: {
   mode: 'main-first' | 'fallback-first'
   evidence: 'poll' | 'rounded headers' | 'past reset' | 'stale poll'
