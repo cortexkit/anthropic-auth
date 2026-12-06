@@ -11564,8 +11564,13 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
         if (accepted) await host.response(accepted, 200, inFlight)
       })
       const next = await atTime(release === 'reset' ? resetAt : now, () =>
-        host.send(other),
+        Promise.race([
+          host.send(other).catch((error: unknown) => error),
+          Bun.sleep(1500).then(() => 'send deadline'),
+        ]),
       )
+      expect(next).toBeInstanceOf(Request)
+      if (!(next instanceof Request)) return
       expect(next.headers.get('authorization')).toMatch(
         /^Bearer sk-ant-oat01-vault-/,
       )

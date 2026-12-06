@@ -144,6 +144,73 @@ test('only a newer poll showing room clears the matching window', () => {
   expect(refusals.blocker(login, fable, undefined, polledAt)).toBeUndefined()
 })
 
+test('a newer poll with nonfinite remaining quota does not clear a block', () => {
+  const refusals = new ConfirmedRefusals()
+  const checkedAt = now + 1000
+  const quota: OAuthQuotaSnapshot = {
+    source: 'poll',
+    checkedAt,
+    seven_day: {
+      usedPercent: 0,
+      remainingPercent: Number.POSITIVE_INFINITY,
+      checkedAt,
+    },
+  }
+
+  refusals.observeResponse(login, sonnet, 429, rejection('7d'), now)
+  expect(refusals.blocker(login, sonnet, quota, checkedAt)?.resetAt).toBe(
+    resetAt,
+  )
+})
+
+test('a newer Sonnet poll clears the Sonnet block but not the Fable block', () => {
+  const refusals = new ConfirmedRefusals()
+  const checkedAt = now + 1000
+  const quota: OAuthQuotaSnapshot = {
+    source: 'poll',
+    checkedAt,
+    scoped: [
+      {
+        id: 'sonnet',
+        title: 'Sonnet weekly',
+        modelId: sonnet,
+        modelName: 'Claude Sonnet 5.5',
+        usedPercent: 10,
+        remainingPercent: 90,
+        checkedAt,
+      },
+    ],
+  }
+
+  refusals.observeResponse(login, sonnet, 429, rejection('7d_sonnet'), now)
+  refusals.observeResponse(login, fable, 429, rejection('7d_fable'), now)
+  expect(refusals.blocker(login, sonnet, quota, checkedAt)).toBeUndefined()
+  expect(refusals.blocker(login, fable, undefined, checkedAt)).toEqual({
+    reason: 'model-scoped',
+    limitName: 'fable weekly',
+    resetAt,
+  })
+})
+
+test('uses the latest applicable reset when quota blocks overlap', () => {
+  const refusals = new ConfirmedRefusals()
+  const weeklyReset = resetAt + 60_000
+  refusals.observeResponse(login, sonnet, 429, rejection('5h'), now)
+  refusals.observeResponse(
+    login,
+    sonnet,
+    429,
+    rejection('7d', String(weeklyReset / 1000)),
+    now,
+  )
+
+  expect(refusals.blocker(login, sonnet, undefined, now)).toEqual({
+    reason: 'seven-day',
+    limitName: 'weekly',
+    resetAt: weeklyReset,
+  })
+})
+
 test('bounds the number of logins and evicts the least recently recorded login', () => {
   const refusals = new ConfirmedRefusals()
   const headers = rejection('7d')
