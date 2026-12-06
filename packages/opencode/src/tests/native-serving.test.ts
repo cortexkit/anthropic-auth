@@ -70,6 +70,7 @@ import {
 import { holdNativeRelayLock } from '../../../core/src/tests/native-relay-lock-fixture.ts'
 import { requestLockProbe } from '../../../core/src/tests/native-request-lock-fixture.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
+import { expectVaultTestSettles } from '../../../core/src/tests/vault-outage-clock.ts'
 import { MockRelayServer } from '../../../e2e-tests/src/mock-relay.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
 import { drainNotifications } from '../rpc/notifications.ts'
@@ -3370,7 +3371,12 @@ test('OpenCode 1 prepares then reports a kept 401 without replaying or discardin
   expect(prepare.mock.calls[0]?.[0]).toBe(served)
   expect(fixture.scopedReports).toEqual([])
 
-  expect((await sendNative(plugin)).status).toBe(200)
+  const next = await expectVaultTestSettles(
+    sendNative(plugin, undefined, undefined, false, AbortSignal.timeout(900))
+      .then((response) => response.status)
+      .catch(() => undefined),
+  )
+  expect(next).toBe(200)
   expect(sent).toHaveLength(3)
   expect(sent[2]).toBe('Bearer sk-ant-oat01-vault-main-v2')
 })

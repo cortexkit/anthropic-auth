@@ -94,7 +94,10 @@ import { holdNativeRelayLock } from '../../../core/src/tests/native-relay-lock-f
 import { requestLockProbe } from '../../../core/src/tests/native-request-lock-fixture.ts'
 import { settingsTestPaths } from '../../../core/src/tests/settings-record-paths-fixture.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
-import { vaultOutageClock } from '../../../core/src/tests/vault-outage-clock.ts'
+import {
+  expectVaultTestSettles,
+  vaultOutageClock,
+} from '../../../core/src/tests/vault-outage-clock.ts'
 import { tokenFingerprint } from '../../../core/src/token-fingerprint'
 import { BILLING_LINEAGE_REQUEST_HEADER } from '../billing-lineage'
 import { LANE_START_REQUEST_HEADER, LANE_START_TEXT } from '../lane-start'
@@ -10585,6 +10588,79 @@ test('OpenCode 2 evicts a kept receipt when a 401 attempt ends with an aborted h
   expect(f.reports).toHaveLength(0)
 })
 
+test('OpenCode 2 evicts a kept receipt when the adapter ends an abandoned 401 with an aborted hook', async () => {
+  const clock = vaultOutageClock(Date.now())
+  const f = await expectVaultTestSettles(
+    vault(undefined, undefined, undefined, undefined, {
+      ...clock,
+      install() {},
+    }),
+  )
+  const native = source(f.runtime, f.paths)
+  const managed = createNativeAnthropicAdapter({ source: native })
+  cleanups.push(() => managed.dispose())
+  const { adapter } = managed
+  const input = { ...scope, accountId: 'main' }
+  expect(
+    await expectVaultTestSettles(Promise.resolve(native.chooseAccount(input))),
+  ).toBe('main')
+  const first = await expectVaultTestSettles(f.runtime.vault.authorize('main'))
+  f.client.getScoped = async () => {
+    throw Object.assign(new Error('outage'), { code: 'ECONNREFUSED' })
+  }
+  const headers = await expectVaultTestSettles(
+    Promise.resolve(adapter.accountHeaders(input)),
+  )
+  expect(headers.attempt).toBeDefined()
+  if (!headers.attempt || typeof headers.attempt !== 'object')
+    throw new Error('No attempt provenance')
+  const attempt = {
+    ...input,
+    attemptId: 'abandoned-401',
+    transport: 'http' as const,
+    data: headers.attempt,
+  }
+  const request = await expectVaultTestSettles(
+    Promise.resolve(
+      adapter.rewriteRequest!({
+        ...attempt,
+        attempt,
+        request: new Request('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          body: JSON.stringify({
+            model: input.modelID,
+            max_tokens: 16,
+            messages: [{ role: 'user', content: 'hello' }],
+          }),
+        }),
+      }),
+    ),
+  )
+  expect(request).toBeInstanceOf(Request)
+  if (!(request instanceof Request)) throw new Error('No admitted request')
+  expect(request.headers.get('authorization')).toBe(
+    `Bearer ${first.accessToken}`,
+  )
+
+  await expectVaultTestSettles(
+    Promise.resolve(
+      adapter.onAttemptEnd?.(
+        attempt,
+        { status: 401, outputStarted: false, error: { reason: 'abandoned' } },
+        { signal: AbortSignal.abort() },
+      ),
+    ),
+  )
+  const next = await expectVaultTestSettles(
+    clock.finish(f.runtime.vault.authorize('main')).then(
+      () => 'authorized',
+      (error: unknown) => error,
+    ),
+  )
+  expect(next).toMatchObject({ code: 'vault-unreachable' })
+  expect(f.reports).toHaveLength(0)
+})
+
 test('OpenCode 2 evicts the kept receipt rejected by an in-stream client fallback target', async () => {
   const clock = vaultOutageClock(Date.now())
   const f = await vault(undefined, undefined, undefined, undefined, {
@@ -10780,14 +10856,18 @@ test('OpenCode 2 reports a late kept v1 401 before refusing retry and preserves 
   expect(retry.mock.calls[0]?.[0]).toBe(served)
   expect(f.reports).toEqual([])
 
-  const next = send('next')
-  const cold = await Promise.race([
-    coldBackoff.promise.then(() => true),
-    next.then(
-      () => false,
-      () => false,
-    ),
-  ])
+  const next = expectVaultTestSettles(
+    send('next').catch(() => ({ authorization: null })),
+  )
+  const cold = await expectVaultTestSettles(
+    Promise.race([
+      coldBackoff.promise.then(() => true),
+      next.then(
+        () => false,
+        () => false,
+      ),
+    ]),
+  )
   if (cold) clock.run(250)
   expect((await next).authorization).toBe('Bearer sk-ant-oat01-vault-2')
   expect(attemptedGets).toBe(4)
