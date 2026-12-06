@@ -107,6 +107,7 @@ import {
   createNativeAnthropicAdapter,
   type NativeAnthropicAttemptContext,
   type NativeAnthropicAttemptData,
+  NativeAnthropicNoAccountError,
   NativeAnthropicTransportRefusal,
 } from '../v2/adapter'
 import { createNativeCacheKeep } from '../v2/cachekeep'
@@ -1404,6 +1405,23 @@ describe('OC2 shared routing relay', () => {
     return { ...f, delay }
   }
 
+  async function expectHeldDispatch(send: Promise<Request>): Promise<Request> {
+    const result = await send.catch((error: unknown) => {
+      if (
+        error instanceof NativeAnthropicNoAccountError ||
+        (error instanceof Error &&
+          error.message ===
+            'request refused: native account policy changed before dispatch')
+      )
+        return error
+      throw error
+    })
+    const refusal = result instanceof Error ? result : undefined
+    expect(refusal?.message).toBeUndefined()
+    if (result instanceof Error) throw result
+    return result
+  }
+
   test('a reserved routing retry keeps its claim when a stale round plan is prepared again before sending', async () => {
     const rounds = new core.RefusalFallbackRoundEngine()
     const f = await heldRoutingRetry({ modelID: 'claude-opus-5', rounds })
@@ -1454,7 +1472,9 @@ describe('OC2 shared routing relay', () => {
     const admit = spyOn(f.native, 'admitRequest')
 
     f.advance(f.delay + 1)
-    const held = await f.host.send(f.input, undefined, { stream: true })
+    const held = await expectHeldDispatch(
+      f.host.send(f.input, undefined, { stream: true }),
+    )
     expect(admit.mock.calls.map(([input]) => input.modelID)).toEqual([
       'claude-opus-4-8',
     ])
@@ -1526,7 +1546,9 @@ describe('OC2 shared routing relay', () => {
       startRoundBeforeNextPlan(rounds)
       const admit = spyOn(f.native, 'admitRequest')
       f.advance(f.delay + 1)
-      const held = await f.host.send(f.input, undefined, { stream: true })
+      const held = await expectHeldDispatch(
+        f.host.send(f.input, undefined, { stream: true }),
+      )
       const claimed = admit.mock.calls[0]?.[0]
       expect(claimed?.modelID).toBe('claude-opus-4-8')
 
@@ -1624,7 +1646,7 @@ describe('OC2 shared routing relay', () => {
         ?.reason,
     ).toMatch(/^vault-newer:/)
     expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
-    const rotated = await f.send()
+    const rotated = await expectHeldDispatch(f.send())
     expect(rotated.headers.get('authorization')).toBe(
       'Bearer sk-ant-oat01-main-newer',
     )
@@ -1659,7 +1681,9 @@ describe('OC2 shared routing relay', () => {
     startRoundBeforeNextPlan(rounds)
     const admit = spyOn(f.native, 'admitRequest')
     f.advance(f.delay + 1)
-    const held = await f.host.send(f.input, undefined, { stream: true })
+    const held = await expectHeldDispatch(
+      f.host.send(f.input, undefined, { stream: true }),
+    )
     const claimed = admit.mock.calls[0]?.[0]
     if (!claimed) throw new Error('The held send was not admitted')
     // The first send's five-hour refusal is confirmed for an hour, so the
@@ -1771,7 +1795,7 @@ describe('OC2 shared routing relay', () => {
         'main',
       ),
     ).toBeUndefined()
-    const rotated = await host.send()
+    const rotated = await expectHeldDispatch(host.send())
     expect(rotated.headers.get('authorization')).toBe(
       'Bearer sk-ant-oat01-local-newer',
     )
@@ -1800,19 +1824,27 @@ describe('OC2 shared routing relay', () => {
     const f = await heldRoutingRetry()
     const peerScope = { ...f.input, hostRequestId: 'peer-request' }
     const peer = await f.native.authorizeAccount(peerScope, 'main')
-    if (peer)
-      await Promise.resolve(
-        f.native.admitRequest?.({
-          ...context(peer.provenance, 'peer-attempt'),
-          ...peerScope,
-        }),
-      ).catch(() => {})
+    expect(peer).toBeUndefined()
 
     f.advance(f.delay + 1)
     expect((await f.send()).headers.get('authorization')).toBe(
       `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
     )
-    expect(peer).toBeUndefined()
+  })
+
+  test('request end releases an unspent routing reservation', async () => {
+    const f = await heldRoutingRetry()
+    const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
+    expect(hostRequestId).toEqual(expect.any(String))
+    const owner = { ...f.input, hostRequestId }
+    f.advance(f.delay + 1)
+    expect((await f.native.authorizeAccount(owner, 'main'))?.route).toBe(
+      'oauth',
+    )
+
+    f.host.idle()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
   })
 
   test.each(['another agent', 'a new request'] as const)(
@@ -1853,6 +1885,43 @@ describe('OC2 shared routing relay', () => {
     expect((await f.native.authorizeAccount(f.input, 'main'))?.route).toBe(
       'oauth',
     )
+  })
+
+  test('request end releases its removed login', async () => {
+    const f = await provedRetry({ fallbackOn: [503] })
+    await f.host.response(f.first, 503, f.input)
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
+    expect(hostRequestId).toEqual(expect.any(String))
+    const owner = { ...f.input, hostRequestId }
+    expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
+
+    f.host.interruptRun()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect((await f.native.authorizeAccount(owner, 'main'))?.route).toBe(
+      'oauth',
+    )
+  })
+
+  test("request end preserves another request's removed login", async () => {
+    const f = await provedRetry({ fallbackOn: [503] })
+    const primaryId = f.authorize.mock.calls.at(-1)?.[0].hostRequestId
+    expect(primaryId).toEqual(expect.any(String))
+    if (typeof primaryId !== 'string') throw new Error('No primary request')
+    const end = spyOn(f.native, 'endRequest')
+    const title = titleInput(f.input)
+    const firstTitleSend = await f.host.send(title)
+    await f.host.response(firstTitleSend, 503, title)
+    expect(await f.host.retry(false, title)).toEqual({ retry: true, delay: 0 })
+    const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
+    expect(hostRequestId).toEqual(expect.any(String))
+    const owner = { ...title, hostRequestId }
+    expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
+
+    f.host.idle()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(end.mock.calls).toEqual([[f.input.sessionID, primaryId]])
+    expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
   })
 
   test('a title request keeps its removed logins when the session goes idle before its retry', async () => {
