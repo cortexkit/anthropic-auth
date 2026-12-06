@@ -8,6 +8,7 @@ import {
   REFRESH_SCOPE,
   TOKEN_URL,
 } from './constants.ts'
+import { logger } from './logger.ts'
 import { isTransientNetworkError } from './network-errors.ts'
 import { generatePKCE } from './pkce.ts'
 import { auxiliaryRequestSignal, raceWithSignal } from './request-abort.ts'
@@ -60,18 +61,36 @@ export function isInvalidGrantResponse(
 ): boolean {
   if (status !== 400) return false
   try {
-    const response = JSON.parse(body) as {
-      error?: string | { type?: unknown } | null
-    } | null
-    const error = response?.error
-    return (
-      error === 'invalid_grant' ||
-      (typeof error === 'object' && error?.type === 'invalid_grant')
-    )
+    return oauthErrorType(JSON.parse(body)) === 'invalid_grant'
   } catch {
     return /\binvalid_grant\b/.test(body)
   }
 }
+
+function oauthErrorType(body: unknown): unknown {
+  if (!body || typeof body !== 'object' || !('error' in body)) return undefined
+  const error = body.error
+  return error && typeof error === 'object' && 'type' in error
+    ? error.type
+    : error
+}
+
+// An unknown error value can contain an authorization code or token.
+const SAFE_TOKEN_ERROR_TYPES: ReadonlySet<string> = new Set([
+  'invalid_request',
+  'invalid_client',
+  'invalid_grant',
+  'unauthorized_client',
+  'unsupported_grant_type',
+  'invalid_scope',
+  'server_error',
+  'temporarily_unavailable',
+  'invalid_request_error',
+  'authentication_error',
+  'rate_limit_error',
+  'api_error',
+  'overloaded_error',
+])
 
 export type ClaudeOAuthRefreshResult = {
   access: string
@@ -178,13 +197,22 @@ function generateState() {
   return crypto.randomUUID().replace(/-/g, '')
 }
 
-function parseCallbackInput(input: string) {
+type PasteFailureReason =
+  | 'missing-state'
+  | 'empty-part'
+  | 'invalid-format'
+  | 'state-mismatch'
+
+function parseCallbackInput(
+  input: string,
+): CallbackParams | PasteFailureReason {
   const trimmed = input.trim()
+  let urlParams: URLSearchParams | undefined
 
   try {
-    const url = new URL(trimmed)
-    const code = url.searchParams.get('code')
-    const state = url.searchParams.get('state')
+    urlParams = new URL(trimmed).searchParams
+    const code = urlParams.get('code')
+    const state = urlParams.get('state')
     if (code && state) {
       return { code, state }
     }
@@ -204,7 +232,12 @@ function parseCallbackInput(input: string) {
     return { code, state }
   }
 
-  return null
+  if (!trimmed || hashSplits.length === 2) return 'empty-part'
+  if (hashSplits.length > 2) return 'invalid-format'
+  const parsed = urlParams ?? params
+  if (parsed.get('code') === '' || parsed.get('state') === '')
+    return 'empty-part'
+  return parsed.has('state') ? 'invalid-format' : 'missing-state'
 }
 
 async function exchangeCode(
@@ -236,7 +269,20 @@ async function exchangeCode(
       }),
     )
 
-    if (!result.ok) return { type: 'failed' }
+    if (!result.ok) {
+      const body: unknown = await raceWithSignal(signal, () =>
+        result.json(),
+      ).catch(() => undefined)
+      const errorType = oauthErrorType(body)
+      logger.warn('oauth', 'Claude token endpoint rejected sign-in', {
+        status: result.status,
+        errorType:
+          typeof errorType === 'string' && SAFE_TOKEN_ERROR_TYPES.has(errorType)
+            ? errorType
+            : 'other',
+      })
+      return { type: 'failed' }
+    }
 
     const json = (await raceWithSignal(signal, () => result.json())) as {
       refresh_token: string
@@ -284,6 +330,11 @@ export type ExchangeResult =
   | { type: 'success'; refresh: string; access: string; expires: number }
   | { type: 'failed' }
 
+function refusePaste(reason: PasteFailureReason): ExchangeResult {
+  logger.warn('oauth', 'Claude sign-in refused the pasted code', { reason })
+  return { type: 'failed' }
+}
+
 export async function exchange(
   input: string,
   verifier: string,
@@ -291,16 +342,10 @@ export async function exchange(
   expectedState?: string,
 ): Promise<ExchangeResult> {
   const callback = parseCallbackInput(input)
-  if (!callback) {
-    return {
-      type: 'failed',
-    }
-  }
+  if (typeof callback === 'string') return refusePaste(callback)
 
   if (expectedState && callback.state !== expectedState) {
-    return {
-      type: 'failed',
-    }
+    return refusePaste('state-mismatch')
   }
 
   return exchangeCode(callback, verifier, redirectUri)
