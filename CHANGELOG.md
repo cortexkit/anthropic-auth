@@ -4,6 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- A refused Claude sign-in now logs why: the token endpoint's HTTP status and error type, or which check refused the pasted code. The log never holds the code, state or any response text (#1003).
 - Prime skips usage checks when a quota floor or killswitch still blocks an account from making requests. Plugin instances in the same process wait longer after failed checks, respect the existing usage rate-limit pause, and log a safe failure code (#1001).
 - OpenCode 2: replies from models with refusal fallback (such as Opus 5.5 and Fable) again report the warm prompt cache to Thalamus after each step. Since 2.18.0 only keep-warm reported it, so busy sessions looked cache-expired.
 - If a vault entry can't be read, the account keeps working with its saved sign-in instead of being dropped.
