@@ -19,7 +19,10 @@ import {
   createServerSideFallbackStreamRewriter,
   logServedServerFallback,
 } from '../server-fallback.ts'
-import { SERVER_SIDE_FALLBACK_BETA } from '../server-fallback-usage.ts'
+import {
+  SERVER_FALLBACK_SIGNATURE_PREFIX,
+  SERVER_SIDE_FALLBACK_BETA,
+} from '../server-fallback-usage.ts'
 
 const key = Symbol.for('cortexkit.routing')
 const globals = globalThis as Record<symbol, unknown>
@@ -62,6 +65,148 @@ const start = {
   type: 'message_start',
   message: { id: 'msg_test', usage: { input_tokens: 12, output_tokens: 0 } },
 }
+
+const serverRequested = 'claude-fable-5-2'
+const serverAnswer = 'claude-opus-5'
+
+function serverBillingRequest(hostRequestId: string): AnthropicBillingRequest {
+  return {
+    ...request,
+    model: serverRequested,
+    serverFallbackBilling: { hostRequestId, requestedModel: serverRequested },
+  }
+}
+
+function serverHandoff(id: string, category: string) {
+  return response([
+    { type: 'message_start', message: { id, model: serverAnswer } },
+    {
+      type: 'content_block_start',
+      index: 0,
+      content_block: {
+        type: 'fallback',
+        from: { model: serverRequested, stop_details: { category } },
+        to: { model: serverAnswer },
+      },
+    },
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'content_block_start',
+      index: 1,
+      content_block: { type: 'text', text: 'fallback answer' },
+    },
+    { type: 'content_block_stop', index: 1 },
+    {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn' },
+      usage: {
+        output_tokens: 7,
+        iterations: [
+          {
+            type: 'message',
+            model: serverRequested,
+            input_tokens: 12,
+            output_tokens: 0,
+          },
+          {
+            type: 'fallback_message',
+            model: serverAnswer,
+            input_tokens: 15,
+            output_tokens: 7,
+          },
+        ],
+      },
+    },
+    { type: 'message_stop' },
+  ])
+}
+
+test('provider fallback billing reads the raw handoff and iterations', async () => {
+  const reports = capture()
+  const billed = observeAnthropicBillingResponse(
+    serverBillingRequest('host-handoff'),
+    serverHandoff('msg_handoff', 'cyber'),
+  )
+  const rewrite = createServerSideFallbackStreamRewriter({
+    requestedModel: serverRequested,
+    serverSideFallbackSent: true,
+  })
+  const host = rewrite.push(await billed.text()) + rewrite.flush()
+  expect(host).toContain('fallback answer')
+  expect(host).toContain(SERVER_FALLBACK_SIGNATURE_PREFIX)
+  expect(host).not.toContain('"type":"fallback"')
+  expect(host).not.toContain('"category"')
+  await Bun.sleep(10)
+  expect(reports).toHaveLength(1)
+  expect(reports[0]).toMatchObject({
+    model: serverRequested,
+    outcome: 'completed',
+    provider_response_id: 'msg_handoff',
+  })
+  expect(reports[0]?.fallback).toEqual({
+    host_request_id: 'host-handoff',
+    requested_model: serverRequested,
+    role: 'answer',
+    by: 'provider',
+    cause: 'refused_here',
+    category: 'cyber',
+  })
+  expect(reports[0]?.usage_by_model).toEqual([
+    { model_used: serverRequested, usage: { input: 12, output: 0 } },
+    { model_used: serverAnswer, usage: { input: 15, output: 7 } },
+  ])
+})
+
+test('provider fallback billing keeps facts on their own host request', async () => {
+  const reports = capture()
+  await observeAnthropicBillingResponse(
+    serverBillingRequest('host-first'),
+    serverHandoff('msg_first', 'cyber'),
+  ).text()
+  await observeAnthropicBillingResponse(
+    serverBillingRequest('host-ordinary'),
+    response([
+      {
+        type: 'message_start',
+        message: {
+          ...start.message,
+          id: 'msg_ordinary',
+          model: serverRequested,
+        },
+      },
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: { output_tokens: 3 },
+      },
+      { type: 'message_stop' },
+    ]),
+  ).text()
+  await observeAnthropicBillingResponse(
+    serverBillingRequest('host-last'),
+    serverHandoff('msg_last', 'bio'),
+  ).text()
+  await Bun.sleep(10)
+  expect(reports).toHaveLength(3)
+  const byResponse = (id: string) =>
+    reports.find((row) => row.provider_response_id === id)
+  const handoff = {
+    requested_model: serverRequested,
+    role: 'answer',
+    by: 'provider',
+    cause: 'refused_here',
+  }
+  expect(byResponse('msg_ordinary')).toMatchObject({ outcome: 'completed' })
+  expect(
+    ['msg_first', 'msg_ordinary', 'msg_last'].map(
+      (id) => byResponse(id)?.fallback,
+    ),
+  ).toEqual([
+    { ...handoff, host_request_id: 'host-first', category: 'cyber' },
+    undefined,
+    { ...handoff, host_request_id: 'host-last', category: 'bio' },
+  ])
+})
 
 test('redacted responses keep reply text out of server events, logs, and billing reports', async () => {
   const reports = capture()
