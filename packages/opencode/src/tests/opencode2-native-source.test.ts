@@ -4437,7 +4437,7 @@ async function local(
     vault: { env },
   })
   owned.push(() => runtime.close())
-  return { paths, runtime, store, env }
+  return { paths, runtime, store, env, settingsService }
 }
 /**
  * Registers the login methods built by claudeLoginMethods through common-auth,
@@ -5386,6 +5386,59 @@ test.each([
     const files = await readdir(dir)
     expect(files.some((name) => name.endsWith('.body.json'))).toBe(writesDump)
     expect(isDumpEnabled()).toBe(globalFlag)
+  },
+)
+
+test.each(['custody store', 'standalone file'] as const)(
+  'the response uses current dump policy after enabling it in the %s',
+  async (policy) => {
+    const exercise = async () => {
+      const f =
+        policy === 'standalone file'
+          ? await local(undefined, cleanups, true)
+          : await vault([7])
+      const dir = join(dirname(f.paths.config), 'dumps')
+      await mkdir(dir)
+      const previous = process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR
+      process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = dir
+      cleanups.push(() => {
+        resetDumpState()
+        if (previous === undefined)
+          delete process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR
+        else process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = previous
+      })
+      const setStoreSwitch = (enabled: boolean) =>
+        f.store.updateSettings((settings) => ({
+          ...settings,
+          dump: { enabled },
+        }))
+      await setStoreSwitch(false)
+      const host = await retryHost(source(f.runtime, f.paths))
+      const request = await host.send()
+      expect(isDumpEnabled()).toBe(false)
+      if ('settingsService' in f) {
+        const settings = f.settingsService
+        await settings?.update(
+          [{ setting: 'dump_enabled', value: true }],
+          'opencode',
+        )
+        expect(settings?.resolve('opencode').dump_enabled).toBe(true)
+      } else {
+        await setStoreSwitch(true)
+      }
+      const response = await host.response(request, 200)
+      await host.installation.drain()
+      const files = await readdir(dir)
+      return {
+        status: response.status,
+        writesDump: files.some((name) => name.endsWith('.body.json')),
+        globalFlag: isDumpEnabled(),
+      }
+    }
+
+    expect(
+      await Promise.race([exercise(), Bun.sleep(3_000).then(() => 'deadline')]),
+    ).toEqual({ status: 200, writesDump: true, globalFlag: true })
   },
 )
 
