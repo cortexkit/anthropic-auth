@@ -1539,6 +1539,87 @@ describe('PrimeManager — refresh failure', () => {
     await h.cleanup()
   })
 
+  test('a cached quota result does not reset the non-429 failure count', async () => {
+    const minute = 60_000
+    let now = 120_500
+    let cached = false
+    const { storage } = makePrimeFixture()
+    const h = await makeHarness({
+      storage,
+      markerDir: markerRoot,
+      now,
+      quotaFresh: {},
+    })
+    h.manager.options.now = () => now
+    h.manager.options.getAccountEvidence = async () => ({ lineage: markerRoot })
+    h.manager.options.refreshQuota = async (id) => {
+      h.refreshCalls.push(id)
+      if (cached) return { quota: {}, fresh: false }
+      throw new Error('offline')
+    }
+
+    try {
+      await h.manager.tick()
+      expect(h.refreshCalls).toHaveLength(1)
+
+      now += 5 * minute
+      cached = true
+      await h.manager.tick()
+      expect(h.refreshCalls).toHaveLength(2)
+
+      cached = false
+      await h.manager.tick()
+      expect(h.refreshCalls).toHaveLength(3)
+
+      now += 15 * minute - 1
+      await h.manager.tick()
+      expect(h.refreshCalls).toHaveLength(3)
+
+      now++
+      await h.manager.tick()
+      expect(h.refreshCalls).toHaveLength(4)
+    } finally {
+      await h.cleanup()
+    }
+  })
+
+  test('Prime honors a usage cooldown published during account evidence lookup', async () => {
+    let now = 120_500
+    const retryAt = now + 120_000
+    const { storage } = makePrimeFixture()
+    const h = await makeHarness({
+      storage,
+      markerDir: markerRoot,
+      now,
+      quotaFresh: {},
+      quotaFreshIsStale: true,
+    })
+    h.manager.options.now = () => now
+    h.manager.options.getAccountEvidence = async () => {
+      storage.quota ??= {
+        mainLastQuotaApiError: {
+          status: 429,
+          message: 'rate limited',
+          checkedAt: now,
+          nextRetryAt: retryAt,
+        },
+      }
+      return { lineage: markerRoot }
+    }
+
+    try {
+      await h.manager.tick()
+      expect(storage.quota?.mainLastQuotaApiError?.nextRetryAt).toBe(retryAt)
+      expect(h.refreshCalls).toEqual([])
+
+      now = retryAt
+      await h.manager.tick()
+      expect(h.refreshCalls).toEqual(['main'])
+    } finally {
+      await h.cleanup()
+    }
+  })
+
   test('refresh failure consumes no marker; retry resumes after the throttle window', async () => {
     const fixture = makePrimeFixture({
       mainQuota: {
@@ -2228,7 +2309,10 @@ describe('PrimeManager — fresh killswitch policy', () => {
     await b.cleanup()
   })
 
-  const scopedQuota = (remainingPercent: number): OAuthQuotaSnapshot => ({
+  const scopedQuota = (
+    remainingPercent: number,
+    resetsAt?: string,
+  ): OAuthQuotaSnapshot => ({
     five_hour: {
       usedPercent: 0,
       remainingPercent: 100,
@@ -2249,8 +2333,41 @@ describe('PrimeManager — fresh killswitch policy', () => {
         usedPercent: 100 - remainingPercent,
         remainingPercent,
         checkedAt: 1,
+        resetsAt,
       },
     ],
+  })
+
+  test('a saved Haiku-only killswitch block skips the poll until its reset', async () => {
+    let now = 120_500
+    const reset = now + 600_000
+    const { storage } = makePrimeFixture({
+      mainQuota: scopedQuota(0, new Date(reset).toISOString()),
+      killswitch: {
+        enabled: true,
+        main: { five_hour: 5, seven_day: 10, scoped: 0 },
+      },
+    })
+    const h = await makeHarness({
+      storage,
+      markerDir: markerRoot,
+      now,
+      quotaFresh: {},
+      quotaFreshIsStale: true,
+    })
+    h.manager.options.now = () => now
+    h.manager.options.getAccountEvidence = async () => ({ lineage: markerRoot })
+
+    try {
+      await h.manager.tick()
+      expect(h.refreshCalls).toEqual([])
+
+      now = reset
+      await h.manager.tick()
+      expect(h.refreshCalls).toEqual(['main'])
+    } finally {
+      await h.cleanup()
+    }
   })
 
   test('stored healthy but fresh Haiku-exhausted skips without claiming', async () => {
