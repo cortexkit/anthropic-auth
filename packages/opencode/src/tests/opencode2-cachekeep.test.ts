@@ -2254,6 +2254,8 @@ async function exerciseRoundKeepWarm(
   })
   expect(await hasValidRequestBodySignature(roundBody)).toBe(true)
   if (end === 'target-400-touch') {
+    sessionCacheActivity.forget(sessionID)
+    cleanups.push(() => sessionCacheActivity.forget(sessionID))
     reports.length = 0
     const recovered = await f.respond(
       round,
@@ -2280,6 +2282,10 @@ async function exerciseRoundKeepWarm(
         source: 'response',
       },
     ])
+    expect(sessionCacheActivity.lastAcceptedAccount(sessionID)).toMatchObject({
+      accountId: 'main',
+      expiresAt: (resendAcceptedAt ?? 0) + 3_600_000,
+    })
     return
   }
   reports.length = 0

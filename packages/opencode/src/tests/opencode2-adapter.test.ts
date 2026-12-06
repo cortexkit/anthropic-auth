@@ -988,10 +988,17 @@ test.each([
   },
 )
 
-test.each(['answer', 'socket loss', 'installer signal'] as const)(
+test.each([
+  'answer',
+  'socket loss',
+  'installer signal',
+  'relay-local 200',
+] as const)(
   'OpenCode 2 sends round and routed title bodies with source headers and resends a target 400 once: %s',
   async (resend) => {
     const loseResend = resend === 'socket loss'
+    const relayLocal = resend === 'relay-local 200'
+    let relayed = false
     const resendSignal = Promise.withResolvers<AbortSignal | null | undefined>()
     const releaseResend = Promise.withResolvers<Response>()
     const events: core.RefusalFallbackRoundEvent[] = []
@@ -1002,9 +1009,29 @@ test.each(['answer', 'socket loss', 'installer signal'] as const)(
     const templates: string[] = []
     const admitted: string[] = []
     const reports: core.AnthropicBillingReport[] = []
+    const finalWire: Array<{ attemptId: string; bodyText: string }> = []
     const { source } = makeSource({
+      authorize(scope, accountId) {
+        const extra = 'extraSend' in scope
+        return oauth(
+          'synthetic-cache-touch-credential',
+          { custody: 'local', receipt: `local:${accountId}` },
+          relayed && !extra
+            ? {
+                dispatch: {
+                  kind: 'http-relay',
+                  url: 'https://relay.example.test',
+                  token: 'test-relay-token',
+                },
+              }
+            : {},
+        )
+      },
       admitRequest(input) {
         admitted.push(input.modelID)
+      },
+      onFinalRequestPrepared(input) {
+        finalWire.push(input)
       },
       billingRequest: (input) => ({
         sessionId: input.sessionID,
@@ -1020,9 +1047,14 @@ test.each(['answer', 'socket loss', 'installer signal'] as const)(
       onRoundCacheTemplate(input) {
         if (input.template) templates.push(input.template.bodyText)
       },
-      fetch: (async (_url, init) => {
+      fetch: (async (url, init) => {
         const body = String(init?.body)
         physicalExtras.push({ body, headers: new Headers(init?.headers) })
+        if (new URL(String(url)).hostname === 'relay.example.test') {
+          const response = fallbackReply(FALLBACK_SOURCE)
+          response.headers.delete('request-id')
+          return response
+        }
         const model = JSON.parse(body).model
         if (loseResend && physicalExtras.length === 3)
           throw new Error('source socket closed before headers')
@@ -1084,7 +1116,31 @@ test.each(['answer', 'socket loss', 'installer signal'] as const)(
       expect(JSON.parse(titleText).model).toBe(FALLBACK_TARGET)
       expect(JSON.parse(titleText)).not.toHaveProperty('thread')
       expect(await core.hasValidRequestBodySignature(titleText)).toBe(true)
+      relayed = relayLocal
       const round = await prepare(next)
+      if (relayLocal) {
+        expect(round.final.url).toBe('https://relay.example.test/')
+        const envelope = JSON.parse(await round.final.clone().text())
+        expect(JSON.parse(envelope.body).model).toBe(FALLBACK_TARGET)
+        const bad = Response.json(
+          { error: { message: 'invalid target request' } },
+          { status: 400, headers: { 'request-id': 'req_target_rejected' } },
+        )
+        native.adapter.quotaFromHeaders?.(
+          bad.headers,
+          bad.status,
+          round.attempt,
+        )
+        const result = await expose(round, bad)
+        expect(result?.status).toBe(200)
+        if (!result) return
+        expect(await result.text()).toContain('the retry answered')
+        expect(physicalExtras).toHaveLength(2)
+        const resend = JSON.parse(physicalExtras.at(-1)?.body ?? '{}')
+        expect(JSON.parse(resend.body ?? '{}').model).toBe(FALLBACK_SOURCE)
+        expect(native.acceptedResponse(result)).toBeUndefined()
+        return
+      }
       const roundText = await round.final.clone().text()
       expect(JSON.parse(roundText).model).toBe(FALLBACK_TARGET)
       expect(stableHeaders(round.final.headers)).toEqual(originalHeaders)
@@ -1140,6 +1196,12 @@ test.each(['answer', 'socket loss', 'installer signal'] as const)(
         expect(JSON.parse(body)).not.toHaveProperty('thread')
         expect(body).not.toContain(PRIVATE_CREDIT)
         expect(await core.hasValidRequestBodySignature(body)).toBe(true)
+      }
+      if (resend === 'answer') {
+        expect(finalWire.at(-1)).toMatchObject({
+          attemptId: round.attempt.attemptId,
+          bodyText: physicalExtras.at(-1)?.body,
+        })
       }
       if (loseResend) {
         await Bun.sleep(10)
@@ -2661,6 +2723,7 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
 
   test('logs one INFO record with only validated metadata for each server fallback step', async () => {
     const wire = createNativeWirePolicy()
+    const prepared: Array<{ attemptId: string; bodyText: string }> = []
     const { source } = makeSource({
       requestOptions: (input) =>
         wire.requestOptions(input, {
@@ -2668,6 +2731,9 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
           refusalFallbackMode: 'server',
         } as core.NativeAccountSnapshot),
       responseOptions: wire.responseOptions,
+      onRequestPrepared(input) {
+        prepared.push(input)
+      },
     })
     const native = createNativeAnthropicAdapter({ source })
     const host = new Host(native.adapter)
@@ -2705,6 +2771,15 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
           { ...scope, modelID },
           hostRequest({ ...sonnetPayload(), model: modelID, stream: true }),
         )
+        if (step === 'primary') {
+          expect(await final.clone().json()).toMatchObject({
+            fallbacks: 'default',
+          })
+          expect(prepared.at(-1)?.attemptId).toBe(attempt.attemptId)
+          expect(JSON.parse(prepared.at(-1)?.bodyText ?? '{}')).toMatchObject({
+            fallbacks: 'default',
+          })
+        }
         const frames = [
           sse('message_start', {
             type: 'message_start',
