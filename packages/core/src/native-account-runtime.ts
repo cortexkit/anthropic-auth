@@ -603,6 +603,14 @@ function buildNativeAccountRuntime(
     string,
     NonNullable<NativeAccountMetadataPatch['lastQuotaRefreshError']>
   >()
+  function discardExpiredLocalQuotaErrors() {
+    if (pendingLocalQuotaErrors.size === 0) return
+    const at = now()
+    for (const [lineage, failure] of pendingLocalQuotaErrors) {
+      if (failure.nextRetryAt !== undefined && failure.nextRetryAt <= at)
+        pendingLocalQuotaErrors.delete(lineage)
+    }
+  }
   const metadataPublications = acquireNativeLocalPublisher(paths.runtime)
   const store = createNativePoolStore({
     paths,
@@ -1013,6 +1021,7 @@ function buildNativeAccountRuntime(
     check()
     const primaryPin = nativeVaultPrimaryPin(snapshot.settings)
     const primaryRouteId = nativeVaultPrimaryRow(roster, primaryPin)?.routeId
+    if (mode === 'local') discardExpiredLocalQuotaErrors()
     for (const account of snapshot.accounts) {
       const lineage =
         mode === 'local'
@@ -2214,7 +2223,9 @@ function buildNativeAccountRuntime(
             matched?.lastQuotaRefreshError,
           )
           if (failure) {
-            // Keep the new backoff visible while a separate publication waits on disk.
+            // Until the write lands, only memory can enforce this backoff. If
+            // publication fails, keep it until it expires or a newer poll replaces it.
+            discardExpiredLocalQuotaErrors()
             const lineage = nativeLocalQuotaLineage(attempt.binding)
             if (
               lineage &&
@@ -2230,8 +2241,12 @@ function buildNativeAccountRuntime(
               quotaPublications.signal,
             )
             void quotaPublications.observe(
-              pending.finally(() => {
-                if (lineage && pendingLocalQuotaErrors.get(lineage) === failure)
+              pending.then((written) => {
+                if (
+                  written &&
+                  lineage &&
+                  pendingLocalQuotaErrors.get(lineage) === failure
+                )
                   pendingLocalQuotaErrors.delete(lineage)
               }),
             )
@@ -2256,10 +2271,15 @@ function buildNativeAccountRuntime(
         matched?.quotaErrorClearedAt ?? 0,
         matched?.lastQuotaRefreshError?.checkedAt ?? 0,
       )
+      const lineage = nativeLocalQuotaLineage(result.attempt.subject.binding)
+      discardExpiredLocalQuotaErrors()
+      const heldError = pendingLocalQuotaErrors.get(lineage)
+      if (heldError && heldError.checkedAt <= quotaErrorClearedAt)
+        pendingLocalQuotaErrors.delete(lineage)
       void runtime.quotaObservations.publish(
         routeId,
         {
-          lineage: nativeLocalQuotaLineage(result.attempt.subject.binding),
+          lineage,
           accountUuid: result.attempt.subject.binding.identity,
           entry: {
             quota,
