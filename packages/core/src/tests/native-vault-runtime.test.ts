@@ -887,6 +887,56 @@ test('a stale default cannot install a primary pin over a different one', async 
   expect(await readFile(f.vaultPaths.config, 'utf8')).toBe(before)
 })
 
+test('a default that becomes stale before a pin write cannot install the pin', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  await f.store.updateSettings((settings) => {
+    delete settings.mainAccountId
+    delete settings.claustrum
+  })
+  const before = await readFile(f.vaultPaths.config, 'utf8')
+  const waiting = gate()
+  const publisher = createNativeVaultRuntime({
+    ...f.options,
+    onLockEvent: (event) => {
+      if (event.name === 'pool-config' && event.type === 'contended')
+        waiting.open()
+    },
+  })
+  deferCleanup(() => publisher.close())
+  const locked = gate()
+  const release = gate()
+  const held = Promise.allSettled([
+    f.store.updateSettings(async (settings) => {
+      locked.open()
+      await release.wait
+      return settings
+    }),
+  ])
+  trackDetached(held)
+  try {
+    expect(await Promise.race([locked.wait.then(() => 'locked'), held])).toBe(
+      'locked',
+    )
+    const pending = Promise.allSettled([publisher.refresh()])
+    trackDetached(pending)
+    expect(
+      await Promise.race([waiting.wait.then(() => 'waiting'), pending]),
+    ).toBe('waiting')
+    f.rows([{ ...listed, state: '' }])
+    expect(await f.runtime.refresh()).toMatchObject({
+      complete: false,
+      rows: [{ routeId: f.primaryRouteId, accountIdentity: uuid, stale: true }],
+    })
+    release.open()
+    await pending
+    expect(await readFile(f.vaultPaths.config, 'utf8')).toBe(before)
+  } finally {
+    release.open()
+    await held
+  }
+}, 20_000)
+
 test('a released observer with a pending notification cannot stop the surviving vault poller', async () => {
   const f = await fixture()
   const a = acquireNativeVaultRuntime(f.options)

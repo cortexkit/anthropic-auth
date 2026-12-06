@@ -7353,6 +7353,25 @@ describe('OC2 installed sticky quota hold (requires common-auth 0.27.0)', () => 
     expect(status).not.toContain(mainBearer)
   })
 
+  test('OC2 Accounts reports an incomplete saved list when a new lookup fails', async () => {
+    const f = await vaultWithFallback()
+    f.setState('oauth:anthropic', '')
+    expect(await f.runtime.vault.refresh()).toMatchObject({ complete: false })
+    const refresh = spyOn(f.runtime.vault, 'refresh').mockRejectedValue(
+      new ClaustrumUnreachableError(),
+    )
+    cleanups.push(() => refresh.mockRestore())
+    const capabilities = createNativeMenuCapabilities({
+      runtime: f.runtime,
+      source: source(f.runtime, f.paths),
+      start: async () => {},
+    })
+    cleanups.push(() => capabilities.close())
+    const status = await capabilities.readStatus('account')
+    expect(status).toContain('Vault account lookup did not complete')
+    expect(status).toContain('The vault account list is incomplete.')
+  })
+
   test('OC2 keeps a session on main and sends its keep-warm after a stale default refresh', async () => {
     const f = await vaultWithFallback()
     await f.runtime.updateSettings((settings) => ({
@@ -8481,13 +8500,14 @@ describe('OC2 source over actual native services', () => {
       if (room) {
         expect(observation).toBeUndefined()
         expect(
-          (await fixture.runtime.read()).accounts.find(({ id }) => id === 'main')
-            ?.quota?.five_hour,
+          (await fixture.runtime.read()).accounts.find(
+            ({ id }) => id === 'main',
+          )?.quota?.five_hour,
         ).toBeUndefined()
       } else {
-        expect(core.quotaFieldSource(observation?.entry.quota, 'five_hour')).toBe(
-          'poll',
-        )
+        expect(
+          core.quotaFieldSource(observation?.entry.quota, 'five_hour'),
+        ).toBe('poll')
         expect(observation?.generalExhausted).toBe(true)
       }
       expect(route).toBe(scenario === 'future reset' ? 'paid' : undefined)
