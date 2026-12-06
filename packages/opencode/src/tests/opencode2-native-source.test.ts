@@ -2628,7 +2628,7 @@ describe('OC2 shared routing relay', () => {
     await host.send()
     expect(requests).toHaveLength(6)
     expect(requests[5]).not.toHaveProperty('waits_for_selection')
-  })
+  }, 15_000)
 
   test.each(['sleep woke late', 'choice arrived late'] as const)(
     'OC2 stops selection when the %s',

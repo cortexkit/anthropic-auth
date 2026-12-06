@@ -11,6 +11,8 @@ import {
   createRoutingRelay,
   RoutingRefusalError,
   type RoutingWaitClock,
+  routingCandidates,
+  routingHasHeldAccount,
   routingWarmCredential,
 } from '../routing-relay.ts'
 import {
@@ -70,6 +72,55 @@ test('warm credential hints require the pinned account to remain servable and id
       routingWarmCredential([{ ...account, ...change }], pin),
     ).toBeUndefined()
 })
+
+test.each([
+  {
+    condition: 'no wire identity',
+    accountIdentity: undefined,
+    model: 'claude-sonnet-4-6',
+  },
+  {
+    condition: 'another model in the same family',
+    accountIdentity: 'account',
+    model: 'claude-sonnet-4-5',
+  },
+])(
+  'a sticky pin does not hold with $condition',
+  ({ accountIdentity, model }) => {
+    const account: NativeAccountView = {
+      id: 'main',
+      type: 'oauth',
+      source: 'local',
+      enabled: true,
+      accountIdentity: 'account',
+    }
+    const pin = {
+      accountId: 'main',
+      family: 'general' as const,
+      affinityModelId: 'claude-sonnet-4-6',
+      assignedAt: 1,
+      lastSeenAt: 1,
+      initialInputBytes: 1,
+      quotaCheckedAt: 1,
+    }
+    expect(
+      routingHasHeldAccount(
+        pin,
+        routingCandidates([account]),
+        'local',
+        'claude-sonnet-4-6',
+      ),
+    ).toBe(true)
+    expect(
+      routingHasHeldAccount(
+        pin,
+        routingCandidates([{ ...account, accountIdentity }]),
+        'local',
+        model,
+      ),
+    ).toBe(false)
+  },
+)
 
 test('warm credential hints prefer live cache activity and fall back to the pin', () => {
   const sessionId = 'warm-hint-activity'
@@ -292,6 +343,57 @@ test('the caller bound ends a selection wait with the shared message and no capa
     error: { message: string }
   }
   expect(body.error.message).toBe(routingAccessor.SELECTION_WAIT_ENDED_MESSAGE)
+})
+
+test('a selection choice at its exact deadline is not admitted', async () => {
+  const { clock } = fakeClock()
+  const budget = 10_000
+  const deadline = clock.now() + budget
+  let asks = 0
+  globals[key] = () => ({
+    accountFor: async () => {
+      if (++asks === 1) return selectionUnavailable(1)
+      clock.advance(deadline - clock.now())
+      return capacitySelection
+    },
+  })
+  const relay = createRoutingRelay(undefined, clock)
+  const result = await relay
+    .accountFor('session', 'model', [capacityAccount], {
+      capacityWait: { maxInRequestMs: budget },
+      waitsForSelection: true,
+    })
+    .catch((error: unknown) => error)
+  expect(asks).toBe(2)
+  expect(clock.now()).toBe(deadline)
+  expect(relay.admitted('session', capacityAccount)).toBe(false)
+  expect(result).toMatchObject({ reason: 'selection_wait_ended', status: 403 })
+})
+
+test('a selection refresh must leave enough time for a new ask', async () => {
+  const { clock } = fakeClock()
+  let asks = 0
+  globals[key] = () => ({
+    accountFor: async () =>
+      ++asks === 1 ? selectionUnavailable(1) : capacitySelection,
+  })
+  const relay = createRoutingRelay(undefined, {
+    now: clock.now,
+    sleep: (ms) => (ms === 1_000 ? clock.sleep(ms) : new Promise(() => {})),
+  })
+  const candidates = [capacityAccount]
+  const result = await relay
+    .accountFor('session', 'model', candidates, {
+      capacityWait: { maxInRequestMs: 10_000 },
+      waitsForSelection: true,
+      refreshSelectionOffer: async () => {
+        clock.advance(8_999)
+        return { candidates }
+      },
+    })
+    .catch((error: unknown) => error)
+  expect(asks).toBe(1)
+  expect(result).toMatchObject({ reason: 'selection_wait_ended', status: 403 })
 })
 
 test('a selection re-ask rotates the request id when only the warm hint changes', async () => {

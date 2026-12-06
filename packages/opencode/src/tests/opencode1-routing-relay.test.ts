@@ -512,6 +512,24 @@ describe('OC1 shared routing relay', () => {
     }
   })
 
+  test('OC1 keeps a usable sticky pin in local custody', async () => {
+    const f = await fixture()
+    const asks: Record<string, unknown>[] = []
+    setRouting(() => ({
+      accountFor: async (request: Record<string, unknown>) => {
+        asks.push(request)
+        return { account_id: syntheticMainAccountUuid, credential_id: 'local' }
+      },
+    }))
+
+    expect(await (await f.send()).text()).toBe('ok')
+    expect(await (await f.send()).text()).toBe('ok')
+    expect(asks).toHaveLength(2)
+    expect(asks[0]).toMatchObject({ waits_for_selection: true })
+    expect(asks[1]).not.toHaveProperty('waits_for_selection')
+    expect(f.sends).toEqual([mainBearer, mainBearer])
+  })
+
   for (const mode of ['main-first', 'fallback-first'] as const) {
     test.each(['poll', 'rounded headers', 'past reset', 'stale poll'] as const)(
       `OC1 ${mode} ordered fallback uses confirmed provider quota only (%s)`,
