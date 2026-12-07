@@ -15,7 +15,6 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { createAnthropic } from '@ai-sdk/anthropic'
-import * as core from '@cortexkit/anthropic-auth-core'
 import {
   __setLogTestSink,
   ANTHROPIC_OAUTH_ORIGIN_REFUSAL,
@@ -71,7 +70,6 @@ import {
 import { holdNativeRelayLock } from '../../../core/src/tests/native-relay-lock-fixture.ts'
 import { requestLockProbe } from '../../../core/src/tests/native-request-lock-fixture.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
-import { vaultOutageClock } from '../../../core/src/tests/vault-outage-clock.ts'
 import { MockRelayServer } from '../../../e2e-tests/src/mock-relay.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
 import { drainNotifications } from '../rpc/notifications.ts'
@@ -3315,20 +3313,9 @@ async function tickPrime(plugin: PluginHooks) {
 
 test('OpenCode 1 prepares then reports a kept 401 without replaying or discarding v2', async () => {
   const fixture = await migrateServingFixture('claustrum')
-  const clock = vaultOutageClock(Date.now())
-  const connect = async () => fixture.scopedClient
-  const acquireRuntime = core.acquireNativeAccountRuntime
-  let hasClock = false
-  const acquire = spyOn(
-    core,
-    'acquireNativeAccountRuntime',
-  ).mockImplementation((options) => {
-    if (options.vault?.connect !== connect) return acquireRuntime(options)
-    hasClock = true
-    return acquireRuntime({ ...options, vault: { ...options.vault, ...clock } })
+  const plugin = await createPlugin({
+    claustrumScopedConnect: async () => fixture.scopedClient,
   })
-  lifetimes.deferCleanup(() => acquire.mockRestore())
-  const plugin = await createPlugin({ claustrumScopedConnect: connect })
   const vault = getPluginTestHandles(plugin).nativeAccounts.vault
   const prepare = spyOn(vault, 'prepareRetry')
   const reportFailure = vault.reportFailure
@@ -3342,8 +3329,12 @@ test('OpenCode 1 prepares then reports a kept 401 without replaying or discardin
   const get = fixture.scopedClient.getScoped
   let down = false
   let expectNoRead = false
+  let unexpectedReads = 0
   fixture.scopedClient.getScoped = async (input) => {
-    if (expectNoRead) throw new Error('Unexpected vault read after kept 401')
+    if (expectNoRead) {
+      unexpectedReads++
+      throw new Error('Unexpected vault read after kept 401')
+    }
     if (down) throw Object.assign(new Error('Outage'), { code: 'ECONNRESET' })
     return get(input)
   }
@@ -3373,7 +3364,6 @@ test('OpenCode 1 prepares then reports a kept 401 without replaying or discardin
   const first = await sendNative(plugin)
   await first.text()
   expect(first.status).toBe(200)
-  expect(hasClock).toBe(true)
   down = true
   const rejected = await sendNative(plugin)
   await rejected.text()
@@ -3388,9 +3378,10 @@ test('OpenCode 1 prepares then reports a kept 401 without replaying or discardin
   expect(prepare.mock.calls[0]?.[0]).toBe(served)
   expect(fixture.scopedReports).toEqual([])
 
-  const next = await clock.finish(sendNative(plugin))
+  const next = await sendNative(plugin)
   await next.text()
   expect(next.status).toBe(200)
+  expect(unexpectedReads).toBe(0)
   expect(sent).toHaveLength(3)
   expect(sent[2]).toBe('Bearer sk-ant-oat01-vault-main-v2')
 })

@@ -5432,39 +5432,23 @@ test.each(['custody store', 'standalone file'] as const)(
       'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
       'event: message_stop\ndata: {"type":"message_stop"}\n\n',
     ].join('')
-    const writes: { path: string; done: Promise<void> }[] = []
-    const dumpResponse = core.dumpResponseArtifact
-    const writer = spyOn(core, 'dumpResponseArtifact').mockImplementation(
-      (handle, input) => {
-        const done = dumpResponse(handle, input)
-        if (handle) writes.push({ path: handle.responsePath, done })
-        return done
-      },
+    const response = await host.response(
+      request,
+      200,
+      scope,
+      { 'content-type': 'text/event-stream' },
+      events,
     )
-    try {
-      const response = await host.response(
-        request,
-        200,
-        scope,
-        { 'content-type': 'text/event-stream' },
-        events,
-      )
-      expect(response.status).toBe(200)
-      await host.installation.drain()
-    } finally {
-      try {
-        await Promise.all(writes.map(({ done }) => done))
-      } finally {
-        writer.mockRestore()
-      }
-    }
+    expect(response.status).toBe(200)
+    expect(response.bodyUsed).toBe(true)
+    await host.installation.drain()
     const files = await readdir(dir)
     expect(files.some((name) => name.endsWith('.body.json'))).toBe(true)
-    const artifact = writes.at(-1)?.path
+    const responseFiles = files.filter((name) => name.endsWith('.response.json'))
+    expect(responseFiles).toHaveLength(1)
+    const [artifact] = responseFiles
     if (!artifact) throw new Error('Missing response dump')
-    expect(dirname(artifact)).toBe(dir)
-    expect(artifact.endsWith('.response.json')).toBe(true)
-    const contents = await readFile(artifact, 'utf8')
+    const contents = await readFile(join(dir, artifact), 'utf8')
     const metadata: unknown = JSON.parse(contents)
     expect(metadata).toMatchObject({
       status: 200,
