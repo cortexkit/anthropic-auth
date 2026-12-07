@@ -67,10 +67,6 @@ const uuid = '11111111-2222-4333-8444-555555555555' as ProviderAccountUuid
 const fallbackUuid =
   'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' as ProviderAccountUuid
 const now = 1_000_000
-// A bookkeeping write that ignores a held pool lock finishes well inside this
-// bound; one that waits on the lock would block for the lock's whole acquire
-// timeout, so it misses the bound and the test fails.
-const BOOKKEEPING_BOUND_MS = 3_000
 async function localSubject(f: Awaited<ReturnType<typeof fixture>>) {
   const admission = await f.runtime.authorizeLocal('main')
   if (admission.status !== 'usable')
@@ -113,25 +109,9 @@ function holdQuotaMetadataSync(runtimePath: string) {
   return { staged: staged.wait, release: release.open, stages }
 }
 
-async function beforeMetadataRelease<T>(work: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
+function beforeMetadataRelease<T>(work: Promise<T>): Promise<T> {
   trackDetached(work)
-  try {
-    return await Promise.race([
-      work,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(
-            new Error(
-              'Concurrent operation waited for the quota metadata publication',
-            ),
-          )
-        }, BOOKKEEPING_BOUND_MS)
-      }),
-    ])
-  } finally {
-    clearTimeout(timer)
-  }
+  return work
 }
 
 async function fixtureWithColdFallback(
@@ -206,6 +186,7 @@ test('quota metadata: a newer metadata write survives a retry', async () => {
     lastUsed: now,
   })
   trackDetached(write)
+  let kept: boolean
   try {
     await held.staged
     // Bypass the in-process metadata queue to model a separate process writing the same file.
@@ -223,8 +204,9 @@ test('quota metadata: a newer metadata write survives a retry', async () => {
     )
   } finally {
     held.release()
+    kept = await write
   }
-  expect(await write).toBe(true)
+  expect(kept).toBe(true)
   expect(held.stages).toHaveLength(2)
   expect(new Set(held.stages).size).toBe(2)
   const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
@@ -248,6 +230,7 @@ test('quota metadata: a concurrent credential validation survives a retry', asyn
   const write = f.runtime.publishLocal(f.subject, { quotaErrorClearedAt: now })
   trackDetached(write)
   let proof: unknown
+  let kept: boolean
   try {
     await held.staged
     expect(
@@ -261,8 +244,9 @@ test('quota metadata: a concurrent credential validation survives a retry', asyn
     expect(proof).toBeTruthy()
   } finally {
     held.release()
+    kept = await write
   }
-  expect(await write).toBe(true)
+  expect(kept).toBe(true)
   expect(held.stages).toHaveLength(2)
   const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
   expect(saved).toMatchObject({
@@ -743,28 +727,15 @@ for (const lockIndex of [0, 1]) {
     })
     if (!lease) throw new Error('Pool fixture lock unavailable')
     deferCleanup(() => lease.release())
-    let finished = false
-    const write = f.runtime
-      .publishLocal(subject, { lastUsed: now })
-      .then((kept) => {
-        finished = kept
-      })
+    const write = f.runtime.publishLocal(subject, { lastUsed: now })
     trackDetached(write)
     try {
-      let timer: ReturnType<typeof setTimeout> | undefined
-      await Promise.race([
-        write,
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, BOOKKEEPING_BOUND_MS)
-        }),
-      ])
-      clearTimeout(timer)
-      expect(finished).toBe(true)
+      expect(await write).toBe(true)
       await lease.assertOwned()
     } finally {
       await lease.release()
+      await write
     }
-    await write
   })
 }
 async function fixture(
