@@ -3714,6 +3714,72 @@ test('Pi sticky-balanced routing removal retries a newly bound main login when r
   expect(f.sends).toEqual([routingMain.credential_id, rebound.credential_id])
 })
 
+for (const [name, scenario] of [
+  ['honors routing advice for a newly bound main login', 'routed'],
+  ['does not retry a newly bound main login below the quota floor', 'low'],
+  ['does not send again when the newly bound main login refuses', 'refused'],
+] as const) {
+  test(`Pi sticky-balanced routing removal ${name}`, async () => {
+    const f = await stickyContinueFixture({
+      alternative: false,
+      replies: scenario === 'refused' ? [403, 403] : [403],
+    })
+    if (!f.routing) throw new Error('Missing fixture routing')
+    const rebound = { ...routingMain, account_id: routingWork.account_id }
+    f.routing.script.push(
+      routingMain,
+      scenario === 'routed' ? rebound : 'no-answer',
+    )
+    let reboundPolls = 0
+    const transport = globalThis.fetch
+    globalThis.fetch = Object.assign(
+      async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        if (
+          (scenario === 'low' || scenario === 'routed') &&
+          f.sends.length > 0 &&
+          new URL(String(input)).pathname === '/api/oauth/usage'
+        ) {
+          reboundPolls++
+          return Response.json({
+            five_hour: {
+              utilization: 95,
+              resets_at: new Date(f.reset).toISOString(),
+            },
+            seven_day: { utilization: 0 },
+          })
+        }
+        const response = await transport(input, init)
+        if (response.status === 403 && f.sends.length === 1)
+          await f.rebindMain(rebound.account_id)
+        return response
+      },
+      { preconnect: originalFetch.preconnect },
+    )
+
+    const result = await f.run()
+
+    expect(f.routing.asks().map((ask) => ask.candidates?.accounts)).toEqual([
+      [routingMain],
+      [rebound],
+    ])
+    if (scenario === 'low' || scenario === 'routed')
+      expect(reboundPolls).toBeGreaterThan(0)
+    expect(f.sends).toEqual(
+      scenario === 'low'
+        ? [routingMain.credential_id]
+        : [routingMain.credential_id, rebound.credential_id],
+    )
+    if (scenario === 'low' || scenario === 'refused') {
+      expect(result.stopReason).toBe('error')
+      expect(result.errorMessage).toContain('HTTP 403')
+    } else {
+      expect(result.stopReason).toBe('stop')
+    }
+    if (scenario === 'routed')
+      expect(f.authorize.mock.calls.at(-1)?.[4]).toEqual(rebound)
+  })
+}
+
 test('Pi sticky-balanced routing removal does not retry the same failed main login', async () => {
   const f = await stickyContinueFixture({ alternative: false, replies: [403] })
   if (!f.routing) throw new Error('Missing fixture routing')

@@ -1849,6 +1849,83 @@ describe('OC1 shared routing relay', () => {
       expect(await response.text()).toBe('main refused')
       expect(f.sends).toEqual([oldBearer])
     })
+
+    for (const [name, scenario, status, body] of [
+      [
+        'honors advice for the rebound vault main login',
+        'routed',
+        200,
+        'served',
+      ],
+      [
+        'does not retry the rebound vault main login below the quota floor',
+        'low',
+        403,
+        'main refused',
+      ],
+      [
+        'does not send again when the rebound vault main login refuses',
+        'refused',
+        403,
+        'rebound refused',
+      ],
+    ] as const) {
+      test(name, async () => {
+        if (scenario === 'routed')
+          setRouting(() => ({
+            accountFor: async (request: {
+              candidates?: { accounts: unknown }
+            }) => {
+              f.offers.push(request.candidates?.accounts)
+              return f.offers.length === 1 ? main : rebound
+            },
+          }))
+
+        let reboundPolls = 0
+        const transport = globalThis.fetch
+        globalThis.fetch = Object.assign(
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const url = extractUrl(input)
+            const reboundRequest =
+              new Headers(init?.headers).get('authorization') === newBearer
+            if (
+              scenario !== 'refused' &&
+              reboundRequest &&
+              url.includes('/api/oauth/usage')
+            ) {
+              reboundPolls++
+              return Response.json({
+                five_hour: { utilization: 95 },
+                seven_day: { utilization: 0 },
+              })
+            }
+            const response = await transport(input, init)
+            if (
+              scenario === 'refused' &&
+              reboundRequest &&
+              url.includes('/v1/messages') &&
+              f.sends.length === 2
+            ) {
+              await response.body?.cancel()
+              return new Response('rebound refused', { status: 403 })
+            }
+            return response
+          },
+          { preconnect: transport.preconnect },
+        )
+
+        const response = await f.send(true)
+        const responseBody = await response.text()
+
+        expect(f.offers).toEqual([[main], [rebound]])
+        if (scenario !== 'refused') expect(reboundPolls).toBeGreaterThan(0)
+        expect(f.sends).toEqual(
+          scenario === 'low' ? [oldBearer] : [oldBearer, newBearer],
+        )
+        expect(response.status).toBe(status)
+        expect(responseBody).toBe(body)
+      })
+    }
   })
 
   for (const [mode, token] of [
