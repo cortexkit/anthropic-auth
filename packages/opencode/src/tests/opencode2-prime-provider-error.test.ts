@@ -1092,6 +1092,7 @@ test('disposing OC2 Prime aborts a stalled success body without resending', asyn
     expect(signal.aborted).toBe(false)
     const disposal = fixture.dispose()
     expect(signal.aborted).toBe(true)
+    releaseBody.resolve()
     expect(await outcome).toMatchObject({
       ok: false,
       dispatched: true,

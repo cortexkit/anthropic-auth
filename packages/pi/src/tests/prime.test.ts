@@ -313,6 +313,7 @@ test('stopping Pi Prime aborts a stalled success body without resending', async 
     expect(signal.aborted).toBe(false)
     prime.stop()
     expect(signal.aborted).toBe(true)
+    releaseBody.resolve()
     expect(await outcome).toMatchObject({
       ok: false,
       dispatched: true,

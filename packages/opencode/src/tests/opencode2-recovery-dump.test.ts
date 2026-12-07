@@ -10,6 +10,7 @@ import {
 } from '@cortexkit/common-auth/opencode2'
 import type { SessionHooks } from '@opencode/plugin/promise/session'
 import { settingsTestPaths } from '../../../core/src/tests/settings-record-paths-fixture.ts'
+import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import {
   createNativeAnthropicAdapter,
   type NativeAnthropicSource,
@@ -17,6 +18,7 @@ import {
 
 type Origin = 'direct' | 'upstream' | 'relay' | 'relay-malformed-receipt'
 
+const { gate, wrapBody } = createTestLifetimeSuite()
 const upstream = 'https://api.anthropic.com/v1/messages'
 const initialMessages = [{ role: 'user', content: 'first' }]
 
@@ -441,11 +443,11 @@ test.each([
   ['abort', 'direct'],
 ] as const)(
   'installed thread recovery resends before publishing the rejected dump and cancels it after %s (%s)',
-  async (end, origin) => {
+  wrapBody(async (end, origin) => {
     const fixture = await recoveryFixture(origin)
     const observed = watchRequestDumps()
     const entered = Promise.withResolvers<string>()
-    const release = Promise.withResolvers<void>()
+    const release = gate()
     const controller = new AbortController()
     let send: ReturnType<typeof fixture.send> | undefined
     const writeFile = fs.writeFile
@@ -459,7 +461,7 @@ test.each([
         JSON.parse(contents).status === 400
       ) {
         entered.resolve(path.slice(0, path.lastIndexOf('.meta.json.')))
-        await release.promise
+        await release.wait
       }
     })
     try {
@@ -482,7 +484,7 @@ test.each([
       ])
       if (end === 'abort') controller.abort()
       else fixture.dispose()
-      release.resolve()
+      release.open()
       await observed.drain()
       expect(observed.rejectedCreates()).toHaveLength(1)
       const requests = await writtenRequests(fixture.dir, anchorFiles)
@@ -493,7 +495,7 @@ test.each([
         ),
       ).toEqual([])
     } finally {
-      release.resolve()
+      release.open()
       controller.abort()
       if (send) await Promise.allSettled([send])
       try {
@@ -504,7 +506,7 @@ test.each([
         await fixture.close()
       }
     }
-  },
+  }),
 )
 
 test('installed thread recovery publishes the rejected create without synchronous file promotion', async () => {

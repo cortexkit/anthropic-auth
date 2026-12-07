@@ -4914,6 +4914,7 @@ test('Core request scope cancels the child and discards its deferred change on p
   try {
     expect(await Promise.race([entered.promise, settled])).toBeUndefined()
     parent.abort(reason)
+    release.resolve()
     await expect(result).rejects.toThrow('parent request ended')
     await expect(result).rejects.toBe(reason)
     expect(await ended.promise).toEqual({ status: 'rejected', reason })
@@ -5008,7 +5009,11 @@ test('installer signal interrupts the production source model resolver before re
   const { runtime, paths } = await local()
   const entered = Promise.withResolvers<AbortSignal | undefined>()
   const release = Promise.withResolvers<void>()
-  const resolution = release.promise.then(() => scope.modelID)
+  // A different error shows if the request waited for the resolver.
+  const resolution = release.promise.then(() => {
+    throw new Error('late model resolver error')
+  })
+  const resolverSettled = Promise.allSettled([resolution])
   const native = createNativeAnthropicSource({
     runtime,
     paths,
@@ -5031,12 +5036,13 @@ test('installer signal interrupts the production source model resolver before re
     if (!(signal instanceof AbortSignal))
       throw new Error('Missing model signal')
     abort.abort(reason)
+    release.resolve()
     await expect(result).rejects.toThrow('account selection hook closed')
     await expect(result).rejects.toBe(reason)
     expect(signal.aborted).toBe(true)
   } finally {
     release.resolve()
-    await Promise.all([settled, resolution])
+    await Promise.all([settled, resolverSettled])
     const reads = read.mock.calls.length
     read.mockRestore()
     expect(reads).toBe(0)
@@ -5052,7 +5058,10 @@ test.each(['hook abort', 'session deletion'] as const)(
     if (!serving) throw new Error('Missing authorization for 401')
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
-    const reporting = release.promise.then(() => undefined)
+    const reporting = release.promise.then(() => {
+      throw new Error('late vault report error')
+    })
+    const reportSettled = Promise.allSettled([reporting])
     const report = spyOn(runtime.vault, 'reportFailure').mockImplementation(
       () => {
         entered.resolve()
@@ -5076,6 +5085,7 @@ test.each(['hook abort', 'session deletion'] as const)(
       const reason = new Error('response hook closed')
       if (stop === 'hook abort') abort.abort(reason)
       else native.forgetSession?.(scope.sessionID)
+      release.resolve()
       if (stop === 'hook abort') {
         await expect(result).rejects.toThrow('response hook closed')
         await expect(result).rejects.toBe(reason)
@@ -5086,7 +5096,7 @@ test.each(['hook abort', 'session deletion'] as const)(
       }
     } finally {
       release.resolve()
-      await Promise.all([settled, reporting])
+      await Promise.all([settled, reportSettled])
       const preparations = prepare.mock.calls.length
       prepare.mockRestore()
       report.mockRestore()
