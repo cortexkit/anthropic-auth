@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { gunzipSync } from 'node:zlib'
 import type { CacheChain } from '../cache-chain.ts'
 import {
@@ -7,12 +7,14 @@ import {
   signRequestBody,
 } from '../cch.ts'
 import { FALLBACK_CREDIT_PLACEHOLDER } from '../fallback-credit.ts'
+import * as refusalBilling from '../refusal-fallback-billing.ts'
 import {
   dispatchRefusalFallback,
   type RefusalFallbackDispatchOptions,
   resendRefusalFallbackSource,
 } from '../refusal-fallback-dispatch.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from '../server-fallback-usage.ts'
+import { createSseFramer } from '../sse.ts'
 
 type ChargeBasis = NonNullable<
   RefusalFallbackDispatchOptions['billing']['chargeBasis']
@@ -101,6 +103,11 @@ const rejected = (message: string, status = 400) =>
   )
 const wrongModel = 'fallback_credit_token: is not valid for model'
 
+type WireEvent = { type: string; [key: string]: unknown }
+const wire = (event: WireEvent) => `event: ${event.type}\n${sse(event)}`
+const wireReply = (...events: WireEvent[]) =>
+  new Response(events.map(wire).join(''), { headers })
+
 async function setup(
   overrides: Partial<RefusalFallbackDispatchOptions['origin']> = {},
 ) {
@@ -166,6 +173,12 @@ function assertStandingRefusal(text: string) {
   expect(text).not.toContain(credit)
   expect(text).not.toContain('retry-only')
   expect(text).toContain(FALLBACK_CREDIT_PLACEHOLDER)
+}
+
+async function readBilledRetry(response: Response, twoReports: Promise<void>) {
+  const text = await response.text()
+  await twoReports
+  return text
 }
 
 test('credited retry changes only the permitted wire fields and bills both physical models', async () => {
@@ -683,6 +696,159 @@ test('a send-error target reports a failed row without fallback facts or credit 
   expect(failed).toMatchObject({ outcome: 'failed' })
   expect(failed).not.toHaveProperty('fallback')
   expect(JSON.stringify(rows)).not.toContain(credit)
+})
+
+test('retry billing: a complete target that becomes stale before commitment settles without answer facts', async () => {
+  const { options, replies, reports, twoReports } = await setup()
+  options.hostRequestId = 'host-request'
+  let fresh = true
+  options.isFresh = () => fresh
+  const decoder = new TextDecoder()
+  const framer = createSseFramer()
+  options.observePhysicalResponse = (response, attempt) => {
+    if (!attempt.refusalRetry || !response.body) return response
+    const observed = response.body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          for (const frame of framer.push(chunk)) {
+            if (decoder.decode(frame) === wire(stop)) fresh = false
+          }
+          controller.enqueue(chunk)
+        },
+      }),
+    )
+    return new Response(observed, response)
+  }
+  replies.push(() => wireReply(start(opus48), end(), stop))
+
+  let retryFactsReady = false
+  let retryFactsReadyAtReport = false
+  const createFacts = refusalBilling.createRefusalBillingFacts
+  const facts = spyOn(
+    refusalBilling,
+    'createRefusalBillingFacts',
+  ).mockImplementation((...args) => {
+    const result = createFacts(...args)
+    if (!result.refusalOnly) {
+      void result.promise.then(() => {
+        retryFactsReady = true
+      })
+    }
+    return result
+  })
+  const onBillingReport = options.onBillingReport
+  options.onBillingReport = (report, attempt) => {
+    if (attempt.refusalRetry) retryFactsReadyAtReport = retryFactsReady
+    onBillingReport?.(report, attempt)
+  }
+  let text: string
+  try {
+    text = await readBilledRetry(
+      dispatchRefusalFallback(wireReply(start(fable), refuse(), stop), options),
+      twoReports,
+    )
+  } finally {
+    facts.mockRestore()
+  }
+  assertStandingRefusal(text)
+  expect(fresh).toBe(false)
+  expect(retryFactsReadyAtReport).toBe(true)
+  const target = reports.find(([, attempt]) => attempt.refusalRetry)?.[0]
+  expect(target).toMatchObject({
+    model: opus48,
+    outcome: 'completed',
+    usage: { input: 12, output: 7 },
+  })
+  expect(target).not.toHaveProperty('fallback')
+})
+
+test('retry billing: an SSE provider error keeps a failed row without answer facts', async () => {
+  const { options, replies, reports, twoReports } = await setup()
+  options.hostRequestId = 'host-request'
+  replies.push(() =>
+    wireReply(start(opus48, { input_tokens: 21 }), {
+      type: 'error',
+      error: { type: 'overloaded_error', message: 'Overloaded' },
+    }),
+  )
+
+  const text = await readBilledRetry(
+    dispatchRefusalFallback(wireReply(start(fable), refuse(), stop), options),
+    twoReports,
+  )
+  assertStandingRefusal(text)
+  const target = reports.find(([, attempt]) => attempt.refusalRetry)?.[0]
+  expect(target).toMatchObject({
+    model: opus48,
+    outcome: 'failed',
+    usage: { input: 21 },
+  })
+  expect(target).not.toHaveProperty('fallback')
+})
+
+test('retry billing: a target cut after the terminal delta keeps its row without completing', async () => {
+  const { options, replies, reports, twoReports } = await setup()
+  options.hostRequestId = 'host-request'
+  let completions = 0
+  options.lifecycle = {
+    onRetryCompleted() {
+      completions++
+    },
+  }
+  replies.push(() =>
+    wireReply(
+      start(opus48, { input_tokens: 21 }),
+      block(0, { type: 'text', text: 'partial answer' }),
+      close(0),
+      end(),
+    ),
+  )
+
+  const text = await readBilledRetry(
+    dispatchRefusalFallback(wireReply(start(fable), refuse(), stop), options),
+    twoReports,
+  )
+  expect(text).toContain('partial answer')
+  expect(completions).toBe(0)
+  const target = reports.find(([, attempt]) => attempt.refusalRetry)?.[0]
+  expect(target).toMatchObject({
+    model: opus48,
+    outcome: 'cut',
+    usage: { input: 21, output: 7 },
+  })
+  expect(target).not.toHaveProperty('fallback')
+})
+
+test('retry billing: a complete terminal-only target without a credit reports an uncredited answer', async () => {
+  const { options, replies, reports, sends, twoReports } = await setup()
+  options.hostRequestId = 'host-request'
+  replies.push(() => wireReply(start(opus48), end(), stop))
+
+  const text = await readBilledRetry(
+    dispatchRefusalFallback(
+      wireReply(start(fable), refuse(null, false), stop),
+      options,
+    ),
+    twoReports,
+  )
+  expect(text).toContain('"stop_reason":"end_turn"')
+  expect(text).not.toContain('"stop_reason":"refusal"')
+  expect(JSON.parse(at(sends).bodyText)).not.toHaveProperty(
+    'fallback_credit_token',
+  )
+  const target = reports.find(([, attempt]) => attempt.refusalRetry)?.[0]
+  expect(target).toMatchObject({
+    model: opus48,
+    outcome: 'completed',
+    fallback: {
+      hostRequestId: 'host-request',
+      requestedModel: fable,
+      role: 'answer',
+      by: 'client',
+      cause: 'refused_here',
+      credited: false,
+    },
+  })
 })
 
 test('exhausted unchanged targets get one folded retry on the first unused model', async () => {

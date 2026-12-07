@@ -372,7 +372,10 @@ export async function withDeadlockGuard<T>(
  * it. Teardown waits for the whole body and registered work, disposes the
  * plugins it created, then removes the directories it migrated.
  */
-export function installOpencode1TestHooks(ctx: Opencode1TestContext) {
+export function installOpencode1TestHooks(
+  ctx: Opencode1TestContext,
+  { teardownTimeoutMs }: { teardownTimeoutMs?: number } = {},
+) {
   beforeEach(() => {
     installDefaultFetchMock()
     const lifetime = new TestLifetime()
@@ -418,7 +421,7 @@ export function installOpencode1TestHooks(ctx: Opencode1TestContext) {
     } finally {
       await cleanupTempConfigDirs(ctx)
     }
-  })
+  }, teardownTimeoutMs)
 
   afterAll(async () => {
     await cleanupTempConfigDirs(ctx)

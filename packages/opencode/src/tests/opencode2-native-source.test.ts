@@ -4434,7 +4434,7 @@ async function local(
     vault: { env },
   })
   owned.push(() => runtime.close())
-  return { paths, runtime, store, env }
+  return { paths, runtime, store, env, settingsService }
 }
 /**
  * Registers the login methods built by claudeLoginMethods through common-auth,
@@ -5100,9 +5100,19 @@ async function retryHost(
       listener.changed.resolve()
     }
   }
+  async function rewriteResponse(
+    request: Request,
+    response: Response,
+    input = scope,
+  ) {
+    const draft = { ...hostScope(input), request, response }
+    await run('http.response', draft)
+    return draft.response
+  }
   return {
     installation,
     modelHeaders,
+    rewriteResponse,
     async observe(
       messages: SessionHooks['context']['messages'],
       input = scope,
@@ -5174,14 +5184,13 @@ async function retryHost(
       headers?: Record<string, string>,
       body = '{}',
     ) {
-      const draft = {
-        ...hostScope(input),
+      const response = await rewriteResponse(
         request,
-        response: new Response(body, { status, headers }),
-      }
-      await run('http.response', draft)
-      responseBodies.set(draft.response, await draft.response.text())
-      return draft.response
+        new Response(body, { status, headers }),
+        input,
+      )
+      responseBodies.set(response, await response.text())
+      return response
     },
     body(response: Response) {
       const body = responseBodies.get(response)
@@ -5383,6 +5392,91 @@ test.each([
     const files = await readdir(dir)
     expect(files.some((name) => name.endsWith('.body.json'))).toBe(writesDump)
     expect(isDumpEnabled()).toBe(globalFlag)
+  },
+)
+
+test.each(['custody store', 'standalone file'] as const)(
+  'the response uses current dump policy after enabling it in the %s',
+  async (policy) => {
+    const f =
+      policy === 'standalone file'
+        ? await local(undefined, cleanups, true)
+        : await vault([7])
+    const dir = join(dirname(f.paths.config), 'dumps')
+    await mkdir(dir)
+    const previous = process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR
+    process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = dir
+    cleanups.push(() => {
+      resetDumpState()
+      if (previous === undefined)
+        delete process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR
+      else process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = previous
+    })
+    const setStoreSwitch = (enabled: boolean) =>
+      f.store.updateSettings((settings) => ({
+        ...settings,
+        dump: { enabled },
+      }))
+    await setStoreSwitch(false)
+    const host = await retryHost(source(f.runtime, f.paths))
+    const request = await host.send(scope, undefined, { stream: true })
+    expect(isDumpEnabled()).toBe(false)
+    expect(await readdir(dir)).toEqual([])
+    if ('settingsService' in f) {
+      const settings = f.settingsService
+      await settings?.update(
+        [{ setting: 'dump_enabled', value: true }],
+        'opencode',
+      )
+      expect(settings?.resolve('opencode').dump_enabled).toBe(true)
+    } else {
+      await setStoreSwitch(true)
+    }
+    const messageId = 'msg_response_dump'
+    const events = [
+      `event: message_start\ndata: ${JSON.stringify({
+        type: 'message_start',
+        message: { id: messageId, model: scope.modelID, content: [] },
+      })}\n\n`,
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ].join('')
+    const opened =
+      Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>()
+    const upstream = new ReadableStream<Uint8Array>({ start: opened.resolve })
+    const controller = await opened.promise
+    let response: Response
+    try {
+      response = await host.rewriteResponse(
+        request,
+        new Response(upstream, {
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      )
+      controller.enqueue(new TextEncoder().encode(events))
+      controller.close()
+    } catch (error) {
+      controller.error(error)
+      throw error
+    }
+    expect(await response.text()).toContain(messageId)
+    expect(response.status).toBe(200)
+    await host.installation.drain()
+    const files = await readdir(dir)
+    expect(files.some((name) => name.endsWith('.body.json'))).toBe(true)
+    const responseFiles = files.filter((name) =>
+      name.endsWith('.response.json'),
+    )
+    expect(responseFiles).toHaveLength(1)
+    const [artifact] = responseFiles
+    if (!artifact) throw new Error('Missing response dump')
+    const contents = await readFile(join(dir, artifact), 'utf8')
+    const metadata: unknown = JSON.parse(contents)
+    expect(metadata).toMatchObject({
+      status: 200,
+      message_id: messageId,
+    })
+    expect(isDumpEnabled()).toBe(true)
   },
 )
 
@@ -10623,6 +10717,61 @@ test('OpenCode 2 evicts a kept receipt when a 401 attempt ends with an aborted h
   expect(f.reports).toHaveLength(0)
 })
 
+test('OpenCode 2 evicts a kept receipt when the adapter ends an abandoned 401 with an aborted hook', async () => {
+  const clock = vaultOutageClock(Date.now())
+  const f = await vault(undefined, undefined, undefined, undefined, {
+    ...clock,
+    install() {},
+  })
+  const native = source(f.runtime, f.paths)
+  const managed = createNativeAnthropicAdapter({ source: native })
+  cleanups.push(() => managed.dispose())
+  const { adapter } = managed
+  const input = { ...scope, accountId: 'main' }
+  expect(await native.chooseAccount(input)).toBe('main')
+  const first = await f.runtime.vault.authorize('main')
+  f.client.getScoped = async () => {
+    throw Object.assign(new Error('outage'), { code: 'ECONNREFUSED' })
+  }
+  const headers = await adapter.accountHeaders(input)
+  expect(headers.attempt).toBeDefined()
+  if (!headers.attempt || typeof headers.attempt !== 'object')
+    throw new Error('No attempt provenance')
+  const attempt = {
+    ...input,
+    attemptId: 'abandoned-401',
+    transport: 'http' as const,
+    data: headers.attempt,
+  }
+  const request = await adapter.rewriteRequest!({
+    ...attempt,
+    attempt,
+    request: new Request('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: input.modelID,
+        max_tokens: 16,
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    }),
+  })
+  expect(request).toBeInstanceOf(Request)
+  if (!(request instanceof Request)) throw new Error('No admitted request')
+  expect(request.headers.get('authorization')).toBe(
+    `Bearer ${first.accessToken}`,
+  )
+
+  await adapter.onAttemptEnd?.(
+    attempt,
+    { status: 401, outputStarted: false, error: { reason: 'abandoned' } },
+    { signal: AbortSignal.abort() },
+  )
+  const next = clock.finish(f.runtime.vault.authorize('main'))
+  await expect(next).rejects.toThrow()
+  await expect(next).rejects.toMatchObject({ code: 'vault-unreachable' })
+  expect(f.reports).toHaveLength(0)
+})
+
 test('OpenCode 2 evicts the kept receipt rejected by an in-stream client fallback target', async () => {
   const clock = vaultOutageClock(Date.now())
   const f = await vault(undefined, undefined, undefined, undefined, {
@@ -10819,14 +10968,15 @@ test('OpenCode 2 reports a late kept v1 401 before refusing retry and preserves 
   expect(f.reports).toEqual([])
 
   const next = send('next')
-  const cold = await Promise.race([
-    coldBackoff.promise.then(() => true),
-    next.then(
-      () => false,
-      () => false,
-    ),
-  ])
-  if (cold) clock.run(250)
+  try {
+    const cold = await Promise.race([
+      coldBackoff.promise.then(() => true),
+      next.then(() => false),
+    ])
+    if (cold) clock.run(250)
+  } finally {
+    await Promise.allSettled([next])
+  }
   expect((await next).authorization).toBe('Bearer sk-ant-oat01-vault-2')
   expect(attemptedGets).toBe(4)
 })
@@ -11524,6 +11674,7 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
       const next = await atTime(release === 'reset' ? resetAt : now, () =>
         host.send(other),
       )
+      expect(next).toBeInstanceOf(Request)
       expect(next.headers.get('authorization')).toMatch(
         /^Bearer sk-ant-oat01-vault-/,
       )

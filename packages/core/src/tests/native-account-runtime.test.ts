@@ -35,6 +35,7 @@ import {
   nativeAccountPolicy,
 } from '../native-account-runtime.ts'
 import { nativeLocalCredentialValidationMatches } from '../native-credential-validation.ts'
+import { readNativeEnrollmentMode } from '../native-enrollment-authority.ts'
 import {
   createNativeLocalCredentialService,
   type NativeLocalCredentialServiceOptions,
@@ -47,6 +48,7 @@ import {
 } from '../native-quota-observations.ts'
 import * as runtimeWriter from '../native-runtime.ts'
 import {
+  isNativeRuntimeStagingName,
   type NativeRuntimeState,
   readNativeRuntime,
 } from '../native-runtime.ts'
@@ -190,17 +192,15 @@ test('quota metadata: a newer metadata write survives a retry', async () => {
   try {
     await held.staged
     // Bypass the in-process metadata queue to model a separate process writing the same file.
-    await beforeMetadataRelease(
-      runtimeWriter.updateNativeRuntimeMetadata(
-        f.paths.runtime,
-        f.paths.storageId,
-        (current) => {
-          const row = current.accounts[subject.binding.rowId]!
-          row.lastUsed = now + 1
-          row.quotaErrorGeneration = 4
-          return current
-        },
-      ),
+    await runtimeWriter.updateNativeRuntimeMetadata(
+      f.paths.runtime,
+      f.paths.storageId,
+      (current) => {
+        const row = current.accounts[subject.binding.rowId]!
+        row.lastUsed = now + 1
+        row.quotaErrorGeneration = 4
+        return current
+      },
     )
   } finally {
     held.release()
@@ -2164,6 +2164,58 @@ test('authorization recovers an interrupted replacement epoch without reusing ol
   expect((await f.runtime.read()).accounts[0]?.prime?.count).toBe(1)
 })
 
+const epochPolicyRefusal = {
+  status: 'refused',
+  reason: 'quota-ineligible',
+  persisted: false,
+} as const
+
+function authorizeForEpochRepair(
+  runtime: Awaited<ReturnType<typeof fixture>>['runtime'],
+) {
+  return runtime.authorizeLocal('main', {
+    policy: () => ({ status: 'blocked', reason: 'quota-ineligible' }),
+  })
+}
+
+async function replaceEpochFixture(
+  f: Awaited<ReturnType<typeof fixture>>,
+  suffix: string,
+) {
+  await f.store.replace(
+    'imported-main',
+    {
+      type: 'oauth',
+      access: ['sk-ant-oat01', 'fixture', suffix].join('-'),
+      refresh: `synthetic-refresh-${suffix}`,
+      expires: now + 4_000_000,
+    },
+    { identity: uuid },
+  )
+}
+
+test('interrupted replacement epoch repair skips generations and keeps lastUsed', async () => {
+  const f = await fixture()
+  const previous = await localSubject(f)
+  expect(await f.runtime.publishLocal(previous, { lastUsed: now })).toBe(true)
+  await replaceEpochFixture(f, 'first')
+  await replaceEpochFixture(f, 'second')
+
+  expect(await authorizeForEpochRepair(f.runtime)).toEqual(epochPolicyRefusal)
+  const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+  expect(saved).toMatchObject({
+    status: 'ready',
+    state: {
+      accounts: {
+        'imported-main': {
+          binding: { credentialEpoch: previous.binding.credentialEpoch + 2 },
+          lastUsed: now,
+        },
+      },
+    },
+  })
+})
+
 test('two authorizations that see the stale epoch publish only one repair', async () => {
   const firstRename = gate()
   const bothRepairs = gate()
@@ -2192,6 +2244,21 @@ test('two authorizations that see the stale epoch publish only one repair', asyn
     { identity: uuid },
   )
 
+  const open = filesystem.open
+  let temporaryWrites = 0
+  const stages = spyOn(filesystem, 'open').mockImplementation(
+    (path, flags, mode) => {
+      if (
+        flags === 'wx' &&
+        typeof path === 'string' &&
+        dirname(path) === dirname(f.paths.runtime) &&
+        isNativeRuntimeStagingName(f.paths.runtime, basename(path))
+      )
+        temporaryWrites++
+      return open(path, flags, mode)
+    },
+  )
+  deferCleanup(() => stages.mockRestore())
   const rename = filesystem.rename
   let renames = 0
   const writer = spyOn(filesystem, 'rename').mockImplementation(
@@ -2208,25 +2275,34 @@ test('two authorizations that see the stale epoch publish only one repair', asyn
   )
   deferCleanup(() => writer.mockRestore())
   // Block serving after the repair so validation writes cannot affect the count.
-  const authorize = () =>
-    f.runtime.authorizeLocal('main', {
-      policy: () => ({ status: 'blocked', reason: 'quota-ineligible' }),
-    })
   observeRepairs = true
-  const first = authorize()
-  trackDetached(first)
-  await Promise.race([firstRename.wait, first])
-  const second = authorize()
-  trackDetached(second)
-  const refused = {
-    status: 'refused',
-    reason: 'quota-ineligible',
-    persisted: false,
-  } as const
-  expect(await Promise.all([first, second])).toEqual([refused, refused])
-  expect(repairs).toBe(2)
-  expect(renames).toBe(1)
-  writer.mockRestore()
+  const first = authorizeForEpochRepair(f.runtime)
+  let second: typeof first | undefined
+  try {
+    expect(
+      await Promise.race([firstRename.wait.then(() => 'rename'), first]),
+    ).toBe('rename')
+    second = authorizeForEpochRepair(f.runtime)
+    expect(
+      await Promise.race([
+        bothRepairs.wait.then(() => 'repair'),
+        first,
+        second,
+      ]),
+    ).toBe('repair')
+    expect(await Promise.all([first, second])).toEqual([
+      epochPolicyRefusal,
+      epochPolicyRefusal,
+    ])
+    expect(repairs).toBe(2)
+    expect(renames).toBe(1)
+    expect(temporaryWrites).toBe(1)
+  } finally {
+    bothRepairs.open()
+    await Promise.allSettled([first, second])
+    writer.mockRestore()
+    stages.mockRestore()
+  }
 
   const next = await f.runtime.authorizeLocal('main')
   expect(next).toMatchObject({
@@ -2238,6 +2314,93 @@ test('two authorizations that see the stale epoch publish only one repair', asyn
   })
   expect(f.counts).toEqual({ lookups: 2, refresh: 0 })
 })
+
+for (const [loss, change] of [
+  ['identity', 'a missing identity'],
+  ['binding', 'a changed binding'],
+  ['custody', 'a change of custody'],
+] as const) {
+  test(`interrupted replacement epoch repair refuses ${change}`, async () => {
+    const f = await fixture()
+    const previous = await localSubject(f)
+    const binding = {
+      ...previous.binding,
+      credentialEpoch: previous.binding.credentialEpoch + 1,
+    }
+    await replaceEpochFixture(f, 'winner')
+
+    const readPool = () =>
+      Promise.all([readFile(f.paths.config), readFile(f.paths.state)])
+    type PoolFiles = Awaited<ReturnType<typeof readPool>>
+    const writePool = ([config, state]: PoolFiles) =>
+      Promise.all([
+        writeFile(f.paths.config, config),
+        writeFile(f.paths.state, state),
+      ])
+    let replacement: PoolFiles | undefined
+    if (loss === 'binding') {
+      const winner = await readPool()
+      await replaceEpochFixture(f, 'later')
+      replacement = await readPool()
+      await writePool(winner)
+    }
+
+    const read = f.runtime.read.bind(f.runtime)
+    const snapshots = spyOn(f.runtime, 'read').mockImplementation(read)
+    deferCleanup(() => snapshots.mockRestore())
+    const update = runtimeWriter.updateNativeRuntime
+    let injected = false
+    let custodyAtRepair: 'local' | 'claustrum' | undefined
+    const writer = spyOn(
+      runtimeWriter,
+      'updateNativeRuntime',
+    ).mockImplementation(async (path, storageId, change, hooks) => {
+      if (injected || path !== f.paths.runtime)
+        return update(path, storageId, change, hooks)
+      injected = true
+      // A competing repair can publish this epoch before the caller gets the lock.
+      const { identity: _identity, ...unresolved } = binding
+      await update(path, storageId, (current) => {
+        current.accounts[binding.rowId] = {
+          binding: loss === 'identity' ? unresolved : binding,
+        }
+        return current
+      })
+      return update(
+        path,
+        storageId,
+        async (current) => {
+          if (replacement) await writePool(replacement)
+          if (loss === 'custody') {
+            const enrollment = getHostClaustrumEnrollmentPaths(
+              'opencode',
+              f.env,
+            )
+            await writeFile(
+              enrollment.tokenPath,
+              JSON.stringify({ token: 'd'.repeat(64), token_generation: 1 }),
+              { mode: 0o600 },
+            )
+            custodyAtRepair = await readNativeEnrollmentMode('opencode', f.env)
+          }
+          return change(current)
+        },
+        hooks,
+      )
+    })
+    deferCleanup(() => writer.mockRestore())
+
+    const result = authorizeForEpochRepair(f.runtime)
+    await expect(result).rejects.toThrow()
+    expect(injected).toBe(true)
+    if (loss === 'custody') expect(custodyAtRepair).toBe('claustrum')
+    // A later snapshot can also refuse the request. Check that repair stops first.
+    expect(snapshots).toHaveBeenCalledTimes(1)
+    await expect(result).rejects.toMatchObject({
+      code: loss === 'custody' ? 'runtime-io' : 'publication-refused',
+    })
+  })
+}
 
 test('private relay access and mutation require current native authority', async () => {
   const f = await fixture()

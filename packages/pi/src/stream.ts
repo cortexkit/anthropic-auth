@@ -4443,20 +4443,14 @@ async function executeWithFallback(
     if (resolution && route) {
       let storedRoutingScope: OAuthQuotaSnapshot['scoped']
       let servedLogin: PiRoutingLogin | undefined
-      const sendRoute = (
-        selected: PiStickyRoute,
-        replacement?: RoutingChoice,
-      ) => {
+      const sendRoute = (selected: PiStickyRoute, choice?: RoutingChoice) => {
         servedLogin = undefined
         return sendAnthropicRequest({
           ...options,
           oauthAccountId: selected.id,
           expectedAccountIdentity:
-            replacement?.account_id ??
-            accountView(selected.id)?.accountIdentity,
-          routingChoice:
-            replacement ??
-            (selected.id === advisedAccountId ? advice : undefined),
+            choice?.account_id ?? accountView(selected.id)?.accountIdentity,
+          routingChoice: choice,
           onResponseLogin: (login) => {
             servedLogin = login
           },
@@ -4687,7 +4681,10 @@ async function executeWithFallback(
         return holdResponse(proactiveQuotaDecision.retryAfterSeconds)
 
       const { response, preflight } = await firstStreamingError(
-        await sendRoute(route),
+        await sendRoute(
+          route,
+          route.id === advisedAccountId ? advice : undefined,
+        ),
       )
       if (preflight instanceof Response && preflight.ok) {
         return hostRetryResponse(preflight)
@@ -4885,9 +4882,25 @@ async function executeWithFallback(
         }
         const failedRouteId = route.id
         routes = await buildStickyRoutes(options.model.id)
+        // A route may now hold a different login. Exclude the current routes
+        // that still hold the failed login, not the slot that held it before.
+        const failedLoginKey =
+          failed?.accountIdentity || failed?.credentialId
+            ? piRoutingLoginKey(failed)
+            : undefined
+        const excludedRouteIds = new Set(
+          routes.allRoutes.flatMap((candidate) => {
+            const login = accountView(candidate.id)
+            const excluded =
+              failedLoginKey !== undefined && login
+                ? piRoutingLoginKey(login) === failedLoginKey
+                : candidate.id === failedRouteId
+            return excluded ? [candidate.id] : []
+          }),
+        )
         if (
           routes.candidates.some(
-            (candidate) => candidate.accountId !== failedRouteId,
+            (candidate) => !excludedRouteIds.has(candidate.accountId),
           )
         ) {
           // A stalled cancellation must not hold back the migrated request.
@@ -4901,7 +4914,7 @@ async function executeWithFallback(
             accountIdentities: vaultAccountIdentities(),
             storage,
             inputBytes: initialInputBytes,
-            excludeAccountIds: new Set([failedRouteId]),
+            excludeAccountIds: excludedRouteIds,
             preferWarmRetryAccount: true,
           })
           const migrated = routes.allRoutes.find(

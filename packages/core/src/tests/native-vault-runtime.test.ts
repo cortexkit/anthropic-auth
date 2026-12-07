@@ -21,6 +21,7 @@ import {
 } from '../logger.ts'
 import { createNativeAccountRuntime } from '../native-account-runtime.ts'
 import { nativeVaultPrimaryPin } from '../native-account-view.ts'
+import * as nativeCustody from '../native-custody.ts'
 import {
   createNativeCustody,
   type NativeCustodyClient,
@@ -902,6 +903,35 @@ test('shared vault consumers isolate connection, enrollment and every store path
     )
     b.close()
   }
+})
+
+test('vault runtime cannot report a receipt issued only by its custody', async () => {
+  const owners: ReturnType<typeof createNativeCustody>[] = []
+  const createCustody = nativeCustody.createNativeCustody
+  const custody = spyOn(
+    nativeCustody,
+    'createNativeCustody',
+  ).mockImplementation((options: Parameters<typeof createCustody>[0]) => {
+    const owner = createCustody(options)
+    owners.push(owner)
+    return owner
+  })
+  const f = await fixture().finally(() => custody.mockRestore())
+  const owner = owners.at(-1)
+  expect(owner).toBeDefined()
+  if (!owner) throw new Error('Missing runtime custody')
+
+  const receipt = await owner.authorize({
+    credentialId: id,
+    accountIdentity: uuid,
+  })
+  const report = f.runtime.reportFailure(receipt, 401, 'direct')
+  await expect(report).rejects.toThrow()
+  await expect(report).rejects.toMatchObject({ code: 'no-receipt' })
+  expect(f.reports).toHaveLength(0)
+
+  await owner.reportFailure(receipt, 401, 'direct')
+  expect(f.reports).toHaveLength(1)
 })
 
 test('incomplete and unasserted vault lists retain prior accounts and cannot silently delete them', async () => {
@@ -2594,6 +2624,24 @@ test('kept receipt retry admission forgets before any later 401 reporting', asyn
   await expect(f.finish(f.runtime.authorize('main'))).rejects.toMatchObject({
     code: 'vault-unreachable',
   })
+})
+
+test('kept receipt retry admission retires the receipt with an aborted signal', async () => {
+  const f = await fixture(true)
+  await f.runtime.refresh()
+  await f.runtime.authorize('main')
+  f.failure(new ClaustrumUnreachableError())
+  const kept = await f.runtime.authorize('main')
+  expect(kept.fromKeptReceipt).toBe(true)
+  const gets = f.counts.gets
+
+  const retry = await f.runtime.prepareRetry(kept, AbortSignal.abort())
+  expect(retry).toEqual({ retry: false, reason: 'reauthorize-failed' })
+  expect(f.counts.gets).toBe(gets)
+  expect(f.reports).toHaveLength(0)
+  const next = f.finish(f.runtime.authorize('main'))
+  await expect(next).rejects.toThrow()
+  await expect(next).rejects.toMatchObject({ code: 'vault-unreachable' })
 })
 
 test('vault enrollment revocation closes custody and forgets its receipt', async () => {
