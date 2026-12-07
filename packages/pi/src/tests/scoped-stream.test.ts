@@ -2921,6 +2921,22 @@ for (const answer of ['no-answer', 'failed-without-hold'] as const) {
   })
 }
 
+test('Pi sticky-balanced routing Row A resumes a local hold without the initial choice after routing gives no answer', async () => {
+  const f = await stickyContinueFixture({ alternative: false })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingMain, 'no-answer')
+  expect(await f.run(true)).toMatchObject({ stopReason: 'stop' })
+  expect(f.routing.asks().map((ask) => ask.mode)).toEqual([
+    undefined,
+    'continue',
+  ])
+  expect(f.sends).toEqual([
+    routingMain.credential_id,
+    routingMain.credential_id,
+  ])
+  expect(f.authorize.mock.calls.at(-1)?.[4]).toBeUndefined()
+})
+
 test('Pi sticky-balanced routing Row A resumes an accepted hold with its replacement choice and no second ask', async () => {
   const f = await stickyContinueFixture({ rotate: true })
   if (!f.routing) throw new Error('Missing fixture routing')
@@ -3214,6 +3230,29 @@ test('Pi sticky-balanced routing Row A surfaces a capacity refusal on one contin
   expect(f.overrides()).toEqual([])
 })
 
+test('Pi sticky-balanced routing Row A cancels the superseded response before sending its replacement', async () => {
+  const f = await stickyContinueFixture()
+  const cancellationsAtReplacement: number[] = []
+  const transport = globalThis.fetch
+  globalThis.fetch = Object.assign(
+    (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (
+        new URL(String(input)).pathname.startsWith('/v1/messages') &&
+        f.sends.length === 1
+      )
+        cancellationsAtReplacement.push(f.cancelled())
+      return transport(input, init)
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  expect(await f.run()).toMatchObject({ stopReason: 'stop' })
+  expect(f.sends).toEqual([
+    routingMain.credential_id,
+    routingWork.credential_id,
+  ])
+  expect(cancellationsAtReplacement).toEqual([1])
+})
+
 test('Pi sticky-balanced routing ordinary ask still holds an offered login before any send', async () => {
   const f = await stickyContinueFixture()
   if (!f.routing) throw new Error('Missing fixture routing')
@@ -3275,6 +3314,68 @@ for (const { row, replies, fallbackOn } of [
     expect(f.sends.at(-1)).toBe(routingWork.credential_id)
   })
 }
+
+test('Pi sticky-balanced routing removal returns a re-placement refusal instead of sending a local replacement', async () => {
+  const f = await stickyContinueFixture({ replies: [403] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingMain, {
+    refused: { code: 'concurrency_full', resets_at_ms: f.reset },
+  })
+  expect(await f.run()).toMatchObject({
+    stopReason: 'error',
+    errorMessage: expect.stringContaining('concurrent-request limit'),
+  })
+  expect(f.routing.asks()[1]?.candidates?.accounts).toEqual([routingWork])
+  expect(f.sends).toEqual([routingMain.credential_id])
+  expect(f.waits).toEqual([])
+})
+
+test('Pi sticky-balanced routing removal does not send immediately on a held replacement', async () => {
+  const f = await stickyContinueFixture({
+    quotaFloor: true,
+    spare: true,
+    replies: [403],
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingMain, {
+    ...routingWork,
+    hold: { retry_after_ms: 1000 },
+  })
+  expect(await f.run()).toMatchObject({ stopReason: 'stop' })
+  const offered = f.routing.asks()[1]?.candidates?.accounts
+  expect(offered).toHaveLength(2)
+  expect(offered).toEqual(expect.arrayContaining([routingWork, routingSpare]))
+  expect(f.sends).toEqual([
+    routingMain.credential_id,
+    routingSpare.credential_id,
+  ])
+  expect(f.authorize.mock.calls.at(-1)?.[4]).toBeUndefined()
+  expect(f.waits).toEqual([])
+})
+
+test('Pi sticky-balanced routing removal still offers a replacement with a proved quota limit on the next host try', async () => {
+  const f = await stickyContinueFixture({
+    spare: true,
+    shortReset: false,
+    replies: [403, 'proved-limit'],
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingMain, routingWork, routingSpare)
+  expect(await f.run()).toMatchObject({
+    stopReason: 'error',
+    errorMessage: expect.stringContaining('HTTP 429'),
+  })
+  expect(f.routing.asks()).toHaveLength(2)
+  expect(await f.run()).toMatchObject({ stopReason: 'stop' })
+  const offered = f.routing.asks()[2]?.candidates?.accounts
+  expect(offered).toHaveLength(2)
+  expect(offered).toEqual(expect.arrayContaining([routingWork, routingSpare]))
+  expect(f.sends).toEqual([
+    routingMain.credential_id,
+    routingWork.credential_id,
+    routingSpare.credential_id,
+  ])
+})
 
 for (const status of [429, 401, 403]) {
   test(`Pi sticky-balanced routing removal returns a replacement's terminal ${status} to the host without another move`, async () => {

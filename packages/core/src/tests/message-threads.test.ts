@@ -833,8 +833,10 @@ test('a final CR-terminated message_stop completes the thread without changing b
   const control = await observe(lf)
   const terminated = await observe(cr)
   const unterminated = await observe(cr.slice(0, -1))
+  const trailingPartial = await observe(`${cr}\nevent: ping\rdata: {`)
   expect(JSON.parse(control.next.bodyText).thread.type).toBe('continue')
   expect(JSON.parse(unterminated.next.bodyText).thread.type).toBe('create')
+  expect(JSON.parse(trailingPartial.next.bodyText).thread.type).toBe('create')
   expect(JSON.parse(terminated.next.bodyText).thread.type).toBe('continue')
   expect(terminated.first.bodyText).toBe(control.first.bodyText)
   expect(terminated.next.bodyText).toBe(control.next.bodyText)
@@ -2461,6 +2463,77 @@ test('audit resend authorization: a declined create retry preserves the original
     })
   }
   expect(messageThreadCacheChain(request)).toEqual({
+    continued: false,
+    reason: 'first',
+  })
+})
+
+test('thread recovery chain keeps the initial request change after a stateless resend', async () => {
+  const tracker = new MessageThreadTracker()
+  const original = anchor(tracker, {
+    ...input(),
+    account: 'chain-rejected-changed-model',
+    betas: ['base', MESSAGE_THREADS_BETA],
+  })
+  const full = advance(original)
+  const run = async () => {
+    const request = await prepareMessageThreadRequest(tracker, {
+      ...full,
+      bodyText: JSON.stringify({ ...full.body, model: 'another-model' }),
+      headers: new Headers({ 'anthropic-beta': 'base' }),
+    })
+    const before = messageThreadCacheChain(request)
+    const sends: { stateless: boolean; chain: CacheChain }[] = []
+    const response = await request.recover(
+      Response.json(
+        {
+          type: 'error',
+          error: {
+            type: 'invalid_request_error',
+            details: { error_code: 'thread_unsupported_request' },
+          },
+        },
+        { status: 400 },
+      ),
+      async (text, chain) => {
+        sends.push({ stateless: JSON.parse(text).thread === undefined, chain })
+        return new Response('accepted')
+      },
+    )
+    return {
+      before,
+      after: messageThreadCacheChain(request),
+      status: response.status,
+      sends,
+    }
+  }
+
+  expect(await run()).toEqual({
+    before: { continued: false, reason: 'request_changed' },
+    after: { continued: false, reason: 'request_changed' },
+    status: 200,
+    sends: [
+      { stateless: true, chain: { continued: false, reason: 'rejected' } },
+    ],
+  })
+})
+
+test('thread recovery chain reports first for a threaded create without a session', async () => {
+  const { body, credential } = input()
+  const prepared = await prepareMessageThreadRequest(
+    new MessageThreadTracker(),
+    {
+      account: 'chain-sessionless-create',
+      credential,
+      bodyText: JSON.stringify(body),
+      headers: new Headers({ 'anthropic-beta': 'base' }),
+    },
+  )
+
+  expect(JSON.parse(prepared.bodyText).thread).toEqual({
+    type: 'create',
+  })
+  expect(messageThreadCacheChain(prepared)).toEqual({
     continued: false,
     reason: 'first',
   })

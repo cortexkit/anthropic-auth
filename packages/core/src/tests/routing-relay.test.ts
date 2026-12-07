@@ -760,6 +760,64 @@ test.each(capacityWaitCases)(
   },
 )
 
+test.each([
+  [
+    'the request budget ends without a capacity answer',
+    {
+      budgetMs: 1_500,
+      silenceBudgetMs: undefined,
+      capacityMs: undefined,
+      expected: { reason: undefined, sleeps: [1_000] },
+    },
+  ],
+  [
+    'the silence budget ends after a capacity answer',
+    {
+      budgetMs: 6_000,
+      silenceBudgetMs: 3_000,
+      capacityMs: 1_000,
+      expected: { reason: 'no_answer', sleeps: [1_000, 3_000] },
+    },
+  ],
+] as const)(
+  'routing silence reports only a real capacity reset when %s',
+  async (_name, { budgetMs, silenceBudgetMs, capacityMs, expected }) => {
+    const { clock, sleeps } = fakeClock()
+    const start = clock.now()
+    const relay = createRoutingRelay(undefined, clock)
+    const controller = new AbortController()
+    const ask = spyOn(routingAccessor, 'askRoutingUntilCapacity')
+    ask.mockImplementation(async (_input, { sleep, signal }) => {
+      if (sleep) {
+        if (capacityMs !== undefined)
+          await sleep(capacityMs, signal, { reason: 'capacity' })
+        await sleep(1_000, signal, { reason: 'no_answer' })
+        await sleep(1_000, signal, { reason: 'no_answer' })
+      }
+      return { refused: { code: 'account_selection_final' } }
+    })
+    try {
+      const result = relay.accountFor('session', 'model', [capacityAccount], {
+        capacityWait: { maxInRequestMs: budgetMs },
+        ...(silenceBudgetMs === undefined
+          ? {}
+          : { maxNoAnswerWaitMs: silenceBudgetMs }),
+        signal: controller.signal,
+      })
+      await expect(result).rejects.toThrow(RoutingRefusalError)
+      await expect(result).rejects.toMatchObject({
+        code: 'concurrency_full',
+        reason: expected.reason,
+        resetsAtMs: capacityMs === undefined ? undefined : start + capacityMs,
+      })
+      expect(sleeps).toEqual([...expected.sleeps])
+    } finally {
+      controller.abort()
+      ask.mockRestore()
+    }
+  },
+)
+
 test.each(['timeout', 'outage'])(
   'routing %s falls back to local choice without a capacity wait',
   async (failure) => {
@@ -1050,6 +1108,21 @@ test('continue after a limit offers the failed login and names its exhausted win
     },
   ])
   expect(asks[0]?.requestId).not.toBe(asks[1]?.requestId)
+})
+
+test('continue after a limit includes an explicit zero retry-after', async () => {
+  const { clock } = fakeClock()
+  const routing = installFakeRouting(clock)
+  const result = await createRoutingRelay(undefined, clock).continueAfterLimit(
+    'session',
+    'model',
+    [failedLogin, otherLogin],
+    { ...sevenDayExhausted, retryAfterS: 0 },
+    { capacityWait: { maxInRequestMs: 0 } },
+  )
+  expect(result).toEqual(otherWire)
+  expect(routing.asks()).toHaveLength(1)
+  expect(routing.asks()[0]?.exhausted).toMatchObject({ retry_after_s: 0 })
 })
 
 test('continue after a limit clears the earlier admission and report silence on entry', async () => {
@@ -1345,6 +1418,82 @@ test('proved limit windows include a polled five-hour limit that sends no exhaus
   )
   await flushReports()
   expect(exhaustedReports(routing.reports())).toEqual([])
+})
+
+test.each(['headers', 'poll'] as const)(
+  'proved limit windows use a stored scoped pool only with poll proof (%s)',
+  (source) => {
+    const now = 1_800_000_000_000
+    const reset = now + 3_600_000
+    const headers = new Headers({
+      'anthropic-ratelimit-unified-status': 'rejected',
+    })
+    const proof = provedLimitWindows(
+      headers,
+      {
+        source: 'poll',
+        fieldSources: { scoped: source },
+        scoped: [
+          {
+            id: 'claude-weekly-scoped-mythos',
+            title: 'Weekly Mythos limit',
+            modelName: 'Mythos',
+            usedPercent: 100,
+            remainingPercent: 0,
+            resetsAt: new Date(reset).toISOString(),
+            checkedAt: now,
+          },
+        ],
+      },
+      'claude-mythos-5',
+      now,
+    )
+    expect(proof).toStrictEqual({
+      windows:
+        source === 'poll'
+          ? [{ window: 'scoped', pool: 'mythos', resetsAtMs: reset }]
+          : [],
+    })
+  },
+)
+
+test('proved limit windows convert an HTTP-date retry-after to whole seconds', () => {
+  const reset = resetSecs * 1000
+  const headers = new Headers({
+    'anthropic-ratelimit-unified-5h-status': 'rejected',
+    'anthropic-ratelimit-unified-5h-reset': String(resetSecs),
+    'retry-after': new Date(reset).toUTCString(),
+  })
+  expect(
+    provedLimitWindows(headers, undefined, 'claude-sonnet-4-5', reset - 10_550),
+  ).toStrictEqual({
+    windows: [{ window: 'five_hour', resetsAtMs: reset }],
+    retryAfterS: 10,
+  })
+})
+
+test('proved limit windows do not treat a low positive poll reading as exhaustion', () => {
+  const now = 1_800_000_000_000
+  const headers = new Headers({
+    'anthropic-ratelimit-unified-status': 'rejected',
+  })
+  expect(
+    provedLimitWindows(
+      headers,
+      {
+        source: 'poll',
+        checkedAt: now,
+        five_hour: {
+          usedPercent: 99.5,
+          remainingPercent: 0.5,
+          resetsAt: new Date(now + 3_600_000).toISOString(),
+          checkedAt: now,
+        },
+      },
+      'claude-sonnet-4-5',
+      now,
+    ),
+  ).toStrictEqual({ windows: [] })
 })
 
 test('Core exports the continue window helpers', () => {

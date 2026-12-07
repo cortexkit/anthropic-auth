@@ -9,13 +9,16 @@ import {
   type OpenCode2HookContext,
 } from '@cortexkit/common-auth/opencode2'
 import type { SessionHooks } from '@opencode/plugin/promise/session'
+import { settingsTestPaths } from '../../../core/src/tests/settings-record-paths-fixture.ts'
+import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import {
   createNativeAnthropicAdapter,
   type NativeAnthropicSource,
 } from '../v2/adapter'
 
-type Origin = 'direct' | 'upstream' | 'relay'
+type Origin = 'direct' | 'upstream' | 'relay' | 'relay-malformed-receipt'
 
+const { gate, wrapBody } = createTestLifetimeSuite()
 const upstream = 'https://api.anthropic.com/v1/messages'
 const initialMessages = [{ role: 'user', content: 'first' }]
 
@@ -42,7 +45,11 @@ function reply(id: string) {
   )
 }
 
-function rejection(status: number, code: string, receipt = true) {
+function rejection(
+  status: number,
+  code: string,
+  requestId: string | null = `req_dump_${status}`,
+) {
   return new Response(
     JSON.stringify({
       type: 'error',
@@ -55,7 +62,7 @@ function rejection(status: number, code: string, receipt = true) {
       status,
       headers: {
         'content-type': 'application/json',
-        ...(receipt ? { 'request-id': `req_dump_${status}` } : {}),
+        ...(requestId === null ? {} : { 'request-id': requestId }),
       },
     },
   )
@@ -65,7 +72,7 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-async function recoveryFixture(origin: Origin) {
+async function recoveryFixture(origin: Origin, isDumpEnabled = () => true) {
   const previousDir = process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR
   const dir = await fs.mkdtemp(join(tmpdir(), 'oc2-recovery-dump-'))
   process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = dir
@@ -93,7 +100,7 @@ async function recoveryFixture(origin: Origin) {
           }),
     }),
     requestOptions: () => ({}),
-    isDumpEnabled: () => true,
+    isDumpEnabled,
   }
   const bodies: Record<string, unknown>[] = []
   const wireBody = async (request: {
@@ -130,7 +137,11 @@ async function recoveryFixture(origin: Origin) {
           return rejection(
             400,
             'thread_unsupported_request',
-            origin !== 'relay',
+            origin === 'relay'
+              ? null
+              : origin === 'relay-malformed-receipt'
+                ? 'relay-local-400'
+                : undefined,
           )
         return reply('msg_dump_stateless')
       },
@@ -273,8 +284,13 @@ function watchRequestDumps() {
   return {
     rejectedCreates: () => writes.filter(({ status }) => status === 400),
     async drain() {
-      await Promise.all(writes.map(({ result }) => result))
-      await Promise.all(responseWrites)
+      const requests = await Promise.allSettled(
+        writes.map(({ result }) => result),
+      )
+      const responses = await Promise.allSettled(responseWrites)
+      for (const result of [...requests, ...responses]) {
+        if (result.status === 'rejected') throw result.reason
+      }
     },
     restore() {
       directSpy.mockRestore()
@@ -284,9 +300,70 @@ function watchRequestDumps() {
   }
 }
 
-test.each(['direct', 'upstream', 'relay'] as const)(
+test('installed thread recovery writes no new artifacts after dumping is turned off', async () => {
+  const root = await fs.mkdtemp(join(tmpdir(), 'oc2-recovery-settings-'))
+  try {
+    const file = join(root, 'settings.jsonc')
+    const { records } = await settingsTestPaths(file, { env: { HOME: root } })
+    await fs.writeFile(file, JSON.stringify({ dump_enabled: true }), {
+      mode: 0o600,
+    })
+    const settings = await core.openSettingsService({
+      file,
+      records,
+      host: 'opencode',
+      adopted: () => true,
+    })
+    if (!settings) throw new Error('Expected a settings service')
+    try {
+      const isDumpEnabled = () => settings.resolve('opencode').dump_enabled
+      expect(isDumpEnabled()).toBe(true)
+      const fixture = await recoveryFixture('direct', isDumpEnabled)
+      const observed = watchRequestDumps()
+      try {
+        expect((await fixture.send(false)).status).toBe(200)
+        await observed.drain()
+        expect(await writtenRequests(fixture.dir)).toContainEqual(
+          expect.objectContaining({ status: 200 }),
+        )
+        const anchorFiles = (await fs.readdir(fixture.dir)).sort()
+
+        await fs.writeFile(file, JSON.stringify({ dump_enabled: false }))
+        await settings.refresh()
+        expect(isDumpEnabled()).toBe(false)
+
+        const result = await fixture.send(true)
+        expect(result).toMatchObject({
+          status: 200,
+          text: expect.stringContaining('msg_dump_stateless'),
+        })
+        expect(fixture.bodies.map(({ thread }) => thread)).toEqual([
+          { type: 'continue', previous_message_id: 'msg_dump_anchor' },
+          { type: 'create' },
+          undefined,
+        ])
+        await observed.drain()
+        expect((await fs.readdir(fixture.dir)).sort()).toEqual(anchorFiles)
+      } finally {
+        try {
+          await observed.drain()
+        } finally {
+          observed.restore()
+          await fixture.close()
+        }
+      }
+    } finally {
+      await settings.dispose()
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test.each(['direct', 'upstream', 'relay', 'relay-malformed-receipt'] as const)(
   'installed thread recovery dumps the rejected create only for an upstream rejection (%s)',
   async (origin) => {
+    const upstreamRejection = origin === 'direct' || origin === 'upstream'
     const fixture = await recoveryFixture(origin)
     const observed = watchRequestDumps()
     try {
@@ -304,15 +381,26 @@ test.each(['direct', 'upstream', 'relay'] as const)(
       await observed.drain()
       expect(await writtenRequests(fixture.dir, anchorFiles)).toEqual([
         { status: 200, body: fixture.bodies[2] },
-        ...(origin === 'relay'
-          ? []
-          : [{ status: 400, body: fixture.bodies[1] }]),
+        ...(upstreamRejection
+          ? [{ status: 400, body: fixture.bodies[1] }]
+          : []),
         { status: 404, body: fixture.bodies[0] },
       ])
-      if (origin !== 'relay') {
+      if (upstreamRejection) {
         const [rejected] = observed.rejectedCreates()
         const handle = await rejected?.result
         if (!handle) throw new Error('Expected the rejected create dump')
+        const metadataPath = handle.responsePath.replace(
+          /\.response\.json$/,
+          '.meta.json',
+        )
+        const metadata: unknown = JSON.parse(
+          await fs.readFile(metadataPath, 'utf8'),
+        )
+        expect(metadata).toMatchObject({
+          diffBaseline: false,
+          diff: null,
+        })
         const sidecar = await fs.readFile(handle.responsePath, 'utf8')
         expect(JSON.parse(sidecar)).toEqual({
           status: 400,
@@ -339,21 +427,29 @@ test.each(['direct', 'upstream', 'relay'] as const)(
         expect.arrayContaining([...anchorFiles]),
       )
     } finally {
-      await observed.drain()
-      observed.restore()
-      await fixture.close()
+      try {
+        await observed.drain()
+      } finally {
+        observed.restore()
+        await fixture.close()
+      }
     }
   },
 )
 
-test.each(['abort', 'dispose'] as const)(
-  'installed thread recovery does not publish the pending rejected create dump after %s',
-  async (end) => {
-    const fixture = await recoveryFixture('upstream')
+test.each([
+  ['abort', 'upstream'],
+  ['dispose', 'upstream'],
+  ['abort', 'direct'],
+] as const)(
+  'installed thread recovery resends before publishing the rejected dump and cancels it after %s (%s)',
+  wrapBody(async (end, origin) => {
+    const fixture = await recoveryFixture(origin)
     const observed = watchRequestDumps()
     const entered = Promise.withResolvers<string>()
-    const release = Promise.withResolvers<void>()
+    const release = gate()
     const controller = new AbortController()
+    let send: ReturnType<typeof fixture.send> | undefined
     const writeFile = fs.writeFile
     const spy = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
       await writeFile(...args)
@@ -365,15 +461,19 @@ test.each(['abort', 'dispose'] as const)(
         JSON.parse(contents).status === 400
       ) {
         entered.resolve(path.slice(0, path.lastIndexOf('.meta.json.')))
-        await release.promise
+        await release.wait
       }
     })
     try {
       expect((await fixture.send(false)).status).toBe(200)
       await observed.drain()
       const anchorFiles = new Set(await fs.readdir(fixture.dir))
-      const result = await fixture.send(true, controller.signal)
-      expect(result.status).toBe(200)
+      send = fixture.send(true, controller.signal)
+      const result = await send
+      expect(result).toMatchObject({
+        status: 200,
+        text: expect.stringContaining('msg_dump_stateless'),
+      })
       const [writing] = observed.rejectedCreates()
       if (!writing) throw new Error('Expected a rejected create dump')
       const prefix = await Promise.race([
@@ -384,7 +484,7 @@ test.each(['abort', 'dispose'] as const)(
       ])
       if (end === 'abort') controller.abort()
       else fixture.dispose()
-      release.resolve()
+      release.open()
       await observed.drain()
       expect(observed.rejectedCreates()).toHaveLength(1)
       const requests = await writtenRequests(fixture.dir, anchorFiles)
@@ -395,13 +495,18 @@ test.each(['abort', 'dispose'] as const)(
         ),
       ).toEqual([])
     } finally {
-      release.resolve()
-      await observed.drain()
-      spy.mockRestore()
-      observed.restore()
-      await fixture.close()
+      release.open()
+      controller.abort()
+      if (send) await Promise.allSettled([send])
+      try {
+        await observed.drain()
+      } finally {
+        spy.mockRestore()
+        observed.restore()
+        await fixture.close()
+      }
     }
-  },
+  }),
 )
 
 test('installed thread recovery publishes the rejected create without synchronous file promotion', async () => {

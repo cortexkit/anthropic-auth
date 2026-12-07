@@ -550,6 +550,7 @@ async function primeFixture(
     outcomes,
     refreshes,
     held,
+    dispose: () => prime.dispose(),
     send: async () =>
       prime.manager.options.sendPrime(
         'main',
@@ -1030,10 +1031,10 @@ test('OC2 Prime records one successful send usage and keeps no credential afterw
   expectNoCredential(fixture.seen)
 })
 
-test('OC2 Prime aborts a stalled success body at the physical send deadline without resending', async () => {
-  const deadline = new AbortController()
+test('disposing OC2 Prime aborts a stalled success body without resending', async () => {
   const reachedBody = Promise.withResolvers<AbortSignal>()
-  let closeBody: (() => void) | undefined
+  const releaseBody = Promise.withResolvers<void>()
+  let pull: Promise<void> | undefined
   let sends = 0
   const provider = {
     fetch: Object.assign(
@@ -1041,22 +1042,34 @@ test('OC2 Prime aborts a stalled success body at the physical send deadline with
         if (!(input instanceof Request)) throw new Error('Expected a request')
         sends++
         const { signal } = input
+        let cancelled = false
         return new Response(
-          new ReadableStream<Uint8Array>({
-            start(controller) {
-              controller.enqueue(encoder.encode('{"usage":'))
-              const abort = () => controller.error(signal.reason)
-              signal.addEventListener('abort', abort, { once: true })
-              closeBody = () => {
-                signal.removeEventListener('abort', abort)
-                if (!signal.aborted) controller.close()
-              }
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode('{"usage":{"input_tokens":1}}'),
+                )
+              },
+              pull(controller) {
+                reachedBody.resolve(signal)
+                pull = releaseBody.promise.then(() => {
+                  if (!cancelled) controller.close()
+                })
+                return pull
+              },
+              cancel() {
+                cancelled = true
+              },
             },
-            pull() {
-              reachedBody.resolve(signal)
+            { highWaterMark: 0 },
+          ),
+          {
+            headers: {
+              'content-type': 'application/json',
+              'request-id': 'req_prime_stalled',
             },
-          }),
-          { headers: { 'request-id': 'req_prime_stalled' } },
+          },
         )
       },
       {
@@ -1065,25 +1078,33 @@ test('OC2 Prime aborts a stalled success body at the physical send deadline with
         },
       },
     ),
-    drain: async () => {},
+    drain: async () => {
+      await pull
+    },
   }
   const fixture = await primeFixture(provider, true)
-  const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
+  fixture.own(() => releaseBody.resolve())
   const outcome = fixture.send()
+  const settled = Promise.allSettled([outcome])
   try {
-    const signal = await reachedBody.promise
-    expect(timeout).toHaveBeenCalledWith(30_000)
+    const signal = await Promise.race([reachedBody.promise, settled])
+    if (!(signal instanceof AbortSignal)) throw new Error('Body was not read')
     expect(signal.aborted).toBe(false)
-    deadline.abort(new DOMException('Deadline', 'TimeoutError'))
+    const disposal = fixture.dispose()
     expect(signal.aborted).toBe(true)
-    expect(await outcome).toMatchObject({ ok: false, dispatched: true })
+    releaseBody.resolve()
+    expect(await outcome).toMatchObject({
+      ok: false,
+      dispatched: true,
+    })
     expect(sends).toBe(1)
     expect(fixture.outcomes).toEqual([{ status: 200, reason: 'failed' }])
-    expect(fixture.held()).toBe(0)
+    await disposal
   } finally {
-    timeout.mockRestore()
-    closeBody?.()
-    await outcome
+    releaseBody.resolve()
+    await fixture.dispose()
+    await settled
+    await provider.drain()
   }
 })
 

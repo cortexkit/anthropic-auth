@@ -255,6 +255,69 @@ describe('OpenCode 2 published installation contract', () => {
     }
   })
 
+  test('a host that refuses the interrupted event type can finish that listener before disposal returns', async () => {
+    const stopped = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const finished = Promise.withResolvers<void>()
+    let iteratorStarted = false
+    let iteratorFinished = false
+    const install = (held: boolean) =>
+      installNativeAnthropic(
+        {
+          session: new Hooks(),
+          event: {
+            subscribe: async function* (options) {
+              const signal = options?.signal
+              if (
+                !signal ||
+                !options?.types?.some(
+                  (type) => type === 'session.execution.interrupted',
+                )
+              )
+                return
+              if (held) iteratorStarted = true
+              try {
+                if (!signal.aborted) {
+                  await new Promise<void>((resolve) => {
+                    signal.addEventListener('abort', () => resolve(), {
+                      once: true,
+                    })
+                  })
+                }
+                if (held) {
+                  stopped.resolve()
+                  await release.promise
+                }
+                throw new Error('unknown event type')
+              } finally {
+                if (held) {
+                  iteratorFinished = true
+                  finished.resolve()
+                }
+              }
+            },
+          },
+        },
+        { source: source() },
+        { credential: preparedAnthropicCredential },
+      )
+    const control = await install(false)
+    const native = await install(true)
+    const disposed = native.dispose().then(() => iteratorFinished)
+    const settled = Promise.allSettled([disposed])
+    try {
+      expect(await Promise.race([stopped.promise, settled])).toBeUndefined()
+      expect(
+        await Promise.race([control.dispose().then(() => 'control'), settled]),
+      ).toBe('control')
+    } finally {
+      release.resolve()
+      await Promise.all([control.dispose(), settled])
+      if (iteratorStarted) await finished.promise
+    }
+    expect(await disposed).toBe(true)
+  })
+
   test('an API-key transport failure cannot leave an installer busy lease behind', async () => {
     const hooks = new Hooks()
     let now = Date.now()
