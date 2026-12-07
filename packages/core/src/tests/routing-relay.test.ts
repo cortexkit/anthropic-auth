@@ -463,7 +463,6 @@ test.each(['abort', 'deadline', 'unbounded abort'] as const)(
     const entered = Promise.withResolvers<void>()
     const offer = { candidates: [capacityAccount] }
     const releaseOffer = Promise.withResolvers<typeof offer>()
-    const lateOffer = new Error('Late selection offer failed')
     const releaseDeadline = Promise.withResolvers<void>()
     const deadlineArmed = Promise.withResolvers<number>()
     const deadlineSleeps: Promise<void>[] = []
@@ -518,9 +517,9 @@ test.each(['abort', 'deadline', 'unbounded abort'] as const)(
       expect(await Promise.race([deadlineArmed.promise, early])).toBe(239_000)
       releaseDeadline.resolve()
       await Promise.all(deadlineSleeps)
-      releaseOffer.reject(lateOffer)
     } else controller.abort()
 
+    // The route must settle even if the offer stays blocked until teardown.
     await early
     if (tearingDown) return
     await expect(result).rejects.toThrow()
@@ -565,29 +564,35 @@ test('a selection offer refresh uses the earlier no-answer deadline', async () =
       maxNoAnswerWaitMs: 10_000,
       waitsForSelection: true,
       signal: controller.signal,
-      refreshSelectionOffer: async () =>
-        ++reads === 1 ? offer : pending.promise,
+      refreshSelectionOffer: () =>
+        ++reads === 1 ? Promise.resolve(offer) : pending.promise,
     }),
   )
-  try {
-    expect(
-      await Promise.race([armed.promise, result.then(() => 'settled')]),
-    ).toBe(9_000)
-    deadline.resolve()
-    await Promise.all(deadlineSleeps)
-    pending.reject(new Error('Late selection offer failed'))
-    await expect(result).rejects.toThrow()
-    await expect(result).rejects.toMatchObject({
-      reason: 'no_answer',
-    })
-    expect(asks).toBe(2)
-  } finally {
+  const early = result.then(
+    () => 'settled',
+    () => 'settled',
+  )
+  let tearingDown = false
+  drainStalledRefresh = async () => {
+    tearingDown = true
     controller.abort()
     pending.resolve(offer)
     deadline.resolve()
     await Promise.allSettled([result, pending.promise])
     await Promise.all(deadlineSleeps)
   }
+
+  expect(await Promise.race([armed.promise, early])).toBe(9_000)
+  deadline.resolve()
+  await Promise.all(deadlineSleeps)
+  // Only release the offer in teardown, so it cannot make the route settle.
+  await early
+  if (tearingDown) return
+  await expect(result).rejects.toThrow()
+  await expect(result).rejects.toMatchObject({
+    reason: 'no_answer',
+  })
+  expect(asks).toBe(2)
 })
 
 test('a completed selection offer refresh cancels its deadline timer', async () => {

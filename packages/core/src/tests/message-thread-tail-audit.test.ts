@@ -748,6 +748,7 @@ test.each([
     const root = await mkdtemp(join(tmpdir(), 'thread-tail-retry-publication-'))
     const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
     const path = join(store.directory, boundaryName)
+    const leasePath = join(store.directory, 'tails')
     const peerPath = `${path}.peer`
     const peerRecord = JSON.stringify({
       v: 1,
@@ -761,8 +762,9 @@ test.each([
     })
     const staged = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
+    const completed = Promise.withResolvers<void>()
     const acquire = lockFs.acquireRefreshFileLock
-    const write = filesystem.writeFile
+    const inspect = filesystem.lstat
     const peerPublishes = condition === 'peer publishes during staging'
     let attempts = 0
     try {
@@ -773,44 +775,58 @@ test.each([
       if (peerPublishes) await writeFile(peerPath, peerRecord, { mode: 0o600 })
       const lock = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
         async (options) => {
-          if (
-            options.path === join(store.directory, 'tails') &&
-            ++attempts === 1
-          )
-            return null
-          return acquire(options)
+          if (options.path !== leasePath) return acquire(options)
+          if (++attempts === 1) return null
+          const lease = await acquire(options)
+          return lease && observeLeaseRelease(lease, completed.resolve)
         },
       )
-      const stage = spyOn(filesystem, 'writeFile').mockImplementation(
-        async (target, data, options) => {
-          await write(target, data, options)
-          if (
-            peerPublishes &&
-            typeof target === 'string' &&
-            target.startsWith(`${path}.`)
-          ) {
-            staged.resolve()
-            await release.promise
-          }
-        },
+      const pauseAfterStaging = async (...args: Parameters<typeof inspect>) => {
+        const stat = await inspect(...args)
+        const [target] = args
+        // The store creates its staging file one of two ways: on Windows
+        // through the owner-only file helper, elsewhere with an exclusive
+        // writeFile. Both stat the staged file before the retry checks
+        // whether a peer replaced its destination, so pausing here covers both.
+        if (
+          peerPublishes &&
+          typeof target === 'string' &&
+          isTailStage(path, target)
+        ) {
+          staged.resolve()
+          await release.promise
+        }
+        return stat
+      }
+      const stage = spyOn(filesystem, 'lstat').mockImplementation(
+        pauseAfterStaging as typeof inspect,
       )
       const now = spyOn(Date, 'now').mockReturnValueOnce(
         peerPublishes ? stamp + 1 : stamp,
       )
       try {
-        store.changed('session', replacementTail, false)
-        if (peerPublishes) {
-          await staged.promise
-          await filesystem.rename(peerPath, path)
+        try {
+          store.changed('session', replacementTail, false)
+          if (peerPublishes) {
+            expect(
+              await Promise.race([
+                staged.promise.then(() => 'staged'),
+                completed.promise.then(() => 'finished'),
+              ]),
+            ).toBe('staged')
+            await filesystem.rename(peerPath, path)
+          }
+        } finally {
           release.resolve()
+          // Drain can retire an active retry. Lease release follows its
+          // publication check and staging cleanup.
+          await completed.promise
         }
-        await store.drain()
         expect(attempts).toBe(2)
         expect(await readFile(path, 'utf8')).toBe(
           peerPublishes ? peerRecord : initialRecord,
         )
       } finally {
-        release.resolve()
         store.close()
         try {
           await store.drain()

@@ -1088,7 +1088,7 @@ test('a menu opened while startup is still fetching bounds both profile waits', 
     ).toBe('read')
     accountsExpired = true
     deadlines[0]?.()
-    release.open()
+    // Quota must finish without waiting for the same startup fetch as Accounts.
     expect(
       await Promise.race([quotaTimer.wait.then(() => 'armed'), rendered]),
     ).toBe('armed')
@@ -1100,6 +1100,7 @@ test('a menu opened while startup is still fetching bounds both profile waits', 
     expect(text).toContain('Max 20x')
     expect(text).not.toContain('Max 5x')
     expect(firstReadSawLateProfile).toBe(false)
+    expect(lateProfileSettled).toBe(false)
     expect(startupSignal?.aborted).toBe(false)
     expect(s.network.profileAccounts).toEqual([fallbackIdentity])
   } finally {

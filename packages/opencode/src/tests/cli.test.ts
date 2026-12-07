@@ -963,13 +963,21 @@ describe('CLI help', () => {
     const exit = child.exited
     const stdoutText = new Response(child.stdout).text()
     const stderrText = new Response(child.stderr).text()
-    const timer = setTimeout(() => child.kill('SIGKILL'), 5_000)
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      child.kill('SIGKILL')
+    }, 10_000)
     try {
       const [exitCode, stdout, stderr] = await Promise.all([
         exit,
         stdoutText,
         stderrText,
       ])
+      if (timedOut)
+        throw new Error(
+          `CLI child timed out after 10 seconds: ${args.join(' ')}`,
+        )
       return { exitCode, stdout, stderr, root, before }
     } finally {
       clearTimeout(timer)

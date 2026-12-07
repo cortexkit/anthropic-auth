@@ -424,6 +424,7 @@ const scenarios = {
 
   async closeTailBeforeRotation() {
     await fs.writeFile(logPath, damagedLog)
+    const oldestArchive = `${logPath}.3`
     const closing = Promise.withResolvers<void>()
     const releaseClose = Promise.withResolvers<void>()
     const open = fs.open
@@ -445,7 +446,8 @@ const scenarios = {
       return file
     }
     fs.unlink = async (...args) => {
-      closedWhenRotationStarted = closed
+      // A later unlink must not hide that rotation started before close.
+      if (args[0] === oldestArchive) closedWhenRotationStarted ??= closed
       await unlink(...args)
     }
 
