@@ -353,7 +353,7 @@ async function startStartupProfileDisplay(s: Started) {
 }
 
 function captureMenuDeadlines(onDeadline: (fire: () => void) => void) {
-  const pending = new Map<ReturnType<typeof setTimeout>, () => void>()
+  const pending = new Map<object, () => void>()
   let releasing = false
   const timers = {
     setTimeout: Object.assign(
@@ -376,10 +376,10 @@ function captureMenuDeadlines(onDeadline: (fire: () => void) => void) {
       },
       { __promisify__: setTimeout.__promisify__ },
     ),
-    clearTimeout: ((handle) => {
+    clearTimeout: ((handle?: object | number | string) => {
       if (handle !== undefined && typeof handle === 'object')
         pending.delete(handle)
-      clearTimeout(handle)
+      clearTimeout(handle as Parameters<typeof clearTimeout>[0])
     }) satisfies typeof clearTimeout,
   }
   return {
