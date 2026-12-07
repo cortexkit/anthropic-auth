@@ -379,7 +379,15 @@ test('a selection refresh must leave enough time for a new ask', async () => {
   })
   const relay = createRoutingRelay(undefined, {
     now: clock.now,
-    sleep: (ms) => (ms === 1_000 ? clock.sleep(ms) : new Promise(() => {})),
+    sleep: (ms, signal) => {
+      if (!signal) return clock.sleep(ms)
+      signal.throwIfAborted()
+      return new Promise<void>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        })
+      })
+    },
   })
   const candidates = [capacityAccount]
   const result = await relay

@@ -123,8 +123,9 @@ function serverHandoff(id: string, category: string) {
 
 test('provider fallback billing reads the raw handoff and iterations', async () => {
   const reports = capture()
+  const published = Promise.withResolvers<AnthropicBillingReport>()
   const billed = observeAnthropicBillingResponse(
-    serverBillingRequest('host-handoff'),
+    { ...serverBillingRequest('host-handoff'), onReport: published.resolve },
     serverHandoff('msg_handoff', 'cyber'),
   )
   const rewrite = createServerSideFallbackStreamRewriter({
@@ -132,11 +133,11 @@ test('provider fallback billing reads the raw handoff and iterations', async () 
     serverSideFallbackSent: true,
   })
   const host = rewrite.push(await billed.text()) + rewrite.flush()
+  await published.promise
   expect(host).toContain('fallback answer')
   expect(host).toContain(SERVER_FALLBACK_SIGNATURE_PREFIX)
   expect(host).not.toContain('"type":"fallback"')
   expect(host).not.toContain('"category"')
-  await Bun.sleep(10)
   expect(reports).toHaveLength(1)
   expect(reports[0]).toMatchObject({
     model: serverRequested,
@@ -159,12 +160,15 @@ test('provider fallback billing reads the raw handoff and iterations', async () 
 
 test('provider fallback billing keeps facts on their own host request', async () => {
   const reports = capture()
+  const first = Promise.withResolvers<AnthropicBillingReport>()
+  const ordinary = Promise.withResolvers<AnthropicBillingReport>()
+  const last = Promise.withResolvers<AnthropicBillingReport>()
   await observeAnthropicBillingResponse(
-    serverBillingRequest('host-first'),
+    { ...serverBillingRequest('host-first'), onReport: first.resolve },
     serverHandoff('msg_first', 'cyber'),
   ).text()
   await observeAnthropicBillingResponse(
-    serverBillingRequest('host-ordinary'),
+    { ...serverBillingRequest('host-ordinary'), onReport: ordinary.resolve },
     response([
       {
         type: 'message_start',
@@ -183,10 +187,10 @@ test('provider fallback billing keeps facts on their own host request', async ()
     ]),
   ).text()
   await observeAnthropicBillingResponse(
-    serverBillingRequest('host-last'),
+    { ...serverBillingRequest('host-last'), onReport: last.resolve },
     serverHandoff('msg_last', 'bio'),
   ).text()
-  await Bun.sleep(10)
+  await Promise.all([first.promise, ordinary.promise, last.promise])
   expect(reports).toHaveLength(3)
   const byResponse = (id: string) =>
     reports.find((row) => row.provider_response_id === id)

@@ -260,7 +260,7 @@ for (const lastLease of [false, true]) {
  * after the writer's in-lock change and before its final checks and rename.
  * Other files, including lock owner files, open normally.
  */
-function holdNextRuntimeStage(runtimePath: string) {
+function holdNextRuntimeStage(runtimePath: string, restoreOnRelease = true) {
   const staged = gate()
   const release = gate()
   let holds = 0
@@ -285,7 +285,7 @@ function holdNextRuntimeStage(runtimePath: string) {
     staged: staged.wait,
     holds: () => holds,
     release() {
-      spy.mockRestore()
+      if (restoreOnRelease) spy.mockRestore()
       release.open()
     },
   }
@@ -571,7 +571,7 @@ test('vault publication batch holds a fresh quota window until the retry timer f
     },
     caller.signal,
   )
-  trackDetached(Promise.allSettled([pending]))
+  const settled = Promise.allSettled([pending])
   try {
     await t.runtime.quotaObservations.drain()
     expect(t.attempts()).toBe(attempts)
@@ -580,6 +580,8 @@ test('vault publication batch holds a fresh quota window until the retry timer f
     expect(t.attempts()).toBe(attempts + 1)
   } finally {
     caller.abort()
+    await settled
+    await t.runtime.drainQuotaPublications()
   }
 })
 
@@ -587,33 +589,34 @@ test('vault publication batch keeps newer windows when an older header arrives l
   const f = await fixture()
   const receipt = await f.runtime.authorize('main')
   await f.runtime.publish(receipt, { lastUsed: now - 1 })
-  const held = holdNextRuntimeStage(f.vaultPaths.runtime)
+  const held = holdNextRuntimeStage(f.vaultPaths.runtime, false)
   const inFlight = f.runtime.publish(receipt, { lastUsed: now })
   trackDetached(inFlight)
+  let publications: Array<Promise<boolean>> = []
   try {
     await Promise.race([held.staged, inFlight])
     expect(held.holds()).toBe(1)
-    const queued = Promise.all(
-      [10, 30, 20].map((usedPercent) => {
-        const checkedAt = now + usedPercent
-        const window = {
+    publications = [10, 30, 20].map((usedPercent) => {
+      const checkedAt = now + usedPercent
+      const window = {
+        checkedAt,
+        usedPercent,
+        remainingPercent: 100 - usedPercent,
+      }
+      return f.runtime.publish(receipt, {
+        quota: {
+          accountIdentity: uuid,
+          source: 'headers',
           checkedAt,
-          usedPercent,
-          remainingPercent: 100 - usedPercent,
-        }
-        return f.runtime.publish(receipt, {
-          quota: {
-            accountIdentity: uuid,
-            source: 'headers',
-            checkedAt,
-            five_hour: window,
-            ...(usedPercent === 30 ? { seven_day: window } : {}),
-          },
-        })
-      }),
-    )
+          five_hour: window,
+          ...(usedPercent === 30 ? { seven_day: window } : {}),
+        },
+      })
+    })
+    const queued = Promise.all(publications)
     trackDetached(queued)
     held.release()
+    expect(await inFlight).toBe(true)
     expect(await queued).toEqual([true, true, true])
     const quota = fromNativeQuotaMap((await runtimeEntry(f))?.quota)
     const newest = {
@@ -625,6 +628,7 @@ test('vault publication batch keeps newer windows when an older header arrives l
     expect(quota.seven_day).toEqual(newest)
   } finally {
     held.release()
+    await Promise.allSettled([inFlight, ...publications])
   }
 })
 
@@ -635,29 +639,33 @@ test('vault publication batch exposes the newest held quota failure before writi
   const roster = await readVaultRoster(f.vaultPaths.roster)
   const routeId = roster?.rows[0]?.routeId
   if (!routeId) throw new Error('Missing fixture route')
-  const held = holdNextRuntimeStage(f.vaultPaths.runtime)
+  const held = holdNextRuntimeStage(f.vaultPaths.runtime, false)
   const inFlight = f.runtime.publish(receipt, { lastUsed: now })
   trackDetached(inFlight)
+  let publications: Array<Promise<boolean>> = []
   try {
     await Promise.race([held.staged, inFlight])
     expect(held.holds()).toBe(1)
-    const queued = Promise.all([
+    publications = [
       f.runtime.publish(receipt, { lastQuotaRefreshError: quotaFailure(429) }),
       f.runtime.publish(receipt, {
         lastQuotaRefreshError: quotaFailure(503, now + 50),
       }),
-    ])
+    ]
+    const queued = Promise.all(publications)
     trackDetached(queued)
     expect(
       f.runtime.pendingQuotaFailure(routeId, receipt.credentialId, uuid),
     ).toMatchObject({ checkedAt: now + 100, status: 429 })
     held.release()
+    expect(await inFlight).toBe(true)
     expect(await queued).toEqual([true, true])
     expect(await runtimeEntry(f)).toMatchObject({
       lastQuotaRefreshError: { checkedAt: now + 100, status: 429 },
     })
   } finally {
     held.release()
+    await Promise.allSettled([inFlight, ...publications])
   }
 })
 

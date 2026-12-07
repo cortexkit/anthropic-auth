@@ -1832,6 +1832,18 @@ describe('OC2 shared routing relay', () => {
     )
   })
 
+  function observeRequestEnd(native: ReturnType<typeof source>) {
+    const endRequest = native.endRequest?.bind(native)
+    if (!endRequest) throw new Error('Missing request end handler')
+    const handled = Promise.withResolvers<void>()
+    const end = spyOn(native, 'endRequest').mockImplementation((...args) => {
+      endRequest(...args)
+      handled.resolve()
+    })
+    cleanups.push(() => end.mockRestore())
+    return { end, handled: handled.promise }
+  }
+
   test('request end releases an unspent routing reservation', async () => {
     const f = await heldRoutingRetry()
     const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
@@ -1842,8 +1854,10 @@ describe('OC2 shared routing relay', () => {
       'oauth',
     )
 
+    const { end, handled } = observeRequestEnd(f.native)
     f.host.idle()
-    await new Promise((resolve) => setImmediate(resolve))
+    await handled
+    expect(end.mock.calls).toEqual([[f.input.sessionID, hostRequestId]])
     expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
   })
 
@@ -1896,8 +1910,10 @@ describe('OC2 shared routing relay', () => {
     const owner = { ...f.input, hostRequestId }
     expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
 
+    const { end, handled } = observeRequestEnd(f.native)
     f.host.interruptRun()
-    await new Promise((resolve) => setImmediate(resolve))
+    await handled
+    expect(end.mock.calls).toEqual([[f.input.sessionID, hostRequestId]])
     expect((await f.native.authorizeAccount(owner, 'main'))?.route).toBe(
       'oauth',
     )
@@ -1908,7 +1924,7 @@ describe('OC2 shared routing relay', () => {
     const primaryId = f.authorize.mock.calls.at(-1)?.[0].hostRequestId
     expect(primaryId).toEqual(expect.any(String))
     if (typeof primaryId !== 'string') throw new Error('No primary request')
-    const end = spyOn(f.native, 'endRequest')
+    const { end, handled } = observeRequestEnd(f.native)
     const title = titleInput(f.input)
     const firstTitleSend = await f.host.send(title)
     await f.host.response(firstTitleSend, 503, title)
@@ -1919,7 +1935,7 @@ describe('OC2 shared routing relay', () => {
     expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
 
     f.host.idle()
-    await new Promise((resolve) => setImmediate(resolve))
+    await handled
     expect(end.mock.calls).toEqual([[f.input.sessionID, primaryId]])
     expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
   })
@@ -8527,9 +8543,11 @@ describe('OC2 source over actual native services', () => {
       const resetsAt = new Date(
         Date.now() + (scenario === 'past reset' ? -60_000 : 3600_000),
       ).toISOString()
-      if (room) {
-        const { runtime } = fixture
-        const save = spyOn(runtime, 'publishLocal').mockResolvedValue(false)
+      const { runtime } = fixture
+      const save = room
+        ? spyOn(runtime, 'publishLocal').mockResolvedValue(false)
+        : undefined
+      if (save) {
         const fetchQuota = runtime.fetchQuota.bind(runtime)
         const poll = spyOn(runtime, 'fetchQuota').mockImplementation(
           async (...args) => {
@@ -8566,7 +8584,21 @@ describe('OC2 source over actual native services', () => {
       const route = await native.chooseAccount(paidRetry, 'poll-owner')
       expect(urls).toEqual([core.QUOTA_URL])
       const observation = fixture.runtime.quotaObservations.get('main')
-      if (room) {
+      if (save) {
+        expect(save.mock.calls).toMatchObject([
+          [
+            { binding: { rowId: 'primary-row', identity } },
+            {
+              quota: {
+                accountIdentity: identity,
+                source: 'poll',
+                five_hour: { usedPercent: 99.6, resetsAt },
+                seven_day: { usedPercent: 50 },
+              },
+            },
+            expect.any(AbortSignal),
+          ],
+        ])
         expect(observation).toBeUndefined()
         expect(
           (await fixture.runtime.read()).accounts.find(

@@ -2013,8 +2013,7 @@ describe('Pi shared routing relay', () => {
         // This request has no signal, so only the concurrent refresh deadline
         // passes one. Arming that timer must not advance the fake clock.
         if (!signal) {
-          // Skip intermediate silence probes. Each would read the native pool.
-          now += ms === 1_000 ? 30_000 : ms
+          now += ms
           for (const timer of timers) if (timer.at <= now) timer.wake()
           return
         }
@@ -2048,7 +2047,7 @@ describe('Pi shared routing relay', () => {
       accountFor: async () => {
         asks.push(now)
         if (now === start || now === answeredAgain) return selection
-        if (now >= deadline || asks.length > 20)
+        if (now >= deadline || asks.length > 500)
           return { refused: { code: 'account_selection_final' } }
         return null
       },
@@ -2067,8 +2066,9 @@ describe('Pi shared routing relay', () => {
     })
     expect(asks.slice(0, 2)).toEqual([start, start + 30_000])
     expect(asks[asks.indexOf(answeredAgain) + 1]).toBe(answeredAgain + 30_000)
-    expect(asks.at(-1)).toBeLessThan(deadline)
+    expect(asks.at(-1)).toBe(deadline - 3_000)
     expect(now).toBe(deadline)
+    expect(timers.size).toBe(0)
     expect(sends).toEqual([])
   }, 15_000)
 

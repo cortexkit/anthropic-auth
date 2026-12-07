@@ -1679,8 +1679,16 @@ describe('auth.loader', () => {
         ),
       ) as unknown as typeof fetch
       const result = await loadFetch(() => liveAccessToken)
-      const records: LogTestRecord[] = []
-      __setLogTestSink((record) => records.push(record))
+      const published = Promise.withResolvers<LogTestRecord>()
+      __setLogTestSink((record) => {
+        if (
+          record.channel === 'quota' &&
+          (record.message === 'harvested response quota' ||
+            record.message === 'native quota publication refused' ||
+            record.message === 'discarded pending response quota')
+        )
+          published.resolve(record)
+      })
       setLogLevel('debug')
       const responsePromise = result.fetch(MESSAGES_URL, EMPTY_POST)
       try {
@@ -1737,31 +1745,20 @@ describe('auth.loader', () => {
         }
         releaseResponse.open()
         await responsePromise
-        await waitForLogRecord(
-          records,
-          (record) =>
-            record.channel === 'quota' &&
-            (record.message === 'harvested response quota' ||
-              record.message === 'native quota publication refused'),
-          'refreshed-main quota publication outcome',
+        expect((await published.promise).message).toBe(
+          'harvested response quota',
         )
-        expect(
-          records.some(
-            (record) =>
-              record.channel === 'quota' &&
-              record.message === 'harvested response quota',
-          ),
-        ).toBe(true)
-        const state = await waitForState(
-          (value) => value.main?.quota?.source === 'headers',
-        )
+        const state = await readNativeRuntimeState()
         const reloaded = await readAccountStorage()
         expect(requestAuthorizations[0]).toBe(
           'Bearer sk-ant-oat01-old-main-access',
         )
-        expect(state.main.quota.five_hour.usedPercent).toBe(78)
-        expect(state.main.quota.accountIdentity).toBe(syntheticMainAccountUuid)
-        expect(state.main.quotaToken).toBeUndefined()
+        expect(state.main?.quota).toMatchObject({
+          source: 'headers',
+          five_hour: { usedPercent: 78 },
+          accountIdentity: syntheticMainAccountUuid,
+        })
+        expect(state.main).not.toHaveProperty('quotaToken')
         expect(reloaded?.quota?.mainQuota?.five_hour?.usedPercent).toBe(78)
         expect(reloaded?.quota?.mainQuota?.accountIdentity).toBe(
           syntheticMainAccountUuid,

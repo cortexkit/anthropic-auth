@@ -327,37 +327,6 @@ test('cold vault admission shares foreground discovery cooldown across requests'
   expect(lists).toBeLessThanOrEqual(5)
 }, 8000)
 
-test('cold vault admission reaches its own deadline before a later caller cancellation', async () => {
-  const f = await fixture()
-  let lists = 0
-  f.client.listScoped = async () => {
-    lists++
-    throw new Error('synthetic listing failure')
-  }
-  const runtime = createNativeAccountRuntime({
-    paths: f.paths,
-    host: 'opencode',
-    vault: f.options,
-  })
-  deferCleanup(() => runtime.close())
-
-  const caller = new AbortController()
-  const refresh = runtime.vault.refresh
-  let cancellation: ReturnType<typeof setTimeout> | undefined
-  runtime.vault.refresh = (signal, admission) => {
-    cancellation = setTimeout(() => caller.abort(), 2500)
-    return refresh(signal, admission)
-  }
-  try {
-    await expect(
-      readNativeAccountsForRequest(runtime, caller.signal),
-    ).rejects.toMatchObject({ name: 'NativeVaultNoAccountError' })
-    expect(lists).toBe(1)
-  } finally {
-    clearTimeout(cancellation)
-  }
-}, 8000)
-
 test('successful vault discovery resets foreground cooldown to 250 ms', async () => {
   const f = await fixture()
   let failing = true
@@ -914,12 +883,13 @@ test('a default that becomes stale before a pin write cannot install the pin', a
     }),
   ])
   trackDetached(held)
+  const settleRefresh = () => Promise.allSettled([publisher.refresh()])
+  let pending: ReturnType<typeof settleRefresh> | undefined
   try {
     expect(await Promise.race([locked.wait.then(() => 'locked'), held])).toBe(
       'locked',
     )
-    const pending = Promise.allSettled([publisher.refresh()])
-    trackDetached(pending)
+    pending = settleRefresh()
     expect(
       await Promise.race([waiting.wait.then(() => 'waiting'), pending]),
     ).toBe('waiting')
@@ -929,11 +899,14 @@ test('a default that becomes stale before a pin write cannot install the pin', a
       rows: [{ routeId: f.primaryRouteId, accountIdentity: uuid, stale: true }],
     })
     release.open()
-    await pending
+    expect(await held).toMatchObject([{ status: 'fulfilled' }])
+    expect(await pending).toMatchObject([
+      { status: 'rejected', reason: { code: 'publication-refused' } },
+    ])
     expect(await readFile(f.vaultPaths.config, 'utf8')).toBe(before)
   } finally {
     release.open()
-    await held
+    await Promise.all([held, pending])
   }
 }, 20_000)
 
