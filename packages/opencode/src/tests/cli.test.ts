@@ -922,51 +922,63 @@ describe('CLI relay setup', () => {
   })
 })
 describe('CLI help', () => {
-  test('every command answers --help/-h and refuses unknown options by name without touching the store', async () => {
-    // main() is not exported and listAccounts cannot be replaced in tests,
-    // so run the real binary in a child with a sandboxed HOME. Any sign-in,
-    // API add, relay setup or list action would write under HOME; help and
-    // refusals must leave it empty.
-    const CLI_ENTRY = join(import.meta.dir, '..', 'cli.ts')
-    async function runCliChild(args: string[]) {
-      const root = await createRoot()
-      // Bun keeps its own install cache under HOME unless told otherwise;
-      // keep that cache and temp files outside the sandboxed HOME so the
-      // empty-HOME check only sees files the CLI itself wrote.
-      const scratch = await mkdtemp(join(tmpdir(), 'cli-help-scratch-'))
-      lifetime.deferCleanup(() => rm(scratch, { recursive: true, force: true }))
-      const env: Record<string, string> = {
-        PATH: process.env.PATH ?? '',
-        HOME: root,
-        TMPDIR: scratch,
-        TMP: scratch,
-        TEMP: scratch,
-        BUN_INSTALL_CACHE_DIR: join(scratch, 'bun-cache'),
-        XDG_CACHE_HOME: join(scratch, 'cache'),
-        XDG_CONFIG_HOME: join(root, '.config'),
-        XDG_DATA_HOME: join(root, '.local', 'share'),
-        XDG_STATE_HOME: join(root, '.local', 'state'),
-        NODE_ENV: 'production',
-      }
-      const child = Bun.spawn([process.execPath, CLI_ENTRY, ...args], {
-        env,
-        stdin: 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
-      })
-      const killer = setTimeout(() => child.kill(), 10_000)
-      try {
-        const [exit, out, err] = await Promise.all([
-          child.exited,
-          new Response(child.stdout).text(),
-          new Response(child.stderr).text(),
-        ])
-        return { exitCode: exit, stdout: out, stderr: err, root }
-      } finally {
-        clearTimeout(killer)
-      }
+  // Run the CLI entry point in a child because main() is not exported.
+  async function runCliChild(args: string[], { vault = false } = {}) {
+    const root = await createRoot()
+    // Keep Bun's cache and temporary files outside HOME so only the CLI can
+    // add files to the account fixture.
+    const scratch = await mkdtemp(join(tmpdir(), 'cli-help-scratch-'))
+    lifetime.deferCleanup(() => rm(scratch, { recursive: true, force: true }))
+    const env = {
+      PATH: process.env.PATH ?? '',
+      HOME: root,
+      TMPDIR: scratch,
+      TMP: scratch,
+      TEMP: scratch,
+      BUN_INSTALL_CACHE_DIR: join(scratch, 'bun-cache'),
+      XDG_CACHE_HOME: join(scratch, 'cache'),
+      XDG_CONFIG_HOME: join(root, '.config'),
+      XDG_DATA_HOME: join(root, '.local', 'share'),
+      XDG_STATE_HOME: join(root, '.local', 'state'),
+      OPENCODE_ANTHROPIC_AUTH_FILE: join(root, 'anthropic-auth.json'),
+      OPENCODE_ANTHROPIC_AUTH_STATE_FILE: join(
+        root,
+        'anthropic-auth-state.json',
+      ),
+      OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE: join(
+        root,
+        'opencode-enrollment.json',
+      ),
+      NODE_ENV: 'production',
     }
+    if (vault) await enrollVault(env, 'approved-without-token')
+    const before = await rootFiles(root)
+    const entry = join(import.meta.dir, '..', 'cli.ts')
+    const child = Bun.spawn([process.execPath, entry, ...args], {
+      env,
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const exit = child.exited
+    const stdoutText = new Response(child.stdout).text()
+    const stderrText = new Response(child.stderr).text()
+    const timer = setTimeout(() => child.kill('SIGKILL'), 5_000)
+    try {
+      const [exitCode, stdout, stderr] = await Promise.all([
+        exit,
+        stdoutText,
+        stderrText,
+      ])
+      return { exitCode, stdout, stderr, root, before }
+    } finally {
+      clearTimeout(timer)
+      if (child.exitCode === null) child.kill('SIGKILL')
+      await Promise.allSettled([exit, stdoutText, stderrText])
+    }
+  }
 
+  test('every command answers --help/-h and refuses unknown options by name without touching the store', async () => {
     const table: Array<{
       path: string[]
       usage: string
@@ -1005,8 +1017,8 @@ describe('CLI help', () => {
       },
       {
         path: ['relay'],
-        usage: 'opencode-anthropic-auth relay',
-        extra: ['setup', '--help, -h'],
+        usage: 'opencode-anthropic-auth relay <subcommand> [--help]',
+        extra: ['Commands:\n  setup', '--help, -h'],
         unknownError: 'Unknown relay option: --foo',
       },
       {
@@ -1026,6 +1038,10 @@ describe('CLI help', () => {
         expect(result.stdout).toContain(entry.usage)
         for (const marker of entry.extra)
           expect(result.stdout).toContain(marker)
+        if (entry.path.length === 1 && entry.path[0] === 'relay')
+          expect(result.stdout).not.toContain(
+            'opencode-anthropic-auth relay setup',
+          )
         expect(await rootFiles(result.root)).toEqual({})
       }
       const bad = await runCliChild([...entry.path, '--foo'])
@@ -1051,4 +1067,68 @@ describe('CLI help', () => {
     expect(unknownSub.stderr).toContain('Unknown api subcommand: bogus')
     expect(await rootFiles(unknownSub.root)).toEqual({})
   }, 60_000)
+
+  test('bare help prints top-level usage without touching the store', async () => {
+    const result = await runCliChild(['help'])
+    expect(result.exitCode).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toContain('Usage:\n  opencode-anthropic-auth setup')
+    expect(result.stdout).toContain('Commands:\n  setup')
+    expect(await rootFiles(result.root)).toEqual(result.before)
+  }, 15_000)
+
+  test('setup help prints setup options without touching the store', async () => {
+    for (const flag of ['--help', '-h']) {
+      const result = await runCliChild(['setup', flag])
+      expect(result.exitCode).toBe(0)
+      expect(result.stderr).toBe('')
+      expect(result.stdout).toContain('Usage:')
+      expect(result.stdout).toContain(
+        'npx @cortexkit/opencode-anthropic-auth setup',
+      )
+      expect(result.stdout).toContain('Also accepted by this command:')
+      expect(result.stdout).toContain('--remove-pi-auth')
+      expect(await rootFiles(result.root)).toEqual(result.before)
+    }
+  }, 15_000)
+
+  test('login and API add answer help flags after a label without checking custody', async () => {
+    for (const path of [['login'], ['api', 'add']]) {
+      for (const flag of ['--help', '-h']) {
+        const result = await runCliChild([...path, 'fallback', flag], {
+          vault: true,
+        })
+        expect(result.exitCode).toBe(0)
+        expect(result.stderr).toBe('')
+        expect(result.stdout).toContain(
+          `Usage:\n  opencode-anthropic-auth ${path.join(' ')} [label] [--help]`,
+        )
+        expect(await rootFiles(result.root)).toEqual(result.before)
+      }
+    }
+  }, 30_000)
+
+  test('help flags do not make unknown API or relay subcommands succeed', async () => {
+    for (const command of ['api', 'relay']) {
+      for (const flag of ['--help', '-h']) {
+        const result = await runCliChild([command, 'bogus', flag])
+        expect(result.exitCode).toBe(1)
+        expect(result.stderr).toContain(`Unknown ${command} subcommand: bogus`)
+        expect(result.stdout).toContain(
+          `Usage:\n  opencode-anthropic-auth ${command} <subcommand> [--help]`,
+        )
+        expect(await rootFiles(result.root)).toEqual(result.before)
+      }
+    }
+  }, 30_000)
+
+  test('login and API add treat bare help as a label, not a flag', async () => {
+    for (const path of [['login'], ['api', 'add']]) {
+      const result = await runCliChild([...path, 'help'], { vault: true })
+      expect(result.exitCode).toBe(1)
+      expect(result.stderr).toContain('Disconnect from the vault first.')
+      expect(result.stdout).toBe('')
+      expect(await rootFiles(result.root)).toEqual(result.before)
+    }
+  }, 15_000)
 })

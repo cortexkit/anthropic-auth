@@ -1,4 +1,5 @@
-import { expect } from 'bun:test'
+import { expect, spyOn } from 'bun:test'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -21,7 +22,12 @@ import { $ } from 'bun'
 
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
-import { drainSidebarWrites, getSidebarState } from '../sidebar-state.ts'
+import {
+  __setSidebarStateWriteTestHooks,
+  drainSidebarWrites,
+  getSidebarState,
+  getSidebarStateFile,
+} from '../sidebar-state.ts'
 import {
   migrateNativeOpencodeFixture,
   type NativeOpencodeFixtureInput,
@@ -313,10 +319,13 @@ async function start(
     network,
     async readMenu() {
       const before = replies.length
-      const handled = plugin['command.execute.before']?.(
-        { command: 'claude', arguments: '', sessionID: 'synthetic-session' },
-        { parts: [] },
+      const handled = Promise.resolve(
+        plugin['command.execute.before']?.(
+          { command: 'claude', arguments: '', sessionID: 'synthetic-session' },
+          { parts: [] },
+        ),
       )
+      await Promise.allSettled([handled])
       await expect(handled).rejects.toThrow()
       return replies.slice(before).join('\n')
     },
@@ -342,6 +351,45 @@ async function startStartupProfileDisplay(s: Started) {
       { models: {} } as unknown as Parameters<typeof loader>[1],
     ),
   )
+}
+
+function captureMenuDeadlines(onDeadline: (fire: () => void) => void) {
+  const pending = new Map<object, () => void>()
+  let releasing = false
+  const timers = {
+    setTimeout: Object.assign(
+      (
+        callback: Bun.TimerHandler,
+        delay?: number,
+        ...args: Parameters<Bun.TimerHandler>
+      ) => {
+        if (delay !== 3_000) return setTimeout(callback, delay, ...args)
+        const handle = setTimeout(() => {}, delay)
+        const fire = () => {
+          if (!pending.delete(handle)) return
+          clearTimeout(handle)
+          callback(...args)
+        }
+        pending.set(handle, fire)
+        if (releasing) queueMicrotask(fire)
+        else onDeadline(fire)
+        return handle
+      },
+      { __promisify__: setTimeout.__promisify__ },
+    ),
+    clearTimeout: ((handle?: object | number | string) => {
+      if (handle !== undefined && typeof handle === 'object')
+        pending.delete(handle)
+      clearTimeout(handle as Parameters<typeof clearTimeout>[0])
+    }) satisfies typeof clearTimeout,
+  }
+  return {
+    timers,
+    releaseAll() {
+      releasing = true
+      for (const fire of pending.values()) fire()
+    },
+  }
 }
 
 async function waitForSidebarMainTier(tier: string) {
@@ -967,6 +1015,172 @@ test('a menu opened while startup fetches an unidentified route joins that reque
     [fallbackIdentity, otherIdentity].sort(),
   )
   expect(s.network.unexpected).toEqual([])
+})
+
+test('a menu opened while startup is still fetching bounds both profile waits', async () => {
+  const accountsTimer = gate()
+  const quotaTimer = gate()
+  const deadlines: Array<() => void> = []
+  const clock = captureMenuDeadlines((fire) => {
+    deadlines.push(fire)
+    if (deadlines.length === 1) accountsTimer.open()
+    else if (deadlines.length === 2) quotaTimer.open()
+  })
+  const s = await start(
+    { legacyConfig: localLegacyConfig(), hostAuth: localHostAuth() },
+    {
+      timers: clock.timers,
+      beforePlugin: async (paths) => {
+        await seedProfile(
+          paths,
+          'main',
+          accountTier[mainIdentity] ?? '',
+          Date.now(),
+        )
+      },
+    },
+  )
+  const arrived = gate()
+  const release = gate()
+  const accountsRead = gate()
+  const menuScope = new AsyncLocalStorage<boolean>()
+  const native = getPluginTestHandles(s.plugin).nativeAccounts
+  const read = native.read.bind(native)
+  const fetchProfile = native.fetchProfileForDisplay.bind(native)
+  let accountsExpired = false
+  let lateProfileSettled = false
+  let firstReadSawLateProfile: boolean | undefined
+  const readSpy = spyOn(native, 'read').mockImplementation((...args) => {
+    const snapshot = read(...args)
+    if (menuScope.getStore()) {
+      if (accountsExpired) firstReadSawLateProfile ??= lateProfileSettled
+      else if (deadlines.length === 1)
+        void snapshot.then(accountsRead.open, accountsRead.open)
+    }
+    return snapshot
+  })
+  const profileSpy = spyOn(native, 'fetchProfileForDisplay').mockImplementation(
+    (...args) =>
+      fetchProfile(...args).finally(() => {
+        if (args[0] === 'fallback-route') lateProfileSettled = true
+      }),
+  )
+  let startupSignal: AbortSignal | null | undefined
+  s.network.respond = async (account, signal) => {
+    if (account !== fallbackIdentity) return undefined
+    startupSignal = signal
+    arrived.open()
+    await release.wait
+    return new Response(null, { status: 503 })
+  }
+  let menu: Promise<string> | undefined
+  const startup = startStartupProfileDisplay(s)
+  try {
+    await Promise.all([startup, arrived.wait])
+
+    menu = menuScope.run(true, () => s.readMenu())
+    const rendered = menu.then(() => 'rendered')
+    expect(
+      await Promise.race([accountsTimer.wait.then(() => 'armed'), rendered]),
+    ).toBe('armed')
+    expect(
+      await Promise.race([accountsRead.wait.then(() => 'read'), rendered]),
+    ).toBe('read')
+    accountsExpired = true
+    deadlines[0]?.()
+    release.open()
+    expect(
+      await Promise.race([quotaTimer.wait.then(() => 'armed'), rendered]),
+    ).toBe('armed')
+    deadlines[1]?.()
+
+    const text = await menu
+    expect(text).toContain('\n## Accounts\n')
+    expect(text).toContain('\n## Quota\n')
+    expect(text).toContain('Max 20x')
+    expect(text).not.toContain('Max 5x')
+    expect(firstReadSawLateProfile).toBe(false)
+    expect(startupSignal?.aborted).toBe(false)
+    expect(s.network.profileAccounts).toEqual([fallbackIdentity])
+  } finally {
+    release.open()
+    arrived.open()
+    accountsRead.open()
+    accountsTimer.open()
+    quotaTimer.open()
+    clock.releaseAll()
+    await Promise.allSettled([startup, menu])
+    try {
+      await s.dispose()
+    } finally {
+      profileSpy.mockRestore()
+      readSpy.mockRestore()
+    }
+  }
+})
+
+test('menu shows a saved local profile when another profile reaches the deadline', async () => {
+  const deadlines: Array<() => void> = []
+  const accountsTimer = gate()
+  const clock = captureMenuDeadlines((fire) => {
+    deadlines.push(fire)
+    accountsTimer.open()
+  })
+  const s = await start(
+    { legacyConfig: localLegacyConfig(), hostAuth: localHostAuth() },
+    { timers: clock.timers },
+  )
+  const slowArrived = gate()
+  const mainSaved = gate()
+  const release = gate()
+  const stateFile = getSidebarStateFile()
+  __setSidebarStateWriteTestHooks(
+    {
+      afterRename: async () => {
+        if ((await getSidebarState(stateFile)).main.tierLabel === 'Max 20x')
+          mainSaved.open()
+      },
+    },
+    stateFile,
+  )
+  deferCleanup(() => __setSidebarStateWriteTestHooks(null, stateFile))
+  s.network.respond = async (account) => {
+    if (account === fallbackIdentity) {
+      slowArrived.open()
+      await release.wait
+    }
+    return undefined
+  }
+  const menu = s.readMenu()
+  try {
+    const rendered = menu.then(() => 'rendered')
+    expect(
+      await Promise.race([accountsTimer.wait.then(() => 'armed'), rendered]),
+    ).toBe('armed')
+    expect(
+      await Promise.race([
+        Promise.all([slowArrived.wait, mainSaved.wait]).then(() => 'saved'),
+        rendered,
+      ]),
+    ).toBe('saved')
+    expect(deadlines).toHaveLength(1)
+    deadlines[0]?.()
+
+    release.open()
+    clock.releaseAll()
+    const text = await menu
+    expect(text).toContain('\n## Accounts\n')
+    expect(accountLine(text, '[main]')).toContain('Max 20x')
+    expect(accountLine(text, 'fallback-route')).not.toContain('Max')
+  } finally {
+    release.open()
+    accountsTimer.open()
+    slowArrived.open()
+    mainSaved.open()
+    clock.releaseAll()
+    await Promise.allSettled([menu])
+    await s.dispose()
+  }
 })
 
 test('missing native authority refuses status without any profile request', async () => {

@@ -1031,7 +1031,7 @@ describe('auth.loader', () => {
     expect(state.route).toBe('fallback-first')
   })
 
-  test('/claude-quota preserves fresher routing from another session', async () => {
+  async function openMenuWithFreshSidebarRouting() {
     const releaseStartupQuota = bodyLifetime().gate()
     const startupSidebarMerged = bodyLifetime().gate()
     await useTempAccountFile(
@@ -1091,38 +1091,62 @@ describe('auth.loader', () => {
       afterMergeRead: () => startupSidebarMerged.open(),
     })
     releaseStartupQuota.open()
-    await startupSidebarMerged.wait
-    await drainSidebarWrites()
-    __setSidebarStateWriteTestHooks(null)
+    const handles = getPluginTestHandles(plugin)
+    const startup = Promise.all([
+      startupSidebarMerged.wait,
+      handles.fallbackRefreshReady,
+    ]).then(drainSidebarWrites)
+    try {
+      await startup
+    } finally {
+      __setSidebarStateWriteTestHooks(null)
+    }
 
-    await expectHandledCommandResponse(
-      plugin['command.execute.before']({
-        command: 'claude',
-        arguments: '',
-        sessionID: 'session-1',
-      }),
-    )
-    await drainSidebarWrites()
+    async function openMenu() {
+      await expectHandledCommandResponse(
+        plugin['command.execute.before']({
+          command: 'claude',
+          arguments: '',
+          sessionID: 'session-1',
+        }),
+      )
+      await drainSidebarWrites()
+    }
+    await openMenu()
 
     const state = await getSidebarState()
     expect(state.activeId).toBe('fallback-b')
     expect(state.route).toBe('fallback-first')
+    return { handles, openMenu }
+  }
 
+  test('/claude preserves cached routing after the sidebar file ages', async () => {
+    const { openMenu } = await openMenuWithFreshSidebarRouting()
     await seedSidebarRouting(
       'fallback-b',
       'fallback-first',
       Date.now() - 11 * 60 * 1000,
     )
-    await expectHandledCommandResponse(
-      plugin['command.execute.before']({
-        command: 'claude',
-        arguments: '',
-        sessionID: 'session-1',
-      }),
-    )
+    await openMenu()
+
+    const state = await getSidebarState()
+    expect(state.activeId).toBe('fallback-b')
+    expect(state.route).toBe('fallback-first')
+  })
+
+  test('refreshSidebarQuota uses cached routing instead of a different aged route on disk', async () => {
+    const { handles } = await openMenuWithFreshSidebarRouting()
+    await seedSidebarRouting('main', 'main', Date.now() - 11 * 60 * 1000)
+    expect(await getSidebarState()).toMatchObject({
+      activeId: 'main',
+      route: 'main',
+    })
+    const agedAt = (await getSidebarState()).lastUpdated
+    await handles.refreshSidebarQuota()
     await drainSidebarWrites()
 
     const stateAfterStaleFile = await getSidebarState()
+    expect(stateAfterStaleFile.lastUpdated).toBeGreaterThan(agedAt)
     expect(stateAfterStaleFile.activeId).toBe('fallback-b')
     expect(stateAfterStaleFile.route).toBe('fallback-first')
   })

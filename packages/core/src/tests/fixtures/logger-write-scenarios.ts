@@ -304,6 +304,45 @@ const scenarios = {
     assert.equal(await done, true)
   },
 
+  async concurrentDrains() {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const appends: Promise<void>[] = []
+    let completed = false
+    fs.appendFile = (...args) => {
+      started.resolve()
+      const append = release.promise.then(async () => {
+        await realAppend(...args)
+        completed = true
+      })
+      appends.push(append)
+      return append
+    }
+    const observeDrain = () =>
+      drainLogger().then((result) => ({ result, completed }))
+
+    write(0)
+    const first = observeDrain()
+    let second: ReturnType<typeof observeDrain> | undefined
+    try {
+      const event = await Promise.race([
+        started.promise.then(() => 'append'),
+        first.then(() => 'drain'),
+      ])
+      assert.equal(event, 'append')
+      second = observeDrain()
+      release.resolve()
+      assert.deepEqual(await Promise.all([first, second]), [
+        { result: true, completed: true },
+        { result: true, completed: true },
+      ])
+      assert.equal(appends.length, 1)
+    } finally {
+      release.resolve()
+      await Promise.allSettled([first, second, ...appends])
+    }
+  },
+
   async rotation() {
     const maxFileSize = 5 * 1024 * 1024
     await fs.writeFile(logPath, '')
@@ -353,6 +392,78 @@ const scenarios = {
     assert.ok(!data.includes('\0'), 'new records must start in a clean file')
     assertRows(data, 2, 3)
     assert.equal(await fs.readFile(`${logPath}.1`, 'utf8'), damagedLog)
+  },
+
+  async asyncRotationStat() {
+    await fs.writeFile(logPath, damagedLog)
+    let statCalls = 0
+    fs.stat = new Proxy(fs.stat, {
+      apply(stat, receiver: unknown, args: unknown[]) {
+        if (args[0] === logPath) statCalls++
+        return Reflect.apply(stat, receiver, args)
+      },
+    })
+
+    write(2)
+    assert.equal(await drainLogger(), true)
+    assert.ok(existsSync(`${logPath}.1`), 'rotation must set aside the old log')
+    assert.equal(statCalls, 1, 'rotation must stat the log asynchronously')
+  },
+
+  async singleNulTail() {
+    const seed = `${seededRows}\0`
+    await fs.writeFile(logPath, seed)
+    write(2)
+    assert.equal(await drainLogger(), true)
+    const data = await fs.readFile(logPath, 'utf8')
+    assert.ok(!data.includes('\0'), 'the fresh file must not contain the NUL')
+    assertRows(data, 2, 3)
+    const archived = await fs.readFile(`${logPath}.1`, 'utf8')
+    assert.equal(archived, seed)
+  },
+
+  async closeTailBeforeRotation() {
+    await fs.writeFile(logPath, damagedLog)
+    const closing = Promise.withResolvers<void>()
+    const releaseClose = Promise.withResolvers<void>()
+    const open = fs.open
+    const unlink = fs.unlink
+    let closingHandle: Promise<void> | undefined
+    let closed = false
+    let closedWhenRotationStarted: boolean | undefined
+    fs.open = async (...args) => {
+      const file = await open(...args)
+      const close = file.close.bind(file)
+      file.close = () => {
+        closing.resolve()
+        closingHandle = releaseClose.promise.then(async () => {
+          await close()
+          closed = true
+        })
+        return closingHandle
+      }
+      return file
+    }
+    fs.unlink = async (...args) => {
+      closedWhenRotationStarted = closed
+      await unlink(...args)
+    }
+
+    write(2)
+    const drain = drainLogger()
+    try {
+      const event = await Promise.race([
+        closing.promise.then(() => 'close'),
+        drain.then(() => 'drain'),
+      ])
+      assert.equal(event, 'close')
+      assert.equal(closedWhenRotationStarted, undefined)
+    } finally {
+      releaseClose.resolve()
+      await Promise.allSettled([drain, closingHandle])
+    }
+    assert.equal(await drain, true)
+    assert.equal(closedWhenRotationStarted, true)
   },
 
   async cleanTail() {

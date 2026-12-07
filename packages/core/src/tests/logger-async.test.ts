@@ -74,12 +74,28 @@ test('drain times out even without a signal when an append stalls', async () => 
   await run('drainTimeout')
 })
 
+test('all concurrent drains resolve after their shared append', async () => {
+  await run('concurrentDrains')
+})
+
 test('rotation at 5 MiB and the next append both wait for the previous append', async () => {
   await run('rotation')
 })
 
 test('the first async append rotates a NUL tail into the next generation', async () => {
   await run('damagedTail')
+})
+
+test('rotation reads log metadata through the async filesystem API', async () => {
+  await run('asyncRotationStat')
+})
+
+test('a single terminal NUL rotates a log with otherwise clean content', async () => {
+  await run('singleNulTail')
+})
+
+test('NUL-tail rotation waits for the tail read handle to close', async () => {
+  await run('closeTailBeforeRotation')
 })
 
 test('the first async append does not rotate a clean log', async () => {

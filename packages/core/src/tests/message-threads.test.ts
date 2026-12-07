@@ -1555,24 +1555,40 @@ describe('message_thread_reply_diff', () => {
   const tool = {
     type: 'tool_use',
     id: 'distinct-call-id',
-    name: 'read',
+    name: 'DistinctToolName',
     input: { path: 'distinct-tool-argument' },
   }
 
   async function compare(
     recorded: unknown[],
     received: unknown[],
-    level: LogLevel = 'debug',
-    deltas?: ReadonlyMap<number, readonly unknown[]>,
+    {
+      level = 'debug',
+      deltas,
+      direct = false,
+      continueThread = false,
+    }: {
+      level?: LogLevel
+      deltas?: ReadonlyMap<number, readonly unknown[]>
+      direct?: boolean
+      continueThread?: boolean
+    } = {},
   ) {
     const tracker = new MessageThreadTracker()
     const original = input()
-    await observeAuditReply(
-      tracker.prepare(original),
-      'msg_diff',
-      recorded,
-      deltas,
-    )
+    original.betas = [...original.betas, MESSAGE_THREADS_BETA]
+    original.body.tools = [{ name: tool.name }]
+    const prepared = tracker.prepare(original)
+    if (direct) {
+      prepared.complete({
+        messageId: 'msg_diff',
+        stopped: true,
+        stopReason: 'end_turn',
+        reply: { role: 'assistant', content: recorded },
+      })
+    } else {
+      await observeAuditReply(prepared, 'msg_diff', recorded, deltas)
+    }
     const request = advance(original)
     ;(request.body.messages as unknown[])[1] = {
       role: 'assistant',
@@ -1593,8 +1609,9 @@ describe('message_thread_reply_diff', () => {
       const diffs = records.filter(
         ({ message }) => message === 'message_thread_reply_diff',
       )
-      expect(diffs).toHaveLength(level === 'debug' ? 1 : 0)
-      if (level === 'debug') {
+      const expectDiff = level === 'debug' && !continueThread
+      expect(diffs).toHaveLength(expectDiff ? 1 : 0)
+      if (expectDiff) {
         expect(diffs[0]?.level).toBe('debug')
         expect(records).toContainEqual(
           expect.objectContaining({
@@ -1604,8 +1621,24 @@ describe('message_thread_reply_diff', () => {
         )
       }
       const wire = outgoing.bodyText
-      expect(JSON.parse(wire).thread).toEqual({ type: 'create' })
-      return { diff: diffs[0]?.payload, wire }
+      expect(JSON.parse(wire).thread).toEqual(
+        continueThread
+          ? { type: 'continue', previous_message_id: 'msg_diff' }
+          : { type: 'create' },
+      )
+      const [record] = diffs
+      return {
+        diff: record?.payload,
+        line: record
+          ? formatLogLine(
+              record.level,
+              record.channel,
+              record.message,
+              record.payload,
+            )
+          : '',
+        wire,
+      }
     } finally {
       setLogLevel(oldLevel)
       __setLogTestSink(null)
@@ -1630,7 +1663,26 @@ describe('message_thread_reply_diff', () => {
       only_on: null,
     })
     expect(diff?.recorded_hash).not.toBe(diff?.received_hash)
-    expect(wire).toBe((await compare(recorded, received, 'info')).wire)
+    expect(wire).toBe(
+      (await compare(recorded, received, { level: 'info' })).wire,
+    )
+  })
+
+  test('reports the first of two changed reply blocks', async () => {
+    const { diff } = await compare(
+      [thinking, text, tool],
+      [thinking, edited, { ...tool, input: { path: 'edited-argument' } }],
+    )
+    expect(diff).toMatchObject({
+      block_index: 1,
+      recorded_type: 'text',
+      received_type: 'text',
+    })
+  })
+
+  test('does not log a reply difference on continuation', async () => {
+    const { diff } = await compare([text], [text], { continueThread: true })
+    expect(diff).toBeUndefined()
   })
 
   test('identifies a thinking block omitted before a matching text block', async () => {
@@ -1649,43 +1701,77 @@ describe('message_thread_reply_diff', () => {
     })
   })
 
+  test('identifies a thinking block inserted before a matching text block', async () => {
+    const { diff } = await compare([text], [thinking, text])
+    expect(diff).toMatchObject({
+      recorded_block_count: 1,
+      received_block_count: 2,
+      block_index: 0,
+      recorded_type: null,
+      received_type: 'thinking',
+      only_on: 'received',
+    })
+  })
+
+  test('reports redacted thinking without logging the redacted data', async () => {
+    const recorded = { type: 'redacted_thinking', data: 'opaque-recorded-data' }
+    const received = { ...recorded, data: 'opaque-received-data' }
+    const { diff, line } = await compare([text, recorded], [text, received])
+    expect(diff).toMatchObject({
+      block_index: 1,
+      recorded_type: 'redacted_thinking',
+      received_type: 'redacted_thinking',
+    })
+    expect(line).not.toContain(recorded.data)
+    expect(line).not.toContain(received.data)
+  })
+
+  test('reports a change to a reply recorded by direct completion', async () => {
+    const { diff } = await compare([text], [edited], { direct: true })
+    expect(diff).toMatchObject({
+      recorded_block_count: 1,
+      block_index: 0,
+      recorded_type: 'text',
+      received_type: 'text',
+    })
+  })
+
   test('identifies changed tool input without logging any reply content', async () => {
     const editedTool = { ...tool, input: { path: 'different-tool-argument' } }
-    const { diff } = await compare(
+    const { diff, line } = await compare(
       [text, tool, thinking],
       [text, editedTool, thinking],
     )
-    expect(diff).toMatchObject({
-      block_index: 1,
-      recorded_type: 'tool_use',
-      received_type: 'tool_use',
-      recorded_length: JSON.stringify(tool.input).length,
-      received_length: JSON.stringify(editedTool.input).length,
-      diff_chunk: null,
-      only_on: null,
-    })
-    const { diff: thinkingDiff } = await compare([thinking], [])
-    const { diff: textDiff } = await compare([text], [edited])
-    const logs = [diff, thinkingDiff, textDiff]
-      .map((payload) =>
-        formatLogLine(
-          'debug',
-          'message-threads',
-          'message_thread_reply_diff',
-          payload,
-        ),
-      )
-      .join('\n')
+    const { line: thinkingLine } = await compare([thinking], [])
+    const { line: textLine } = await compare([text], [edited])
+    const logs = [line, thinkingLine, textLine].join('\n')
     for (const secret of [
       text.text,
       edited.text,
       tool.id,
+      tool.name,
       tool.input.path,
       editedTool.input.path,
       thinking.thinking,
       thinking.signature,
     ])
       expect(logs).not.toContain(secret)
+    expect(diff).toStrictEqual({
+      event: 'message_thread_reply_diff',
+      recorded_block_count: 3,
+      received_block_count: 3,
+      block_index: 1,
+      recorded_type: 'tool_use',
+      received_type: 'tool_use',
+      recorded_length: JSON.stringify(tool.input).length,
+      received_length: JSON.stringify(editedTool.input).length,
+      recorded_signature_length: null,
+      received_signature_length: null,
+      recorded_hash: expect.stringMatching(/^[0-9a-f]{12}$/),
+      received_hash: expect.stringMatching(/^[0-9a-f]{12}$/),
+      diff_chunk: null,
+      only_on: null,
+    })
   })
 
   test('locates a thinking change across streamed chunk boundaries', async () => {
@@ -1696,11 +1782,8 @@ describe('message_thread_reply_diff', () => {
       thinking: `${prefix}🧪edited`,
       signature: 'other-signature',
     }
-    const { diff } = await compare(
-      [recorded],
-      [received],
-      'debug',
-      new Map([
+    const { diff } = await compare([recorded], [received], {
+      deltas: new Map([
         [
           0,
           [
@@ -1710,7 +1793,7 @@ describe('message_thread_reply_diff', () => {
           ],
         ],
       ]),
-    )
+    })
     expect(diff).toMatchObject({
       recorded_type: 'thinking',
       received_type: 'thinking',
@@ -1720,6 +1803,15 @@ describe('message_thread_reply_diff', () => {
       received_signature_length: received.signature.length,
       diff_chunk: [64, 128],
     })
+  })
+
+  test('reports an added text chunk after a full matching chunk', async () => {
+    const prefix = 'x'.repeat(64)
+    const { diff } = await compare(
+      [{ type: 'text', text: prefix }],
+      [{ type: 'text', text: `${prefix}a` }],
+    )
+    expect(diff).toMatchObject({ block_index: 0, diff_chunk: [64, 128] })
   })
 
   test('detects a same-length text change past the compared prefix', async () => {

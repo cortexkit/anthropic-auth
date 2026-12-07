@@ -440,7 +440,7 @@ test('Pi Prime uses direct dispatch even with a configured relay', async () => {
   }
 })
 
-test('Pi /claude queues lane start for the registered Anthropic model, not the legacy API', async () => {
+test('Pi /claude queues lane start only for the registered Anthropic provider and API', async () => {
   await fixture(false)
   const transcript = SessionManager.create(
     directory,
@@ -448,15 +448,21 @@ test('Pi /claude queues lane start for the registered Anthropic model, not the l
   )
   const { invoke, model, queued } = await laneStartCommand(transcript)
 
-  expect(await invoke(model)).toContain(
-    'Claude lane start queued in this session.',
-  )
+  const queuedNotice = 'Claude lane start queued in this session.'
+  const approved = await invoke(model)
+  expect(approved).toContain(queuedNotice)
   expect(queued).toHaveLength(1)
 
-  const refusal = await invoke({ ...model, api: 'anthropic-messages' })
-  expect(refusal).toBeTruthy()
-  expect(refusal).not.toContain('Claude lane start queued in this session.')
-  expect(queued).toHaveLength(1)
+  const unsupported: (typeof model)[] = [
+    { ...model, api: 'anthropic-messages' },
+    { ...model, provider: 'openai' },
+  ]
+  for (const candidate of unsupported) {
+    const refusal = await invoke(candidate)
+    expect(refusal).toBeTruthy()
+    expect(refusal).not.toContain(queuedNotice)
+    expect(queued).toHaveLength(1)
+  }
 })
 
 test.each(['string', 'single-block'] as const)(

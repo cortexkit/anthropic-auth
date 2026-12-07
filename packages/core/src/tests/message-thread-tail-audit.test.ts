@@ -724,7 +724,9 @@ test.each(['save', 'delete'] as const)(
       release.resolve()
       await retried.promise
       await store.drain()
-      expect(await store.load('session')).toEqual({
+      const path = join(store.directory, boundaryName)
+      expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({
+        v: 1,
         continued: true,
         tail: fresh,
       })
@@ -736,6 +738,107 @@ test.each(['save', 'delete'] as const)(
     }
   },
 )
+
+test.each([
+  'peer publishes during staging',
+  'file has the same ctime',
+] as const)(
+  'a contended tail save retry keeps the file when the %s',
+  async (condition) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-retry-publication-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const path = join(store.directory, boundaryName)
+    const peerPath = `${path}.peer`
+    const peerRecord = JSON.stringify({
+      v: 1,
+      continued: true,
+      tail: { ...boundaryTail, acceptedAt: 1_002 },
+    })
+    const initialRecord = JSON.stringify({
+      v: 1,
+      continued: false,
+      tail: boundaryTail,
+    })
+    const staged = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const acquire = lockFs.acquireRefreshFileLock
+    const write = filesystem.writeFile
+    const peerPublishes = condition === 'peer publishes during staging'
+    let attempts = 0
+    try {
+      store.changed('session', boundaryTail, false)
+      await store.drain()
+      expect(await readFile(path, 'utf8')).toBe(initialRecord)
+      const stamp = (await stat(path)).ctimeMs
+      if (peerPublishes) await writeFile(peerPath, peerRecord, { mode: 0o600 })
+      const lock = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+        async (options) => {
+          if (
+            options.path === join(store.directory, 'tails') &&
+            ++attempts === 1
+          )
+            return null
+          return acquire(options)
+        },
+      )
+      const stage = spyOn(filesystem, 'writeFile').mockImplementation(
+        async (target, data, options) => {
+          await write(target, data, options)
+          if (
+            peerPublishes &&
+            typeof target === 'string' &&
+            target.startsWith(`${path}.`)
+          ) {
+            staged.resolve()
+            await release.promise
+          }
+        },
+      )
+      const now = spyOn(Date, 'now').mockReturnValueOnce(
+        peerPublishes ? stamp + 1 : stamp,
+      )
+      try {
+        store.changed('session', replacementTail, false)
+        if (peerPublishes) {
+          await staged.promise
+          await filesystem.rename(peerPath, path)
+          release.resolve()
+        }
+        await store.drain()
+        expect(attempts).toBe(2)
+        expect(await readFile(path, 'utf8')).toBe(
+          peerPublishes ? peerRecord : initialRecord,
+        )
+      } finally {
+        release.resolve()
+        store.close()
+        try {
+          await store.drain()
+        } finally {
+          now.mockRestore()
+          stage.mockRestore()
+          lock.mockRestore()
+        }
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test('tail store close rejects a new save', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-save-after-close-'))
+  const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+  try {
+    store.close()
+    store.changed('session', boundaryTail, false)
+    await store.drain()
+    expect(await readdir(root)).toEqual([])
+  } finally {
+    store.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 test.each(['drain', 'close'] as const)(
   'tail store %s stops retrying after its completion',
