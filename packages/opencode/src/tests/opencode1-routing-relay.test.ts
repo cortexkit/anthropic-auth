@@ -32,8 +32,11 @@ import {
 } from './support/opencode1-test-context'
 import { extractUrl, MESSAGES_URL } from './test-fetch'
 
+// Hooks have their own deadlines. Allow time for fixture I/O and for teardown
+// to join a timed-out body before the next case replaces its mocks.
+const FIXTURE_HOOK_TIMEOUT_MS = 30_000
 const ctx = createOpencode1TestContext()
-installOpencode1TestHooks(ctx)
+installOpencode1TestHooks(ctx, { teardownTimeoutMs: FIXTURE_HOOK_TIMEOUT_MS })
 const relayTest = createOpencode1Test(ctx)
 const globals = globalThis as Record<symbol, unknown>
 const key = Symbol.for('cortexkit.routing')
@@ -133,7 +136,10 @@ describe('OC1 shared routing relay', () => {
     timing.mark('setup start')
   })
   // Each case installs its own pool before loading the plugin.
-  installLoaderSetup(ctx, { migrateEmptyPool: false })
+  installLoaderSetup(ctx, {
+    migrateEmptyPool: false,
+    teardownTimeoutMs: FIXTURE_HOOK_TIMEOUT_MS,
+  })
   beforeEach(() => timing?.mark('setup complete (no empty pool migration)'))
 
   async function fixture(
@@ -414,6 +420,10 @@ describe('OC1 shared routing relay', () => {
       },
     })
     trace.mark('plugin creation end; loader start')
+    const handles = getPluginTestHandles(plugin)
+    // Disposing the plugin stops future refreshes but does not join the
+    // startup refresh. Finish it before restoring this case's fetch and pool.
+    getBodyLifetime(ctx).trackDetached(handles.fallbackRefreshReady)
     const loader = (await plugin.auth!.loader!(
       async () => ({
         type: 'oauth',
@@ -457,7 +467,7 @@ describe('OC1 shared routing relay', () => {
       sends,
       send,
       bodies,
-      ...getPluginTestHandles(plugin),
+      ...handles,
     }
   }
 
@@ -1430,11 +1440,14 @@ describe('OC1 shared routing relay', () => {
   }
 
   for (const mode of ['main-first', 'fallback-first'] as const) {
-    test.each([true, false])(
-      `${mode} allows confirmed paid fallback only after a null retry probe (%s)`,
-      async (advised) => {
+    describe(mode, () => {
+      let f: Awaited<ReturnType<typeof fixture>>
+      // Offline migration uses durable filesystem writes. Keep it out of the
+      // request test's deadline, and give each case its own migrated pool.
+      beforeEach(() => {
+        timing!.mark(`${mode} paid fallback setup`)
         let sends = 0
-        const f = await fixture(
+        const setup = fixture(
           'paid backup',
           () =>
             ++sends === 1
@@ -1442,27 +1455,40 @@ describe('OC1 shared routing relay', () => {
               : new Response('paid'),
           undefined,
           mode,
-        )
-        let asks = 0
-        setRouting(() => ({
-          accountFor: async () =>
-            ++asks === 1 || advised
-              ? { account_id: syntheticMainAccountUuid, credential_id: 'local' }
-              : null,
-        }))
-        const response = await f.send()
-        expect(asks).toBe(2)
-        expect(response.status).toBe(advised ? 429 : 200)
-        expect(await response.text()).toBe(
-          advised ? 'usage limit reached' : 'paid',
-        )
-        expect(f.sends).toEqual(
-          advised
-            ? ['Bearer sk-ant-oat01-main-access']
-            : ['Bearer sk-ant-oat01-main-access', 'Bearer paid-key'],
-        )
-      },
-    )
+        ).then((installed) => {
+          f = installed
+        })
+        getBodyLifetime(ctx).trackDetached(setup)
+        return setup
+      }, FIXTURE_HOOK_TIMEOUT_MS)
+
+      test.each([true, false])(
+        `${mode} allows confirmed paid fallback only after a null retry probe (%s)`,
+        async (advised) => {
+          let asks = 0
+          setRouting(() => ({
+            accountFor: async () =>
+              ++asks === 1 || advised
+                ? {
+                    account_id: syntheticMainAccountUuid,
+                    credential_id: 'local',
+                  }
+                : null,
+          }))
+          const response = await f.send()
+          expect(asks).toBe(2)
+          expect(response.status).toBe(advised ? 429 : 200)
+          expect(await response.text()).toBe(
+            advised ? 'usage limit reached' : 'paid',
+          )
+          expect(f.sends).toEqual(
+            advised
+              ? ['Bearer sk-ant-oat01-main-access']
+              : ['Bearer sk-ant-oat01-main-access', 'Bearer paid-key'],
+          )
+        },
+      )
+    })
   }
 
   for (const [mode, quotaMode] of [
