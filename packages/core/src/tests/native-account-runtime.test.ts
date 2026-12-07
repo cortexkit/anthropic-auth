@@ -60,6 +60,7 @@ import {
 } from '../pool-paths.ts'
 import { createNativePoolStore, nativePoolStoreLocks } from '../pool-store.ts'
 import { effectiveRelayStatus, effectiveRelayTransport } from '../relay.ts'
+import { StickySessionRouter } from '../sticky-routing.ts'
 import { initializeNativeTestAuthority } from './native-authority-fixture.ts'
 import { holdNativeRelayLock } from './native-relay-lock-fixture.ts'
 import { createTestLifetimeSuite } from './test-lifetime.ts'
@@ -853,6 +854,32 @@ async function fixture(
 test('native runtime reports the selected local settings file', async () => {
   const f = await fixture()
   expect(await f.runtime.getSettingsPath()).toBe(f.paths.config)
+})
+
+test('native runtime closes its vault sticky router', async () => {
+  const f = await fixture()
+  const seen: StickySessionRouter[] = []
+  const drain = StickySessionRouter.prototype.drain
+  const observe = spyOn(
+    StickySessionRouter.prototype,
+    'drain',
+  ).mockImplementation(function (this: StickySessionRouter) {
+    seen.push(this)
+    return drain.call(this)
+  })
+  try {
+    await f.runtime.drainRoutingPublications()
+  } finally {
+    observe.mockRestore()
+  }
+  expect(seen).toHaveLength(1)
+  const close = spyOn(seen[0]!, 'close')
+  try {
+    await f.runtime.close()
+    expect(close.mock.calls.length).toBe(1)
+  } finally {
+    close.mockRestore()
+  }
 })
 
 test('native facade reads no legacy authority and does not import legacy persistence', async () => {

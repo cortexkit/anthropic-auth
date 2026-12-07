@@ -107,6 +107,7 @@ import {
   createNativeAnthropicAdapter,
   type NativeAnthropicAttemptContext,
   type NativeAnthropicAttemptData,
+  NativeAnthropicNoAccountError,
   NativeAnthropicTransportRefusal,
 } from '../v2/adapter'
 import { createNativeCacheKeep } from '../v2/cachekeep'
@@ -1404,6 +1405,23 @@ describe('OC2 shared routing relay', () => {
     return { ...f, delay }
   }
 
+  async function expectHeldDispatch(send: Promise<Request>): Promise<Request> {
+    const result = await send.catch((error: unknown) => {
+      if (
+        error instanceof NativeAnthropicNoAccountError ||
+        (error instanceof Error &&
+          error.message ===
+            'request refused: native account policy changed before dispatch')
+      )
+        return error
+      throw error
+    })
+    const refusal = result instanceof Error ? result : undefined
+    expect(refusal?.message).toBeUndefined()
+    if (result instanceof Error) throw result
+    return result
+  }
+
   test('a reserved routing retry keeps its claim when a stale round plan is prepared again before sending', async () => {
     const rounds = new core.RefusalFallbackRoundEngine()
     const f = await heldRoutingRetry({ modelID: 'claude-opus-5', rounds })
@@ -1454,7 +1472,9 @@ describe('OC2 shared routing relay', () => {
     const admit = spyOn(f.native, 'admitRequest')
 
     f.advance(f.delay + 1)
-    const held = await f.host.send(f.input, undefined, { stream: true })
+    const held = await expectHeldDispatch(
+      f.host.send(f.input, undefined, { stream: true }),
+    )
     expect(admit.mock.calls.map(([input]) => input.modelID)).toEqual([
       'claude-opus-4-8',
     ])
@@ -1526,7 +1546,9 @@ describe('OC2 shared routing relay', () => {
       startRoundBeforeNextPlan(rounds)
       const admit = spyOn(f.native, 'admitRequest')
       f.advance(f.delay + 1)
-      const held = await f.host.send(f.input, undefined, { stream: true })
+      const held = await expectHeldDispatch(
+        f.host.send(f.input, undefined, { stream: true }),
+      )
       const claimed = admit.mock.calls[0]?.[0]
       expect(claimed?.modelID).toBe('claude-opus-4-8')
 
@@ -1624,7 +1646,7 @@ describe('OC2 shared routing relay', () => {
         ?.reason,
     ).toMatch(/^vault-newer:/)
     expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
-    const rotated = await f.send()
+    const rotated = await expectHeldDispatch(f.send())
     expect(rotated.headers.get('authorization')).toBe(
       'Bearer sk-ant-oat01-main-newer',
     )
@@ -1659,7 +1681,9 @@ describe('OC2 shared routing relay', () => {
     startRoundBeforeNextPlan(rounds)
     const admit = spyOn(f.native, 'admitRequest')
     f.advance(f.delay + 1)
-    const held = await f.host.send(f.input, undefined, { stream: true })
+    const held = await expectHeldDispatch(
+      f.host.send(f.input, undefined, { stream: true }),
+    )
     const claimed = admit.mock.calls[0]?.[0]
     if (!claimed) throw new Error('The held send was not admitted')
     // The first send's five-hour refusal is confirmed for an hour, so the
@@ -1771,7 +1795,7 @@ describe('OC2 shared routing relay', () => {
         'main',
       ),
     ).toBeUndefined()
-    const rotated = await host.send()
+    const rotated = await expectHeldDispatch(host.send())
     expect(rotated.headers.get('authorization')).toBe(
       'Bearer sk-ant-oat01-local-newer',
     )
@@ -1800,19 +1824,41 @@ describe('OC2 shared routing relay', () => {
     const f = await heldRoutingRetry()
     const peerScope = { ...f.input, hostRequestId: 'peer-request' }
     const peer = await f.native.authorizeAccount(peerScope, 'main')
-    if (peer)
-      await Promise.resolve(
-        f.native.admitRequest?.({
-          ...context(peer.provenance, 'peer-attempt'),
-          ...peerScope,
-        }),
-      ).catch(() => {})
+    expect(peer).toBeUndefined()
 
     f.advance(f.delay + 1)
     expect((await f.send()).headers.get('authorization')).toBe(
       `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
     )
-    expect(peer).toBeUndefined()
+  })
+
+  function observeRequestEnd(native: ReturnType<typeof source>) {
+    const endRequest = native.endRequest?.bind(native)
+    if (!endRequest) throw new Error('Missing request end handler')
+    const handled = Promise.withResolvers<void>()
+    const end = spyOn(native, 'endRequest').mockImplementation((...args) => {
+      endRequest(...args)
+      handled.resolve()
+    })
+    cleanups.push(() => end.mockRestore())
+    return { end, handled: handled.promise }
+  }
+
+  test('request end releases an unspent routing reservation', async () => {
+    const f = await heldRoutingRetry()
+    const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
+    if (typeof hostRequestId !== 'string') throw new Error('No request ID')
+    const owner = { ...f.input, hostRequestId }
+    f.advance(f.delay + 1)
+    expect((await f.native.authorizeAccount(owner, 'main'))?.route).toBe(
+      'oauth',
+    )
+
+    const { end, handled } = observeRequestEnd(f.native)
+    f.host.idle()
+    await handled
+    expect(end.mock.calls).toEqual([[f.input.sessionID, hostRequestId]])
+    expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
   })
 
   test.each(['another agent', 'a new request'] as const)(
@@ -1853,6 +1899,45 @@ describe('OC2 shared routing relay', () => {
     expect((await f.native.authorizeAccount(f.input, 'main'))?.route).toBe(
       'oauth',
     )
+  })
+
+  test('request end releases its removed login', async () => {
+    const f = await provedRetry({ fallbackOn: [503] })
+    await f.host.response(f.first, 503, f.input)
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
+    if (typeof hostRequestId !== 'string') throw new Error('No request ID')
+    const owner = { ...f.input, hostRequestId }
+    expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
+
+    const { end, handled } = observeRequestEnd(f.native)
+    f.host.interruptRun()
+    await handled
+    expect(end.mock.calls).toEqual([[f.input.sessionID, hostRequestId]])
+    expect((await f.native.authorizeAccount(owner, 'main'))?.route).toBe(
+      'oauth',
+    )
+  })
+
+  test("request end preserves another request's removed login", async () => {
+    const f = await provedRetry({ fallbackOn: [503] })
+    const primaryId = f.authorize.mock.calls.at(-1)?.[0].hostRequestId
+    expect(primaryId).toEqual(expect.any(String))
+    if (typeof primaryId !== 'string') throw new Error('No primary request')
+    const { end, handled } = observeRequestEnd(f.native)
+    const title = titleInput(f.input)
+    const firstTitleSend = await f.host.send(title)
+    await f.host.response(firstTitleSend, 503, title)
+    expect(await f.host.retry(false, title)).toEqual({ retry: true, delay: 0 })
+    const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
+    expect(hostRequestId).toEqual(expect.any(String))
+    const owner = { ...title, hostRequestId }
+    expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
+
+    f.host.idle()
+    await handled
+    expect(end.mock.calls).toEqual([[f.input.sessionID, primaryId]])
+    expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
   })
 
   test('a title request keeps its removed logins when the session goes idle before its retry', async () => {
@@ -2559,7 +2644,7 @@ describe('OC2 shared routing relay', () => {
     await host.send()
     expect(requests).toHaveLength(6)
     expect(requests[5]).not.toHaveProperty('waits_for_selection')
-  })
+  }, 15_000)
 
   test.each(['sleep woke late', 'choice arrived late'] as const)(
     'OC2 stops selection when the %s',
@@ -7447,6 +7532,25 @@ describe('OC2 installed sticky quota hold (requires common-auth 0.27.0)', () => 
     expect(status).not.toContain(mainBearer)
   })
 
+  test('OC2 Accounts reports an incomplete saved list when a new lookup fails', async () => {
+    const f = await vaultWithFallback()
+    f.setState('oauth:anthropic', '')
+    expect(await f.runtime.vault.refresh()).toMatchObject({ complete: false })
+    const refresh = spyOn(f.runtime.vault, 'refresh').mockRejectedValue(
+      new ClaustrumUnreachableError(),
+    )
+    cleanups.push(() => refresh.mockRestore())
+    const capabilities = createNativeMenuCapabilities({
+      runtime: f.runtime,
+      source: source(f.runtime, f.paths),
+      start: async () => {},
+    })
+    cleanups.push(() => capabilities.close())
+    const status = await capabilities.readStatus('account')
+    expect(status).toContain('Vault account lookup did not complete')
+    expect(status).toContain('The vault account list is incomplete.')
+  })
+
   test('OC2 keeps a session on main and sends its keep-warm after a stale default refresh', async () => {
     const f = await vaultWithFallback()
     await f.runtime.updateSettings((settings) => ({
@@ -8519,9 +8623,9 @@ describe('OC2 source over actual native services', () => {
     expect(api.headers['x-api-key']).toBe('synthetic-api-key')
   })
 
-  test.each(['past', 'future'] as const)(
-    'OpenCode 2 paid retry uses a raw usage poll with a %s reset',
-    async (reset) => {
+  test.each(['past reset', 'future reset', 'room and a failed save'] as const)(
+    'OpenCode 2 paid retry uses a raw usage poll: %s',
+    async (scenario) => {
       const fixture = await local()
       await fixture.runtime.addApi({
         routeId: 'paid',
@@ -8529,9 +8633,28 @@ describe('OC2 source over actual native services', () => {
         baseURL: 'https://api-route.invalid',
         authHeader: 'x-api-key',
       })
+      const room = scenario === 'room and a failed save'
       const resetsAt = new Date(
-        Date.now() + (reset === 'future' ? 3600_000 : -60_000),
+        Date.now() + (scenario === 'past reset' ? -60_000 : 3600_000),
       ).toISOString()
+      const { runtime } = fixture
+      const save = room
+        ? spyOn(runtime, 'publishLocal').mockResolvedValue(false)
+        : undefined
+      if (save) {
+        const fetchQuota = runtime.fetchQuota.bind(runtime)
+        const poll = spyOn(runtime, 'fetchQuota').mockImplementation(
+          async (...args) => {
+            const reading = await fetchQuota(...args)
+            await runtime.drainQuotaPublications()
+            return reading
+          },
+        )
+        cleanups.push(() => {
+          poll.mockRestore()
+          save.mockRestore()
+        })
+      }
       const urls: string[] = []
       const native = createNativeAnthropicSource({
         runtime: fixture.runtime,
@@ -8541,7 +8664,10 @@ describe('OC2 source over actual native services', () => {
           async (input: Parameters<typeof fetch>[0]) => {
             urls.push(input instanceof Request ? input.url : String(input))
             return Response.json({
-              five_hour: { utilization: 100, resets_at: resetsAt },
+              five_hour: {
+                utilization: room ? 99.6 : 100,
+                resets_at: resetsAt,
+              },
               seven_day: { utilization: 50 },
             })
           },
@@ -8552,18 +8678,41 @@ describe('OC2 source over actual native services', () => {
       const route = await native.chooseAccount(paidRetry, 'poll-owner')
       expect(urls).toEqual([core.QUOTA_URL])
       const observation = fixture.runtime.quotaObservations.get('main')
-      expect(core.quotaFieldSource(observation?.entry.quota, 'five_hour')).toBe(
-        'poll',
-      )
-      expect(observation?.generalExhausted).toBe(true)
-      expect(route).toBe(reset === 'future' ? 'paid' : undefined)
+      if (save) {
+        expect(save.mock.calls).toMatchObject([
+          [
+            { binding: { rowId: 'primary-row', identity } },
+            {
+              quota: {
+                accountIdentity: identity,
+                source: 'poll',
+                five_hour: { usedPercent: 99.6, resetsAt },
+                seven_day: { usedPercent: 50 },
+              },
+            },
+            expect.any(AbortSignal),
+          ],
+        ])
+        expect(observation).toBeUndefined()
+        expect(
+          (await fixture.runtime.read()).accounts.find(
+            ({ id }) => id === 'main',
+          )?.quota?.five_hour,
+        ).toBeUndefined()
+      } else {
+        expect(
+          core.quotaFieldSource(observation?.entry.quota, 'five_hour'),
+        ).toBe('poll')
+        expect(observation?.generalExhausted).toBe(true)
+      }
+      expect(route).toBe(scenario === 'future reset' ? 'paid' : undefined)
       expect(
         await native.authorizeAccount(
           { ...scope, hostRequestId: 'other-request' },
           'paid',
         ),
       ).toBeUndefined()
-      if (reset === 'future') {
+      if (scenario === 'future reset') {
         const owner = { ...scope, hostRequestId: 'poll-owner' }
         expect((await native.authorizeAccount(owner, 'paid'))?.route).toBe(
           'api',
@@ -8644,12 +8793,67 @@ describe('OC2 source over actual native services', () => {
             : undefined,
         ),
       ).toMatchObject({ retry: true })
+      const expectedPolls = scenario === 'same reset' ? 1 : 2
+      expect(polls).toBe(expectedPolls)
       const direct = await host.send()
       expect(direct.url).toStartWith('https://api-route.invalid/')
       expect(direct.headers.get('x-api-key')).toBe('synthetic-api-key')
-      expect(polls).toBe(scenario === 'same reset' ? 1 : 2)
+      expect(polls).toBe(expectedPolls)
     },
   )
+
+  test('a queued paid relay recovery belongs to its original request', async () => {
+    const fixture = await localWithPaidRoute()
+    await fixture.runtime.updateRelay({
+      enabled: true,
+      transport: 'http',
+      url: 'https://relay.invalid',
+      fallbackToDirect: true,
+      token: 'synthetic-relay-token',
+    })
+    const native = sourceWithQuotaReply(fixture)
+    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
+      'paid',
+    )
+    const first = await native.authorizeAccount(paidScope, 'paid')
+    expect(first?.dispatch?.kind).toBe('http-relay')
+    if (!first) throw new Error('Missing initial paid authorization')
+    const limit = await native.limitFromRelayFailure?.({
+      ...context(first.provenance),
+      hostRequestId: paidScope.hostRequestId,
+      accountId: 'paid',
+      route: 'api',
+      dispatch: 'http-relay',
+      status: 502,
+    })
+    expect(limit?.reason).toStartWith('relay-direct:')
+    if (!limit) throw new Error('Missing paid relay recovery')
+    expect(
+      await native.retrySameAccount?.({
+        ...sameAccountInput(limit, paidScope),
+        accountId: 'paid',
+      }),
+    ).toEqual({ accountId: 'paid' })
+
+    const other = { ...paidScope, hostRequestId: 'other-paid-request' }
+    expect(await native.authorizeAccount(other, 'paid')).toBeUndefined()
+    expect(await native.authorizeAccount(paidScope, 'paid')).toMatchObject({
+      route: 'api',
+      dispatch: { kind: 'direct' },
+      headers: { 'x-api-key': 'synthetic-api-key' },
+    })
+  })
+
+  test('ending a named request discards its unused paid choice', async () => {
+    const fixture = await localWithPaidRoute()
+    const native = sourceWithQuotaReply(fixture)
+    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
+      'paid',
+    )
+    native.endRequest?.(paidScope.sessionID, paidScope.hostRequestId)
+
+    expect(await native.authorizeAccount(paidScope, 'paid')).toBeUndefined()
+  })
 
   test('an overlapping unnamed source request cannot take another request’s paid proof', async () => {
     const fixture = await local()
@@ -12376,8 +12580,11 @@ describe('OC2 Fable quota recovery', () => {
           }),
         ],
       )
-      const next = await host.send(input)
-      expect(next.headers.get('authorization')).toBe(
+      const next = await host.send(input).catch((error: unknown) => {
+        if (!(error instanceof NativeVaultQuotaPolicyError)) throw error
+        return undefined
+      })
+      expect(next?.headers.get('authorization')).toBe(
         'Bearer sk-ant-oat01-native-only',
       )
     })

@@ -317,11 +317,12 @@ describe('scoped enrollment is explicit', () => {
     try {
       expect(await runtime.vault.refresh()).toMatchObject({ complete: false })
       const incomplete = await openClaudeMenu(plugin, sessionId)
-      expect(
-        incomplete.menu.sections
-          .find((section) => section.id === 'Accounts')
-          ?.lines.join('\n'),
-      ).toContain(notice)
+      const incompleteStatus = (
+        incomplete.menu.sections.find((section) => section.id === 'Accounts')
+          ?.lines ?? []
+      ).join('\n')
+      expect(incompleteStatus).toContain(notice)
+      expect(incompleteStatus).toContain('[main] enabled — vault')
     } finally {
       await runtime.close()
     }

@@ -6,6 +6,7 @@ import {
   acquireNativeAccountRuntime,
   createNativePoolStore,
   type NativeAccountRuntime,
+  type NativeAccountView,
   type NativeCustodyClient,
   type OAuthQuotaSnapshot,
   type ProviderAccountUuid,
@@ -102,6 +103,54 @@ test('OpenCode 2 sweeps old local poll fields while the serving account receives
   deferCleanup(() => lifecycle.dispose())
   await (await tick.promise)()
   expect(calls).toEqual(['main'])
+})
+
+test('OpenCode 2 quota backoff leaves other sweep work eligible', async () => {
+  const now = Date.now()
+  const accounts: NativeAccountView[] = [
+    {
+      id: 'main',
+      source: 'local',
+      type: 'oauth',
+      enabled: true,
+      lastQuotaRefreshError: {
+        message: 'Synthetic usage refusal',
+        status: 429,
+        checkedAt: now,
+        nextRetryAt: now + 60_000,
+      },
+    },
+    { id: 'fallback', source: 'local', type: 'oauth', enabled: true },
+  ]
+  const tick = Promise.withResolvers<() => unknown>()
+  const quotaCalls: string[] = []
+  const profileCalls: string[] = []
+  const runtime = {
+    async read() {
+      return {
+        mode: 'local',
+        policyStorage: { quota: { enabled: true } },
+        accounts,
+      }
+    },
+    vault: {
+      watch(options: Parameters<NativeAccountRuntime['vault']['watch']>[0]) {
+        tick.resolve(() => options.onRefresh?.())
+        return { ready: Promise.resolve(), close() {} }
+      },
+    },
+    async fetchQuota(id: string) {
+      quotaCalls.push(id)
+    },
+    async fetchProfile(id: string) {
+      profileCalls.push(id)
+    },
+  } as unknown as NativeAccountRuntime
+  const lifecycle = startNativeAnthropicLifecycle(runtime)
+  deferCleanup(() => lifecycle.dispose())
+  await (await tick.promise)()
+  expect(quotaCalls).toEqual(['fallback'])
+  expect(profileCalls).toEqual(['main', 'fallback'])
 })
 
 for (const mode of ['claustrum', 'local'] as const) {
@@ -261,6 +310,22 @@ for (const mode of ['claustrum', 'local'] as const) {
       now = initial + 59_999
       await tick()
       expect(quotaRequests).toBe(1)
+
+      if (mode === 'local') {
+        const foregroundCalls: string[] = []
+        const foreground: typeof fetch = Object.assign(
+          async (input: Parameters<typeof fetch>[0]) => {
+            foregroundCalls.push(String(input))
+            return new Response('synthetic refusal', { status: 403 })
+          },
+          { preconnect: fetch.preconnect },
+        )
+        const refusal = await runtime
+          .fetchQuota('main', foreground)
+          .catch((error: unknown) => error)
+        expect(foregroundCalls).toEqual([QUOTA_URL])
+        expect(refusal).toMatchObject({ status: 403 })
+      }
 
       now = initial + 60_000
       await tick()

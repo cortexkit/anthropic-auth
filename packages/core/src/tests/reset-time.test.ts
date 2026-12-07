@@ -158,6 +158,21 @@ if (process.env.TZ !== testZone) {
     }
   })
 
+  test('a zone-less quota window does not expire before the fractional reset', () => {
+    const quotaWindow = window(0, `${zoneLess}.125`)
+    expect(quotaWindowHasReset(quotaWindow, reset + 124)).toBe(false)
+    expect(quotaWindowHasReset(quotaWindow, reset + 125)).toBe(true)
+  })
+
+  test('a malformed reset keeps the confirmed sticky blocker without a reset time', () => {
+    expect(
+      stickyQuotaBlockerInForce({
+        quota: exhaustedQuota('not-a-date'),
+        now,
+      }),
+    ).toEqual({ reason: 'five-hour', limitName: '5-hour' })
+  })
+
   test('quota refusal timing reports the UTC reset', () => {
     const timing = (resetsAt: string) =>
       quotaRefusalTiming({
