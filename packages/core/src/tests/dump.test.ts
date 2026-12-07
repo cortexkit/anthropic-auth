@@ -424,6 +424,37 @@ test('a detached request dump cannot seed the diff baseline after restart', asyn
   expect(JSON.parse(await readFile(metaPath, 'utf8')).diff).toBeNull()
 })
 
+test('a rejected response sidecar is not written after cancellation', async () => {
+  const dumpDir = await mkdtemp(join(tmpdir(), 'thread-dump-sidecar-abort-'))
+  dumpDirs.push(dumpDir)
+  process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = dumpDir
+  setDumpEnabled(true)
+  const controller = new AbortController()
+  const handle = await dumpDirectRequest({
+    affinity: 'ses-thread-sidecar-abort',
+    status: 400,
+    bodyText: '{"thread":{"type":"create"}}',
+    diffBaseline: false,
+    signals: [controller.signal],
+  })
+  expect(handle).not.toBeNull()
+  const requestFiles = (await readdir(dumpDir)).sort()
+  expect(requestFiles).toHaveLength(3)
+
+  controller.abort()
+  expect(
+    await Promise.race([
+      dumpResponseArtifact(handle, {
+        status: 400,
+        message: null,
+        complete: false,
+      }).then(() => 'finished'),
+      Bun.sleep(1_000).then(() => 'deadline'),
+    ]),
+  ).toBe('finished')
+  expect((await readdir(dumpDir)).sort()).toEqual(requestFiles)
+})
+
 test('recognizes a tagged prewarm as the latest same-session restart baseline', async () => {
   const dumpDir = await mkdtemp(
     join(tmpdir(), 'opencode-anthropic-auth-dumps-test-'),
