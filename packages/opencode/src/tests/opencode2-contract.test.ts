@@ -255,6 +255,54 @@ describe('OpenCode 2 published installation contract', () => {
     }
   })
 
+  test('a host that refuses the interrupted event type can finish that listener before disposal returns', async () => {
+    const stopped = Promise.withResolvers<boolean>()
+    const release = Promise.withResolvers<void>()
+    const native = await installNativeAnthropic(
+      {
+        session: new Hooks(),
+        event: {
+          subscribe: async function* (options) {
+            const signal = options?.signal
+            if (
+              !signal ||
+              !options?.types?.some(
+                (type) => type === 'session.execution.interrupted',
+              )
+            )
+              return
+            if (!signal.aborted) {
+              await Promise.race([
+                new Promise<void>((resolve) => {
+                  signal.addEventListener('abort', () => resolve(), {
+                    once: true,
+                  })
+                }),
+                Bun.sleep(500),
+              ])
+            }
+            stopped.resolve(signal.aborted)
+            await release.promise
+            throw new Error('unknown event type')
+          },
+        },
+      },
+      { source: source() },
+      { credential: preparedAnthropicCredential },
+    )
+    const disposed = native
+      .dispose()
+      .then(() => 'disposed' as const)
+      .catch((error: unknown) => error)
+    try {
+      expect(await Promise.race([stopped.promise, Bun.sleep(500)])).toBe(true)
+      expect(await Promise.race([disposed, Bun.sleep(30)])).toBeUndefined()
+    } finally {
+      release.resolve()
+      expect(await Promise.race([disposed, Bun.sleep(500)])).toBe('disposed')
+    }
+  })
+
   test('an API-key transport failure cannot leave an installer busy lease behind', async () => {
     const hooks = new Hooks()
     let now = Date.now()

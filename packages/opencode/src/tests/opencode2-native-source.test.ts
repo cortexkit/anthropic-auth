@@ -4896,6 +4896,42 @@ test.each(['installer', 'session'] as const)(
   },
 )
 
+test('installer signal guards a deferred pin during parent cancellation', async () => {
+  const parent = new AbortController()
+  const child = new AbortController()
+  const entered = Promise.withResolvers<void>()
+  const ready = entered.promise.then(() => true)
+  const release = Promise.withResolvers<void>()
+  const finished = Promise.withResolvers<void>()
+  const ended = Promise.withResolvers<unknown>()
+  const published: string[] = []
+  const reason = new Error('parent request ended')
+  const result = core
+    .runWithRequestSignal(parent.signal, () => {
+      const work = core.runWithChildRequestSignal(child.signal, async () => {
+        core.commitRequestChange(() => published.push('main'))
+        entered.resolve()
+        await release.promise
+        finished.resolve()
+      })
+      void work.then(ended.resolve, ended.resolve)
+      return work
+    })
+    .catch((error: unknown) => error)
+  try {
+    expect(await Promise.race([ready, Bun.sleep(500)])).toBe(true)
+    parent.abort(reason)
+    expect(await Promise.race([result, Bun.sleep(500)])).toBe(reason)
+    expect(await Promise.race([ended.promise, Bun.sleep(500)])).toBe(reason)
+    expect(child.signal.aborted).toBe(false)
+  } finally {
+    release.resolve()
+    await Promise.race([finished.promise, Bun.sleep(500)])
+    await Bun.sleep(0)
+  }
+  expect(published).toEqual([])
+})
+
 test.each([
   'choose',
   'authorize',
@@ -4973,46 +5009,92 @@ test.each([
   },
 )
 
-test('installer signal interrupts vault failure reporting without preparing a late retry', async () => {
-  const { runtime, paths } = await vault([7, 8])
-  const native = source(runtime, paths)
-  const serving = await native.authorizeAccount(scope, 'main')
-  if (!serving) throw new Error('Missing authorization for 401')
-  const entered = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
-  const report = spyOn(runtime.vault, 'reportFailure').mockImplementation(
-    () => {
-      entered.resolve()
+test('installer signal interrupts the production source model resolver before reading accounts', async () => {
+  const { runtime, paths } = await local()
+  const entered = Promise.withResolvers<AbortSignal | undefined>()
+  const release = Promise.withResolvers<string>()
+  const native = createNativeAnthropicSource({
+    runtime,
+    paths,
+    requestOptions: () => ({}),
+    resolveModelId: ({ signal }) => {
+      entered.resolve(signal)
       return release.promise
     },
-  )
-  const prepare = spyOn(runtime.vault, 'prepareRetry')
+  })
+  cleanups.push(() => native.close())
+  const read = spyOn(runtime, 'read')
   const abort = new AbortController()
+  const reason = new Error('account selection hook closed')
   const result = Promise.resolve(
-    native.limitFromResponse?.({
-      ...context(serving.provenance),
-      status: 401,
-      headers: new Headers(),
-      body: async () => '{}',
-      signal: abort.signal,
-    }),
+    native.chooseAccount({ ...scope, signal: abort.signal }),
   ).catch((error: unknown) => error)
   try {
-    await entered.promise
-    const reason = new Error('response hook closed')
+    const signal = await Promise.race([entered.promise, Bun.sleep(500)])
+    expect(signal).toBeInstanceOf(AbortSignal)
     abort.abort(reason)
-    expect(
-      await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
-    ).toBe(reason)
+    expect(await Promise.race([result, Bun.sleep(500)])).toBe(reason)
+    expect(signal instanceof AbortSignal && signal.aborted).toBe(true)
   } finally {
-    release.resolve()
-    await result
+    release.resolve(scope.modelID)
+    await Promise.race([result, Bun.sleep(500)])
+    await Bun.sleep(0)
+    const reads = read.mock.calls.length
+    read.mockRestore()
+    expect(reads).toBe(0)
   }
-  await Bun.sleep(0)
-  expect(prepare).not.toHaveBeenCalled()
-  prepare.mockRestore()
-  report.mockRestore()
 })
+
+test.each(['hook abort', 'session deletion'] as const)(
+  'installer signal interrupts vault failure reporting without preparing a late retry after %s',
+  async (stop) => {
+    const { runtime, paths } = await vault([7, 8])
+    const native = source(runtime, paths)
+    const serving = await native.authorizeAccount(scope, 'main')
+    if (!serving) throw new Error('Missing authorization for 401')
+    const entered = Promise.withResolvers<void>()
+    const ready = entered.promise.then(() => true)
+    const release = Promise.withResolvers<void>()
+    const report = spyOn(runtime.vault, 'reportFailure').mockImplementation(
+      () => {
+        entered.resolve()
+        return release.promise
+      },
+    )
+    const prepare = spyOn(runtime.vault, 'prepareRetry')
+    const abort = new AbortController()
+    const result = Promise.resolve(
+      native.limitFromResponse?.({
+        ...context(serving.provenance),
+        status: 401,
+        headers: new Headers(),
+        body: async () => '{}',
+        signal: abort.signal,
+      }),
+    ).catch((error: unknown) => error)
+    try {
+      expect(await Promise.race([ready, Bun.sleep(500)])).toBe(true)
+      const reason = new Error('response hook closed')
+      if (stop === 'hook abort') abort.abort(reason)
+      else native.forgetSession?.(scope.sessionID)
+      const error = await Promise.race([result, Bun.sleep(500)])
+      if (stop === 'hook abort') expect(error).toBe(reason)
+      else {
+        expect(error).toBeInstanceOf(DOMException)
+        expect(error).toMatchObject({ name: 'AbortError' })
+        expect(abort.signal.aborted).toBe(false)
+      }
+    } finally {
+      release.resolve()
+      await Promise.race([result, Bun.sleep(500)])
+      await Bun.sleep(0)
+      const preparations = prepare.mock.calls.length
+      prepare.mockRestore()
+      report.mockRestore()
+      expect(preparations).toBe(0)
+    }
+  },
+)
 
 test('installer signal interrupts relay config before authorization can use a late credential', async () => {
   const { runtime, paths } = await vault([7, 8])
@@ -5173,6 +5255,16 @@ async function retryHost(
         data: {
           sessionID: scope.sessionID as SessionHooks['retry']['sessionID'],
           status: { type: 'idle' },
+        },
+      })
+    },
+    legacyIdle() {
+      emit({
+        id: 'evt_native_legacy_idle' as HostEvent['id'],
+        created: Date.now(),
+        type: 'session.idle',
+        data: {
+          sessionID: scope.sessionID as SessionHooks['retry']['sessionID'],
         },
       })
     },
@@ -5379,10 +5471,15 @@ test('the installer ends a request only when the host will not send it again', a
   host.idle()
   await settle()
   expect(endedIds()).toEqual([first, second, third])
+  await host.send()
+  const fourth = lastId()
+  host.legacyIdle()
+  await Bun.sleep(0)
+  expect(endedIds()).toEqual([first, second, third, fourth])
   // An interrupted run abandons the retries of every request kind.
   host.interruptRun()
   await settle()
-  expect(endedIds()).toEqual([first, second, third, titled])
+  expect(endedIds()).toEqual([first, second, third, fourth, titled])
   expect(
     ended.mock.calls.every(([session]) => session === scope.sessionID),
   ).toBe(true)
