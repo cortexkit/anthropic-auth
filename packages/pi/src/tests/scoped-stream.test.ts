@@ -3695,6 +3695,44 @@ test('Pi sticky-balanced routing removal leaves the local chooser and send trace
   ])
 })
 
+test('Pi sticky-balanced routing removal retries a newly bound main login when routing gives no answer', async () => {
+  const f = await stickyContinueFixture({ alternative: false, replies: [403] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  const rebound = { ...routingMain, account_id: routingWork.account_id }
+  f.routing.script.push(routingMain, 'no-answer')
+  const transport = globalThis.fetch
+  globalThis.fetch = Object.assign(
+    async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const response = await transport(input, init)
+      if (response.status === 403) await f.rebindMain(rebound.account_id)
+      return response
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+
+  const result = await f.run()
+  expect(f.routing.asks().map((ask) => ask.candidates?.accounts)).toEqual([
+    [routingMain],
+    [rebound],
+  ])
+  expect(result).toMatchObject({ stopReason: 'stop' })
+  expect(f.sends).toEqual([routingMain.credential_id, rebound.credential_id])
+})
+
+test('Pi sticky-balanced routing removal does not retry the same failed main login', async () => {
+  const f = await stickyContinueFixture({ alternative: false, replies: [403] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingMain, 'no-answer')
+
+  const result = await f.run()
+  expect(result.stopReason).toBe('error')
+  expect(result.errorMessage).toContain('HTTP 403')
+  expect(f.routing.asks().map((ask) => ask.candidates?.accounts)).toEqual([
+    [routingMain],
+  ])
+  expect(f.sends).toEqual([routingMain.credential_id])
+})
+
 for (const outcome of [
   'resume',
   'superseded-resume',
