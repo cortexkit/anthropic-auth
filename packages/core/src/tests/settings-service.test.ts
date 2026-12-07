@@ -77,6 +77,7 @@ async function fixture(source = '{}', realWatch = false) {
     maxActive: 0,
   }
   let trigger = () => {}
+  let beforeRead: (() => Promise<void>) | undefined
   let onGet: ((key: string, count: number) => Promise<void>) | undefined
   const options: SettingsServiceOptions = {
     records: (await settingsTestPaths(file)).records,
@@ -125,8 +126,9 @@ async function fixture(source = '{}', realWatch = false) {
         return {
           ...handle,
           get,
-          read(...args) {
+          async read(...args) {
             counts.snapshotReads++
+            await beforeRead?.()
             return handle.read(...args)
           },
           watch(change) {
@@ -155,6 +157,9 @@ async function fixture(source = '{}', realWatch = false) {
     counts,
     open,
     trigger: () => trigger(),
+    beforeRead: (hook: typeof beforeRead) => {
+      beforeRead = hook
+    },
     onGet: (hook: typeof onGet) => {
       onGet = hook
     },
@@ -323,19 +328,54 @@ test('an old quota header feed setting is ignored without losing other settings'
 })
 
 test('refresh reads the new settings before resolving values without a watch event', async () => {
-  const f = await fixture('{"dump_enabled":false}')
+  const model = 'claude-opus-5-5'
+  const f = await fixture(
+    JSON.stringify({
+      dump_enabled: false,
+      claude_fast_enabled: { default: false, [model]: false },
+    }),
+  )
   const service = await f.open()
-  expect(service.resolve('opencode').dump_enabled).toBe(false)
-  expect(service.resolve('pi').dump_enabled).toBe(false)
-  await writeFile(f.file, '{"dump_enabled":true,"unknown_preference":0}')
-  const previous = f.counts.snapshotReads
-  f.onGet(async () => {
-    expect(f.counts.snapshotReads).toBeGreaterThan(previous)
+  for (const host of ['opencode', 'pi'] as const) {
+    expect(service.resolve(host).dump_enabled).toBe(false)
+    expect(service.resolve(host, model).claude_fast_enabled).toBe(false)
+  }
+  await writeFile(
+    f.file,
+    JSON.stringify({
+      dump_enabled: true,
+      unknown_preference: 0,
+      claude_fast_enabled: { default: false, [model]: true },
+    }),
+  )
+  const readStarted = gate()
+  const releaseRead = gate()
+  f.beforeRead(() => {
+    readStarted.open()
+    return releaseRead.promise
   })
-
-  await service.refresh()
-  expect(service.resolve('opencode').dump_enabled).toBe(true)
-  expect(service.resolve('pi').dump_enabled).toBe(true)
+  const previousGets = f.counts.gets
+  const refresh = service.refresh()
+  try {
+    expect(
+      await Promise.race([
+        readStarted.promise.then(() => 'reading'),
+        refresh.then(() => 'refreshed'),
+        Bun.sleep(1_000),
+      ]),
+    ).toBe('reading')
+    expect(f.counts.gets).toBe(previousGets)
+  } finally {
+    releaseRead.open()
+  }
+  expect(
+    await Promise.race([refresh.then(() => 'refreshed'), Bun.sleep(1_000)]),
+  ).toBe('refreshed')
+  for (const host of ['opencode', 'pi'] as const) {
+    expect(service.resolve(host).dump_enabled).toBe(true)
+    expect(service.resolve(host).claude_fast_enabled).toBe(false)
+    expect(service.resolve(host, model).claude_fast_enabled).toBe(true)
+  }
   expect(service.snapshot().report).toContainEqual({
     file: { kind: 'user', path: f.file },
     keyPath: ['unknown_preference'],

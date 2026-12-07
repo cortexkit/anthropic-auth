@@ -21,7 +21,12 @@ import { $ } from 'bun'
 
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
-import { drainSidebarWrites, getSidebarState } from '../sidebar-state.ts'
+import {
+  __setSidebarStateWriteTestHooks,
+  drainSidebarWrites,
+  getSidebarState,
+  getSidebarStateFile,
+} from '../sidebar-state.ts'
 import {
   migrateNativeOpencodeFixture,
   type NativeOpencodeFixtureInput,
@@ -317,7 +322,10 @@ async function start(
         { command: 'claude', arguments: '', sessionID: 'synthetic-session' },
         { parts: [] },
       )
-      await expect(handled).rejects.toThrow()
+      const result: unknown = await Promise.resolve(handled).catch(
+        (error: unknown) => error,
+      )
+      expect(result).toBeInstanceOf(Error)
       return replies.slice(before).join('\n')
     },
     async dispose() {
@@ -342,6 +350,42 @@ async function startStartupProfileDisplay(s: Started) {
       { models: {} } as unknown as Parameters<typeof loader>[1],
     ),
   )
+}
+
+function captureMenuDeadlines(onDeadline: (fire: () => void) => void) {
+  return {
+    setTimeout: Object.assign(
+      (
+        callback: Bun.TimerHandler,
+        delay?: number,
+        ...args: Parameters<Bun.TimerHandler>
+      ) => {
+        if (delay !== 3_000) return setTimeout(callback, delay, ...args)
+        const handle = setTimeout(() => {}, delay)
+        onDeadline(() => {
+          clearTimeout(handle)
+          callback(...args)
+        })
+        return handle
+      },
+      { __promisify__: setTimeout.__promisify__ },
+    ),
+    clearTimeout,
+  }
+}
+
+async function beforeProfileGuard<T>(work: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      work,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 1_500)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 async function waitForSidebarMainTier(tier: string) {
@@ -967,6 +1011,120 @@ test('a menu opened while startup fetches an unidentified route joins that reque
     [fallbackIdentity, otherIdentity].sort(),
   )
   expect(s.network.unexpected).toEqual([])
+})
+
+test('a menu opened while startup is still fetching bounds both profile waits', async () => {
+  const accountsTimer = gate()
+  const quotaTimer = gate()
+  const deadlines: Array<() => void> = []
+  const s = await start(
+    { legacyConfig: localLegacyConfig(), hostAuth: localHostAuth() },
+    {
+      timers: captureMenuDeadlines((fire) => {
+        deadlines.push(fire)
+        if (deadlines.length === 1) accountsTimer.open()
+        else if (deadlines.length === 2) quotaTimer.open()
+      }),
+      beforePlugin: async (paths) => {
+        await seedProfile(
+          paths,
+          'main',
+          accountTier[mainIdentity] ?? '',
+          Date.now(),
+        )
+      },
+    },
+  )
+  const arrived = gate()
+  const release = gate()
+  let startupSignal: AbortSignal | null | undefined
+  s.network.respond = async (account, signal) => {
+    if (account !== fallbackIdentity) return undefined
+    startupSignal = signal
+    arrived.open()
+    await release.wait
+    return undefined
+  }
+  try {
+    const startup = startStartupProfileDisplay(s)
+    trackDetached(startup)
+    expect(
+      await beforeProfileGuard(
+        Promise.all([startup, arrived.wait]).then(() => 'requested'),
+      ),
+    ).toBe('requested')
+
+    const menu = s.readMenu()
+    trackDetached(menu)
+    const accountsArmed = await beforeProfileGuard(
+      accountsTimer.wait.then(() => 'armed'),
+    )
+    expect(accountsArmed).toBe('armed')
+    deadlines[0]?.()
+    const quotaArmed = await beforeProfileGuard(
+      quotaTimer.wait.then(() => 'armed'),
+    )
+    expect(quotaArmed).toBe('armed')
+    deadlines[1]?.()
+
+    const text = await beforeProfileGuard(menu)
+    expect(text).toContain('\n## Accounts\n')
+    expect(text).toContain('\n## Quota\n')
+    expect(text).toContain('Max 20x')
+    expect(text).not.toContain('Max 5x')
+    expect(startupSignal?.aborted).toBe(false)
+    expect(s.network.profileAccounts).toEqual([fallbackIdentity])
+  } finally {
+    release.open()
+  }
+})
+
+test('menu shows fetched local profiles that completed before a different profile deadline', async () => {
+  const deadlines: Array<() => void> = []
+  const s = await start(
+    { legacyConfig: localLegacyConfig(), hostAuth: localHostAuth() },
+    { timers: captureMenuDeadlines((fire) => deadlines.push(fire)) },
+  )
+  const slowArrived = gate()
+  const mainSaved = gate()
+  const release = gate()
+  const stateFile = getSidebarStateFile()
+  __setSidebarStateWriteTestHooks(
+    {
+      afterRename: async () => {
+        if ((await getSidebarState(stateFile)).main.tierLabel === 'Max 20x')
+          mainSaved.open()
+      },
+    },
+    stateFile,
+  )
+  deferCleanup(() => __setSidebarStateWriteTestHooks(null, stateFile))
+  s.network.respond = async (account) => {
+    if (account === fallbackIdentity) {
+      slowArrived.open()
+      await release.wait
+    }
+    return undefined
+  }
+  try {
+    const menu = s.readMenu()
+    trackDetached(menu)
+    const slowRequested = await beforeProfileGuard(
+      slowArrived.wait.then(() => 'requested'),
+    )
+    expect(slowRequested).toBe('requested')
+    const saved = await beforeProfileGuard(mainSaved.wait.then(() => 'saved'))
+    expect(saved).toBe('saved')
+    expect(deadlines).toHaveLength(1)
+    deadlines[0]?.()
+
+    const text = await beforeProfileGuard(menu)
+    expect(text).toContain('\n## Accounts\n')
+    expect(accountLine(text ?? '', '[main]')).toContain('Max 20x')
+    expect(accountLine(text ?? '', 'fallback-route')).not.toContain('Max')
+  } finally {
+    release.open()
+  }
 })
 
 test('missing native authority refuses status without any profile request', async () => {

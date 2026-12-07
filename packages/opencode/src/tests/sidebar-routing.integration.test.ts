@@ -1091,18 +1091,32 @@ describe('auth.loader', () => {
       afterMergeRead: () => startupSidebarMerged.open(),
     })
     releaseStartupQuota.open()
-    await startupSidebarMerged.wait
-    await drainSidebarWrites()
+    const handles = getPluginTestHandles(plugin)
+    const startup = Promise.all([
+      startupSidebarMerged.wait,
+      handles.fallbackRefreshReady,
+    ]).then(drainSidebarWrites)
+    bodyLifetime().trackDetached(startup)
+    expect(
+      await Promise.race([startup.then(() => 'merged'), Bun.sleep(1_500)]),
+    ).toBe('merged')
     __setSidebarStateWriteTestHooks(null)
 
-    await expectHandledCommandResponse(
-      plugin['command.execute.before']({
-        command: 'claude',
-        arguments: '',
-        sessionID: 'session-1',
-      }),
-    )
-    await drainSidebarWrites()
+    const menu = expectHandledCommandResponse(
+      Promise.resolve(
+        plugin['command.execute.before']({
+          command: 'claude',
+          arguments: '',
+          sessionID: 'session-1',
+        }),
+      ),
+    ).then(drainSidebarWrites)
+    bodyLifetime().trackDetached(menu)
+    const opened = await Promise.race([
+      menu.then(() => 'opened'),
+      Bun.sleep(1_500),
+    ])
+    expect(opened).toBe('opened')
 
     const state = await getSidebarState()
     expect(state.activeId).toBe('fallback-b')
@@ -1113,16 +1127,15 @@ describe('auth.loader', () => {
       'fallback-first',
       Date.now() - 11 * 60 * 1000,
     )
-    await expectHandledCommandResponse(
-      plugin['command.execute.before']({
-        command: 'claude',
-        arguments: '',
-        sessionID: 'session-1',
-      }),
-    )
-    await drainSidebarWrites()
+    const agedAt = (await getSidebarState()).lastUpdated
+    const refresh = handles.refreshSidebarQuota().then(drainSidebarWrites)
+    bodyLifetime().trackDetached(refresh)
+    expect(
+      await Promise.race([refresh.then(() => 'refreshed'), Bun.sleep(1_500)]),
+    ).toBe('refreshed')
 
     const stateAfterStaleFile = await getSidebarState()
+    expect(stateAfterStaleFile.lastUpdated).toBeGreaterThan(agedAt)
     expect(stateAfterStaleFile.activeId).toBe('fallback-b')
     expect(stateAfterStaleFile.route).toBe('fallback-first')
   })
