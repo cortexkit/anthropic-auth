@@ -788,7 +788,7 @@ describe('auth.loader', () => {
           expect(await response.text()).toBe('served')
           expect(sends).toEqual([`Bearer ${replacement.access}`])
         } finally {
-          runtime.close()
+          await runtime.close()
         }
       })
     }
@@ -1679,37 +1679,37 @@ describe('auth.loader', () => {
         ),
       ) as unknown as typeof fetch
       const plugin = await getPlugin()
-      const result = await plugin.auth.loader(
-        () =>
-          Promise.resolve({
-            type: 'oauth' as const,
-            access: liveAccessToken,
-            refresh: 'main-refresh',
-            expires: Date.now() + 100000,
-          }),
-        { models: {} },
-      )
-      let closing: Promise<void> | undefined
-      const closeRuntime = () =>
-        (closing ??= Promise.resolve(
-          getPluginTestHandles(plugin).scopedRuntime.close(),
-        ))
-      const published = Promise.withResolvers<LogTestRecord>()
-      __setLogTestSink((record) => {
-        if (
-          record.channel === 'quota' &&
-          (record.message === 'harvested response quota' ||
-            record.message === 'native quota publication refused' ||
-            record.message === 'discarded pending response quota')
-        )
-          published.resolve(record)
-      })
-      setLogLevel('debug')
-      const responsePromise = result.fetch(MESSAGES_URL, EMPTY_POST)
+      let responsePromise: Promise<Response> | undefined
       try {
+        const result = await plugin.auth.loader(
+          () =>
+            Promise.resolve({
+              type: 'oauth' as const,
+              access: liveAccessToken,
+              refresh: 'main-refresh',
+              expires: Date.now() + 100000,
+            }),
+          { models: {} },
+        )
+        const published = Promise.withResolvers<LogTestRecord>()
+        __setLogTestSink((record) => {
+          if (
+            record.channel === 'quota' &&
+            (record.message === 'harvested response quota' ||
+              record.message === 'native quota publication refused' ||
+              record.message === 'discarded pending response quota')
+          )
+            published.resolve(record)
+        })
+        setLogLevel('debug')
+        const pending: Promise<Response> = result.fetch(
+          MESSAGES_URL,
+          EMPTY_POST,
+        )
+        responsePromise = pending
         await Promise.race([
           requestStarted.wait,
-          responsePromise.then(() => {
+          pending.then(() => {
             throw new Error('Expected a held main model request')
           }),
         ])
@@ -1759,40 +1759,42 @@ describe('auth.loader', () => {
           reader.close()
         }
         releaseResponse.open()
-        await responsePromise
+        await pending
         expect((await published.promise).message).toBe(
           'harvested response quota',
         )
-        await closeRuntime()
-        const state = await readNativeRuntimeState()
-        const reloaded = await readAccountStorage()
-        expect(requestAuthorizations[0]).toBe(
-          'Bearer sk-ant-oat01-old-main-access',
-        )
-        expect(state.main?.quota).toMatchObject({
-          source: 'headers',
-          five_hour: { usedPercent: 78 },
-          accountIdentity: syntheticMainAccountUuid,
-        })
-        expect(state.main).not.toHaveProperty('quotaToken')
-        expect(reloaded?.quota?.mainQuota?.five_hour?.usedPercent).toBe(78)
-        expect(reloaded?.quota?.mainQuota?.accountIdentity).toBe(
-          syntheticMainAccountUuid,
-        )
-        // In the policy view, mainQuotaToken is an account UUID, not a token.
-        expect(reloaded?.quota?.mainQuotaToken).toBe(syntheticMainAccountUuid)
-        expect(JSON.stringify(reloaded)).not.toContain(initialAuth.access)
-        expect(JSON.stringify(reloaded)).not.toContain(liveAccessToken)
       } finally {
         releaseResponse.open()
         try {
-          await Promise.allSettled([responsePromise])
-          await closeRuntime()
+          if (responsePromise) await Promise.allSettled([responsePromise])
+          // Flush accepted publications before reading disk. Teardown must not
+          // dispose this plugin again.
+          testContext.livePlugins.delete(plugin)
+          await plugin.dispose()
         } finally {
           __setLogTestSink(null)
           setLogLevel('info')
         }
       }
+      const state = await readNativeRuntimeState()
+      const reloaded = await readAccountStorage()
+      expect(requestAuthorizations[0]).toBe(
+        'Bearer sk-ant-oat01-old-main-access',
+      )
+      expect(state.main?.quota).toMatchObject({
+        source: 'headers',
+        five_hour: { usedPercent: 78 },
+        accountIdentity: syntheticMainAccountUuid,
+      })
+      expect(state.main).not.toHaveProperty('quotaToken')
+      expect(reloaded?.quota?.mainQuota?.five_hour?.usedPercent).toBe(78)
+      expect(reloaded?.quota?.mainQuota?.accountIdentity).toBe(
+        syntheticMainAccountUuid,
+      )
+      // Despite its name, mainQuotaToken stores the account UUID.
+      expect(reloaded?.quota?.mainQuotaToken).toBe(syntheticMainAccountUuid)
+      expect(JSON.stringify(reloaded)).not.toContain(initialAuth.access)
+      expect(JSON.stringify(reloaded)).not.toContain(liveAccessToken)
     })
 
     test('fallback header push persists after access-token rotation for the same account', async () => {

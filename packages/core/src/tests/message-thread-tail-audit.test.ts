@@ -25,6 +25,7 @@ import {
   messageThreadCachePrefix,
   prepareMessageThreadRequest,
 } from '../message-threads.ts'
+import * as ownerOnly from '../owner-only.ts'
 
 const boundaryTail: FullCacheTail = {
   identity: 'a'.repeat(64),
@@ -36,6 +37,47 @@ const boundaryTail: FullCacheTail = {
 }
 const boundaryName = `${createHash('sha256').update('session').digest('hex')}.json`
 const replacementTail = { ...boundaryTail, acceptedAt: 1_001 }
+
+function isTailStage(path: string, target: string) {
+  return target.startsWith(`${path}.`) && target.endsWith('.tmp')
+}
+
+function failTailStage(path: string, message: string) {
+  const create = ownerOnly.createWindowsOwnerOnly
+  let attempts = 0
+  // Both writers call this before staging, including the fallback to writeFile.
+  const spy = spyOn(ownerOnly, 'createWindowsOwnerOnly').mockImplementation(
+    async (target, bytes, options) => {
+      if (isTailStage(path, target)) {
+        attempts++
+        throw new Error(message)
+      }
+      return create(target, bytes, options)
+    },
+  )
+  return {
+    spy,
+    get attempts() {
+      return attempts
+    },
+  }
+}
+
+function observeLeaseRelease(
+  lease: NonNullable<Awaited<ReturnType<typeof lockFs.acquireRefreshFileLock>>>,
+  completed: () => void,
+) {
+  return {
+    ...lease,
+    async release() {
+      try {
+        await lease.release()
+      } finally {
+        completed()
+      }
+    },
+  }
+}
 
 test.each(['observed', 'unobserved'] as const)(
   'a plain delete respects a same-millisecond peer tail that was %s before submission',
@@ -249,30 +291,23 @@ test('a retried replacement that cannot stage still removes the queued delete ta
   const root = await mkdtemp(join(tmpdir(), 'thread-tail-retried-replacement-'))
   const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
   const path = join(store.directory, boundaryName)
+  const leasePath = join(store.directory, 'tails')
+  const completed = Promise.withResolvers<void>()
   const acquire = lockFs.acquireRefreshFileLock
-  const write = filesystem.writeFile
   let attempts = 0
-  let stagingAttempts = 0
   try {
     store.changed('session', boundaryTail, false)
     await store.drain()
     const { ctimeMs } = await stat(path)
     const lock = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
       async (options) => {
-        if (options.path === join(store.directory, 'tails') && ++attempts === 1)
-          return null
-        return acquire(options)
+        if (options.path !== leasePath) return acquire(options)
+        if (++attempts === 1) return null
+        const lease = await acquire(options)
+        return lease && observeLeaseRelease(lease, completed.resolve)
       },
     )
-    const stage = spyOn(filesystem, 'writeFile').mockImplementation(
-      async (target, data, options) => {
-        if (typeof target === 'string' && target.startsWith(`${path}.`)) {
-          stagingAttempts++
-          throw new Error('Cannot stage the retried tail')
-        }
-        return write(target, data, options)
-      },
-    )
+    const stage = failTailStage(path, 'Cannot stage the retried tail')
     try {
       const clock = spyOn(Date, 'now').mockReturnValue(Math.ceil(ctimeMs) + 1)
       try {
@@ -281,14 +316,14 @@ test('a retried replacement that cannot stage still removes the queued delete ta
       } finally {
         clock.mockRestore()
       }
-      await store.drain()
+      await completed.promise
 
       expect(attempts).toBe(2)
-      expect(stagingAttempts).toBe(1)
+      expect(stage.attempts).toBe(1)
       expect(await readdir(store.directory)).toEqual([])
     } finally {
-      await store.drain()
-      stage.mockRestore()
+      await completed.promise
+      stage.spy.mockRestore()
       lock.mockRestore()
     }
   } finally {
@@ -307,14 +342,14 @@ test.each([
   const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
   const path = join(store.directory, boundaryName)
   const staged = `${path}.peer`
+  const leasePath = join(store.directory, 'tails')
   const peer = { v: 1, continued: true, tail: replacementTail }
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
+  const completed = Promise.withResolvers<void>()
   const acquire = lockFs.acquireRefreshFileLock
   const inspect = filesystem.lstat
-  const write = filesystem.writeFile
   let attempts = 0
-  let stagingAttempts = 0
   try {
     store.changed('session', boundaryTail, false)
     await store.drain()
@@ -335,26 +370,17 @@ test.each([
     )
     const lock = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
       async (options) => {
-        if (
-          options.path === join(store.directory, 'tails') &&
-          ++attempts === 1
-        ) {
+        if (options.path !== leasePath) return acquire(options)
+        if (++attempts === 1) {
           entered.resolve()
           await release.promise
           if (replace) return null
         }
-        return acquire(options)
+        const lease = await acquire(options)
+        return lease && observeLeaseRelease(lease, completed.resolve)
       },
     )
-    const stage = spyOn(filesystem, 'writeFile').mockImplementation(
-      async (target, data, options) => {
-        if (typeof target === 'string' && target.startsWith(`${path}.`)) {
-          stagingAttempts++
-          throw new Error('Cannot stage the replacing tail')
-        }
-        return write(target, data, options)
-      },
-    )
+    const stage = failTailStage(path, 'Cannot stage the replacing tail')
     try {
       const clock = spyOn(Date, 'now').mockReturnValue(queuedAt)
       try {
@@ -366,16 +392,16 @@ test.each([
       await filesystem.rename(staged, path)
       if (replace) store.changed('session', boundaryTail, false)
       release.resolve()
-      await store.drain()
+      await completed.promise
 
       expect(attempts).toBe(replace ? 2 : 1)
-      expect(stagingAttempts).toBe(replace ? 1 : 0)
+      expect(stage.attempts).toBe(replace ? 1 : 0)
       expect(await readdir(store.directory)).toEqual([boundaryName])
       expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(peer)
     } finally {
       release.resolve()
-      await store.drain()
-      stage.mockRestore()
+      await completed.promise
+      stage.spy.mockRestore()
       lock.mockRestore()
       metadata.mockRestore()
     }
@@ -712,34 +738,65 @@ test('a staged first save does not start a rename after drain times out and a de
   const root = await mkdtemp(join(tmpdir(), 'thread-tail-staged-save-drain-'))
   const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
   const path = join(store.directory, boundaryName)
+  const leasePath = join(store.directory, 'tails')
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
-  const write = filesystem.writeFile
-  const stage = spyOn(filesystem, 'writeFile').mockImplementation(
-    async (target, data, options) => {
-      await write(target, data, options)
-      if (typeof target === 'string' && target.startsWith(`${path}.`)) {
-        entered.resolve()
-        await release.promise
-      }
+  const saved = Promise.withResolvers<void>()
+  const deleted = Promise.withResolvers<void>()
+  let deleteQueued = false
+  const acquire = lockFs.acquireRefreshFileLock
+  const lock = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+    async (options) => {
+      const lease = await acquire(options)
+      if (options.path !== leasePath || !lease) return lease
+      return observeLeaseRelease(
+        lease,
+        (deleteQueued ? deleted : saved).resolve,
+      )
     },
+  )
+  const inspect = filesystem.lstat
+  const pauseAfterStaging = async (...args: Parameters<typeof inspect>) => {
+    const stat = await inspect(...args)
+    const [target] = args
+    // Both writers stat the stage after creating it but before checking that
+    // the save still owns the lease and has not been retired.
+    if (typeof target === 'string' && isTailStage(path, target)) {
+      entered.resolve()
+      await release.promise
+    }
+    return stat
+  }
+  const stage = spyOn(filesystem, 'lstat').mockImplementation(
+    pauseAfterStaging as typeof inspect,
   )
   const move = spyOn(filesystem, 'rename')
   try {
-    store.changed('session', boundaryTail, false)
-    await entered.promise
-    await store.drain()
-    store.changed('session', undefined, false)
-    release.resolve()
-    await store.drain()
+    try {
+      store.changed('session', boundaryTail, false)
+      expect(
+        await Promise.race([
+          entered.promise.then(() => 'staged'),
+          saved.promise.then(() => 'finished'),
+        ]),
+      ).toBe('staged')
+      await store.drain()
+      store.changed('session', undefined, false)
+      deleteQueued = true
+    } finally {
+      release.resolve()
+      // Drain can retire work without finishing it. Lease release follows
+      // stage cleanup for the save and filesystem work for the queued delete.
+      await saved.promise
+      if (deleteQueued) await deleted.promise
+    }
 
     expect(move.mock.calls.filter(([, to]) => to === path)).toHaveLength(0)
     expect(await readdir(store.directory)).toEqual([])
   } finally {
-    release.resolve()
-    await store.drain()
     move.mockRestore()
     stage.mockRestore()
+    lock.mockRestore()
     await rm(root, { recursive: true, force: true })
   }
 })
