@@ -6,6 +6,26 @@ export interface TestGate {
   open(): void
 }
 
+export async function settleBeforeTestDeadline<T>(
+  operation: Promise<T>,
+  ms = 1_500,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      operation.then(
+        (value) => ({ status: 'fulfilled', value }) as const,
+        (error: unknown) => ({ status: 'rejected', error }) as const,
+      ),
+      new Promise<{ status: 'deadline' }>((resolve) => {
+        timer = setTimeout(() => resolve({ status: 'deadline' }), ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * Bun may start teardown without cancelling a timed-out body. Keep its fixtures
  * alive through the entire body and explicitly registered detached work.

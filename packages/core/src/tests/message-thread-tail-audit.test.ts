@@ -25,6 +25,7 @@ import {
   messageThreadCachePrefix,
   prepareMessageThreadRequest,
 } from '../message-threads.ts'
+import { settleBeforeTestDeadline } from './test-lifetime.ts'
 
 const boundaryTail: FullCacheTail = {
   identity: 'a'.repeat(64),
@@ -486,6 +487,124 @@ test.each(['save', 'delete'] as const)(
     }
   },
 )
+
+test.each([
+  'peer publishes during staging',
+  'file has the same ctime',
+] as const)(
+  'a contended tail save retry keeps the file when the %s',
+  async (condition) => {
+    const root = await mkdtemp(join(tmpdir(), 'thread-tail-retry-publication-'))
+    const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+    const path = join(store.directory, boundaryName)
+    const peerPath = `${path}.peer`
+    const peerRecord = JSON.stringify({
+      v: 1,
+      continued: true,
+      tail: { ...boundaryTail, acceptedAt: 1_002 },
+    })
+    const initialRecord = JSON.stringify({
+      v: 1,
+      continued: false,
+      tail: boundaryTail,
+    })
+    const staged = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const acquire = lockFs.acquireRefreshFileLock
+    const write = filesystem.writeFile
+    const peerPublishes = condition === 'peer publishes during staging'
+    let attempts = 0
+    try {
+      store.changed('session', boundaryTail, false)
+      expect(await settleBeforeTestDeadline(store.drain())).toMatchObject({
+        status: 'fulfilled',
+      })
+      expect(await settleBeforeTestDeadline(readFile(path, 'utf8'))).toEqual({
+        status: 'fulfilled',
+        value: initialRecord,
+      })
+      const stamp = (await stat(path)).ctimeMs
+      if (peerPublishes) await writeFile(peerPath, peerRecord, { mode: 0o600 })
+      const lock = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+        async (options) => {
+          if (
+            options.path === join(store.directory, 'tails') &&
+            ++attempts === 1
+          )
+            return null
+          return acquire(options)
+        },
+      )
+      const stage = spyOn(filesystem, 'writeFile').mockImplementation(
+        async (target, data, options) => {
+          await write(target, data, options)
+          if (
+            peerPublishes &&
+            typeof target === 'string' &&
+            target.startsWith(`${path}.`)
+          ) {
+            staged.resolve()
+            await release.promise
+          }
+        },
+      )
+      try {
+        const now = spyOn(Date, 'now').mockReturnValue(
+          peerPublishes ? stamp + 1 : stamp,
+        )
+        try {
+          store.changed('session', replacementTail, false)
+        } finally {
+          now.mockRestore()
+        }
+        if (peerPublishes) {
+          expect(await settleBeforeTestDeadline(staged.promise)).toMatchObject({
+            status: 'fulfilled',
+          })
+          expect(
+            await settleBeforeTestDeadline(filesystem.rename(peerPath, path)),
+          ).toMatchObject({ status: 'fulfilled' })
+          release.resolve()
+        }
+        expect(await settleBeforeTestDeadline(store.drain())).toMatchObject({
+          status: 'fulfilled',
+        })
+        expect(attempts).toBe(2)
+        expect(await settleBeforeTestDeadline(readFile(path, 'utf8'))).toEqual({
+          status: 'fulfilled',
+          value: peerPublishes ? peerRecord : initialRecord,
+        })
+      } finally {
+        release.resolve()
+        store.close()
+        await settleBeforeTestDeadline(store.drain())
+        stage.mockRestore()
+        lock.mockRestore()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test('tail store close rejects a new save', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-save-after-close-'))
+  const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+  try {
+    store.close()
+    store.changed('session', boundaryTail, false)
+    expect(await settleBeforeTestDeadline(store.drain())).toMatchObject({
+      status: 'fulfilled',
+    })
+    expect(await settleBeforeTestDeadline(readdir(root))).toEqual({
+      status: 'fulfilled',
+      value: [],
+    })
+  } finally {
+    store.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 test.each(['drain', 'close'] as const)(
   'tail store %s stops retrying after its completion',

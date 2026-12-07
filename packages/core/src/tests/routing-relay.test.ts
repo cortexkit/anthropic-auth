@@ -19,6 +19,7 @@ import {
 } from '../routing-reports.ts'
 import { sessionCacheActivity } from '../session-cache-activity.ts'
 import { StickySessionRouter } from '../sticky-routing.ts'
+import { settleBeforeTestDeadline } from './test-lifetime.ts'
 
 const key = Symbol.for('cortexkit.routing')
 const globals = globalThis as Record<symbol, unknown>
@@ -333,7 +334,7 @@ test('a selection re-ask rotates the request id when only the warm hint changes'
   expect(requests[2]).toEqual(requests[1])
 })
 
-test.each(['abort', 'deadline'] as const)(
+test.each(['abort', 'deadline', 'unbounded abort'] as const)(
   'a stalled selection offer refresh ends at %s without asking again',
   async (stop) => {
     let asks = 0
@@ -344,6 +345,8 @@ test.each(['abort', 'deadline'] as const)(
       },
     })
     const entered = Promise.withResolvers<void>()
+    const offer = { candidates: [capacityAccount] }
+    const releaseOffer = Promise.withResolvers<typeof offer>()
     const releaseDeadline = Promise.withResolvers<void>()
     const controller = new AbortController()
     const { clock } = fakeClock()
@@ -353,44 +356,133 @@ test.each(['abort', 'deadline'] as const)(
       sleep: (ms) => (ms === 1_000 ? clock.sleep(ms) : releaseDeadline.promise),
     })
     let cleared = false
-    const result = relay
-      .accountFor('session', 'model', [capacityAccount], {
-        capacityWait: { maxInRequestMs: 240_000 },
-        waitsForSelection: true,
-        signal: controller.signal,
-        onCapacityWait: () => () => {
-          cleared = true
-        },
-        refreshSelectionOffer: () => {
-          entered.resolve()
-          return new Promise(() => {})
-        },
-      })
-      .catch((error: unknown) => error)
-    await entered.promise
-    if (stop === 'abort') controller.abort()
-    else {
-      clock.advance(start + 240_000 - clock.now())
-      releaseDeadline.resolve()
-    }
+    const result = relay.accountFor('session', 'model', [capacityAccount], {
+      capacityWait:
+        stop === 'unbounded abort' ? 'wait' : { maxInRequestMs: 240_000 },
+      waitsForSelection: true,
+      signal: controller.signal,
+      onCapacityWait: () => () => {
+        cleared = true
+      },
+      refreshSelectionOffer: () => {
+        entered.resolve()
+        return releaseOffer.promise
+      },
+    })
+    const settled = settleBeforeTestDeadline(Promise.resolve(result))
     try {
-      expect(
-        await Promise.race([
-          result,
-          Bun.sleep(100).then(() => 'still waiting'),
-        ]),
-      ).toMatchObject(
-        stop === 'abort'
-          ? { name: 'AbortError' }
-          : { status: 403, reason: 'selection_wait_ended' },
-      )
+      expect(await settleBeforeTestDeadline(entered.promise)).toMatchObject({
+        status: 'fulfilled',
+      })
+      if (stop === 'deadline') {
+        clock.advance(start + 240_000 - clock.now())
+        releaseDeadline.resolve()
+      } else controller.abort()
+      expect(await settled).toMatchObject({
+        status: 'rejected',
+        error:
+          stop === 'deadline'
+            ? { status: 403, reason: 'selection_wait_ended' }
+            : { name: 'AbortError' },
+      })
       expect(asks).toBe(1)
       expect(cleared).toBe(true)
     } finally {
+      controller.abort()
+      releaseOffer.resolve(offer)
       releaseDeadline.resolve()
+      await settleBeforeTestDeadline(Promise.resolve(result))
     }
   },
 )
+
+test('a selection offer refresh uses the earlier no-answer deadline', async () => {
+  let asks = 0
+  globals[key] = () => ({
+    accountFor: async () => (++asks === 1 ? selectionUnavailable(1) : null),
+  })
+  const { clock } = fakeClock()
+  const controller = new AbortController()
+  const offer = { candidates: [capacityAccount] }
+  const pending = Promise.withResolvers<typeof offer>()
+  const deadline = Promise.withResolvers<void>()
+  const armed = Promise.withResolvers<number>()
+  let reads = 0
+  const relay = createRoutingRelay(undefined, {
+    now: clock.now,
+    sleep: (ms) => {
+      if (ms === 1_000) return clock.sleep(ms)
+      if (reads === 2) armed.resolve(ms)
+      return deadline.promise
+    },
+  })
+  const result = Promise.resolve(
+    relay.accountFor('session', 'model', [capacityAccount], {
+      capacityWait: { maxInRequestMs: 40_000 },
+      maxNoAnswerWaitMs: 10_000,
+      waitsForSelection: true,
+      signal: controller.signal,
+      refreshSelectionOffer: async () =>
+        ++reads === 1 ? offer : pending.promise,
+    }),
+  )
+  const settled = settleBeforeTestDeadline(result)
+  try {
+    expect(await settleBeforeTestDeadline(armed.promise)).toEqual({
+      status: 'fulfilled',
+      value: 9_000,
+    })
+    clock.advance(9_000)
+    deadline.resolve()
+    expect(await settled).toMatchObject({
+      status: 'rejected',
+      error: { reason: 'no_answer' },
+    })
+    expect(asks).toBe(2)
+  } finally {
+    controller.abort()
+    pending.resolve(offer)
+    deadline.resolve()
+    await settleBeforeTestDeadline(result)
+  }
+})
+
+test('a completed selection offer refresh cancels its deadline timer', async () => {
+  let asks = 0
+  globals[key] = () => ({
+    accountFor: async () =>
+      ++asks === 1 ? selectionUnavailable(1) : capacitySelection,
+  })
+  const { clock } = fakeClock()
+  const deadline = Promise.withResolvers<void>()
+  let timerSignal: AbortSignal | undefined
+  const relay = createRoutingRelay(undefined, {
+    now: clock.now,
+    sleep: (ms, signal) => {
+      if (ms === 1_000) return clock.sleep(ms)
+      timerSignal = signal
+      return deadline.promise
+    },
+  })
+  try {
+    expect(
+      await settleBeforeTestDeadline(
+        Promise.resolve(
+          relay.accountFor('session', 'model', [capacityAccount], {
+            capacityWait: { maxInRequestMs: 40_000 },
+            waitsForSelection: true,
+            refreshSelectionOffer: async () => ({
+              candidates: [capacityAccount],
+            }),
+          }),
+        ),
+      ),
+    ).toEqual({ status: 'fulfilled', value: capacitySelection })
+    expect(timerSignal?.aborted).toBe(true)
+  } finally {
+    deadline.resolve()
+  }
+})
 
 test('a final refusal that needs a new sign-in carries the shared sign-in message', async () => {
   globals[key] = () => ({

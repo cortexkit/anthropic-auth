@@ -15,7 +15,10 @@ import {
   setLogLevel,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
-import type { TestLifetime } from '../../../core/src/tests/test-lifetime.ts'
+import {
+  settleBeforeTestDeadline,
+  type TestLifetime,
+} from '../../../core/src/tests/test-lifetime.ts'
 import { getSidebarState, getSidebarStateFile } from '../sidebar-state'
 import { getPluginTestHandles } from './plugin-test-handles'
 import type { createMockClient } from './support/opencode1-client.ts'
@@ -351,6 +354,120 @@ describe('auth.loader', () => {
           expect(await response.text()).toBe(paid ? 'ok' : 'primary refused')
         } finally {
           release.open()
+        }
+      })
+    }
+
+    for (const scenario of [
+      'an ordinary caller shares the first poll',
+      'the account generation changes during the first poll',
+      'a shared 401 does not prevent a proof poll',
+    ] as const) {
+      test(`OC1 quota retry guard: ${scenario}`, async () => {
+        const entered = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const starts: number[] = []
+        const proofReplies: Array<number | undefined> = []
+        const start = 1_800_000_000_000
+        const resetsAt = new Date(start + 3_600_000).toISOString()
+        let now = start
+        const manager = new Core.QuotaManager({
+          storage: null,
+          now: () => now,
+          pauseBetweenQuotaCalls: async (ms) => {
+            now += ms
+          },
+          fetchImpl: Object.assign(
+            async () => {
+              starts.push(now)
+              const first = starts.length === 1
+              if (first) {
+                entered.resolve()
+                await release.promise
+                if (scenario === 'a shared 401 does not prevent a proof poll')
+                  return new Response('quota request refused', { status: 401 })
+              }
+              return Response.json({
+                five_hour: {
+                  utilization: first ? 10 : 80,
+                  resets_at: resetsAt,
+                },
+              })
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        })
+        const account = 'proof-main'
+        const credential = 'synthetic-quota-credential'
+        manager.setMainQuotaAccountIdentity(account)
+        const first = settleBeforeTestDeadline(
+          manager.refreshMainWithMetadata(account, credential),
+        )
+        const calls: Promise<unknown>[] = [first]
+        try {
+          expect(await settleBeforeTestDeadline(entered.promise)).toMatchObject(
+            {
+              status: 'fulfilled',
+            },
+          )
+          const proof = settleBeforeTestDeadline(
+            manager.refreshMainWithMetadata(
+              account,
+              credential,
+              manager.getMainQuotaIdentityGeneration(),
+              'admission',
+              (reply) => proofReplies.push(reply.five_hour?.remainingPercent),
+            ),
+          )
+          calls.push(proof)
+          const ordinary =
+            scenario === 'an ordinary caller shares the first poll'
+              ? settleBeforeTestDeadline(
+                  manager.refreshMainWithMetadata(account, credential),
+                )
+              : undefined
+          if (ordinary) calls.push(ordinary)
+          if (
+            scenario === 'the account generation changes during the first poll'
+          )
+            manager.setMainQuotaAccountIdentity(account, true, true)
+          release.resolve()
+
+          if (
+            scenario === 'the account generation changes during the first poll'
+          ) {
+            expect(await first).toMatchObject({ status: 'fulfilled' })
+            expect(await proof).toMatchObject({
+              status: 'rejected',
+              error: { message: 'Main quota identity changed before refresh' },
+            })
+            expect(starts).toEqual([start])
+            expect(proofReplies).toEqual([])
+          } else {
+            if (ordinary) {
+              const firstReading = {
+                status: 'fulfilled',
+                value: { quota: { five_hour: { remainingPercent: 90 } } },
+              }
+              expect(await first).toMatchObject(firstReading)
+              expect(await ordinary).toMatchObject(firstReading)
+            } else {
+              expect(await first).toMatchObject({
+                status: 'rejected',
+                error: { status: 401 },
+              })
+            }
+            expect(await proof).toMatchObject({
+              status: 'fulfilled',
+              value: { fetched: true },
+            })
+            expect(starts).toEqual([start, start + 1_000])
+            expect(proofReplies).toEqual([20])
+          }
+        } finally {
+          release.resolve()
+          await Promise.all(calls)
+          manager.close()
         }
       })
     }
