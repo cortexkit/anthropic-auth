@@ -52,6 +52,7 @@ import {
 
 let tempDir: string | undefined
 const nativeStoragePaths = new Set<string>()
+let stopSelectionWait: (() => Promise<void>) | undefined
 
 async function saveNativePiFixture(
   ...args: Parameters<typeof saveNativePiStorage>
@@ -2031,7 +2032,6 @@ describe('Pi shared routing relay', () => {
   })
 
   test('Pi waits through selection refusals past its no-answer limit until Esc cancels, without sending', async () => {
-    const { storagePath, sends } = await fixture()
     let now = 1_800_000_000_000
     const sleeps: number[] = []
     const relay = core.createRoutingRelay(undefined, {
@@ -2043,37 +2043,70 @@ describe('Pi shared routing relay', () => {
     })
     const controller = new AbortController()
     const requests: Record<string, unknown>[] = []
-    globals[routingKey] = () => ({
-      accountFor: async (request: Record<string, unknown>) => {
-        requests.push(request)
-        // Twelve 30-second refusals outlast Pi's four-minute no-answer limit.
-        if (requests.length === 12) controller.abort()
-        return {
-          refused: {
-            code: 'account_selection_refused',
-            routing_code: 'account_selection_unavailable',
-            retry_after_secs: 30,
-          },
-        }
-      },
-    })
-    await expect(
-      __executePiWithFallbackForTest({
-        model: anthropicModel,
-        context: anthropicContext,
-        storagePath,
-        streamOptions: {
-          sessionId: 'ses_pi_selection_wait',
-          signal: controller.signal,
+    let cleaningUp = false
+    const operation = (async () => {
+      const { storagePath, sends } = await fixture()
+      controller.signal.throwIfAborted()
+      const native = getPiNativeRuntime(storagePath)
+      const snapshot = await native.view(controller.signal, anthropicModel.id)
+      controller.signal.throwIfAborted()
+      // The inventory is unchanged, so reuse one real view instead of reading
+      // the account files again after each simulated 30-second wait.
+      const view = spyOn(native, 'view').mockImplementation(async (signal) => {
+        signal?.throwIfAborted()
+        return snapshot
+      })
+      globals[routingKey] = () => ({
+        accountFor: async (request: Record<string, unknown>) => {
+          requests.push(request)
+          // Eleven 30-second waits outlast Pi's four-minute no-answer limit.
+          if (requests.length === 12) controller.abort()
+          return {
+            refused: {
+              code: 'account_selection_refused',
+              routing_code: 'account_selection_unavailable',
+              retry_after_secs: 30,
+            },
+          }
         },
-        routingState: { relay },
-      }),
-    ).rejects.toMatchObject({ name: 'AbortError' })
-    expect(requests).toHaveLength(12)
-    expect(requests[0]?.waits_for_selection).toBe(true)
-    expect(requests).toEqual(Array(requests.length).fill(requests[0]))
-    expect(sleeps).toEqual(Array(11).fill(30_000))
-    expect(sends).toEqual([])
+      })
+      try {
+        const outcome = await __executePiWithFallbackForTest({
+          model: anthropicModel,
+          context: anthropicContext,
+          storagePath,
+          streamOptions: {
+            sessionId: 'ses_pi_selection_wait',
+            signal: controller.signal,
+          },
+          routingState: { relay },
+        }).then(
+          () => ({ status: 'fulfilled' }),
+          (reason: unknown) => ({ status: 'rejected', reason }),
+        )
+        if (cleaningUp) return
+        expect(outcome).toMatchObject({
+          status: 'rejected',
+          reason: { name: 'AbortError' },
+        })
+        expect(requests).toHaveLength(12)
+        expect(requests[0]?.waits_for_selection).toBe(true)
+        expect(requests).toEqual(Array(requests.length).fill(requests[0]))
+        expect(sleeps).toEqual(Array(11).fill(30_000))
+        expect(view).toHaveBeenCalledTimes(11)
+        expect(sends).toEqual([])
+      } finally {
+        view.mockRestore()
+      }
+    })()
+    stopSelectionWait = async () => {
+      cleaningUp = true
+      controller.abort()
+      await operation.catch(() => {})
+    }
+    await operation.catch((error: unknown) => {
+      if (!cleaningUp) throw error
+    })
   })
 
   test('Pi stops after four minutes of silence following its most recent selection reply', async () => {
@@ -2716,6 +2749,9 @@ test.each(['success', 'provider error', 'malformed', 'guarded malformed'])(
 )
 
 afterEach(async () => {
+  // Bun can start teardown while a timed-out test is still using its fixture.
+  await stopSelectionWait?.()
+  stopSelectionWait = undefined
   // Close each fixture's native runtime before replacing fetch or deleting
   // fixtures. A runtime left open keeps polling the vault into later test files.
   await Promise.all([...nativeStoragePaths].map(closePiNativeRuntime))
