@@ -318,10 +318,13 @@ async function start(
     network,
     async readMenu() {
       const before = replies.length
-      const handled = plugin['command.execute.before']?.(
-        { command: 'claude', arguments: '', sessionID: 'synthetic-session' },
-        { parts: [] },
+      const handled = Promise.resolve(
+        plugin['command.execute.before']?.(
+          { command: 'claude', arguments: '', sessionID: 'synthetic-session' },
+          { parts: [] },
+        ),
       )
+      await Promise.allSettled([handled])
       await expect(handled).rejects.toThrow()
       return replies.slice(before).join('\n')
     },
@@ -350,7 +353,9 @@ async function startStartupProfileDisplay(s: Started) {
 }
 
 function captureMenuDeadlines(onDeadline: (fire: () => void) => void) {
-  return {
+  const pending = new Map<ReturnType<typeof setTimeout>, () => void>()
+  let releasing = false
+  const timers = {
     setTimeout: Object.assign(
       (
         callback: Bun.TimerHandler,
@@ -359,15 +364,30 @@ function captureMenuDeadlines(onDeadline: (fire: () => void) => void) {
       ) => {
         if (delay !== 3_000) return setTimeout(callback, delay, ...args)
         const handle = setTimeout(() => {}, delay)
-        onDeadline(() => {
+        const fire = () => {
+          if (!pending.delete(handle)) return
           clearTimeout(handle)
           callback(...args)
-        })
+        }
+        pending.set(handle, fire)
+        if (releasing) queueMicrotask(fire)
+        else onDeadline(fire)
         return handle
       },
       { __promisify__: setTimeout.__promisify__ },
     ),
-    clearTimeout,
+    clearTimeout: ((handle) => {
+      if (handle !== undefined && typeof handle === 'object')
+        pending.delete(handle)
+      clearTimeout(handle)
+    }) satisfies typeof clearTimeout,
+  }
+  return {
+    timers,
+    releaseAll() {
+      releasing = true
+      for (const fire of pending.values()) fire()
+    },
   }
 }
 
@@ -1000,14 +1020,15 @@ test('a menu opened while startup is still fetching bounds both profile waits', 
   const accountsTimer = gate()
   const quotaTimer = gate()
   const deadlines: Array<() => void> = []
+  const clock = captureMenuDeadlines((fire) => {
+    deadlines.push(fire)
+    if (deadlines.length === 1) accountsTimer.open()
+    else if (deadlines.length === 2) quotaTimer.open()
+  })
   const s = await start(
     { legacyConfig: localLegacyConfig(), hostAuth: localHostAuth() },
     {
-      timers: captureMenuDeadlines((fire) => {
-        deadlines.push(fire)
-        if (deadlines.length === 1) accountsTimer.open()
-        else if (deadlines.length === 2) quotaTimer.open()
-      }),
+      timers: clock.timers,
       beforePlugin: async (paths) => {
         await seedProfile(
           paths,
@@ -1053,6 +1074,10 @@ test('a menu opened while startup is still fetching bounds both profile waits', 
     expect(s.network.profileAccounts).toEqual([fallbackIdentity])
   } finally {
     release.open()
+    arrived.open()
+    accountsTimer.open()
+    quotaTimer.open()
+    clock.releaseAll()
     await Promise.allSettled([startup, menu])
     await s.dispose()
   }
@@ -1060,9 +1085,14 @@ test('a menu opened while startup is still fetching bounds both profile waits', 
 
 test('menu shows a saved local profile when another profile reaches the deadline', async () => {
   const deadlines: Array<() => void> = []
+  const accountsTimer = gate()
+  const clock = captureMenuDeadlines((fire) => {
+    deadlines.push(fire)
+    accountsTimer.open()
+  })
   const s = await start(
     { legacyConfig: localLegacyConfig(), hostAuth: localHostAuth() },
-    { timers: captureMenuDeadlines((fire) => deadlines.push(fire)) },
+    { timers: clock.timers },
   )
   const slowArrived = gate()
   const mainSaved = gate()
@@ -1087,21 +1117,30 @@ test('menu shows a saved local profile when another profile reaches the deadline
   }
   const menu = s.readMenu()
   try {
+    const rendered = menu.then(() => 'rendered')
+    expect(
+      await Promise.race([accountsTimer.wait.then(() => 'armed'), rendered]),
+    ).toBe('armed')
     expect(
       await Promise.race([
         Promise.all([slowArrived.wait, mainSaved.wait]).then(() => 'saved'),
-        menu.then(() => 'rendered'),
+        rendered,
       ]),
     ).toBe('saved')
     expect(deadlines).toHaveLength(1)
     deadlines[0]?.()
 
+    clock.releaseAll()
     const text = await menu
     expect(text).toContain('\n## Accounts\n')
     expect(accountLine(text, '[main]')).toContain('Max 20x')
     expect(accountLine(text, 'fallback-route')).not.toContain('Max')
   } finally {
     release.open()
+    accountsTimer.open()
+    slowArrived.open()
+    mainSaved.open()
+    clock.releaseAll()
     await Promise.allSettled([menu])
     await s.dispose()
   }

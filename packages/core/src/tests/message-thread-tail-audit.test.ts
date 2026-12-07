@@ -474,7 +474,9 @@ test.each(['save', 'delete'] as const)(
       release.resolve()
       await retried.promise
       await store.drain()
-      expect(await store.load('session')).toEqual({
+      const path = join(store.directory, boundaryName)
+      expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({
+        v: 1,
         continued: true,
         tail: fresh,
       })

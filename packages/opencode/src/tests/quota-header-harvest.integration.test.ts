@@ -419,11 +419,13 @@ describe('auth.loader', () => {
               ? manager.refreshMainWithMetadata(account, credential)
               : undefined
           if (ordinary) calls.push(ordinary)
+          const settled = Promise.allSettled(calls)
           if (
             scenario === 'the account generation changes during the first poll'
           )
             manager.setMainQuotaAccountIdentity(account, true, true)
           release.resolve()
+          await settled
 
           if (
             scenario === 'the account generation changes during the first poll'
