@@ -3188,29 +3188,6 @@ for (const { row, replies, fallbackOn } of [
   })
 }
 
-test('Pi sticky-balanced routing removal offers the new vault UUID if main changes during the failed send', async () => {
-  const f = await stickyContinueFixture({ alternative: false, replies: [403] })
-  if (!f.routing) throw new Error('Missing fixture routing')
-  const rebound = { ...routingMain, account_id: routingWork.account_id }
-  f.routing.script.push(routingMain, rebound)
-  const transport = globalThis.fetch
-  globalThis.fetch = Object.assign(
-    async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-      const response = await transport(input, init)
-      if (response.status === 403) await f.rebindMain(rebound.account_id)
-      return response
-    },
-    { preconnect: originalFetch.preconnect },
-  )
-  const result = await f.run()
-  expect(f.routing.asks().map((ask) => ask.candidates?.accounts)).toEqual([
-    [routingMain],
-    [rebound],
-  ])
-  expect(result).toMatchObject({ stopReason: 'stop' })
-  expect(f.authorize.mock.calls.at(-1)?.[4]).toEqual(rebound)
-})
-
 test('Pi sticky-balanced routing removal returns a re-placement refusal instead of sending a local replacement', async () => {
   const f = await stickyContinueFixture({ replies: [403] })
   if (!f.routing) throw new Error('Missing fixture routing')

@@ -4883,13 +4883,14 @@ test.each(['installer', 'session'] as const)(
   },
 )
 
-test('installer signal guards a deferred pin during parent cancellation', async () => {
+test('Core request scope cancels the child and discards its deferred change on parent abort', async () => {
   const parent = new AbortController()
   const child = new AbortController()
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   const finished = Promise.withResolvers<void>()
   const ended = Promise.withResolvers<PromiseSettledResult<void>>()
+  let childSettled: Promise<void> | undefined
   let started = false
   const published: string[] = []
   const reason = new Error('parent request ended')
@@ -4904,7 +4905,9 @@ test('installer signal guards a deferred pin during parent cancellation', async 
         finished.resolve()
       }
     })
-    void Promise.allSettled([work]).then(([outcome]) => ended.resolve(outcome))
+    childSettled = Promise.allSettled([work]).then(([outcome]) =>
+      ended.resolve(outcome),
+    )
     return work
   })
   const settled = Promise.allSettled([result])
@@ -4918,6 +4921,7 @@ test('installer signal guards a deferred pin during parent cancellation', async 
   } finally {
     release.resolve()
     await settled
+    await childSettled
     if (started) await finished.promise
   }
   expect(published).toEqual([])
@@ -5003,14 +5007,15 @@ test.each([
 test('installer signal interrupts the production source model resolver before reading accounts', async () => {
   const { runtime, paths } = await local()
   const entered = Promise.withResolvers<AbortSignal | undefined>()
-  const release = Promise.withResolvers<string>()
+  const release = Promise.withResolvers<void>()
+  const resolution = release.promise.then(() => scope.modelID)
   const native = createNativeAnthropicSource({
     runtime,
     paths,
     requestOptions: () => ({}),
     resolveModelId: ({ signal }) => {
       entered.resolve(signal)
-      return release.promise
+      return resolution
     },
   })
   cleanups.push(() => native.close())
@@ -5030,8 +5035,8 @@ test('installer signal interrupts the production source model resolver before re
     await expect(result).rejects.toBe(reason)
     expect(signal.aborted).toBe(true)
   } finally {
-    release.resolve(scope.modelID)
-    await Promise.all([settled, release.promise])
+    release.resolve()
+    await Promise.all([settled, resolution])
     const reads = read.mock.calls.length
     read.mockRestore()
     expect(reads).toBe(0)
@@ -5047,10 +5052,11 @@ test.each(['hook abort', 'session deletion'] as const)(
     if (!serving) throw new Error('Missing authorization for 401')
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
+    const reporting = release.promise.then(() => undefined)
     const report = spyOn(runtime.vault, 'reportFailure').mockImplementation(
       () => {
         entered.resolve()
-        return release.promise
+        return reporting
       },
     )
     const prepare = spyOn(runtime.vault, 'prepareRetry')
@@ -5080,7 +5086,7 @@ test.each(['hook abort', 'session deletion'] as const)(
       }
     } finally {
       release.resolve()
-      await Promise.all([settled, release.promise])
+      await Promise.all([settled, reporting])
       const preparations = prepare.mock.calls.length
       prepare.mockRestore()
       report.mockRestore()

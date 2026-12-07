@@ -258,6 +258,9 @@ describe('OpenCode 2 published installation contract', () => {
   test('a host that refuses the interrupted event type can finish that listener before disposal returns', async () => {
     const stopped = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
+    const finished = Promise.withResolvers<void>()
+    let iteratorStarted = false
+    let iteratorFinished = false
     const install = (held: boolean) =>
       installNativeAnthropic(
         {
@@ -272,18 +275,26 @@ describe('OpenCode 2 published installation contract', () => {
                 )
               )
                 return
-              if (!signal.aborted) {
-                await new Promise<void>((resolve) => {
-                  signal.addEventListener('abort', () => resolve(), {
-                    once: true,
+              if (held) iteratorStarted = true
+              try {
+                if (!signal.aborted) {
+                  await new Promise<void>((resolve) => {
+                    signal.addEventListener('abort', () => resolve(), {
+                      once: true,
+                    })
                   })
-                })
+                }
+                if (held) {
+                  stopped.resolve()
+                  await release.promise
+                }
+                throw new Error('unknown event type')
+              } finally {
+                if (held) {
+                  iteratorFinished = true
+                  finished.resolve()
+                }
               }
-              if (held) {
-                stopped.resolve()
-                await release.promise
-              }
-              throw new Error('unknown event type')
             },
           },
         },
@@ -292,7 +303,7 @@ describe('OpenCode 2 published installation contract', () => {
       )
     const control = await install(false)
     const native = await install(true)
-    const disposed = native.dispose()
+    const disposed = native.dispose().then(() => iteratorFinished)
     const settled = Promise.allSettled([disposed])
     try {
       expect(await Promise.race([stopped.promise, settled])).toBeUndefined()
@@ -302,8 +313,9 @@ describe('OpenCode 2 published installation contract', () => {
     } finally {
       release.resolve()
       await Promise.all([control.dispose(), settled])
+      if (iteratorStarted) await finished.promise
     }
-    await disposed
+    expect(await disposed).toBe(true)
   })
 
   test('an API-key transport failure cannot leave an installer busy lease behind', async () => {

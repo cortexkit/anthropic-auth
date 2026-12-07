@@ -282,8 +282,13 @@ function watchRequestDumps() {
   return {
     rejectedCreates: () => writes.filter(({ status }) => status === 400),
     async drain() {
-      await Promise.all(writes.map(({ result }) => result))
-      await Promise.all(responseWrites)
+      const requests = await Promise.allSettled(
+        writes.map(({ result }) => result),
+      )
+      const responses = await Promise.allSettled(responseWrites)
+      for (const result of [...requests, ...responses]) {
+        if (result.status === 'rejected') throw result.reason
+      }
     },
     restore() {
       directSpy.mockRestore()
@@ -293,7 +298,7 @@ function watchRequestDumps() {
   }
 }
 
-test('installed thread recovery writes no artifacts with dumping off', async () => {
+test('installed thread recovery writes no new artifacts after dumping is turned off', async () => {
   const root = await fs.mkdtemp(join(tmpdir(), 'oc2-recovery-settings-'))
   try {
     const file = join(root, 'settings.jsonc')
@@ -311,13 +316,20 @@ test('installed thread recovery writes no artifacts with dumping off', async () 
     try {
       const isDumpEnabled = () => settings.resolve('opencode').dump_enabled
       expect(isDumpEnabled()).toBe(true)
-      await fs.writeFile(file, JSON.stringify({ dump_enabled: false }))
-      await settings.refresh()
-      expect(isDumpEnabled()).toBe(false)
       const fixture = await recoveryFixture('direct', isDumpEnabled)
       const observed = watchRequestDumps()
       try {
         expect((await fixture.send(false)).status).toBe(200)
+        await observed.drain()
+        expect(await writtenRequests(fixture.dir)).toContainEqual(
+          expect.objectContaining({ status: 200 }),
+        )
+        const anchorFiles = (await fs.readdir(fixture.dir)).sort()
+
+        await fs.writeFile(file, JSON.stringify({ dump_enabled: false }))
+        await settings.refresh()
+        expect(isDumpEnabled()).toBe(false)
+
         const result = await fixture.send(true)
         expect(result).toMatchObject({
           status: 200,
@@ -329,7 +341,7 @@ test('installed thread recovery writes no artifacts with dumping off', async () 
           undefined,
         ])
         await observed.drain()
-        expect(await fs.readdir(fixture.dir)).toEqual([])
+        expect((await fs.readdir(fixture.dir)).sort()).toEqual(anchorFiles)
       } finally {
         try {
           await observed.drain()
@@ -413,9 +425,12 @@ test.each(['direct', 'upstream', 'relay', 'relay-malformed-receipt'] as const)(
         expect.arrayContaining([...anchorFiles]),
       )
     } finally {
-      await observed.drain()
-      observed.restore()
-      await fixture.close()
+      try {
+        await observed.drain()
+      } finally {
+        observed.restore()
+        await fixture.close()
+      }
     }
   },
 )
