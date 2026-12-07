@@ -12,6 +12,7 @@ import {
   projectVaultRoster,
   readVaultRoster,
 } from '@cortexkit/common-auth/claustrum'
+import { PoolOperationError } from '@cortexkit/common-auth/store'
 import { getHostClaustrumEnrollmentPaths } from '../claustrum-enrollment.ts'
 import {
   __setLogTestSink,
@@ -27,7 +28,11 @@ import {
   NativeCustodyError,
 } from '../native-custody.ts'
 import { nativeQuotaCodec } from '../native-quota-codec.ts'
-import { readNativeRuntime, updateNativeRuntime } from '../native-runtime.ts'
+import {
+  NativeRuntimeError,
+  readNativeRuntime,
+  updateNativeRuntime,
+} from '../native-runtime.ts'
 import { createNativeUsagePublisher } from '../native-usage-publication.ts'
 import { readNativeAccountsForRequest } from '../native-vault-admission.ts'
 import { disconnectNativeVaultForHost } from '../native-vault-connection.ts'
@@ -900,9 +905,12 @@ test('a default that becomes stale before a pin write cannot install the pin', a
     })
     release.open()
     expect(await held).toMatchObject([{ status: 'fulfilled' }])
-    expect(await pending).toMatchObject([
-      { status: 'rejected', reason: { code: 'publication-refused' } },
-    ])
+    const [result] = await pending
+    if (result.status !== 'rejected') throw new Error('Expected pin refusal')
+    const reason: unknown = result.reason
+    if (!(reason instanceof PoolOperationError)) throw reason
+    expect(reason.cause).toBeInstanceOf(NativeRuntimeError)
+    expect(reason.cause).toHaveProperty('code', 'publication-refused')
     expect(await readFile(f.vaultPaths.config, 'utf8')).toBe(before)
   } finally {
     release.open()

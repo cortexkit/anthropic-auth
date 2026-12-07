@@ -1678,7 +1678,20 @@ describe('auth.loader', () => {
           },
         ),
       ) as unknown as typeof fetch
-      const result = await loadFetch(() => liveAccessToken)
+      const plugin = await getPlugin()
+      const result = await plugin.auth.loader(
+        () =>
+          Promise.resolve({
+            type: 'oauth' as const,
+            access: liveAccessToken,
+            refresh: 'main-refresh',
+            expires: Date.now() + 100000,
+          }),
+        { models: {} },
+      )
+      let closing: Promise<void> | undefined
+      const closeRuntime = () =>
+        (closing ??= getPluginTestHandles(plugin).scopedRuntime.close())
       const published = Promise.withResolvers<LogTestRecord>()
       __setLogTestSink((record) => {
         if (
@@ -1748,6 +1761,7 @@ describe('auth.loader', () => {
         expect((await published.promise).message).toBe(
           'harvested response quota',
         )
+        await closeRuntime()
         const state = await readNativeRuntimeState()
         const reloaded = await readAccountStorage()
         expect(requestAuthorizations[0]).toBe(
@@ -1769,9 +1783,13 @@ describe('auth.loader', () => {
         expect(JSON.stringify(reloaded)).not.toContain(liveAccessToken)
       } finally {
         releaseResponse.open()
-        await Promise.allSettled([responsePromise])
-        __setLogTestSink(null)
-        setLogLevel('info')
+        try {
+          await Promise.allSettled([responsePromise])
+          await closeRuntime()
+        } finally {
+          __setLogTestSink(null)
+          setLogLevel('info')
+        }
       }
     })
 

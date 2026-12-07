@@ -1847,7 +1847,7 @@ describe('OC2 shared routing relay', () => {
   test('request end releases an unspent routing reservation', async () => {
     const f = await heldRoutingRetry()
     const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
-    expect(hostRequestId).toEqual(expect.any(String))
+    if (typeof hostRequestId !== 'string') throw new Error('No request ID')
     const owner = { ...f.input, hostRequestId }
     f.advance(f.delay + 1)
     expect((await f.native.authorizeAccount(owner, 'main'))?.route).toBe(
@@ -1906,7 +1906,7 @@ describe('OC2 shared routing relay', () => {
     await f.host.response(f.first, 503, f.input)
     expect(await f.retry()).toEqual({ retry: true, delay: 0 })
     const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
-    expect(hostRequestId).toEqual(expect.any(String))
+    if (typeof hostRequestId !== 'string') throw new Error('No request ID')
     const owner = { ...f.input, hostRequestId }
     expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
 
