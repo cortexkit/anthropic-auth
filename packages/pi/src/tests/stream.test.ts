@@ -767,7 +767,7 @@ test.each([
   },
 )
 
-test('Pi admits the requested-model resend after a fallback target 400 under an accepted routing hold', async () => {
+async function expectPiHeldTarget400(veto: boolean) {
   tempDir = await mkdtemp(join(tmpdir(), 'pi-round-held-400-'))
   const storagePath = join(tempDir, 'accounts.json')
   process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
@@ -786,7 +786,9 @@ test('Pi admits the requested-model resend after a fallback target 400 under an 
       refusalFallbackMode: 'client',
     }),
   )
-  const sessionId = 'pi-round-held-target-400'
+  const sessionId = veto
+    ? 'pi-round-held-target-400-veto'
+    : 'pi-round-held-target-400'
   const source = serverFallbackSource
   const target = 'claude-opus-4-8'
   // Once held, the fallback target answers 400 and the source model serves.
@@ -798,7 +800,7 @@ test('Pi admits the requested-model resend after a fallback target 400 under an 
         init?.body instanceof Uint8Array
           ? gunzipSync(init.body).toString()
           : String(init?.body)
-      const { model } = JSON.parse(text)
+      const { model }: { model: string } = JSON.parse(text)
       models.push(model)
       if (held && model === target)
         return Response.json(
@@ -837,50 +839,107 @@ test('Pi admits the requested-model resend after a fallback target 400 under an 
   )
   globalThis.fetch = fetchImpl
   const authorizeSpy = spyOn(native, 'authorize')
+  const authority = core.assertHostAuthorityStable
+  let inResend = false
+  let vetoed = false
+  const vetoClassifications: boolean[] = []
+  const round = core.RefusalFallbackRoundEngine.prototype
+  const handleTarget400 = round.handleTarget400
+  const target400Spy = veto
+    ? spyOn(round, 'handleTarget400').mockImplementation(function (
+        this: core.RefusalFallbackRoundEngine,
+        handle,
+        response,
+        options,
+      ) {
+        return handleTarget400.call(this, handle, response, {
+          ...options,
+          send: async (request) => {
+            inResend = true
+            try {
+              return await options.send(request)
+            } finally {
+              inResend = false
+            }
+          },
+          wasSent: (error) => {
+            const sent = options.wasSent?.(error) ?? true
+            vetoClassifications.push(sent)
+            return sent
+          },
+        })
+      })
+    : undefined
+  const authoritySpy = veto
+    ? spyOn(core, 'assertHostAuthorityStable').mockImplementation(() => {
+        if (inResend && !vetoed) {
+          vetoed = true
+          throw new Error('Host authority changed')
+        }
+        authority()
+      })
+    : undefined
+  const failedBilling = spyOn(core, 'reportAnthropicBillingFailure')
   const refusals = Reflect.get(native, 'confirmedRefusals') as {
     blocker: (...args: unknown[]) => unknown
   }
   const blocker = spyOn(refusals, 'blocker')
   const cleanCacheKeep = isolatePiCacheKeep(tempDir)
+  const abort = new AbortController()
+  const deadline = () => Bun.sleep(1_500).then(() => null)
+  const admission = { used: false }
   try {
     beginPiPrimaryTurn(storagePath, sessionId)
-    expect(
-      (
-        await streamCortexKitAnthropic(
-          source,
-          anthropicContext,
-          { sessionId },
-          undefined,
-          undefined,
-          'agent-loop',
-        ).result()
-      ).stopReason,
-    ).toBe('stop')
+    const first = await Promise.race([
+      streamCortexKitAnthropic(
+        source,
+        anthropicContext,
+        { sessionId, signal: abort.signal },
+        undefined,
+        undefined,
+        'agent-loop',
+      ).result(),
+      deadline(),
+    ])
+    expect(first?.stopReason).toBe('stop')
     expect(piRefusalRoundStatus(sessionId)).toContain(target)
     endPiPrimaryTurn(storagePath, sessionId)
+    authorizeSpy.mockClear()
     // A confirmed limit now blocks every ordinary authorization of the login.
     blocker.mockReturnValue({ resetAt: Date.now() + 3_600_000 })
     held = true
     beginPiPrimaryTurn(storagePath, sessionId)
-    const response = await __sendPiAnthropicRequestForTest(
-      {
-        model: source,
-        context: anthropicContext,
-        storagePath,
-        requestOrigin: 'agent-loop',
-        streamOptions: { sessionId },
-        routingChoice: {
-          account_id: fixtureAccountIdentity('main'),
-          credential_id: 'local',
-          hold: { retry_after_ms: 1000 },
+    const response = await Promise.race([
+      __sendPiAnthropicRequestForTest(
+        {
+          model: source,
+          context: anthropicContext,
+          storagePath,
+          requestOrigin: 'agent-loop',
+          streamOptions: { sessionId, signal: abort.signal },
+          routingChoice: {
+            account_id: fixtureAccountIdentity('main'),
+            credential_id: 'local',
+            hold: { retry_after_ms: 1000 },
+          },
+          routingHoldAdmission: admission,
         },
-        routingHoldAdmission: { used: false },
-      },
-      { native, fetch: fetchImpl },
-    )
-    expect(response.status).toBe(200)
-    await response.text()
-    expect(models.slice(-2)).toEqual([target, source.id])
+        { native, fetch: fetchImpl },
+      ),
+      deadline(),
+    ])
+    expect(response?.status).toBe(veto ? 400 : 200)
+    if (response)
+      expect(await Promise.race([response.text(), deadline()])).not.toBeNull()
+    expect(admission.used).toBe(true)
+    if (veto) {
+      expect(vetoed).toBe(true)
+      expect(vetoClassifications).toEqual([false])
+      expect(models.at(-1)).toBe(target)
+      expect(failedBilling).not.toHaveBeenCalled()
+    } else {
+      expect(models.slice(-2)).toEqual([target, source.id])
+    }
     expect(
       authorizeSpy.mock.calls.filter(
         (call) => call[2] === source.id && call[5] === true,
@@ -888,6 +947,10 @@ test('Pi admits the requested-model resend after a fallback target 400 under an 
     ).toHaveLength(1)
   } finally {
     try {
+      abort.abort()
+      failedBilling.mockRestore()
+      authoritySpy?.mockRestore()
+      target400Spy?.mockRestore()
       blocker.mockRestore()
       authorizeSpy.mockRestore()
       readSpy.mockRestore()
@@ -898,6 +961,14 @@ test('Pi admits the requested-model resend after a fallback target 400 under an 
       await cleanCacheKeep()
     }
   }
+}
+
+test('Pi admits the requested-model resend after a fallback target 400 under an accepted routing hold', async () => {
+  await expectPiHeldTarget400(false)
+})
+
+test('Pi admits the requested-model resend after a fallback target 400 but does not bill an authority veto', async () => {
+  await expectPiHeldTarget400(true)
 })
 
 test('Pi restores the kept prefix on a gateway-to-direct round return', async () => {
