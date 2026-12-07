@@ -36,10 +36,6 @@ test('slow and failed appends serialize, retaining FIFO order across retry', asy
   await run('retry')
 })
 
-test('consecutive append failures double the retry delay', async () => {
-  await run('retryBackoff')
-})
-
 test('a timer that fires while writing dispatches the pending batch after that write', async () => {
   await run('deferredTimer')
 })

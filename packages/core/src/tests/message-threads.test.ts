@@ -1572,7 +1572,6 @@ describe('message_thread_reply_diff', () => {
       continueThread?: boolean
     } = {},
   ) {
-    const deadline = Bun.sleep(1_000).then(() => undefined)
     const tracker = new MessageThreadTracker()
     const original = input()
     original.betas = [...original.betas, MESSAGE_THREADS_BETA]
@@ -1586,9 +1585,7 @@ describe('message_thread_reply_diff', () => {
         reply: { role: 'assistant', content: recorded },
       })
     } else {
-      const observed = observeAuditReply(prepared, 'msg_diff', recorded, deltas)
-      const done = await Promise.race([observed.then(() => true), deadline])
-      expect(done).toBe(true)
+      await observeAuditReply(prepared, 'msg_diff', recorded, deltas)
     }
     const request = advance(original)
     ;(request.body.messages as unknown[])[1] = {
@@ -1600,18 +1597,13 @@ describe('message_thread_reply_diff', () => {
     setLogLevel(level)
     __setLogTestSink((record) => records.push(record))
     try {
-      const outgoing = await Promise.race([
-        prepareMessageThreadRequest(tracker, {
-          session: request.session,
-          account: request.account,
-          credential: request.credential,
-          bodyText: JSON.stringify(request.body, null, 2),
-          headers: new Headers({ 'anthropic-beta': request.betas.join(',') }),
-        }),
-        deadline,
-      ])
-      expect(outgoing).toBeDefined()
-      if (!outgoing) throw new Error('Reply comparison exceeded its deadline')
+      const outgoing = await prepareMessageThreadRequest(tracker, {
+        session: request.session,
+        account: request.account,
+        credential: request.credential,
+        bodyText: JSON.stringify(request.body, null, 2),
+        headers: new Headers({ 'anthropic-beta': request.betas.join(',') }),
+      })
       const diffs = records.filter(
         ({ message }) => message === 'message_thread_reply_diff',
       )

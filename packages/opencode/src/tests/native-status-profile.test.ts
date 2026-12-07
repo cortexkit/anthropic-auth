@@ -322,10 +322,7 @@ async function start(
         { command: 'claude', arguments: '', sessionID: 'synthetic-session' },
         { parts: [] },
       )
-      const result: unknown = await Promise.resolve(handled).catch(
-        (error: unknown) => error,
-      )
-      expect(result).toBeInstanceOf(Error)
+      await expect(handled).rejects.toThrow()
       return replies.slice(before).join('\n')
     },
     async dispose() {
@@ -371,20 +368,6 @@ function captureMenuDeadlines(onDeadline: (fire: () => void) => void) {
       { __promisify__: setTimeout.__promisify__ },
     ),
     clearTimeout,
-  }
-}
-
-async function beforeProfileGuard<T>(work: Promise<T>): Promise<T | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      work,
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), 1_500)
-      }),
-    ])
-  } finally {
-    clearTimeout(timer)
   }
 }
 
@@ -1045,29 +1028,23 @@ test('a menu opened while startup is still fetching bounds both profile waits', 
     await release.wait
     return undefined
   }
+  let menu: Promise<string> | undefined
+  const startup = startStartupProfileDisplay(s)
   try {
-    const startup = startStartupProfileDisplay(s)
-    trackDetached(startup)
-    expect(
-      await beforeProfileGuard(
-        Promise.all([startup, arrived.wait]).then(() => 'requested'),
-      ),
-    ).toBe('requested')
+    await Promise.all([startup, arrived.wait])
 
-    const menu = s.readMenu()
-    trackDetached(menu)
-    const accountsArmed = await beforeProfileGuard(
-      accountsTimer.wait.then(() => 'armed'),
-    )
-    expect(accountsArmed).toBe('armed')
+    menu = s.readMenu()
+    const rendered = menu.then(() => 'rendered')
+    expect(
+      await Promise.race([accountsTimer.wait.then(() => 'armed'), rendered]),
+    ).toBe('armed')
     deadlines[0]?.()
-    const quotaArmed = await beforeProfileGuard(
-      quotaTimer.wait.then(() => 'armed'),
-    )
-    expect(quotaArmed).toBe('armed')
+    expect(
+      await Promise.race([quotaTimer.wait.then(() => 'armed'), rendered]),
+    ).toBe('armed')
     deadlines[1]?.()
 
-    const text = await beforeProfileGuard(menu)
+    const text = await menu
     expect(text).toContain('\n## Accounts\n')
     expect(text).toContain('\n## Quota\n')
     expect(text).toContain('Max 20x')
@@ -1076,10 +1053,12 @@ test('a menu opened while startup is still fetching bounds both profile waits', 
     expect(s.network.profileAccounts).toEqual([fallbackIdentity])
   } finally {
     release.open()
+    await Promise.allSettled([startup, menu])
+    await s.dispose()
   }
 })
 
-test('menu shows fetched local profiles that completed before a different profile deadline', async () => {
+test('menu shows a saved local profile when another profile reaches the deadline', async () => {
   const deadlines: Array<() => void> = []
   const s = await start(
     { legacyConfig: localLegacyConfig(), hostAuth: localHostAuth() },
@@ -1106,24 +1085,25 @@ test('menu shows fetched local profiles that completed before a different profil
     }
     return undefined
   }
+  const menu = s.readMenu()
   try {
-    const menu = s.readMenu()
-    trackDetached(menu)
-    const slowRequested = await beforeProfileGuard(
-      slowArrived.wait.then(() => 'requested'),
-    )
-    expect(slowRequested).toBe('requested')
-    const saved = await beforeProfileGuard(mainSaved.wait.then(() => 'saved'))
-    expect(saved).toBe('saved')
+    expect(
+      await Promise.race([
+        Promise.all([slowArrived.wait, mainSaved.wait]).then(() => 'saved'),
+        menu.then(() => 'rendered'),
+      ]),
+    ).toBe('saved')
     expect(deadlines).toHaveLength(1)
     deadlines[0]?.()
 
-    const text = await beforeProfileGuard(menu)
+    const text = await menu
     expect(text).toContain('\n## Accounts\n')
-    expect(accountLine(text ?? '', '[main]')).toContain('Max 20x')
-    expect(accountLine(text ?? '', 'fallback-route')).not.toContain('Max')
+    expect(accountLine(text, '[main]')).toContain('Max 20x')
+    expect(accountLine(text, 'fallback-route')).not.toContain('Max')
   } finally {
     release.open()
+    await Promise.allSettled([menu])
+    await s.dispose()
   }
 })
 

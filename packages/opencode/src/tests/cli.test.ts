@@ -960,22 +960,21 @@ describe('CLI help', () => {
       stdout: 'pipe',
       stderr: 'pipe',
     })
-    const deadline = Promise.withResolvers<undefined>()
-    const timer = setTimeout(() => deadline.resolve(undefined), 5_000)
+    const exit = child.exited
+    const stdoutText = new Response(child.stdout).text()
+    const stderrText = new Response(child.stderr).text()
+    const timer = setTimeout(() => child.kill('SIGKILL'), 5_000)
     try {
-      const result = await Promise.race([
-        Promise.all([
-          child.exited,
-          new Response(child.stdout).text(),
-          new Response(child.stderr).text(),
-        ]),
-        deadline.promise,
+      const [exitCode, stdout, stderr] = await Promise.all([
+        exit,
+        stdoutText,
+        stderrText,
       ])
-      if (result === undefined) child.kill('SIGKILL')
-      const [exitCode, stdout, stderr] = result ?? [undefined, '', '']
       return { exitCode, stdout, stderr, root, before }
     } finally {
       clearTimeout(timer)
+      if (child.exitCode === null) child.kill('SIGKILL')
+      await Promise.allSettled([exit, stdoutText, stderrText])
     }
   }
 
@@ -1039,6 +1038,10 @@ describe('CLI help', () => {
         expect(result.stdout).toContain(entry.usage)
         for (const marker of entry.extra)
           expect(result.stdout).toContain(marker)
+        if (entry.path.length === 1 && entry.path[0] === 'relay')
+          expect(result.stdout).not.toContain(
+            'opencode-anthropic-auth relay setup',
+          )
         expect(await rootFiles(result.root)).toEqual({})
       }
       const bad = await runCliChild([...entry.path, '--foo'])

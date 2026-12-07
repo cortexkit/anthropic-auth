@@ -15,10 +15,7 @@ import {
   setLogLevel,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
-import {
-  settleBeforeTestDeadline,
-  type TestLifetime,
-} from '../../../core/src/tests/test-lifetime.ts'
+import type { TestLifetime } from '../../../core/src/tests/test-lifetime.ts'
 import { getSidebarState, getSidebarStateFile } from '../sidebar-state'
 import { getPluginTestHandles } from './plugin-test-handles'
 import type { createMockClient } from './support/opencode1-client.ts'
@@ -400,31 +397,26 @@ describe('auth.loader', () => {
         const account = 'proof-main'
         const credential = 'synthetic-quota-credential'
         manager.setMainQuotaAccountIdentity(account)
-        const first = settleBeforeTestDeadline(
-          manager.refreshMainWithMetadata(account, credential),
-        )
+        const first = manager.refreshMainWithMetadata(account, credential)
         const calls: Promise<unknown>[] = [first]
         try {
-          expect(await settleBeforeTestDeadline(entered.promise)).toMatchObject(
-            {
-              status: 'fulfilled',
-            },
-          )
-          const proof = settleBeforeTestDeadline(
-            manager.refreshMainWithMetadata(
-              account,
-              credential,
-              manager.getMainQuotaIdentityGeneration(),
-              'admission',
-              (reply) => proofReplies.push(reply.five_hour?.remainingPercent),
-            ),
+          expect(
+            await Promise.race([
+              entered.promise.then(() => 'fetching'),
+              first.then(() => 'settled'),
+            ]),
+          ).toBe('fetching')
+          const proof = manager.refreshMainWithMetadata(
+            account,
+            credential,
+            manager.getMainQuotaIdentityGeneration(),
+            'admission',
+            (reply) => proofReplies.push(reply.five_hour?.remainingPercent),
           )
           calls.push(proof)
           const ordinary =
             scenario === 'an ordinary caller shares the first poll'
-              ? settleBeforeTestDeadline(
-                  manager.refreshMainWithMetadata(account, credential),
-                )
+              ? manager.refreshMainWithMetadata(account, credential)
               : undefined
           if (ordinary) calls.push(ordinary)
           if (
@@ -436,37 +428,30 @@ describe('auth.loader', () => {
           if (
             scenario === 'the account generation changes during the first poll'
           ) {
-            expect(await first).toMatchObject({ status: 'fulfilled' })
-            expect(await proof).toMatchObject({
-              status: 'rejected',
-              error: { message: 'Main quota identity changed before refresh' },
-            })
+            await expect(first).resolves.toBeDefined()
+            await expect(proof).rejects.toThrow(
+              'Main quota identity changed before refresh',
+            )
             expect(starts).toEqual([start])
             expect(proofReplies).toEqual([])
           } else {
             if (ordinary) {
               const firstReading = {
-                status: 'fulfilled',
-                value: { quota: { five_hour: { remainingPercent: 90 } } },
+                quota: { five_hour: { remainingPercent: 90 } },
               }
-              expect(await first).toMatchObject(firstReading)
-              expect(await ordinary).toMatchObject(firstReading)
+              await expect(first).resolves.toMatchObject(firstReading)
+              await expect(ordinary).resolves.toMatchObject(firstReading)
             } else {
-              expect(await first).toMatchObject({
-                status: 'rejected',
-                error: { status: 401 },
-              })
+              await expect(first).rejects.toThrow()
+              await expect(first).rejects.toMatchObject({ status: 401 })
             }
-            expect(await proof).toMatchObject({
-              status: 'fulfilled',
-              value: { fetched: true },
-            })
+            await expect(proof).resolves.toMatchObject({ fetched: true })
             expect(starts).toEqual([start, start + 1_000])
             expect(proofReplies).toEqual([20])
           }
         } finally {
           release.resolve()
-          await Promise.all(calls)
+          await Promise.allSettled(calls)
           manager.close()
         }
       })

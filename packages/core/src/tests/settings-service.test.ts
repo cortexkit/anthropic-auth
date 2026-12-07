@@ -78,6 +78,8 @@ async function fixture(source = '{}', realWatch = false) {
   }
   let trigger = () => {}
   let beforeRead: (() => Promise<void>) | undefined
+  let afterRead: (() => void) | undefined
+  let beforeGet: (() => void) | undefined
   let onGet: ((key: string, count: number) => Promise<void>) | undefined
   const options: SettingsServiceOptions = {
     records: (await settingsTestPaths(file)).records,
@@ -109,6 +111,7 @@ async function fixture(source = '{}', realWatch = false) {
           context: GetOptions & { fallback?: boolean },
         ): Promise<SettingValue<K> | undefined> {
           expect(context.project).toBeUndefined()
+          beforeGet?.()
           counts.gets++
           counts.active++
           counts.maxActive = Math.max(counts.maxActive, counts.active)
@@ -129,7 +132,9 @@ async function fixture(source = '{}', realWatch = false) {
           async read(...args) {
             counts.snapshotReads++
             await beforeRead?.()
-            return handle.read(...args)
+            const value = await handle.read(...args)
+            afterRead?.()
+            return value
           },
           watch(change) {
             counts.watches++
@@ -159,6 +164,12 @@ async function fixture(source = '{}', realWatch = false) {
     trigger: () => trigger(),
     beforeRead: (hook: typeof beforeRead) => {
       beforeRead = hook
+    },
+    afterRead: (hook: typeof afterRead) => {
+      afterRead = hook
+    },
+    beforeGet: (hook: typeof beforeGet) => {
+      beforeGet = hook
     },
     onGet: (hook: typeof onGet) => {
       onGet = hook
@@ -350,9 +361,17 @@ test('refresh reads the new settings before resolving values without a watch eve
   )
   const readStarted = gate()
   const releaseRead = gate()
+  let readResolved = false
+  const readStates: boolean[] = []
   f.beforeRead(() => {
     readStarted.open()
     return releaseRead.promise
+  })
+  f.afterRead(() => {
+    readResolved = true
+  })
+  f.beforeGet(() => {
+    readStates.push(readResolved)
   })
   const previousGets = f.counts.gets
   const refresh = service.refresh()
@@ -361,16 +380,16 @@ test('refresh reads the new settings before resolving values without a watch eve
       await Promise.race([
         readStarted.promise.then(() => 'reading'),
         refresh.then(() => 'refreshed'),
-        Bun.sleep(1_000),
       ]),
     ).toBe('reading')
     expect(f.counts.gets).toBe(previousGets)
   } finally {
     releaseRead.open()
+    await Promise.allSettled([refresh])
   }
-  expect(
-    await Promise.race([refresh.then(() => 'refreshed'), Bun.sleep(1_000)]),
-  ).toBe('refreshed')
+  await refresh
+  expect(readStates.length).toBeGreaterThan(0)
+  expect(readStates).not.toContain(false)
   for (const host of ['opencode', 'pi'] as const) {
     expect(service.resolve(host).dump_enabled).toBe(true)
     expect(service.resolve(host).claude_fast_enabled).toBe(false)

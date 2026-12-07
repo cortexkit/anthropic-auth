@@ -19,7 +19,6 @@ import {
 } from '../routing-reports.ts'
 import { sessionCacheActivity } from '../session-cache-activity.ts'
 import { StickySessionRouter } from '../sticky-routing.ts'
-import { settleBeforeTestDeadline } from './test-lifetime.ts'
 
 const key = Symbol.for('cortexkit.routing')
 const globals = globalThis as Record<symbol, unknown>
@@ -348,50 +347,64 @@ test.each(['abort', 'deadline', 'unbounded abort'] as const)(
     const offer = { candidates: [capacityAccount] }
     const releaseOffer = Promise.withResolvers<typeof offer>()
     const releaseDeadline = Promise.withResolvers<void>()
+    const deadlineArmed = Promise.withResolvers<number>()
+    const deadlineSleeps: Promise<void>[] = []
     const controller = new AbortController()
     const { clock } = fakeClock()
-    const start = clock.now()
     const relay = createRoutingRelay(undefined, {
       now: clock.now,
-      sleep: (ms) => (ms === 1_000 ? clock.sleep(ms) : releaseDeadline.promise),
+      sleep: (ms, signal) => {
+        if (ms === 1_000) return clock.sleep(ms)
+        deadlineArmed.resolve(ms)
+        const sleep = releaseDeadline.promise.then(() => {
+          if (!signal?.aborted) clock.advance(ms)
+        })
+        deadlineSleeps.push(sleep)
+        return sleep
+      },
     })
     let cleared = false
-    const result = relay.accountFor('session', 'model', [capacityAccount], {
-      capacityWait:
-        stop === 'unbounded abort' ? 'wait' : { maxInRequestMs: 240_000 },
-      waitsForSelection: true,
-      signal: controller.signal,
-      onCapacityWait: () => () => {
-        cleared = true
-      },
-      refreshSelectionOffer: () => {
-        entered.resolve()
-        return releaseOffer.promise
-      },
-    })
-    const settled = settleBeforeTestDeadline(Promise.resolve(result))
+    const result = Promise.resolve(
+      relay.accountFor('session', 'model', [capacityAccount], {
+        capacityWait:
+          stop === 'unbounded abort' ? 'wait' : { maxInRequestMs: 240_000 },
+        waitsForSelection: true,
+        signal: controller.signal,
+        onCapacityWait: () => () => {
+          cleared = true
+        },
+        refreshSelectionOffer: () => {
+          entered.resolve()
+          return releaseOffer.promise
+        },
+      }),
+    )
+    const early = result.then(
+      () => 'settled',
+      () => 'settled',
+    )
     try {
-      expect(await settleBeforeTestDeadline(entered.promise)).toMatchObject({
-        status: 'fulfilled',
-      })
+      expect(
+        await Promise.race([entered.promise.then(() => 'refreshing'), early]),
+      ).toBe('refreshing')
       if (stop === 'deadline') {
-        clock.advance(start + 240_000 - clock.now())
+        expect(await Promise.race([deadlineArmed.promise, early])).toBe(239_000)
         releaseDeadline.resolve()
       } else controller.abort()
-      expect(await settled).toMatchObject({
-        status: 'rejected',
-        error:
-          stop === 'deadline'
-            ? { status: 403, reason: 'selection_wait_ended' }
-            : { name: 'AbortError' },
-      })
+      await expect(result).rejects.toThrow()
+      await expect(result).rejects.toMatchObject(
+        stop === 'deadline'
+          ? { status: 403, reason: 'selection_wait_ended' }
+          : { name: 'AbortError' },
+      )
       expect(asks).toBe(1)
       expect(cleared).toBe(true)
     } finally {
       controller.abort()
       releaseOffer.resolve(offer)
       releaseDeadline.resolve()
-      await settleBeforeTestDeadline(Promise.resolve(result))
+      await Promise.allSettled([result, releaseOffer.promise])
+      await Promise.all(deadlineSleeps)
     }
   },
 )
@@ -406,14 +419,19 @@ test('a selection offer refresh uses the earlier no-answer deadline', async () =
   const offer = { candidates: [capacityAccount] }
   const pending = Promise.withResolvers<typeof offer>()
   const deadline = Promise.withResolvers<void>()
+  const deadlineSleeps: Promise<void>[] = []
   const armed = Promise.withResolvers<number>()
   let reads = 0
   const relay = createRoutingRelay(undefined, {
     now: clock.now,
-    sleep: (ms) => {
+    sleep: (ms, signal) => {
       if (ms === 1_000) return clock.sleep(ms)
       if (reads === 2) armed.resolve(ms)
-      return deadline.promise
+      const sleep = deadline.promise.then(() => {
+        if (!signal?.aborted) clock.advance(ms)
+      })
+      deadlineSleeps.push(sleep)
+      return sleep
     },
   })
   const result = Promise.resolve(
@@ -426,24 +444,22 @@ test('a selection offer refresh uses the earlier no-answer deadline', async () =
         ++reads === 1 ? offer : pending.promise,
     }),
   )
-  const settled = settleBeforeTestDeadline(result)
   try {
-    expect(await settleBeforeTestDeadline(armed.promise)).toEqual({
-      status: 'fulfilled',
-      value: 9_000,
-    })
-    clock.advance(9_000)
+    expect(
+      await Promise.race([armed.promise, result.then(() => 'settled')]),
+    ).toBe(9_000)
     deadline.resolve()
-    expect(await settled).toMatchObject({
-      status: 'rejected',
-      error: { reason: 'no_answer' },
+    await expect(result).rejects.toThrow()
+    await expect(result).rejects.toMatchObject({
+      reason: 'no_answer',
     })
     expect(asks).toBe(2)
   } finally {
     controller.abort()
     pending.resolve(offer)
     deadline.resolve()
-    await settleBeforeTestDeadline(result)
+    await Promise.allSettled([result, pending.promise])
+    await Promise.all(deadlineSleeps)
   }
 })
 
@@ -454,6 +470,7 @@ test('a completed selection offer refresh cancels its deadline timer', async () 
       ++asks === 1 ? selectionUnavailable(1) : capacitySelection,
   })
   const { clock } = fakeClock()
+  const controller = new AbortController()
   const deadline = Promise.withResolvers<void>()
   let timerSignal: AbortSignal | undefined
   const relay = createRoutingRelay(undefined, {
@@ -464,23 +481,21 @@ test('a completed selection offer refresh cancels its deadline timer', async () 
       return deadline.promise
     },
   })
+  const result = Promise.resolve(
+    relay.accountFor('session', 'model', [capacityAccount], {
+      capacityWait: { maxInRequestMs: 40_000 },
+      waitsForSelection: true,
+      signal: controller.signal,
+      refreshSelectionOffer: async () => ({ candidates: [capacityAccount] }),
+    }),
+  )
   try {
-    expect(
-      await settleBeforeTestDeadline(
-        Promise.resolve(
-          relay.accountFor('session', 'model', [capacityAccount], {
-            capacityWait: { maxInRequestMs: 40_000 },
-            waitsForSelection: true,
-            refreshSelectionOffer: async () => ({
-              candidates: [capacityAccount],
-            }),
-          }),
-        ),
-      ),
-    ).toEqual({ status: 'fulfilled', value: capacitySelection })
+    await expect(result).resolves.toEqual(capacitySelection)
     expect(timerSignal?.aborted).toBe(true)
   } finally {
+    controller.abort()
     deadline.resolve()
+    await Promise.allSettled([result, deadline.promise])
   }
 })
 

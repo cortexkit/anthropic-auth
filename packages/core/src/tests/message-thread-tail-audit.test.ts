@@ -25,7 +25,6 @@ import {
   messageThreadCachePrefix,
   prepareMessageThreadRequest,
 } from '../message-threads.ts'
-import { settleBeforeTestDeadline } from './test-lifetime.ts'
 
 const boundaryTail: FullCacheTail = {
   identity: 'a'.repeat(64),
@@ -516,13 +515,8 @@ test.each([
     let attempts = 0
     try {
       store.changed('session', boundaryTail, false)
-      expect(await settleBeforeTestDeadline(store.drain())).toMatchObject({
-        status: 'fulfilled',
-      })
-      expect(await settleBeforeTestDeadline(readFile(path, 'utf8'))).toEqual({
-        status: 'fulfilled',
-        value: initialRecord,
-      })
+      await store.drain()
+      expect(await readFile(path, 'utf8')).toBe(initialRecord)
       const stamp = (await stat(path)).ctimeMs
       if (peerPublishes) await writeFile(peerPath, peerRecord, { mode: 0o600 })
       const lock = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
@@ -548,38 +542,31 @@ test.each([
           }
         },
       )
+      const now = spyOn(Date, 'now').mockReturnValueOnce(
+        peerPublishes ? stamp + 1 : stamp,
+      )
       try {
-        const now = spyOn(Date, 'now').mockReturnValue(
-          peerPublishes ? stamp + 1 : stamp,
-        )
-        try {
-          store.changed('session', replacementTail, false)
-        } finally {
-          now.mockRestore()
-        }
+        store.changed('session', replacementTail, false)
         if (peerPublishes) {
-          expect(await settleBeforeTestDeadline(staged.promise)).toMatchObject({
-            status: 'fulfilled',
-          })
-          expect(
-            await settleBeforeTestDeadline(filesystem.rename(peerPath, path)),
-          ).toMatchObject({ status: 'fulfilled' })
+          await staged.promise
+          await filesystem.rename(peerPath, path)
           release.resolve()
         }
-        expect(await settleBeforeTestDeadline(store.drain())).toMatchObject({
-          status: 'fulfilled',
-        })
+        await store.drain()
         expect(attempts).toBe(2)
-        expect(await settleBeforeTestDeadline(readFile(path, 'utf8'))).toEqual({
-          status: 'fulfilled',
-          value: peerPublishes ? peerRecord : initialRecord,
-        })
+        expect(await readFile(path, 'utf8')).toBe(
+          peerPublishes ? peerRecord : initialRecord,
+        )
       } finally {
         release.resolve()
         store.close()
-        await settleBeforeTestDeadline(store.drain())
-        stage.mockRestore()
-        lock.mockRestore()
+        try {
+          await store.drain()
+        } finally {
+          now.mockRestore()
+          stage.mockRestore()
+          lock.mockRestore()
+        }
       }
     } finally {
       await rm(root, { recursive: true, force: true })
@@ -593,13 +580,8 @@ test('tail store close rejects a new save', async () => {
   try {
     store.close()
     store.changed('session', boundaryTail, false)
-    expect(await settleBeforeTestDeadline(store.drain())).toMatchObject({
-      status: 'fulfilled',
-    })
-    expect(await settleBeforeTestDeadline(readdir(root))).toEqual({
-      status: 'fulfilled',
-      value: [],
-    })
+    await store.drain()
+    expect(await readdir(root)).toEqual([])
   } finally {
     store.close()
     await rm(root, { recursive: true, force: true })
