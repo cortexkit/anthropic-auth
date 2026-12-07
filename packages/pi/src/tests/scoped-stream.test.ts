@@ -1989,6 +1989,7 @@ async function fixture(
     )
   const rows = [row('oauth:anthropic', fixtureAccountIdentity('main'))]
   const gets: Array<Parameters<ClaustrumScopedClient['getScoped']>[0]> = []
+  const issuedBearers = new Map<string, string>()
   const reports: Array<
     Parameters<ClaustrumScopedClient['reportAuthFailureScoped']>[0]
   > = []
@@ -2002,11 +2003,15 @@ async function fixture(
     }),
     getScoped: async (input) => {
       gets.push(input)
+      const accountId = rows.find(
+        (entry) => entry.id === input.credentialId,
+      )?.accountId
+      const material = `vault-test-access-${gets.length}`
+      if (accountId) issuedBearers.set(`Bearer ${material}`, accountId)
       return {
         credentialId: input.credentialId,
-        accountId: rows.find((entry) => entry.id === input.credentialId)
-          ?.accountId,
-        material: `vault-test-access-${gets.length}`,
+        accountId,
+        material,
         recordVersion: gets.length,
         expiresAtMs: Date.now() + 600_000,
       }
@@ -2060,6 +2065,7 @@ async function fixture(
   return {
     rows,
     gets,
+    issuedBearers,
     reports,
     firstReport: firstReport.wait,
     client,
@@ -2171,6 +2177,8 @@ const routingSpare = {
   account_id: fixtureAccountIdentity('spare'),
   credential_id: 'oauth:anthropic:spare',
 }
+const initialMainRefusal = 'Fixture initial main login refused'
+const reboundMainRefusal = 'Fixture rebound main login refused'
 
 type PiWireAsk = {
   mode?: 'continue'
@@ -2244,6 +2252,7 @@ async function stickyContinueFixture({
   unnamedScope = false,
   storedScope = false,
   quotaFloor = false,
+  reboundScenario,
   local = false,
   mode = 'sticky-balanced',
   fallbackOn,
@@ -2265,6 +2274,7 @@ async function stickyContinueFixture({
   unnamedScope?: boolean
   storedScope?: boolean
   quotaFloor?: boolean
+  reboundScenario?: 'routed' | 'low' | 'refused'
   local?: boolean
   mode?: 'main-first' | 'sticky-balanced'
   fallbackOn?: number[]
@@ -2341,6 +2351,16 @@ async function stickyContinueFixture({
     retry.mockRestore()
   })
   const sends: string[] = []
+  const modelBearers: string[] = []
+  const quotaBearers: { initial: string[]; rebound: string[] } = {
+    initial: [],
+    rebound: [],
+  }
+  let mainRebound = false
+  const rebindMain = async (accountId: string) => {
+    f.rows[0] = row(routingMain.credential_id, accountId)
+    await runtime.vault.refresh()
+  }
   const encodings: (string | null)[] = []
   let relayPosts = 0
   let cancelled = 0
@@ -2395,6 +2415,17 @@ async function stickyContinueFixture({
           ? main.credential_id
           : f.gets[index]?.credentialId
       if (url.pathname === '/api/oauth/usage') {
+        if (reboundScenario) {
+          quotaBearers[mainRebound ? 'rebound' : 'initial'].push(authorization)
+          if (mainRebound && reboundScenario !== 'refused')
+            return Response.json({
+              five_hour: {
+                utilization: 95,
+                resets_at: new Date(reset).toISOString(),
+              },
+              seven_day: { utilization: 0 },
+            })
+        }
         // A newer vault receipt makes the pending poll receipt ineligible to save.
         if (supersedeQuotaPoll) await runtime.authorizeVault('main')
         if (exhaustedScopedOnly && login === main.credential_id)
@@ -2437,8 +2468,20 @@ async function stickyContinueFixture({
           : login
       if (!payer) throw new Error('Missing fixture model credential')
       sends.push(payer)
+      if (reboundScenario) modelBearers.push(authorization)
       encodings.push(headers.get('content-encoding'))
       const status = replies[sends.length - 1]
+      if (reboundScenario && status === 403) {
+        const message = mainRebound ? reboundMainRefusal : initialMainRefusal
+        if (!mainRebound) {
+          await rebindMain(routingWork.account_id)
+          mainRebound = true
+        }
+        return Response.json(
+          { type: 'error', error: { type: 'error', message } },
+          { status },
+        )
+      }
       // A proxy-style 400 without a request id rejects the gzip body.
       if (status === 'gzip-rejected')
         return new Response('Bad Request', { status: 400 })
@@ -2539,13 +2582,13 @@ async function stickyContinueFixture({
   return {
     routing,
     native: f.native,
-    rebindMain: async (accountId: string) => {
-      f.rows[0] = row(routingMain.credential_id, accountId)
-      await runtime.vault.refresh()
-    },
+    rebindMain,
     main,
     run,
     sends,
+    modelBearers,
+    quotaBearers,
+    issuedBearers: f.issuedBearers,
     encodings,
     relayPosts: () => relayPosts,
     waits,
@@ -3722,6 +3765,7 @@ for (const [name, scenario] of [
   test(`Pi sticky-balanced routing removal ${name}`, async () => {
     const f = await stickyContinueFixture({
       alternative: false,
+      reboundScenario: scenario,
       replies: scenario === 'refused' ? [403, 403] : [403],
     })
     if (!f.routing) throw new Error('Missing fixture routing')
@@ -3730,48 +3774,33 @@ for (const [name, scenario] of [
       routingMain,
       scenario === 'routed' ? rebound : 'no-answer',
     )
-    let reboundPolls = 0
-    const transport = globalThis.fetch
-    globalThis.fetch = Object.assign(
-      async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-        if (
-          (scenario === 'low' || scenario === 'routed') &&
-          f.sends.length > 0 &&
-          new URL(String(input)).pathname === '/api/oauth/usage'
-        ) {
-          reboundPolls++
-          return Response.json({
-            five_hour: {
-              utilization: 95,
-              resets_at: new Date(f.reset).toISOString(),
-            },
-            seven_day: { utilization: 0 },
-          })
-        }
-        const response = await transport(input, init)
-        if (response.status === 403 && f.sends.length === 1)
-          await f.rebindMain(rebound.account_id)
-        return response
-      },
-      { preconnect: originalFetch.preconnect },
-    )
-
     const result = await f.run()
 
     expect(f.routing.asks().map((ask) => ask.candidates?.accounts)).toEqual([
       [routingMain],
       [rebound],
     ])
-    if (scenario === 'low' || scenario === 'routed')
-      expect(reboundPolls).toBeGreaterThan(0)
-    expect(f.sends).toEqual(
+    const accountForBearer = (bearer: string) => f.issuedBearers.get(bearer)
+    expect(f.modelBearers.map(accountForBearer)).toEqual(
       scenario === 'low'
-        ? [routingMain.credential_id]
-        : [routingMain.credential_id, rebound.credential_id],
+        ? [routingMain.account_id]
+        : [routingMain.account_id, rebound.account_id],
     )
+    expect([...new Set(f.quotaBearers.initial.map(accountForBearer))]).toEqual([
+      routingMain.account_id,
+    ])
+    expect([...new Set(f.quotaBearers.rebound.map(accountForBearer))]).toEqual([
+      rebound.account_id,
+    ])
     if (scenario === 'low' || scenario === 'refused') {
       expect(result.stopReason).toBe('error')
       expect(result.errorMessage).toContain('HTTP 403')
+      expect(result.errorMessage).toContain(
+        scenario === 'low' ? initialMainRefusal : reboundMainRefusal,
+      )
+      expect(result.errorMessage).not.toContain(
+        scenario === 'low' ? reboundMainRefusal : initialMainRefusal,
+      )
     } else {
       expect(result.stopReason).toBe('stop')
     }
