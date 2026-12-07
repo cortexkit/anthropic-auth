@@ -34,10 +34,7 @@ import {
   type NativeCustodyOptions,
   type NativeCustodyReceipt,
 } from '../native-custody.ts'
-import {
-  expectVaultTestSettles,
-  vaultOutageClock,
-} from './vault-outage-clock.ts'
+import { vaultOutageClock } from './vault-outage-clock.ts'
 
 type Assert<T extends true> = T
 type CommonAuthClient = Pick<
@@ -541,13 +538,13 @@ describe('bounded non-reporting retry', () => {
     const clock = vaultOutageClock(1_000)
     const f = fixture(clock)
     try {
-      await expectVaultTestSettles(f.custody.authorize(identity))
+      await f.custody.authorize(identity)
       f.client.getScoped = async () => {
         throw Object.assign(new Error('outage'), { code: 'ECONNREFUSED' })
       }
-      const kept = await expectVaultTestSettles(f.custody.authorize(identity))
+      const kept = await f.custody.authorize(identity)
       expect(kept.fromKeptReceipt).toBe(true)
-      const retry = await expectVaultTestSettles(f.custody.prepareRetry(kept))
+      const retry = await f.custody.prepareRetry(kept)
       expect(retry).toEqual({ retry: false, reason: 'reauthorize-failed' })
       expect(f.reports).toHaveLength(0)
       expect(f.custody.keptReceiptState()).toEqual({

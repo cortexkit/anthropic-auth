@@ -51,6 +51,7 @@ import {
 import { mutateVaultRoster } from '@cortexkit/common-auth/claustrum'
 import { createOpencodeClient, type Provider } from '@opencode-ai/sdk'
 import { $ } from 'bun'
+import * as nativeCustody from '../../../core/src/native-custody.ts'
 import {
   fromNativeQuotaMap,
   nativeQuotaCodec,
@@ -70,7 +71,7 @@ import {
 import { holdNativeRelayLock } from '../../../core/src/tests/native-relay-lock-fixture.ts'
 import { requestLockProbe } from '../../../core/src/tests/native-request-lock-fixture.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
-import { expectVaultTestSettles } from '../../../core/src/tests/vault-outage-clock.ts'
+import { vaultOutageClock } from '../../../core/src/tests/vault-outage-clock.ts'
 import { MockRelayServer } from '../../../e2e-tests/src/mock-relay.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
 import { drainNotifications } from '../rpc/notifications.ts'
@@ -3314,9 +3315,18 @@ async function tickPrime(plugin: PluginHooks) {
 
 test('OpenCode 1 prepares then reports a kept 401 without replaying or discarding v2', async () => {
   const fixture = await migrateServingFixture('claustrum')
-  const plugin = await createPlugin({
-    claustrumScopedConnect: async () => fixture.scopedClient,
+  const clock = vaultOutageClock(Date.now())
+  const connect = async () => fixture.scopedClient
+  const createCustody = nativeCustody.createNativeCustody
+  const custody = spyOn(
+    nativeCustody,
+    'createNativeCustody',
+  ).mockImplementation((options) => {
+    if (options.connect !== connect) return createCustody(options)
+    return createCustody({ ...options, ...clock })
   })
+  lifetimes.deferCleanup(() => custody.mockRestore())
+  const plugin = await createPlugin({ claustrumScopedConnect: connect })
   const vault = getPluginTestHandles(plugin).nativeAccounts.vault
   const prepare = spyOn(vault, 'prepareRetry')
   const reportFailure = vault.reportFailure
@@ -3358,9 +3368,17 @@ test('OpenCode 1 prepares then reports a kept 401 without replaying or discardin
     }
     return fixture.fetchProvider(input, init)
   })
-  expect((await sendNative(plugin)).status).toBe(200)
+  const first = await sendNative(plugin)
+  await first.text()
+  expect(first.status).toBe(200)
+  const hasClock = custody.mock.calls.some(
+    ([options]) => options.connect === connect,
+  )
+  expect(hasClock).toBe(true)
   down = true
-  expect((await sendNative(plugin)).status).toBe(401)
+  const rejected = await sendNative(plugin)
+  await rejected.text()
+  expect(rejected.status).toBe(401)
   expect(sent).toEqual([
     'Bearer sk-ant-oat01-vault-main-v1',
     'Bearer sk-ant-oat01-vault-main-v1',
@@ -3371,12 +3389,9 @@ test('OpenCode 1 prepares then reports a kept 401 without replaying or discardin
   expect(prepare.mock.calls[0]?.[0]).toBe(served)
   expect(fixture.scopedReports).toEqual([])
 
-  const next = await expectVaultTestSettles(
-    sendNative(plugin, undefined, undefined, false, AbortSignal.timeout(900))
-      .then((response) => response.status)
-      .catch(() => undefined),
-  )
-  expect(next).toBe(200)
+  const next = await clock.finish(sendNative(plugin))
+  await next.text()
+  expect(next.status).toBe(200)
   expect(sent).toHaveLength(3)
   expect(sent[2]).toBe('Bearer sk-ant-oat01-vault-main-v2')
 })

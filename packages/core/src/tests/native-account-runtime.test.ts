@@ -1805,22 +1805,6 @@ test('authorization recovers an interrupted replacement epoch without reusing ol
   expect((await f.runtime.read()).accounts[0]?.prime?.count).toBe(1)
 })
 
-const epochRepairDeadline = Symbol('epoch repair deadline')
-
-async function withinEpochRepair<T>(work: Promise<T>) {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      work,
-      new Promise<typeof epochRepairDeadline>((resolve) => {
-        timer = setTimeout(() => resolve(epochRepairDeadline), 1_500)
-      }),
-    ])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 const epochPolicyRefusal = {
   status: 'refused',
   reason: 'quota-ineligible',
@@ -1830,13 +1814,9 @@ const epochPolicyRefusal = {
 function authorizeForEpochRepair(
   runtime: Awaited<ReturnType<typeof fixture>>['runtime'],
 ) {
-  const settled = Promise.allSettled([
-    runtime.authorizeLocal('main', {
-      policy: () => ({ status: 'blocked', reason: 'quota-ineligible' }),
-    }),
-  ]).then(([result]) => result)
-  trackDetached(settled)
-  return settled
+  return runtime.authorizeLocal('main', {
+    policy: () => ({ status: 'blocked', reason: 'quota-ineligible' }),
+  })
 }
 
 async function replaceEpochFixture(
@@ -1862,10 +1842,7 @@ test('interrupted replacement epoch repair skips generations and keeps lastUsed'
   await replaceEpochFixture(f, 'first')
   await replaceEpochFixture(f, 'second')
 
-  expect(await withinEpochRepair(authorizeForEpochRepair(f.runtime))).toEqual({
-    status: 'fulfilled',
-    value: epochPolicyRefusal,
-  })
+  expect(await authorizeForEpochRepair(f.runtime)).toEqual(epochPolicyRefusal)
   const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
   expect(saved).toMatchObject({
     status: 'ready',
@@ -1941,22 +1918,25 @@ test('two authorizations that see the stale epoch publish only one repair', asyn
   // Block serving after the repair so validation writes cannot affect the count.
   observeRepairs = true
   const first = authorizeForEpochRepair(f.runtime)
+  let second: typeof first | undefined
   try {
     expect(
-      await withinEpochRepair(
-        Promise.race([firstRename.wait.then(() => 'rename'), first]),
-      ),
+      await Promise.race([firstRename.wait.then(() => 'rename'), first]),
     ).toBe('rename')
-    const second = authorizeForEpochRepair(f.runtime)
-    expect(await withinEpochRepair(Promise.all([first, second]))).toEqual([
-      { status: 'fulfilled', value: epochPolicyRefusal },
-      { status: 'fulfilled', value: epochPolicyRefusal },
+    second = authorizeForEpochRepair(f.runtime)
+    expect(
+      await Promise.race([bothRepairs.wait.then(() => 'repair'), first, second]),
+    ).toBe('repair')
+    expect(await Promise.all([first, second])).toEqual([
+      epochPolicyRefusal,
+      epochPolicyRefusal,
     ])
     expect(repairs).toBe(2)
     expect(renames).toBe(1)
     expect(temporaryWrites).toBe(1)
   } finally {
     bothRepairs.open()
+    await Promise.allSettled([first, second])
     writer.mockRestore()
     stages.mockRestore()
   }
@@ -1972,8 +1952,12 @@ test('two authorizations that see the stale epoch publish only one repair', asyn
   expect(f.counts).toEqual({ lookups: 2, refresh: 0 })
 })
 
-for (const loss of ['identity', 'binding', 'custody'] as const) {
-  test(`interrupted replacement epoch repair refuses a change of ${loss}`, async () => {
+for (const [loss, change] of [
+  ['identity', 'a missing identity'],
+  ['binding', 'a changed binding'],
+  ['custody', 'a change of custody'],
+] as const) {
+  test(`interrupted replacement epoch repair refuses ${change}`, async () => {
     const f = await fixture()
     const previous = await localSubject(f)
     const binding = {
@@ -2043,17 +2027,14 @@ for (const loss of ['identity', 'binding', 'custody'] as const) {
     })
     deferCleanup(() => writer.mockRestore())
 
-    const result = await withinEpochRepair(authorizeForEpochRepair(f.runtime))
-    expect(result).not.toBe(epochRepairDeadline)
+    const result = authorizeForEpochRepair(f.runtime)
+    await expect(result).rejects.toThrow()
     expect(injected).toBe(true)
     if (loss === 'custody') expect(custodyAtRepair).toBe('claustrum')
     // A later snapshot can also refuse the request. Check that repair stops first.
     expect(snapshots).toHaveBeenCalledTimes(1)
-    expect(result).toMatchObject({
-      status: 'rejected',
-      reason: {
-        code: loss === 'custody' ? 'runtime-io' : 'publication-refused',
-      },
+    await expect(result).rejects.toMatchObject({
+      code: loss === 'custody' ? 'runtime-io' : 'publication-refused',
     })
   })
 }

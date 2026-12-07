@@ -46,10 +46,7 @@ import { QuotaManager } from '../quota-manager.ts'
 import { routingCandidates, routingWarmCredential } from '../routing-relay.ts'
 import { initializeNativeTestAuthority } from './native-authority-fixture.ts'
 import { createTestLifetimeSuite } from './test-lifetime.ts'
-import {
-  expectVaultTestSettles,
-  vaultOutageClock,
-} from './vault-outage-clock.ts'
+import { vaultOutageClock } from './vault-outage-clock.ts'
 import { recordedTimers, watchableVaultClient } from './vault-watch-fixture.ts'
 
 const { test, deferCleanup, gate, trackDetached } = createTestLifetimeSuite()
@@ -919,26 +916,21 @@ test('vault runtime cannot report a receipt issued only by its custody', async (
     owners.push(owner)
     return owner
   })
-  const f = await expectVaultTestSettles(fixture()).finally(() =>
-    custody.mockRestore(),
-  )
+  const f = await fixture().finally(() => custody.mockRestore())
   const owner = owners.at(-1)
   expect(owner).toBeDefined()
   if (!owner) throw new Error('Missing runtime custody')
 
-  const receipt = await expectVaultTestSettles(
-    owner.authorize({ credentialId: id, accountIdentity: uuid }),
-  )
-  const report = await expectVaultTestSettles(
-    f.runtime.reportFailure(receipt, 401, 'direct').then(
-      () => 'reported',
-      (error: unknown) => error,
-    ),
-  )
-  expect(report).toMatchObject({ code: 'no-receipt' })
+  const receipt = await owner.authorize({
+    credentialId: id,
+    accountIdentity: uuid,
+  })
+  const report = f.runtime.reportFailure(receipt, 401, 'direct')
+  await expect(report).rejects.toThrow()
+  await expect(report).rejects.toMatchObject({ code: 'no-receipt' })
   expect(f.reports).toHaveLength(0)
 
-  await expectVaultTestSettles(owner.reportFailure(receipt, 401, 'direct'))
+  await owner.reportFailure(receipt, 401, 'direct')
   expect(f.reports).toHaveLength(1)
 })
 
@@ -2635,27 +2627,21 @@ test('kept receipt retry admission forgets before any later 401 reporting', asyn
 })
 
 test('kept receipt retry admission retires the receipt with an aborted signal', async () => {
-  const f = await expectVaultTestSettles(fixture(true))
-  await expectVaultTestSettles(f.runtime.refresh())
-  await expectVaultTestSettles(f.runtime.authorize('main'))
+  const f = await fixture(true)
+  await f.runtime.refresh()
+  await f.runtime.authorize('main')
   f.failure(new ClaustrumUnreachableError())
-  const kept = await expectVaultTestSettles(f.runtime.authorize('main'))
+  const kept = await f.runtime.authorize('main')
   expect(kept.fromKeptReceipt).toBe(true)
   const gets = f.counts.gets
 
-  const retry = await expectVaultTestSettles(
-    f.runtime.prepareRetry(kept, AbortSignal.abort()),
-  )
+  const retry = await f.runtime.prepareRetry(kept, AbortSignal.abort())
   expect(retry).toEqual({ retry: false, reason: 'reauthorize-failed' })
   expect(f.counts.gets).toBe(gets)
   expect(f.reports).toHaveLength(0)
-  const next = await expectVaultTestSettles(
-    f.finish(f.runtime.authorize('main')).then(
-      () => 'authorized',
-      (error: unknown) => error,
-    ),
-  )
-  expect(next).toMatchObject({ code: 'vault-unreachable' })
+  const next = f.finish(f.runtime.authorize('main'))
+  await expect(next).rejects.toThrow()
+  await expect(next).rejects.toMatchObject({ code: 'vault-unreachable' })
 })
 
 test('vault enrollment revocation closes custody and forgets its receipt', async () => {

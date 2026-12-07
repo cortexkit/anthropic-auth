@@ -1,15 +1,3 @@
-import { expect } from 'bun:test'
-
-export async function expectVaultTestSettles<T>(pending: Promise<T>) {
-  const result = await Promise.race([
-    pending.then((value) => ({ settled: true as const, value })),
-    Bun.sleep(1_000).then(() => ({ settled: false as const })),
-  ])
-  expect(result.settled).toBe(true)
-  if (!result.settled) throw new Error('Vault test deadline')
-  return result.value
-}
-
 /** A clock for exercising custody's bounded outage wait without wall-clock sleeps. */
 export function vaultOutageClock(initial: number) {
   let now = initial

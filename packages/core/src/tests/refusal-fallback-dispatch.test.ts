@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { gunzipSync } from 'node:zlib'
 import type { CacheChain } from '../cache-chain.ts'
 import {
@@ -7,12 +7,14 @@ import {
   signRequestBody,
 } from '../cch.ts'
 import { FALLBACK_CREDIT_PLACEHOLDER } from '../fallback-credit.ts'
+import * as refusalBilling from '../refusal-fallback-billing.ts'
 import {
   dispatchRefusalFallback,
   type RefusalFallbackDispatchOptions,
   resendRefusalFallbackSource,
 } from '../refusal-fallback-dispatch.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from '../server-fallback-usage.ts'
+import { createSseFramer } from '../sse.ts'
 
 type ChargeBasis = NonNullable<
   RefusalFallbackDispatchOptions['billing']['chargeBasis']
@@ -174,18 +176,9 @@ function assertStandingRefusal(text: string) {
 }
 
 async function readBilledRetry(response: Response, twoReports: Promise<void>) {
-  const deadline = Promise.withResolvers<null>()
-  const timeout = setTimeout(() => deadline.resolve(null), 400)
-  try {
-    const text = await Promise.race([
-      Promise.all([response.text(), twoReports]).then(([body]) => body),
-      deadline.promise,
-    ])
-    expect(text).not.toBeNull()
-    return text ?? ''
-  } finally {
-    clearTimeout(timeout)
-  }
+  const text = await response.text()
+  await twoReports
+  return text
 }
 
 test('credited retry changes only the permitted wire fields and bills both physical models', async () => {
@@ -711,12 +704,15 @@ test('retry billing: a complete target that becomes stale before commitment sett
   let fresh = true
   options.isFresh = () => fresh
   const decoder = new TextDecoder()
+  const framer = createSseFramer()
   options.observePhysicalResponse = (response, attempt) => {
     if (!attempt.refusalRetry || !response.body) return response
     const observed = response.body.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
-          if (decoder.decode(chunk) === wire(stop)) fresh = false
+          for (const frame of framer.push(chunk)) {
+            if (decoder.decode(frame) === wire(stop)) fresh = false
+          }
           controller.enqueue(chunk)
         },
       }),
@@ -725,12 +721,38 @@ test('retry billing: a complete target that becomes stale before commitment sett
   }
   replies.push(() => wireReply(start(opus48), end(), stop))
 
-  const text = await readBilledRetry(
-    dispatchRefusalFallback(wireReply(start(fable), refuse(), stop), options),
-    twoReports,
-  )
+  let retryFactsReady = false
+  let retryFactsReadyAtReport = false
+  const createFacts = refusalBilling.createRefusalBillingFacts
+  const facts = spyOn(
+    refusalBilling,
+    'createRefusalBillingFacts',
+  ).mockImplementation((...args) => {
+    const result = createFacts(...args)
+    if (!result.refusalOnly) {
+      void result.promise.then(() => {
+        retryFactsReady = true
+      })
+    }
+    return result
+  })
+  const onBillingReport = options.onBillingReport
+  options.onBillingReport = (report, attempt) => {
+    if (attempt.refusalRetry) retryFactsReadyAtReport = retryFactsReady
+    onBillingReport?.(report, attempt)
+  }
+  let text: string
+  try {
+    text = await readBilledRetry(
+      dispatchRefusalFallback(wireReply(start(fable), refuse(), stop), options),
+      twoReports,
+    )
+  } finally {
+    facts.mockRestore()
+  }
   assertStandingRefusal(text)
   expect(fresh).toBe(false)
+  expect(retryFactsReadyAtReport).toBe(true)
   const target = reports.find(([, attempt]) => attempt.refusalRetry)?.[0]
   expect(target).toMatchObject({
     model: opus48,
