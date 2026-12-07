@@ -237,9 +237,11 @@ for (const mode of ['claustrum', 'local'] as const) {
     })
     if (!lease) throw new Error('Missing runtime lock')
     try {
-      await expect(runtime.fetchQuota('main', transport)).rejects.toMatchObject({
-        status: 429,
-      })
+      await expect(runtime.fetchQuota('main', transport)).rejects.toMatchObject(
+        {
+          status: 429,
+        },
+      )
       expect(
         (await runtime.read()).accounts.find((row) => row.id === 'main')
           ?.lastQuotaRefreshError,
@@ -247,20 +249,23 @@ for (const mode of ['claustrum', 'local'] as const) {
         status: 429,
         nextRetryAt: initial + 60_000,
       })
-      now = initial + 59_999
       await tick()
       expect(quotaRequests).toBe(1)
-
-      now = initial + 60_000
-      await tick()
-      expect(quotaRequests).toBe(2)
-      await tick()
-      expect(quotaRequests).toBe(3)
       await lease.assertOwned()
     } finally {
       await lease.release()
       await runtime.drainQuotaPublications()
     }
+
+    now = initial + 59_999
+    await tick()
+    expect(quotaRequests).toBe(1)
+
+    now = initial + 60_000
+    await tick()
+    expect(quotaRequests).toBe(2)
+    await tick()
+    expect(quotaRequests).toBe(3)
   })
 }
 

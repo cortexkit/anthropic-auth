@@ -572,7 +572,10 @@ test('OpenCode 2 pricing watcher ignores events of other types', async () => {
   expect(reads).toBe(1)
   await publish({ type: 'message.updated', data: {} })
   expect(reads).toBe(1)
-  await publish({ type: 'credential.updated', data: { integrationID: 'openai' } })
+  await publish({
+    type: 'credential.updated',
+    data: { integrationID: 'openai' },
+  })
   expect(reads).toBe(1)
   await publish({ type: 'credential.updated', data: {} })
   expect(reads).toBe(2)

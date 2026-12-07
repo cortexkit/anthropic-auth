@@ -1481,9 +1481,11 @@ test('a failed local quota poll keeps its backoff after the metadata lock deadli
   )
   try {
     holdingLease = true
-    await expect(f.runtime.fetchQuota('main', transport)).rejects.toMatchObject({
-      status: 429,
-    })
+    await expect(f.runtime.fetchQuota('main', transport)).rejects.toMatchObject(
+      {
+        status: 429,
+      },
+    )
     await f.runtime.drainQuotaPublications()
     expect(publicationFailure).toMatchObject({ code: 'runtime-busy' })
     restoreClock()
