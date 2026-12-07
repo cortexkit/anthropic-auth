@@ -519,10 +519,9 @@ test('OpenCode 2 pricing watcher ignores events of other types', async () => {
     label: 'pool',
     method: 'oauth',
   } as Connection
-  const publishers: ((event: unknown) => void)[] = []
-  const publish = (event: unknown) => {
-    for (const send of publishers) send(event)
-  }
+  const publishers: ((event: unknown) => Promise<void>)[] = []
+  const publish = (event: unknown) =>
+    Promise.all(publishers.map((send) => send(event)))
   const registration = { dispose: async () => {} }
   const host = {
     model: {
@@ -540,34 +539,43 @@ test('OpenCode 2 pricing watcher ignores events of other types', async () => {
     },
     event: {
       // Older hosts ignore the requested types and deliver every event.
-      subscribe: ({ signal }: { signal: AbortSignal; types?: string[] }) =>
-        new ReadableStream({
+      subscribe: async function* ({ signal }: { signal: AbortSignal }) {
+        const stream = new ReadableStream<{
+          event: unknown
+          acknowledge: () => void
+        }>({
           start(controller) {
-            publishers.push((event) => controller.enqueue(event))
+            publishers.push((event) => {
+              const handled = Promise.withResolvers<void>()
+              controller.enqueue({ event, acknowledge: handled.resolve })
+              return handled.promise
+            })
             signal.addEventListener('abort', () => controller.close(), {
               once: true,
             })
           },
-        }),
+        })
+        for await (const { event, acknowledge } of stream) {
+          try {
+            yield event
+          } finally {
+            acknowledge()
+          }
+        }
+      },
     },
   } as unknown as Partial<Plugin.Context>
   await f.start(undefined, host)
 
   expect(reads).toBe(1)
-  await Bun.sleep(10)
-  const baseline = reads
-  publish({ type: 'session.updated', data: {} })
-  await Bun.sleep(10)
-  publish({ type: 'message.updated', data: {} })
-  await Bun.sleep(10)
-  expect(reads).toBe(baseline)
-  publish({ type: 'credential.updated', data: { integrationID: 'openai' } })
-  publish({ type: 'credential.updated', data: {} })
-  for (let attempt = 0; attempt < 100 && reads === baseline; attempt++)
-    await Bun.sleep(5)
-  expect(reads).toBe(baseline + 1)
-  await Bun.sleep(10)
-  expect(reads).toBe(baseline + 1)
+  await publish({ type: 'session.updated', data: {} })
+  expect(reads).toBe(1)
+  await publish({ type: 'message.updated', data: {} })
+  expect(reads).toBe(1)
+  await publish({ type: 'credential.updated', data: { integrationID: 'openai' } })
+  expect(reads).toBe(1)
+  await publish({ type: 'credential.updated', data: {} })
+  expect(reads).toBe(2)
 })
 
 test('OpenCode 2 starts opted-in Prime before any model request', async () => {

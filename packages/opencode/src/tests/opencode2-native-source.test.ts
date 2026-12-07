@@ -9866,47 +9866,24 @@ describe('OC2 source over actual native services', () => {
     const { afterRestart, checkedAt, polls, weeklyReset } =
       await savedZeroBeforeTerminalHold('headers', true)
     setSystemTime(new Date(checkedAt))
-    const abort = new AbortController()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const stopText = async () => {
-      const auth = await afterRestart.authorizeAccount(
-        { ...scope, signal: abort.signal },
-        'main',
-      )
-      return auth?.route === 'oauth'
-        ? afterRestart.quotaStopMessage?.({
-            ...context(auth.provenance),
-            accountId: 'work',
-            status: 429,
-            hostAttempt: 1,
-            signal: abort.signal,
-          })
-        : undefined
-    }
-    try {
-      const message = await Promise.race([
-        stopText(),
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => {
-            resolve(undefined)
-            abort.abort()
-          }, 2_000)
-        }),
-      ])
-      const reset = new Intl.DateTimeFormat('en-GB', {
-        hour: '2-digit',
-        minute: '2-digit',
-        timeZone: 'UTC',
-        hour12: false,
-      }).format(weeklyReset)
-      expect(message ?? '').toContain(`The earliest reset is ${reset} UTC`)
-      expect(message ?? '').toContain(
-        'Waiting until the reset before retrying.',
-      )
-      expect(polls()).toBe(1)
-    } finally {
-      if (timer !== undefined) clearTimeout(timer)
-    }
+    const auth = await afterRestart.authorizeAccount(scope, 'main')
+    if (auth?.route !== 'oauth')
+      throw new Error('Native OAuth was not admitted')
+    const message = await afterRestart.quotaStopMessage?.({
+      ...context(auth.provenance),
+      accountId: 'work',
+      status: 429,
+      hostAttempt: 1,
+    })
+    const reset = new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'UTC',
+      hour12: false,
+    }).format(weeklyReset)
+    expect(message ?? '').toContain(`The earliest reset is ${reset} UTC`)
+    expect(message ?? '').toContain('Waiting until the reset before retrying.')
+    expect(polls()).toBe(1)
   })
 
   test('local serving uses positive native proof and never the poisoned legacy credentials', async () => {

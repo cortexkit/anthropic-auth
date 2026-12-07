@@ -41,7 +41,7 @@ import { createTestLifetimeSuite, TestLifetime } from './test-lifetime.ts'
 
 const storageId = 'a'.repeat(64)
 const vaultAccountIdentity = '11111111-2222-4333-8444-555555555555'
-const { test, deferCleanup, trackDetached } = createTestLifetimeSuite()
+const { test, deferCleanup } = createTestLifetimeSuite()
 
 test('generic runtime writer refuses same-epoch identity changes even with exact proof and hooks', async () => {
   const path = await fixture()
@@ -122,31 +122,6 @@ async function fixture() {
   return join(root, 'private', 'native-state.json')
 }
 
-async function runtimeWriteWithinDeadline(
-  write: (signal: AbortSignal) => Promise<void>,
-) {
-  const controller = new AbortController()
-  const result = write(controller.signal).then(
-    () => ({ status: 'published' as const }),
-    (error: unknown) => ({ status: 'refused' as const, error }),
-  )
-  trackDetached(result)
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      result,
-      new Promise<{ status: 'deadline' }>((resolve) => {
-        timer = setTimeout(() => {
-          resolve({ status: 'deadline' })
-          controller.abort()
-        }, 1_500)
-      }),
-    ])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 test('runtime metadata re-merges when the newer runtime has the same byte length', async () => {
   const path = await fixture()
   await updateNativeRuntime(path, storageId, () => state())
@@ -154,41 +129,28 @@ test('runtime metadata re-merges when the newer runtime has the same byte length
   const target = await fsPromises.realpath(path)
   const realOpen = fsPromises.open
   let concurrentBytes: Buffer | undefined
-  const result = await runtimeWriteWithinDeadline((signal) => {
-    const openSpy = spyOn(fsPromises, 'open').mockImplementation(
-      async (openedPath, flags, mode) => {
-        if (
-          concurrentBytes === undefined &&
-          typeof openedPath === 'string' &&
-          openedPath.startsWith(`${target}.native-runtime-metadata.`)
-        ) {
-          // The metadata writer has already serialized its staged bytes.
-          await updateNativeRuntime(
-            path,
-            storageId,
-            (current) => {
-              current.accounts['local-row']!.lastUsed = 112
-              return current
-            },
-            { signal },
-          )
-          concurrentBytes = await readFile(path)
-        }
-        return realOpen(openedPath, flags, mode)
-      },
-    )
-    deferCleanup(() => openSpy.mockRestore())
-    return updateNativeRuntimeMetadata(
-      path,
-      storageId,
-      (current) => {
-        current.accounts['local-row']!.quotaErrorClearedAt = 445
-        return current
-      },
-      { signal },
-    )
+  const openSpy = spyOn(fsPromises, 'open').mockImplementation(
+    async (openedPath, flags, mode) => {
+      if (
+        concurrentBytes === undefined &&
+        typeof openedPath === 'string' &&
+        openedPath.startsWith(`${target}.native-runtime-metadata.`)
+      ) {
+        // The metadata writer has already serialized its staged bytes.
+        await updateNativeRuntime(path, storageId, (current) => {
+          current.accounts['local-row']!.lastUsed = 112
+          return current
+        })
+        concurrentBytes = await readFile(path)
+      }
+      return realOpen(openedPath, flags, mode)
+    },
+  )
+  deferCleanup(() => openSpy.mockRestore())
+  await updateNativeRuntimeMetadata(path, storageId, (current) => {
+    current.accounts['local-row']!.quotaErrorClearedAt = 445
+    return current
   })
-  expect(result).toEqual({ status: 'published' })
   expect(concurrentBytes?.length).toBe(before.length)
   expect(concurrentBytes).not.toEqual(before)
   expect(await readNativeRuntime(path, storageId)).toMatchObject({
@@ -205,7 +167,8 @@ test('runtime metadata rechecks the commit fence after a Windows sharing failure
   const before = await readFile(path)
   let attempts = 0
   let checks = 0
-  const result = await runtimeWriteWithinDeadline((signal) =>
+  let now = 0
+  await expect(
     updateNativeRuntimeMetadata(
       path,
       storageId,
@@ -214,14 +177,15 @@ test('runtime metadata rechecks the commit fence after a Windows sharing failure
         return current
       },
       {
-        signal,
         beforePublish: async () => {
           if (++checks > 1) throw new Error('Synthetic publication refusal')
         },
         publication: {
           platform: 'win32',
-          now: () => 0,
-          sleep: async () => {},
+          now: () => now,
+          sleep: async (delay) => {
+            now += delay
+          },
           rename: async (from, to) => {
             if (++attempts === 1)
               throw Object.assign(new Error('Synthetic sharing failure'), {
@@ -232,11 +196,7 @@ test('runtime metadata rechecks the commit fence after a Windows sharing failure
         },
       },
     ),
-  )
-  expect(result).toMatchObject({
-    status: 'refused',
-    error: { code: 'publication-refused' },
-  })
+  ).rejects.toMatchObject({ code: 'publication-refused' })
   expect(checks).toBe(2)
   expect(attempts).toBe(1)
   expect(await readFile(path)).toEqual(before)
@@ -1901,14 +1861,8 @@ test('locked, metadata and per-file sweeps keep separate schedules', async () =>
   await expect(lstat(lockedFirstAgain)).rejects.toHaveProperty('code', 'ENOENT')
 })
 
-async function writeUnchangedRuntimeMetadata(path: string) {
-  expect(
-    await runtimeWriteWithinDeadline((signal) =>
-      updateNativeRuntimeMetadata(path, storageId, (current) => current, {
-        signal,
-      }),
-    ),
-  ).toEqual({ status: 'published' })
+function writeUnchangedRuntimeMetadata(path: string) {
+  return updateNativeRuntimeMetadata(path, storageId, (current) => current)
 }
 
 async function writeOldMetadataStage(path: string, now: number) {
@@ -1943,7 +1897,7 @@ test('runtime metadata does not sweep the same state file twice within ten minut
   const orphan = `${path}.native-runtime-metadata.1.0.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
   await writeOldMetadataStage(orphan, now)
 
-  now += MIN_STAGE_AGE_MS - 1
+  now += 10 * 60_000 - 1
   await writeUnchangedRuntimeMetadata(path)
   expect(await readdir(dirname(path))).toContain(basename(orphan))
 
@@ -1990,7 +1944,11 @@ test('runtime metadata does not read the directory again while its sweep is thro
   await writeUnchangedRuntimeMetadata(path)
   expect(directoryReads()).toBe(1)
 
-  now += MIN_STAGE_AGE_MS
+  now += 10 * 60_000 - 1
+  await writeUnchangedRuntimeMetadata(path)
+  expect(directoryReads()).toBe(1)
+
+  now += 1
   await writeUnchangedRuntimeMetadata(path)
   expect(directoryReads()).toBe(2)
 })

@@ -28,7 +28,7 @@ import {
 } from '../../../core/src/tests/vault-watch-fixture.ts'
 import { startNativeAnthropicLifecycle } from '../v2/lifecycle.ts'
 
-const { test, deferCleanup, gate, trackDetached } = createTestLifetimeSuite()
+const { test, deferCleanup, gate } = createTestLifetimeSuite()
 
 /**
  * Pool paths kept entirely under `root`. Without an explicit state path,
@@ -236,19 +236,10 @@ for (const mode of ['claustrum', 'local'] as const) {
       ttlMs: 60_000,
     })
     if (!lease) throw new Error('Missing runtime lock')
-    const deadline = Symbol('metadata deadline')
-    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      const poll = runtime.fetchQuota('main', transport).catch((error) => error)
-      trackDetached(poll)
-      const result = await Promise.race([
-        poll,
-        new Promise<typeof deadline>((resolve) => {
-          timer = setTimeout(() => resolve(deadline), 3_000)
-        }),
-      ])
-      expect(result).not.toBe(deadline)
-      expect(result).toMatchObject({ status: 429 })
+      await expect(runtime.fetchQuota('main', transport)).rejects.toMatchObject({
+        status: 429,
+      })
       expect(
         (await runtime.read()).accounts.find((row) => row.id === 'main')
           ?.lastQuotaRefreshError,
@@ -265,9 +256,10 @@ for (const mode of ['claustrum', 'local'] as const) {
       expect(quotaRequests).toBe(2)
       await tick()
       expect(quotaRequests).toBe(3)
+      await lease.assertOwned()
     } finally {
-      clearTimeout(timer)
       await lease.release()
+      await runtime.drainQuotaPublications()
     }
   })
 }

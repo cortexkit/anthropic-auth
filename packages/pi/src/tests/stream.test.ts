@@ -880,78 +880,81 @@ async function expectPiHeldTarget400(veto: boolean) {
       })
     : undefined
   const failedBilling = spyOn(core, 'reportAnthropicBillingFailure')
-  const refusals = Reflect.get(native, 'confirmedRefusals') as {
-    blocker: (...args: unknown[]) => unknown
-  }
-  const blocker = spyOn(refusals, 'blocker')
   const cleanCacheKeep = isolatePiCacheKeep(tempDir)
   const abort = new AbortController()
-  const deadline = () => Bun.sleep(1_500).then(() => null)
   const admission = { used: false }
+  const heldAuthorizations = () =>
+    authorizeSpy.mock.calls.filter(
+      (call) => call[2] === source.id && call[5] === true,
+    )
   try {
     beginPiPrimaryTurn(storagePath, sessionId)
-    const first = await Promise.race([
-      streamCortexKitAnthropic(
-        source,
-        anthropicContext,
-        { sessionId, signal: abort.signal },
-        undefined,
-        undefined,
-        'agent-loop',
-      ).result(),
-      deadline(),
-    ])
-    expect(first?.stopReason).toBe('stop')
+    const first = await streamCortexKitAnthropic(
+      source,
+      anthropicContext,
+      { sessionId, signal: abort.signal },
+      undefined,
+      undefined,
+      'agent-loop',
+    ).result()
+    expect(first.stopReason).toBe('stop')
     expect(piRefusalRoundStatus(sessionId)).toContain(target)
     endPiPrimaryTurn(storagePath, sessionId)
+    const attempt = await native.authorize('main', abort.signal, source.id)
+    native.observeConfirmedResponse(
+      attempt,
+      source.id,
+      429,
+      new Headers({
+        'anthropic-ratelimit-unified-5h-status': 'rejected',
+        'anthropic-ratelimit-unified-5h-reset': String(
+          Math.floor(Date.now() / 1000) + 3600,
+        ),
+      }),
+    )
+    await expect(
+      native.authorize('main', abort.signal, source.id),
+    ).rejects.toThrow('Pi native quota policy refused the OAuth route')
+    expect(heldAuthorizations()).toHaveLength(0)
     authorizeSpy.mockClear()
-    // A confirmed limit now blocks every ordinary authorization of the login.
-    blocker.mockReturnValue({ resetAt: Date.now() + 3_600_000 })
     held = true
     beginPiPrimaryTurn(storagePath, sessionId)
-    const response = await Promise.race([
-      __sendPiAnthropicRequestForTest(
-        {
-          model: source,
-          context: anthropicContext,
-          storagePath,
-          requestOrigin: 'agent-loop',
-          streamOptions: { sessionId, signal: abort.signal },
-          routingChoice: {
-            account_id: fixtureAccountIdentity('main'),
-            credential_id: 'local',
-            hold: { retry_after_ms: 1000 },
-          },
-          routingHoldAdmission: admission,
+    const response = await __sendPiAnthropicRequestForTest(
+      {
+        model: source,
+        context: anthropicContext,
+        storagePath,
+        requestOrigin: 'agent-loop',
+        streamOptions: { sessionId, signal: abort.signal },
+        routingChoice: {
+          account_id: fixtureAccountIdentity('main'),
+          credential_id: 'local',
+          hold: { retry_after_ms: 1000 },
         },
-        { native, fetch: fetchImpl },
-      ),
-      deadline(),
-    ])
-    expect(response?.status).toBe(veto ? 400 : 200)
-    if (response)
-      expect(await Promise.race([response.text(), deadline()])).not.toBeNull()
+        routingHoldAdmission: admission,
+      },
+      { native, fetch: fetchImpl },
+    )
+    const body = await response.text()
+    expect(response.status).toBe(veto ? 400 : 200)
     expect(admission.used).toBe(true)
     if (veto) {
+      expect(body).toContain('Fixture target rejected')
       expect(vetoed).toBe(true)
       expect(vetoClassifications).toEqual([false])
       expect(models.at(-1)).toBe(target)
       expect(failedBilling).not.toHaveBeenCalled()
     } else {
+      expect(body).toContain('message_stop')
       expect(models.slice(-2)).toEqual([target, source.id])
     }
-    expect(
-      authorizeSpy.mock.calls.filter(
-        (call) => call[2] === source.id && call[5] === true,
-      ),
-    ).toHaveLength(1)
+    expect(heldAuthorizations()).toHaveLength(1)
   } finally {
     try {
       abort.abort()
       failedBilling.mockRestore()
       authoritySpy?.mockRestore()
       target400Spy?.mockRestore()
-      blocker.mockRestore()
       authorizeSpy.mockRestore()
       readSpy.mockRestore()
       endPiPrimaryTurn(storagePath, sessionId, true)

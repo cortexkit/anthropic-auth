@@ -2350,6 +2350,11 @@ async function stickyContinueFixture({
   })
   const sends: string[] = []
   const relaySends: (string | undefined)[] = []
+  const relayCredentials: {
+    outcome: number | 'success'
+    bearer: string
+    version: number
+  }[] = []
   const encodings: (string | null)[] = []
   let relayPosts = 0
   let cancelled = 0
@@ -2385,15 +2390,19 @@ async function stickyContinueFixture({
         const reply = relayReply?.(relayPosts)
         if (reply) return reply
         const relayOutcome = relayReplies?.[relayPosts - 1] ?? relayStatus
-        if (relayReplies) {
+        if (relayReplies && relayOutcome !== undefined) {
           const payload: { upstream: { headers: Record<string, string> } } =
             JSON.parse(String(init?.body))
-          const access = new Headers(payload.upstream.headers).get(
+          const bearer = new Headers(payload.upstream.headers).get(
             'authorization',
           )
-          const index =
-            Number(/vault-test-access-(\d+)$/.exec(access ?? '')?.[1]) - 1
-          relaySends.push(f.gets[index]?.credentialId)
+          const version = Number(
+            /vault-test-access-(\d+)$/.exec(bearer ?? '')?.[1],
+          )
+          relaySends.push(f.gets[version - 1]?.credentialId)
+          if (!bearer || !Number.isInteger(version))
+            throw new Error('Missing synthetic relay credential')
+          relayCredentials.push({ outcome: relayOutcome, bearer, version })
         }
         if (relayOutcome === 'success') {
           const response = success()
@@ -2588,6 +2597,7 @@ async function stickyContinueFixture({
     sessionId,
     sends,
     relaySends,
+    relayCredentials,
     encodings,
     relayPosts: () => relayPosts,
     waits,
@@ -2606,10 +2616,6 @@ async function stickyContinueFixture({
         (record) => record.message === 'Using local account choice',
       ),
   }
-}
-
-function waitForPiRoutingTest<T>(pending: Promise<T>) {
-  return Promise.race([pending, Bun.sleep(1_500).then(() => null)])
 }
 
 test('Pi discards a routing answer whose logical route changed login during placement', async () => {
@@ -3026,17 +3032,21 @@ test('Pi rotates a relayed 401 credential under an accepted routing hold', async
   })
   if (!f.routing) throw new Error('Missing fixture routing')
   f.routing.script.push(f.main, { ...f.main, hold: { retry_after_ms: 1250 } })
-  const abort = new AbortController()
-  try {
-    const result = await waitForPiRoutingTest(f.run(true, 0, undefined, abort))
-    expect(result?.stopReason).toBe('stop')
-    expect(f.waits).toEqual([1250])
-    expect(f.sends).toEqual([f.main.credential_id])
-    expect(f.relaySends).toEqual(Array(3).fill(f.main.credential_id))
-    expect(f.retry.mock.calls.map((call) => call[5])).toEqual([true])
-  } finally {
-    abort.abort()
-  }
+  const result = await f.run(true)
+  expect(result.stopReason).toBe('stop')
+  expect(f.waits).toEqual([1250])
+  expect(f.sends).toEqual([f.main.credential_id])
+  expect(f.relaySends).toEqual(Array(3).fill(f.main.credential_id))
+  expect(f.relayCredentials.map(({ outcome }) => outcome)).toEqual([
+    503,
+    401,
+    'success',
+  ])
+  const [, rejected, retried] = f.relayCredentials
+  if (!rejected || !retried) throw new Error('Missing relay credential retry')
+  expect(retried.bearer).not.toBe(rejected.bearer)
+  expect(retried.version).toBeGreaterThan(rejected.version)
+  expect(f.retry.mock.calls.map((call) => call[5])).toEqual([true])
 })
 
 test('Pi records a removal-class failure of the reserved send after an initial routing hold', async () => {
@@ -3273,23 +3283,22 @@ test('Pi sticky-balanced routing removal offers failed logins again on a new tur
 test('Pi sticky-balanced routing removal does not cross sessions with the same turn timestamp', async () => {
   const f = await stickyContinueFixture({ replies: [403, 429] })
   if (!f.routing) throw new Error('Missing fixture routing')
-  const abort = new AbortController()
-  try {
-    const first = await waitForPiRoutingTest(f.run(false, 7, undefined, abort))
-    expect(first?.errorMessage).toContain('HTTP 429')
-    expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  const first = await f.run(false, 7)
+  expect(first.errorMessage).toContain('HTTP 429')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
 
-    const other = await waitForPiRoutingTest(
-      f.run(false, 7, undefined, abort, `${f.sessionId}-other`),
-    )
-    expect(other?.stopReason).toBe('stop')
-    expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([
-      routingMain,
-      routingWork,
-    ])
-  } finally {
-    abort.abort()
-  }
+  const other = await f.run(
+    false,
+    7,
+    undefined,
+    undefined,
+    `${f.sessionId}-other`,
+  )
+  expect(other.stopReason).toBe('stop')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([
+    routingMain,
+    routingWork,
+  ])
 })
 
 test("Pi sticky-balanced routing removal keeps a newer turn's removals when an older turn runs late", async () => {
@@ -3540,25 +3549,33 @@ test('Pi never posts a relay send vetoed by another request during billing prepa
   f.routing.script.push(routingMain, routingMain, routingWork)
   const abort = new AbortController()
   const vetoed = f.run(false, 0, undefined, abort)
+  lifetimes.trackDetached(vetoed)
   try {
-    expect(await waitForPiRoutingTest(prepared.wait.then(() => true))).toBe(
-      true,
-    )
-    const other = await waitForPiRoutingTest(f.run(false, 0, undefined, abort))
-    expect(other?.errorMessage).toContain('HTTP 429')
+    expect(
+      await Promise.race([
+        prepared.wait.then(() => 'prepared'),
+        vetoed.then(() => 'settled'),
+      ]),
+    ).toBe('prepared')
+    const other = await f.run()
+    expect(other.errorMessage).toContain('HTTP 429')
     expect(f.relaySends).toEqual([
       routingMain.credential_id,
       routingWork.credential_id,
     ])
     release.open()
-    expect(await waitForPiRoutingTest(vetoed)).not.toBeNull()
+    expect((await vetoed).errorMessage).toContain(
+      'The selected OAuth login was removed for this turn.',
+    )
     expect(
       f.relaySends.filter((login) => login === routingMain.credential_id),
     ).toHaveLength(1)
     expect(f.sends).toEqual([])
   } finally {
     abort.abort()
+    prepared.open()
     release.open()
+    await vetoed
   }
 })
 
@@ -3622,26 +3639,6 @@ test('Pi sticky-balanced routing removal does not remove a replacement whose 401
   expect(f.sends.at(-1)).toBe(routingWork.credential_id)
 })
 
-async function runStickyRemoval(
-  f: Awaited<ReturnType<typeof stickyContinueFixture>>,
-) {
-  const abort = new AbortController()
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      f.run(false, 0, undefined, abort),
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => {
-          resolve(undefined)
-          abort.abort()
-        }, 2_000)
-      }),
-    ])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
-
 test('Pi sticky-balanced routing does not remove a replacement after a relay-only 403', async () => {
   const f = await stickyContinueFixture({
     relay: true,
@@ -3657,11 +3654,11 @@ test('Pi sticky-balanced routing does not remove a replacement after a relay-onl
           )
         : undefined,
   })
-  expect((await runStickyRemoval(f))?.errorMessage).toContain('HTTP 403')
+  expect((await f.run()).errorMessage).toContain('HTTP 403')
   expect(f.relayPosts()).toBe(2)
   expect(f.sends).toEqual([routingMain.credential_id])
 
-  expect((await runStickyRemoval(f))?.stopReason).toBe('stop')
+  expect((await f.run()).stopReason).toBe('stop')
   expect(f.routing?.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
   expect(f.sends).toEqual([
     routingMain.credential_id,
@@ -3741,12 +3738,14 @@ test('Pi sticky-balanced routing does not remove a login after an unproved relay
     forgetPiMessageThread(f.sessionId)
   })
   beginPiPrimaryTurn(f.path, f.sessionId)
-  expect(await runStickyRemoval(f)).toBeDefined()
+  await f.run()
+  expect(f.sends[0]).toBe(routingMain.credential_id)
   endPiPrimaryTurn(f.path, f.sessionId)
 
   beginPiPrimaryTurn(f.path, f.sessionId)
-  expect((await runStickyRemoval(f))?.stopReason).toBe('error')
+  expect((await f.run()).stopReason).toBe('error')
   expect(f.relayPosts()).toBe(3)
+  expect(relayedSourceFailed).toBe(true)
   expect(
     f.authorize.mock.calls.some((call) => call[2] === 'claude-opus-4-8'),
   ).toBe(true)
@@ -3846,7 +3845,7 @@ async function removeOnlyVaultLogin() {
     mode: 'main-first',
     replies: [403],
   })
-  expect((await runStickyRemoval(f))?.errorMessage).toContain('HTTP 403')
+  expect((await f.run()).errorMessage).toContain('HTTP 403')
   expect(f.routing?.asks()).toHaveLength(1)
   return f
 }
@@ -3880,7 +3879,7 @@ test('Pi vault quota refusal in main-first ignores the quota floor of a login re
   const f = await removeOnlyVaultLogin()
   await publishVaultRemovalFloor(f.native, 'main', routingMain.account_id)
 
-  expect((await runStickyRemoval(f))?.errorMessage).toBe(vaultRemovalSignIn)
+  expect((await f.run()).errorMessage).toBe(vaultRemovalSignIn)
   expect(f.routing?.asks()).toHaveLength(1)
   expect(f.sends).toEqual([routingMain.credential_id])
 })
@@ -3915,7 +3914,7 @@ test('Pi vault quota refusal keeps sign-in precedence for a removed login', asyn
       await publishVaultRemovalFloor(f.native, work.id, routingWork.account_id)
   })
 
-  expect((await runStickyRemoval(f))?.errorMessage).toBe(vaultRemovalSignIn)
+  expect((await f.run()).errorMessage).toBe(vaultRemovalSignIn)
   expect(finalView()?.accounts).toContainEqual(
     expect.objectContaining({
       accountIdentity: routingMain.account_id,
@@ -3941,7 +3940,7 @@ test('Pi vault quota refusal evaluates the new login when a removed route is reb
     await publishVaultRemovalFloor(f.native, 'main', replacement)
   })
 
-  expect((await runStickyRemoval(f))?.errorMessage).toContain(
+  expect((await f.run()).errorMessage).toContain(
     'No vault account currently satisfies quota policy: quota floor.',
   )
   expect(
