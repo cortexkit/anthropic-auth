@@ -1033,7 +1033,7 @@ test('OC2 Prime records one successful send usage and keeps no credential afterw
 test('OC2 Prime aborts a stalled success body at the physical send deadline without resending', async () => {
   const deadline = new AbortController()
   const reachedBody = Promise.withResolvers<AbortSignal>()
-  let closeBody: (() => void) | undefined
+  const releaseBody = Promise.withResolvers<void>()
   let sends = 0
   const provider = {
     fetch: Object.assign(
@@ -1041,22 +1041,27 @@ test('OC2 Prime aborts a stalled success body at the physical send deadline with
         if (!(input instanceof Request)) throw new Error('Expected a request')
         sends++
         const { signal } = input
+        let cancelled = false
         return new Response(
           new ReadableStream<Uint8Array>({
             start(controller) {
-              controller.enqueue(encoder.encode('{"usage":'))
-              const abort = () => controller.error(signal.reason)
-              signal.addEventListener('abort', abort, { once: true })
-              closeBody = () => {
-                signal.removeEventListener('abort', abort)
-                if (!signal.aborted) controller.close()
-              }
+              controller.enqueue(encoder.encode('{"usage":{"input_tokens":1}}'))
             },
-            pull() {
+            async pull(controller) {
               reachedBody.resolve(signal)
+              await releaseBody.promise
+              if (!cancelled) controller.close()
+            },
+            cancel() {
+              cancelled = true
             },
           }),
-          { headers: { 'request-id': 'req_prime_stalled' } },
+          {
+            headers: {
+              'content-type': 'application/json',
+              'request-id': 'req_prime_stalled',
+            },
+          },
         )
       },
       {
@@ -1071,19 +1076,79 @@ test('OC2 Prime aborts a stalled success body at the physical send deadline with
   const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
   const outcome = fixture.send()
   try {
-    const signal = await reachedBody.promise
+    const signal = await Promise.race([
+      reachedBody.promise,
+      Bun.sleep(1000).then(() => undefined),
+    ])
     expect(timeout).toHaveBeenCalledWith(30_000)
-    expect(signal.aborted).toBe(false)
+    expect(signal?.aborted).toBe(false)
     deadline.abort(new DOMException('Deadline', 'TimeoutError'))
-    expect(signal.aborted).toBe(true)
-    expect(await outcome).toMatchObject({ ok: false, dispatched: true })
+    expect(signal?.aborted).toBe(true)
+    expect(await Promise.race([outcome, Bun.sleep(250)])).toMatchObject({
+      ok: false,
+      dispatched: true,
+    })
     expect(sends).toBe(1)
     expect(fixture.outcomes).toEqual([{ status: 200, reason: 'failed' }])
     expect(fixture.held()).toBe(0)
   } finally {
     timeout.mockRestore()
-    closeBody?.()
-    await outcome
+    releaseBody.resolve()
+    await Promise.race([outcome, Bun.sleep(1000)])
+  }
+})
+
+test('OC2 Prime counts a send that reaches its deadline before response headers', async () => {
+  const deadline = new AbortController()
+  const reachedFetch = Promise.withResolvers<AbortSignal>()
+  const pendingResponse = Promise.withResolvers<Response>()
+  let sends = 0
+  const provider = {
+    fetch: Object.assign(
+      async (input: Parameters<typeof fetch>[0]) => {
+        if (!(input instanceof Request)) throw new Error('Expected a request')
+        sends++
+        const { signal } = input
+        const abort = () => pendingResponse.reject(signal.reason)
+        signal.addEventListener('abort', abort, { once: true })
+        reachedFetch.resolve(signal)
+        try {
+          return await pendingResponse.promise
+        } finally {
+          signal.removeEventListener('abort', abort)
+        }
+      },
+      {
+        preconnect() {
+          throw new Error('Prime tests never preconnect')
+        },
+      },
+    ),
+    drain: async () => {},
+  }
+  const fixture = await primeFixture(provider, true)
+  const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
+  const outcome = fixture.send()
+  try {
+    const signal = await Promise.race([
+      reachedFetch.promise,
+      Bun.sleep(1000).then(() => undefined),
+    ])
+    expect(timeout).toHaveBeenCalledWith(30_000)
+    expect(signal?.aborted).toBe(false)
+    deadline.abort(new DOMException('Deadline', 'TimeoutError'))
+    expect(signal?.aborted).toBe(true)
+    expect(await Promise.race([outcome, Bun.sleep(250)])).toMatchObject({
+      ok: false,
+      dispatched: true,
+    })
+    expect(sends).toBe(1)
+    expect(fixture.outcomes).toEqual([{ reason: 'failed' }])
+    expect(fixture.held()).toBe(0)
+  } finally {
+    timeout.mockRestore()
+    pendingResponse.resolve(new Response(null, { status: 503 }))
+    await Promise.race([outcome, Bun.sleep(1000)])
   }
 })
 

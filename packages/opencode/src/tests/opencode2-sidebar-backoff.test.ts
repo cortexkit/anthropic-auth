@@ -67,6 +67,7 @@ function fakeTimers() {
 interface RunningSchedule {
   timers: ReturnType<typeof fakeTimers>
   reads: number[]
+  signals: AbortSignal[]
   schedule: SidebarSchedule
 }
 
@@ -80,6 +81,7 @@ async function start(
 ): Promise<RunningSchedule & { release: () => void }> {
   const timers = fakeTimers()
   const reads: number[] = []
+  const signals: AbortSignal[] = []
   const gates: Array<() => void> = []
   const schedule = createSidebarSchedule({
     sessionId: 'ses_oc2',
@@ -87,9 +89,10 @@ async function start(
     onState: () => {},
     setTimeoutImpl: timers.setTimeoutImpl,
     clearTimeoutImpl: timers.clearTimeoutImpl,
-    read: async () => {
+    read: async (_sessionId, signal) => {
       const index = reads.length
       reads.push(timers.now())
+      signals.push(signal)
       await Promise.resolve()
       if (options.holdReads) {
         await new Promise<void>((resolve) => gates.push(resolve))
@@ -113,7 +116,7 @@ async function start(
   for (let turn = 0; turn < 20 && reads.length === 0; turn++)
     await timers.settle()
   if (!options.holdReads) await timers.settle()
-  return { timers, reads, schedule, release: () => gates.shift()?.() }
+  return { timers, reads, signals, schedule, release: () => gates.shift()?.() }
 }
 
 test('sidebarRetryDelay keeps the poll rate until a failure', () => {
@@ -195,22 +198,28 @@ test('stopping the sidebar clears its pending retry and reads no more', async ()
   }
 })
 
-test('a read still in flight when the sidebar stops starts no new timer', async () => {
+test('stopping the sidebar aborts the read in flight and starts no new timer', async () => {
   // The first read is held open, so the sidebar is stopped mid-read.
   const run = await start([true], { holdReads: true })
   expect(run.reads).toEqual([0])
+  expect(run.signals[0]?.aborted).toBe(false)
   run.schedule.stop()
   // The answer comes back after the sidebar is gone; it must not queue work.
   run.release()
+  expect(run.signals[0]?.aborted).toBe(true)
   await run.timers.settle()
   expect(run.timers.pending()).toBe(0)
   await run.timers.advance(60_000)
   expect(run.reads).toEqual([0])
 })
 
-test.each([250, 30_000])(
-  'a stalled sidebar read times out and cannot overwrite a newer answer (cap: %s)',
-  async (retryMaxMs) => {
+test.each([
+  [250, false],
+  [30_000, false],
+  [30_000, true],
+] as const)(
+  'a stalled sidebar read times out and cannot overwrite a newer answer (cap: %s, rejects: %s)',
+  async (retryMaxMs, rejects) => {
     const timers = fakeTimers()
     const signals: AbortSignal[] = []
     const shown: string[] = []
@@ -248,7 +257,8 @@ test.each([250, 30_000])(
       await timers.advance(1)
       expect(shown).toEqual(['account-1', 'account-3'])
       expect(signals[2]?.aborted).toBe(false)
-      held.resolve()
+      if (rejects) held.reject(new Error('Late sidebar rejection'))
+      else held.resolve()
       await timers.settle()
       expect(shown).toEqual(['account-1', 'account-3'])
       await timers.advance(100)

@@ -277,38 +277,48 @@ test('Pi Prime aborts a stalled success body at the physical send deadline witho
   const evidence = (await manager.options.getAccountEvidence('main'))!
   const deadline = new AbortController()
   const reachedBody = Promise.withResolvers<AbortSignal>()
-  let closeBody: (() => void) | undefined
-  messageResponse = (signal) =>
-    new Response(
+  const releaseBody = Promise.withResolvers<void>()
+  messageResponse = (signal) => {
+    let cancelled = false
+    return new Response(
       new ReadableStream<Uint8Array>({
         start(controller) {
-          controller.enqueue(new TextEncoder().encode('{"usage":'))
-          const abort = () => controller.error(signal.reason)
-          signal.addEventListener('abort', abort, { once: true })
-          closeBody = () => {
-            signal.removeEventListener('abort', abort)
-            if (!signal.aborted) controller.close()
-          }
+          controller.enqueue(
+            new TextEncoder().encode('{"usage":{"input_tokens":1}}'),
+          )
         },
-        pull() {
+        async pull(controller) {
           reachedBody.resolve(signal)
+          await releaseBody.promise
+          if (!cancelled) controller.close()
+        },
+        cancel() {
+          cancelled = true
         },
       }),
+      { headers: { 'content-type': 'application/json' } },
     )
+  }
   const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
   const outcome = manager.options.sendPrime('main', evidence)
   try {
-    const signal = await reachedBody.promise
+    const signal = await Promise.race([
+      reachedBody.promise,
+      Bun.sleep(1000).then(() => undefined),
+    ])
     expect(timeout).toHaveBeenCalledWith(30_000)
-    expect(signal.aborted).toBe(false)
+    expect(signal?.aborted).toBe(false)
     deadline.abort(new DOMException('Deadline', 'TimeoutError'))
-    expect(signal.aborted).toBe(true)
-    expect(await outcome).toMatchObject({ ok: false, dispatched: true })
+    expect(signal?.aborted).toBe(true)
+    expect(await Promise.race([outcome, Bun.sleep(250)])).toMatchObject({
+      ok: false,
+      dispatched: true,
+    })
     expect(sends).toHaveLength(1)
   } finally {
     timeout.mockRestore()
-    closeBody?.()
-    await outcome
+    releaseBody.resolve()
+    await Promise.race([outcome, Bun.sleep(1000)])
   }
 })
 
