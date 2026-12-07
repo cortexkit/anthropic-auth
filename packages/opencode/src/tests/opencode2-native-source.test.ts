@@ -5441,9 +5441,8 @@ test.each(['custody store', 'standalone file'] as const)(
       'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
       'event: message_stop\ndata: {"type":"message_stop"}\n\n',
     ].join('')
-    const opened = Promise.withResolvers<
-      ReadableStreamDefaultController<Uint8Array>
-    >()
+    const opened =
+      Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>()
     const upstream = new ReadableStream<Uint8Array>({ start: opened.resolve })
     const controller = await opened.promise
     let response: Response
@@ -5465,7 +5464,9 @@ test.each(['custody store', 'standalone file'] as const)(
     await host.installation.drain()
     const files = await readdir(dir)
     expect(files.some((name) => name.endsWith('.body.json'))).toBe(true)
-    const responseFiles = files.filter((name) => name.endsWith('.response.json'))
+    const responseFiles = files.filter((name) =>
+      name.endsWith('.response.json'),
+    )
     expect(responseFiles).toHaveLength(1)
     const [artifact] = responseFiles
     if (!artifact) throw new Error('Missing response dump')
