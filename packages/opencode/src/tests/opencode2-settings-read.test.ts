@@ -334,20 +334,9 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
   let active = initial.promise
   const registrations = new Map<string, 'oauth'>()
   let transform: Parameters<Plugin.Context['model']['transform']>[0] | undefined
-  let publish: ((event: CredentialEvent) => void) | undefined
+  const pricingSubscriptions: (readonly string[] | undefined)[] = []
+  let publish: ((event: CredentialEvent) => Promise<void>) | undefined
   let reloads = 0
-  let onReload: (() => void) | undefined
-  const expectReload = () => {
-    const before = reloads
-    const reloaded = Promise.withResolvers<void>()
-    onReload = reloaded.resolve
-    return async () => {
-      await Promise.race([reloaded.promise, Bun.sleep(2_000)])
-      // Let a second reload from the same action land before the count check.
-      await Bun.sleep(20)
-      expect(reloads).toBe(before + 1)
-    }
-  }
   const registration = { dispose: async () => {} }
   const host = {
     model: {
@@ -357,7 +346,6 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
       },
       reload: async () => {
         reloads++
-        onReload?.()
       },
     },
     integration: {
@@ -383,22 +371,39 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
       }: {
         signal: AbortSignal
         types?: readonly string[]
-      }) =>
-        types?.includes('credential.switched')
-          ? new ReadableStream({
-              start(controller) {
-                publish = (event) => {
-                  if (types.includes(event.type)) controller.enqueue(event)
-                }
-                signal.addEventListener('abort', () => controller.close(), {
-                  once: true,
-                })
-              },
+      }) => {
+        if (types?.length && types.every((type) => type.startsWith('session.')))
+          return (async function* () {})()
+        pricingSubscriptions.push(types?.slice())
+        const stream = new ReadableStream<{
+          event: CredentialEvent
+          acknowledge: () => void
+        }>({
+          start(controller) {
+            publish = async (event) => {
+              if (!types?.includes(event.type)) return
+              const handled = Promise.withResolvers<void>()
+              controller.enqueue({ event, acknowledge: handled.resolve })
+              await handled.promise
+            }
+            signal.addEventListener('abort', () => controller.close(), {
+              once: true,
             })
-          : (async function* () {})(),
+          },
+        })
+        return (async function* () {
+          for await (const { event, acknowledge } of stream) {
+            try {
+              yield event
+            } finally {
+              // The watcher has dispatched the event when it asks for the next.
+              acknowledge()
+            }
+          }
+        })()
+      },
     },
   } as unknown as Partial<Plugin.Context>
-  await f.start(undefined, host)
 
   const listPrice = [
     { input: 1, output: 4, cache: { read: 0.2, write: 1.25 } },
@@ -446,41 +451,48 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
   const connection = (id: string, method: 'oauth' | 'key' | undefined) =>
     ({ type: 'credential', id, label: id, method }) as Connection
   const select = async (next: Connection, event?: CredentialEvent) => {
+    // A settled lookup lets the pricing refresh resume before the next event.
     active = Promise.resolve(next)
-    const checkReload = expectReload()
-    publish!(
+    const before = reloads
+    await publish!(
       event ?? {
         type: 'credential.switched',
         data: { integrationID: 'anthropic' },
       },
     )
-    await checkReload()
+    expect(reloads).toBe(before + 1)
   }
-  expect(price()).toEqual(listPrice)
-  expect(registrations.get(CLAUDE_POOL_LOGIN_METHOD_ID)).toBe('oauth')
-  expect(registrations.get(CLAUDE_VAULT_ACTIVATION_METHOD_ID)).toBe('oauth')
-  const checkInitialReload = expectReload()
-  initial.resolve(
-    connection('pool', registrations.get(CLAUDE_POOL_LOGIN_METHOD_ID)),
-  )
-  await checkInitialReload()
+  try {
+    await f.start(undefined, host)
+    expect(pricingSubscriptions).toEqual([
+      ['credential.updated', 'credential.switched'],
+    ])
+    expect(price()).toEqual(listPrice)
+    expect(reloads).toBe(0)
+    expect(registrations.get(CLAUDE_POOL_LOGIN_METHOD_ID)).toBe('oauth')
+    expect(registrations.get(CLAUDE_VAULT_ACTIVATION_METHOD_ID)).toBe('oauth')
+  } finally {
+    initial.resolve(
+      connection('pool', registrations.get(CLAUDE_POOL_LOGIN_METHOD_ID)),
+    )
+    // The watcher was already waiting on this lookup before the test joined it.
+    await initial.promise
+  }
+  expect(reloads).toBe(1)
   expect(prices()).toEqual({
     known: zeroPrice,
     unknown: zeroPrice,
     other: listPrice,
   })
 
-  const failedRead = Promise.withResolvers<Connection>()
-  active = failedRead.promise
-  const failure = new Error('temporary connection lookup failure')
-  const ignoredRejection = active.catch(() => {})
-  publish!({
+  const beforeFailedRead = reloads
+  active = Promise.reject(new Error('temporary connection lookup failure'))
+  void active.catch(() => {})
+  await publish!({
     type: 'credential.updated',
     data: { integrationID: 'anthropic' },
   })
-  failedRead.reject(failure)
-  await ignoredRejection
-  await Bun.sleep(0)
+  expect(reloads).toBe(beforeFailedRead)
   expect(price()).toEqual(zeroPrice)
 
   await select(connection('api-key', 'key'))
@@ -499,10 +511,10 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
   expect(price()).toEqual(listPrice)
 
   await select(connection('pool', 'oauth'))
-  const checkSettingsReload = expectReload()
+  const beforeSettingsChange = reloads
   await put(f.target, { cost_zeroing_enabled: false })
   await f.changed()
-  await checkSettingsReload()
+  expect(reloads).toBe(beforeSettingsChange + 1)
   expect(price()).toEqual(listPrice)
 })
 

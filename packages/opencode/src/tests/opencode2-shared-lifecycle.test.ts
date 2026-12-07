@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   acquireNativeAccountRuntime,
+  createNativeAccountRuntime,
   createNativePoolStore,
   type NativeAccountRuntime,
   type NativeAccountView,
@@ -161,7 +162,6 @@ for (const mode of ['claustrum', 'local'] as const) {
     deferCleanup(async () => {
       try {
         await lifecycle?.dispose()
-        await runtime?.drainQuotaPublications()
         await runtime?.close()
       } finally {
         await rm(root, { force: true, recursive: true })
@@ -237,7 +237,7 @@ for (const mode of ['claustrum', 'local'] as const) {
         await store.close()
       }
     }
-    runtime = acquireNativeAccountRuntime({
+    runtime = createNativeAccountRuntime({
       paths,
       host: 'opencode',
       vault: {
@@ -277,12 +277,16 @@ for (const mode of ['claustrum', 'local'] as const) {
     lifecycle = startNativeAnthropicLifecycle(runtime, transport)
     if (!tick) throw new Error('Missing lifecycle sweep')
 
+    const publication =
+      mode === 'local' ? spyOn(runtime, 'publishLocal') : undefined
+    deferCleanup(() => publication?.mockRestore())
     // The sweep must honor backoff before the error publication can reach disk.
     const lease = await acquireRefreshFileLock({
       name: 'native-runtime',
       path:
         mode === 'claustrum' ? nativeVaultPaths(paths).runtime : paths.runtime,
-      ttlMs: 60_000,
+      // Advancing the clock to the retry boundary must not expire the lease.
+      ttlMs: 120_000,
     })
     if (!lease) throw new Error('Missing runtime lock')
     try {
@@ -301,6 +305,10 @@ for (const mode of ['claustrum', 'local'] as const) {
       await tick()
       expect(quotaRequests).toBe(1)
 
+      now = initial + 59_999
+      await tick()
+      expect(quotaRequests).toBe(1)
+
       if (mode === 'local') {
         const foregroundCalls: string[] = []
         const foreground: typeof fetch = Object.assign(
@@ -316,21 +324,22 @@ for (const mode of ['claustrum', 'local'] as const) {
         expect(foregroundCalls).toEqual([QUOTA_URL])
         expect(refusal).toMatchObject({ status: 403 })
       }
+
+      now = initial + 60_000
+      await tick()
+      expect(quotaRequests).toBe(2)
+      await tick()
+      expect(quotaRequests).toBe(3)
+      if (publication) expect(publication).toHaveBeenCalledTimes(1)
       await lease.assertOwned()
     } finally {
       await lease.release()
-      await runtime.drainQuotaPublications()
+      if (publication)
+        await Promise.allSettled(
+          publication.mock.results.map(({ value }) => value),
+        )
+      await runtime.vault.quotaObservations.drain()
     }
-
-    now = initial + 59_999
-    await tick()
-    expect(quotaRequests).toBe(1)
-
-    now = initial + 60_000
-    await tick()
-    expect(quotaRequests).toBe(2)
-    await tick()
-    expect(quotaRequests).toBe(3)
   })
 }
 
