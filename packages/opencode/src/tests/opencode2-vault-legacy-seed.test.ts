@@ -1,4 +1,4 @@
-import { afterEach, expect } from 'bun:test'
+import { afterEach, expect, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -8,6 +8,7 @@ import {
   getStickyRoutingStatePath,
   type NativeCustodyClient,
   resolveNativePoolPaths,
+  StickySessionRouter,
 } from '@cortexkit/anthropic-auth-core'
 import {
   mutateVaultRoster,
@@ -229,4 +230,30 @@ test('OpenCode 2 live pin during roster deferral carries pending provenance and 
   expect(await readFile(f.vault.routing)).toEqual(before)
   expect(await readFile(f.paths.legacyConfig, 'utf8')).toBe(f.legacyConfig)
   expect(await readFile(f.routingPath, 'utf8')).toBe(f.legacyRouting)
+})
+
+test('OpenCode 2 source closes the sticky reset router', async () => {
+  const f = await fixture()
+  const seen: StickySessionRouter[] = []
+  const clear = StickySessionRouter.prototype.clear
+  const observe = spyOn(
+    StickySessionRouter.prototype,
+    'clear',
+  ).mockImplementation(function (this: StickySessionRouter, sessionId) {
+    seen.push(this)
+    return clear.call(this, sessionId)
+  })
+  try {
+    await f.native.resetRouting('legacy-only-session')
+  } finally {
+    observe.mockRestore()
+  }
+  expect(seen).toHaveLength(1)
+  const close = spyOn(seen[0]!, 'close')
+  try {
+    await f.native.close()
+    expect(close.mock.calls.length).toBe(1)
+  } finally {
+    close.mockRestore()
+  }
 })

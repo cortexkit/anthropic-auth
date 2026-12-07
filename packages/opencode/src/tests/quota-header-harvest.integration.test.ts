@@ -15,6 +15,7 @@ import {
   setLogLevel,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
+import { updateNativeRuntime } from '../../../core/src/native-runtime.ts'
 import type { TestLifetime } from '../../../core/src/tests/test-lifetime.ts'
 import { getSidebarState, getSidebarStateFile } from '../sidebar-state'
 import { getPluginTestHandles } from './plugin-test-handles'
@@ -360,6 +361,7 @@ describe('auth.loader', () => {
       'room only in the other window',
       'an agreeing whole-second reset',
       'a changed reset',
+      'a token rotation of the same login',
       'a replacement login for the same account',
       'a replacement login under shared routing',
       'a newly eligible fallback',
@@ -403,6 +405,7 @@ describe('auth.loader', () => {
           sharedRouting ||
           fallbackFirst ||
           change === 'a replacement login for the same account'
+        const rotation = change === 'a token rotation of the same login'
         const advise = mock(async () => null)
         const report = mock(() => {})
         if (sharedRouting) {
@@ -603,6 +606,12 @@ describe('auth.loader', () => {
               { sameAccount: true },
             )
           }
+          if (rotation) {
+            await refreshPoolMainElsewhere({
+              ...syntheticMainHostAuth(),
+              access: ['sk', 'ant', 'oat01', 'paid-proof-rotation'].join('-'),
+            })
+          }
           if (enableFallback) {
             if (!testContext.migratedPool)
               throw new Error('Missing serving pool')
@@ -622,7 +631,11 @@ describe('auth.loader', () => {
             } finally {
               runtime.close()
             }
-          } else if (!replacement && change !== 'a discarded quota save') {
+          } else if (
+            !replacement &&
+            !rotation &&
+            change !== 'a discarded quota save'
+          ) {
             await quotaManager.refreshMain(poolMainIdentity(), '')
             expect(polls).toHaveLength(2)
           }
@@ -686,12 +699,96 @@ describe('auth.loader', () => {
             expect(polls).toEqual([main, main])
             expect(await response.text()).toBe('paid')
             break
+          case 'a token rotation of the same login':
+            expect(sends).toEqual([
+              main,
+              `Bearer ${apiFallbackForHeaderTests.apiKey}`,
+            ])
+            expect(polls).toEqual([main])
+            expect(provingPolls).toBe(1)
+            expect(response.status).toBe(200)
+            expect(await response.text()).toBe('paid')
+            break
           case 'a discarded quota save':
             expect(discardedSave).toBe(true)
             expect(sends).toEqual([main, 'Bearer header-key'])
             expect(polls).toEqual([main])
             expect(await response.text()).toBe('paid')
             break
+        }
+      })
+    }
+
+    for (const restriction of [
+      'refresh backoff',
+      'permanent refresh refusal',
+    ]) {
+      test(`OC1 replacement main clears ${restriction}`, async () => {
+        await useTempAccountFile(harvestStorage())
+        const paths = testContext.migratedPool?.paths
+        if (!paths) throw new Error('Missing serving pool')
+        const replacement = {
+          ...syntheticMainHostAuth(),
+          access: ['sk', 'ant', 'oat01', 'replacement-main'].join('-'),
+          refresh: 'replacement-main-refresh',
+        }
+        const sends: Array<string | null> = []
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              if (new URL(extractUrl(input)).pathname === '/v1/messages')
+                sends.push(new Headers(init?.headers).get('authorization'))
+              return new Response('served')
+            },
+          ),
+        ) as unknown as typeof fetch
+        const runtime = createNativeAccountRuntime({ paths, host: 'opencode' })
+        try {
+          const loader = await loadFetch()
+          expect((await runtime.authorizeLocal('main')).status).toBe('usable')
+          const old = requireKnownPoolSubject(
+            await runtime.captureLocalSubject('main'),
+          )
+          const permanent = restriction === 'permanent refresh refusal'
+          const checkedAt = Date.now()
+          const nextRetryAt = checkedAt + 60_000
+          await updateNativeRuntime(paths.runtime, paths.storageId, (state) => {
+            const entry = state.accounts[old.binding.rowId]
+            if (!entry) throw new Error('Missing main runtime entry')
+            entry.lastRefreshError = {
+              message: 'Local refresh failed',
+              credentialFingerprint: old.credentialFingerprint,
+              accountIdentity: old.binding.identity,
+              permanent,
+              status: permanent ? 400 : 429,
+              checkedAt,
+              ...(permanent ? {} : { nextRetryAt, retryCount: 1 }),
+            }
+            return state
+          })
+          const prior = (await runtime.read()).accounts.find(
+            ({ id }) => id === 'main',
+          )
+          if (permanent) expect(prior?.localAuthDecline).toBe('invalid-grant')
+          else expect(prior?.localRefreshBackoffUntil).toBe(nextRetryAt)
+
+          await replacePoolMainLogin(replacement, { sameAccount: true })
+          const current = await runtime.captureLocalSubject('main')
+          expect(current.binding.identity).toBe(old.binding.identity)
+          expect(current.binding.credentialEpoch).toBeGreaterThan(
+            old.binding.credentialEpoch,
+          )
+          const admitted = (await runtime.read()).accounts.find(
+            ({ id }) => id === 'main',
+          )
+          expect(admitted?.localAuthDecline).toBeUndefined()
+          expect(admitted?.localRefreshBackoffUntil).toBeUndefined()
+          const response = await loader.fetch(MESSAGES_URL, EMPTY_POST)
+          expect(response.status).toBe(200)
+          expect(await response.text()).toBe('served')
+          expect(sends).toEqual([`Bearer ${replacement.access}`])
+        } finally {
+          await runtime.close()
         }
       })
     }
@@ -1581,15 +1678,38 @@ describe('auth.loader', () => {
           },
         ),
       ) as unknown as typeof fetch
-      const result = await loadFetch(() => liveAccessToken)
-      const records: LogTestRecord[] = []
-      __setLogTestSink((record) => records.push(record))
-      setLogLevel('debug')
-      const responsePromise = result.fetch(MESSAGES_URL, EMPTY_POST)
+      const plugin = await getPlugin()
+      let responsePromise: Promise<Response> | undefined
       try {
+        const result = await plugin.auth.loader(
+          () =>
+            Promise.resolve({
+              type: 'oauth' as const,
+              access: liveAccessToken,
+              refresh: 'main-refresh',
+              expires: Date.now() + 100000,
+            }),
+          { models: {} },
+        )
+        const published = Promise.withResolvers<LogTestRecord>()
+        __setLogTestSink((record) => {
+          if (
+            record.channel === 'quota' &&
+            (record.message === 'harvested response quota' ||
+              record.message === 'native quota publication refused' ||
+              record.message === 'discarded pending response quota')
+          )
+            published.resolve(record)
+        })
+        setLogLevel('debug')
+        const pending: Promise<Response> = result.fetch(
+          MESSAGES_URL,
+          EMPTY_POST,
+        )
+        responsePromise = pending
         await Promise.race([
           requestStarted.wait,
-          responsePromise.then(() => {
+          pending.then(() => {
             throw new Error('Expected a held main model request')
           }),
         ])
@@ -1639,45 +1759,42 @@ describe('auth.loader', () => {
           reader.close()
         }
         releaseResponse.open()
-        await responsePromise
-        const state = await waitForState(
-          (value) => value.main?.quota?.source === 'headers',
+        await pending
+        expect((await published.promise).message).toBe(
+          'harvested response quota',
         )
-        const reloaded = await readAccountStorage()
-        await waitForLogRecord(
-          records,
-          (record) =>
-            record.channel === 'quota' &&
-            record.message === 'harvested response quota',
-          'published refreshed-main quota log',
-        )
-        expect(
-          records.some(
-            (record) =>
-              record.channel === 'quota' &&
-              record.message === 'harvested response quota',
-          ),
-        ).toBe(true)
-        expect(requestAuthorizations[0]).toBe(
-          'Bearer sk-ant-oat01-old-main-access',
-        )
-        expect(state.main.quota.five_hour.usedPercent).toBe(78)
-        expect(state.main.quota.accountIdentity).toBe(syntheticMainAccountUuid)
-        expect(state.main.quotaToken).toBeUndefined()
-        expect(reloaded?.quota?.mainQuota?.five_hour?.usedPercent).toBe(78)
-        expect(reloaded?.quota?.mainQuota?.accountIdentity).toBe(
-          syntheticMainAccountUuid,
-        )
-        // In the policy view, mainQuotaToken is an account UUID, not a token.
-        expect(reloaded?.quota?.mainQuotaToken).toBe(syntheticMainAccountUuid)
-        expect(JSON.stringify(reloaded)).not.toContain(initialAuth.access)
-        expect(JSON.stringify(reloaded)).not.toContain(liveAccessToken)
       } finally {
         releaseResponse.open()
-        await Promise.allSettled([responsePromise])
-        __setLogTestSink(null)
-        setLogLevel('info')
+        try {
+          if (responsePromise) await Promise.allSettled([responsePromise])
+          // Flush accepted publications before reading disk. Teardown must not
+          // dispose this plugin again.
+          testContext.livePlugins.delete(plugin)
+          await plugin.dispose()
+        } finally {
+          __setLogTestSink(null)
+          setLogLevel('info')
+        }
       }
+      const state = await readNativeRuntimeState()
+      const reloaded = await readAccountStorage()
+      expect(requestAuthorizations[0]).toBe(
+        'Bearer sk-ant-oat01-old-main-access',
+      )
+      expect(state.main?.quota).toMatchObject({
+        source: 'headers',
+        five_hour: { usedPercent: 78 },
+        accountIdentity: syntheticMainAccountUuid,
+      })
+      expect(state.main).not.toHaveProperty('quotaToken')
+      expect(reloaded?.quota?.mainQuota?.five_hour?.usedPercent).toBe(78)
+      expect(reloaded?.quota?.mainQuota?.accountIdentity).toBe(
+        syntheticMainAccountUuid,
+      )
+      // Despite its name, mainQuotaToken stores the account UUID.
+      expect(reloaded?.quota?.mainQuotaToken).toBe(syntheticMainAccountUuid)
+      expect(JSON.stringify(reloaded)).not.toContain(initialAuth.access)
+      expect(JSON.stringify(reloaded)).not.toContain(liveAccessToken)
     })
 
     test('fallback header push persists after access-token rotation for the same account', async () => {

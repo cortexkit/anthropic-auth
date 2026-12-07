@@ -475,6 +475,8 @@ test('forged, mutated, look-alike, proxy and accessor errors are not admitted', 
   })
   const mutated = new NativeMigrationError('migration-busy')
   mutated.message = OPAQUE
+  const outage = new NativeCustodyError('vault-unreachable')
+  outage.message += ` Vault detail: ${OPAQUE}`
   const fence = new ProcessFenceViolationError([{ pid: 5, command: 'pi' }])
   fence.activeHosts[0] = { pid: 5, command: SK }
   const fenceHostsProxy = new ProcessFenceViolationError([
@@ -515,6 +517,7 @@ test('forged, mutated, look-alike, proxy and accessor errors are not admitted', 
     accessor,
     forged,
     mutated,
+    outage,
     fence,
     fenceHostsProxy,
     forgedStatus,

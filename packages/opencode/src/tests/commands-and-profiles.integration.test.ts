@@ -12,6 +12,7 @@ import {
   type LogTestRecord,
   type OAuthAccount,
   PROFILE_TTL_MS,
+  StickySessionRouter,
   setLogLevel,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
@@ -555,6 +556,41 @@ describe('auth.loader', () => {
     expect(latestIgnoredReply(mockClient)).toContain('- Enabled: enabled')
 
     expect((await readNativeSettings()).claudeFast).toEqual({ enabled: true })
+  })
+
+  test('OpenCode 1 disposal closes the sticky reset router', async () => {
+    await useTempAccountFile(createFallbackStorage({ accounts: [] }))
+    const plugin = await getPlugin(
+      createMockClient(),
+      testContext.tempConfigDir,
+    )
+    const seen: StickySessionRouter[] = []
+    const clear = StickySessionRouter.prototype.clear
+    const observe = spyOn(
+      StickySessionRouter.prototype,
+      'clear',
+    ).mockImplementation(function (this: StickySessionRouter, sessionId) {
+      seen.push(this)
+      return clear.call(this, sessionId)
+    })
+    try {
+      const reset = await applyMenuAction(plugin, 'dispose-sticky-reset', {
+        sectionId: 'Routing',
+        actionId: 'routing-reset',
+      })
+      expect(reset.ok).toBe(true)
+    } finally {
+      observe.mockRestore()
+    }
+    expect(seen).toHaveLength(1)
+    const close = spyOn(seen[0]!, 'close')
+    try {
+      await plugin.dispose()
+      testContext.livePlugins.delete(plugin)
+      expect(close.mock.calls.length).toBe(1)
+    } finally {
+      close.mockRestore()
+    }
   })
 
   test('handles /claude-routing slash command and persists routing mode', async () => {

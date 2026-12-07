@@ -2086,7 +2086,12 @@ test('Pi Accounts status reports an incomplete saved vault account list', async 
   expect(await status()).not.toContain(notice)
   f.rows[0] = { ...f.rows[0]!, state: '' }
   expect(await runtime.vault.refresh()).toMatchObject({ complete: false })
-  expect(await status()).toContain(notice)
+  const incompleteStatus = await status()
+  expect(incompleteStatus).toContain(notice)
+  const main = incompleteStatus
+    .split('\n')
+    .find((line) => line.startsWith('main: '))
+  expect(main ?? '').toContain('(oauth, enabled, vault')
 })
 
 test('Pi fallback skips a new quota poll while its 429 backoff save waits', async () => {

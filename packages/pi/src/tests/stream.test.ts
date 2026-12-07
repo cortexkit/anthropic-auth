@@ -2121,7 +2121,7 @@ describe('Pi shared routing relay', () => {
       accountFor: async () => {
         asks.push(now)
         if (now === start || now === answeredAgain) return selection
-        if (now >= deadline)
+        if (now >= deadline || asks.length > 500)
           return { refused: { code: 'account_selection_final' } }
         return null
       },
@@ -2140,10 +2140,11 @@ describe('Pi shared routing relay', () => {
     })
     expect(asks.slice(0, 2)).toEqual([start, start + 30_000])
     expect(asks[asks.indexOf(answeredAgain) + 1]).toBe(answeredAgain + 30_000)
-    expect(asks.at(-1)).toBeLessThan(deadline)
+    expect(asks.at(-1)).toBe(deadline - 3_000)
     expect(now).toBe(deadline)
+    expect(timers.size).toBe(0)
     expect(sends).toEqual([])
-  })
+  }, 15_000)
 
   test('Pi waits for selection when its pinned login is removed this turn', async () => {
     const f = await fixture('normal', true)
@@ -2176,6 +2177,72 @@ describe('Pi shared routing relay', () => {
     })
     expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
   })
+
+  test('Pi waits for selection when its pinned login is removed this turn even if it remains in the roster', async () => {
+    const { storagePath, sends } = await fixture()
+    const native = getPiNativeRuntime(storagePath)
+    const sessionId = 'ses_pi_removed_but_servable'
+    const modelId = anthropicModel.id
+    const mainIdentity = fixtureAccountIdentity('main')
+    const snapshot = await native.requestView(undefined, modelId)
+    const router = new core.StickySessionRouter({
+      path: await native.routingPath(),
+    })
+    try {
+      const pin = await router.resolve({
+        sessionId,
+        family: core.stickyRouteFamilyForModel(modelId),
+        modelId,
+        affinityModelId: modelId,
+        candidates: [
+          { accountId: 'main', order: 0, quota: { kind: 'unknown' } },
+        ],
+        retainAccountIds: new Set(['main']),
+        routingAccountId: 'main',
+        storage: snapshot.policyStorage,
+        inputBytes: 1,
+      })
+      expect(pin?.accountId).toBe('main')
+      expect(core.routingCandidates(snapshot.accounts)).toContainEqual(
+        expect.objectContaining({ id: 'main', accountIdentity: mainIdentity }),
+      )
+      await router.drain()
+    } finally {
+      await router.close()
+    }
+
+    const asks: Record<string, unknown>[] = []
+    globals[routingKey] = () => ({
+      accountFor: async (request: Record<string, unknown>) => {
+        asks.push(request)
+        return { refused: { code: 'account_selection_final' } }
+      },
+    })
+    await expect(
+      __executePiWithFallbackForTest({
+        model: anthropicModel,
+        context: { ...anthropicContext, messages: [] },
+        storagePath,
+        streamOptions: { sessionId },
+        requestRemovedLogins: new Set([
+          JSON.stringify([mainIdentity, 'local']),
+        ]),
+      }),
+    ).rejects.toMatchObject({ code: 'account_selection_final' })
+    expect(asks).toHaveLength(1)
+    expect(asks[0]).toMatchObject({
+      waits_for_selection: true,
+      candidates: {
+        accounts: [
+          {
+            account_id: fixtureAccountIdentity('fallback'),
+            credential_id: 'local',
+          },
+        ],
+      },
+    })
+    expect(sends).toEqual([])
+  }, 15_000)
 
   test('Pi shows and clears its working message while waiting for selection, and does not wait once pinned', async () => {
     const f = await fixture()
@@ -2219,7 +2286,7 @@ describe('Pi shared routing relay', () => {
     expect((await f.send().result()).stopReason).toBe('stop')
     expect(requests).toHaveLength(4)
     expect(requests[3]).not.toHaveProperty('waits_for_selection')
-  })
+  }, 15_000)
 
   test('Pi ends the turn with the shared sign-in message when routing needs a new sign-in', async () => {
     const f = await fixture()

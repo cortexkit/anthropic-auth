@@ -12,6 +12,7 @@ import {
   projectVaultRoster,
   readVaultRoster,
 } from '@cortexkit/common-auth/claustrum'
+import { PoolOperationError } from '@cortexkit/common-auth/store'
 import { getHostClaustrumEnrollmentPaths } from '../claustrum-enrollment.ts'
 import {
   __setLogTestSink,
@@ -28,7 +29,11 @@ import {
   NativeCustodyError,
 } from '../native-custody.ts'
 import { nativeQuotaCodec } from '../native-quota-codec.ts'
-import { readNativeRuntime, updateNativeRuntime } from '../native-runtime.ts'
+import {
+  NativeRuntimeError,
+  readNativeRuntime,
+  updateNativeRuntime,
+} from '../native-runtime.ts'
 import { createNativeUsagePublisher } from '../native-usage-publication.ts'
 import { readNativeAccountsForRequest } from '../native-vault-admission.ts'
 import { disconnectNativeVaultForHost } from '../native-vault-connection.ts'
@@ -257,6 +262,45 @@ test('vault quota lineage looks up only the current primary binding', async () =
   }
 })
 
+for (const [name, change] of [
+  ['accepts a current credential alias', 'alias'],
+  ['rejects an unbound credential for the same account', 'credential'],
+  ['rejects an old identity on a reused route', 'identity'],
+] as const) {
+  test(`vault quota lineage ${name}`, async () => {
+    const f = await fixture()
+    const roster = await f.runtime.refresh(undefined, 'ready')
+    const row = roster?.rows[0]
+    if (!roster?.complete || !row) throw new Error('Missing fixture roster')
+    const receipt = await f.runtime.authorize('main')
+    const lineage = JSON.stringify([id, uuid, receipt.recordVersion])
+    expect(
+      f.runtime.quotaLineage(row.routeId, id, uuid, roster, undefined),
+    ).toBe(lineage)
+
+    const current = {
+      ...roster,
+      rows: [
+        {
+          ...row,
+          credentialId:
+            change === 'identity' ? id : 'oauth:anthropic:replacement',
+          accountIdentity: change === 'identity' ? uuid2 : uuid,
+          aliases: change === 'alias' ? [id] : [],
+        },
+      ],
+    }
+    const pin =
+      change === 'alias'
+        ? { routeId: row.routeId, credentialId: id, accountIdentity: uuid }
+        : undefined
+    const routeId = pin ? 'main' : row.routeId
+    expect(f.runtime.quotaLineage(routeId, id, uuid, current, pin)).toBe(
+      pin ? lineage : undefined,
+    )
+  })
+}
+
 test('cold vault admission shares foreground discovery cooldown across requests', async () => {
   const f = await fixture()
   let lists = 0
@@ -314,11 +358,33 @@ test('successful vault discovery resets foreground cooldown to 250 ms', async ()
   await fail()
   expect(lists).toBe(4)
   f.clock(now + 999)
-  expect((await f.runtime.refresh(undefined, 'ready'))?.view).toBeDefined()
+  const duringCooldown = await f.runtime
+    .refresh(undefined, 'ready')
+    .catch(() => undefined)
   expect(lists).toBe(4)
+  expect(duringCooldown?.view).toBeDefined()
   f.clock(now + 1000)
   await fail()
   expect(lists).toBe(5)
+})
+
+test('an explicit vault refresh reuses the published roster during cooldown', async () => {
+  const f = await fixture()
+  const published = await f.runtime.refresh()
+  expect(published?.view).toBeDefined()
+
+  let failures = 0
+  f.client.listScoped = async () => {
+    failures++
+    throw new Error('synthetic listing failure')
+  }
+  await expect(f.runtime.refresh(undefined, 'ready')).rejects.toThrow()
+  expect(failures).toBe(1)
+
+  f.clock(now + 249)
+  const result = await f.runtime.refresh().catch((error: unknown) => error)
+  expect(failures).toBe(1)
+  expect(result).toMatchObject({ view: published?.view })
 })
 
 test('cold vault admission takes a published roster during cooldown without coupling cancellation', async () => {
@@ -795,6 +861,63 @@ test('a stale default cannot install a primary pin over a different one', async 
   })
   expect(await readFile(f.vaultPaths.config, 'utf8')).toBe(before)
 })
+
+test('a default that becomes stale before a pin write cannot install the pin', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  await f.store.updateSettings((settings) => {
+    delete settings.mainAccountId
+    delete settings.claustrum
+  })
+  const before = await readFile(f.vaultPaths.config, 'utf8')
+  const waiting = gate()
+  const publisher = createNativeVaultRuntime({
+    ...f.options,
+    onLockEvent: (event) => {
+      if (event.name === 'pool-config' && event.type === 'contended')
+        waiting.open()
+    },
+  })
+  deferCleanup(() => publisher.close())
+  const locked = gate()
+  const release = gate()
+  const held = Promise.allSettled([
+    f.store.updateSettings(async (settings) => {
+      locked.open()
+      await release.wait
+      return settings
+    }),
+  ])
+  trackDetached(held)
+  const settleRefresh = () => Promise.allSettled([publisher.refresh()])
+  let pending: ReturnType<typeof settleRefresh> | undefined
+  try {
+    expect(await Promise.race([locked.wait.then(() => 'locked'), held])).toBe(
+      'locked',
+    )
+    pending = settleRefresh()
+    expect(
+      await Promise.race([waiting.wait.then(() => 'waiting'), pending]),
+    ).toBe('waiting')
+    f.rows([{ ...listed, state: '' }])
+    expect(await f.runtime.refresh()).toMatchObject({
+      complete: false,
+      rows: [{ routeId: f.primaryRouteId, accountIdentity: uuid, stale: true }],
+    })
+    release.open()
+    expect(await held).toMatchObject([{ status: 'fulfilled' }])
+    const [result] = await pending
+    if (result.status !== 'rejected') throw new Error('Expected pin refusal')
+    const reason: unknown = result.reason
+    if (!(reason instanceof PoolOperationError)) throw reason
+    expect(reason.cause).toBeInstanceOf(NativeRuntimeError)
+    expect(reason.cause).toHaveProperty('code', 'publication-refused')
+    expect(await readFile(f.vaultPaths.config, 'utf8')).toBe(before)
+  } finally {
+    release.open()
+    await Promise.all([held, pending])
+  }
+}, 20_000)
 
 test('a released observer with a pending notification cannot stop the surviving vault poller', async () => {
   const f = await fixture()

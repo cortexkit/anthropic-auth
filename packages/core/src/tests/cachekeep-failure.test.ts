@@ -48,6 +48,10 @@ test('native custody and policy reasons have an authorization stage and no nativ
     original.message = 'SECRET native credential'
     const error = new CacheKeepPrewarmError('send', original)
     expect(error).toMatchObject({ stage: 'authorization', class: failureClass })
+    expect(classifyCacheKeepFailure(error, 'send')).toEqual({
+      stage: 'authorization',
+      class: failureClass,
+    })
     expect(JSON.stringify(error)).not.toContain('SECRET')
     expect(error.message).not.toContain('SECRET')
   }

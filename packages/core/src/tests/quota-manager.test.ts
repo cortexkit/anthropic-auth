@@ -1,7 +1,10 @@
 import { expect, test } from 'bun:test'
 
 import { getPersistedMainQuota } from '../accounts.ts'
-import { QuotaManager } from '../quota-manager.ts'
+import {
+  QuotaManager,
+  quotaPollProvesGeneralExhaustion,
+} from '../quota-manager.ts'
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -17,6 +20,48 @@ const quotaResponse = {
   extra_usage: { is_enabled: false, monthly_limit: null, used_credits: null },
   spend: null,
 }
+
+test('paid poll proof excludes a header-owned zero carried in a poll snapshot', () => {
+  const now = Date.parse('2026-12-06T12:00:00Z')
+  const exhausted = {
+    usedPercent: 100,
+    remainingPercent: 0,
+    checkedAt: now,
+    resetsAt: '2026-12-06T13:00:00Z',
+  }
+  expect(
+    quotaPollProvesGeneralExhaustion(
+      {
+        source: 'poll',
+        checkedAt: now,
+        fieldSources: { five_hour: 'headers', seven_day: 'poll' },
+        five_hour: exhausted,
+        seven_day: { ...exhausted, usedPercent: 10, remainingPercent: 90 },
+      },
+      now,
+    ),
+  ).toBe(false)
+})
+
+test('paid poll proof accepts weekly exhaustion with five-hour quota remaining', () => {
+  const now = Date.parse('2026-12-06T12:00:00Z')
+  expect(
+    quotaPollProvesGeneralExhaustion(
+      {
+        source: 'poll',
+        checkedAt: now,
+        five_hour: { usedPercent: 10, remainingPercent: 90, checkedAt: now },
+        seven_day: {
+          usedPercent: 100,
+          remainingPercent: 0,
+          checkedAt: now,
+          resetsAt: '2026-12-09T12:00:00Z',
+        },
+      },
+      now,
+    ),
+  ).toBe(true)
+})
 
 test('a completed older main request does not clear a newer in-flight refresh', async () => {
   const firstStarted = deferred()

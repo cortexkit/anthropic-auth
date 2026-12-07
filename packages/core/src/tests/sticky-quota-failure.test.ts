@@ -221,6 +221,33 @@ describe('sticky quota hold', () => {
     )
   })
 
+  test.each(['7d_fable', '5h'] as const)(
+    'opaque Fable rejection does not override explicit %s proof',
+    (suffix) => {
+      const explicitReset = NOW + 60_000
+      const responseHeaders = new Headers({
+        'anthropic-ratelimit-unified-status': 'rejected',
+        [`anthropic-ratelimit-unified-${suffix}-status`]: 'rejected',
+        [`anthropic-ratelimit-unified-${suffix}-reset`]: String(
+          explicitReset / 1000,
+        ),
+        'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+        'anthropic-ratelimit-unified-7d_oi-reset': String(
+          (NOW + 120_000) / 1000,
+        ),
+      })
+      expect(
+        provedLimitWindows(responseHeaders, undefined, 'claude-fable-5-2', NOW),
+      ).toEqual({
+        windows: [
+          suffix === '5h'
+            ? { window: 'five_hour', resetsAtMs: explicitReset }
+            : { window: 'scoped', pool: 'fable', resetsAtMs: explicitReset },
+        ],
+      })
+    },
+  )
+
   test('Fable quota proof ignores a named Opus rejection', () => {
     const responseHeaders = new Headers({
       'anthropic-ratelimit-unified-status': 'rejected',
