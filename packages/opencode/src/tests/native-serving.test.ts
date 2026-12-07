@@ -3329,8 +3329,12 @@ test('OpenCode 1 prepares then reports a kept 401 without replaying or discardin
   const get = fixture.scopedClient.getScoped
   let down = false
   let expectNoRead = false
+  let unexpectedReads = 0
   fixture.scopedClient.getScoped = async (input) => {
-    if (expectNoRead) throw new Error('Unexpected vault read after kept 401')
+    if (expectNoRead) {
+      unexpectedReads++
+      throw new Error('Unexpected vault read after kept 401')
+    }
     if (down) throw Object.assign(new Error('Outage'), { code: 'ECONNRESET' })
     return get(input)
   }
@@ -3357,9 +3361,13 @@ test('OpenCode 1 prepares then reports a kept 401 without replaying or discardin
     }
     return fixture.fetchProvider(input, init)
   })
-  expect((await sendNative(plugin)).status).toBe(200)
+  const first = await sendNative(plugin)
+  await first.text()
+  expect(first.status).toBe(200)
   down = true
-  expect((await sendNative(plugin)).status).toBe(401)
+  const rejected = await sendNative(plugin)
+  await rejected.text()
+  expect(rejected.status).toBe(401)
   expect(sent).toEqual([
     'Bearer sk-ant-oat01-vault-main-v1',
     'Bearer sk-ant-oat01-vault-main-v1',
@@ -3370,7 +3378,10 @@ test('OpenCode 1 prepares then reports a kept 401 without replaying or discardin
   expect(prepare.mock.calls[0]?.[0]).toBe(served)
   expect(fixture.scopedReports).toEqual([])
 
-  expect((await sendNative(plugin)).status).toBe(200)
+  const next = await sendNative(plugin)
+  await next.text()
+  expect(next.status).toBe(200)
+  expect(unexpectedReads).toBe(0)
   expect(sent).toHaveLength(3)
   expect(sent[2]).toBe('Bearer sk-ant-oat01-vault-main-v2')
 })
