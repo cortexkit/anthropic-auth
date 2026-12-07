@@ -3780,6 +3780,13 @@ for (const [name, scenario] of [
       [routingMain],
       [rebound],
     ])
+    // The bearer checks below can't see a paid key sent alongside the right
+    // bearer; the transport's payer record can.
+    expect(f.sends).toEqual(
+      scenario === 'low'
+        ? [routingMain.credential_id]
+        : [routingMain.credential_id, rebound.credential_id],
+    )
     const accountForBearer = (bearer: string) => f.issuedBearers.get(bearer)
     expect(f.modelBearers.map(accountForBearer)).toEqual(
       scenario === 'low'
