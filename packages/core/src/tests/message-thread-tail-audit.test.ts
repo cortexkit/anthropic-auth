@@ -429,6 +429,52 @@ test('a held tail rename writes only the first and newest tails in a burst', asy
   }
 })
 
+test('tail queue keeps the newest queued save for each path', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'thread-tail-per-path-'))
+  const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
+  const entered = Promise.withResolvers<true>()
+  const release = Promise.withResolvers<void>()
+  const rename = filesystem.rename
+  let held = false
+  const move = spyOn(filesystem, 'rename').mockImplementation(
+    async (src, dest) => {
+      if (
+        !held &&
+        typeof dest === 'string' &&
+        dest.startsWith(`${store.directory}/`)
+      ) {
+        held = true
+        entered.resolve(true)
+        await release.promise
+      }
+      return rename(src, dest)
+    },
+  )
+  try {
+    store.changed('first', boundaryTail, false)
+    expect(await Promise.race([entered.promise, store.drain()])).toBe(true)
+    const first = { ...boundaryTail, acceptedAt: 1_004 }
+    const second = { ...boundaryTail, acceptedAt: 1_003 }
+    store.changed('first', replacementTail, true)
+    store.changed('second', boundaryTail, false)
+    store.changed('second', second, true)
+    store.changed('first', first, true)
+    release.resolve()
+    await store.drain()
+
+    expect(await store.load('first')).toEqual({ continued: true, tail: first })
+    expect(await store.load('second')).toEqual({
+      continued: true,
+      tail: second,
+    })
+  } finally {
+    release.resolve()
+    await store.drain()
+    move.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test.each(['save', 'delete'] as const)(
   'a contended tail %s retry leaves a newer peer boundary intact',
   async (change) => {
