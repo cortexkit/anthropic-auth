@@ -426,22 +426,34 @@ test('Pi Prime uses direct dispatch even with a configured relay', async () => {
 })
 
 test('Pi /claude queues lane start for the registered Anthropic model, not the legacy API', async () => {
-  await fixture(false)
+  const deadline = Bun.sleep(1_500).then(() => undefined)
+  const ready = await Promise.race([fixture(false).then(() => true), deadline])
+  expect(ready).toBe(true)
   const transcript = SessionManager.create(
     directory,
     join(directory, 'transcripts'),
   )
-  const { invoke, model, queued } = await laneStartCommand(transcript)
+  const command = await Promise.race([laneStartCommand(transcript), deadline])
+  expect(command).toBeDefined()
+  if (!command) throw new Error('Lane command setup exceeded its deadline')
+  const { invoke, model, queued } = command
 
-  expect(await invoke(model)).toContain(
-    'Claude lane start queued in this session.',
-  )
+  const queuedNotice = 'Claude lane start queued in this session.'
+  const approved = await Promise.race([invoke(model), deadline])
+  expect(approved).toBeDefined()
+  expect(approved).toContain(queuedNotice)
   expect(queued).toHaveLength(1)
 
-  const refusal = await invoke({ ...model, api: 'anthropic-messages' })
-  expect(refusal).toBeTruthy()
-  expect(refusal).not.toContain('Claude lane start queued in this session.')
-  expect(queued).toHaveLength(1)
+  const unsupported: (typeof model)[] = [
+    { ...model, api: 'anthropic-messages' },
+    { ...model, provider: 'openai' },
+  ]
+  for (const candidate of unsupported) {
+    const refusal = await Promise.race([invoke(candidate), deadline])
+    expect(refusal).toBeTruthy()
+    expect(refusal).not.toContain(queuedNotice)
+    expect(queued).toHaveLength(1)
+  }
 })
 
 test.each(['string', 'single-block'] as const)(
