@@ -1691,7 +1691,9 @@ describe('auth.loader', () => {
       )
       let closing: Promise<void> | undefined
       const closeRuntime = () =>
-        (closing ??= getPluginTestHandles(plugin).scopedRuntime.close())
+        (closing ??= Promise.resolve(
+          getPluginTestHandles(plugin).scopedRuntime.close(),
+        ))
       const published = Promise.withResolvers<LogTestRecord>()
       __setLogTestSink((record) => {
         if (
