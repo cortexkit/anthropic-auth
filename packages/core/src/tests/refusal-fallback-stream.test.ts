@@ -6,6 +6,7 @@ import {
 } from '../fallback-credit.ts'
 import {
   joinRefusalFallbackStream,
+  type RefusalFallbackCompletion,
   type RefusalFallbackStreamRefusal,
   type RefusalFallbackStreamRetry,
 } from '../refusal-fallback-stream.ts'
@@ -240,6 +241,44 @@ test('joins a retry after an unfinished tool at 0 and text at 1, using only the 
       },
     },
     stop,
+  ])
+})
+
+test('a refusal retry completes with final usage when message_stop ends in a bare CR', async () => {
+  const completed: RefusalFallbackCompletion[] = []
+  const lastFrame = wire(stop).replaceAll('\n', '\r')
+  const target = new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            wire(start(targetModel, { input_tokens: 11 })) +
+              wire(endTurn) +
+              lastFrame.slice(0, -1),
+          ),
+        )
+        controller.enqueue(encoder.encode('\r'))
+        controller.close()
+      },
+    }),
+    { headers },
+  )
+  const output = joinRefusalFallbackStream(
+    response(start(sourceModel), refused(), stop),
+    {
+      ...baseOptions,
+      retry: () => ({
+        kind: 'retry',
+        response: target,
+        onCompleted: (completion) => completed.push(completion),
+      }),
+    },
+  )
+
+  const wireText = await output.text()
+  expect(wireText.endsWith(lastFrame)).toBe(true)
+  expect(completed).toEqual([
+    { stopReason: 'end_turn', usage: { input_tokens: 11, output_tokens: 29 } },
   ])
 })
 

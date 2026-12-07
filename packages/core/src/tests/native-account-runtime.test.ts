@@ -138,8 +138,9 @@ async function beforeMetadataRelease<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-async function fixtureWithColdFallback() {
+async function fixtureWithColdFallback(clock = () => now) {
   const f = await fixture({
+    now: clock,
     resolveIdentity: async (access) => ({
       deviceId: 'synthetic-device',
       sessionId: 'synthetic-session',
@@ -1332,26 +1333,40 @@ test('a failed local quota poll keeps its backoff after the metadata lock deadli
   }
 }, 10_000)
 
-async function localMainQuotaBackoffs(f: Awaited<ReturnType<typeof fixture>>) {
+async function localQuotaBackoffs(
+  f: Awaited<ReturnType<typeof fixture>>,
+  route: 'main' | 'fallback' = 'main',
+) {
   const snapshot = await f.runtime.read()
+  const policyRow = snapshot.policyStorage.accounts.find(
+    (account) => account.id === route,
+  )
   return [
-    snapshot.accounts.find((account) => account.id === 'main')
+    snapshot.accounts.find((account) => account.id === route)
       ?.lastQuotaRefreshError,
-    snapshot.policyStorage.quota?.mainLastQuotaApiError,
+    route === 'main'
+      ? snapshot.policyStorage.quota?.mainLastQuotaApiError
+      : policyRow?.type === 'oauth'
+        ? policyRow.lastQuotaRefreshError
+        : undefined,
   ]
 }
 
 async function pollRateLimitedLocalQuota(
   f: Awaited<ReturnType<typeof fixture>>,
+  route: 'main' | 'fallback' = 'main',
 ) {
   const transport: typeof fetch = Object.assign(
     async () => new Response('rate limited', { status: 429 }),
     { preconnect: fetch.preconnect },
   )
-  await expect(f.runtime.fetchQuota('main', transport)).rejects.toMatchObject({
-    status: 429,
-  })
-  await f.runtime.drainQuotaPublications()
+  const poll = f.runtime.fetchQuota(route, transport)
+  try {
+    await expect(poll).rejects.toThrow()
+    await expect(poll).rejects.toMatchObject({ status: 429 })
+  } finally {
+    await f.runtime.drainQuotaPublications()
+  }
 }
 
 test('an unpublished local quota backoff expires in both views without another write', async () => {
@@ -1364,9 +1379,9 @@ test('an unpublished local quota backoff expires in both views without another w
   const failure = { status: 429, nextRetryAt: now + 60_000 }
 
   wallClock = now + 59_999
-  expect(await localMainQuotaBackoffs(f)).toMatchObject([failure, failure])
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
   wallClock = now + 60_000
-  expect(await localMainQuotaBackoffs(f)).toEqual([undefined, undefined])
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
   expect(publication).toHaveBeenCalledTimes(1)
 })
 
@@ -1379,7 +1394,7 @@ test('a later successful local quota poll clears an unpublished backoff', async 
   deferCleanup(() => publication.mockRestore())
   await pollRateLimitedLocalQuota(f)
   const failure = { status: 429, nextRetryAt: now + 60_000 }
-  expect(await localMainQuotaBackoffs(f)).toMatchObject([failure, failure])
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
 
   wallClock = now + 1_000
   const transport: typeof fetch = Object.assign(
@@ -1391,8 +1406,186 @@ test('a later successful local quota poll clears an unpublished backoff', async 
   })
   await f.runtime.drainQuotaPublications()
   expect(publication).toHaveBeenCalledTimes(2)
-  expect(await localMainQuotaBackoffs(f)).toEqual([undefined, undefined])
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
 })
+
+test('a same-tick successful local quota poll clears an unpublished backoff', async () => {
+  const f = await fixture()
+  await localSubject(f)
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  await pollRateLimitedLocalQuota(f)
+  const failure = { status: 429, checkedAt: now, nextRetryAt: now + 60_000 }
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+
+  const transport: typeof fetch = Object.assign(
+    async () => Response.json({ five_hour: { utilization: 20 } }),
+    { preconnect: fetch.preconnect },
+  )
+  expect(await f.runtime.fetchQuota('main', transport)).toMatchObject({
+    checkedAt: now,
+  })
+  await f.runtime.drainQuotaPublications()
+  expect(publication).toHaveBeenCalledTimes(2)
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
+})
+
+test('an older success cannot clear a newer held local quota backoff', async () => {
+  let wallClock = now
+  const f = await fixture({ now: () => wallClock })
+  const subject = await localSubject(f)
+  const readDisk = async () => {
+    const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+    return saved.status === 'ready'
+      ? saved.state.accounts[subject.binding.rowId]?.lastQuotaRefreshError
+      : saved.status
+  }
+  const diskBefore = await readDisk()
+  const failure = {
+    status: 429,
+    checkedAt: now + 1_000,
+    nextRetryAt: now + 61_000,
+  }
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  const entered = gate()
+  const release = gate()
+  const response = Response.json({ five_hour: { utilization: 20 } })
+  const json = response.json.bind(response)
+  const reader = spyOn(response, 'json').mockImplementation(async () => {
+    entered.open()
+    await release.wait
+    return json()
+  })
+  deferCleanup(() => reader.mockRestore())
+  const transport: typeof fetch = Object.assign(async () => response, {
+    preconnect: fetch.preconnect,
+  })
+  const poll = f.runtime.fetchQuota('main', transport)
+  const settled = Promise.allSettled([poll])
+  try {
+    expect(await Promise.race([entered.wait.then(() => true), settled])).toBe(
+      true,
+    )
+    wallClock = now + 1_000
+    await pollRateLimitedLocalQuota(f)
+    expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+    expect(await readDisk()).toEqual(diskBefore)
+  } finally {
+    release.open()
+    await settled
+    await f.runtime.drainQuotaPublications()
+  }
+  expect(await poll).toMatchObject({
+    checkedAt: now,
+  })
+  expect(publication).toHaveBeenCalledTimes(2)
+  expect(
+    publication.mock.calls.map(([target, patch]) => [
+      target.binding.rowId,
+      patch,
+    ]),
+  ).toMatchObject([
+    [subject.binding.rowId, { lastQuotaRefreshError: failure }],
+    [subject.binding.rowId, { quota: { checkedAt: now } }],
+  ])
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+  expect(await readDisk()).toEqual(diskBefore)
+}, 10_000)
+
+test('a newer unpublished local quota backoff replaces the first failure', async () => {
+  let wallClock = now
+  const f = await fixture({ now: () => wallClock })
+  await localSubject(f)
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  await pollRateLimitedLocalQuota(f)
+  const first = { status: 429, checkedAt: now, nextRetryAt: now + 60_000 }
+  expect(await localQuotaBackoffs(f)).toMatchObject([first, first])
+
+  wallClock = now + 1_000
+  await pollRateLimitedLocalQuota(f)
+  const newer = {
+    status: 429,
+    checkedAt: wallClock,
+    nextRetryAt: wallClock + 120_000,
+    retryCount: 2,
+  }
+  expect(await localQuotaBackoffs(f)).toMatchObject([newer, newer])
+  wallClock = first.nextRetryAt
+  expect(await localQuotaBackoffs(f)).toMatchObject([newer, newer])
+})
+
+test('a successful main poll clears only its own local quota backoff', async () => {
+  let wallClock = now
+  const f = await fixtureWithColdFallback(() => wallClock)
+  expect(await f.runtime.authorizeLocal('fallback')).toMatchObject({
+    status: 'usable',
+  })
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  await pollRateLimitedLocalQuota(f)
+  await pollRateLimitedLocalQuota(f, 'fallback')
+  const failure = { status: 429, checkedAt: now, nextRetryAt: now + 60_000 }
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+  expect(await localQuotaBackoffs(f, 'fallback')).toMatchObject([
+    failure,
+    failure,
+  ])
+
+  wallClock = now + 1_000
+  const transport: typeof fetch = Object.assign(
+    async () => Response.json({ five_hour: { utilization: 20 } }),
+    { preconnect: fetch.preconnect },
+  )
+  expect(await f.runtime.fetchQuota('main', transport)).toMatchObject({
+    checkedAt: wallClock,
+  })
+  await f.runtime.drainQuotaPublications()
+  expect(publication).toHaveBeenCalledTimes(3)
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
+  expect(await localQuotaBackoffs(f, 'fallback')).toMatchObject([
+    failure,
+    failure,
+  ])
+}, 10_000)
+
+test('main local quota backoff expiry keeps the still-active fallback backoff', async () => {
+  let wallClock = now
+  const f = await fixtureWithColdFallback(() => wallClock)
+  expect(await f.runtime.authorizeLocal('fallback')).toMatchObject({
+    status: 'usable',
+  })
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  await pollRateLimitedLocalQuota(f)
+  wallClock = now + 1_000
+  await pollRateLimitedLocalQuota(f, 'fallback')
+  const main = { status: 429, checkedAt: now, nextRetryAt: now + 60_000 }
+  const fallback = {
+    status: 429,
+    checkedAt: wallClock,
+    nextRetryAt: wallClock + 60_000,
+  }
+  expect(await localQuotaBackoffs(f)).toMatchObject([main, main])
+  expect(await localQuotaBackoffs(f, 'fallback')).toMatchObject([
+    fallback,
+    fallback,
+  ])
+
+  wallClock = main.nextRetryAt
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
+  expect(await localQuotaBackoffs(f, 'fallback')).toMatchObject([
+    fallback,
+    fallback,
+  ])
+  wallClock = fallback.nextRetryAt
+  expect(await localQuotaBackoffs(f, 'fallback')).toEqual([
+    undefined,
+    undefined,
+  ])
+  expect(publication).toHaveBeenCalledTimes(2)
+}, 10_000)
 
 test('publishing a local quota backoff removes its in-memory copy', async () => {
   const f = await fixture()
@@ -1407,12 +1600,12 @@ test('publishing a local quota backoff removes its in-memory copy', async () => 
       accounts: { 'imported-main': { lastQuotaRefreshError: failure } },
     },
   })
-  expect(await localMainQuotaBackoffs(f)).toMatchObject([failure, failure])
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
 
   // Read without the saved error to check that the in-memory copy is gone too.
   const read = spyOn(runtimeWriter, 'readNativeRuntime').mockResolvedValue(base)
   deferCleanup(() => read.mockRestore())
-  expect(await localMainQuotaBackoffs(f)).toEqual([undefined, undefined])
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
   expect(read).toHaveBeenCalledWith(f.paths.runtime, f.paths.storageId)
 })
 
