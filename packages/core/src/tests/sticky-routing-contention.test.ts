@@ -1104,55 +1104,71 @@ for (const superseded of [false, true]) {
       ? 'a waiting retry of a refused sticky assignment cannot replace a newer local assignment'
       : 'a request using a refused sticky assignment returns while its retry waits',
     async () => {
-      const f = await fixture()
       const waiting = lifetimes.gate()
-      let writes = 0
-      const router = f.router({
-        onLockEvent(event) {
-          if (event.detached && event.type === 'contended') waiting.open()
-        },
-        relocationGuard: {
-          async assertNotRelocated() {
-            if (++writes === 1) throw new Error('Synthetic write refusal')
-          },
-        },
-      })
-      const reader = f.router()
+      const t = await refusedStickySave({ onContention: waiting.open })
+      const reader = t.f.router()
       try {
-        expect(await router.resolve(input('retry'))).toMatchObject({
-          accountId: 'main',
-        })
-        await router.drain()
-        expect(writes).toBe(1)
         expect(await reader.readAssignment('retry')).toBeUndefined()
 
-        const held = await f.hold()
-        const pending = router.resolve(input('retry', 'other'))
+        const held = await t.f.hold()
+        const pending = t.router.resolve(input('retry', 'other'))
         lifetimes.trackDetached(pending)
         try {
           await waiting.wait
+          expect(t.timers.pending().map((timer) => timer.delayMs)).toEqual([10])
           expect(await pending).toMatchObject({ accountId: 'main' })
           if (superseded) {
             expect(
-              await router.resolve({
+              await t.router.resolve({
                 ...input('retry', 'other'),
                 excludeAccountIds: new Set(['main']),
               }),
             ).toMatchObject({ accountId: 'other', migrated: true })
           }
-          expect(writes).toBe(1)
+          expect(t.writes()).toBe(1)
           await held.assertOwned()
         } finally {
           await held.release()
-          await router.drain()
+          if (t.timers.pending().some((timer) => timer.delayMs === 10))
+            t.timers.fire(10)
+          await t.router.drain()
         }
-        expect(writes).toBe(2)
+        expect(t.writes()).toBe(2)
         expect(await reader.readAssignment('retry')).toMatchObject({
           accountId: superseded ? 'other' : 'main',
         })
       } finally {
-        await router.close()
+        await t.router.close()
       }
     },
   )
 }
+
+lifetimes.test(
+  'a scheduled sticky retry cannot replace a newer local assignment',
+  async () => {
+    const t = await refusedStickySave()
+    try {
+      const pending = t.timers.pending()
+      expect(pending.map((timer) => timer.delayMs)).toEqual([2_000])
+      const retry = pending[0]
+      if (!retry) throw new Error('No scheduled sticky retry')
+      expect(
+        await t.router.resolve({
+          ...input('retry', 'other'),
+          excludeAccountIds: new Set(['main']),
+        }),
+      ).toMatchObject({ accountId: 'other', migrated: true })
+      await t.router.drain()
+      expect(t.timers.pending()).toEqual([])
+      expect(await t.diskPin()).toMatchObject({ accountId: 'other' })
+      const attempts = t.attempts()
+      retry.run()
+      await t.router.drain()
+      expect(t.attempts()).toBe(attempts)
+      expect(await t.diskPin()).toMatchObject({ accountId: 'other' })
+    } finally {
+      await t.router.close()
+    }
+  },
+)
