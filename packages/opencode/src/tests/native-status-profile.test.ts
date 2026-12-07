@@ -1,4 +1,5 @@
-import { expect } from 'bun:test'
+import { expect, spyOn } from 'bun:test'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -1041,25 +1042,53 @@ test('a menu opened while startup is still fetching bounds both profile waits', 
   )
   const arrived = gate()
   const release = gate()
+  const accountsRead = gate()
+  const menuScope = new AsyncLocalStorage<boolean>()
+  const native = getPluginTestHandles(s.plugin).nativeAccounts
+  const read = native.read.bind(native)
+  const fetchProfile = native.fetchProfileForDisplay.bind(native)
+  let accountsExpired = false
+  let lateProfileSettled = false
+  let firstReadSawLateProfile: boolean | undefined
+  const readSpy = spyOn(native, 'read').mockImplementation((...args) => {
+    const snapshot = read(...args)
+    if (menuScope.getStore()) {
+      if (accountsExpired) firstReadSawLateProfile ??= lateProfileSettled
+      else if (deadlines.length === 1)
+        void snapshot.then(accountsRead.open, accountsRead.open)
+    }
+    return snapshot
+  })
+  const profileSpy = spyOn(native, 'fetchProfileForDisplay').mockImplementation(
+    (...args) =>
+      fetchProfile(...args).finally(() => {
+        if (args[0] === 'fallback-route') lateProfileSettled = true
+      }),
+  )
   let startupSignal: AbortSignal | null | undefined
   s.network.respond = async (account, signal) => {
     if (account !== fallbackIdentity) return undefined
     startupSignal = signal
     arrived.open()
     await release.wait
-    return undefined
+    return new Response(null, { status: 503 })
   }
   let menu: Promise<string> | undefined
   const startup = startStartupProfileDisplay(s)
   try {
     await Promise.all([startup, arrived.wait])
 
-    menu = s.readMenu()
+    menu = menuScope.run(true, () => s.readMenu())
     const rendered = menu.then(() => 'rendered')
     expect(
       await Promise.race([accountsTimer.wait.then(() => 'armed'), rendered]),
     ).toBe('armed')
+    expect(
+      await Promise.race([accountsRead.wait.then(() => 'read'), rendered]),
+    ).toBe('read')
+    accountsExpired = true
     deadlines[0]?.()
+    release.open()
     expect(
       await Promise.race([quotaTimer.wait.then(() => 'armed'), rendered]),
     ).toBe('armed')
@@ -1070,16 +1099,23 @@ test('a menu opened while startup is still fetching bounds both profile waits', 
     expect(text).toContain('\n## Quota\n')
     expect(text).toContain('Max 20x')
     expect(text).not.toContain('Max 5x')
+    expect(firstReadSawLateProfile).toBe(false)
     expect(startupSignal?.aborted).toBe(false)
     expect(s.network.profileAccounts).toEqual([fallbackIdentity])
   } finally {
     release.open()
     arrived.open()
+    accountsRead.open()
     accountsTimer.open()
     quotaTimer.open()
     clock.releaseAll()
     await Promise.allSettled([startup, menu])
-    await s.dispose()
+    try {
+      await s.dispose()
+    } finally {
+      profileSpy.mockRestore()
+      readSpy.mockRestore()
+    }
   }
 })
 
@@ -1130,6 +1166,7 @@ test('menu shows a saved local profile when another profile reaches the deadline
     expect(deadlines).toHaveLength(1)
     deadlines[0]?.()
 
+    release.open()
     clock.releaseAll()
     const text = await menu
     expect(text).toContain('\n## Accounts\n')

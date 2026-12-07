@@ -346,6 +346,7 @@ test.each(['abort', 'deadline', 'unbounded abort'] as const)(
     const entered = Promise.withResolvers<void>()
     const offer = { candidates: [capacityAccount] }
     const releaseOffer = Promise.withResolvers<typeof offer>()
+    const lateOffer = new Error('Late selection offer failed')
     const releaseDeadline = Promise.withResolvers<void>()
     const deadlineArmed = Promise.withResolvers<number>()
     const deadlineSleeps: Promise<void>[] = []
@@ -390,7 +391,9 @@ test.each(['abort', 'deadline', 'unbounded abort'] as const)(
       if (stop === 'deadline') {
         expect(await Promise.race([deadlineArmed.promise, early])).toBe(239_000)
         releaseDeadline.resolve()
+        await Promise.all(deadlineSleeps)
       } else controller.abort()
+      releaseOffer.reject(lateOffer)
       await expect(result).rejects.toThrow()
       await expect(result).rejects.toMatchObject(
         stop === 'deadline'
@@ -449,6 +452,8 @@ test('a selection offer refresh uses the earlier no-answer deadline', async () =
       await Promise.race([armed.promise, result.then(() => 'settled')]),
     ).toBe(9_000)
     deadline.resolve()
+    await Promise.all(deadlineSleeps)
+    pending.reject(new Error('Late selection offer failed'))
     await expect(result).rejects.toThrow()
     await expect(result).rejects.toMatchObject({
       reason: 'no_answer',
