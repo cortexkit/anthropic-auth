@@ -1097,6 +1097,7 @@ test('disposing OC2 Prime aborts a stalled success body without resending', asyn
       ok: false,
       dispatched: true,
     })
+    expect(fixture.held()).toBe(0)
     expect(sends).toBe(1)
     expect(fixture.outcomes).toEqual([{ status: 200, reason: 'failed' }])
     await disposal

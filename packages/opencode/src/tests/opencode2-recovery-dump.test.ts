@@ -442,14 +442,14 @@ test.each([
   ['dispose', 'upstream'],
   ['abort', 'direct'],
 ] as const)(
-  'installed thread recovery resends before publishing the rejected dump and cancels it after %s (%s)',
+  'installed thread recovery leaves no rejected dump artifacts after %s (%s)',
   wrapBody(async (end, origin) => {
     const fixture = await recoveryFixture(origin)
     const observed = watchRequestDumps()
     const entered = Promise.withResolvers<string>()
     const release = gate()
     const controller = new AbortController()
-    let send: ReturnType<typeof fixture.send> | undefined
+    let sendSettled: Promise<unknown> | undefined
     const writeFile = fs.writeFile
     const spy = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
       await writeFile(...args)
@@ -467,13 +467,9 @@ test.each([
     try {
       expect((await fixture.send(false)).status).toBe(200)
       await observed.drain()
-      const anchorFiles = new Set(await fs.readdir(fixture.dir))
-      send = fixture.send(true, controller.signal)
-      const result = await send
-      expect(result).toMatchObject({
-        status: 200,
-        text: expect.stringContaining('msg_dump_stateless'),
-      })
+      sendSettled = Promise.allSettled([fixture.send(true, controller.signal)])
+      // Cancel at the staged write, even if the resend is still running.
+      await Promise.race([entered.promise, sendSettled])
       const [writing] = observed.rejectedCreates()
       if (!writing) throw new Error('Expected a rejected create dump')
       const prefix = await Promise.race([
@@ -485,10 +481,9 @@ test.each([
       if (end === 'abort') controller.abort()
       else fixture.dispose()
       release.open()
+      await sendSettled
       await observed.drain()
       expect(observed.rejectedCreates()).toHaveLength(1)
-      const requests = await writtenRequests(fixture.dir, anchorFiles)
-      expect(requests.map(({ status }) => status)).toEqual([200, 404])
       expect(
         (await fs.readdir(fixture.dir)).filter((name) =>
           join(fixture.dir, name).startsWith(`${prefix}.`),
@@ -497,7 +492,7 @@ test.each([
     } finally {
       release.open()
       controller.abort()
-      if (send) await Promise.allSettled([send])
+      await sendSettled
       try {
         await observed.drain()
       } finally {

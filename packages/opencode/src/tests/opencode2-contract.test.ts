@@ -255,7 +255,7 @@ describe('OpenCode 2 published installation contract', () => {
     }
   })
 
-  test('a host that refuses the interrupted event type can finish that listener before disposal returns', async () => {
+  test('disposal joins the interrupted-run listener before returning', async () => {
     const stopped = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const finished = Promise.withResolvers<void>()

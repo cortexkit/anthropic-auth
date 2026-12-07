@@ -597,45 +597,84 @@ test('a held tail rename writes only the first and newest tails in a burst', asy
 test('tail queue keeps the newest queued save for each path', async () => {
   const root = await mkdtemp(join(tmpdir(), 'thread-tail-per-path-'))
   const store = new MessageThreadTailStore('opencode2', root, () => 1_010)
-  const entered = Promise.withResolvers<true>()
+  const pathFor = (session: string) =>
+    join(
+      store.directory,
+      `${createHash('sha256').update(session).digest('hex')}.json`,
+    )
+  const firstPath = pathFor('first')
+  const secondPath = pathFor('second')
+  const markerPath = pathFor('marker')
+  const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
+  const initialWrite = Promise.withResolvers<void>()
+  const markerWrite = Promise.withResolvers<void>()
+  let joined = initialWrite.promise
+  let initialLease = true
+  let markerRenamed = false
+  const acquire = lockFs.acquireRefreshFileLock
+  const lock = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+    async (options) => {
+      const lease = await acquire(options)
+      if (options.path !== join(store.directory, 'tails') || !lease)
+        return lease
+      const initial = initialLease
+      initialLease = false
+      return observeLeaseRelease(lease, () => {
+        if (initial) initialWrite.resolve()
+        if (markerRenamed) markerWrite.resolve()
+      })
+    },
+  )
   const rename = filesystem.rename
   let held = false
   const move = spyOn(filesystem, 'rename').mockImplementation(
     async (src, dest) => {
-      if (
-        !held &&
-        typeof dest === 'string' &&
-        dest.startsWith(`${store.directory}/`)
-      ) {
+      if (!held && dest === firstPath) {
         held = true
-        entered.resolve(true)
+        entered.resolve()
         await release.promise
       }
-      return rename(src, dest)
+      if (dest === markerPath) markerRenamed = true
+      await rename(src, dest)
     },
   )
   try {
     store.changed('first', boundaryTail, false)
-    expect(await Promise.race([entered.promise, store.drain()])).toBe(true)
+    expect(
+      await Promise.race([
+        entered.promise.then(() => 'held'),
+        initialWrite.promise.then(() => 'finished'),
+      ]),
+    ).toBe('held')
     const first = { ...boundaryTail, acceptedAt: 1_004 }
     const second = { ...boundaryTail, acceptedAt: 1_003 }
     store.changed('first', replacementTail, true)
     store.changed('second', boundaryTail, false)
     store.changed('second', second, true)
     store.changed('first', first, true)
+    // The marker runs after both queued paths. Waiting for its lease to be
+    // released lets us check both files even if one save did not publish.
+    store.changed('marker', boundaryTail, false)
+    joined = markerWrite.promise
     release.resolve()
-    await store.drain()
+    await joined
 
-    expect(await store.load('first')).toEqual({ continued: true, tail: first })
-    expect(await store.load('second')).toEqual({
+    expect(JSON.parse(await readFile(firstPath, 'utf8'))).toEqual({
+      v: 1,
+      continued: true,
+      tail: first,
+    })
+    expect(JSON.parse(await readFile(secondPath, 'utf8'))).toEqual({
+      v: 1,
       continued: true,
       tail: second,
     })
   } finally {
     release.resolve()
-    await store.drain()
+    await joined
     move.mockRestore()
+    lock.mockRestore()
     await rm(root, { recursive: true, force: true })
   }
 })
