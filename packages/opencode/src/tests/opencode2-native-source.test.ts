@@ -5100,9 +5100,19 @@ async function retryHost(
       listener.changed.resolve()
     }
   }
+  async function rewriteResponse(
+    request: Request,
+    response: Response,
+    input = scope,
+  ) {
+    const draft = { ...hostScope(input), request, response }
+    await run('http.response', draft)
+    return draft.response
+  }
   return {
     installation,
     modelHeaders,
+    rewriteResponse,
     async observe(
       messages: SessionHooks['context']['messages'],
       input = scope,
@@ -5174,14 +5184,13 @@ async function retryHost(
       headers?: Record<string, string>,
       body = '{}',
     ) {
-      const draft = {
-        ...hostScope(input),
+      const response = await rewriteResponse(
         request,
-        response: new Response(body, { status, headers }),
-      }
-      await run('http.response', draft)
-      responseBodies.set(draft.response, await draft.response.text())
-      return draft.response
+        new Response(body, { status, headers }),
+        input,
+      )
+      responseBodies.set(response, await response.text())
+      return response
     },
     body(response: Response) {
       const body = responseBodies.get(response)
@@ -5432,15 +5441,27 @@ test.each(['custody store', 'standalone file'] as const)(
       'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
       'event: message_stop\ndata: {"type":"message_stop"}\n\n',
     ].join('')
-    const response = await host.response(
-      request,
-      200,
-      scope,
-      { 'content-type': 'text/event-stream' },
-      events,
-    )
+    const opened = Promise.withResolvers<
+      ReadableStreamDefaultController<Uint8Array>
+    >()
+    const upstream = new ReadableStream<Uint8Array>({ start: opened.resolve })
+    const controller = await opened.promise
+    let response: Response
+    try {
+      response = await host.rewriteResponse(
+        request,
+        new Response(upstream, {
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      )
+      controller.enqueue(new TextEncoder().encode(events))
+      controller.close()
+    } catch (error) {
+      controller.error(error)
+      throw error
+    }
+    expect(await response.text()).toContain(messageId)
     expect(response.status).toBe(200)
-    expect(response.bodyUsed).toBe(true)
     await host.installation.drain()
     const files = await readdir(dir)
     expect(files.some((name) => name.endsWith('.body.json'))).toBe(true)
