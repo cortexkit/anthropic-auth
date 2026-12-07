@@ -906,6 +906,11 @@ type StickyOAuthRoute = {
   scoped?: boolean
 }
 
+type StickyOAuthLogin = Pick<
+  NativeAccountView,
+  'accountIdentity' | 'credentialId' | 'binding'
+>
+
 type MainQuotaIdentityBinding = {
   quotaKey: string | undefined
   providerAccountUuid?: ProviderAccountUuid
@@ -7387,6 +7392,7 @@ const anthropicAuthPlugin = async (
             laneStartRequest = false,
             mainQuotaIdentity?: MainQuotaIdentityResolution,
             scopedAttempt?: NativeCustodyReceipt,
+            onResponseLogin?: (login: StickyOAuthLogin) => void,
           ) {
             assertNotCustodyTombstone(accessToken, 'anthropic')
             // The URL comes from the host's provider configuration, which a
@@ -9042,6 +9048,11 @@ const anthropicAuthPlugin = async (
                     )
                 })
               }
+              onResponseLogin?.({
+                accountIdentity: nativeAuthorization.accountIdentity,
+                credentialId: nativeAuthorization.scopedAttempt?.credentialId,
+                binding: nativeAuthorization.localSubject?.binding,
+              })
               return response
             }).finally(() => roundTurn?.pause())
           }
@@ -9380,6 +9391,38 @@ const anthropicAuthPlugin = async (
                   primary.accountId,
                 )
               if (primaryAvailable) {
+                if (
+                  mainQuotaIdentity &&
+                  mainQuotaIdentity !== primary.accountId
+                ) {
+                  // Main can be rebound while the previous login's quota is
+                  // still cached. Use only a reading for the new account.
+                  const storedQuota = latestStorage?.quota?.mainQuota
+                  mainQuota =
+                    storedQuota?.accountIdentity === primary.accountId
+                      ? storedQuota
+                      : undefined
+                  if (
+                    !stickyQuotaAdmissionIsFresh(
+                      mainQuota,
+                      latestStorage,
+                      runtimeNow(),
+                      input.requestedModelId,
+                    )
+                  ) {
+                    try {
+                      const quota = await nativeAccounts.fetchQuota(
+                        STICKY_ROUTING_MAIN_ACCOUNT_ID,
+                        undefined,
+                        undefined,
+                        undefined,
+                        'admission',
+                      )
+                      if (quota.accountIdentity === primary.accountId)
+                        mainQuota = quota
+                    } catch {}
+                  }
+                }
                 allRoutes.push({
                   id: STICKY_ROUTING_MAIN_ACCOUNT_ID,
                   access: '',
@@ -11288,7 +11331,16 @@ const anthropicAuthPlugin = async (
                   )
                   if (resolution && route) {
                     stickyRouteSelected = true
-                    const sendRoute = async (selected: StickyOAuthRoute) => {
+                    let servedLogin: StickyOAuthLogin | undefined
+                    const sendRoute = async (
+                      selected: StickyOAuthRoute,
+                      retry: boolean,
+                    ) => {
+                      let mainQuotaIdentity =
+                        selected.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
+                          ? requestMainQuotaIdentity
+                          : undefined
+                      let scopedAttempt: NativeCustodyReceipt | undefined
                       if (selected.scoped) {
                         const credential = await authorizeOAuth(
                           selected.id,
@@ -11299,34 +11351,52 @@ const anthropicAuthPlugin = async (
                           undefined,
                           sessionId,
                         )
-                        const scopedAttempt = credential.scopedAttempt
+                        scopedAttempt = credential.scopedAttempt
                         if (!scopedAttempt)
                           throw new NativeCredentialChangedError(
                             'Native vault sticky credential is unavailable',
                           )
-                        return sendWithAccessToken(
-                          input,
-                          init,
-                          hostRequestId,
-                          scopedAttempt.accessToken,
-                          refusalFallbackMode,
-                          trace,
-                          `sticky:${selected.id}`,
-                          stickyRoutes.storage,
-                          selected.id,
-                          selected.account?.authLineageId,
-                          laneStartRequest,
-                          selected.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
-                            ? requestMainQuotaIdentity
-                            : undefined,
-                          scopedAttempt,
-                        )
+                        if (
+                          retry &&
+                          selected.id === STICKY_ROUTING_MAIN_ACCOUNT_ID &&
+                          selected.identity.kind === 'known' &&
+                          selected.identity.accountId !==
+                            mainQuotaIdentity?.providerAccountUuid
+                        ) {
+                          // Check the credential against the retry selection
+                          // so another rebind cannot send on a different account.
+                          if (
+                            scopedAttempt.accountIdentity !==
+                            selected.identity.accountId
+                          )
+                            throw new NativeCredentialChangedError(
+                              'Main account identity changed after retry routing',
+                            )
+                          const resolved =
+                            await resolveMainQuotaAccountIdentity(
+                              scopedAttempt.accessToken,
+                              routingModelId,
+                              scopedAttempt.accountIdentity,
+                              scopedAttempt.recordVersion,
+                            )
+                          if (resolved.stale)
+                            throw new NativeCredentialChangedError(
+                              'Main account identity changed after retry routing',
+                            )
+                          mainQuotaIdentity = {
+                            ...resolved,
+                            routingLineage: headerRoutingLineage(
+                              undefined,
+                              scopedAttempt,
+                            ),
+                          }
+                        }
                       }
                       return sendWithAccessToken(
                         input,
                         init,
                         hostRequestId,
-                        selected.access ?? '',
+                        scopedAttempt?.accessToken ?? selected.access ?? '',
                         refusalFallbackMode,
                         trace,
                         `sticky:${selected.id}`,
@@ -11334,19 +11404,21 @@ const anthropicAuthPlugin = async (
                         selected.id,
                         selected.account?.authLineageId,
                         laneStartRequest,
-                        selected.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
-                          ? requestMainQuotaIdentity
-                          : undefined,
+                        mainQuotaIdentity,
+                        scopedAttempt,
+                        (login) => {
+                          servedLogin = login
+                        },
                       )
                     }
                     const sendSelectedRoute = async (
                       selected: StickyOAuthRoute,
-                      excluded: string[] = [],
+                      excluded?: ReadonlySet<string>,
                     ) => {
                       try {
                         return {
                           route: selected,
-                          response: await sendRoute(selected),
+                          response: await sendRoute(selected, !!excluded),
                         }
                       } catch (error) {
                         init?.signal?.throwIfAborted()
@@ -11361,7 +11433,7 @@ const anthropicAuthPlugin = async (
                         )
                         advisedAccountId = undefined
                         resolution = await resolveRoute(
-                          new Set([...excluded, selected.id]),
+                          new Set([...(excluded ?? []), selected.id]),
                         )
                         const replacement = stickyRoutes.allRoutes.find(
                           (candidate) => candidate.id === resolution?.accountId,
@@ -11370,7 +11442,7 @@ const anthropicAuthPlugin = async (
                         stickyQuotaRetries.clear(sessionId)
                         return {
                           route: replacement,
-                          response: await sendRoute(replacement),
+                          response: await sendRoute(replacement, !!excluded),
                         }
                       }
                     }
@@ -11595,6 +11667,24 @@ const anthropicAuthPlugin = async (
                       refusal.keep(inspected.response)
                       init?.signal?.throwIfAborted()
                       const failedRouteId = route.id
+                      const failed = servedLogin
+                      // The vault can rebind a route while the failed response
+                      // is in flight. Compare the login that actually served.
+                      const isFailedLogin = (
+                        routeId: string,
+                        account: NativeAccountView | undefined,
+                      ) =>
+                        failed?.accountIdentity && account?.accountIdentity
+                          ? routingChoiceMatches(
+                              {
+                                account_id: failed.accountIdentity,
+                                credential_id: failed.credentialId ?? 'local',
+                              },
+                              account,
+                            ) &&
+                            nativeLocalQuotaLineage(failed.binding) ===
+                              nativeLocalQuotaLineage(account.binding)
+                          : routeId === failedRouteId
                       stickyRoutes = await buildStickyOAuthRoutes({
                         sessionId,
                         storage: stickyRoutes.storage,
@@ -11609,6 +11699,7 @@ const anthropicAuthPlugin = async (
                       // A skipped shared-routing retry is not permission to spend.
                       let allowPaidFallback = !startedWithSharedRouting
                       advisedAccountId = undefined
+                      let retrySnapshot: NativeAccountSnapshot | undefined
                       if (hasSharedRouting()) {
                         const {
                           advice: retryAdvice,
@@ -11616,20 +11707,19 @@ const anthropicAuthPlugin = async (
                           snapshot,
                           probed,
                         } = await askSharedRouting(sessionId, 0)
+                        retrySnapshot = snapshot
                         allowPaidFallback = probed && !retryAdvice
                         if (retryAdvice) {
                           if (account && credentialCanServe(account)) {
-                            if (
-                              retryAdvice.hold &&
-                              account.id === failedRouteId
-                            ) {
+                            const failed = isFailedLogin(account.id, account)
+                            if (retryAdvice.hold && failed) {
                               return routingHoldResponse(
                                 retryAdvice.hold.retry_after_ms,
                               )
                             }
                             if (
                               !retryAdvice.hold &&
-                              account.id !== failedRouteId &&
+                              !failed &&
                               !retryQuotaBlocked(account, snapshot)
                             )
                               advisedAccountId = account.id
@@ -11641,22 +11731,33 @@ const anthropicAuthPlugin = async (
                             )
                         }
                       }
+                      const retryAccounts = (
+                        retrySnapshot ??
+                        (await nativeAccounts.read(routingModelId))
+                      ).accounts
+                      const excludedRouteIds = new Set(
+                        stickyRoutes.allRoutes.flatMap(({ id }) =>
+                          isFailedLogin(
+                            id,
+                            retryAccounts.find((account) => account.id === id),
+                          )
+                            ? [id]
+                            : [],
+                        ),
+                      )
                       const alternatives = stickyRoutes.candidates.filter(
-                        (candidate) => candidate.accountId !== failedRouteId,
+                        (candidate) =>
+                          !excludedRouteIds.has(candidate.accountId),
                       )
                       if (advisedAccountId || alternatives.length > 0) {
-                        resolution = await resolveRoute(
-                          new Set([failedRouteId]),
-                        )
+                        resolution = await resolveRoute(excludedRouteIds)
                         if (advisedAccountId && !resolution) {
                           routingRelay.override(
                             sessionId,
                             'advised account is not selectable',
                           )
                           advisedAccountId = undefined
-                          resolution = await resolveRoute(
-                            new Set([failedRouteId]),
-                          )
+                          resolution = await resolveRoute(excludedRouteIds)
                         }
                         const migratedRoute = stickyRoutes.allRoutes.find(
                           (candidate) => candidate.id === resolution?.accountId,
@@ -11665,7 +11766,7 @@ const anthropicAuthPlugin = async (
                           stickyQuotaRetries.clear(sessionId)
                           const migrated = await sendSelectedRoute(
                             migratedRoute,
-                            [failedRouteId],
+                            excludedRouteIds,
                           )
                           if (migrated) {
                             return completeRoute(
