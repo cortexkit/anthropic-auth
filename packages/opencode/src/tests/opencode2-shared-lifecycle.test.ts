@@ -236,21 +236,19 @@ for (const mode of ['claustrum', 'local'] as const) {
       ttlMs: 60_000,
     })
     if (!lease) throw new Error('Missing runtime lock')
+    const deadline = Symbol('metadata deadline')
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const poll = runtime.fetchQuota('main', transport).catch((error) => error)
       trackDetached(poll)
-      expect(
-        await Promise.race([
-          poll,
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error('Quota poll waited for its runtime lock')),
-              3_000,
-            )
-          }),
-        ]),
-      ).toMatchObject({ status: 429 })
+      const result = await Promise.race([
+        poll,
+        new Promise<typeof deadline>((resolve) => {
+          timer = setTimeout(() => resolve(deadline), 3_000)
+        }),
+      ])
+      expect(result).not.toBe(deadline)
+      expect(result).toMatchObject({ status: 429 })
       expect(
         (await runtime.read()).accounts.find((row) => row.id === 'main')
           ?.lastQuotaRefreshError,
