@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { createAnthropic } from '@ai-sdk/anthropic'
+import * as core from '@cortexkit/anthropic-auth-core'
 import {
   __setLogTestSink,
   ANTHROPIC_OAUTH_ORIGIN_REFUSAL,
@@ -51,7 +52,6 @@ import {
 import { mutateVaultRoster } from '@cortexkit/common-auth/claustrum'
 import { createOpencodeClient, type Provider } from '@opencode-ai/sdk'
 import { $ } from 'bun'
-import * as nativeCustody from '../../../core/src/native-custody.ts'
 import {
   fromNativeQuotaMap,
   nativeQuotaCodec,
@@ -3317,15 +3317,17 @@ test('OpenCode 1 prepares then reports a kept 401 without replaying or discardin
   const fixture = await migrateServingFixture('claustrum')
   const clock = vaultOutageClock(Date.now())
   const connect = async () => fixture.scopedClient
-  const createCustody = nativeCustody.createNativeCustody
-  const custody = spyOn(
-    nativeCustody,
-    'createNativeCustody',
+  const acquireRuntime = core.acquireNativeAccountRuntime
+  let hasClock = false
+  const acquire = spyOn(
+    core,
+    'acquireNativeAccountRuntime',
   ).mockImplementation((options) => {
-    if (options.connect !== connect) return createCustody(options)
-    return createCustody({ ...options, ...clock })
+    if (options.vault?.connect !== connect) return acquireRuntime(options)
+    hasClock = true
+    return acquireRuntime({ ...options, vault: { ...options.vault, ...clock } })
   })
-  lifetimes.deferCleanup(() => custody.mockRestore())
+  lifetimes.deferCleanup(() => acquire.mockRestore())
   const plugin = await createPlugin({ claustrumScopedConnect: connect })
   const vault = getPluginTestHandles(plugin).nativeAccounts.vault
   const prepare = spyOn(vault, 'prepareRetry')
@@ -3371,9 +3373,6 @@ test('OpenCode 1 prepares then reports a kept 401 without replaying or discardin
   const first = await sendNative(plugin)
   await first.text()
   expect(first.status).toBe(200)
-  const hasClock = custody.mock.calls.some(
-    ([options]) => options.connect === connect,
-  )
   expect(hasClock).toBe(true)
   down = true
   const rejected = await sendNative(plugin)

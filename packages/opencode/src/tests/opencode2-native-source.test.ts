@@ -5410,7 +5410,7 @@ test.each(['custody store', 'standalone file'] as const)(
       }))
     await setStoreSwitch(false)
     const host = await retryHost(source(f.runtime, f.paths))
-    const request = await host.send()
+    const request = await host.send(scope, undefined, { stream: true })
     expect(isDumpEnabled()).toBe(false)
     expect(await readdir(dir)).toEqual([])
     if ('settingsService' in f) {
@@ -5432,20 +5432,39 @@ test.each(['custody store', 'standalone file'] as const)(
       'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
       'event: message_stop\ndata: {"type":"message_stop"}\n\n',
     ].join('')
-    const response = await host.response(
-      request,
-      200,
-      scope,
-      { 'content-type': 'text/event-stream' },
-      events,
+    const writes: { path: string; done: Promise<void> }[] = []
+    const dumpResponse = core.dumpResponseArtifact
+    const writer = spyOn(core, 'dumpResponseArtifact').mockImplementation(
+      (handle, input) => {
+        const done = dumpResponse(handle, input)
+        if (handle) writes.push({ path: handle.responsePath, done })
+        return done
+      },
     )
-    expect(response.status).toBe(200)
-    await host.installation.drain()
+    try {
+      const response = await host.response(
+        request,
+        200,
+        scope,
+        { 'content-type': 'text/event-stream' },
+        events,
+      )
+      expect(response.status).toBe(200)
+      await host.installation.drain()
+    } finally {
+      try {
+        await Promise.all(writes.map(({ done }) => done))
+      } finally {
+        writer.mockRestore()
+      }
+    }
     const files = await readdir(dir)
     expect(files.some((name) => name.endsWith('.body.json'))).toBe(true)
-    const artifact = files.find((name) => name.endsWith('.response.json'))
+    const artifact = writes.at(-1)?.path
     if (!artifact) throw new Error('Missing response dump')
-    const contents = await readFile(join(dir, artifact), 'utf8')
+    expect(dirname(artifact)).toBe(dir)
+    expect(artifact.endsWith('.response.json')).toBe(true)
+    const contents = await readFile(artifact, 'utf8')
     const metadata: unknown = JSON.parse(contents)
     expect(metadata).toMatchObject({
       status: 200,

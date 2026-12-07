@@ -208,17 +208,15 @@ test('quota metadata: a newer metadata write survives a retry', async () => {
   try {
     await held.staged
     // Bypass the in-process metadata queue to model a separate process writing the same file.
-    await beforeMetadataRelease(
-      runtimeWriter.updateNativeRuntimeMetadata(
-        f.paths.runtime,
-        f.paths.storageId,
-        (current) => {
-          const row = current.accounts[subject.binding.rowId]!
-          row.lastUsed = now + 1
-          row.quotaErrorGeneration = 4
-          return current
-        },
-      ),
+    await runtimeWriter.updateNativeRuntimeMetadata(
+      f.paths.runtime,
+      f.paths.storageId,
+      (current) => {
+        const row = current.accounts[subject.binding.rowId]!
+        row.lastUsed = now + 1
+        row.quotaErrorGeneration = 4
+        return current
+      },
     )
   } finally {
     held.release()
@@ -1925,7 +1923,11 @@ test('two authorizations that see the stale epoch publish only one repair', asyn
     ).toBe('rename')
     second = authorizeForEpochRepair(f.runtime)
     expect(
-      await Promise.race([bothRepairs.wait.then(() => 'repair'), first, second]),
+      await Promise.race([
+        bothRepairs.wait.then(() => 'repair'),
+        first,
+        second,
+      ]),
     ).toBe('repair')
     expect(await Promise.all([first, second])).toEqual([
       epochPolicyRefusal,
