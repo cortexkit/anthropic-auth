@@ -8,6 +8,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   stat,
   symlink,
@@ -15,7 +16,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { fingerprintOf } from '@cortexkit/common-auth/store'
 
@@ -120,6 +121,91 @@ async function fixture() {
   deferCleanup(() => rm(root, { recursive: true, force: true }))
   return join(root, 'private', 'native-state.json')
 }
+
+test('runtime metadata re-merges when the newer runtime has the same byte length', async () => {
+  const path = await fixture()
+  await updateNativeRuntime(path, storageId, () => state())
+  const before = await readFile(path)
+  const target = await fsPromises.realpath(path)
+  const realOpen = fsPromises.open
+  let concurrentBytes: Buffer | undefined
+  const openSpy = spyOn(fsPromises, 'open').mockImplementation(
+    async (openedPath, flags, mode) => {
+      if (
+        concurrentBytes === undefined &&
+        typeof openedPath === 'string' &&
+        openedPath.startsWith(`${target}.native-runtime-metadata.`)
+      ) {
+        // The metadata writer has already serialized its staged bytes.
+        await updateNativeRuntime(path, storageId, (current) => {
+          current.accounts['local-row']!.lastUsed = 112
+          return current
+        })
+        concurrentBytes = await readFile(path)
+      }
+      return realOpen(openedPath, flags, mode)
+    },
+  )
+  deferCleanup(() => openSpy.mockRestore())
+  await updateNativeRuntimeMetadata(path, storageId, (current) => {
+    current.accounts['local-row']!.quotaErrorClearedAt = 445
+    return current
+  })
+  expect(concurrentBytes?.length).toBe(before.length)
+  expect(concurrentBytes).not.toEqual(before)
+  expect(await readNativeRuntime(path, storageId)).toMatchObject({
+    status: 'ready',
+    state: {
+      accounts: { 'local-row': { lastUsed: 112, quotaErrorClearedAt: 445 } },
+    },
+  })
+})
+
+test('runtime metadata rechecks the commit fence after a Windows sharing failure', async () => {
+  const path = await fixture()
+  await updateNativeRuntime(path, storageId, () => state())
+  const before = await readFile(path)
+  let attempts = 0
+  let checks = 0
+  let now = 0
+  await expect(
+    updateNativeRuntimeMetadata(
+      path,
+      storageId,
+      (current) => {
+        current.accounts['local-row']!.quotaErrorClearedAt = 445
+        return current
+      },
+      {
+        beforePublish: async () => {
+          if (++checks > 1) throw new Error('Synthetic publication refusal')
+        },
+        publication: {
+          platform: 'win32',
+          now: () => now,
+          sleep: async (delay) => {
+            now += delay
+          },
+          rename: async (from, to) => {
+            if (++attempts === 1)
+              throw Object.assign(new Error('Synthetic sharing failure'), {
+                code: 'EBUSY',
+              })
+            await rename(from, to)
+          },
+        },
+      },
+    ),
+  ).rejects.toMatchObject({ code: 'publication-refused' })
+  expect(checks).toBe(2)
+  expect(attempts).toBe(1)
+  expect(await readFile(path)).toEqual(before)
+  expect(
+    (await readdir(dirname(path))).filter((name) =>
+      name.startsWith(`${basename(path)}.native-runtime-metadata.`),
+    ),
+  ).toEqual([])
+})
 
 test('runtime metadata lock contention reports runtime-busy', async () => {
   const path = await fixture()
@@ -1773,6 +1859,98 @@ test('locked, metadata and per-file sweeps keep separate schedules', async () =>
   now += MIN_STAGE_AGE_MS + 1_000
   await updateNativeRuntime(first, storageId, (current) => current)
   await expect(lstat(lockedFirstAgain)).rejects.toHaveProperty('code', 'ENOENT')
+})
+
+function writeUnchangedRuntimeMetadata(path: string) {
+  return updateNativeRuntimeMetadata(path, storageId, (current) => current)
+}
+
+async function writeOldMetadataStage(path: string, now: number) {
+  const old = new Date(now - 11 * 60_000)
+  await writeFile(path, 'staged state', { mode: 0o600 })
+  await utimes(path, old, old)
+}
+
+test('runtime metadata sweeps only exact staging names', async () => {
+  const path = await fixture()
+  await updateNativeRuntime(path, storageId, () => state())
+  const orphan = `${path}.native-runtime-metadata.1.0.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
+  const unrelated = `${path}.native-runtime-metadata.notes.partial`
+  const now = Date.now()
+  await writeOldMetadataStage(orphan, now)
+  await writeOldMetadataStage(unrelated, now)
+
+  await writeUnchangedRuntimeMetadata(path)
+
+  const names = await readdir(dirname(path))
+  expect(names).not.toContain(basename(orphan))
+  expect(names).toContain(basename(unrelated))
+})
+
+test('runtime metadata does not sweep the same state file twice within ten minutes', async () => {
+  let now = Date.now()
+  __setStageSweepClockForTest(() => now)
+  deferCleanup(__resetStageSweepsForTest)
+  const path = await fixture()
+  await updateNativeRuntime(path, storageId, () => state())
+  await writeUnchangedRuntimeMetadata(path)
+  const orphan = `${path}.native-runtime-metadata.1.0.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
+  await writeOldMetadataStage(orphan, now)
+
+  now += 10 * 60_000 - 1
+  await writeUnchangedRuntimeMetadata(path)
+  expect(await readdir(dirname(path))).toContain(basename(orphan))
+
+  now += 1
+  await writeUnchangedRuntimeMetadata(path)
+  expect(await readdir(dirname(path))).not.toContain(basename(orphan))
+})
+
+test('runtime metadata sweeps each state file on its own schedule', async () => {
+  const first = await fixture()
+  const dir = dirname(first)
+  const second = join(dir, 'other-state.json')
+  await updateNativeRuntime(first, storageId, () => state())
+  await updateNativeRuntime(second, storageId, () => state())
+  const firstOrphan = `${first}.native-runtime-metadata.1.0.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
+  const secondOrphan = `${second}.native-runtime-metadata.1.0.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.partial`
+  const now = Date.now()
+  await writeOldMetadataStage(firstOrphan, now)
+  await writeOldMetadataStage(secondOrphan, now)
+
+  await writeUnchangedRuntimeMetadata(first)
+  const between = await readdir(dir)
+  expect(between).not.toContain(basename(firstOrphan))
+  expect(between).toContain(basename(secondOrphan))
+
+  await writeUnchangedRuntimeMetadata(second)
+  expect(await readdir(dir)).not.toContain(basename(secondOrphan))
+})
+
+test('runtime metadata does not read the directory again while its sweep is throttled', async () => {
+  let now = Date.now()
+  __setStageSweepClockForTest(() => now)
+  deferCleanup(__resetStageSweepsForTest)
+  const path = await fixture()
+  await updateNativeRuntime(path, storageId, () => state())
+  const dir = await fsPromises.realpath(dirname(path))
+  const reads = spyOn(fsPromises, 'readdir')
+  deferCleanup(() => reads.mockRestore())
+  const directoryReads = () =>
+    reads.mock.calls.filter(([path]) => path === dir).length
+
+  await writeUnchangedRuntimeMetadata(path)
+  expect(directoryReads()).toBe(1)
+  await writeUnchangedRuntimeMetadata(path)
+  expect(directoryReads()).toBe(1)
+
+  now += 10 * 60_000 - 1
+  await writeUnchangedRuntimeMetadata(path)
+  expect(directoryReads()).toBe(1)
+
+  now += 1
+  await writeUnchangedRuntimeMetadata(path)
+  expect(directoryReads()).toBe(2)
 })
 
 test('runtime custody versions and quota/profile observation clocks cannot regress', async () => {

@@ -29,7 +29,7 @@ import {
 } from '../../../core/src/tests/vault-watch-fixture.ts'
 import { startNativeAnthropicLifecycle } from '../v2/lifecycle.ts'
 
-const { test, deferCleanup, gate, trackDetached } = createTestLifetimeSuite()
+const { test, deferCleanup, gate } = createTestLifetimeSuite()
 
 /**
  * Pool paths kept entirely under `root`. Without an explicit state path,
@@ -285,21 +285,12 @@ for (const mode of ['claustrum', 'local'] as const) {
       ttlMs: 60_000,
     })
     if (!lease) throw new Error('Missing runtime lock')
-    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      const poll = runtime.fetchQuota('main', transport).catch((error) => error)
-      trackDetached(poll)
-      expect(
-        await Promise.race([
-          poll,
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error('Quota poll waited for its runtime lock')),
-              3_000,
-            )
-          }),
-        ]),
-      ).toMatchObject({ status: 429 })
+      await expect(runtime.fetchQuota('main', transport)).rejects.toMatchObject(
+        {
+          status: 429,
+        },
+      )
       expect(
         (await runtime.read()).accounts.find((row) => row.id === 'main')
           ?.lastQuotaRefreshError,
@@ -307,7 +298,6 @@ for (const mode of ['claustrum', 'local'] as const) {
         status: 429,
         nextRetryAt: initial + 60_000,
       })
-      now = initial + 59_999
       await tick()
       expect(quotaRequests).toBe(1)
 
@@ -326,16 +316,21 @@ for (const mode of ['claustrum', 'local'] as const) {
         expect(foregroundCalls).toEqual([QUOTA_URL])
         expect(refusal).toMatchObject({ status: 403 })
       }
-
-      now = initial + 60_000
-      await tick()
-      expect(quotaRequests).toBe(2)
-      await tick()
-      expect(quotaRequests).toBe(3)
+      await lease.assertOwned()
     } finally {
-      clearTimeout(timer)
       await lease.release()
+      await runtime.drainQuotaPublications()
     }
+
+    now = initial + 59_999
+    await tick()
+    expect(quotaRequests).toBe(1)
+
+    now = initial + 60_000
+    await tick()
+    expect(quotaRequests).toBe(2)
+    await tick()
+    expect(quotaRequests).toBe(3)
   })
 }
 

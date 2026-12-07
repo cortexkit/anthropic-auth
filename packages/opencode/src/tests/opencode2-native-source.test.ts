@@ -10134,6 +10134,7 @@ describe('OC2 source over actual native services', () => {
   // paid route's poll shows main has half of its window left.
   async function savedZeroBeforeTerminalHold(
     savedSource: 'headers' | 'poll' = 'headers',
+    weeklyFloorAfterPoll = false,
   ) {
     const fixture = await local()
     const now = Math.floor(Date.now() / 1000) * 1000
@@ -10197,6 +10198,7 @@ describe('OC2 source over actual native services', () => {
     // A second login, work, has just been refused with its five-hour window
     // spent until two hours from now. The user waits for resets, and a paid
     // API key is configured.
+    const weeklyReset = now + 30 * 60_000
     const work: core.OAuthQuotaSnapshot = {
       accountIdentity: fallbackIdentity,
       source: 'poll',
@@ -10220,6 +10222,13 @@ describe('OC2 source over actual native services', () => {
           policyStorage: {
             ...view.policyStorage,
             routing: { ...view.policyStorage.routing, waitForReset: true },
+            ...(weeklyFloorAfterPoll && {
+              quota: {
+                ...view.policyStorage.quota,
+                enabled: true,
+                minimumRemaining: { five_hour: 0, seven_day: 20 },
+              },
+            }),
           },
           accounts: [
             ...view.accounts,
@@ -10251,14 +10260,19 @@ describe('OC2 source over actual native services', () => {
           polls++
           return Response.json({
             five_hour: { utilization: 50 },
-            seven_day: { utilization: 50 },
+            seven_day: weeklyFloorAfterPoll
+              ? {
+                  utilization: 95,
+                  resets_at: new Date(weeklyReset).toISOString(),
+                }
+              : { utilization: 50 },
           })
         },
         { preconnect: fetch.preconnect },
       ),
     })
     cleanups.push(() => afterRestart.close())
-    return { afterRestart, checkedAt, polls: () => polls }
+    return { afterRestart, checkedAt, polls: () => polls, weeklyReset }
   }
 
   test.each(['headers', 'poll'] as const)(
@@ -10303,6 +10317,30 @@ describe('OC2 source over actual native services', () => {
       }),
     ).toBeUndefined()
     expect(polls() - before).toBe(1)
+  })
+
+  test('OpenCode 2 stop text keeps a terminal hold when a different quota floor still blocks main after disproof', async () => {
+    const { afterRestart, checkedAt, polls, weeklyReset } =
+      await savedZeroBeforeTerminalHold('headers', true)
+    setSystemTime(new Date(checkedAt))
+    const auth = await afterRestart.authorizeAccount(scope, 'main')
+    if (auth?.route !== 'oauth')
+      throw new Error('Native OAuth was not admitted')
+    const message = await afterRestart.quotaStopMessage?.({
+      ...context(auth.provenance),
+      accountId: 'work',
+      status: 429,
+      hostAttempt: 1,
+    })
+    const reset = new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'UTC',
+      hour12: false,
+    }).format(weeklyReset)
+    expect(message ?? '').toContain(`The earliest reset is ${reset} UTC`)
+    expect(message ?? '').toContain('Waiting until the reset before retrying.')
+    expect(polls()).toBe(1)
   })
 
   test('local serving uses positive native proof and never the poisoned legacy credentials', async () => {

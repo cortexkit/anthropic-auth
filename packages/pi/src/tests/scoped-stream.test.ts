@@ -2266,6 +2266,10 @@ async function stickyContinueFixture({
   supersedeQuotaPoll = false,
   relay = false,
   relayStatus,
+  relayReplies,
+  relayReply,
+  modelReply,
+  requestOrigin = 'direct',
   largeBody = false,
   expiredWeeklyPoll = false,
   exhaustedScopedOnly = false,
@@ -2291,11 +2295,15 @@ async function stickyContinueFixture({
   // Relay posts instead return this Anthropic status (with a req_ request id),
   // and the relay then falls back direct.
   relayStatus?: number
+  relayReplies?: readonly (number | 'success')[]
+  relayReply?: (post: number) => Response | undefined
+  modelReply?: (send: number) => Response | undefined
+  requestOrigin?: 'agent-loop' | 'direct'
   // The user message is large enough for the OAuth body to go gzipped.
   largeBody?: boolean
   // After the first send, the usage poll reports a used-up weekly window
   // whose reset has already passed.
-  expiredWeeklyPoll?: boolean
+  expiredWeeklyPoll?: boolean | (() => boolean)
   exhaustedScopedOnly?: boolean
 } = {}) {
   const f = await fixture(mode, relay, local)
@@ -2356,6 +2364,12 @@ async function stickyContinueFixture({
     retry.mockRestore()
   })
   const sends: string[] = []
+  const relaySends: (string | undefined)[] = []
+  const relayCredentials: {
+    outcome: number | 'success'
+    bearer: string
+    version: number
+  }[] = []
   const modelBearers: string[] = []
   const quotaBearers: { initial: string[]; rebound: string[] } = {
     initial: [],
@@ -2398,14 +2412,36 @@ async function stickyContinueFixture({
       const url = new URL(String(input))
       if (url.host === 'relay.invalid') {
         relayPosts++
-        if (relayStatus)
+        const reply = relayReply?.(relayPosts)
+        if (reply) return reply
+        const relayOutcome = relayReplies?.[relayPosts - 1] ?? relayStatus
+        if (relayReplies && relayOutcome !== undefined) {
+          const payload: { upstream: { headers: Record<string, string> } } =
+            JSON.parse(String(init?.body))
+          const bearer = new Headers(payload.upstream.headers).get(
+            'authorization',
+          )
+          const version = Number(
+            /vault-test-access-(\d+)$/.exec(bearer ?? '')?.[1],
+          )
+          relaySends.push(f.gets[version - 1]?.credentialId)
+          if (!bearer || !Number.isInteger(version))
+            throw new Error('Missing synthetic relay credential')
+          relayCredentials.push({ outcome: relayOutcome, bearer, version })
+        }
+        if (relayOutcome === 'success') {
+          const response = success()
+          response.headers.set('request-id', `req_fixture${relayPosts}`)
+          return response
+        }
+        if (relayOutcome)
           return Response.json(
             {
               type: 'error',
               error: { type: 'api_error', message: 'Fixture relay upstream' },
             },
             {
-              status: relayStatus,
+              status: relayOutcome,
               headers: { 'request-id': `req_fixture${relayPosts}` },
             },
           )
@@ -2455,13 +2491,16 @@ async function stickyContinueFixture({
                   : 0,
             resets_at: new Date(reset).toISOString(),
           },
-          seven_day:
-            expiredWeeklyPoll && sends.length
-              ? {
-                  utilization: 100,
-                  resets_at: new Date(now - 60_000).toISOString(),
-                }
-              : { utilization: 0 },
+          seven_day: (
+            typeof expiredWeeklyPoll === 'function'
+              ? expiredWeeklyPoll()
+              : expiredWeeklyPoll && sends.length > 0
+          )
+            ? {
+                utilization: 100,
+                resets_at: new Date(now - 60_000).toISOString(),
+              }
+            : { utilization: 0 },
         })
       }
       if (!url.pathname.startsWith('/v1/messages'))
@@ -2475,6 +2514,8 @@ async function stickyContinueFixture({
       sends.push(payer)
       if (reboundScenario) modelBearers.push(authorization)
       encodings.push(headers.get('content-encoding'))
+      const reply = modelReply?.(sends.length)
+      if (reply) return reply
       const status = replies[sends.length - 1]
       if (reboundScenario && status === 403) {
         const message = mainRebound ? reboundMainRefusal : initialMainRefusal
@@ -2543,6 +2584,7 @@ async function stickyContinueFixture({
     turnId: number | null | 'userless' = 0,
     beforeResume?: () => Promise<void>,
     abort = new AbortController(),
+    session = sessionId,
   ) => {
     const content = largeBody ? `Review: ${'x'.repeat(9000)}` : 'Hello'
     return streamCortexKitAnthropic(
@@ -2561,7 +2603,7 @@ async function stickyContinueFixture({
                   : { role: 'user', content, timestamp: turnId },
               ],
       },
-      { sessionId, signal: abort.signal },
+      { sessionId: session, signal: abort.signal },
       undefined,
       {
         now: () => now,
@@ -2582,15 +2624,25 @@ async function stickyContinueFixture({
         }) as unknown as typeof setTimeout,
         clearTimeout: (() => {}) as typeof clearTimeout,
       },
+      requestOrigin,
     ).result()
   }
   return {
     routing,
     native: f.native,
     rebindMain,
+    addWorkAndRequireMainSignIn: async () => {
+      f.rows[0] = { ...f.rows[0]!, state: 'needs_reauth' }
+      f.rows.push(row(routingWork.credential_id, routingWork.account_id))
+      await runtime.vault.refresh()
+    },
     main,
+    path: f.path,
     run,
+    sessionId,
     sends,
+    relaySends,
+    relayCredentials,
     modelBearers,
     quotaBearers,
     issuedBearers: f.issuedBearers,
@@ -3034,6 +3086,33 @@ test('Pi rotates a 401 credential under an accepted routing hold despite a confi
   expect(result.stopReason).toBe('stop')
 })
 
+test('Pi rotates a relayed 401 credential under an accepted routing hold', async () => {
+  const f = await stickyContinueFixture({
+    alternative: false,
+    shortReset: false,
+    pollBlocked: true,
+    relay: true,
+    relayReplies: [503, 401, 'success'],
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(f.main, { ...f.main, hold: { retry_after_ms: 1250 } })
+  const result = await f.run(true)
+  expect(result.stopReason).toBe('stop')
+  expect(f.waits).toEqual([1250])
+  expect(f.sends).toEqual([f.main.credential_id])
+  expect(f.relaySends).toEqual(Array(3).fill(f.main.credential_id))
+  expect(f.relayCredentials.map(({ outcome }) => outcome)).toEqual([
+    503,
+    401,
+    'success',
+  ])
+  const [, rejected, retried] = f.relayCredentials
+  if (!rejected || !retried) throw new Error('Missing relay credential retry')
+  expect(retried.bearer).not.toBe(rejected.bearer)
+  expect(retried.version).toBeGreaterThan(rejected.version)
+  expect(f.retry.mock.calls.map((call) => call[5])).toEqual([true])
+})
+
 test('Pi records a removal-class failure of the reserved send after an initial routing hold', async () => {
   const f = await stickyContinueFixture({ replies: [403] })
   if (!f.routing) throw new Error('Missing fixture routing')
@@ -3350,6 +3429,27 @@ test('Pi sticky-balanced routing removal offers failed logins again on a new tur
   expect(f.sends.at(-1)).toBe(routingWork.credential_id)
 })
 
+test('Pi sticky-balanced routing removal does not cross sessions with the same turn timestamp', async () => {
+  const f = await stickyContinueFixture({ replies: [403, 429] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  const first = await f.run(false, 7)
+  expect(first.errorMessage).toContain('HTTP 429')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+
+  const other = await f.run(
+    false,
+    7,
+    undefined,
+    undefined,
+    `${f.sessionId}-other`,
+  )
+  expect(other.stopReason).toBe('stop')
+  expect(f.routing.asks().at(-1)?.candidates?.accounts).toEqual([
+    routingMain,
+    routingWork,
+  ])
+})
+
 test("Pi sticky-balanced routing removal keeps a newer turn's removals when an older turn runs late", async () => {
   const f = await stickyContinueFixture({ replies: [0, 403, 429] })
   if (!f.routing) throw new Error('Missing fixture routing')
@@ -3574,6 +3674,60 @@ test('Pi records no billing row for a send vetoed by a login another request rem
   expect(rows.filter((row) => row.status === undefined)).toEqual([])
 })
 
+test('Pi never posts a relay send vetoed by another request during billing preparation', async () => {
+  const f = await stickyContinueFixture({
+    relay: true,
+    relayReplies: [403, 429, 'success'],
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  const prepared = lifetimes.gate()
+  const release = lifetimes.gate()
+  const strip = core.withoutFallbackCredit
+  let held = false
+  const stripSpy = spyOn(core, 'withoutFallbackCredit').mockImplementation(
+    async (body) => {
+      if (!held) {
+        held = true
+        prepared.open()
+        await release.wait
+      }
+      return strip(body)
+    },
+  )
+  deferCleanup(() => stripSpy.mockRestore())
+  f.routing.script.push(routingMain, routingMain, routingWork)
+  const abort = new AbortController()
+  const vetoed = f.run(false, 0, undefined, abort)
+  lifetimes.trackDetached(vetoed)
+  try {
+    expect(
+      await Promise.race([
+        prepared.wait.then(() => 'prepared'),
+        vetoed.then(() => 'settled'),
+      ]),
+    ).toBe('prepared')
+    const other = await f.run()
+    expect(other.errorMessage).toContain('HTTP 429')
+    expect(f.relaySends).toEqual([
+      routingMain.credential_id,
+      routingWork.credential_id,
+    ])
+    release.open()
+    expect((await vetoed).errorMessage).toContain(
+      'The selected OAuth login was removed for this turn.',
+    )
+    expect(
+      f.relaySends.filter((login) => login === routingMain.credential_id),
+    ).toHaveLength(1)
+    expect(f.sends).toEqual([])
+  } finally {
+    abort.abort()
+    prepared.open()
+    release.open()
+    await vetoed
+  }
+})
+
 test('Pi continue names the polled five-hour window, not an expired weekly poll reading', async () => {
   // The 429 names no window, so the usage poll supplies both readings.
   const f = await stickyContinueFixture({
@@ -3632,6 +3786,123 @@ test('Pi sticky-balanced routing removal does not remove a replacement whose 401
     routingWork,
   ])
   expect(f.sends.at(-1)).toBe(routingWork.credential_id)
+})
+
+test('Pi sticky-balanced routing does not remove a replacement after a relay-only 403', async () => {
+  const f = await stickyContinueFixture({
+    relay: true,
+    replies: [403],
+    relayReply: (post) =>
+      post === 2
+        ? Response.json(
+            {
+              type: 'error',
+              error: { type: 'api_error', message: 'Relay refused the post' },
+            },
+            { status: 403 },
+          )
+        : undefined,
+  })
+  expect((await f.run()).errorMessage).toContain('HTTP 403')
+  expect(f.relayPosts()).toBe(2)
+  expect(f.sends).toEqual([routingMain.credential_id])
+
+  expect((await f.run()).stopReason).toBe('stop')
+  expect(f.routing?.asks().at(-1)?.candidates?.accounts).toEqual([routingWork])
+  expect(f.sends).toEqual([
+    routingMain.credential_id,
+    routingWork.credential_id,
+  ])
+})
+
+test('Pi sticky-balanced routing does not remove a login after an unproved relay source resend', async () => {
+  let relayedSourceFailed = false
+  const frames = (events: Array<{ type: string; [key: string]: unknown }>) =>
+    new Response(
+      events
+        .map(
+          (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+        )
+        .join(''),
+      { headers: { 'content-type': 'text/event-stream' } },
+    )
+  const f = await stickyContinueFixture({
+    alternative: false,
+    relay: true,
+    requestOrigin: 'agent-loop',
+    expiredWeeklyPoll: () => relayedSourceFailed,
+    modelReply: (send) =>
+      send === 1
+        ? frames([
+            {
+              type: 'message_start',
+              message: {
+                id: 'msg_fixture_refused',
+                model: model.id,
+                usage: { input_tokens: 20 },
+              },
+            },
+            {
+              type: 'message_delta',
+              delta: {
+                stop_reason: 'refusal',
+                stop_details: {
+                  type: 'refusal',
+                  category: 'cyber',
+                  fallback_credit_token: 'fixture-credit',
+                },
+              },
+            },
+            { type: 'message_stop' },
+          ])
+        : undefined,
+    relayReply: (post) => {
+      if (post === 2)
+        return Response.json(
+          {
+            type: 'error',
+            error: {
+              type: 'invalid_request_error',
+              message: 'Relay rejected target',
+            },
+          },
+          { status: 400 },
+        )
+      if (post === 3) {
+        relayedSourceFailed = true
+        return frames([
+          {
+            type: 'error',
+            error: { type: 'rate_limit_error', message: 'Relay source limit' },
+          },
+        ])
+      }
+      return undefined
+    },
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingMain, routingMain, 'no-answer')
+  deferCleanup(() => {
+    endPiPrimaryTurn(f.path, f.sessionId, true)
+    forgetPiMessageThread(f.sessionId)
+  })
+  beginPiPrimaryTurn(f.path, f.sessionId)
+  await f.run()
+  expect(f.sends[0]).toBe(routingMain.credential_id)
+  endPiPrimaryTurn(f.path, f.sessionId)
+
+  beginPiPrimaryTurn(f.path, f.sessionId)
+  expect((await f.run()).stopReason).toBe('error')
+  expect(f.relayPosts()).toBe(3)
+  expect(relayedSourceFailed).toBe(true)
+  expect(
+    f.authorize.mock.calls.some((call) => call[2] === 'claude-opus-4-8'),
+  ).toBe(true)
+  expect(f.routing.asks().map((ask) => ask.candidates?.accounts)).toEqual([
+    [routingMain],
+    [routingMain],
+    [routingMain],
+  ])
 })
 
 test('Pi sticky-balanced routing removal offers and sends a login below the local quota floor', async () => {
@@ -3716,6 +3987,120 @@ for (const mode of ['sticky-balanced', 'main-first'] as const) {
     ])
   })
 }
+
+async function removeOnlyVaultLogin() {
+  const f = await stickyContinueFixture({
+    alternative: false,
+    mode: 'main-first',
+    replies: [403],
+  })
+  expect((await f.run()).errorMessage).toContain('HTTP 403')
+  expect(f.routing?.asks()).toHaveLength(1)
+  return f
+}
+
+async function publishVaultRemovalFloor(
+  native: PiNativeRuntime,
+  routeId: string,
+  accountIdentity: string,
+) {
+  const runtime = await native.service()
+  await runtime.quotaObservations.drain()
+  const receipt = await runtime.authorizeVault(routeId)
+  const checkedAt = Date.now()
+  expect(
+    await runtime.vault.publish(receipt, {
+      quota: {
+        accountIdentity,
+        checkedAt,
+        source: 'poll',
+        five_hour: { remainingPercent: 10, usedPercent: 90, checkedAt },
+        seven_day: { remainingPercent: 100, usedPercent: 0, checkedAt },
+      },
+    }),
+  ).toBe(true)
+}
+
+const vaultRemovalSignIn =
+  'No vault account can serve this request. Open /claude to see which account needs signing in again.'
+
+test('Pi vault quota refusal in main-first ignores the quota floor of a login removed this turn', async () => {
+  const f = await removeOnlyVaultLogin()
+  await publishVaultRemovalFloor(f.native, 'main', routingMain.account_id)
+
+  expect((await f.run()).errorMessage).toBe(vaultRemovalSignIn)
+  expect(f.routing?.asks()).toHaveLength(1)
+  expect(f.sends).toEqual([routingMain.credential_id])
+})
+
+function prepareVaultRefusalView(
+  native: PiNativeRuntime,
+  beforeRead: (view: PiNativeRuntime['view']) => Promise<void>,
+) {
+  const view = native.view.bind(native)
+  let refusalView: Awaited<ReturnType<typeof view>> | undefined
+  const spy = spyOn(native, 'view').mockImplementation(
+    async (signal, modelId) => {
+      if (!signal || modelId !== model.id || refusalView)
+        return view(signal, modelId)
+      await beforeRead(view)
+      refusalView = await view(signal, modelId)
+      return refusalView
+    },
+  )
+  deferCleanup(() => spy.mockRestore())
+  return () => refusalView
+}
+
+test('Pi vault quota refusal keeps sign-in precedence for a removed login', async () => {
+  const f = await removeOnlyVaultLogin()
+  const finalView = prepareVaultRefusalView(f.native, async (view) => {
+    await f.addWorkAndRequireMainSignIn()
+    const work = (await view()).accounts.find(
+      (account) => account.credentialId === routingWork.credential_id,
+    )
+    if (work)
+      await publishVaultRemovalFloor(f.native, work.id, routingWork.account_id)
+  })
+
+  expect((await f.run()).errorMessage).toBe(vaultRemovalSignIn)
+  expect(finalView()?.accounts).toContainEqual(
+    expect.objectContaining({
+      accountIdentity: routingMain.account_id,
+      credentialId: routingMain.credential_id,
+      enabled: true,
+      state: 'needs_reauth',
+    }),
+  )
+  expect(
+    finalView()?.accounts.find(
+      (account) => account.credentialId === routingWork.credential_id,
+    )?.quota?.five_hour?.remainingPercent,
+  ).toBe(10)
+  expect(f.routing?.asks()).toHaveLength(1)
+  expect(f.sends).toEqual([routingMain.credential_id])
+})
+
+test('Pi vault quota refusal evaluates the new login when a removed route is rebound', async () => {
+  const f = await removeOnlyVaultLogin()
+  const replacement = fixtureAccountIdentity('refusal-rebound-main')
+  const finalView = prepareVaultRefusalView(f.native, async () => {
+    await f.rebindMain(replacement)
+    await publishVaultRemovalFloor(f.native, 'main', replacement)
+  })
+
+  expect((await f.run()).errorMessage).toContain(
+    'No vault account currently satisfies quota policy: quota floor.',
+  )
+  expect(
+    finalView()?.accounts.find((account) => account.id === 'main'),
+  ).toMatchObject({
+    accountIdentity: replacement,
+    quota: { five_hour: { remainingPercent: 10 } },
+  })
+  expect(f.routing?.asks()).toHaveLength(1)
+  expect(f.sends).toEqual([routingMain.credential_id])
+})
 
 test('Pi refuses a send when its OAuth login is removed during authorization', async () => {
   const f = await stickyContinueFixture({
