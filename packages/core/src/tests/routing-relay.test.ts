@@ -942,6 +942,26 @@ test('continue after a limit offers the failed login and names its exhausted win
   expect(asks[0]?.requestId).not.toBe(asks[1]?.requestId)
 })
 
+test('continue after a limit includes an explicit zero retry-after', async () => {
+  const { clock } = fakeClock()
+  const routing = installFakeRouting(clock)
+  const result = await Promise.race([
+    createRoutingRelay(undefined, clock)
+      .continueAfterLimit(
+        'session',
+        'model',
+        [failedLogin, otherLogin],
+        { ...sevenDayExhausted, retryAfterS: 0 },
+        { capacityWait: { maxInRequestMs: 0 } },
+      )
+      .catch((error: unknown) => ({ error })),
+    Bun.sleep(500).then(() => 'deadline'),
+  ])
+  expect(result).toEqual(otherWire)
+  expect(routing.asks()).toHaveLength(1)
+  expect(routing.asks()[0]?.exhausted).toMatchObject({ retry_after_s: 0 })
+})
+
 test('continue after a limit clears the earlier admission and report silence on entry', async () => {
   const { clock } = fakeClock()
   const routing = installFakeRouting(clock)
@@ -1235,6 +1255,58 @@ test('proved limit windows include a polled five-hour limit that sends no exhaus
   )
   await flushReports()
   expect(exhaustedReports(routing.reports())).toEqual([])
+})
+
+test.each(['headers', 'poll'] as const)(
+  'proved limit windows use a stored scoped pool only with poll proof (%s)',
+  (source) => {
+    const now = 1_800_000_000_000
+    const reset = now + 3_600_000
+    const headers = new Headers({
+      'anthropic-ratelimit-unified-status': 'rejected',
+    })
+    const proof = provedLimitWindows(
+      headers,
+      {
+        source: 'poll',
+        fieldSources: { scoped: source },
+        scoped: [
+          {
+            id: 'claude-weekly-scoped-mythos',
+            title: 'Weekly Mythos limit',
+            modelName: 'Mythos',
+            usedPercent: 100,
+            remainingPercent: 0,
+            resetsAt: new Date(reset).toISOString(),
+            checkedAt: now,
+          },
+        ],
+      },
+      'claude-mythos-5',
+      now,
+    )
+    expect(proof).toStrictEqual({
+      windows:
+        source === 'poll'
+          ? [{ window: 'scoped', pool: 'mythos', resetsAtMs: reset }]
+          : [],
+    })
+  },
+)
+
+test('proved limit windows convert an HTTP-date retry-after to whole seconds', () => {
+  const reset = resetSecs * 1000
+  const headers = new Headers({
+    'anthropic-ratelimit-unified-5h-status': 'rejected',
+    'anthropic-ratelimit-unified-5h-reset': String(resetSecs),
+    'retry-after': new Date(reset).toUTCString(),
+  })
+  expect(
+    provedLimitWindows(headers, undefined, 'claude-sonnet-4-5', reset - 10_550),
+  ).toStrictEqual({
+    windows: [{ window: 'five_hour', resetsAtMs: reset }],
+    retryAfterS: 10,
+  })
 })
 
 test('Core exports the continue window helpers', () => {

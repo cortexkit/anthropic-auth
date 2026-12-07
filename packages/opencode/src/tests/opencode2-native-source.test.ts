@@ -1382,6 +1382,56 @@ describe('OC2 shared routing relay', () => {
     )
   })
 
+  test('row A held login that needs sign-in is not retained at cap re-entry', async () => {
+    const bounded = async <T>(pending: Promise<T>) => {
+      const result = await Promise.race([
+        pending.then(
+          (value) => ({ status: 'done' as const, value }),
+          (error: unknown) => ({ status: 'error' as const, error }),
+        ),
+        Bun.sleep(1_500).then(() => ({ status: 'deadline' as const })),
+      ])
+      expect(result).toMatchObject({ status: 'done' })
+      if (result.status !== 'done') throw new Error('Expected a result')
+      return result.value
+    }
+    const f = await bounded(provedRetry({ maxSameAccountWait: 'max' }))
+    f.warm(3_600_000)
+    f.script(defaultLogin)
+    const reset = f.now + MAX_HOST_RETRY_MS + 10_000
+    await bounded(
+      f.host.response(f.first, 429, f.input, fiveHourRefusal(reset)),
+    )
+    expect(await bounded(f.retry())).toEqual({
+      retry: true,
+      delay: MAX_HOST_RETRY_MS,
+    })
+    expectContinue(f, { limit_window: 'five_hour', resets_at_ms: reset })
+
+    f.advance(MAX_HOST_RETRY_MS)
+    const retry = await bounded(f.send())
+    expect(retry.headers.get('authorization')).toBe(
+      f.first.headers.get('authorization'),
+    )
+    await bounded(f.host.response(retry, 429, f.input, fiveHourRefusal(reset)))
+    f.fixture.setState(defaultLogin.credential_id, 'needs_reauth')
+    await bounded(f.fixture.runtime.vault.refresh())
+    const { accounts } = await bounded(f.fixture.runtime.read())
+    expect(accounts.find((account) => account.id === 'main')).toMatchObject({
+      accountIdentity: defaultLogin.account_id,
+      credentialId: defaultLogin.credential_id,
+      state: 'needs_reauth',
+    })
+
+    expect(await bounded(f.retry(2))).toEqual({ retry: true, delay: 0 })
+    expect(f.asks).toHaveLength(3)
+    expect(f.asks[2]?.mode).not.toBe('continue')
+    expectOffers(f.asks[2], [workLogin])
+    expect((await bounded(f.send())).headers.get('authorization')).toContain(
+      workLogin.credential_id,
+    )
+  })
+
   // A concurrent title request is the usual overlap inside one OpenCode
   // session: it has its own kind and agent, so common-auth and the installer
   // keep its retries apart from the primary request's.
