@@ -3747,6 +3747,75 @@ describe('cache chain after a failed full send', () => {
     }
   })
 
+  test('evicting a pending retry drops its reason even when the reason map has room', () => {
+    const tracker = new MessageThreadTracker(1)
+    const edited = editedHistory(anchor(tracker))
+    tracker.prepare(edited).fail('stream_error')
+    const retry = tracker.prepare(edited)
+    expect(messageThreadCacheChain(retry)).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+
+    tracker.prepare({ ...input(), session: 'other-session' })
+    expect(messageThreadCacheChain(tracker.prepare(edited))).toEqual({
+      continued: false,
+      reason: 'first',
+    })
+  })
+
+  test('a failed full send after anchor expiry reports expiry on retry', () => {
+    let now = 1_000_000
+    const tracker = new MessageThreadTracker(2, () => now)
+    const request = advance(anchor(tracker))
+    now += 6 * 60_000
+    const failed = tracker.prepare(request)
+    expect(failed.createReason).toBe('expired')
+    failed.fail('stream_error')
+
+    const retry = tracker.prepare(request)
+    expect(retry.createReason).toBe('no_anchor')
+    expect(messageThreadCacheChain(retry)).toEqual({
+      continued: false,
+      reason: 'expired',
+    })
+  })
+
+  test('a second retry still reports the reason if the first retry fails', () => {
+    const tracker = new MessageThreadTracker()
+    const edited = editedHistory(anchor(tracker))
+    tracker.prepare(edited).fail('stream_error')
+    const firstRetry = tracker.prepare(edited)
+    expect(messageThreadCacheChain(firstRetry)).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+    firstRetry.fail('stream_error')
+
+    expect(messageThreadCacheChain(tracker.prepare(edited))).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+  })
+
+  test('a stateless send does not report a prior threaded failure reason', () => {
+    const tracker = new MessageThreadTracker()
+    const edited = editedHistory(anchor(tracker))
+    const failed = tracker.prepare(edited)
+    expect(messageThreadCacheChain(failed)).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+    failed.fail('stream_error')
+
+    const stateless = tracker.prepare({ ...edited, stateless: true })
+    expect(stateless.createReason).toBe('stateless')
+    expect(messageThreadCacheChain(stateless)).toEqual({
+      continued: false,
+      reason: 'not_chained',
+    })
+  })
+
   test.each<MessageThreadDisposition>(['session_deleted', 'session_closed'])(
     'forgetting a session as %s drops its remembered reason',
     (disposition) => {

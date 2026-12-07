@@ -326,11 +326,15 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
   type Connection = Awaited<
     ReturnType<Plugin.Context['integration']['connection']['active']>
   >
+  type CredentialEvent = {
+    type: 'credential.updated' | 'credential.switched'
+    data: { integrationID?: string }
+  }
   const initial = Promise.withResolvers<Connection>()
   let active = initial.promise
   const registrations = new Map<string, 'oauth'>()
   let transform: Parameters<Plugin.Context['model']['transform']>[0] | undefined
-  let publish: ((event: unknown) => void) | undefined
+  let publish: ((event: CredentialEvent) => void) | undefined
   let reloads = 0
   let onReload: (() => void) | undefined
   const expectReload = () => {
@@ -378,12 +382,14 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
         types,
       }: {
         signal: AbortSignal
-        types?: string[]
+        types?: readonly string[]
       }) =>
         types?.includes('credential.switched')
           ? new ReadableStream({
               start(controller) {
-                publish = (event) => controller.enqueue(event)
+                publish = (event) => {
+                  if (types.includes(event.type)) controller.enqueue(event)
+                }
                 signal.addEventListener('abort', () => controller.close(), {
                   once: true,
                 })
@@ -439,7 +445,7 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
   const price = () => prices().known
   const connection = (id: string, method: 'oauth' | 'key' | undefined) =>
     ({ type: 'credential', id, label: id, method }) as Connection
-  const select = async (next: Connection, event?: unknown) => {
+  const select = async (next: Connection, event?: CredentialEvent) => {
     active = Promise.resolve(next)
     const checkReload = expectReload()
     publish!(
@@ -555,8 +561,9 @@ test('OpenCode 2 pricing watcher ignores events of other types', async () => {
   publish({ type: 'message.updated', data: {} })
   await Bun.sleep(10)
   expect(reads).toBe(baseline)
+  publish({ type: 'credential.updated', data: { integrationID: 'openai' } })
   publish({ type: 'credential.updated', data: {} })
-  for (let attempt = 0; attempt < 100 && reads !== baseline + 1; attempt++)
+  for (let attempt = 0; attempt < 100 && reads === baseline; attempt++)
     await Bun.sleep(5)
   expect(reads).toBe(baseline + 1)
   await Bun.sleep(10)
