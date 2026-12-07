@@ -18,6 +18,23 @@ function writeRows(from: number, to: number) {
   for (let i = from; i < to; i++) write(i)
 }
 
+async function beforeDeadline<T>(work: Promise<T>, label: string): Promise<T> {
+  const expired = Symbol('deadline')
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const result = await Promise.race([
+      work,
+      new Promise<typeof expired>((resolve) => {
+        timer = realSetTimeout(() => resolve(expired), 750)
+      }),
+    ])
+    assert.ok(result !== expired, `${label} did not finish before the deadline`)
+    return result
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 function assertRows(data: string, from: number, to: number) {
   assert.deepEqual(
     Array.from(data.matchAll(/ row-(\d+)/g), (match) => Number(match[1])),
@@ -158,6 +175,46 @@ const scenarios = {
     assert.equal(await done, true)
     clearTimeout(keepAlive)
     assertRows(await fs.readFile(logPath, 'utf8'), 0, 102)
+  },
+
+  async retryBackoff() {
+    const {
+      attempts: [first, second, third],
+    } = controlAppends()
+    writeRows(0, 50)
+    await beforeDeadline(first.started.promise, 'first append')
+
+    type RetryTimer = { delay: number | undefined; fire: () => void }
+    const firstRetry = Promise.withResolvers<RetryTimer>()
+    const secondRetry = Promise.withResolvers<RetryTimer>()
+    const retryTimers = [firstRetry, secondRetry]
+    Object.defineProperty(globalThis, 'setTimeout', {
+      value: (fire: () => void, delay?: number) => {
+        retryTimers.shift()?.resolve({ delay, fire })
+        const handle = realSetTimeout(() => {}, 0)
+        clearTimeout(handle)
+        return handle
+      },
+    })
+    try {
+      first.release.reject(new Error('first append failed'))
+      const initial = await beforeDeadline(firstRetry.promise, 'first retry')
+      assert.equal(initial.delay, 500)
+      initial.fire()
+      await beforeDeadline(second.started.promise, 'second append')
+
+      second.release.reject(new Error('second append failed'))
+      const doubled = await beforeDeadline(secondRetry.promise, 'second retry')
+      assert.equal(doubled.delay, 1000)
+      doubled.fire()
+    } finally {
+      Object.defineProperty(globalThis, 'setTimeout', { value: realSetTimeout })
+    }
+
+    await beforeDeadline(third.started.promise, 'third append')
+    const drained = drainLogger()
+    third.release.resolve()
+    assert.equal(await beforeDeadline(drained, 'retry drain'), true)
   },
 
   async deferredTimer() {
@@ -304,6 +361,22 @@ const scenarios = {
     assert.equal(await done, true)
   },
 
+  async concurrentDrains() {
+    const {
+      attempts: [first],
+    } = controlAppends()
+    write(0)
+    const firstDrain = drainLogger()
+    await beforeDeadline(first.started.promise, 'shared append')
+    const secondDrain = drainLogger()
+    first.release.resolve()
+    const results = await beforeDeadline(
+      Promise.all([firstDrain, secondDrain]),
+      'both drains',
+    )
+    assert.deepEqual(results, [true, true])
+  },
+
   async rotation() {
     const maxFileSize = 5 * 1024 * 1024
     await fs.writeFile(logPath, '')
@@ -353,6 +426,73 @@ const scenarios = {
     assert.ok(!data.includes('\0'), 'new records must start in a clean file')
     assertRows(data, 2, 3)
     assert.equal(await fs.readFile(`${logPath}.1`, 'utf8'), damagedLog)
+  },
+
+  async asyncRotationStat() {
+    await beforeDeadline(fs.writeFile(logPath, damagedLog), 'seed log')
+    let statCalls = 0
+    fs.stat = new Proxy(fs.stat, {
+      apply(stat, receiver: unknown, args: unknown[]) {
+        if (args[0] === logPath) statCalls++
+        return Reflect.apply(stat, receiver, args)
+      },
+    })
+
+    write(2)
+    assert.equal(await beforeDeadline(drainLogger(), 'rotation drain'), true)
+    assert.ok(existsSync(`${logPath}.1`), 'rotation must set aside the old log')
+    assert.equal(statCalls, 1, 'rotation must stat the log asynchronously')
+  },
+
+  async singleNulTail() {
+    const seed = `${seededRows}\0`
+    await beforeDeadline(fs.writeFile(logPath, seed), 'seed log')
+    write(2)
+    assert.equal(await beforeDeadline(drainLogger(), 'NUL-tail drain'), true)
+    const data = await beforeDeadline(fs.readFile(logPath, 'utf8'), 'fresh log')
+    assert.ok(!data.includes('\0'), 'the fresh file must not contain the NUL')
+    assertRows(data, 2, 3)
+    const archived = await beforeDeadline(
+      fs.readFile(`${logPath}.1`, 'utf8'),
+      'archived log',
+    )
+    assert.equal(archived, seed)
+  },
+
+  async closeTailBeforeRotation() {
+    await beforeDeadline(fs.writeFile(logPath, damagedLog), 'seed log')
+    const closing = Promise.withResolvers<void>()
+    const releaseClose = Promise.withResolvers<void>()
+    const open = fs.open
+    const unlink = fs.unlink
+    let closed = false
+    let closedWhenRotationStarted: boolean | undefined
+    fs.open = async (...args) => {
+      const file = await open(...args)
+      const close = file.close.bind(file)
+      file.close = async () => {
+        closing.resolve()
+        await beforeDeadline(releaseClose.promise, 'release tail close')
+        await beforeDeadline(close(), 'close tail handle')
+        closed = true
+      }
+      return file
+    }
+    fs.unlink = async (...args) => {
+      closedWhenRotationStarted = closed
+      await unlink(...args)
+    }
+
+    write(2)
+    const drain = drainLogger()
+    try {
+      await beforeDeadline(closing.promise, 'start closing tail handle')
+      await Bun.sleep(0)
+    } finally {
+      releaseClose.resolve()
+    }
+    assert.equal(await beforeDeadline(drain, 'rotation drain'), true)
+    assert.equal(closedWhenRotationStarted, true)
   },
 
   async cleanTail() {
