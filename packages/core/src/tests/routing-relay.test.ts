@@ -22,8 +22,15 @@ import { StickySessionRouter } from '../sticky-routing.ts'
 
 const key = Symbol.for('cortexkit.routing')
 const globals = globalThis as Record<symbol, unknown>
-afterEach(() => {
-  delete globals[key]
+let drainStalledRefresh: (() => Promise<void>) | undefined
+afterEach(async () => {
+  const drain = drainStalledRefresh
+  drainStalledRefresh = undefined
+  try {
+    await drain?.()
+  } finally {
+    delete globals[key]
+  }
 })
 
 test('an unreadable routing pin omits the warm hint without repairing or publishing state', async () => {
@@ -384,31 +391,36 @@ test.each(['abort', 'deadline', 'unbounded abort'] as const)(
       () => 'settled',
       () => 'settled',
     )
-    try {
-      expect(
-        await Promise.race([entered.promise.then(() => 'refreshing'), early]),
-      ).toBe('refreshing')
-      if (stop === 'deadline') {
-        expect(await Promise.race([deadlineArmed.promise, early])).toBe(239_000)
-        releaseDeadline.resolve()
-        await Promise.all(deadlineSleeps)
-      } else controller.abort()
-      releaseOffer.reject(lateOffer)
-      await expect(result).rejects.toThrow()
-      await expect(result).rejects.toMatchObject(
-        stop === 'deadline'
-          ? { status: 403, reason: 'selection_wait_ended' }
-          : { name: 'AbortError' },
-      )
-      expect(asks).toBe(1)
-      expect(cleared).toBe(true)
-    } finally {
+    let tearingDown = false
+    drainStalledRefresh = async () => {
+      tearingDown = true
       controller.abort()
       releaseOffer.resolve(offer)
       releaseDeadline.resolve()
       await Promise.allSettled([result, releaseOffer.promise])
       await Promise.all(deadlineSleeps)
     }
+
+    expect(
+      await Promise.race([entered.promise.then(() => 'refreshing'), early]),
+    ).toBe('refreshing')
+    if (stop === 'deadline') {
+      expect(await Promise.race([deadlineArmed.promise, early])).toBe(239_000)
+      releaseDeadline.resolve()
+      await Promise.all(deadlineSleeps)
+      releaseOffer.reject(lateOffer)
+    } else controller.abort()
+
+    await early
+    if (tearingDown) return
+    await expect(result).rejects.toThrow()
+    await expect(result).rejects.toMatchObject(
+      stop === 'deadline'
+        ? { status: 403, reason: 'selection_wait_ended' }
+        : { name: 'AbortError' },
+    )
+    expect(asks).toBe(1)
+    expect(cleared).toBe(true)
   },
 )
 
