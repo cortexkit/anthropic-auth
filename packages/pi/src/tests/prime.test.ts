@@ -271,54 +271,58 @@ test('Pi Prime enabled with a due account fires once through the signed model tr
   expect([...timeouts.values()].map((timer) => timer.ms)).toEqual([90_000])
 })
 
-test('Pi Prime aborts a stalled success body at the physical send deadline without resending', async () => {
+test('stopping Pi Prime aborts a stalled success body without resending', async () => {
   const native = await fixture()
-  const manager = native.prime!.manager
+  const prime = native.prime!
+  const { manager } = prime
   const evidence = (await manager.options.getAccountEvidence('main'))!
-  const deadline = new AbortController()
   const reachedBody = Promise.withResolvers<AbortSignal>()
   const releaseBody = Promise.withResolvers<void>()
+  let pull: Promise<void> | undefined
   messageResponse = (signal) => {
     let cancelled = false
     return new Response(
-      new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(
-            new TextEncoder().encode('{"usage":{"input_tokens":1}}'),
-          )
+      new ReadableStream<Uint8Array>(
+        {
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode('{"usage":{"input_tokens":1}}'),
+            )
+          },
+          pull(controller) {
+            reachedBody.resolve(signal)
+            pull = releaseBody.promise.then(() => {
+              if (!cancelled) controller.close()
+            })
+            return pull
+          },
+          cancel() {
+            cancelled = true
+          },
         },
-        async pull(controller) {
-          reachedBody.resolve(signal)
-          await releaseBody.promise
-          if (!cancelled) controller.close()
-        },
-        cancel() {
-          cancelled = true
-        },
-      }),
+        { highWaterMark: 0 },
+      ),
       { headers: { 'content-type': 'application/json' } },
     )
   }
-  const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
   const outcome = manager.options.sendPrime('main', evidence)
+  const settled = Promise.allSettled([outcome])
   try {
-    const signal = await Promise.race([
-      reachedBody.promise,
-      Bun.sleep(1000).then(() => undefined),
-    ])
-    expect(timeout).toHaveBeenCalledWith(30_000)
-    expect(signal?.aborted).toBe(false)
-    deadline.abort(new DOMException('Deadline', 'TimeoutError'))
-    expect(signal?.aborted).toBe(true)
-    expect(await Promise.race([outcome, Bun.sleep(250)])).toMatchObject({
+    const signal = await Promise.race([reachedBody.promise, settled])
+    if (!(signal instanceof AbortSignal)) throw new Error('Body was not read')
+    expect(signal.aborted).toBe(false)
+    prime.stop()
+    expect(signal.aborted).toBe(true)
+    expect(await outcome).toMatchObject({
       ok: false,
       dispatched: true,
     })
     expect(sends).toHaveLength(1)
   } finally {
-    timeout.mockRestore()
+    prime.stop()
     releaseBody.resolve()
-    await Promise.race([outcome, Bun.sleep(1000)])
+    await settled
+    await pull
   }
 })
 

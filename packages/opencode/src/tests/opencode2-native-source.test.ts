@@ -1383,51 +1383,38 @@ describe('OC2 shared routing relay', () => {
   })
 
   test('row A held login that needs sign-in is not retained at cap re-entry', async () => {
-    const bounded = async <T>(pending: Promise<T>) => {
-      const result = await Promise.race([
-        pending.then(
-          (value) => ({ status: 'done' as const, value }),
-          (error: unknown) => ({ status: 'error' as const, error }),
-        ),
-        Bun.sleep(1_500).then(() => ({ status: 'deadline' as const })),
-      ])
-      expect(result).toMatchObject({ status: 'done' })
-      if (result.status !== 'done') throw new Error('Expected a result')
-      return result.value
-    }
-    const f = await bounded(provedRetry({ maxSameAccountWait: 'max' }))
+    const f = await provedRetry({ maxSameAccountWait: 'max' })
     f.warm(3_600_000)
     f.script(defaultLogin)
-    const reset = f.now + MAX_HOST_RETRY_MS + 10_000
-    await bounded(
-      f.host.response(f.first, 429, f.input, fiveHourRefusal(reset)),
-    )
-    expect(await bounded(f.retry())).toEqual({
+    const retryCap = 15 * 60_000
+    const reset = f.now + retryCap + 10_000
+    await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+    expect(await f.retry()).toEqual({
       retry: true,
-      delay: MAX_HOST_RETRY_MS,
+      delay: retryCap,
     })
     expectContinue(f, { limit_window: 'five_hour', resets_at_ms: reset })
 
-    f.advance(MAX_HOST_RETRY_MS)
-    const retry = await bounded(f.send())
+    f.advance(retryCap)
+    const retry = await f.send()
     expect(retry.headers.get('authorization')).toBe(
       f.first.headers.get('authorization'),
     )
-    await bounded(f.host.response(retry, 429, f.input, fiveHourRefusal(reset)))
+    await f.host.response(retry, 429, f.input, fiveHourRefusal(reset))
     f.fixture.setState(defaultLogin.credential_id, 'needs_reauth')
-    await bounded(f.fixture.runtime.vault.refresh())
-    const { accounts } = await bounded(f.fixture.runtime.read())
+    await f.fixture.runtime.vault.refresh()
+    const { accounts } = await f.fixture.runtime.read()
     expect(accounts.find((account) => account.id === 'main')).toMatchObject({
       accountIdentity: defaultLogin.account_id,
       credentialId: defaultLogin.credential_id,
       state: 'needs_reauth',
     })
 
-    expect(await bounded(f.retry(2))).toEqual({ retry: true, delay: 0 })
+    expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
     expect(f.asks).toHaveLength(3)
     expect(f.asks[2]?.mode).not.toBe('continue')
     expectOffers(f.asks[2], [workLogin])
-    expect((await bounded(f.send())).headers.get('authorization')).toContain(
+    expect((await f.send()).headers.get('authorization')).toContain(
       workLogin.credential_id,
     )
   })
@@ -4900,34 +4887,38 @@ test('installer signal guards a deferred pin during parent cancellation', async 
   const parent = new AbortController()
   const child = new AbortController()
   const entered = Promise.withResolvers<void>()
-  const ready = entered.promise.then(() => true)
   const release = Promise.withResolvers<void>()
   const finished = Promise.withResolvers<void>()
-  const ended = Promise.withResolvers<unknown>()
+  const ended = Promise.withResolvers<PromiseSettledResult<void>>()
+  let started = false
   const published: string[] = []
   const reason = new Error('parent request ended')
-  const result = core
-    .runWithRequestSignal(parent.signal, () => {
-      const work = core.runWithChildRequestSignal(child.signal, async () => {
+  const result = core.runWithRequestSignal(parent.signal, () => {
+    const work = core.runWithChildRequestSignal(child.signal, async () => {
+      started = true
+      entered.resolve()
+      try {
         core.commitRequestChange(() => published.push('main'))
-        entered.resolve()
         await release.promise
+      } finally {
         finished.resolve()
-      })
-      void work.then(ended.resolve, ended.resolve)
-      return work
+      }
     })
-    .catch((error: unknown) => error)
+    void Promise.allSettled([work]).then(([outcome]) => ended.resolve(outcome))
+    return work
+  })
+  const settled = Promise.allSettled([result])
   try {
-    expect(await Promise.race([ready, Bun.sleep(500)])).toBe(true)
+    expect(await Promise.race([entered.promise, settled])).toBeUndefined()
     parent.abort(reason)
-    expect(await Promise.race([result, Bun.sleep(500)])).toBe(reason)
-    expect(await Promise.race([ended.promise, Bun.sleep(500)])).toBe(reason)
+    await expect(result).rejects.toThrow('parent request ended')
+    await expect(result).rejects.toBe(reason)
+    expect(await ended.promise).toEqual({ status: 'rejected', reason })
     expect(child.signal.aborted).toBe(false)
   } finally {
     release.resolve()
-    await Promise.race([finished.promise, Bun.sleep(500)])
-    await Bun.sleep(0)
+    await settled
+    if (started) await finished.promise
   }
   expect(published).toEqual([])
 })
@@ -5028,17 +5019,19 @@ test('installer signal interrupts the production source model resolver before re
   const reason = new Error('account selection hook closed')
   const result = Promise.resolve(
     native.chooseAccount({ ...scope, signal: abort.signal }),
-  ).catch((error: unknown) => error)
+  )
+  const settled = Promise.allSettled([result])
   try {
-    const signal = await Promise.race([entered.promise, Bun.sleep(500)])
-    expect(signal).toBeInstanceOf(AbortSignal)
+    const signal = await Promise.race([entered.promise, settled])
+    if (!(signal instanceof AbortSignal))
+      throw new Error('Missing model signal')
     abort.abort(reason)
-    expect(await Promise.race([result, Bun.sleep(500)])).toBe(reason)
-    expect(signal instanceof AbortSignal && signal.aborted).toBe(true)
+    await expect(result).rejects.toThrow('account selection hook closed')
+    await expect(result).rejects.toBe(reason)
+    expect(signal.aborted).toBe(true)
   } finally {
     release.resolve(scope.modelID)
-    await Promise.race([result, Bun.sleep(500)])
-    await Bun.sleep(0)
+    await Promise.all([settled, release.promise])
     const reads = read.mock.calls.length
     read.mockRestore()
     expect(reads).toBe(0)
@@ -5053,7 +5046,6 @@ test.each(['hook abort', 'session deletion'] as const)(
     const serving = await native.authorizeAccount(scope, 'main')
     if (!serving) throw new Error('Missing authorization for 401')
     const entered = Promise.withResolvers<void>()
-    const ready = entered.promise.then(() => true)
     const release = Promise.withResolvers<void>()
     const report = spyOn(runtime.vault, 'reportFailure').mockImplementation(
       () => {
@@ -5071,23 +5063,24 @@ test.each(['hook abort', 'session deletion'] as const)(
         body: async () => '{}',
         signal: abort.signal,
       }),
-    ).catch((error: unknown) => error)
+    )
+    const settled = Promise.allSettled([result])
     try {
-      expect(await Promise.race([ready, Bun.sleep(500)])).toBe(true)
+      expect(await Promise.race([entered.promise, settled])).toBeUndefined()
       const reason = new Error('response hook closed')
       if (stop === 'hook abort') abort.abort(reason)
       else native.forgetSession?.(scope.sessionID)
-      const error = await Promise.race([result, Bun.sleep(500)])
-      if (stop === 'hook abort') expect(error).toBe(reason)
-      else {
-        expect(error).toBeInstanceOf(DOMException)
-        expect(error).toMatchObject({ name: 'AbortError' })
+      if (stop === 'hook abort') {
+        await expect(result).rejects.toThrow('response hook closed')
+        await expect(result).rejects.toBe(reason)
+      } else {
+        await expect(result).rejects.toThrow()
+        await expect(result).rejects.toMatchObject({ name: 'AbortError' })
         expect(abort.signal.aborted).toBe(false)
       }
     } finally {
       release.resolve()
-      await Promise.race([result, Bun.sleep(500)])
-      await Bun.sleep(0)
+      await Promise.all([settled, release.promise])
       const preparations = prepare.mock.calls.length
       prepare.mockRestore()
       report.mockRestore()
@@ -5153,15 +5146,16 @@ async function retryHost(
     > extends AsyncIterable<infer E>
       ? E
       : never
+  type Delivery = { event: HostEvent; handled: () => void }
   const listeners = new Set<{
-    events: HostEvent[]
+    events: Delivery[]
     changed: ReturnType<typeof Promise.withResolvers<void>>
   }>()
   const event: NonNullable<OpenCode2HookContext['event']> = {
     subscribe: async function* (options?: { signal?: AbortSignal }) {
       const signal = options?.signal
       const listener = {
-        events: [] as HostEvent[],
+        events: [] as Delivery[],
         changed: Promise.withResolvers<void>(),
       }
       listeners.add(listener)
@@ -5171,14 +5165,20 @@ async function retryHost(
       try {
         while (!signal?.aborted) {
           const next = listener.events.shift()
-          if (next) yield next
-          else {
+          if (next) {
+            try {
+              yield next.event
+            } finally {
+              next.handled()
+            }
+          } else {
             await listener.changed.promise
             listener.changed = Promise.withResolvers<void>()
           }
         }
       } finally {
         listeners.delete(listener)
+        for (const event of listener.events) event.handled()
       }
     } as NonNullable<OpenCode2HookContext['event']>['subscribe'],
   }
@@ -5227,10 +5227,14 @@ async function retryHost(
     return headers
   }
   const emit = (event: HostEvent) => {
+    const handled: Promise<void>[] = []
     for (const listener of listeners) {
-      listener.events.push(event)
+      const receipt = Promise.withResolvers<void>()
+      handled.push(receipt.promise)
+      listener.events.push({ event, handled: receipt.resolve })
       listener.changed.resolve()
     }
+    return Promise.all(handled)
   }
   return {
     installation,
@@ -5248,7 +5252,7 @@ async function retryHost(
       })
     },
     idle() {
-      emit({
+      return emit({
         id: 'evt_native_idle' as HostEvent['id'],
         created: Date.now(),
         type: 'session.status',
@@ -5259,7 +5263,7 @@ async function retryHost(
       })
     },
     legacyIdle() {
-      emit({
+      return emit({
         id: 'evt_native_legacy_idle' as HostEvent['id'],
         created: Date.now(),
         type: 'session.idle',
@@ -5269,7 +5273,7 @@ async function retryHost(
       })
     },
     interruptRun() {
-      emit({
+      return emit({
         id: 'evt_native_interrupted' as HostEvent['id'],
         created: Date.now(),
         type: 'session.execution.interrupted',
@@ -5436,6 +5440,9 @@ test('the installer ends a request only when the host will not send it again', a
   const f = await vault([7])
   const native = source(f.runtime, f.paths)
   const ended = spyOn(native, 'endRequest')
+  cleanups.push(() => {
+    ended.mockRestore()
+  })
   const authorize = spyOn(native, 'authorizeAccount')
   const host = await retryHost(native)
   const endedIds = () => ended.mock.calls.map(([, id]) => id)
@@ -5449,7 +5456,6 @@ test('the installer ends a request only when the host will not send it again', a
     kind: 'title',
     agent: 'title',
   } as unknown as typeof scope
-  const settle = () => new Promise((resolve) => setImmediate(resolve))
 
   // A new request in the same retry scope replaces the one before it.
   await host.response(await host.send(), 200)
@@ -5468,17 +5474,14 @@ test('the installer ends a request only when the host will not send it again', a
   const third = lastId()
   await host.send(title)
   const titled = lastId()
-  host.idle()
-  await settle()
+  await host.idle()
   expect(endedIds()).toEqual([first, second, third])
   await host.send()
   const fourth = lastId()
-  host.legacyIdle()
-  await Bun.sleep(0)
+  await host.legacyIdle()
   expect(endedIds()).toEqual([first, second, third, fourth])
   // An interrupted run abandons the retries of every request kind.
-  host.interruptRun()
-  await settle()
+  await host.interruptRun()
   expect(endedIds()).toEqual([first, second, third, fourth, titled])
   expect(
     ended.mock.calls.every(([session]) => session === scope.sessionID),

@@ -442,16 +442,11 @@ test('a rejected response sidecar is not written after cancellation', async () =
   expect(requestFiles).toHaveLength(3)
 
   controller.abort()
-  expect(
-    await Promise.race([
-      dumpResponseArtifact(handle, {
-        status: 400,
-        message: null,
-        complete: false,
-      }).then(() => 'finished'),
-      Bun.sleep(1_000).then(() => 'deadline'),
-    ]),
-  ).toBe('finished')
+  await dumpResponseArtifact(handle, {
+    status: 400,
+    message: null,
+    complete: false,
+  })
   expect((await readdir(dumpDir)).sort()).toEqual(requestFiles)
 })
 

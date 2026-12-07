@@ -1305,31 +1305,11 @@ test('a failed local quota poll keeps its backoff after the metadata lock deadli
   }
 }, 10_000)
 
-const quotaBackoffDeadline = Symbol('quota backoff deadline')
-
-async function withinQuotaBackoffDeadline<T>(
-  work: Promise<T>,
-): Promise<T | typeof quotaBackoffDeadline> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  trackDetached(work.catch(() => {}))
-  try {
-    return await Promise.race([
-      work,
-      new Promise<typeof quotaBackoffDeadline>((resolve) => {
-        timer = setTimeout(() => resolve(quotaBackoffDeadline), 1_500)
-      }),
-    ])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 async function localQuotaBackoffs(
   f: Awaited<ReturnType<typeof fixture>>,
   route: 'main' | 'fallback' = 'main',
 ) {
-  const snapshot = await withinQuotaBackoffDeadline(f.runtime.read())
-  if (snapshot === quotaBackoffDeadline) return snapshot
+  const snapshot = await f.runtime.read()
   const policyRow = snapshot.policyStorage.accounts.find(
     (account) => account.id === route,
   )
@@ -1352,15 +1332,13 @@ async function pollRateLimitedLocalQuota(
     async () => new Response('rate limited', { status: 429 }),
     { preconnect: fetch.preconnect },
   )
-  const result = f.runtime
-    .fetchQuota(route, transport)
-    .catch((error: unknown) => error)
-  expect(await withinQuotaBackoffDeadline(result)).toMatchObject({
-    status: 429,
-  })
-  expect(
-    await withinQuotaBackoffDeadline(f.runtime.drainQuotaPublications()),
-  ).toBeUndefined()
+  const poll = f.runtime.fetchQuota(route, transport)
+  try {
+    await expect(poll).rejects.toThrow()
+    await expect(poll).rejects.toMatchObject({ status: 429 })
+  } finally {
+    await f.runtime.drainQuotaPublications()
+  }
 }
 
 test('an unpublished local quota backoff expires in both views without another write', async () => {
@@ -1395,14 +1373,10 @@ test('a later successful local quota poll clears an unpublished backoff', async 
     async () => Response.json({ five_hour: { utilization: 20 } }),
     { preconnect: fetch.preconnect },
   )
-  expect(
-    await withinQuotaBackoffDeadline(f.runtime.fetchQuota('main', transport)),
-  ).toMatchObject({
+  expect(await f.runtime.fetchQuota('main', transport)).toMatchObject({
     five_hour: { remainingPercent: 80 },
   })
-  expect(
-    await withinQuotaBackoffDeadline(f.runtime.drainQuotaPublications()),
-  ).toBeUndefined()
+  await f.runtime.drainQuotaPublications()
   expect(publication).toHaveBeenCalledTimes(2)
   expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
 })
@@ -1420,12 +1394,10 @@ test('a same-tick successful local quota poll clears an unpublished backoff', as
     async () => Response.json({ five_hour: { utilization: 20 } }),
     { preconnect: fetch.preconnect },
   )
-  expect(
-    await withinQuotaBackoffDeadline(f.runtime.fetchQuota('main', transport)),
-  ).toMatchObject({ checkedAt: now })
-  expect(
-    await withinQuotaBackoffDeadline(f.runtime.drainQuotaPublications()),
-  ).toBeUndefined()
+  expect(await f.runtime.fetchQuota('main', transport)).toMatchObject({
+    checkedAt: now,
+  })
+  await f.runtime.drainQuotaPublications()
   expect(publication).toHaveBeenCalledTimes(2)
   expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
 })
@@ -1433,7 +1405,19 @@ test('a same-tick successful local quota poll clears an unpublished backoff', as
 test('an older success cannot clear a newer held local quota backoff', async () => {
   let wallClock = now
   const f = await fixture({ now: () => wallClock })
-  await localSubject(f)
+  const subject = await localSubject(f)
+  const readDisk = async () => {
+    const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+    return saved.status === 'ready'
+      ? saved.state.accounts[subject.binding.rowId]?.lastQuotaRefreshError
+      : saved.status
+  }
+  const diskBefore = await readDisk()
+  const failure = {
+    status: 429,
+    checkedAt: now + 1_000,
+    nextRetryAt: now + 61_000,
+  }
   const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
   deferCleanup(() => publication.mockRestore())
   const entered = gate()
@@ -1450,27 +1434,35 @@ test('an older success cannot clear a newer held local quota backoff', async () 
     preconnect: fetch.preconnect,
   })
   const poll = f.runtime.fetchQuota('main', transport)
-  trackDetached(poll.catch(() => {}))
+  const settled = Promise.allSettled([poll])
   try {
-    expect(await withinQuotaBackoffDeadline(entered.wait)).toBeUndefined()
+    expect(await Promise.race([entered.wait.then(() => true), settled])).toBe(
+      true,
+    )
     wallClock = now + 1_000
     await pollRateLimitedLocalQuota(f)
+    expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+    expect(await readDisk()).toEqual(diskBefore)
   } finally {
     release.open()
+    await settled
+    await f.runtime.drainQuotaPublications()
   }
-  expect(await withinQuotaBackoffDeadline(poll)).toMatchObject({
+  expect(await poll).toMatchObject({
     checkedAt: now,
   })
-  expect(
-    await withinQuotaBackoffDeadline(f.runtime.drainQuotaPublications()),
-  ).toBeUndefined()
   expect(publication).toHaveBeenCalledTimes(2)
-  const failure = {
-    status: 429,
-    checkedAt: now + 1_000,
-    nextRetryAt: now + 61_000,
-  }
+  expect(
+    publication.mock.calls.map(([target, patch]) => [
+      target.binding.rowId,
+      patch,
+    ]),
+  ).toMatchObject([
+    [subject.binding.rowId, { lastQuotaRefreshError: failure }],
+    [subject.binding.rowId, { quota: { checkedAt: now } }],
+  ])
   expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+  expect(await readDisk()).toEqual(diskBefore)
 }, 10_000)
 
 test('a newer unpublished local quota backoff replaces the first failure', async () => {
@@ -1499,9 +1491,9 @@ test('a newer unpublished local quota backoff replaces the first failure', async
 test('a successful main poll clears only its own local quota backoff', async () => {
   let wallClock = now
   const f = await fixtureWithColdFallback(() => wallClock)
-  expect(
-    await withinQuotaBackoffDeadline(f.runtime.authorizeLocal('fallback')),
-  ).toMatchObject({ status: 'usable' })
+  expect(await f.runtime.authorizeLocal('fallback')).toMatchObject({
+    status: 'usable',
+  })
   const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
   deferCleanup(() => publication.mockRestore())
   await pollRateLimitedLocalQuota(f)
@@ -1518,12 +1510,10 @@ test('a successful main poll clears only its own local quota backoff', async () 
     async () => Response.json({ five_hour: { utilization: 20 } }),
     { preconnect: fetch.preconnect },
   )
-  expect(
-    await withinQuotaBackoffDeadline(f.runtime.fetchQuota('main', transport)),
-  ).toMatchObject({ checkedAt: wallClock })
-  expect(
-    await withinQuotaBackoffDeadline(f.runtime.drainQuotaPublications()),
-  ).toBeUndefined()
+  expect(await f.runtime.fetchQuota('main', transport)).toMatchObject({
+    checkedAt: wallClock,
+  })
+  await f.runtime.drainQuotaPublications()
   expect(publication).toHaveBeenCalledTimes(3)
   expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
   expect(await localQuotaBackoffs(f, 'fallback')).toMatchObject([
@@ -1535,9 +1525,9 @@ test('a successful main poll clears only its own local quota backoff', async () 
 test('main local quota backoff expiry keeps the still-active fallback backoff', async () => {
   let wallClock = now
   const f = await fixtureWithColdFallback(() => wallClock)
-  expect(
-    await withinQuotaBackoffDeadline(f.runtime.authorizeLocal('fallback')),
-  ).toMatchObject({ status: 'usable' })
+  expect(await f.runtime.authorizeLocal('fallback')).toMatchObject({
+    status: 'usable',
+  })
   const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
   deferCleanup(() => publication.mockRestore())
   await pollRateLimitedLocalQuota(f)

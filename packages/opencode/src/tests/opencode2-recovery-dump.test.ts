@@ -70,22 +70,6 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-const dumpDeadline = Symbol('dump deadline')
-
-async function withinDumpDeadline<T>(operation: Promise<T>) {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      operation,
-      new Promise<typeof dumpDeadline>((resolve) => {
-        timer = setTimeout(() => resolve(dumpDeadline), 1_000)
-      }),
-    ])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
-
 async function recoveryFixture(origin: Origin, isDumpEnabled = () => true) {
   const previousDir = process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR
   const dir = await fs.mkdtemp(join(tmpdir(), 'oc2-recovery-dump-'))
@@ -328,17 +312,13 @@ test('installed thread recovery writes no artifacts with dumping off', async () 
       const isDumpEnabled = () => settings.resolve('opencode').dump_enabled
       expect(isDumpEnabled()).toBe(true)
       await fs.writeFile(file, JSON.stringify({ dump_enabled: false }))
-      const refreshed = await withinDumpDeadline(settings.refresh())
-      expect(refreshed).not.toBe(dumpDeadline)
+      await settings.refresh()
       expect(isDumpEnabled()).toBe(false)
       const fixture = await recoveryFixture('direct', isDumpEnabled)
       const observed = watchRequestDumps()
       try {
-        const anchor = await withinDumpDeadline(fixture.send(false))
-        expect(anchor).not.toBe(dumpDeadline)
-        expect(anchor).toMatchObject({ status: 200 })
-        const result = await withinDumpDeadline(fixture.send(true))
-        expect(result).not.toBe(dumpDeadline)
+        expect((await fixture.send(false)).status).toBe(200)
+        const result = await fixture.send(true)
         expect(result).toMatchObject({
           status: 200,
           text: expect.stringContaining('msg_dump_stateless'),
@@ -348,11 +328,15 @@ test('installed thread recovery writes no artifacts with dumping off', async () 
           { type: 'create' },
           undefined,
         ])
-        expect(await withinDumpDeadline(observed.drain())).toBeUndefined()
+        await observed.drain()
         expect(await fs.readdir(fixture.dir)).toEqual([])
       } finally {
-        observed.restore()
-        await fixture.close()
+        try {
+          await observed.drain()
+        } finally {
+          observed.restore()
+          await fixture.close()
+        }
       }
     } finally {
       await settings.dispose()
@@ -464,26 +448,27 @@ test.each([
       }
     })
     try {
-      const anchor = await withinDumpDeadline(fixture.send(false))
-      expect(anchor).not.toBe(dumpDeadline)
-      expect(anchor).toMatchObject({ status: 200 })
-      expect(await withinDumpDeadline(observed.drain())).toBeUndefined()
+      expect((await fixture.send(false)).status).toBe(200)
+      await observed.drain()
       const anchorFiles = new Set(await fs.readdir(fixture.dir))
       send = fixture.send(true, controller.signal)
-      void send.catch(() => {})
-      const enteredPath = await withinDumpDeadline(entered.promise)
-      expect(enteredPath).not.toBe(dumpDeadline)
-      const prefix = String(enteredPath)
-      const result = await withinDumpDeadline(send)
-      expect(result).not.toBe(dumpDeadline)
+      const result = await send
       expect(result).toMatchObject({
         status: 200,
         text: expect.stringContaining('msg_dump_stateless'),
       })
+      const [writing] = observed.rejectedCreates()
+      if (!writing) throw new Error('Expected a rejected create dump')
+      const prefix = await Promise.race([
+        entered.promise,
+        writing.result.then(() => {
+          throw new Error('Rejected create dump did not reach the write gate')
+        }),
+      ])
       if (end === 'abort') controller.abort()
       else fixture.dispose()
       release.resolve()
-      expect(await withinDumpDeadline(observed.drain())).toBeUndefined()
+      await observed.drain()
       expect(observed.rejectedCreates()).toHaveLength(1)
       const requests = await writtenRequests(fixture.dir, anchorFiles)
       expect(requests.map(({ status }) => status)).toEqual([200, 404])
@@ -494,11 +479,15 @@ test.each([
       ).toEqual([])
     } finally {
       release.resolve()
-      if (send) await withinDumpDeadline(send.catch(() => {}))
-      await withinDumpDeadline(observed.drain())
-      spy.mockRestore()
-      observed.restore()
-      await fixture.close()
+      controller.abort()
+      if (send) await Promise.allSettled([send])
+      try {
+        await observed.drain()
+      } finally {
+        spy.mockRestore()
+        observed.restore()
+        await fixture.close()
+      }
     }
   },
 )

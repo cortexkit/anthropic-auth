@@ -2536,22 +2536,6 @@ async function stickyContinueFixture({
       },
     ).result()
   }
-  const runBounded = async (resume = false) => {
-    const abort = new AbortController()
-    const deadline = Promise.withResolvers<'deadline'>()
-    const timer = setTimeout(() => {
-      deadline.resolve('deadline')
-      abort.abort()
-    }, 3000)
-    try {
-      return await Promise.race([
-        run(resume, 0, undefined, abort),
-        deadline.promise,
-      ])
-    } finally {
-      clearTimeout(timer)
-    }
-  }
   return {
     routing,
     native: f.native,
@@ -2561,7 +2545,6 @@ async function stickyContinueFixture({
     },
     main,
     run,
-    runBounded,
     sends,
     encodings,
     relayPosts: () => relayPosts,
@@ -2842,7 +2825,7 @@ test('Pi sticky-balanced routing Row A resumes a local hold without the initial 
   const f = await stickyContinueFixture({ alternative: false })
   if (!f.routing) throw new Error('Missing fixture routing')
   f.routing.script.push(routingMain, 'no-answer')
-  expect(await f.runBounded(true)).toMatchObject({ stopReason: 'stop' })
+  expect(await f.run(true)).toMatchObject({ stopReason: 'stop' })
   expect(f.routing.asks().map((ask) => ask.mode)).toEqual([
     undefined,
     'continue',
@@ -3135,7 +3118,7 @@ test('Pi sticky-balanced routing Row A cancels the superseded response before se
     },
     { preconnect: originalFetch.preconnect },
   )
-  expect(await f.runBounded()).toMatchObject({ stopReason: 'stop' })
+  expect(await f.run()).toMatchObject({ stopReason: 'stop' })
   expect(f.sends).toEqual([
     routingMain.credential_id,
     routingWork.credential_id,
@@ -3219,7 +3202,7 @@ test('Pi sticky-balanced routing removal offers the new vault UUID if main chang
     },
     { preconnect: originalFetch.preconnect },
   )
-  const result = await f.runBounded()
+  const result = await f.run()
   expect(f.routing.asks().map((ask) => ask.candidates?.accounts)).toEqual([
     [routingMain],
     [rebound],
@@ -3234,7 +3217,7 @@ test('Pi sticky-balanced routing removal returns a re-placement refusal instead 
   f.routing.script.push(routingMain, {
     refused: { code: 'concurrency_full', resets_at_ms: f.reset },
   })
-  expect(await f.runBounded()).toMatchObject({
+  expect(await f.run()).toMatchObject({
     stopReason: 'error',
     errorMessage: expect.stringContaining('concurrent-request limit'),
   })
@@ -3254,7 +3237,7 @@ test('Pi sticky-balanced routing removal does not send immediately on a held rep
     ...routingWork,
     hold: { retry_after_ms: 1000 },
   })
-  expect(await f.runBounded()).toMatchObject({ stopReason: 'stop' })
+  expect(await f.run()).toMatchObject({ stopReason: 'stop' })
   const offered = f.routing.asks()[1]?.candidates?.accounts
   expect(offered).toHaveLength(2)
   expect(offered).toEqual(expect.arrayContaining([routingWork, routingSpare]))
@@ -3274,12 +3257,12 @@ test('Pi sticky-balanced routing removal still offers a replacement with a prove
   })
   if (!f.routing) throw new Error('Missing fixture routing')
   f.routing.script.push(routingMain, routingWork, routingSpare)
-  expect(await f.runBounded()).toMatchObject({
+  expect(await f.run()).toMatchObject({
     stopReason: 'error',
     errorMessage: expect.stringContaining('HTTP 429'),
   })
   expect(f.routing.asks()).toHaveLength(2)
-  expect(await f.runBounded()).toMatchObject({ stopReason: 'stop' })
+  expect(await f.run()).toMatchObject({ stopReason: 'stop' })
   const offered = f.routing.asks()[2]?.candidates?.accounts
   expect(offered).toHaveLength(2)
   expect(offered).toEqual(expect.arrayContaining([routingWork, routingSpare]))

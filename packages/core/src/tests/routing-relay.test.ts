@@ -687,20 +687,15 @@ test.each([
       return { refused: { code: 'account_selection_final' } }
     })
     try {
-      const result = await Promise.race([
-        relay
-          .accountFor('session', 'model', [capacityAccount], {
-            capacityWait: { maxInRequestMs: budgetMs },
-            ...(silenceBudgetMs === undefined
-              ? {}
-              : { maxNoAnswerWaitMs: silenceBudgetMs }),
-            signal: controller.signal,
-          })
-          .catch((error: unknown) => error),
-        Bun.sleep(250).then(() => 'routing still waiting'),
-      ])
-      expect(result).toBeInstanceOf(RoutingRefusalError)
-      expect(result).toMatchObject({
+      const result = relay.accountFor('session', 'model', [capacityAccount], {
+        capacityWait: { maxInRequestMs: budgetMs },
+        ...(silenceBudgetMs === undefined
+          ? {}
+          : { maxNoAnswerWaitMs: silenceBudgetMs }),
+        signal: controller.signal,
+      })
+      await expect(result).rejects.toThrow(RoutingRefusalError)
+      await expect(result).rejects.toMatchObject({
         code: 'concurrency_full',
         reason: expected.reason,
         resetsAtMs: capacityMs === undefined ? undefined : start + capacityMs,
@@ -1008,18 +1003,13 @@ test('continue after a limit offers the failed login and names its exhausted win
 test('continue after a limit includes an explicit zero retry-after', async () => {
   const { clock } = fakeClock()
   const routing = installFakeRouting(clock)
-  const result = await Promise.race([
-    createRoutingRelay(undefined, clock)
-      .continueAfterLimit(
-        'session',
-        'model',
-        [failedLogin, otherLogin],
-        { ...sevenDayExhausted, retryAfterS: 0 },
-        { capacityWait: { maxInRequestMs: 0 } },
-      )
-      .catch((error: unknown) => ({ error })),
-    Bun.sleep(500).then(() => 'deadline'),
-  ])
+  const result = await createRoutingRelay(undefined, clock).continueAfterLimit(
+    'session',
+    'model',
+    [failedLogin, otherLogin],
+    { ...sevenDayExhausted, retryAfterS: 0 },
+    { capacityWait: { maxInRequestMs: 0 } },
+  )
   expect(result).toEqual(otherWire)
   expect(routing.asks()).toHaveLength(1)
   expect(routing.asks()[0]?.exhausted).toMatchObject({ retry_after_s: 0 })

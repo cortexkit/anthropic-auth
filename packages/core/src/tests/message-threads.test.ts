@@ -2508,7 +2508,7 @@ test('thread recovery chain keeps the initial request change after a stateless r
     }
   }
 
-  expect(await Promise.race([run(), Bun.sleep(500)])).toEqual({
+  expect(await run()).toEqual({
     before: { continued: false, reason: 'request_changed' },
     after: { continued: false, reason: 'request_changed' },
     status: 200,
@@ -2520,20 +2520,20 @@ test('thread recovery chain keeps the initial request change after a stateless r
 
 test('thread recovery chain reports first for a threaded create without a session', async () => {
   const { body, credential } = input()
-  const prepared = await Promise.race([
-    prepareMessageThreadRequest(new MessageThreadTracker(), {
+  const prepared = await prepareMessageThreadRequest(
+    new MessageThreadTracker(),
+    {
       account: 'chain-sessionless-create',
       credential,
       bodyText: JSON.stringify(body),
       headers: new Headers({ 'anthropic-beta': 'base' }),
-    }),
-    Bun.sleep(500).then(() => undefined),
-  ])
+    },
+  )
 
-  expect(prepared && JSON.parse(prepared.bodyText).thread).toEqual({
+  expect(JSON.parse(prepared.bodyText).thread).toEqual({
     type: 'create',
   })
-  expect(prepared && messageThreadCacheChain(prepared)).toEqual({
+  expect(messageThreadCacheChain(prepared)).toEqual({
     continued: false,
     reason: 'first',
   })

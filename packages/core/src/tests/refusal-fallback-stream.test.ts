@@ -267,7 +267,6 @@ test('a refusal retry completes with final usage when message_stop ends in a bar
     response(start(sourceModel), refused(), stop),
     {
       ...baseOptions,
-      signal: AbortSignal.timeout(1000),
       retry: () => ({
         kind: 'retry',
         response: target,
@@ -276,8 +275,8 @@ test('a refusal retry completes with final usage when message_stop ends in a bar
     },
   )
 
-  const wireText = await output.text().catch(() => undefined)
-  expect(wireText?.endsWith(lastFrame)).toBe(true)
+  const wireText = await output.text()
+  expect(wireText.endsWith(lastFrame)).toBe(true)
   expect(completed).toEqual([
     { stopReason: 'end_turn', usage: { input_tokens: 11, output_tokens: 29 } },
   ])
