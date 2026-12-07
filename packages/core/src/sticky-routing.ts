@@ -1069,11 +1069,16 @@ export class StickySessionRouter {
   private readonly retryShutdown = new AbortController()
   private closing: Promise<void> | undefined
   private seedFinalized = false
+  private readonly setTimeout: typeof globalThis.setTimeout
+  private readonly clearTimeout: typeof globalThis.clearTimeout
 
   constructor(
     private readonly options: {
       path: string
       now?: () => number
+      /** Supply both timer functions to control this router's waits independently of other routers. */
+      setTimeout?: typeof globalThis.setTimeout
+      clearTimeout?: typeof globalThis.clearTimeout
       assignmentTtlMs?: number
       vaultSeed?: NativeVaultRoutingSeed
       localRecoveryPath?: string
@@ -1086,6 +1091,8 @@ export class StickySessionRouter {
       relocationGuard?: { assertNotRelocated(): Promise<void> }
     },
   ) {
+    this.setTimeout = options.setTimeout ?? globalThis.setTimeout
+    this.clearTimeout = options.clearTimeout ?? globalThis.clearTimeout
     this.state = emptyState(this.now())
   }
 
@@ -1214,7 +1221,7 @@ export class StickySessionRouter {
         throw new Error('Timed out acquiring sticky routing state lock')
       }
       await new Promise((resolve) =>
-        setTimeout(resolve, STICKY_ROUTING_LOCK_POLL_MS),
+        this.setTimeout(resolve, STICKY_ROUTING_LOCK_POLL_MS),
       )
     }
   }
@@ -1445,7 +1452,7 @@ export class StickySessionRouter {
   ) {
     if (this.closing) return
     const previous = this.changes.get(key)
-    clearTimeout(previous?.timer)
+    this.clearTimeout(previous?.timer)
     const change: StickyRouteChange = {
       assignment: assignment ? { ...assignment } : undefined,
       operation,
@@ -1463,7 +1470,7 @@ export class StickySessionRouter {
   private retryChange(key: string, delayed = false) {
     const change = this.changes.get(key)
     if (!change || change.queued || this.closing) return
-    clearTimeout(change.timer)
+    this.clearTimeout(change.timer)
     change.timer = undefined
     change.queued = true
     const replay = change.attempted
@@ -1545,7 +1552,7 @@ export class StickySessionRouter {
         this.changes.get(key) !== change
       )
         return
-      const timer = setTimeout(() => {
+      const timer = this.setTimeout(() => {
         if (change.timer !== timer) return
         change.timer = undefined
         if (this.changes.get(key) !== change || this.closing) return
@@ -1568,12 +1575,12 @@ export class StickySessionRouter {
 
   close(): Promise<void> {
     if (this.closing) return this.closing
-    for (const change of this.changes.values()) clearTimeout(change.timer)
-    const timer = setTimeout(
+    for (const change of this.changes.values()) this.clearTimeout(change.timer)
+    const timer = this.setTimeout(
       () => this.retryShutdown.abort(),
       STICKY_ROUTING_CLOSE_GRACE_MS,
     )
-    this.closing = this.drain().finally(() => clearTimeout(timer))
+    this.closing = this.drain().finally(() => this.clearTimeout(timer))
     return this.closing
   }
 

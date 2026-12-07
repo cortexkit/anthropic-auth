@@ -1,4 +1,4 @@
-import { expect, spyOn } from 'bun:test'
+import { expect } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
   mkdir,
@@ -19,7 +19,6 @@ import {
   type LogTestRecord,
   setLogLevel,
 } from '../logger.ts'
-import type { NativeLockEvent } from '../native-lock-observer.ts'
 import { runWithRequestSignal } from '../request-abort.ts'
 import {
   getStickyRoutingStatePath,
@@ -53,14 +52,15 @@ async function fixture(now?: () => number) {
     await rm(directory, { recursive: true, force: true })
   })
   const router = (
-    onLockEvent?: (event: NativeLockEvent) => void,
-    localRecoveryPath?: string,
+    options: Omit<
+      ConstructorParameters<typeof StickySessionRouter>[0],
+      'path' | 'now'
+    > = {},
   ) => {
     const value = new StickySessionRouter({
       path,
       now,
-      onLockEvent,
-      localRecoveryPath,
+      ...options,
     })
     routers.push(value)
     return value
@@ -160,9 +160,11 @@ lifetimes.test(
     const a = f.router()
     const attempted = lifetimes.gate()
     let measuring = false
-    const b = f.router((event) => {
-      if (measuring && !event.detached && event.type === 'acquiring')
-        attempted.open()
+    const b = f.router({
+      onLockEvent(event) {
+        if (measuring && !event.detached && event.type === 'acquiring')
+          attempted.open()
+      },
     })
     await b.resolve(input('unrelated-b', 'other'))
     await b.drain()
@@ -456,7 +458,7 @@ lifetimes.test(
       }),
       { mode: 0o600 },
     )
-    const router = f.router(undefined, legacy)
+    const router = f.router({ localRecoveryPath: legacy })
     expect(
       await router.resolve({ ...input('no-route'), candidates: [] }),
     ).toBeNull()
@@ -670,8 +672,10 @@ lifetimes.test(
     const f = await fixture()
     const records = stickyWarnings()
     const contended = lifetimes.gate()
-    const router = f.router((event) => {
-      if (event.detached && event.type === 'contended') contended.open()
+    const router = f.router({
+      onLockEvent(event) {
+        if (event.detached && event.type === 'contended') contended.open()
+      },
     })
     await router.resolve(input('existing'))
     await router.drain()
@@ -808,8 +812,10 @@ lifetimes.test(
   async () => {
     const f = await fixture()
     const entered = lifetimes.gate()
-    const router = f.router((event) => {
-      if (event.detached && event.type === 'acquiring') entered.open()
+    const router = f.router({
+      onLockEvent(event) {
+        if (event.detached && event.type === 'acquiring') entered.open()
+      },
     })
     const seam = router as unknown as {
       writeState(
@@ -843,10 +849,39 @@ lifetimes.test(
   },
 )
 
-async function refusedStickySave(
-  operation: 'assign' | 'delete' = 'assign',
+function manualTimers() {
+  type Timer = { delayMs: number; run: () => void; unref(): void }
+  const pending = new Set<Timer>()
+  return {
+    setTimeout: ((run: () => void, delayMs: number) => {
+      const timer: Timer = { delayMs, run, unref() {} }
+      pending.add(timer)
+      return timer
+    }) as unknown as typeof setTimeout,
+    clearTimeout: ((timer: Timer | undefined) => {
+      if (timer) pending.delete(timer)
+    }) as unknown as typeof clearTimeout,
+    pending: () => [...pending],
+    fire(delayMs: number) {
+      const timer = [...pending].find((timer) => timer.delayMs === delayMs)
+      if (!timer) throw new Error(`No sticky timer scheduled for ${delayMs} ms`)
+      pending.delete(timer)
+      timer.run()
+    },
+  }
+}
+
+async function refusedStickySave({
+  operation = 'assign',
   basedOnPin = false,
-) {
+  refusals = 1,
+  onContention,
+}: {
+  operation?: 'assign' | 'delete'
+  basedOnPin?: boolean
+  refusals?: number
+  onContention?: () => void
+} = {}) {
   let now = 1_000
   const f = await fixture(() => now)
   if (basedOnPin) {
@@ -854,61 +889,38 @@ async function refusedStickySave(
     await seed.resolve(input('retry', 'other'))
     await seed.drain()
   }
-  const clock = performance.now.bind(performance)
-  let expired = false
+  const timers = manualTimers()
   let attempts = 0
-  const retryWaiting = lifetimes.gate()
-  const deadline = spyOn(performance, 'now').mockImplementation(
-    () => clock() + (expired ? 5_001 : 0),
-  )
-  const callbacks: (() => void)[] = []
-  const handles: ReturnType<typeof setTimeout>[] = []
-  const schedule = globalThis.setTimeout
-  const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((
-    run: (...args: unknown[]) => void,
-    ms?: number,
-    ...args: unknown[]
-  ) => {
-    if (ms !== 2_000) return schedule(run, ms, ...args)
-    const handle = schedule(() => {}, 60_000)
-    handles.push(handle)
-    callbacks.push(() => run(...args))
-    return handle
-  }) as unknown as typeof globalThis.setTimeout)
-  lifetimes.deferCleanup(() => {
-    deadline.mockRestore()
-    timer.mockRestore()
-    for (const handle of handles) clearTimeout(handle)
+  let writes = 0
+  const router = f.router({
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    onLockEvent(event) {
+      if (event.detached && event.type === 'acquiring') attempts++
+      if (event.detached && event.type === 'contended') onContention?.()
+    },
+    relocationGuard: {
+      async assertNotRelocated() {
+        if (++writes <= refusals) throw new Error('Synthetic write refusal')
+      },
+    },
   })
-  const router = f.router((event) => {
-    if (event.detached && event.type === 'acquiring') attempts++
-    if (event.detached && event.type === 'contended') {
-      if (expired) retryWaiting.open()
-      expired = true
-    }
-  })
-  const held = await f.hold()
-  try {
-    if (operation === 'assign')
-      expect(
-        await router.resolve({
-          ...input('retry'),
-          excludeAccountIds: new Set(['other']),
-        }),
-      ).toMatchObject({ accountId: 'main' })
-    else await router.clear('retry')
-    await router.drain()
-    expect(expired).toBe(true)
-    await held.assertOwned()
-  } finally {
-    deadline.mockRestore()
-    await held.release()
-  }
+  if (operation === 'assign')
+    expect(
+      await router.resolve({
+        ...input('retry'),
+        excludeAccountIds: new Set(['other']),
+      }),
+    ).toMatchObject({ accountId: 'main' })
+  else await router.clear('retry')
+  await router.drain()
+  expect(writes).toBe(1)
   return {
     f,
     router,
-    waitingForRetry: retryWaiting.wait,
+    timers,
     attempts: () => attempts,
+    writes: () => writes,
     async peer(at: number) {
       now = at
       const peer = f.router()
@@ -917,9 +929,8 @@ async function refusedStickySave(
       })
       await peer.drain()
     },
-    async fire() {
-      expect(callbacks).toHaveLength(1)
-      callbacks[0]?.()
+    async fire(delayMs = 2_000) {
+      timers.fire(delayMs)
       await router.drain()
     },
     async diskPin() {
@@ -929,6 +940,35 @@ async function refusedStickySave(
     },
   }
 }
+
+lifetimes.test('a refused sticky save retries after 2 seconds', async () => {
+  const t = await refusedStickySave()
+  const reader = t.f.router()
+  expect(await reader.readAssignment('retry')).toBeUndefined()
+  expect(t.timers.pending().map((timer) => timer.delayMs)).toEqual([2_000])
+  await t.fire(2_000)
+  expect(t.writes()).toBe(2)
+  expect(await reader.readAssignment('retry')).toMatchObject({
+    accountId: 'main',
+  })
+  expect(t.timers.pending()).toEqual([])
+})
+
+lifetimes.test(
+  'a repeatedly refused sticky save backs off and stops',
+  async () => {
+    const t = await refusedStickySave({ refusals: Number.POSITIVE_INFINITY })
+    for (const [index, delayMs] of [2_000, 8_000, 30_000].entries()) {
+      expect(t.timers.pending().map((timer) => timer.delayMs)).toEqual([
+        delayMs,
+      ])
+      await t.fire(delayMs)
+      expect(t.writes()).toBe(index + 2)
+    }
+    expect(t.timers.pending()).toEqual([])
+    expect(await t.f.router().readAssignment('retry')).toBeUndefined()
+  },
+)
 
 for (const peerTime of [undefined, 900, 1_000, 1_100]) {
   lifetimes.test(
@@ -950,7 +990,7 @@ for (const retry of ['timer', 'request'] as const) {
   lifetimes.test(
     `a sticky save retried by ${retry} cannot resurrect a pin cleared by a peer`,
     async () => {
-      const t = await refusedStickySave('assign', true)
+      const t = await refusedStickySave({ basedOnPin: true })
       const peer = t.f.router()
       await peer.clear('retry')
       await peer.drain()
@@ -970,11 +1010,15 @@ lifetimes.test(
   'a newer sticky change cancels the refused save’s scheduled retry',
   async () => {
     const t = await refusedStickySave()
+    const pending = t.timers.pending()
+    expect(pending.map((timer) => timer.delayMs)).toEqual([2_000])
     await t.router.clear('retry')
     await t.router.drain()
+    expect(t.timers.pending()).toEqual([])
     const attempts = t.attempts()
-    // Run a callback already delivered by the timer even though clear cancelled it.
-    await t.fire()
+    // A callback already dispatched before cancellation must also be harmless.
+    pending[0]?.run()
+    await t.router.drain()
     expect(t.attempts()).toBe(attempts)
     expect(await t.diskPin()).toBeUndefined()
   },
@@ -984,7 +1028,7 @@ for (const time of [900, 1_100]) {
   lifetimes.test(
     `a delayed sticky clear keeps a peer pin timestamped ${time}`,
     async () => {
-      const t = await refusedStickySave('delete')
+      const t = await refusedStickySave({ operation: 'delete' })
       await t.peer(time)
       await t.fire()
       expect(await t.diskPin()).toMatchObject({ accountId: 'other' })
@@ -995,29 +1039,61 @@ for (const time of [900, 1_100]) {
 lifetimes.test(
   'a delayed sticky clear removes the unchanged pin it was based on',
   async () => {
-    const t = await refusedStickySave('delete', true)
+    const t = await refusedStickySave({ operation: 'delete', basedOnPin: true })
     expect(await t.diskPin()).toMatchObject({ accountId: 'other' })
     await t.fire()
     expect(await t.diskPin()).toBeUndefined()
   },
 )
 
+lifetimes.test('closing a sticky router clears its pending retry', async () => {
+  const t = await refusedStickySave()
+  expect(t.timers.pending().map((timer) => timer.delayMs)).toEqual([2_000])
+  await t.router.close()
+  expect(t.timers.pending()).toEqual([])
+  expect(t.writes()).toBe(1)
+})
+
 lifetimes.test(
   'closing a sticky router cancels a retry waiting on the write lock',
   async () => {
-    const t = await refusedStickySave()
+    const contended = lifetimes.gate()
+    const contendedAgain = lifetimes.gate()
+    let polls = 0
+    const t = await refusedStickySave({
+      onContention() {
+        if (++polls === 1) contended.open()
+        else contendedAgain.open()
+      },
+    })
     const held = await t.f.hold()
     const retry = t.fire()
     lifetimes.trackDetached(retry)
     try {
-      await Promise.race([t.waitingForRetry, retry])
-      const started = performance.now()
-      await t.router.close()
-      expect(performance.now() - started).toBeLessThan(2_000)
+      expect(
+        await Promise.race([
+          contended.wait.then(() => 'contended'),
+          retry.then(() => 'settled'),
+        ]),
+      ).toBe('contended')
+      expect(t.timers.pending().map((timer) => timer.delayMs)).toEqual([10])
+      const closing = t.router.close()
+      expect(t.timers.pending().map((timer) => timer.delayMs)).toEqual([
+        10, 1_000,
+      ])
+      t.timers.fire(1_000)
+      t.timers.fire(10)
+      expect(
+        await Promise.race([
+          closing.then(() => 'closed'),
+          contendedAgain.wait.then(() => 'contended'),
+        ]),
+      ).toBe('closed')
       await held.assertOwned()
     } finally {
       await held.release()
+      for (const timer of t.timers.pending()) t.timers.fire(timer.delayMs)
+      await retry
     }
-    await retry
   },
 )
