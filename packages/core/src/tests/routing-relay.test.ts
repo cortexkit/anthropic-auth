@@ -1309,6 +1309,30 @@ test('proved limit windows convert an HTTP-date retry-after to whole seconds', (
   })
 })
 
+test('proved limit windows do not treat a low positive poll reading as exhaustion', () => {
+  const now = 1_800_000_000_000
+  const headers = new Headers({
+    'anthropic-ratelimit-unified-status': 'rejected',
+  })
+  expect(
+    provedLimitWindows(
+      headers,
+      {
+        source: 'poll',
+        checkedAt: now,
+        five_hour: {
+          usedPercent: 99.5,
+          remainingPercent: 0.5,
+          resetsAt: new Date(now + 3_600_000).toISOString(),
+          checkedAt: now,
+        },
+      },
+      'claude-sonnet-4-5',
+      now,
+    ),
+  ).toStrictEqual({ windows: [] })
+})
+
 test('Core exports the continue window helpers', () => {
   expect(core.provedLimitWindows).toBe(provedLimitWindows)
   expect(core.chooseExhaustedWindow).toBe(chooseExhaustedWindow)
