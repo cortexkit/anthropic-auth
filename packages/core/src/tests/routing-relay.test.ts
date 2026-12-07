@@ -650,6 +650,69 @@ test.each(capacityWaitCases)(
   },
 )
 
+test.each([
+  [
+    'the request budget ends without a capacity answer',
+    {
+      budgetMs: 1_500,
+      silenceBudgetMs: undefined,
+      capacityMs: undefined,
+      expected: { reason: undefined, sleeps: [1_000] },
+    },
+  ],
+  [
+    'the silence budget ends after a capacity answer',
+    {
+      budgetMs: 6_000,
+      silenceBudgetMs: 3_000,
+      capacityMs: 1_000,
+      expected: { reason: 'no_answer', sleeps: [1_000, 3_000] },
+    },
+  ],
+] as const)(
+  'routing silence reports only a real capacity reset when %s',
+  async (_name, { budgetMs, silenceBudgetMs, capacityMs, expected }) => {
+    const { clock, sleeps } = fakeClock()
+    const start = clock.now()
+    const relay = createRoutingRelay(undefined, clock)
+    const controller = new AbortController()
+    const ask = spyOn(routingAccessor, 'askRoutingUntilCapacity')
+    ask.mockImplementation(async (_input, { sleep, signal }) => {
+      if (sleep) {
+        if (capacityMs !== undefined)
+          await sleep(capacityMs, signal, { reason: 'capacity' })
+        await sleep(1_000, signal, { reason: 'no_answer' })
+        await sleep(1_000, signal, { reason: 'no_answer' })
+      }
+      return { refused: { code: 'account_selection_final' } }
+    })
+    try {
+      const result = await Promise.race([
+        relay
+          .accountFor('session', 'model', [capacityAccount], {
+            capacityWait: { maxInRequestMs: budgetMs },
+            ...(silenceBudgetMs === undefined
+              ? {}
+              : { maxNoAnswerWaitMs: silenceBudgetMs }),
+            signal: controller.signal,
+          })
+          .catch((error: unknown) => error),
+        Bun.sleep(250).then(() => 'routing still waiting'),
+      ])
+      expect(result).toBeInstanceOf(RoutingRefusalError)
+      expect(result).toMatchObject({
+        code: 'concurrency_full',
+        reason: expected.reason,
+        resetsAtMs: capacityMs === undefined ? undefined : start + capacityMs,
+      })
+      expect(sleeps).toEqual([...expected.sleeps])
+    } finally {
+      controller.abort()
+      ask.mockRestore()
+    }
+  },
+)
+
 test.each(['timeout', 'outage'])(
   'routing %s falls back to local choice without a capacity wait',
   async (failure) => {
