@@ -4,6 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- Pi: when a tool fails with an image in its result, Pi leaves out the image so the conversation can continue instead of failing with an HTTP 400 (#1013).
 - OpenCode 1: after a sign-in error, a new Claude login signed in on the same account slot is tried instead of skipped.
 - A refused Claude sign-in now logs why: the token endpoint's HTTP status and error type, or which check refused the pasted code. The log never holds the code, state or any response text (#1003).
 - Prime skips usage checks when a quota floor or killswitch still blocks an account from making requests. Plugin instances in the same process wait longer after failed checks, respect the existing usage rate-limit pause, and log a safe failure code (#1001).

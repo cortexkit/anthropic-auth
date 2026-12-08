@@ -15,6 +15,7 @@ import type {
   Message,
   Model,
   SimpleStreamOptions,
+  ToolResultMessage,
 } from '@earendil-works/pi-ai'
 import { buildAnthropicRequest, piThreadCacheSlot } from '../convert'
 import { collectPiEffortHistory } from '../effort-history.ts'
@@ -1521,7 +1522,7 @@ describe('buildAnthropicRequest — Opus 5 thinking', () => {
   })
 })
 
-describe('convertMessages — empty error tool_result guard', () => {
+describe('convertMessages — tool_result content', () => {
   test('injects Error placeholder when is_error=true and content is empty', async () => {
     const messages = await buildMessages([
       userMsg('run it'),
@@ -1543,23 +1544,85 @@ describe('convertMessages — empty error tool_result guard', () => {
     expect(innerContent).toEqual([{ type: 'text', text: 'Error' }])
   })
 
-  test('keeps content when is_error=true but content is non-empty', async () => {
-    const messages = await buildMessages([
-      userMsg('run it'),
-      toolCallMsg('tool_1', 'Bash'),
-      {
-        role: 'toolResult',
-        toolCallId: 'tool_1',
-        content: [{ type: 'text', text: 'command failed: exit 1' }],
-        isError: true,
-        timestamp: 0,
-      } as unknown as Message,
-      userMsg('ok'),
-    ])
-    const toolContent = messages[2]?.content as Array<Record<string, unknown>>
-    // Non-empty content should be preserved even with is_error=true
-    expect(toolContent[0]?.is_error).toBe(true)
-    expect(toolContent[0]?.content).toBe('command failed: exit 1')
+  const image = {
+    type: 'image',
+    mimeType: 'image/png',
+    data: 'aGVsbG8=',
+  } as const
+  const firstText = { type: 'text', text: 'command failed: exit 1' } as const
+  const lastText = { type: 'text', text: 'see log for details' } as const
+  const omission = {
+    type: 'text',
+    text: '[non-text content omitted from error result]',
+  }
+
+  test.each([
+    {
+      name: 'replaces images in a mixed error result with one trailing notice',
+      content: [firstText, image, lastText, image],
+      isError: true,
+      expected: [firstText, lastText, omission],
+    },
+    {
+      name: 'sends only the notice for an image-only error result',
+      content: [image],
+      isError: true,
+      expected: [omission],
+    },
+    {
+      name: 'keeps text-only error content unchanged',
+      content: [firstText, lastText],
+      isError: true,
+      expected: 'command failed: exit 1\nsee log for details',
+    },
+    {
+      name: 'keeps the image in a successful result',
+      content: [image],
+      isError: false,
+      expected: [
+        { type: 'text', text: '(see attached image)' },
+        {
+          type: 'image',
+          source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' },
+        },
+      ],
+    },
+  ])('$name', async ({ content, isError, expected }) => {
+    const result: ToolResultMessage = {
+      role: 'toolResult',
+      toolCallId: 'tool_1',
+      toolName: 'Bash',
+      content: [...content],
+      isError,
+      timestamp: 0,
+    }
+    const context: Context = {
+      messages: [userMsg('run it'), toolCallMsg('tool_1', 'Bash'), result],
+      tools: [],
+    }
+    for (const apiKey of [false, true]) {
+      const build = () =>
+        buildAnthropicRequest(
+          TEST_MODEL_ID,
+          context,
+          undefined,
+          defaultCache,
+          false,
+          undefined,
+          { apiKey },
+        )
+      const { body, bodyText } = await build()
+      const toolContent = body.messages[2]?.content as Array<
+        Record<string, unknown>
+      >
+      expect(toolContent[0]).toMatchObject({
+        type: 'tool_result',
+        tool_use_id: 'tool_1',
+        is_error: isError,
+      })
+      expect(toolContent[0]?.content).toEqual(expected)
+      expect((await build()).bodyText).toBe(bodyText)
+    }
   })
 
   test('injects Error placeholder for consecutive error tool_results', async () => {
