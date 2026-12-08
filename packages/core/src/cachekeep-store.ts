@@ -619,8 +619,8 @@ function validSavedPolicy(value: unknown): boolean {
     !['none', 'short', 'long'].includes(String(policy.ttl))
   )
     return false
-  // Rolling back to OpenCode 2.18.0 drops tool_waits warm records. This loses
-  // the affected session's warm restore, not its saved sign-ins.
+  // Plugin releases before tool_waits support treat these records as invalid
+  // and drop them. A rollback loses only that session's warm restore.
   if (
     policy.keep_warm !== undefined &&
     !['off', 'auto', 'always', 'hours', 'tool_waits'].includes(
