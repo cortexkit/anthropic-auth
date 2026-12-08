@@ -47,6 +47,7 @@ import { sessionCacheActivity } from './session-cache-activity.ts'
 import {
   isSessionCacheWarmStopReason,
   readSessionCachePolicy,
+  readSessionToolWait,
   reportSessionCacheTouch,
   reportSessionCacheWarmStopped,
   requestCacheLifetimeMs,
@@ -727,6 +728,10 @@ export class CacheKeepManager {
   private readonly reportedStops = new WeakSet<CacheKeepPolicyState>()
   private readonly restoredTargets = new WeakSet<object>()
   private readonly restoringPolicies = new WeakSet<CacheKeepPolicyState>()
+  private readonly toolWaitBudgetSince = new WeakMap<
+    CacheKeepPolicyState,
+    number
+  >()
   private readonly lastRoundActivityAt = new WeakMap<CacheKeepTarget, number>()
   private readonly sessionWarms = new Map<
     string,
@@ -1432,7 +1437,7 @@ export class CacheKeepManager {
   private policyDecision(
     target: CacheKeepTarget,
     now: number,
-    ownReservation = false,
+    { checkToolWait = false, ownReservation = false } = {},
   ): CacheKeepDecision | undefined {
     const state = target.policyState
     if (!state) return undefined
@@ -1469,11 +1474,26 @@ export class CacheKeepManager {
         ? policy.hours && { mode, hours: policy.hours }
         : { mode }
     if (!plan) return { action: 'stop', reason: 'unsupported' }
-    const costs = this.costs(target, ownReservation)
+    if (mode === 'tool_waits' && checkToolWait) {
+      if (target.nextPrewarmAt > now)
+        return { action: 'wait', until: target.nextPrewarmAt }
+      const wait = readSessionToolWait(state.ownerSessionId, true)
+      if (!wait) return { action: 'stop', reason: 'run-ended' }
+      const since = this.toolWaitBudgetSince.get(state)
+      // The wait key is not saved. Keep restored spend on the first read so a
+      // restart during a long tool wait cannot reset its cap.
+      if (since !== undefined && since !== wait.since) state.warmCostSoFar = 0
+      this.toolWaitBudgetSince.set(state, wait.since)
+    }
+    // A tool-wait budget cannot be checked until we know which wait is live.
+    const costs =
+      mode !== 'tool_waits' || checkToolWait
+        ? this.costs(target, ownReservation)
+        : undefined
     const lastRealRequestAt =
       this.lastRoundActivityAt.get(target) ?? state.lastRealRequestAt
     if (
-      mode === 'auto' &&
+      (mode === 'auto' || (mode === 'tool_waits' && checkToolWait)) &&
       !costs &&
       lastRealRequestAt <
         now -
@@ -1551,7 +1571,7 @@ export class CacheKeepManager {
       throw new CacheKeepWarmWait()
     const now = this.options.now?.() ?? Date.now()
     const decision =
-      this.policyDecision(current, now) ??
+      this.policyDecision(current, now, { checkToolWait: true }) ??
       (isCacheKeepAlways(storage) ? this.countDecision(current) : undefined)
     if (decision?.action === 'stop')
       throw new CacheKeepWarmRefusal(decision.reason)
@@ -1612,7 +1632,10 @@ export class CacheKeepManager {
     if (!this.isCurrentTarget(target)) throw new CacheKeepWarmRefusal('stopped')
     const fresh = this.realTurnBusy(state?.ownerSessionId ?? target.id)
       ? { action: 'wait' as const, until: 0 }
-      : this.policyDecision(current, this.options.now?.() ?? Date.now(), true)
+      : this.policyDecision(current, this.options.now?.() ?? Date.now(), {
+          checkToolWait: true,
+          ownReservation: true,
+        })
     if (fresh?.action === 'stop') throw new CacheKeepWarmRefusal(fresh.reason)
     if (fresh?.action === 'wait') {
       if (state) this.admittedWarmCosts.delete(state)
@@ -2207,7 +2230,9 @@ export class CacheKeepManager {
       if (this.realTurnBusy(target.policyState?.ownerSessionId ?? target.id))
         return
       const attemptAt = this.options.now?.() ?? Date.now()
-      const decision = this.policyDecision(target, attemptAt)
+      const decision = this.policyDecision(target, attemptAt, {
+        checkToolWait: true,
+      })
       if (decision?.action === 'stop') {
         this.removeTarget(target, decision.reason, attemptAt)
         return

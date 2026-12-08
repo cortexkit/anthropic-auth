@@ -11,6 +11,7 @@ import {
   isCacheKeepWarmWait,
 } from '../cachekeep.ts'
 import { CacheKeepClaim, CacheKeepStore } from '../cachekeep-store.ts'
+import type { SessionCachePolicy } from '../session-cache-policy.ts'
 
 const managers: CacheKeepManager[] = []
 afterEach(() => {
@@ -65,22 +66,20 @@ test('standalone always stops after 24 warms without a real request', async () =
 const routingKey = Symbol.for('cortexkit.routing')
 const globals = globalThis as Record<symbol, unknown>
 const originalRouting = globals[routingKey]
+const flushReports = () => new Promise((resolve) => setTimeout(resolve, 0))
 afterEach(() => {
   if (originalRouting === undefined) delete globals[routingKey]
   else globals[routingKey] = originalRouting
 })
-type Policy = {
-  ttl?: 'none' | 'short' | 'long'
-  keep_warm?: 'off' | 'hours' | 'always' | 'auto'
-  hours?: { from: string; to: string; tz: string }
-}
-
 function plannedFixture(
   options: Partial<ConstructorParameters<typeof CacheKeepManager>[0]> = {},
-  initial: Policy = { ttl: 'short', keep_warm: 'always' },
+  initial: SessionCachePolicy = { ttl: 'short', keep_warm: 'always' },
 ) {
   let now = Date.parse('2026-05-18T10:00:00Z')
-  let policy: Policy | null = initial
+  let policy: SessionCachePolicy | null = initial
+  let toolWait: { since: number } | null = null
+  let toolWaitReads = 0
+  const reports: Array<{ kind: string; reason?: string }> = []
   let sends = 0
   const sentBodies: string[] = []
   let last: import('../cachekeep.ts').CacheKeepTarget | undefined
@@ -92,7 +91,14 @@ function plannedFixture(
     claudeCache: { enabled: false },
     cacheKeep: { enabled: false },
   }
-  globals[routingKey] = () => ({ cache: () => policy })
+  globals[routingKey] = () => ({
+    cache: () => policy,
+    tool_wait: () => {
+      toolWaitReads++
+      return toolWait
+    },
+    report: (payload: (typeof reports)[number]) => reports.push(payload),
+  })
   const manager = new CacheKeepManager({
     now: () => now,
     loadStorage: async () => storage,
@@ -145,13 +151,20 @@ function plannedFixture(
     manager,
     input,
     sentBodies,
+    reports,
     track: (extra: Partial<Parameters<CacheKeepManager['track']>[0]> = {}) =>
       manager.track({ ...input, ...extra }),
     advance(ms: number) {
       now += ms
     },
-    setPolicy(value: Policy | null) {
+    setPolicy(value: SessionCachePolicy | null) {
       policy = value
+    },
+    setToolWait(since: number | null) {
+      toolWait = since === null ? null : { since }
+    },
+    get toolWaitReads() {
+      return toolWaitReads
     },
     get now() {
       return now
@@ -276,6 +289,92 @@ test('a policy changed during authorization cannot dispatch', async () => {
   expect(f.manager.trackedCount()).toBe(0)
 })
 
+test('tool_waits reads only when due, warms during a wait, and reports run-ended once', async () => {
+  const f = plannedFixture({}, { ttl: 'short', keep_warm: 'tool_waits' })
+  expect(f.track().tracked).toBe(true)
+  await f.manager.tick()
+  expect(f.toolWaitReads).toBe(0)
+
+  f.setToolWait(f.now)
+  f.advance(150_000)
+  await f.manager.tick()
+  expect(f.toolWaitReads).toBeGreaterThan(0)
+  expect(f.sends).toBe(1)
+
+  f.setToolWait(null)
+  await f.manager.tick()
+  expect(f.manager.trackedCount()).toBe(1)
+  f.advance(150_000)
+  await f.manager.tick()
+  await f.manager.tick()
+  await flushReports()
+  expect(f.sends).toBe(1)
+  expect(f.manager.trackedCount()).toBe(0)
+  expect(f.reports.filter(({ kind }) => kind === 'cache_warm_stopped')).toEqual(
+    [expect.objectContaining({ reason: 'run-ended' })],
+  )
+  expect(f.manager.warming(f.input.sessionId)).toEqual({
+    on: false,
+    stopReason: 'run-ended',
+  })
+})
+
+test('tool_waits stops silently if there has never been a warm', async () => {
+  const f = plannedFixture({}, { ttl: 'short', keep_warm: 'tool_waits' })
+  expect(f.track().tracked).toBe(true)
+  f.advance(150_000)
+  await f.manager.tick()
+  await flushReports()
+  expect(f.sends).toBe(0)
+  expect(f.manager.trackedCount()).toBe(0)
+  expect(f.reports).toEqual([])
+})
+
+test('tool_waits rechecks for run end before dispatch after reserving a warm', async () => {
+  const f = plannedFixture(
+    {
+      reserveWarm: async () => {
+        f.setToolWait(null)
+        return true
+      },
+    },
+    { ttl: 'short', keep_warm: 'tool_waits' },
+  )
+  f.setToolWait(f.now)
+  expect(f.track().tracked).toBe(true)
+  f.advance(150_000)
+  await f.manager.tick()
+  await flushReports()
+  expect(f.sends).toBe(0)
+  expect(f.manager.trackedCount()).toBe(0)
+  expect(f.reports).toEqual([])
+})
+
+test('tool_waits does not read or stop while a real turn holds a due warm', async () => {
+  const f = plannedFixture({}, { ttl: 'short', keep_warm: 'tool_waits' })
+  f.setToolWait(f.now)
+  expect(f.track().tracked).toBe(true)
+  f.advance(150_000)
+  await f.manager.tick()
+  expect(f.sends).toBe(1)
+  const reads = f.toolWaitReads
+  f.setToolWait(null)
+  const realTurn = f.manager.beginRealTurn(f.input.sessionId)
+  try {
+    f.advance(150_000)
+    await f.manager.tick()
+    await flushReports()
+    expect(f.toolWaitReads).toBe(reads)
+    expect(f.sends).toBe(1)
+    expect(f.manager.trackedCount()).toBe(1)
+    expect(f.reports.some(({ kind }) => kind === 'cache_warm_stopped')).toBe(
+      false,
+    )
+  } finally {
+    realTurn.pause()
+  }
+})
+
 test('reservation finishes before dispatch and failures keep their slot without adding cost', async () => {
   const order: string[] = []
   const f = plannedFixture({
@@ -381,6 +480,79 @@ test('known catalogue model always takes the priced auto path and stops before r
   // Opus's cache read costs 1/40 of a one-hour rewrite. Equality refuses warm 40.
   expect(f.sends).toBe(39)
   expect(f.manager.trackedCount()).toBe(0)
+  expect(f.toolWaitReads).toBe(0)
+})
+
+test('tool_waits spends against the auto cap separately for each since', async () => {
+  const f = plannedFixture({}, { ttl: 'long', keep_warm: 'tool_waits' })
+  f.setToolWait(f.now)
+  f.track({ acceptedUsage: { cache_read_input_tokens: 1000 } })
+  const warm = async () => {
+    f.advance(3_300_000)
+    await f.manager.tick()
+  }
+  await warm()
+  const oneWarm = f.target.policyState!.warmCostSoFar
+  expect(oneWarm).toBeGreaterThan(0)
+  await warm()
+  expect(f.target.policyState!.warmCostSoFar).toBe(2 * oneWarm)
+
+  f.setToolWait(f.now)
+  await warm()
+  expect(f.sends).toBe(3)
+  expect(f.target.policyState!.warmCostSoFar).toBe(oneWarm)
+  for (let n = 0; n < 39; n++) await warm()
+  await flushReports()
+  expect(f.sends).toBe(2 + 39)
+  expect(f.manager.warming(f.input.sessionId)).toEqual({
+    on: false,
+    stopReason: 'cost-cap',
+  })
+})
+
+test('unpriced tool_waits keeps the auto idle cutoff even while a tool runs', async () => {
+  const f = plannedFixture({}, { ttl: 'long', keep_warm: 'tool_waits' })
+  f.setToolWait(f.now)
+  f.track()
+  f.advance(3_300_000)
+  await f.manager.tick()
+  expect(f.sends).toBe(1)
+  f.advance(3_300_000)
+  await f.manager.tick()
+  expect(f.sends).toBe(1)
+  expect(f.manager.trackedCount()).toBe(0)
+})
+
+test('restored tool_waits applies saved spend to the first live wait', async () => {
+  const policy = { ttl: 'long', keep_warm: 'tool_waits' } as const
+  const before = plannedFixture({}, policy)
+  before.setToolWait(before.now)
+  before.track({ acceptedUsage: { cache_read_input_tokens: 1000 } })
+  before.advance(3_300_000)
+  await before.manager.tick()
+  const retained = structuredClone(before.target)
+  const spent = retained.policyState!.warmCostSoFar
+  expect(spent).toBeGreaterThan(0)
+
+  const after = plannedFixture({}, policy)
+  after.setPolicy(null)
+  after.setToolWait(after.now)
+  after.advance(6_600_000)
+  expect(after.track({ retained }).tracked).toBe(true)
+  expect(after.toolWaitReads).toBe(0)
+  await after.manager.tick()
+  expect(after.toolWaitReads).toBeGreaterThan(0)
+  expect(after.sends).toBe(1)
+  expect(after.target.policyState!.warmCostSoFar).toBe(2 * spent)
+
+  delete globals[routingKey]
+  after.advance(3_300_000)
+  await after.manager.tick()
+  expect(after.sends).toBe(1)
+  expect(after.manager.warming(after.input.sessionId)).toEqual({
+    on: false,
+    stopReason: 'run-ended',
+  })
 })
 
 test.each([

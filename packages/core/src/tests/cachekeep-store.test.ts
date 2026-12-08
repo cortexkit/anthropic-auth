@@ -123,6 +123,32 @@ async function storeFixture() {
   return { root, store, makeStore, target, claims }
 }
 
+test('restores a tool_waits policy from the restart store', async () => {
+  const { root, store, makeStore, target } = await storeFixture()
+  const restarted = makeStore()
+  const policyState = {
+    ...acceptedPolicy(target.nextPrewarmAt),
+    planned: true,
+    policy: { ttl: 'short', keep_warm: 'tool_waits' } as const,
+    warmCostSoFar: 200,
+  }
+  try {
+    store.changed({ ...target, ttlMs: 300_000, policyState })
+    await store.drain()
+    await store.releaseClaims(() => true)
+    const restored: unknown[] = []
+    await restarted.load(target.nextPrewarmAt, (entry) => {
+      restored.push(entry.policyState)
+      return true
+    })
+    expect(restored).toEqual([policyState])
+  } finally {
+    await restarted.releaseClaims(() => true)
+    await store.releaseClaims(() => true)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('restart summary distinguishes a valid record from an expired record and a future format', async () => {
   const { root, store, makeStore, target } = await storeFixture()
   const now = target.nextPrewarmAt

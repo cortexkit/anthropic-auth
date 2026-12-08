@@ -3473,6 +3473,46 @@ test('planned short warms override local off and child opt-out while preserving 
   })
 })
 
+test('OpenCode 2 tool_waits reads the running tool for the captured session', async () => {
+  const f = await fixture()
+  const key = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const original = globals[key]
+  let wait: { since: number } | null = { since: f.now() }
+  const reads: string[] = []
+  globals[key] = (session: string) => {
+    if (session !== 'ses_oc2_keep') return null
+    return {
+      cache: () => ({ ttl: 'short', keep_warm: 'tool_waits' }),
+      tool_wait: () => {
+        reads.push(session)
+        return wait
+      },
+    }
+  }
+  cleanups.push(() => {
+    if (original === undefined) delete globals[key]
+    else globals[key] = original
+  })
+  await f.store.updateSettings((settings) => ({
+    ...settings,
+    cacheKeep: { enabled: false },
+  }))
+
+  await (await f.live()).text()
+  expect(reads).toEqual([])
+  f.advance(150_000)
+  await f.timers.fireTimeouts()
+  expect(reads).toContain('ses_oc2_keep')
+  expect(f.sent).toHaveLength(1)
+
+  wait = null
+  f.advance(150_000)
+  await f.timers.fireTimeouts()
+  expect(f.sent).toHaveLength(1)
+  expect(keeperFor(f.paths.storageId).manager.trackedCount()).toBe(0)
+})
+
 test('OC2 accepted OAuth reports the final no-cache body even with warming refused', async () => {
   const f = await fixture()
   const usage = spyOn(CacheKeepManager.prototype, 'recordAcceptedUsage')
