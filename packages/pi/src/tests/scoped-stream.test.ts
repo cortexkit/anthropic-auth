@@ -3882,6 +3882,13 @@ test('Pi sticky-balanced routing does not remove a login after an unproved relay
   })
   if (!f.routing) throw new Error('Missing fixture routing')
   f.routing.script.push(routingMain, routingMain, 'no-answer')
+  const runtime = await f.native.service()
+  f.authorize.mockImplementationOnce(async (...args) => {
+    // Let the admission poll save before model authorization gets a newer
+    // fixture receipt. Without saved quota, the next turn may skip the fallback.
+    await runtime.quotaObservations.drain()
+    return PiNativeRuntime.prototype.authorize.call(f.native, ...args)
+  })
   deferCleanup(() => {
     endPiPrimaryTurn(f.path, f.sessionId, true)
     forgetPiMessageThread(f.sessionId)
