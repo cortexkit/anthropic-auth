@@ -90,10 +90,9 @@ import {
   executeLoggingCommand,
   executePrimeCommand,
   executeRoutingCommand,
-  extraUsagePollShowsRoom,
   FALLBACK_BACKGROUND_TICK_MS,
   fallbackAccountUuidForLineage,
-  foregroundExtraUsage,
+  foregroundExtraUsagePolicy,
   formatEnrollmentStatus,
   formatNativeAccountState,
   formatNativeValidationBackoffMessage,
@@ -1829,6 +1828,8 @@ const anthropicAuthPlugin = async (
     scopedAttempt?: NativeCustodyReceipt
     extraUsage?: StickyQuotaBlocker
     extraUsageQuota?: OAuthQuotaSnapshot
+    extraUsageEnabled?: boolean
+    assertBackgroundHandoff?: () => void
   }
   const confirmedForegroundRefusals = new ConfirmedRefusals()
   const overageRefusedThisRequest = new WeakMap<PerfTrace, Set<string>>()
@@ -1845,38 +1846,35 @@ const anthropicAuthPlugin = async (
       !nativeAccountCanServe(account)
     )
       return undefined
-    const login = confirmedRefusalLogin(account)
-    const confirmedReasons = new Set<StickyQuotaBlocker['reason']>()
-    const included =
-      confirmedForegroundRefusals.includedWindowBlocker(
-        login,
-        modelId,
-        quota,
-        undefined,
-        confirmedReasons,
-      ) ?? stickyQuotaBlockerInForce({ quota, modelId })
-    const overage = confirmedForegroundRefusals.extraUsageBlocker(login)
-    const extra =
-      included &&
-      foregroundExtraUsage({
-        quota,
-        storage,
-        accountId: account.id,
-        modelId,
-        confirmedIncluded: included,
-        confirmedReasons,
-        overageRefused: !!overage,
-        routingAdmission:
-          !!sessionId &&
-          hasSharedRouting() &&
-          routingRelay.admitted(sessionId, account),
-      })
-    return {
-      included,
-      extra,
-      blocked:
-        !!overage || (!!included && extraUsagePollShowsRoom(quota) && !extra),
-    }
+    return foregroundExtraUsagePolicy({
+      quota,
+      storage,
+      accountId: account.id,
+      modelId,
+      confirmed: confirmedForegroundRefusals,
+      login: confirmedRefusalLogin(account),
+      routingAdmission:
+        !!sessionId &&
+        hasSharedRouting() &&
+        routingRelay.admitted(sessionId, account),
+    })
+  }
+  function observeExtraUsageSend(
+    authorization: NativeOAuthAuthorization,
+    model: string | undefined,
+    status: number,
+    headers: Headers,
+  ) {
+    if (!authorization.extraUsageEnabled && !authorization.extraUsage) return
+    confirmedForegroundRefusals.observeSend({
+      login: authorization.credentialId,
+      model,
+      status,
+      headers,
+      extraUsageEnabled: authorization.extraUsageEnabled,
+      quota: authorization.extraUsageQuota,
+      attemptedOverage: authorization.extraUsage,
+    })
   }
   function hasSharedRouting() {
     try {
@@ -2206,12 +2204,33 @@ const anthropicAuthPlugin = async (
       result.scopedAttempt,
     )
     if (extraUsage) result.extraUsage = extraUsage
-    if (foreground && getUseExtraUsage(current.policyStorage))
+    if (getUseExtraUsage(current.policyStorage)) {
+      result.extraUsageEnabled = true
       result.extraUsageQuota = routingAccountQuota(
         selected,
         current.policyStorage,
         result.scopedAttempt,
       )
+      if (foreground === false || intent === 'cachekeep' || intent === 'prime')
+        result.assertBackgroundHandoff = () => {
+          if (
+            backgroundExtraUsageBlocked({
+              quota: result.extraUsageQuota,
+              storage: current.policyStorage,
+              modelId,
+              login: result.credentialId,
+              confirmed: confirmedForegroundRefusals,
+              now: runtimeNow(),
+            })
+          )
+            throw intent === 'cachekeep'
+              ? new NativeAccountRefusal('account-policy')
+              : new NativeModelPolicyError(
+                  selected,
+                  getQuotaCheckIntervalMs(current.policyStorage),
+                )
+        }
+    }
     return result
   }
 
@@ -3910,7 +3929,6 @@ const anthropicAuthPlugin = async (
   const recoveryThinking = new RecoveryThinkingStore()
   const roundNotices = createRefusalRoundNotices()
   const currentWarmGateway = () => nativeAccounts.getClaudeGateway?.()
-  const cacheWarmFetch = fetchOAuthModel(currentWarmGateway, requestGzipLatch)
   const cacheKeepManager: CacheKeepManager = new CacheKeepManager({
     loadStorage: () => loadAccounts(accountStoragePath),
     refusalFallbackMode: readRefusalFallbackMode,
@@ -3930,7 +3948,10 @@ const anthropicAuthPlugin = async (
     },
     // Prewarms carry an OAuth bearer: recheck the destination, no redirects.
     // A keep-warm is a model request, so it follows the current gateway.
-    fetchForTarget: () => cacheWarmFetch,
+    fetchForTarget: (_, attempt) =>
+      fetchOAuthModel(currentWarmGateway, requestGzipLatch, () =>
+        cacheKeepScopedAttempts.get(attempt.id)?.assertBackgroundHandoff?.(),
+      ),
     billingRequest: (target, attempt) => {
       const payer = cacheKeepScopedAttempts.get(attempt.id)
       if (!payer) return
@@ -3956,6 +3977,16 @@ const anthropicAuthPlugin = async (
     onTrackedSessionsChanged: async (sessions) => {
       await cacheKeepRegistry.publish(sessions)
       aggregateCacheKeepSessions = await cacheKeepRegistry.list(sessions)
+    },
+    onResponseHeaders: ({ bodyText, status, headers, attempt }) => {
+      const authorization = cacheKeepScopedAttempts.get(attempt.id)
+      if (authorization)
+        observeExtraUsageSend(
+          authorization,
+          parseRequestModel(bodyText),
+          status,
+          headers,
+        )
     },
     onResponse: async ({ target, bodyText, status, receivedAt, attempt }) => {
       const authorization = cacheKeepScopedAttempts.get(attempt.id)
@@ -4331,6 +4362,7 @@ const anthropicAuthPlugin = async (
       // handling; cancellation clears the copied token before cancelling
       // the underlying connection. Prime uses a non-streaming HTTP body.
       const sendPhysical = async () => {
+        physicalAuthorization.assertBackgroundHandoff?.()
         const scope = createProviderErrorResponseScope(
           [primeSecret, ...primeGatewaySecrets],
           'http',
@@ -4339,6 +4371,12 @@ const anthropicAuthPlugin = async (
         const response = await fetchOAuthModel(primeGateway)(
           primeUrl,
           primeInit,
+        )
+        observeExtraUsageSend(
+          physicalAuthorization,
+          resolvedModel,
+          response.status,
+          response.headers,
         )
         delivery.dispatched = true
         return scope.redactResponse(response)
@@ -8423,6 +8461,7 @@ const anthropicAuthPlugin = async (
                   const headers = new Headers(wireHeaders)
                   headers.delete('content-length')
                   if (gateway) applyClaudeGatewayHeaders(headers, gateway)
+                  payer.assertBackgroundHandoff?.()
                   const scope = createProviderErrorResponseScope(
                     [payer.accessToken, ...claudeGatewayHeaderValues(gateway)],
                     streaming ? 'event-stream' : 'http',
@@ -8439,6 +8478,12 @@ const anthropicAuthPlugin = async (
                         body: wireBody,
                         headers,
                       }),
+                    )
+                    observeExtraUsageSend(
+                      payer,
+                      modelForIdentity,
+                      response.status,
+                      response.headers,
                     )
                   } catch (error) {
                     if (error === replan) throw error
@@ -8745,6 +8790,7 @@ const anthropicAuthPlugin = async (
                   relayCacheAcceptance = cacheAcceptance
                   const acceptedBody = body
                   const billing = await billingFor(nextAuthorization, true)
+                  nextAuthorization.assertBackgroundHandoff?.()
                   let refusalCredit: string | undefined
                   if (typeof acceptedBody === 'string') {
                     relayOrigin = {
@@ -8765,6 +8811,7 @@ const anthropicAuthPlugin = async (
                   return {
                     headers: relayHeaders,
                     billing,
+                    beforeDispatch: nextAuthorization.assertBackgroundHandoff,
                     ...(keepCompletedReply && {
                       observePhysicalResponse: (response: Response) =>
                         observeCompletedReply(response, nextAuthorization),
@@ -8776,7 +8823,16 @@ const anthropicAuthPlugin = async (
                         },
                       }),
                     errorSecrets: [nextAuthorization.accessToken],
-                    onUpstreamStatus: (status: number) => {
+                    ...(nextAuthorization.extraUsageEnabled && {
+                      onUpstreamResponse: (status: number, headers: Headers) =>
+                        observeExtraUsageSend(
+                          nextAuthorization,
+                          modelForIdentity,
+                          status,
+                          headers,
+                        ),
+                    }),
+                    onUpstreamStatus: (status) => {
                       routingStatus = status
                       if (
                         status >= 200 &&
@@ -9031,44 +9087,18 @@ const anthropicAuthPlugin = async (
               })
 
               if (
-                !laneStartRequest &&
-                (nativeAuthorization.extraUsage ||
-                  getUseExtraUsage(requestStorage ?? null))
+                nativeAuthorization.extraUsage ||
+                nativeAuthorization.extraUsageEnabled
               ) {
-                const headers = usedDirectFetch
-                  ? response.headers
-                  : (routingHeaders ?? response.headers)
                 const status = usedDirectFetch
                   ? response.status
                   : (routingStatus ?? response.status)
-                const login = nativeAuthorization.credentialId
-                if (status < 300 || status === 429)
-                  confirmedForegroundRefusals.observeIncludedWindows(
-                    login,
-                    modelForIdentity,
-                    headers,
-                  )
-                if (status === 429) {
-                  confirmedForegroundRefusals.observeExtraUsageRefusal({
-                    login,
-                    model: modelForIdentity,
-                    headers,
-                    quota: nativeAuthorization.extraUsageQuota,
-                    attemptedOverage: nativeAuthorization.extraUsage,
-                  })
-                  if (trace && nativeAuthorization.extraUsage) {
-                    const refused =
-                      overageRefusedThisRequest.get(trace) ?? new Set<string>()
-                    refused.add(login)
-                    overageRefusedThisRequest.set(trace, refused)
-                  }
+                if (status === 429 && trace && nativeAuthorization.extraUsage) {
+                  const refused =
+                    overageRefusedThisRequest.get(trace) ?? new Set<string>()
+                  refused.add(nativeAuthorization.credentialId)
+                  overageRefusedThisRequest.set(trace, refused)
                 }
-                confirmedForegroundRefusals.observeResponse(
-                  login,
-                  modelForIdentity,
-                  status,
-                  headers,
-                )
               }
 
               if (usedDirectFetch) {

@@ -901,6 +901,7 @@ export function createNativeCacheKeep(
         authorized.attempt.route !== 'oauth'
       )
         throw new Error('CacheKeep authorization refused')
+      const { provenance } = authorized.attempt
       attempt = {
         ...scope,
         accountId,
@@ -933,6 +934,7 @@ export function createNativeCacheKeep(
       const physical = await manager.reserveWarmDispatch(
         target,
         () => {
+          source.assertBackgroundHandoff?.(provenance)
           stage = 'send'
           return (options.fetch ?? fetch)(request)
         },

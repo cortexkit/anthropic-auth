@@ -852,11 +852,15 @@ const piCacheKeep = new PiCacheKeep(
     fetchImpl: fetchPiOAuth,
     // A keep-warm is a model request, so it follows the current gateway of
     // the target's own runtime.
-    fetchForTarget: (target) => {
+    fetchForTarget: (target, attempt) => {
       const storagePath = target.accountStoragePath ?? getPiAccountStoragePath()
       const fetch = createPiOAuthModelFetch(
         () => piClaudeGatewayFromMemory(storagePath),
         getRequestGzipLatch(getRequestGzipLatchPath(storagePath)),
+        () =>
+          nativePrewarmAttempts
+            .get(attempt.id)
+            ?.served.assertBackgroundHandoff?.(),
       )
       return fetch
     },
@@ -938,6 +942,19 @@ const piCacheKeep = new PiCacheKeep(
         reported: false,
       })
       return rotatedHeaders
+    },
+    onResponseHeaders: ({ attempt, status, headers, bodyText }) => {
+      const entry = nativePrewarmAttempts.get(attempt.id)
+      if (entry?.served.extraUsageEnabled) {
+        const { model } = JSON.parse(bodyText)
+        if (typeof model === 'string')
+          entry.runtime.observeConfirmedResponse(
+            entry.served,
+            model,
+            status,
+            headers,
+          )
+      }
     },
     onResponse: async ({ target, attempt, status, receivedAt, bodyText }) => {
       const entry = nativePrewarmAttempts.get(attempt.id)
@@ -1682,6 +1699,7 @@ async function sendAnthropicRequestAttempt(
     status: number,
     sentModel = physicalModel,
     upstreamConfirmed = true,
+    alreadyRecorded = false,
   ) => {
     // The logical route can be rebound after placement. Attribute the result
     // to the credential that actually got an upstream response.
@@ -1690,7 +1708,7 @@ async function sendAnthropicRequestAttempt(
       options.routingState?.overageRefused?.add(
         piTriedLoginKey(piAttemptLogin(attempt)),
       )
-    if (upstreamConfirmed)
+    if (upstreamConfirmed && !alreadyRecorded)
       native.observeConfirmedResponse(
         attempt,
         sentModel,
@@ -2721,6 +2739,7 @@ async function sendAnthropicRequestAttempt(
         }
       // The login can be removed while billing input is prepared above.
       if (attempt) checkRemovedLogin(attempt)
+      attempt?.assertBackgroundHandoff?.()
       markRoundSent(attempt)
       if (roundRequest)
         roundEngine.reportRoundSend(roundRequest, options.hostRequestId)
@@ -2972,6 +2991,9 @@ async function sendAnthropicRequestAttempt(
             upstream.attempt,
             responseHeaders,
             upstream.status,
+            physicalModel,
+            true,
+            upstream.attempt.background && upstream.attempt.extraUsageEnabled,
           )
       },
       onDumpCreated: (handle) => {
@@ -3022,6 +3044,7 @@ async function sendAnthropicRequestAttempt(
           lifecycle,
         }
         checkRemovedLogin(attempt)
+        attempt.assertBackgroundHandoff?.()
         markRoundSent(attempt)
         if (roundRequest)
           roundEngine.reportRoundSend(roundRequest, options.hostRequestId)
@@ -3031,12 +3054,23 @@ async function sendAnthropicRequestAttempt(
         return {
           headers: authorizedHeaders,
           billing,
+          beforeDispatch: attempt.assertBackgroundHandoff,
           ...(clientRelay && {
             onRefusalCredit: (value: string) => {
               credit = value
             },
           }),
           errorSecrets: [access],
+          ...(attempt.background &&
+            attempt.extraUsageEnabled && {
+              onUpstreamResponse: (status: number, headers: Headers) =>
+                native.observeConfirmedResponse(
+                  attempt,
+                  physicalModel,
+                  status,
+                  headers,
+                ),
+            }),
           onUpstreamStatus: (status) => {
             upstream = { attempt, status }
             if (!clientSource && trackOrdinary && status >= 200 && status < 300)
@@ -3919,6 +3953,7 @@ async function executeWithFallback(
   }
 
   const refusedOAuth = new Set<string>()
+  const refusedLogins = new Set<string>()
   const fallbackRefusalHeaders = new Map<
     string,
     { identity: string | undefined; headers: Headers }
@@ -3979,12 +4014,10 @@ async function executeWithFallback(
       usableOAuth.map((account) => [account.id, account]),
     )
     const oauthRoute = (configured: OAuthAccount) => {
-      if (
-        !routeReady(configured.id) ||
-        (useExtraUsage && refusedOAuth.has(configured.id))
-      )
-        return undefined
+      if (!routeReady(configured.id)) return undefined
       const view = accountView(configured.id)
+      if (useExtraUsage && view && refusedLogins.has(piTriedLoginKey(view)))
+        return undefined
       if (admitsLogin && (!view || !admitsLogin(view))) return undefined
       const account = usableOAuthById.get(configured.id) ?? configured
       const quota = fallbackQuota(account)
@@ -4021,7 +4054,7 @@ async function executeWithFallback(
             options.streamOptions?.sessionId,
             remainingOAuth.filter(
               (account) =>
-                !refusedOAuth.has(account.id) &&
+                (useExtraUsage || !refusedOAuth.has(account.id)) &&
                 isExtra(account) === nextIsExtra &&
                 (nextIsExtra ||
                   !stickyQuotaBlockerInForce({
@@ -4037,9 +4070,17 @@ async function executeWithFallback(
         1,
       )
       if (!account || !routeReady(account.id)) continue
+      let login: PiRoutingLogin | undefined = useExtraUsage
+        ? accountView(account.id)
+        : undefined
       const response = await sendAnthropicRequest({
         ...options,
         oauthAccountId: account.id,
+        ...(useExtraUsage && {
+          onResponseLogin: (served) => {
+            login = served
+          },
+        }),
       })
       const inspected = await firstStreamingError(response)
       const preflight = inspected.preflight
@@ -4050,6 +4091,7 @@ async function executeWithFallback(
       )
         return preflight
       refusedOAuth.add(account.id)
+      if (login) refusedLogins.add(piTriedLoginKey(login))
       if (
         routingMode !== 'sticky-balanced' &&
         (preflight === 'rate_limit_error' || preflight.status === 429)

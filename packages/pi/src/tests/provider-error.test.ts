@@ -9,6 +9,7 @@ import type {
   NativeCustodyClient,
   OAuthQuotaSnapshot,
 } from '@cortexkit/anthropic-auth-core'
+import * as core from '@cortexkit/anthropic-auth-core'
 import {
   __setLogTestSink,
   getLogLevel,
@@ -31,6 +32,7 @@ import {
   __executePiWithFallbackForTest,
   __getPiRoutingServicesForTest,
   __prewarmPiCacheKeepForTest,
+  __sendPiAnthropicRequestForTest,
   __setPiQuotaCallPauseForTest,
   streamCortexKitAnthropic,
 } from '../stream.ts'
@@ -230,8 +232,24 @@ const row = (id: string, accountId: string): ScopedInventoryRow => ({
 })
 
 /** Create a vault primary-account fixture with a changeable credential version. */
-async function vaultFixture(relay?: { fallbackToDirect: boolean } | undefined) {
+async function vaultFixture(
+  relay?: { fallbackToDirect: boolean },
+  extraUsage = false,
+) {
   const { directory, storagePath } = await ownDirectory('pi-provider-error-')
+  if (extraUsage) {
+    const settings = join(directory, 'settings.jsonc')
+    await writeFile(
+      settings,
+      JSON.stringify({
+        schema_version: 1,
+        use_extra_usage: true,
+        quota_enabled: 'on',
+        refresh_enabled: false,
+      }),
+    )
+    process.env.ANTHROPIC_AUTH_SETTINGS_FILE = settings
+  }
   const tokenPath = join(directory, 'pi-enrollment.json')
   process.env.PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE = tokenPath
   await saveNativePiFixture(
@@ -555,6 +573,7 @@ async function orderedExtraFixture(
     fallbacks?: string[]
     background?: boolean
     extraUsage?: boolean
+    budgetAgeMs?: number
   } = {},
 ) {
   recordQuotaPauses()
@@ -593,7 +612,18 @@ async function orderedExtraFixture(
   await saveNativePiFixture(
     {
       version: 1,
-      quota: { mainQuota: quota(options.remaining ?? 0) },
+      quota: {
+        mainQuota: (() => {
+          const row = quota(options.remaining ?? 0)
+          const checkedAt = now - (options.budgetAgeMs ?? 0)
+          return {
+            ...row,
+            checkedAt,
+            five_hour: row.five_hour && { ...row.five_hour, checkedAt },
+            seven_day: row.seven_day && { ...row.seven_day, checkedAt },
+          }
+        })(),
+      },
       accounts,
     },
     storagePath,
@@ -641,6 +671,108 @@ async function orderedExtraFixture(
   }
   return { native, run, poll, refusal, sessionId, reset, storagePath }
 }
+
+test('Pi main-first sends main when the extra-usage budget is stale', async () => {
+  const { run } = await orderedExtraFixture({ budgetAgeMs: 3_600_000 })
+  const sends: string[] = []
+  useFetch(async (url, init) => {
+    if (!url.includes('/messages')) throw new Error(`Unexpected URL: ${url}`)
+    sends.push(authorizationOf(init))
+    return eventStream(healthy('main answered'))
+  })
+  const response = await run()
+  await response.body?.cancel()
+  expect(response.status).toBe(200)
+  expect(sends).toEqual([`Bearer ${MAIN_ACCESS}`])
+})
+
+test('Pi records an overage-only 429 from a lane start', async () => {
+  const { native } = await orderedExtraFixture({ remaining: 100 })
+  const lane = await native.authorize('main', undefined, model.id, 'background')
+  native.observeConfirmedResponse(
+    lane,
+    model.id,
+    429,
+    new Headers({
+      'anthropic-ratelimit-unified-overage-status': 'rejected',
+    }),
+  )
+  await expect(
+    native.authorize('main', undefined, model.id, 'foreground'),
+  ).rejects.toThrow('quota policy')
+})
+
+test('Pi lane start with extra usage on stops if an included refusal arrives during gzip preparation', async () => {
+  const { native, storagePath, reset } = await orderedExtraFixture({
+    remaining: 100,
+  })
+  const first = await native.authorize(
+    'main',
+    undefined,
+    model.id,
+    'foreground',
+  )
+  let sent = 0
+  useFetch(async () => {
+    sent++
+    return eventStream(healthy('unexpected lane send'))
+  })
+  const gzip = spyOn(core, 'sendWithRequestGzip').mockImplementationOnce(
+    async ({ body, headers, send }) => {
+      native.observeConfirmedResponse(
+        first,
+        model.id,
+        429,
+        stickyPaidRefusal(reset).headers,
+      )
+      return send(body, headers)
+    },
+  )
+  try {
+    await expect(
+      __sendPiAnthropicRequestForTest({
+        model,
+        context,
+        storagePath,
+        laneStart: true,
+      }),
+    ).rejects.toThrow()
+    expect(sent).toBe(0)
+    expect(gzip).toHaveBeenCalled()
+  } finally {
+    gzip.mockRestore()
+  }
+})
+
+test('Pi fallback-first tries a replacement login in a refused slot before a paid key with extra usage on', async () => {
+  const { run, storagePath, poll } = await orderedExtraFixture({
+    mode: 'fallback-first',
+    fallbacks: ['backup'],
+    paid: true,
+  })
+  const replacement = 'sk-ant-oat01-extra-new-backup'
+  const sent: string[] = []
+  useFetch(async (url, init) => {
+    if (url.includes('/api/oauth/usage')) return poll(0)
+    const bearer = authorizationOf(init)
+    sent.push(bearer)
+    if (bearer === 'Bearer sk-ant-oat01-extra-backup')
+      return jsonError(429, 'rate_limit_error', 'backup refused')
+    if (bearer === `Bearer ${MAIN_ACCESS}`) {
+      await addSubscription(storagePath, 'backup', replacement, true)
+      return jsonError(429, 'rate_limit_error', 'main refused')
+    }
+    return eventStream(healthy('replacement answered'))
+  })
+  const response = await run()
+  await response.body?.cancel()
+  expect(response.status).toBe(200)
+  expect(sent).toEqual([
+    'Bearer sk-ant-oat01-extra-backup',
+    `Bearer ${MAIN_ACCESS}`,
+    `Bearer ${replacement}`,
+  ])
+})
 
 for (const kind of ['Prime', 'keep-warm', 'lane start'] as const) {
   test(`Pi ${kind} does not send on known exhausted included quota with extra usage on`, async () => {
@@ -838,7 +970,14 @@ test('Pi retries on an included subscription ahead of a warm extra-usage subscri
 })
 
 test('Pi records an extra-usage 429 after rotating a local OAuth credential', async () => {
-  const { native, refusal } = await orderedExtraFixture()
+  const { native, refusal, reset } = await orderedExtraFixture()
+  const included = await native.authorize('main', undefined, model.id)
+  native.observeConfirmedResponse(
+    included,
+    model.id,
+    429,
+    stickyPaidRefusal(reset).headers,
+  )
   const attempt = await native.authorize(
     'main',
     undefined,
@@ -867,6 +1006,52 @@ test('Pi records an extra-usage 429 after rotating a local OAuth credential', as
   const main = snapshot.accounts.find(({ id }) => id === 'main')
   if (!main) throw new Error('Missing fixture login')
   expect(native.foregroundQuota(main, snapshot, model.id)?.blocked).toBe(true)
+})
+
+test('Pi vault rotation preserves the extra-usage exemption from a confirmed included 429', async () => {
+  const { native, service, state } = await vaultFixture(undefined, true)
+  const receipt = await service.authorizeVault('main')
+  const now = Math.floor(Date.now() / 1000) * 1000
+  const reset = now + 3_600_000
+  const first = await native.authorize(
+    'main',
+    undefined,
+    model.id,
+    'foreground',
+  )
+  await service.vault.publish(receipt, {
+    quota: {
+      ...roomInFiveHourWindow(0, now, reset),
+      source: 'poll',
+      accountIdentity: receipt.assertedAccountIdentity,
+      extraUsage: {
+        used: { currency: 'USD', exponent: 2, amountMinor: 100 },
+        limit: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+        exhausted: false,
+      },
+    },
+  })
+  native.observeConfirmedResponse(
+    first,
+    model.id,
+    429,
+    stickyPaidRefusal(reset).headers,
+  )
+  const overage = await native.authorize(
+    'main',
+    undefined,
+    model.id,
+    'foreground',
+  )
+  expect(overage.extraUsage?.reason).toBe('five-hour')
+  await native.report(overage, 401, 'direct')
+  state.version++
+  const rotated = await native.retry('main', overage, undefined, model.id)
+  expect(rotated).toMatchObject({
+    source: 'vault',
+    receipt: { recordVersion: 2 },
+    extraUsage: overage.extraUsage,
+  })
 })
 
 test('Pi rejects a Thalamus pick after an explicit overage-only 429', async () => {

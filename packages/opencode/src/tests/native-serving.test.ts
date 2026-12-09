@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { createAnthropic } from '@ai-sdk/anthropic'
+import * as core from '@cortexkit/anthropic-auth-core'
 import {
   __setLogTestSink,
   ANTHROPIC_OAUTH_ORIGIN_REFUSAL,
@@ -4292,6 +4293,191 @@ for (const kind of ['Prime', 'keep-warm', 'lane start'] as const) {
     expect(served).toEqual(['oauth:anthropic'])
   })
 }
+
+const extraUsageBudget = {
+  used: { currency: 'USD', exponent: 2, amountMinor: 100 },
+  limit: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+  exhausted: false,
+}
+
+test('OC1 main-first does not refuse main because an extra-usage budget is stale', async () => {
+  const checkedAt = Date.now() - 3_600_000
+  const { plugin, served } = await stickyVaultRejectedFirstSend(
+    false,
+    undefined,
+    {
+      fallback: false,
+      acceptFirst: true,
+      useExtraUsage: true,
+      routingMode: 'main-first',
+      quota: () => ({
+        source: 'poll',
+        checkedAt,
+        five_hour: {
+          checkedAt,
+          usedPercent: 100,
+          remainingPercent: 0,
+          resetsAt: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        seven_day: { checkedAt, usedPercent: 0, remainingPercent: 100 },
+        extraUsage: extraUsageBudget,
+      }),
+    },
+  )
+  const response = await sendNative(plugin)
+  await response.body?.cancel()
+  expect(response.status).toBe(200)
+  expect(served).toEqual(['oauth:anthropic'])
+})
+
+test('OC1 records an overage-only 429 from a lane start', async () => {
+  const { plugin, served } = await stickyVaultRejectedFirstSend(
+    false,
+    undefined,
+    {
+      fallback: false,
+      useExtraUsage: true,
+      routingMode: 'main-first',
+      quota: () => ({ source: 'poll', extraUsage: extraUsageBudget }),
+      firstRefusal: (headers) =>
+        Response.json(
+          {},
+          {
+            status: 429,
+            headers: {
+              ...headers,
+              'anthropic-ratelimit-unified-overage-status': 'rejected',
+            },
+          },
+        ),
+    },
+  )
+  const lane = await sendNative(
+    plugin,
+    undefined,
+    'oc1-lane-denial',
+    false,
+    undefined,
+    { [LANE_START_REQUEST_HEADER]: '1' },
+  )
+  await lane.text()
+  expect(lane.status).toBe(429)
+  expect(served).toEqual(['oauth:anthropic'])
+  const next = await sendNative(plugin, undefined, 'oc1-after-lane')
+  await next.text()
+  expect(next.ok).toBe(false)
+  expect(served).toEqual(['oauth:anthropic'])
+})
+
+test('OC1 rotates a vault token without losing the exemption from an included 429', async () => {
+  const reset = Math.floor(Date.now() / 1000) * 1000 + 3_600_000
+  let rotate: () => void = () => {}
+  let sends = 0
+  const { plugin, served, fixture } = await stickyVaultRejectedFirstSend(
+    false,
+    (response) => {
+      if (response.status === 401) rotate()
+    },
+    {
+      fallback: false,
+      useExtraUsage: true,
+      repeatRefusal: true,
+      routingMode: 'main-first',
+      quota: () => ({ source: 'poll', extraUsage: extraUsageBudget }),
+      firstRefusal: (headers) => {
+        switch (++sends) {
+          case 1:
+            return Response.json(
+              {
+                type: 'error',
+                error: { type: 'rate_limit_error', message: 'Weekly limit' },
+              },
+              {
+                status: 429,
+                headers: {
+                  ...headers,
+                  'anthropic-ratelimit-unified-7d-status': 'rejected',
+                  'anthropic-ratelimit-unified-7d-reset': String(reset / 1000),
+                },
+              },
+            )
+          case 2:
+            return Response.json(
+              {
+                type: 'error',
+                error: {
+                  type: 'authentication_error',
+                  message: 'Expired token',
+                },
+              },
+              { status: 401, headers },
+            )
+          default:
+            return Response.json(
+              { content: [], usage: { input_tokens: 1, output_tokens: 1 } },
+              { headers },
+            )
+        }
+      },
+    },
+  )
+  rotate = fixture.rotateVault
+  const refusal = await sendNative(plugin, undefined, 'oc1-included-refusal')
+  await refusal.body?.cancel()
+  expect(refusal.status).toBe(429)
+  const rotated = await sendNative(plugin, undefined, 'oc1-extra-retry')
+  await rotated.body?.cancel()
+  expect(rotated.status).toBe(200)
+  expect(served).toEqual(Array(3).fill('oauth:anthropic'))
+})
+
+test('OC1 lane start with extra usage on stops if an included refusal arrives during gzip preparation', async () => {
+  const reset = Math.floor(Date.now() / 1000) * 1000 + 3_600_000
+  const { plugin, served } = await stickyVaultRejectedFirstSend(
+    false,
+    undefined,
+    {
+      fallback: false,
+      useExtraUsage: true,
+      routingMode: 'main-first',
+      quota: () => ({ source: 'poll', extraUsage: extraUsageBudget }),
+      firstRefusal: (headers) =>
+        Response.json(
+          {},
+          {
+            status: 429,
+            headers: {
+              ...headers,
+              'anthropic-ratelimit-unified-7d-status': 'rejected',
+              'anthropic-ratelimit-unified-7d-reset': String(reset / 1000),
+            },
+          },
+        ),
+    },
+  )
+  const gzip = spyOn(core, 'sendWithRequestGzip').mockImplementationOnce(
+    async ({ body, headers, send }) => {
+      const refusal = await sendNative(
+        plugin,
+        undefined,
+        'oc1-overlapping-refusal',
+      )
+      await refusal.text()
+      expect(refusal.status).toBe(429)
+      return send(body, headers)
+    },
+  )
+  try {
+    await expect(
+      sendNative(plugin, undefined, 'oc1-after-gzip', false, undefined, {
+        [LANE_START_REQUEST_HEADER]: '1',
+      }),
+    ).rejects.toThrow('under current quota policy')
+    expect(served).toEqual(['oauth:anthropic'])
+  } finally {
+    gzip.mockRestore()
+  }
+})
 
 for (const fallback of [false, true]) {
   test(`OC1 skips an extra-usage login after a real overage denial (backup: ${fallback})`, async () => {

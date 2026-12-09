@@ -12445,6 +12445,117 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     ).rejects.toThrow()
   })
 
+  test('OC2 records an overage-only 429 from a lane start', async () => {
+    const fixture = await local(undefined, cleanups, false, {
+      use_extra_usage: true,
+    })
+    await publishQuota(fixture.runtime, 100, wholeSecond() + hour, extraBudget)
+    const native = source(fixture.runtime, fixture.paths)
+    const host = await retryHost(native, { wire: createNativeWirePolicy() })
+    await host.observe([contextText('user', LANE_START_TEXT, 'msg_lane')])
+    expect((await host.modelHeaders())[LANE_START_REQUEST_HEADER]).toBe('1')
+    await host.response(await host.send(), 429, scope, {
+      'anthropic-ratelimit-unified-overage-status': 'rejected',
+    })
+    expect(
+      await native.authorizeAccount(
+        { ...scope, sessionID: 'after-lane-denial' },
+        'main',
+      ),
+    ).toBeUndefined()
+  })
+
+  test('OC2 rechecks background admission after request preparation', async () => {
+    const fixture = await local(undefined, cleanups, false, {
+      use_extra_usage: true,
+    })
+    const reset = wholeSecond() + hour
+    await publishQuota(fixture.runtime, 100, reset, extraBudget)
+    const native = source(fixture.runtime, fixture.paths)
+    const host = await retryHost(native)
+    const foreground = await host.send()
+    const sign = native.onRequestPrepared!
+    spyOn(native, 'onRequestPrepared').mockImplementationOnce(async (input) => {
+      await host.response(foreground, 429, scope, weeklyRejected(reset))
+      return sign(input)
+    })
+    await expect(
+      host.send({
+        ...scope,
+        sessionID: 'prime-after-admission',
+        agent: 'prime',
+      }),
+    ).rejects.toThrow('account-policy')
+  })
+
+  test('OC2 ignores a previous overage denial when the budget poll becomes stale', async () => {
+    const fixture = await local(undefined, cleanups, false, {
+      use_extra_usage: true,
+    })
+    const now = wholeSecond()
+    const native = source(fixture.runtime, fixture.paths)
+    const host = await retryHost(native)
+    await atTime(now, async () => {
+      await publishQuota(fixture.runtime, 100, now + hour, extraBudget)
+      await host.response(await host.send(), 429, scope, {
+        'anthropic-ratelimit-unified-overage-status': 'rejected',
+      })
+    })
+    await atTime(now + 301_000, async () => {
+      expect(
+        await native.authorizeAccount(
+          { ...scope, sessionID: 'after-stale-budget' },
+          'main',
+        ),
+      ).toMatchObject({ route: 'oauth' })
+    })
+  })
+
+  test('OC2 rotates a vault token without losing the exemption from an included 429', async () => {
+    const fixture = await vault([7])
+    await fixture.runtime.updateSettings((settings) => ({
+      ...settings,
+      routing: { mode: 'main-first', useExtraUsage: true },
+    }))
+    const receipt = await fixture.runtime.authorizeVault('main')
+    const checkedAt = wholeSecond()
+    const reset = checkedAt + hour
+    await fixture.runtime.vault.publish(receipt, {
+      quota: {
+        accountIdentity: receipt.assertedAccountIdentity,
+        source: 'poll',
+        checkedAt,
+        extraUsage: extraBudget,
+        five_hour: { checkedAt, usedPercent: 0, remainingPercent: 100 },
+        seven_day: {
+          checkedAt,
+          usedPercent: 0,
+          remainingPercent: 100,
+          resetsAt: new Date(reset).toISOString(),
+        },
+      },
+    })
+    const native = source(fixture.runtime, fixture.paths)
+    const host = await retryHost(native)
+    await host.response(await host.send(), 429, scope, weeklyRejected(reset))
+    const retryScope = { ...scope, sessionID: 'extra-usage-vault-rotation' }
+    const overage = await host.send(retryScope)
+    const get = fixture.client.getScoped.bind(fixture.client)
+    fixture.client.getScoped = async (input) => ({
+      ...(await get(input)),
+      material: 'sk-ant-oat01-vault-8',
+      recordVersion: 8,
+    })
+    await host.response(overage, 401, retryScope)
+    expect(await host.retry(true, retryScope)).toEqual({
+      retry: true,
+      delay: 0,
+    })
+    expect((await host.send(retryScope)).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-vault-8',
+    )
+  })
+
   test('OC2 keeps an extra-usage pin but places a new session on included quota', async () => {
     const fixture = await local(undefined, cleanups, false, {
       use_extra_usage: true,

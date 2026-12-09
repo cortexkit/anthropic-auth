@@ -9,8 +9,7 @@ import {
   confirmedRefusalLogin,
   createNativeUsagePublisher,
   decidePiStateLayout,
-  extraUsagePollShowsRoom,
-  foregroundExtraUsage,
+  foregroundExtraUsagePolicy,
   formatNativeValidationBackoffMessage,
   getAccountStatePath,
   getHostClaustrumEnrollmentPaths,
@@ -58,7 +57,6 @@ import {
   type SettingsService,
   type StickyQuotaBlocker,
   setLogLevel,
-  stickyQuotaBlockerInForce,
 } from '@cortexkit/anthropic-auth-core'
 import {
   getPiAccountStoragePath,
@@ -90,6 +88,7 @@ export type PiNativeAttempt = (
   extraUsageEnabled?: boolean
   extraUsageQuota?: OAuthQuotaSnapshot
   background?: boolean
+  assertBackgroundHandoff?: () => void
 }
 
 export function piAttemptAccessToken(attempt: PiNativeAttempt): string {
@@ -117,36 +116,16 @@ function foregroundQuota(
     !nativeAccountCanServe(account)
   )
     return undefined
-  const login = confirmedRefusalLogin(account)
-  const confirmedReasons = new Set<StickyQuotaBlocker['reason']>()
-  const included =
-    confirmed?.includedWindowBlocker(
-      login,
-      modelId,
-      quota,
-      undefined,
-      confirmedReasons,
-    ) ?? stickyQuotaBlockerInForce({ quota, modelId })
-  const overage = confirmed?.extraUsageBlocker(login)
-  const extra =
-    included &&
-    foregroundExtraUsage({
-      quota,
-      storage: current.policyStorage,
-      accountId: account.id,
-      modelId,
-      confirmedIncluded: included,
-      confirmedReasons,
-      overageRefused: !!overage,
-      routingAdmission:
-        !!routingChoice && routingChoiceMatches(routingChoice, account),
-    })
-  return {
-    included,
-    extra,
-    blocked:
-      !!overage || (!!included && extraUsagePollShowsRoom(quota) && !extra),
-  }
+  return foregroundExtraUsagePolicy({
+    quota,
+    storage: current.policyStorage,
+    accountId: account.id,
+    modelId,
+    confirmed,
+    login: confirmedRefusalLogin(account),
+    routingAdmission:
+      !!routingChoice && routingChoiceMatches(routingChoice, account),
+  })
 }
 
 function requestPolicy(
@@ -600,15 +579,34 @@ export class PiNativeRuntime {
     const extraUsageMetadata = (
       row: NativeAccountSnapshot['accounts'][number],
       view: NativeAccountSnapshot,
-    ) =>
-      intent === 'foreground' && getUseExtraUsage(view.policyStorage)
-        ? {
-            extraUsageEnabled: true,
-            extraUsageQuota: row.quota,
+      login: string,
+    ) => {
+      if (intent === 'serve' || !getUseExtraUsage(view.policyStorage)) return {}
+      const sameLogin = confirmedRefusalLogin(row) === login
+      return {
+        extraUsageEnabled: true,
+        extraUsageQuota: sameLogin ? row.quota : undefined,
+        ...(intent === 'foreground' &&
+          sameLogin && {
             extraUsage: this.foregroundQuota(row, view, modelId, routingChoice)
               ?.extra,
-          }
-        : {}
+          }),
+        ...((background || intent === 'background') && {
+          assertBackgroundHandoff: () => {
+            if (
+              backgroundExtraUsageBlocked({
+                quota: sameLogin ? row.quota : undefined,
+                storage: view.policyStorage,
+                modelId,
+                login,
+                confirmed: this.confirmedRefusals,
+              })
+            )
+              throw new NativeAccountRefusal('account-policy')
+          },
+        }),
+      }
+    }
     if (policy(account, snapshot).status === 'blocked')
       throw background
         ? new NativeAccountRefusal('account-policy')
@@ -667,7 +665,7 @@ export class PiNativeRuntime {
         source: 'vault',
         accountIdentity: receipt.assertedAccountIdentity,
         receipt,
-        ...extraUsageMetadata(admitted, current),
+        ...extraUsageMetadata(admitted, current, receipt.credentialId),
         ...((background || intent === 'background') && { background: true }),
       }
     }
@@ -694,7 +692,11 @@ export class PiNativeRuntime {
       source: 'local',
       accountIdentity: admission.binding.identity,
       admission,
-      ...extraUsageMetadata(account, snapshot),
+      ...extraUsageMetadata(
+        account,
+        snapshot,
+        localMessageThreadCredential(admission.binding),
+      ),
       ...((background || intent === 'background') && { background: true }),
     }
   }
@@ -718,7 +720,7 @@ export class PiNativeRuntime {
       routingChoice,
       this.confirmedRefusals,
       heldChoice,
-      !!served.extraUsageEnabled,
+      !!served.extraUsageEnabled && !served.background,
       served.background,
     )
     // Rotation changes the token, not the quota evidence for the login.
@@ -727,6 +729,7 @@ export class PiNativeRuntime {
           extraUsage: served.extraUsage,
           extraUsageEnabled: true,
           extraUsageQuota: served.extraUsageQuota,
+          assertBackgroundHandoff: served.assertBackgroundHandoff,
         }
       : {}
     if (served.source === 'vault') {
@@ -765,7 +768,14 @@ export class PiNativeRuntime {
               accountIdentity: decision.receipt.assertedAccountIdentity,
               credentialId: decision.receipt.credentialId,
             })
-          : this.confirmedRefusals.blocker(
+          : !(
+              !served.background &&
+              served.extraUsageEnabled &&
+              admitted.credentialId === decision.receipt.credentialId &&
+              this.foregroundQuota(admitted, after, modelId, routingChoice)
+                ?.extra
+            ) &&
+            this.confirmedRefusals.blocker(
               decision.receipt.credentialId,
               modelId,
               admitted.credentialId === decision.receipt.credentialId
@@ -851,25 +861,15 @@ export class PiNativeRuntime {
     status: number,
     headers: Headers,
   ): void {
-    if (attempt.extraUsageEnabled) {
-      const login = servingLogin(attempt)
-      if (status < 300 || status === 429)
-        this.confirmedRefusals.observeIncludedWindows(login, model, headers)
-      if (status === 429)
-        this.confirmedRefusals.observeExtraUsageRefusal({
-          login,
-          model,
-          headers,
-          quota: attempt.extraUsageQuota,
-          attemptedOverage: attempt.extraUsage,
-        })
-    }
-    this.confirmedRefusals.observeResponse(
-      servingLogin(attempt),
+    this.confirmedRefusals.observeSend({
+      login: servingLogin(attempt),
       model,
       status,
       headers,
-    )
+      extraUsageEnabled: attempt.extraUsageEnabled,
+      quota: attempt.extraUsageQuota,
+      attemptedOverage: attempt.extraUsage,
+    })
   }
 
   foregroundQuota(

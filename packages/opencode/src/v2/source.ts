@@ -15,7 +15,8 @@ import {
   DEFAULT_REFUSAL_FALLBACK_MODE,
   decideStickyQuotaFailure,
   effectiveRelayTransport,
-  foregroundExtraUsage,
+  extraUsagePollIsFresh,
+  foregroundExtraUsagePolicy,
   formatNativeValidationBackoffMessage,
   getClaudeCodeIdentityForVerifiedAccount,
   getKillswitchThresholdsForAccount,
@@ -35,6 +36,7 @@ import {
   logRetryAccountChoice,
   MAX_HOST_RETRY_MS,
   type NativeAccountPolicy,
+  NativeAccountRefusal,
   type NativeAccountRefusalReason,
   type NativeAccountRuntime,
   type NativeAccountSnapshot,
@@ -1351,9 +1353,15 @@ export function createNativeAnthropicSource(
   const overageBlocker = (
     account: NativeAccountView,
     snapshot: NativeAccountSnapshot,
+    modelID: string,
   ) =>
-    getUseExtraUsage(snapshot.policyStorage)
-      ? confirmedRefusals.extraUsageBlocker(confirmedRefusalLogin(account))
+    getUseExtraUsage(snapshot.policyStorage) &&
+    extraUsagePollIsFresh(account.quota, snapshot.policyStorage)
+      ? confirmedRefusals.extraUsageBlocker(
+          confirmedRefusalLogin(account),
+          undefined,
+          modelID,
+        )
       : undefined
   const isBackground = (scope: NativeAnthropicSendScope) =>
     scope.agent === 'cachekeep' || scope.agent === 'prime' || scope.laneStart
@@ -1371,22 +1379,6 @@ export function createNativeAnthropicSource(
       login: confirmedRefusalLogin(account),
       confirmed: confirmedRefusals,
     })
-  const includedForExtraUsage = (
-    scope: RequestScope,
-    account: NativeAccountView,
-    snapshot: NativeAccountSnapshot,
-    modelID: string,
-    confirmedReasons?: Set<StickyQuotaBlocker['reason']>,
-  ) => {
-    const raw = confirmedRefusals.includedWindowBlocker(
-      confirmedRefusalLogin(account),
-      modelID,
-      account.quota,
-      undefined,
-      confirmedReasons,
-    )
-    return exhaustionInForce(scope, account, snapshot, modelID, true) ?? raw
-  }
   const extraUsageFor = (
     scope: RequestScope,
     account: NativeAccountView,
@@ -1400,23 +1392,22 @@ export function createNativeAnthropicSource(
       account.type !== 'oauth'
     )
       return undefined
-    const confirmedReasons = new Set<StickyQuotaBlocker['reason']>()
-    return foregroundExtraUsage({
+    return foregroundExtraUsagePolicy({
       quota: account.quota,
       storage: snapshot.policyStorage,
       accountId: account.id,
       modelId: modelID,
-      confirmedIncluded: includedForExtraUsage(
+      confirmed: confirmedRefusals,
+      login: confirmedRefusalLogin(account),
+      requestIncluded: exhaustionInForce(
         scope,
         account,
         snapshot,
         modelID,
-        confirmedReasons,
+        true,
       ),
-      confirmedReasons,
-      overageRefused: !!overageBlocker(account, snapshot),
       routingAdmission: routingRelay.admitted(scope.sessionID, account),
-    })
+    })?.extra
   }
   const foregroundPolicy = (
     scope: RequestScope,
@@ -1871,7 +1862,7 @@ export function createNativeAnthropicSource(
       account.type !== route ||
       !eligible(account, current, modelID, scope, extraRules) ||
       (send && isRemoved(scope, send.routingLogin)) ||
-      overageBlocker(account, current) ||
+      overageBlocker(account, current, modelID) ||
       (!usesExtra &&
         !underHold &&
         confirmedBlocker(
@@ -2496,7 +2487,7 @@ export function createNativeAnthropicSource(
               snapshot,
               modelID,
               input.phase === 'retry',
-            ) ?? overageBlocker(account, snapshot)
+            ) ?? overageBlocker(account, snapshot, modelID)
           if (input.phase === 'retry')
             checkedHostBlockers.set(
               account.id,
@@ -2564,7 +2555,8 @@ export function createNativeAnthropicSource(
               : undefined
           const retainMs =
             account && isLastRefuser(account) ? retainDelay(account) : undefined
-          const overageDenied = account && overageBlocker(account, snapshot)
+          const overageDenied =
+            account && overageBlocker(account, snapshot, modelID)
           if (overageDenied) refusedRoutingPick = true
           const acceptsRoutingPick = (pick: NativeAccountView) => {
             if (
@@ -3322,7 +3314,7 @@ export function createNativeAnthropicSource(
       if (
         !account ||
         !eligible(account, snapshot, modelID, scope, extraRules) ||
-        overageBlocker(account, snapshot) ||
+        overageBlocker(account, snapshot, modelID) ||
         (!usesExtra &&
           !underHold &&
           confirmedBlocker(
@@ -3434,10 +3426,7 @@ export function createNativeAnthropicSource(
         relayFallback,
         quota: account.quota,
         ...(usesExtra && { extraUsage: usesExtra }),
-        extraUsageEnabled:
-          !extraSend &&
-          !isBackground(scope) &&
-          getUseExtraUsage(snapshot.policyStorage),
+        extraUsageEnabled: getUseExtraUsage(snapshot.policyStorage),
         ...(heldClaim !== undefined && { heldFrom: heldClaim }),
       }
       if (account.type === 'api') {
@@ -3667,9 +3656,21 @@ export function createNativeAnthropicSource(
         },
         ...(input.laneStart && {
           extraUsage: undefined,
-          extraUsageEnabled: false,
         }),
       })
+    },
+    assertBackgroundHandoff(provenance) {
+      const state = states.get(provenance)
+      if (
+        state?.snapshot &&
+        backgroundBlocked(
+          state.scope,
+          state.account,
+          state.snapshot,
+          state.scope.modelID,
+        )
+      )
+        throw new NativeAccountRefusal('account-policy')
     },
     commitRequest(input) {
       // The send is now handed to the host. Its attempt keeps the claim until
@@ -3966,25 +3967,16 @@ export function createNativeAnthropicSource(
       if (state) {
         const login = input.route === 'oauth' && servingLogin(input.provenance)
         if (login) {
-          if (
-            state.extraUsageEnabled &&
-            (input.status < 300 || input.status === 429)
-          )
-            confirmedRefusals.observeIncludedWindows(
-              login,
-              state.scope.modelID,
-              headers,
-              receivedAt,
-            )
-          if (input.status === 429 && state.extraUsageEnabled)
-            confirmedRefusals.observeExtraUsageRefusal({
-              login,
-              model: state.scope.modelID,
-              headers,
-              quota: state.account.quota,
-              attemptedOverage: state.extraUsage,
-              now: receivedAt,
-            })
+          confirmedRefusals.observeSend({
+            login,
+            model: state.scope.modelID,
+            status: input.status,
+            headers,
+            extraUsageEnabled: state.extraUsageEnabled,
+            quota: state.account.quota,
+            attemptedOverage: state.extraUsage,
+            now: receivedAt,
+          })
           if (input.status === 429 && state.extraUsage) {
             // Do not reconsider the login inside this request even if the
             // included window resets while the host is retrying.
@@ -3993,13 +3985,6 @@ export function createNativeAnthropicSource(
               servingRoutingLogin(state, input.provenance),
             )
           }
-          confirmedRefusals.observeResponse(
-            login,
-            state.scope.modelID,
-            input.status,
-            headers,
-            receivedAt,
-          )
         }
         if (
           input.route === 'oauth' &&

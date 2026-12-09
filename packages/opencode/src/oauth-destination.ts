@@ -154,10 +154,12 @@ export function fetchOAuthPhysical(gateway?: ClaudeGateway): typeof fetch {
 export function fetchOAuthModel(
   gateway: ClaudeGateway | undefined | (() => ClaudeGateway | undefined),
   requestGzipLatch?: RequestGzipLatch,
+  beforeDispatch?: () => void,
 ): typeof fetch {
   return createClaudeModelFetch({
     origin: () => originOptions(),
     gateway,
     requestGzipLatch,
+    beforeDispatch,
   })
 }

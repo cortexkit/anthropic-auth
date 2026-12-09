@@ -21,11 +21,14 @@ const MAX_LOGINS = 256
 const MAX_WINDOWS = 8
 const WINDOW_STATUS =
   /^anthropic-ratelimit-unified-(5h|7d|7d[_-](fable|mythos|opus|sonnet|haiku))-status$/
+const WINDOW_RESET =
+  /^anthropic-ratelimit-unified-(5h|7d|7d[_-](fable|mythos|opus|sonnet|haiku))-reset$/
 const MODEL_FAMILY =
   /(?:^|[-_.\s])(fable|mythos|opus|sonnet|haiku)(?=$|[-_.\s])/
 
 type WindowKind = '5h' | '7d' | ClaudeModelFamily
 type Refusal = { resetAt: number; recordedAt: number }
+type OverageWindow = WindowKind | 'login'
 
 function modelFamily(model: string | undefined) {
   return model === undefined
@@ -35,6 +38,17 @@ function modelFamily(model: string | undefined) {
 
 function covers(kind: WindowKind, family: string | undefined) {
   return kind === '5h' || kind === '7d' || kind === family
+}
+
+function headerResets(headers: Headers, now: number) {
+  const resets = new Map<WindowKind, number>()
+  for (const [name, value] of headers) {
+    const match = WINDOW_RESET.exec(name)
+    if (!match || !value.trim()) continue
+    const resetAt = new Date(Number(value) * 1000).getTime()
+    if (resetAt > now) resets.set((match[2] ?? match[1]) as WindowKind, resetAt)
+  }
+  return resets
 }
 
 function trimOldest<K, V>(entries: Map<K, V>, limit: number) {
@@ -54,10 +68,8 @@ export function confirmedRefusalLogin(account: NativeAccountView) {
 export class ConfirmedRefusals {
   private readonly logins = new Map<string, Map<WindowKind, Refusal>>()
   private readonly includedWindows = new Map<string, Map<WindowKind, Refusal>>()
-  private readonly overage = new Map<
-    string,
-    { resetAt: number; limitName: string }
-  >()
+  private readonly knownResets = new Map<string, Map<WindowKind, number>>()
+  private readonly overage = new Map<string, Map<OverageWindow, number>>()
 
   observeExtraUsageRefusal(input: {
     login: string
@@ -81,41 +93,60 @@ export class ConfirmedRefusals {
       now,
     })
     const included = headerBlocker ?? input.attemptedOverage
-    const { quota, model } = input
-    const field =
+    const { login, quota, model } = input
+    const kind =
       included?.reason === 'five-hour'
-        ? 'five_hour'
+        ? '5h'
         : included?.reason === 'seven-day'
-          ? 'seven_day'
-          : 'scoped'
+          ? '7d'
+          : included?.reason === 'model-scoped'
+            ? (modelFamily(model) as ClaudeModelFamily | undefined)
+            : undefined
     const window =
-      field === 'scoped'
-        ? getScopedQuotaWindowForModel(quota, model)
-        : quota?.[field]
-    const pollReset = !included
-      ? stickyQuotaBlockerInForce({ quota, modelId: model, now })?.resetAt
-      : quotaFieldSource(quota, field) === 'poll'
-        ? parseQuotaResetTime(window?.resetsAt ?? '')
-        : undefined
-    // A poll can show budget even after an organization or model denied the
-    // spend. Only the end of the included window clears that refusal.
+      kind === '5h'
+        ? quota?.five_hour
+        : kind === '7d'
+          ? quota?.seven_day
+          : getScopedQuotaWindowForModel(quota, model)
+    // A reset for a different included limit cannot date this denial.
     const resetAt =
-      headerBlocker?.resetAt ??
-      (pollReset !== undefined && pollReset > now ? pollReset : now + 3_600_000)
-    for (const [login, denial] of this.overage)
-      if (denial.resetAt <= now) this.overage.delete(login)
-    this.overage.set(input.login, { resetAt, limitName: 'extra usage' })
+      (kind &&
+        [
+          headerBlocker?.resetAt,
+          headerResets(input.headers, now).get(kind),
+          input.attemptedOverage?.reason === included?.reason
+            ? input.attemptedOverage?.resetAt
+            : undefined,
+          this.knownResets.get(login)?.get(kind),
+          this.includedWindows.get(login)?.get(kind)?.resetAt,
+          this.logins.get(login)?.get(kind)?.resetAt,
+          parseQuotaResetTime(window?.resetsAt ?? ''),
+        ].find((reset) => reset !== undefined && reset > now)) ||
+      now + 3_600_000
+    const windows = this.overage.get(login) ?? new Map<OverageWindow, number>()
+    windows.set(kind ?? 'login', resetAt)
+    this.overage.delete(login)
+    this.overage.set(login, windows)
+    trimOldest(this.overage, MAX_LOGINS)
   }
 
-  extraUsageBlocker(login: string | undefined, now = Date.now()) {
+  extraUsageBlocker(
+    login: string | undefined,
+    now = Date.now(),
+    model?: string,
+  ) {
     if (login === undefined) return undefined
-    const denial = this.overage.get(login)
-    if (!denial) return undefined
-    if (denial.resetAt <= now) {
-      this.overage.delete(login)
-      return undefined
+    const windows = this.overage.get(login)
+    if (!windows) return undefined
+    const family = modelFamily(model)
+    let resetAt = 0
+    for (const [kind, reset] of windows) {
+      if (reset <= now) windows.delete(kind)
+      else if (kind === 'login' || covers(kind, family))
+        resetAt = Math.max(resetAt, reset)
     }
-    return denial
+    if (!windows.size) this.overage.delete(login)
+    return resetAt > 0 ? { resetAt, limitName: 'extra usage' } : undefined
   }
 
   observeIncludedWindows(
@@ -127,6 +158,14 @@ export class ConfirmedRefusals {
     // Keep raw proof separate from the display-rounded header snapshot. A
     // successful response can also show that it used the last included quota.
     const { quota } = classifyQuotaExhaustionFromHeaders(headers, model, now)
+    const resets = headerResets(headers, now)
+    if (resets.size) {
+      const known = this.knownResets.get(login) ?? new Map<WindowKind, number>()
+      for (const [kind, resetAt] of resets) known.set(kind, resetAt)
+      this.knownResets.delete(login)
+      this.knownResets.set(login, known)
+      trimOldest(this.knownResets, MAX_LOGINS)
+    }
     const scoped = quota.scoped?.[0]
     const windows =
       this.includedWindows.get(login) ?? new Map<WindowKind, Refusal>()
@@ -147,6 +186,25 @@ export class ConfirmedRefusals {
     this.includedWindows.delete(login)
     this.includedWindows.set(login, windows)
     trimOldest(this.includedWindows, MAX_LOGINS)
+  }
+
+  observeSend(input: {
+    login: string
+    model?: string
+    status: number
+    headers: Headers
+    extraUsageEnabled?: boolean
+    quota?: OAuthQuotaSnapshot
+    attemptedOverage?: StickyQuotaBlocker
+    now?: number
+  }) {
+    const { login, model, status, headers, now = Date.now() } = input
+    if (input.extraUsageEnabled || input.attemptedOverage) {
+      if ((status >= 200 && status < 300) || status === 429)
+        this.observeIncludedWindows(login, model, headers, now)
+      if (status === 429) this.observeExtraUsageRefusal({ ...input, now })
+    }
+    this.observeResponse(login, model, status, headers, now)
   }
 
   includedWindowBlocker(

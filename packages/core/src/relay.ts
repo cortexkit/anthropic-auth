@@ -168,12 +168,16 @@ type RelaySendResult = {
 export type RelayAttemptAuthorization = {
   headers: Headers
   billing?: AnthropicBillingRequest
+  /** Refuse a physical send if its admission changed after authorization. */
+  beforeDispatch?: () => void
   /** Receives the single-use token that credits a retry for this refusal; the returned response never contains it. */
   onRefusalCredit?: (credit: string) => void
   /** Observe the guarded upstream body before billing, without reading ahead. */
   observePhysicalResponse?: (response: Response) => Response
   /** Called only for a genuine upstream response, never optimistic/transport status. */
   onUpstreamStatus?: (status: number) => void
+  /** Observes the status and headers of this physical upstream response. */
+  onUpstreamResponse?: (status: number, headers: Headers) => void
   /**
    * Additional exact credentials this physical attempt sends upstream, used
    * only to scrub provider error material echoed back for this attempt. The
@@ -187,6 +191,16 @@ export type AuthorizeRelayAttempt = () => Promise<RelayAttemptAuthorization>
 class RelayAuthorizationError extends Error {
   constructor(readonly failure: unknown) {
     super('Relay request authorization failed')
+  }
+}
+
+function admitRelayDispatch(
+  authorization: RelayAttemptAuthorization | undefined,
+) {
+  try {
+    authorization?.beforeDispatch?.()
+  } catch (error) {
+    throw new RelayAuthorizationError(error)
   }
 }
 
@@ -647,8 +661,13 @@ async function postRelayAttempt(
   )
   let raw: Response
   try {
+    admitRelayDispatch(authorization)
     raw = await postRelay(config, payload, signal)
   } catch (error) {
+    if (error instanceof RelayAuthorizationError) {
+      scope.dispose()
+      throw error
+    }
     const safe = scope.redactError(error)
     scope.dispose()
     throw safe
@@ -776,6 +795,9 @@ async function sendRelayHttp(options: {
   if (upstreamProvenance) {
     try {
       authorization?.onUpstreamStatus?.(response.status)
+    } catch {}
+    try {
+      authorization?.onUpstreamResponse?.(response.status, response.headers)
     } catch {}
   }
   if (!response.ok && response.status >= 500 && config.fallbackToDirect) {
@@ -1304,6 +1326,12 @@ class PersistentRelaySession {
         }
       }
       this.resetPendingTimeout(pending)
+      try {
+        admitRelayDispatch(pending.authorization)
+      } catch (error) {
+        this.failPending(error, false)
+        return
+      }
       socket.send(JSON.stringify(payload))
       if (optimisticResponse) {
         this.resolvePendingResponse(pending, 200, 'OK', {
@@ -1408,6 +1436,7 @@ class PersistentRelaySession {
         relayLog(
           `perf websocket retry_send session=${shortAffinity(this.affinity)} request=${retryPayload.id} previous=${originalId} mode=full_sync retry=${attempt} bodyBytes=${pending.bodyText.length} relayBytes=${JSON.stringify(retryPayload).length}`,
         )
+        admitRelayDispatch(pending.authorization)
         socket.send(JSON.stringify(retryPayload))
       } catch (error) {
         pending.retryingBeforeResponse = false
@@ -1894,6 +1923,12 @@ class PersistentRelaySession {
       pending.responseStartedAt = responseStartedAt
       try {
         pending.authorization?.onUpstreamStatus?.(message.status)
+      } catch {}
+      try {
+        pending.authorization?.onUpstreamResponse?.(
+          message.status,
+          new Headers(message.headers),
+        )
       } catch {}
       relayLog(
         `perf websocket response_start session=${shortAffinity(this.affinity)} request=${pending.payload.id} sentMs=${formatMs(responseStartedAt - pending.sentAt)} upstreamMs=${pending.acceptedAt == null ? 'unknown' : formatMs(responseStartedAt - pending.acceptedAt)} status=${logNumber(message.status)}`,

@@ -6,13 +6,12 @@ import {
   killswitchPassesPolicy,
   type OAuthQuotaSnapshot,
   quotaEnabled,
-  quotaFieldSource,
-  quotaPollCheckedAt,
   quotaSnapshotHasStandardWindows,
   quotaSnapshotPassesPolicy,
   quotaWindowHasReset,
 } from './accounts.ts'
 import type { ConfirmedRefusals } from './confirmed-refusals.ts'
+import { extraUsagePollCheckedAt } from './quota-join.ts'
 import { getUseExtraUsage } from './routing.ts'
 import {
   type StickyQuotaBlocker,
@@ -20,30 +19,69 @@ import {
   stickyQuotaBlockerInForce,
 } from './sticky-routing.ts'
 
-export function extraUsagePollShowsRoom(quota: OAuthQuotaSnapshot | undefined) {
+export function extraUsagePollIsFresh(
+  quota: OAuthQuotaSnapshot | undefined,
+  storage: AccountStorage | null,
+  now = Date.now(),
+) {
+  const pollAt = extraUsagePollCheckedAt(quota, now)
   return (
-    quota?.extraUsage?.exhausted === false &&
-    quotaFieldSource(quota, 'extraUsage') === 'poll' &&
-    quotaPollCheckedAt(quota) > 0
+    pollAt > 0 &&
+    pollAt <= now &&
+    now - pollAt < getQuotaCheckIntervalMs(storage)
   )
 }
 
-export function extraUsagePollHasRoom(
-  quota: OAuthQuotaSnapshot | undefined,
-  storage: AccountStorage | null,
-  modelId?: string,
-  now = Date.now(),
+type ForegroundQuotaInput = {
+  quota: OAuthQuotaSnapshot | undefined
+  storage: AccountStorage | null
+  accountId: string
+  modelId?: string
+  routingAdmission?: boolean
+  now?: number
+}
+
+/** A missing or stale budget leaves foreground admission to the usual quota policy. */
+export function foregroundExtraUsagePolicy(
+  input: ForegroundQuotaInput & {
+    confirmed?: ConfirmedRefusals
+    login?: string
+    requestIncluded?: StickyQuotaBlocker
+  },
 ) {
-  // Fresh response headers can update the included windows, not the budget.
-  const pollAt = quotaPollCheckedAt(quota)
-  return (
-    extraUsagePollShowsRoom(quota) &&
-    pollAt <= now &&
-    now - pollAt < getQuotaCheckIntervalMs(storage) &&
-    (quotaSnapshotHasStandardWindows(quota)
-      ? stickyQuotaAdmissionIsFresh(quota, storage, now, modelId)
-      : !quotaWindowHasReset(getScopedQuotaWindowForModel(quota, modelId), now))
+  const { quota, storage, modelId, confirmed, login, now = Date.now() } = input
+  if (!getUseExtraUsage(storage) || !extraUsagePollIsFresh(quota, storage, now))
+    return undefined
+  const confirmedReasons = new Set<StickyQuotaBlocker['reason']>()
+  const raw = confirmed?.includedWindowBlocker(
+    login,
+    modelId,
+    quota,
+    now,
+    confirmedReasons,
   )
+  const included =
+    input.requestIncluded ??
+    raw ??
+    stickyQuotaBlockerInForce({ quota, modelId, now })
+  const overage = confirmed?.extraUsageBlocker(login, now, modelId)
+  const extra =
+    included &&
+    grantExtraUsage({
+      ...input,
+      now,
+      confirmedIncluded: included,
+      confirmedReasons,
+      overageRefused: !!overage,
+    })
+  return {
+    included,
+    extra,
+    overage,
+    blocked:
+      !!overage ||
+      (!!included && quota?.extraUsage?.exhausted === false && !extra),
+  }
 }
 
 /** Synthetic requests must not charge extra usage when included quota is exhausted. */
@@ -59,31 +97,41 @@ export function backgroundExtraUsageBlocked(input: {
   return (
     getUseExtraUsage(storage) &&
     Boolean(
-      confirmed?.extraUsageBlocker(login, now) ||
+      confirmed?.extraUsageBlocker(login, now, modelId) ||
         confirmed?.includedWindowBlocker(login, modelId, quota, now) ||
         stickyQuotaBlockerInForce({ quota, modelId, now }),
     )
   )
 }
 
-/** Foreground only: returns the included limit the login can serve beyond. */
-export function foregroundExtraUsage(input: {
-  quota: OAuthQuotaSnapshot | undefined
-  storage: AccountStorage | null
-  accountId: string
-  modelId?: string
+type ExtraUsageGrantInput = ForegroundQuotaInput & {
   confirmedIncluded?: StickyQuotaBlocker
   confirmedReasons?: ReadonlySet<StickyQuotaBlocker['reason']>
   overageRefused?: boolean
-  routingAdmission?: boolean
-  now?: number
-}): StickyQuotaBlocker | undefined {
+}
+
+/** Foreground only: returns the included limit the login can serve beyond. */
+export function foregroundExtraUsage(input: ExtraUsageGrantInput) {
+  const now = input.now ?? Date.now()
+  if (
+    !getUseExtraUsage(input.storage) ||
+    !extraUsagePollIsFresh(input.quota, input.storage, now)
+  )
+    return undefined
+  return grantExtraUsage({ ...input, now })
+}
+
+function grantExtraUsage(
+  input: ExtraUsageGrantInput,
+): StickyQuotaBlocker | undefined {
   const { quota, storage, accountId, modelId } = input
   const now = input.now ?? Date.now()
   if (
-    !getUseExtraUsage(storage) ||
     input.overageRefused ||
-    !extraUsagePollHasRoom(quota, storage, modelId, now)
+    quota?.extraUsage?.exhausted !== false ||
+    (quotaSnapshotHasStandardWindows(quota)
+      ? !stickyQuotaAdmissionIsFresh(quota, storage, now, modelId)
+      : quotaWindowHasReset(getScopedQuotaWindowForModel(quota, modelId), now))
   )
     return undefined
   const included =

@@ -385,6 +385,16 @@ function decode(row: OAuthQuotaSnapshot, now: number): Evidence {
   }
 }
 
+/** Use the poll's earliest supported clock, not a header's ambiguous clock. */
+export function extraUsagePollCheckedAt(
+  quota: OAuthQuotaSnapshot | undefined,
+  now: number,
+) {
+  if (!quota?.extraUsage || quotaFieldSource(quota, 'extraUsage') !== 'poll')
+    return 0
+  return decode(quota, now).poll?.span.lo ?? 0
+}
+
 function joinFiveHour(
   a: FiveHourReading | undefined,
   b: FiveHourReading | undefined,

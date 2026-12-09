@@ -157,10 +157,12 @@ export async function fetchPiStreamResponse(
 export function createPiOAuthModelFetch(
   gateway: () => ClaudeGateway | undefined,
   requestGzipLatch?: RequestGzipLatch,
+  beforeDispatch?: () => void,
 ): typeof fetch {
   return createClaudeModelFetch({
     origin: PI_OAUTH_ORIGIN,
     gateway,
     requestGzipLatch,
+    beforeDispatch,
   })
 }

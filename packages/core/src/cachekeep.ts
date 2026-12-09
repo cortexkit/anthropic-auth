@@ -766,7 +766,10 @@ export class CacheKeepManager {
        * The fetch for one target's warm, when it depends on the target (for
        * example the gateway of the target's own runtime). Wins over fetchImpl.
        */
-      fetchForTarget?: (target: Readonly<CacheKeepTarget>) => typeof fetch
+      fetchForTarget?: (
+        target: Readonly<CacheKeepTarget>,
+        attempt: CacheKeepPrewarmAttempt,
+      ) => typeof fetch
       billingRequest?: (
         target: CacheKeepTarget,
         attempt: CacheKeepPrewarmAttempt,
@@ -836,6 +839,12 @@ export class CacheKeepManager {
         target: CacheKeepTarget
         warmBodyText: string
       }) => CacheKeepPrewarmValidation | Promise<CacheKeepPrewarmValidation>
+      onResponseHeaders?: (input: {
+        bodyText: string
+        status: number
+        headers: Headers
+        attempt: CacheKeepPrewarmAttempt
+      }) => void
       onResponse?: (input: {
         target: CacheKeepTarget
         bodyText: string
@@ -2626,7 +2635,9 @@ export class CacheKeepManager {
       }
 
       const fetchImpl =
-        this.options.fetchForTarget?.(target) ?? this.options.fetchImpl ?? fetch
+        this.options.fetchForTarget?.(target, attempt) ??
+        this.options.fetchImpl ??
+        fetch
       const prewarmTarget = { ...preparedTarget, bodyText: prewarm.bodyText }
       ensureActive()
       let headers = this.options.prepareHeaders
@@ -2684,6 +2695,14 @@ export class CacheKeepManager {
               body: prewarm.bodyText,
               signal: attempt.signal,
             })
+            try {
+              this.options.onResponseHeaders?.({
+                bodyText: prewarm.bodyText,
+                status: raw.status,
+                headers: raw.headers,
+                attempt,
+              })
+            } catch {}
             return protectFallbackCreditResponse(scope.redactResponse(raw), {
               requestHeaders: attemptHeaders,
               framing: 'http',

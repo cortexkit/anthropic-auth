@@ -468,6 +468,8 @@ export interface NativeAnthropicSource<Q, P> {
   readonly admitRequest?: (
     input: NativeAnthropicAttemptContext<P>,
   ) => Promise<void> | void
+  /** Rechecks a synthetic send against refusals observed during preparation. */
+  readonly assertBackgroundHandoff?: (provenance: P) => void
   /**
    * Called once an admitted send is handed to the host and can no longer be
    * prepared again. One-use admission granted for the send is spent here, not
@@ -2543,6 +2545,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         signal.throwIfAborted()
         assertHostAuthorityStable()
       }
+      source.assertBackgroundHandoff?.(data.provenance)
       // The plan is accepted and the request goes to the host next: nothing
       // can prepare this send again, so its one-use admission is spent.
       source.commitRequest?.(contextOf(attempt, data))
