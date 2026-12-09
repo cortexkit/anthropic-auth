@@ -3996,8 +3996,9 @@ async function executeWithFallback(
     for (const { id } of storage.accounts) {
       const account = paidRoute(id)
       if (!account) continue
-      // Only a raw poll for this key can open it. A previous key's request
-      // could have lasted past main's reset or overlapped a new reading.
+      // Each paid key needs its own fresh usage poll proving the main
+      // subscription's limit is used up. The previous key's attempt may have
+      // lasted past the subscription's reset, so its poll can't be reused.
       const quota = await pollPrimaryQuota(true)
       if (!quota?.generalExhausted)
         return { opened, modelScopeExhausted: quota?.modelScopeExhausted }
