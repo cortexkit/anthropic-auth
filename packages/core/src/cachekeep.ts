@@ -682,6 +682,13 @@ export interface CacheKeepRealTurn {
   withdraw(): void
 }
 
+interface CacheKeepTurnLink {
+  previous: number | undefined
+  successors: number
+  withdrawn?: boolean
+  retryExclusion?: () => void
+}
+
 const realTurnContext = new AsyncLocalStorage<CacheKeepRealTurn | undefined>()
 export const currentCacheKeepRealTurn = () => realTurnContext.getStore()
 export function withCacheKeepRealTurn<T>(
@@ -714,9 +721,10 @@ export class CacheKeepManager {
   private readonly realTurns = new Map<
     string,
     {
-      latest: number
+      latest: number | undefined
       pending: number
       leases: Set<{ id: number; expiresAt: number; expire: () => void }>
+      links: Map<number, CacheKeepTurnLink>
     }
   >()
   private readonly turnTimers = new Set<ReturnType<typeof setTimeout>>()
@@ -889,6 +897,7 @@ export class CacheKeepManager {
       } catch {}
     }
     this.turnTimers.clear()
+    for (const turns of this.realTurns.values()) turns.links.clear()
     this.realTurns.clear()
     this.targets.clear()
     this.immediateTargets.clear()
@@ -935,11 +944,16 @@ export class CacheKeepManager {
       return Number.isFinite(ownerExpiry) ? ownerExpiry : undefined
     }
     const turns = this.realTurns.get(sessionId) ?? {
-      latest: id,
+      latest: undefined,
       pending: 0,
       leases: new Set<{ id: number; expiresAt: number; expire: () => void }>(),
+      links: new Map<number, CacheKeepTurnLink>(),
     }
-    const previousLatest = turns.latest
+    const link: CacheKeepTurnLink = { previous: turns.latest, successors: 0 }
+    const predecessor =
+      link.previous === undefined ? undefined : turns.links.get(link.previous)
+    if (predecessor) predecessor.successors++
+    turns.links.set(id, link)
     turns.latest = id
     turns.pending++
     this.realTurns.set(sessionId, turns)
@@ -965,9 +979,27 @@ export class CacheKeepManager {
       busy = false
       turns.leases.delete(record)
     }
+    const releaseLink = () => {
+      // Keep withdrawn links only while a successor can still follow them.
+      // A normally settled turn's ID is already a valid stopping point.
+      let cursor = id
+      let released = link
+      while (!released.withdrawn || released.successors === 0) {
+        turns.links.delete(cursor)
+        if (released.previous === undefined) break
+        cursor = released.previous
+        const predecessor = turns.links.get(cursor)
+        if (!predecessor) break
+        predecessor.successors--
+        if (!predecessor.withdrawn) break
+        released = predecessor
+      }
+    }
     const release = (silent = false, retireTentative = false) => {
       if (!active) return
       active = false
+      delete link.retryExclusion
+      releaseLink()
       releaseBusy()
       clearTimer()
       turns.pending--
@@ -1034,15 +1066,21 @@ export class CacheKeepManager {
       this.turnTimers.add(timer)
     }
     const excludeWarms = () => {
+      delete link.retryExclusion
       const now = currentTime()
       if (
         !active ||
         busy ||
         lifetime !== this.lifetime ||
-        turns.latest !== id ||
         now >= record.expiresAt + CACHE_KEEP_TTL_MS
       )
         return
+      if (turns.latest !== id) {
+        // A local reply can restore this send's authority after it has already
+        // asked to block warms. Retry only when the send becomes latest again.
+        link.retryExclusion = excludeWarms
+        return
+      }
       // A warm allowed during fallback may have renewed the same kept cache.
       // Use its current deadline without reviving a superseded or ended turn.
       const expiresAt = targetExpiry() ?? record.expiresAt
@@ -1083,6 +1121,7 @@ export class CacheKeepManager {
       },
       excludeWarms,
       allowWarms: () => {
+        delete link.retryExclusion
         if (!busy) return
         releaseBusy()
         try {
@@ -1116,8 +1155,23 @@ export class CacheKeepManager {
         release(false, retireTentative),
       pause: () => release(true),
       withdraw: () => {
-        if (active && turns.latest === id) turns.latest = previousLatest
+        if (!active) return
+        link.withdrawn = true
+        let restored: CacheKeepTurnLink | undefined
+        if (turns.latest === id) {
+          let previous = link.previous
+          while (previous !== undefined) {
+            const predecessor = turns.links.get(previous)
+            if (!predecessor?.withdrawn) {
+              restored = predecessor
+              break
+            }
+            previous = predecessor.previous
+          }
+          turns.latest = previous
+        }
         release(true)
+        restored?.retryExclusion?.()
       },
     }
   }

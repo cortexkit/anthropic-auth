@@ -202,6 +202,61 @@ test('withdrawing the latest real turn releases its lease and restores the previ
   expect(f.manager.trackedRequest(f.input.sessionId)?.bodyText).toBe(bodyText)
 })
 
+test.each(['older first', 'newer first'] as const)(
+  'withdrawing two overlapping local replies (%s) restores the earlier send',
+  (order) => {
+    const f = fixture()
+    const send = f.manager.beginRealTurn(f.input.sessionId)
+    const older = f.manager.beginRealTurn(f.input.sessionId)
+    const newer = f.manager.beginRealTurn(f.input.sessionId)
+
+    const [first, second] =
+      order === 'older first' ? [older, newer] : [newer, older]
+    first.withdraw()
+    second.withdraw()
+
+    expect(send.track(f.input).tracked).toBe(true)
+    expect(f.manager.hasRealTurn(f.input.sessionId)).toBe(false)
+  },
+)
+
+test('withdrawing the latest local reply skips a chain of withdrawn turns', () => {
+  const f = fixture()
+  const send = f.manager.beginRealTurn(f.input.sessionId)
+  const first = f.manager.beginRealTurn(f.input.sessionId)
+  const second = f.manager.beginRealTurn(f.input.sessionId)
+  const third = f.manager.beginRealTurn(f.input.sessionId)
+
+  second.withdraw()
+  first.withdraw()
+  third.withdraw()
+
+  expect(send.track(f.input).tracked).toBe(true)
+  expect(f.manager.hasRealTurn(f.input.sessionId)).toBe(false)
+})
+
+test.each(['withdraw', 'finish'] as const)(
+  'a refused warm exclusion takes effect only if the latest turn withdraws (latest calls %s)',
+  async (settle) => {
+    const f = fixture({ ttl: 'long', keep_warm: 'always' })
+    expect(f.track().tracked).toBe(true)
+    const send = f.manager.beginRealTurn(f.input.sessionId, {
+      deferWarmExclusion: true,
+    })
+    const local = f.manager.beginRealTurn(f.input.sessionId, {
+      deferWarmExclusion: true,
+    })
+
+    send.excludeWarms()
+    local[settle]()
+    f.advance(3_570_000)
+    await f.manager.tick()
+
+    expect(f.sends).toBe(settle === 'withdraw' ? 0 : 1)
+    expect(send.track(f.input).tracked).toBe(settle === 'withdraw')
+  },
+)
+
 test('withdrawing an older real turn leaves a newer send in charge', () => {
   const f = fixture()
   const earlier = f.manager.beginRealTurn(f.input.sessionId)
