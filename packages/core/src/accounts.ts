@@ -282,6 +282,7 @@ export type AccountStorage = {
     mode?: RoutingMode
     maxSameAccountWait?: import('./routing.ts').MaxSameAccountWait
     waitForReset?: boolean
+    useExtraUsage?: boolean
   }
   fallbackOn?: number[]
   refresh?: {
@@ -1468,6 +1469,8 @@ export function quotaRefusalTiming(input: {
   scopedModelId?: string
   modelId?: string
   sessionTtlMs?: number
+  /** New sticky placements need quota strictly above the floor; retained logins do not. */
+  includePlacementFloorEquality?: boolean
   /** The caller found no other route and this host supports reset-sized waits. */
   waitForReset?: boolean
   sessionId?: string | null
@@ -1490,9 +1493,10 @@ export function quotaRefusalTiming(input: {
   const resetTimes: { resetAt: number; limitName: string }[] = []
   const storage = input.storage ?? null
   const modelId = input.modelId ?? input.scopedModelId
-  const floors = quotaEnabled(storage)
-    ? getQuotaMinimumRemainingThresholds(storage)
-    : { five_hour: 0, seven_day: 0 }
+  const floors =
+    quotaEnabled(storage) || input.includePlacementFloorEquality
+      ? getQuotaMinimumRemainingThresholds(storage)
+      : { five_hour: 0, seven_day: 0 }
   for (const { quota, accountIdentity, accountId } of input.readings) {
     if (!accountIdentity || quota?.accountIdentity !== accountIdentity) continue
     const killswitch = isKillswitchEnabled(storage)
@@ -1519,9 +1523,12 @@ export function quotaRefusalTiming(input: {
         unknown = true
         break
       }
+      const floor = Math.max(floors[key], killswitch[key])
       if (
         window.remainingPercent <= 0 ||
-        window.remainingPercent < Math.max(floors[key], killswitch[key])
+        window.remainingPercent < floor ||
+        (input.includePlacementFloorEquality &&
+          window.remainingPercent === floor)
       )
         blockers.push({
           window,

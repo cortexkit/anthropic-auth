@@ -619,9 +619,13 @@ function validSavedPolicy(value: unknown): boolean {
     !['none', 'short', 'long'].includes(String(policy.ttl))
   )
     return false
+  // Plugin releases before tool_waits support treat these records as invalid
+  // and drop them. A rollback loses only that session's warm restore.
   if (
     policy.keep_warm !== undefined &&
-    !['off', 'auto', 'always', 'hours'].includes(String(policy.keep_warm))
+    !['off', 'auto', 'always', 'hours', 'tool_waits'].includes(
+      String(policy.keep_warm),
+    )
   )
     return false
   if (policy.keep_warm !== 'hours') return policy.hours === undefined

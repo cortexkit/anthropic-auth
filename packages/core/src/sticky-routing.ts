@@ -77,6 +77,7 @@ export type StickyRouteCandidate = {
   accountId: string
   quota: OAuthQuotaSnapshot | QuotaState
   order: number
+  extraUsage?: boolean
 }
 
 export type StickyRouteAssignment = {
@@ -225,6 +226,7 @@ export function createStickyNoRouteResponse(input: {
   sessionId?: string | null
   vaultPolicyLimits?: readonly NativeQuotaPolicyLimit[]
   providerLimitNames?: readonly string[]
+  routingMode?: 'main-first' | 'fallback-first' | 'sticky-balanced'
   waitForReset?: boolean
   modelId?: string
   now?: number
@@ -271,7 +273,7 @@ export function createStickyNoRouteResponse(input: {
     ? `${input.providerLimitNames?.length ? 'Quota policy blocks some vault accounts' : 'No vault account currently satisfies quota policy'}: ${limitNames.join(', ')}. Open /claude → Killswitch / Quota to change these limits.`
     : scopedBlocked && modelName
       ? `${modelName} weekly limit reached, no routable OAuth accounts.`
-      : 'No OAuth account currently satisfies sticky-balanced quota policy.'
+      : `No OAuth account currently satisfies ${input.routingMode ?? 'sticky-balanced'} quota policy.`
   return createQuotaRefusalResponse(reason, timing, now, {
     providerLimitNames: input.providerLimitNames,
   })
@@ -578,6 +580,7 @@ export function stickyRouteCandidateWeight(input: {
   ) {
     return 0
   }
+  if (candidate.extraUsage) return MIN_WEIGHT
   if (
     scopedExpired &&
     (!quotaSnapshotPassesModelScope(quota, input.modelId, storage, now) ||
@@ -846,7 +849,8 @@ function quotaBlockerInForce(
  * It names the window that resets first across those accounts.
  */
 export function createExhaustedNoRouteResponse(input: {
-  exhausted: readonly StickyQuotaBlocker[]
+  exhausted: readonly Pick<StickyQuotaBlocker, 'resetAt' | 'limitName'>[]
+  providerRefused?: boolean
   providerLimitNames?: readonly string[]
   storage?: AccountStorage | null
   sessionId?: string | null
@@ -854,10 +858,15 @@ export function createExhaustedNoRouteResponse(input: {
 }): Response {
   const now = input.now ?? Date.now()
   const earliest = input.exhausted
-    .filter((row): row is StickyQuotaExhaustion => row.resetAt !== undefined)
+    .filter(
+      (row): row is Pick<StickyQuotaExhaustion, 'resetAt' | 'limitName'> =>
+        row.resetAt !== undefined,
+    )
     .sort((a, b) => a.resetAt - b.resetAt)[0]
   return createQuotaRefusalResponse(
-    'Claude reports every account that could take this request as out of quota.',
+    input.providerRefused
+      ? 'Claude refused this request because its quota limit was reached.'
+      : 'The plugin’s last usage check found the included limit used up.',
     {
       resetAt: earliest?.resetAt,
       limitName: earliest?.limitName ?? input.exhausted[0]?.limitName,
@@ -1750,6 +1759,7 @@ export class StickySessionRouter {
         return undefined
       }
       if (
+        warm.extraUsage ||
         stickyQuotaBlockerInForce({
           quota: warm.quota,
           modelId: input.modelId,
@@ -1892,9 +1902,21 @@ export class StickySessionRouter {
     if (affinityChanged || identityChanged) {
       delete state.assignments[key]
     }
+    // Keep an eligible pin above, but never let a positive extra-usage weight
+    // compete with included quota for a new placement, even a preferred one.
+    const placementCandidates =
+      candidates.some((candidate) => candidate.extraUsage) &&
+      candidates.some(
+        (candidate) =>
+          !candidate.extraUsage &&
+          stickyRouteCandidateWeight({ ...input, candidate, now: retryNow }) >
+            0,
+      )
+        ? candidates.filter((candidate) => !candidate.extraUsage)
+        : candidates
     const preferred =
       !affinityChanged && !identityChanged && input.preferredAccountId
-        ? candidates.find(
+        ? placementCandidates.find(
             (candidate) =>
               candidate.accountId === input.preferredAccountId &&
               stickyRouteCandidateWeight({
@@ -1911,7 +1933,11 @@ export class StickySessionRouter {
         ? routed
         : (retryPick ??
           preferred ??
-          this.selectCandidate({ ...input, candidates, state }))
+          this.selectCandidate({
+            ...input,
+            candidates: placementCandidates,
+            state,
+          }))
     if (!selected) {
       if (current && !input.preserveOnNoCandidate) {
         delete state.assignments[key]

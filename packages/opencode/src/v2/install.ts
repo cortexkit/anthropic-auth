@@ -9,6 +9,7 @@ import {
   withCacheKeepRealTurn,
   withSessionCacheReportHandoff,
 } from '@cortexkit/anthropic-auth-core'
+import { hasVaultHost } from '@cortexkit/common-auth/claustrum'
 import {
   type InstallOpenCode2AuthOptions,
   installOpenCode2Auth,
@@ -22,7 +23,7 @@ import {
   type NativeAnthropicAdapterDeps,
   type NativeAnthropicAttemptData,
 } from './adapter'
-import { isRetryRoutingRefusal, isTerminalPoolHold } from './source'
+import { isRetryRoutingRefusal, terminalPoolDelay } from './source'
 
 export interface NativeAnthropicInstallation<Q, P> {
   readonly installation: OpenCode2AuthInstallation<
@@ -48,15 +49,19 @@ export async function installNativeAnthropic<Q, P>(
 ): Promise<NativeAnthropicInstallation<Q, P>> {
   const native = createNativeAnthropicAdapter(deps)
   const endings = new Set<Promise<void>>()
-  const requestFinisher = new AsyncLocalStorage<{
+  type RequestCompletion = {
     finish: () => void
     hostAttempt: number
     hostRequestId: string
+    canAnswerLocalLimit: boolean
+    localReply?: boolean
+    confirmPersistence?: () => void
     discardQuotaStop?: () => void
     preserveCache?: () => boolean
     route?: string
     attemptId?: string
-  }>()
+  }
+  const requestFinisher = new AsyncLocalStorage<RequestCompletion>()
   const retryWait = new AsyncLocalStorage<{
     hostRequestId: string
     terminalDelay?: number
@@ -110,13 +115,16 @@ export async function installNativeAnthropic<Q, P>(
     ...native.adapter,
     async chooseAccount(input) {
       const retry = retryWait.getStore()
+      const request = requestFinisher.getStore()
       try {
         const choice = await native.adapter.chooseAccount(
           input,
-          requestFinisher.getStore()?.hostRequestId ?? retry?.hostRequestId,
+          request?.hostRequestId ?? retry?.hostRequestId,
+          request?.canAnswerLocalLimit,
         )
-        if (retry && isTerminalPoolHold(choice))
-          retry.terminalDelay = choice.hold.delayMs
+        if (retry) retry.terminalDelay = terminalPoolDelay(choice)
+        if (request && typeof choice === 'object' && 'rateLimited' in choice)
+          request.localReply = true
         return choice
       } catch (error) {
         if (!retry || !isRetryRoutingRefusal(error)) throw error
@@ -137,6 +145,7 @@ export async function installNativeAnthropic<Q, P>(
     rewriteRequest(input) {
       const request = requestFinisher.getStore()
       if (request) {
+        request.confirmPersistence?.()
         native.bindHostAttempt(
           input.attempt,
           request.hostAttempt,
@@ -187,11 +196,20 @@ export async function installNativeAnthropic<Q, P>(
     await Promise.allSettled([...endings])
   }
   const requestTurns = new WeakMap<Request, () => void>()
+  const localReplies = new WeakSet<Request>()
   const hook: Plugin.Context['session']['hook'] = (name, callback, options) => {
     return ctx.session.hook(
       name,
       async (draft) => {
         if (name === 'http.response') {
+          // The installer owns the synthetic reply; it was not sent, so there
+          // is no cache handoff or provider retry header to account for.
+          if (
+            'request' in draft &&
+            draft.request instanceof Request &&
+            localReplies.has(draft.request)
+          )
+            return callback(draft)
           return withSessionCacheReportHandoff(async () => {
             let accepted = false
             try {
@@ -278,21 +296,24 @@ export async function installNativeAnthropic<Q, P>(
           model: { providerID: string; id: string }
           request: Request
         }
-        let turn: CacheKeepRealTurn | undefined
+        let turn:
+          | (CacheKeepRealTurn & { confirmPersistence?: () => void })
+          | undefined
         let finalRequest: Request | undefined
-        let completion: {
-          finish: () => void
-          hostAttempt: number
-          hostRequestId: string
-          discardQuotaStop?: () => void
-          preserveCache?: () => boolean
-          route?: string
-          attemptId?: string
-        }
+        let completion: RequestCompletion
         const finish = () => {
           try {
-            if (completion?.preserveCache?.()) turn?.pause()
-            else turn?.finish()
+            if (completion.localReply) {
+              // An earlier response accepted during account selection is
+              // already superseded. Withdrawing doesn't undo that rejection.
+              turn?.withdraw()
+            } else {
+              // Early failures still take their usual cache ownership, even
+              // when they never reach the request rewrite.
+              completion.confirmPersistence?.()
+              if (completion.preserveCache?.()) turn?.pause()
+              else turn?.finish()
+            }
           } catch {}
           signal?.removeEventListener('abort', finish)
           if (completion?.attemptId)
@@ -323,18 +344,26 @@ export async function installNativeAnthropic<Q, P>(
           const oldest = hostRequests.keys().next()
           if (!oldest.done) hostRequests.delete(oldest.value)
         }
-        completion = { finish, hostAttempt, hostRequestId }
+        // Stock older hosts ignore a response assignment. Test the same draft
+        // property as the installer before allowing the chooser to answer.
+        const canAnswerLocalLimit =
+          Object.hasOwn(draft, 'response') && !hasVaultHost()
+        completion = { finish, hostAttempt, hostRequestId, canAnswerLocalLimit }
         try {
           // common-auth scopes these hooks to Anthropic. Other providers never
           // reach this observer, so their turns cannot invalidate a warm target.
           if (input.model.providerID === 'anthropic') {
-            turn = deps.source.beginRealTurn?.({
-              sessionID: input.sessionID,
-              providerID: input.model.providerID,
-              modelID: input.model.id,
-              agent: input.agent,
-              kind: input.kind,
-            })
+            turn = deps.source.beginRealTurn?.(
+              {
+                sessionID: input.sessionID,
+                providerID: input.model.providerID,
+                modelID: input.model.id,
+                agent: input.agent,
+                kind: input.kind,
+              },
+              canAnswerLocalLimit,
+            )
+            completion.confirmPersistence = turn?.confirmPersistence
             if (
               ownership.credential(input.request.headers) !==
               placeholderSecret('anthropic')
@@ -354,6 +383,10 @@ export async function installNativeAnthropic<Q, P>(
             ),
           )
           completed = true
+          if (completion.localReply) {
+            localReplies.add(input.request)
+            return result
+          }
           if (completion.discardQuotaStop)
             responseCleanups.set(input.request, completion.discardQuotaStop)
           if (turn) {

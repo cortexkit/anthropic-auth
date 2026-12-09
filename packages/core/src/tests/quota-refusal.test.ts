@@ -109,6 +109,27 @@ test('wait_for_reset uses the earliest fully unblocked account, including quota 
   expect(timing.resetWaitMs).toBeGreaterThanOrEqual(resetAt - now)
 })
 
+test('only a new sticky placement treats equality at a positive floor as blocked', () => {
+  const reading = quota()
+  reading.five_hour!.remainingPercent = 100
+  reading.seven_day!.remainingPercent = 30
+  for (const enabled of [true, false]) {
+    const input = {
+      readings: [{ quota: reading, accountIdentity: 'current' }],
+      storage: {
+        ...storage('15'),
+        quota: { enabled, minimumRemaining: { seven_day: 30 } },
+      },
+      now,
+    }
+    expect(quotaRefusalTiming(input).resetAt).toBeUndefined()
+    expect(
+      quotaRefusalTiming({ ...input, includePlacementFloorEquality: true })
+        .resetAt,
+    ).toBe(resetAt)
+  }
+})
+
 test('unsupported hosts and setting off keep capped pool headers', () => {
   for (const [enabled, supported] of [
     [false, true],

@@ -128,6 +128,32 @@ complete `{account, host, five_hour, seven_day, scoped}` entries. `host` is
 or account identity. Entries may not overlap for the same account and host.
 The legacy aliases `5h` and `1w` are not valid keys here.
 
+## Use Claude extra usage
+
+`use_extra_usage` is a boolean, **false by default**. Set it in the user
+settings file for OpenCode 1, OpenCode 2 and Pi. It accepts `opencode` and
+`pi` overrides, but not model overrides.
+
+```jsonc
+{ "schema_version": 1, "use_extra_usage": true }
+```
+
+This setting doesn't enable extra usage on your Claude subscription. It lets
+the plugin send a foreground request when an included five-hour, seven-day or
+model weekly limit is used up and a recent usage check shows extra usage is
+still available. Anthropic may charge you for that request. With the setting
+on, Prime, keep-warm and lane starts skip logins whose included limit is known
+to be used up rather than spending extra usage.
+
+For new local placements, subscriptions with included quota come first, then
+subscriptions with available extra usage, then eligible paid API keys. An
+existing sticky-balanced session can stay with its subscription on extra
+usage. This setting does not override your local quota floor or killswitch.
+Thalamus still owns account selection, but an extra-usage refusal also blocks
+a login it names. The plugin remembers the refusal until the included window
+resets, or for one hour if no reset is known. A later usage check showing budget
+does not clear the refusal. Restarting the plugin clears it.
+
 ## Wait for a quota reset
 
 `wait_for_reset` is a boolean, **false by default**. Set it to `true` in the

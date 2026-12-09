@@ -104,11 +104,35 @@ test('wait_for_reset is off by default and reads user-only host overrides, never
   expect(invalid.service.status().invalidKeys).toContain('wait_for_reset')
 })
 
+test('use_extra_usage is off by default and can be set for a host but not for a model', async () => {
+  const empty = await fixture()
+  expect(empty.service.snapshot().contexts.opencode.noModel).toHaveProperty(
+    'use_extra_usage',
+    false,
+  )
+  const configured = await fixture(
+    JSON.stringify({
+      schema_version: 1,
+      use_extra_usage: { default: false, pi: true, 'claude-opus-5-5': true },
+    }),
+  )
+  const generation = configured.service.snapshot()
+  const storage = createEmptyStorage()
+  expect(
+    resolveSettingsRecord(storage, generation, 'pi').routing,
+  ).toHaveProperty('useExtraUsage', true)
+  expect(
+    resolveSettingsRecord(storage, generation, 'opencode', 'claude-opus-5-5')
+      .routing,
+  ).toHaveProperty('useExtraUsage', false)
+})
+
 const defaults = {
   routing: {
     mode: 'main-first',
     maxSameAccountWait: '15',
     waitForReset: false,
+    useExtraUsage: false,
   },
   fallbackOn: [401, 403, 429],
   refresh: {
@@ -146,6 +170,7 @@ const explicit = {
     mode: 'fallback-first',
     maxSameAccountWait: 'max',
     waitForReset: true,
+    useExtraUsage: true,
   },
   fallbackOn: [502],
   refresh: {
@@ -187,6 +212,7 @@ const fileValues = {
   routing_mode: 'fallback-first',
   max_same_account_wait: 'cache',
   wait_for_reset: true,
+  use_extra_usage: true,
   refusal_fallback: 'off',
   fallback_on: [502],
   refresh_enabled: false,

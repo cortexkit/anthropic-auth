@@ -1227,6 +1227,44 @@ test.each([false, true])(
   },
 )
 
+test('Pi tool_waits reads the running tool for the accepted session', async () => {
+  const f = await fixture()
+  const key = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const original = globals[key]
+  let wait: { since: number } | null = { since: f.now() }
+  const reads: string[] = []
+  globals[key] = (session: string) => {
+    if (session !== 'planned-pi') return null
+    return {
+      cache: () => ({ ttl: 'long', keep_warm: 'tool_waits' }),
+      tool_wait: () => {
+        reads.push(session)
+        return wait
+      },
+    }
+  }
+  cleanups.push(() => {
+    if (original === undefined) delete globals[key]
+    else globals[key] = original
+  })
+  f.snapshot.policyStorage.cacheKeep = { enabled: false }
+  const keeper = f.create()
+  await keeper.process.trackAccepted(f.input('planned-pi'), f.snapshot)
+  expect(reads).toEqual([])
+
+  f.advance(3_300_000)
+  await keeper.tick()
+  expect(reads).toContain('planned-pi')
+  expect(f.sends).toHaveLength(1)
+
+  wait = null
+  f.advance(3_300_000)
+  await keeper.tick()
+  expect(f.sends).toHaveLength(1)
+  expect(keeper.process.manager.trackedCount()).toBe(0)
+})
+
 test('ttl-only policy cannot restore a Pi child after the local subagent opt-out', async () => {
   const key = Symbol.for('cortexkit.routing')
   const globals = globalThis as Record<symbol, unknown>

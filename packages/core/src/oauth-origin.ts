@@ -194,6 +194,8 @@ export interface ClaudeModelFetchOptions {
     | (() => ClaudeGateway | undefined)
   /** Opt in for hosts whose CacheKeep transport owns the physical direct send. */
   readonly requestGzipLatch?: RequestGzipLatch
+  /** Synchronous veto at the network handoff, including a gzip resend. */
+  readonly beforeDispatch?: () => void
 }
 
 /**
@@ -238,9 +240,13 @@ export function createClaudeModelFetch(
               init.headers ?? (input instanceof Request ? input.headers : {}),
             ),
             latch: options.requestGzipLatch,
-            send: (body, headers) => direct(input, { ...init, body, headers }),
+            send: (body, headers) => {
+              options.beforeDispatch?.()
+              return direct(input, { ...init, body, headers })
+            },
           })
         }
+        options.beforeDispatch?.()
         return direct(input, init)
       }
       const headers = applyClaudeGatewayHeaders(
@@ -253,6 +259,7 @@ export function createClaudeModelFetch(
         input instanceof Request
           ? new Request(target.toString(), input)
           : target
+      options.beforeDispatch?.()
       return createAnthropicOAuthFetch(() => ({ ...origin(), gateway }))(
         routed,
         { ...init, headers },

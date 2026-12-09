@@ -281,6 +281,8 @@ export interface NativeAnthropicAttemptData<P> {
 type HookSignal = { readonly signal?: AbortSignal }
 
 export interface NativeAnthropicSendScope extends RequestScope, HookSignal {
+  /** The synthetic lane start is identified by its internal request header. */
+  readonly laneStart?: boolean
   /**
    * The installer's id for the logical request: its first send and the host's
    * retries of it share one id.
@@ -415,18 +417,21 @@ export interface NativeAnthropicAttemptOutcome extends AttemptOutcome {
 export interface NativeAnthropicSource<Q, P> {
   readonly beginRealTurn?: (
     scope: RequestScope,
-  ) => CacheKeepRealTurn | undefined
+    deferPersistence?: boolean,
+  ) => (CacheKeepRealTurn & { confirmPersistence?: () => void }) | undefined
   readonly billingRequest?: (
     input: NativeAnthropicAttemptContext<P>,
   ) => AnthropicBillingRequest | undefined
   /**
-   * Picks the account for one request; `undefined` refuses it. In phase
-   * `retry` it may instead return a hold, which keeps the refused account and
-   * waits the given delay before the host retries.
+   * Picks the account for one request. A capable HTTP host can receive a local
+   * quota reply; in the retry hook a directive can change the host's decision.
+   * A source can explain an undefined choice with a fixed local message.
    */
   readonly chooseAccount: (
     input: ChooseAccountInput,
     hostRequestId?: string,
+    canAnswerLocalLimit?: boolean,
+    explainNoAccount?: (message: string) => void,
   ) => Promise<ChooseAccountResult> | ChooseAccountResult
   /** Discards one queued choice that the installer will not authorize. */
   readonly dropChoice?: (input: AccountRequest) => Promise<void> | void
@@ -463,6 +468,8 @@ export interface NativeAnthropicSource<Q, P> {
   readonly admitRequest?: (
     input: NativeAnthropicAttemptContext<P>,
   ) => Promise<void> | void
+  /** Rechecks a synthetic send against refusals observed during preparation. */
+  readonly assertBackgroundHandoff?: (provenance: P) => void
   /**
    * Called once an admitted send is handed to the host and can no longer be
    * prepared again. One-use admission granted for the send is spent here, not
@@ -652,6 +659,7 @@ export interface NativeAnthropicAdapter<Q, P> {
     readonly chooseAccount: (
       input: ChooseAccountInput,
       hostRequestId?: string,
+      canAnswerLocalLimit?: boolean,
     ) => Promise<ChooseAccountResult>
     readonly accountHeaders: (
       request: AccountRequest & HookSignal,
@@ -692,8 +700,9 @@ export class NativeAnthropicNoAccountError extends Error {
   constructor(
     readonly sessionID: string,
     readonly requestKind: string,
+    message = NO_ACCOUNT_REFUSAL,
   ) {
-    super(NO_ACCOUNT_REFUSAL)
+    super(message)
     this.name = 'NativeAnthropicNoAccountError'
   }
 }
@@ -1387,8 +1396,8 @@ export function createNativeAnthropicAdapter<Q, P>(
     return upstream
   }
 
-  const refuse = (scope: RequestScope) =>
-    new NativeAnthropicNoAccountError(scope.sessionID, scope.kind)
+  const refuse = (scope: RequestScope, message?: string) =>
+    new NativeAnthropicNoAccountError(scope.sessionID, scope.kind, message)
 
   // Choices, authorizations and rewrites still waiting on the source or on
   // the request body, by session. `forgetSession` marks a session's entries
@@ -1916,6 +1925,9 @@ export function createNativeAnthropicAdapter<Q, P>(
       wait(async () =>
         source.admitRequest?.({
           ...contextOf(attempt, data, signal),
+          ...(correlation[LANE_START_REQUEST_HEADER] === '1' && {
+            laneStart: true,
+          }),
           modelID: remapModelId(
             isRecord(finalPayload) && typeof finalPayload.model === 'string'
               ? finalPayload.model
@@ -2533,6 +2545,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         signal.throwIfAborted()
         assertHostAuthorityStable()
       }
+      source.assertBackgroundHandoff?.(data.provenance)
       // The plan is accepted and the request goes to the host next: nothing
       // can prepare this send again, so its one-use admission is spent.
       source.commitRequest?.(contextOf(attempt, data))
@@ -3097,18 +3110,39 @@ export function createNativeAnthropicAdapter<Q, P>(
 
   const adapter: NativeAnthropicAdapter<Q, P>['adapter'] = {
     providerID: ANTHROPIC_PROVIDER_ID,
-    chooseAccount: (input, hostRequestId?: string) =>
+    chooseAccount: (
+      input,
+      hostRequestId?: string,
+      canAnswerLocalLimit?: boolean,
+    ) =>
       tracked(input, async () => {
         const signal = input.signal ?? requestSignal() ?? undefined
+        let noAccountMessage: string | undefined
         const choice = await raceWithSignal(signal, async () =>
           source.chooseAccount(
             { ...input, ...(signal && { signal }) },
             hostRequestId,
+            canAnswerLocalLimit,
+            (message) => {
+              noAccountMessage = message
+            },
           ),
         )
-        // The installer honours a hold only while judging a retry.
-        if (typeof choice === 'object' && input.phase === 'retry') return choice
-        if (typeof choice !== 'string' || !choice) throw refuse(input)
+        if (
+          input.phase === 'retry' &&
+          (typeof choice === 'object' ||
+            (input.localLimit && choice === undefined))
+        )
+          return choice
+        if (
+          input.phase === 'request' &&
+          canAnswerLocalLimit &&
+          typeof choice === 'object' &&
+          'rateLimited' in choice
+        )
+          return choice
+        if (typeof choice !== 'string' || !choice)
+          throw refuse(input, noAccountMessage)
         return choice
       }),
     dropChoice: (input) => source.dropChoice?.(input),

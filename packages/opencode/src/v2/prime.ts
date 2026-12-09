@@ -133,6 +133,7 @@ export function createNativePrime(options: {
           deadline = AbortSignal.timeout(AUXILIARY_REQUEST_TIMEOUT_MS)
           signal = AbortSignal.any([request.signal, deadline])
           const final = new Request(request, { headers, signal })
+          source.assertBackgroundHandoff?.(authorized.attempt.provenance)
           const physical = await (options.fetch ?? fetch)(final)
           dispatched ||=
             attempt.data?.dispatch !== 'http-relay' ||
