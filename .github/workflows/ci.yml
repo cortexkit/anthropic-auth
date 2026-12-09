@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v6
         with:
           fetch-depth: 0
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5
         with:
           minimum_release_age: 0s
       - run: bun install --frozen-lockfile
@@ -102,7 +102,7 @@ jobs:
       - name: Select the embedded Bun version
         if: matrix.runtime == 'opencode-embedded'
         run: echo 'MISE_BUN_VERSION=1.4.4' >> "$GITHUB_ENV"
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5
         with:
           minimum_release_age: 0s
           cache_key: "{{default}}${{ env.MISE_BUN_VERSION && format('-bun-{0}', env.MISE_BUN_VERSION) || '' }}"
@@ -160,7 +160,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v6
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5
         with:
           minimum_release_age: 0s
       - run: bun install --frozen-lockfile
@@ -184,7 +184,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v6
         with:
           fetch-depth: 0
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5
         with:
           minimum_release_age: 0s
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
