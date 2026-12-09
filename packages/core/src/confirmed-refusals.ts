@@ -148,9 +148,24 @@ export class ConfirmedRefusals {
     model: string | undefined,
     quota?: OAuthQuotaSnapshot,
     now = Date.now(),
+    confirmedReasons?: Set<StickyQuotaBlocker['reason']>,
   ) {
-    const raw = this.blockerIn(this.includedWindows, login, model, quota, now)
-    const refused = this.blocker(login, model, quota, now)
+    const raw = this.blockerIn(
+      this.includedWindows,
+      login,
+      model,
+      quota,
+      now,
+      confirmedReasons,
+    )
+    const refused = this.blockerIn(
+      this.logins,
+      login,
+      model,
+      quota,
+      now,
+      confirmedReasons,
+    )
     return raw && (!refused || raw.resetAt >= refused.resetAt) ? raw : refused
   }
 
@@ -215,6 +230,7 @@ export class ConfirmedRefusals {
     model: string | undefined,
     quota: OAuthQuotaSnapshot | undefined,
     now: number,
+    confirmedReasons?: Set<StickyQuotaBlocker['reason']>,
   ): StickyQuotaExhaustion | undefined {
     if (login === undefined) return undefined
     const windows = logins.get(login)
@@ -244,18 +260,18 @@ export class ConfirmedRefusals {
         windows.delete(kind)
         continue
       }
-      if (
-        covers(kind, family) &&
-        (!blocker || refusal.resetAt > blocker.resetAt)
-      )
+      if (!covers(kind, family)) continue
+      const reason =
+        kind === '5h'
+          ? 'five-hour'
+          : kind === '7d'
+            ? 'seven-day'
+            : 'model-scoped'
+      confirmedReasons?.add(reason)
+      if (!blocker || refusal.resetAt > blocker.resetAt)
         blocker = {
           resetAt: refusal.resetAt,
-          reason:
-            kind === '5h'
-              ? 'five-hour'
-              : kind === '7d'
-                ? 'seven-day'
-                : 'model-scoped',
+          reason,
           limitName:
             kind === '5h'
               ? '5-hour'

@@ -112,9 +112,15 @@ function foregroundQuota(
   )
     return undefined
   const login = confirmedRefusalLogin(account)
+  const confirmedReasons = new Set<StickyQuotaBlocker['reason']>()
   const included =
-    confirmed?.includedWindowBlocker(login, modelId, quota) ??
-    stickyQuotaBlockerInForce({ quota, modelId })
+    confirmed?.includedWindowBlocker(
+      login,
+      modelId,
+      quota,
+      undefined,
+      confirmedReasons,
+    ) ?? stickyQuotaBlockerInForce({ quota, modelId })
   const overage = included && confirmed?.extraUsageBlocker(login, quota)
   const extra =
     included &&
@@ -124,6 +130,7 @@ function foregroundQuota(
       accountId: account.id,
       modelId,
       confirmedIncluded: included,
+      confirmedReasons,
       overageRefused: !!overage,
       routingAdmission:
         !!routingChoice && routingChoiceMatches(routingChoice, account),

@@ -1844,11 +1844,14 @@ const anthropicAuthPlugin = async (
     )
       return undefined
     const login = confirmedRefusalLogin(account)
+    const confirmedReasons = new Set<StickyQuotaBlocker['reason']>()
     const included =
       confirmedForegroundRefusals.includedWindowBlocker(
         login,
         modelId,
         quota,
+        undefined,
+        confirmedReasons,
       ) ?? stickyQuotaBlockerInForce({ quota, modelId })
     const overage =
       included && confirmedForegroundRefusals.extraUsageBlocker(login, quota)
@@ -1860,6 +1863,7 @@ const anthropicAuthPlugin = async (
         accountId: account.id,
         modelId,
         confirmedIncluded: included,
+        confirmedReasons,
         overageRefused: !!overage,
         routingAdmission:
           !!sessionId &&

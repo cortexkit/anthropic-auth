@@ -12294,9 +12294,10 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
           expect(sent).toBeUndefined()
           expect(reply?.status).toBe(429)
           if (window === 'scoped' && mode === 'main-first') {
-            await expect(host.exchange(false, request)).rejects.toThrow(
-              /Fable weekly.*last usage check/,
-            )
+            await expect(host.exchange(false, request)).rejects.toMatchObject({
+              name: 'NativeAnthropicNoAccountError',
+              message: expect.stringMatching(/Fable weekly.*last usage check/),
+            })
           }
         }
       }

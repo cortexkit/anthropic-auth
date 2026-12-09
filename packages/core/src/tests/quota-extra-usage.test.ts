@@ -37,13 +37,17 @@ test('only raw exhaustion headers can provide included-window proof', () => {
     ledger.includedWindowBlocker('login', modelId, quota, now + 2),
   ).toBeUndefined()
   headers.set('anthropic-ratelimit-unified-7d-utilization', '1')
+  headers.set('anthropic-ratelimit-unified-5h-status', 'rejected')
+  headers.set('anthropic-ratelimit-unified-5h-reset', String(reset / 1000 - 1))
   ledger.observeIncludedWindows('login', modelId, headers, now + 2)
   const snapshot = { ...quota, seven_day: window(10) }
+  const confirmedReasons = new Set<'five-hour' | 'seven-day' | 'model-scoped'>()
   const proof = ledger.includedWindowBlocker(
     'login',
     modelId,
     snapshot,
     now + 3,
+    confirmedReasons,
   )
   expect(proof).toMatchObject({ resetAt: reset, reason: 'seven-day' })
   expect(
@@ -56,6 +60,20 @@ test('only raw exhaustion headers can provide included-window proof', () => {
       now: now + 3,
     }),
   ).toEqual(proof)
+  expect(
+    foregroundExtraUsage({
+      quota: snapshot,
+      storage: {
+        ...storage,
+        quota: { enabled: true, minimumRemaining: { five_hour: 1 } },
+      },
+      accountId: 'main',
+      modelId,
+      confirmedIncluded: proof,
+      confirmedReasons,
+      now: now + 3,
+    }),
+  ).toBeUndefined()
   expect(
     ledger.includedWindowBlocker('login', modelId, snapshot, reset),
   ).toBeUndefined()

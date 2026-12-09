@@ -423,11 +423,13 @@ export interface NativeAnthropicSource<Q, P> {
   /**
    * Picks the account for one request. A capable HTTP host can receive a local
    * quota reply; in the retry hook a directive can change the host's decision.
+   * A source can explain an undefined choice with a fixed local message.
    */
   readonly chooseAccount: (
     input: ChooseAccountInput,
     hostRequestId?: string,
     canAnswerLocalLimit?: boolean,
+    explainNoAccount?: (message: string) => void,
   ) => Promise<ChooseAccountResult> | ChooseAccountResult
   /** Discards one queued choice that the installer will not authorize. */
   readonly dropChoice?: (input: AccountRequest) => Promise<void> | void
@@ -694,8 +696,9 @@ export class NativeAnthropicNoAccountError extends Error {
   constructor(
     readonly sessionID: string,
     readonly requestKind: string,
+    message = NO_ACCOUNT_REFUSAL,
   ) {
-    super(NO_ACCOUNT_REFUSAL)
+    super(message)
     this.name = 'NativeAnthropicNoAccountError'
   }
 }
@@ -1389,8 +1392,8 @@ export function createNativeAnthropicAdapter<Q, P>(
     return upstream
   }
 
-  const refuse = (scope: RequestScope) =>
-    new NativeAnthropicNoAccountError(scope.sessionID, scope.kind)
+  const refuse = (scope: RequestScope, message?: string) =>
+    new NativeAnthropicNoAccountError(scope.sessionID, scope.kind, message)
 
   // Choices, authorizations and rewrites still waiting on the source or on
   // the request body, by session. `forgetSession` marks a session's entries
@@ -3106,11 +3109,15 @@ export function createNativeAnthropicAdapter<Q, P>(
     ) =>
       tracked(input, async () => {
         const signal = input.signal ?? requestSignal() ?? undefined
+        let noAccountMessage: string | undefined
         const choice = await raceWithSignal(signal, async () =>
           source.chooseAccount(
             { ...input, ...(signal && { signal }) },
             hostRequestId,
             canAnswerLocalLimit,
+            (message) => {
+              noAccountMessage = message
+            },
           ),
         )
         if (
@@ -3126,7 +3133,8 @@ export function createNativeAnthropicAdapter<Q, P>(
           'rateLimited' in choice
         )
           return choice
-        if (typeof choice !== 'string' || !choice) throw refuse(input)
+        if (typeof choice !== 'string' || !choice)
+          throw refuse(input, noAccountMessage)
         return choice
       }),
     dropChoice: (input) => source.dropChoice?.(input),

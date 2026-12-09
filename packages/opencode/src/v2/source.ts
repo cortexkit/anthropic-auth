@@ -1361,37 +1361,47 @@ export function createNativeAnthropicSource(
     account: NativeAccountView,
     snapshot: NativeAccountSnapshot,
     modelID: string,
-  ) =>
-    exhaustionInForce(scope, account, snapshot, modelID, true) ??
-    confirmedRefusals.includedWindowBlocker(
+    confirmedReasons?: Set<StickyQuotaBlocker['reason']>,
+  ) => {
+    const raw = confirmedRefusals.includedWindowBlocker(
       confirmedRefusalLogin(account),
       modelID,
       account.quota,
+      undefined,
+      confirmedReasons,
     )
+    return exhaustionInForce(scope, account, snapshot, modelID, true) ?? raw
+  }
   const extraUsageFor = (
     scope: RequestScope,
     account: NativeAccountView,
     snapshot: NativeAccountSnapshot,
     modelID: string,
-  ) =>
-    getUseExtraUsage(snapshot.policyStorage) &&
-    nativeAccountCanServe(account) &&
-    account.type === 'oauth'
-      ? foregroundExtraUsage({
-          quota: account.quota,
-          storage: snapshot.policyStorage,
-          accountId: account.id,
-          modelId: modelID,
-          confirmedIncluded: includedForExtraUsage(
-            scope,
-            account,
-            snapshot,
-            modelID,
-          ),
-          overageRefused: !!overageBlocker(account, snapshot),
-          routingAdmission: routingRelay.admitted(scope.sessionID, account),
-        })
-      : undefined
+  ) => {
+    if (
+      !getUseExtraUsage(snapshot.policyStorage) ||
+      !nativeAccountCanServe(account) ||
+      account.type !== 'oauth'
+    )
+      return undefined
+    const confirmedReasons = new Set<StickyQuotaBlocker['reason']>()
+    return foregroundExtraUsage({
+      quota: account.quota,
+      storage: snapshot.policyStorage,
+      accountId: account.id,
+      modelId: modelID,
+      confirmedIncluded: includedForExtraUsage(
+        scope,
+        account,
+        snapshot,
+        modelID,
+        confirmedReasons,
+      ),
+      confirmedReasons,
+      overageRefused: !!overageBlocker(account, snapshot),
+      routingAdmission: routingRelay.admitted(scope.sessionID, account),
+    })
+  }
   const foregroundPolicy = (
     scope: RequestScope,
     account: NativeAccountView,
@@ -2162,6 +2172,7 @@ export function createNativeAnthropicSource(
       choice: ChooseAccountInput,
       hostRequestId?: string,
       canAnswerLocalLimit = false,
+      explainNoAccount?: (message: string) => void,
     ): Promise<ChooseAccountResult> {
       // The request this choice serves keeps its own removed logins and
       // routing reservation.
@@ -3150,6 +3161,7 @@ export function createNativeAnthropicSource(
         // A live model-weekly limit can exclude every account before the
         // general exhaustion check. Explain that limit on older hosts too.
         if (
+          explainNoAccount &&
           !advice &&
           !declines.length &&
           !snapshot.accounts.some(
@@ -3172,12 +3184,16 @@ export function createNativeAnthropicSource(
               : []
           })
           if (scoped.length && scoped.length === pool.length)
-            throw await refusal(
-              createExhaustedNoRouteResponse({
-                exhausted: scoped,
-                storage: snapshot.policyStorage,
-                sessionId: input.sessionID,
-              }),
+            explainNoAccount(
+              (
+                await refusal(
+                  createExhaustedNoRouteResponse({
+                    exhausted: scoped,
+                    storage: snapshot.policyStorage,
+                    sessionId: input.sessionID,
+                  }),
+                )
+              ).message,
             )
         }
         return undefined

@@ -1,6 +1,7 @@
 import {
   type AccountStorage,
   getScopedQuotaWindowForModel,
+  isKillswitchEnabled,
   killswitchPassesPolicy,
   type OAuthQuotaSnapshot,
   quotaEnabled,
@@ -32,6 +33,7 @@ export function foregroundExtraUsage(input: {
   accountId: string
   modelId?: string
   confirmedIncluded?: StickyQuotaBlocker
+  confirmedReasons?: ReadonlySet<StickyQuotaBlocker['reason']>
   overageRefused?: boolean
   routingAdmission?: boolean
   now?: number
@@ -61,18 +63,27 @@ export function foregroundExtraUsage(input: {
     )
       return undefined
   }
-  const field = included.reason === 'five-hour' ? 'five_hour' : 'seven_day'
   // A real refusal can prove a window is empty before the poll catches up.
   // Use that evidence for the user's floor instead of the older percentage.
   const effective = { ...quota }
-  if (included.reason !== 'model-scoped') {
-    const window = quota[field]
-    if (window) effective[field] = { ...window, remainingPercent: 0 }
-  } else if (scoped) {
-    effective.scoped = quota.scoped?.map((row) =>
-      row === scoped ? { ...row, remainingPercent: 0 } : row,
-    )
+  const confirmed = (reason: StickyQuotaBlocker['reason']) =>
+    reason === included.reason || input.confirmedReasons?.has(reason)
+  for (const [field, reason] of [
+    ['five_hour', 'five-hour'],
+    ['seven_day', 'seven-day'],
+  ] as const) {
+    if (confirmed(reason))
+      effective[field] = {
+        checkedAt: now,
+        ...quota[field],
+        usedPercent: 100,
+        remainingPercent: 0,
+      }
   }
+  // The scoped killswitch uses an inclusive threshold. A confirmed zero
+  // cannot pass even when the last poll didn't know about the scoped window.
+  if (confirmed('model-scoped') && isKillswitchEnabled(storage))
+    return undefined
   if (
     !quotaSnapshotPassesPolicy(effective, storage) ||
     !killswitchPassesPolicy(
@@ -88,8 +99,7 @@ export function foregroundExtraUsage(input: {
     const floor = storage?.quota?.minimumRemaining?.scoped ?? 0
     if (
       floor > 0 &&
-      (included.reason === 'model-scoped' ||
-        (scoped && scoped.remainingPercent < floor))
+      (confirmed('model-scoped') || (scoped && scoped.remainingPercent < floor))
     )
       return undefined
   }
