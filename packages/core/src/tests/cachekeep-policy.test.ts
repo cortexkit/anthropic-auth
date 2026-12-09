@@ -319,16 +319,28 @@ test('tool_waits reads only when due, warms during a wait, and reports run-ended
   })
 })
 
-test('tool_waits stops silently if there has never been a warm', async () => {
-  const f = plannedFixture({}, { ttl: 'short', keep_warm: 'tool_waits' })
-  expect(f.track().tracked).toBe(true)
-  f.advance(150_000)
-  await f.manager.tick()
-  await flushReports()
-  expect(f.sends).toBe(0)
-  expect(f.manager.trackedCount()).toBe(0)
-  expect(f.reports).toEqual([])
-})
+test.each(['fresh', 'restored'] as const)(
+  'tool_waits stops silently if a %s target has never warmed',
+  async (origin) => {
+    const policy = { ttl: 'short', keep_warm: 'tool_waits' } as const
+    const before = plannedFixture({}, policy)
+    expect(before.track().tracked).toBe(true)
+    const restored = origin === 'restored'
+    const f = restored ? plannedFixture({}, policy) : before
+    if (restored) {
+      expect(
+        f.track({ retained: structuredClone(before.target) }).tracked,
+      ).toBe(true)
+    }
+    f.advance(150_000)
+    await f.manager.tick()
+    await flushReports()
+    expect(f.toolWaitReads).toBe(1)
+    expect(f.sends).toBe(0)
+    expect(f.manager.trackedCount()).toBe(0)
+    expect(f.reports).toEqual([])
+  },
+)
 
 test('tool_waits rechecks for run end before dispatch after reserving a warm', async () => {
   const f = plannedFixture(
@@ -350,28 +362,101 @@ test('tool_waits rechecks for run end before dispatch after reserving a warm', a
   expect(f.reports).toEqual([])
 })
 
-test('tool_waits does not read or stop while a real turn holds a due warm', async () => {
-  const f = plannedFixture({}, { ttl: 'short', keep_warm: 'tool_waits' })
+test.each(['regular', 'deferred'] as const)(
+  'tool_waits does not read or stop while a %s real turn is open',
+  async (turnKind) => {
+    const f = plannedFixture({}, { ttl: 'short', keep_warm: 'tool_waits' })
+    f.setToolWait(f.now)
+    expect(f.track().tracked).toBe(true)
+    f.advance(150_000)
+    await f.manager.tick()
+    expect(f.sends).toBe(1)
+    const reads = f.toolWaitReads
+    f.setToolWait(null)
+    const realTurn = f.manager.beginRealTurn(f.input.sessionId, {
+      deferWarmExclusion: turnKind === 'deferred',
+    })
+    try {
+      f.advance(150_000)
+      await f.manager.tick()
+      await flushReports()
+      expect(f.toolWaitReads).toBe(reads)
+      expect(f.sends).toBe(1)
+      expect(f.manager.trackedCount()).toBe(1)
+      expect(f.timerMs).not.toBe(1)
+      expect(f.reports.some(({ kind }) => kind === 'cache_warm_stopped')).toBe(
+        false,
+      )
+    } finally {
+      realTurn.pause()
+    }
+    await f.manager.tick()
+    await flushReports()
+    expect(f.manager.trackedCount()).toBe(0)
+    expect(
+      f.reports.filter(({ kind }) => kind === 'cache_warm_stopped'),
+    ).toEqual([expect.objectContaining({ reason: 'run-ended' })])
+  },
+)
+
+test('tool_waits does not recheck after a deferred real turn opens during reservation', async () => {
+  let realTurn: ReturnType<CacheKeepManager['beginRealTurn']> | undefined
+  let readsAtReservation = 0
+  const f = plannedFixture(
+    {
+      reserveWarm: async () => {
+        readsAtReservation = f.toolWaitReads
+        f.setToolWait(null)
+        realTurn = f.manager.beginRealTurn(f.input.sessionId, {
+          deferWarmExclusion: true,
+        })
+        return true
+      },
+    },
+    { ttl: 'short', keep_warm: 'tool_waits' },
+  )
   f.setToolWait(f.now)
   expect(f.track().tracked).toBe(true)
   f.advance(150_000)
-  await f.manager.tick()
-  expect(f.sends).toBe(1)
-  const reads = f.toolWaitReads
-  f.setToolWait(null)
-  const realTurn = f.manager.beginRealTurn(f.input.sessionId)
   try {
-    f.advance(150_000)
     await f.manager.tick()
-    await flushReports()
-    expect(f.toolWaitReads).toBe(reads)
-    expect(f.sends).toBe(1)
+    expect(realTurn).toBeDefined()
+    expect(f.toolWaitReads).toBe(readsAtReservation)
+    expect(f.sends).toBe(0)
     expect(f.manager.trackedCount()).toBe(1)
-    expect(f.reports.some(({ kind }) => kind === 'cache_warm_stopped')).toBe(
-      false,
-    )
+    expect(f.target.policyState?.warmsSinceLastRealRequest).toBe(0)
   } finally {
-    realTurn.pause()
+    realTurn?.pause()
+  }
+})
+
+test('tool_waits does not retire a target when a turn opens after the last wait read', async () => {
+  let realTurn: ReturnType<CacheKeepManager['beginRealTurn']> | undefined
+  const f = plannedFixture(
+    {
+      reserveWarm: async () => {
+        f.setToolWait(null)
+        return true
+      },
+      onComplete: () => {
+        realTurn = f.manager.beginRealTurn(f.input.sessionId, {
+          deferWarmExclusion: true,
+        })
+      },
+    },
+    { ttl: 'short', keep_warm: 'tool_waits' },
+  )
+  f.setToolWait(f.now)
+  expect(f.track().tracked).toBe(true)
+  f.advance(150_000)
+  try {
+    await f.manager.tick()
+    expect(realTurn).toBeDefined()
+    expect(f.sends).toBe(0)
+    expect(f.manager.trackedCount()).toBe(1)
+    expect(f.target.policyState?.warmsSinceLastRealRequest).toBe(0)
+  } finally {
+    realTurn?.pause()
   }
 })
 
@@ -509,6 +594,46 @@ test('tool_waits spends against the auto cap separately for each since', async (
     stopReason: 'cost-cap',
   })
 })
+
+test.each(['before retry', 'during reservation'] as const)(
+  'tool_waits drops pending spend when a new wait starts %s',
+  async (change) => {
+    const pendingAtSend: Array<number | undefined> = []
+    const f = plannedFixture(
+      {
+        reserveWarm: async () => {
+          if (change === 'during reservation' && pendingAtSend.length === 1)
+            f.setToolWait(f.now)
+          return true
+        },
+        fetchImpl: Object.assign(
+          async () => {
+            pendingAtSend.push(f.target.policyState?.pendingWarmCost)
+            if (pendingAtSend.length === 1)
+              throw new TypeError('synthetic lost warm response')
+            return Response.json({})
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      },
+      { ttl: 'long', keep_warm: 'tool_waits' },
+    )
+    f.setToolWait(f.now)
+    f.track({ acceptedUsage: { cache_read_input_tokens: 1000 } })
+    f.advance(3_300_000)
+    await f.manager.tick()
+    const oneWarm = f.target.policyState!.pendingWarmCost!
+    expect(oneWarm).toBeGreaterThan(0)
+    expect(f.target.policyState?.warmCostSoFar).toBe(0)
+
+    if (change === 'before retry') f.setToolWait(f.now)
+    f.advance(20_000)
+    await f.manager.tick()
+    expect(pendingAtSend).toEqual([oneWarm, oneWarm])
+    expect(f.target.policyState?.warmCostSoFar).toBe(oneWarm)
+    expect(f.target.policyState?.pendingWarmCost).toBeUndefined()
+  },
+)
 
 test('unpriced tool_waits keeps the auto idle cutoff even while a tool runs', async () => {
   const f = plannedFixture({}, { ttl: 'long', keep_warm: 'tool_waits' })

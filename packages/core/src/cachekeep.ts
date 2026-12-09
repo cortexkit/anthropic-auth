@@ -1477,12 +1477,22 @@ export class CacheKeepManager {
     if (mode === 'tool_waits' && checkToolWait) {
       if (target.nextPrewarmAt > now)
         return { action: 'wait', until: target.nextPrewarmAt }
+      // Fallback turns may allow ordinary warms, but a missing tool wait
+      // during generation does not mean the run ended.
+      if (this.hasRealTurn(state.ownerSessionId))
+        return { action: 'wait', until: target.nextPrewarmAt }
       const wait = readSessionToolWait(state.ownerSessionId, true)
       if (!wait) return { action: 'stop', reason: 'run-ended' }
       const since = this.toolWaitBudgetSince.get(state)
       // The wait key is not saved. Keep restored spend on the first read so a
       // restart during a long tool wait cannot reset its cap.
-      if (since !== undefined && since !== wait.since) state.warmCostSoFar = 0
+      if (since !== undefined && since !== wait.since) {
+        state.warmCostSoFar = 0
+        // A reservation already made for this dispatch belongs to the new wait.
+        state.pendingWarmCost = ownReservation
+          ? this.admittedWarmCosts.get(state)
+          : undefined
+      }
       this.toolWaitBudgetSince.set(state, wait.since)
     }
     // A tool-wait budget cannot be checked until we know which wait is live.
@@ -1578,6 +1588,7 @@ export class CacheKeepManager {
     if (decision?.action === 'wait') throw new CacheKeepWarmWait()
     const admittedCost = this.costs(current)?.nextWarmCost ?? 0
     const pendingCost = state?.pendingWarmCost
+    const waitSince = state && this.toolWaitBudgetSince.get(state)
     if (state) {
       state.warmsSinceLastRealRequest++
       state.pendingWarmCost = (pendingCost ?? 0) + admittedCost
@@ -1585,7 +1596,10 @@ export class CacheKeepManager {
     const refund = () => {
       if (!state) return
       state.warmsSinceLastRealRequest--
-      state.pendingWarmCost = pendingCost
+      state.pendingWarmCost =
+        this.toolWaitBudgetSince.get(state) === waitSince
+          ? pendingCost
+          : undefined
       // A same-body update can copy the charge before the reservation returns.
       // Supersede that snapshot even if the warm cannot prove ownership.
       if (this.isCurrentTarget(target))
@@ -1636,12 +1650,15 @@ export class CacheKeepManager {
           checkToolWait: true,
           ownReservation: true,
         })
-    if (fresh?.action === 'stop') throw new CacheKeepWarmRefusal(fresh.reason)
-    if (fresh?.action === 'wait') {
+    if (
+      fresh?.action === 'wait' ||
+      (fresh?.action === 'stop' && fresh.reason === 'run-ended')
+    ) {
       if (state) this.admittedWarmCosts.delete(state)
       await refund()
-      throw new CacheKeepWarmWait()
     }
+    if (fresh?.action === 'stop') throw new CacheKeepWarmRefusal(fresh.reason)
+    if (fresh?.action === 'wait') throw new CacheKeepWarmWait()
     // Do not yield between the cancellation check and dispatch: either the
     // cancelled reservation is refunded or the charge is for a real send.
     return dispatch?.()
@@ -1654,9 +1671,15 @@ export class CacheKeepManager {
     if (!this.timer) return
     let due = Infinity
     // Restored or near-expiry caches may not survive the next interval tick.
-    for (const target of this.targets.values())
-      if (!this.realTurnBusy(target.policyState?.ownerSessionId ?? target.id))
-        due = Math.min(due, target.nextPrewarmAt)
+    for (const target of this.targets.values()) {
+      const state = target.policyState
+      const owner = state?.ownerSessionId ?? target.id
+      if (this.realTurnBusy(owner)) continue
+      // Releasing the turn re-arms the timer; a due tool wait would spin here.
+      if (state?.policy?.keep_warm === 'tool_waits' && this.hasRealTurn(owner))
+        continue
+      due = Math.min(due, target.nextPrewarmAt)
+    }
     if (!Number.isFinite(due)) return
     this.dueTimer = (this.options.setTimeoutImpl ?? setTimeout)(
       () => {
@@ -1722,6 +1745,12 @@ export class CacheKeepManager {
     details: Record<string, unknown> = {},
   ) {
     if (this.targets.get(target.id) !== target) return
+    // A turn may have opened while a dispatch refusal was still unwinding.
+    if (
+      reason === 'run-ended' &&
+      this.hasRealTurn(target.policyState?.ownerSessionId ?? target.id)
+    )
+      return
     this.reportStop(target, reason, now)
     logger[
       now >= target.cacheExpiresAt
@@ -1776,7 +1805,8 @@ export class CacheKeepManager {
     this.setWarmingRecord(target.id, { stopReason: reportStopReason(reason) })
     if (
       !state ||
-      (!state.hasWarmed && !this.restoredTargets.has(target)) ||
+      (!state.hasWarmed &&
+        (reason === 'run-ended' || !this.restoredTargets.has(target))) ||
       this.reportedStops.has(state)
     )
       return
