@@ -3833,10 +3833,19 @@ export function createNativeAnthropicAdapter<Q, P>(
       ) {
         // The host can report EOF before the JSON observer parses the reply.
         // A clean HTTP end alone is not proof of an Anthropic message stop.
+        // The wait is bounded like the end hook itself: if the body is never
+        // read to its end, the key simply stays unavailable until idle.
         const json = paidJsonReplies.get(data)
-        replyCompleted =
-          paidStreamStops.has(data) ||
-          (json !== undefined && (await wait(() => json).catch(() => false)))
+        let jsonCompleted = false
+        if (json)
+          await settleWithin(
+            json.then((done) => {
+              jsonCompleted = done
+            }),
+            endTimeoutMs,
+            signal,
+          )
+        replyCompleted = paidStreamStops.has(data) || jsonCompleted
       }
       const ended = source.onAttemptEnd?.(contextOf(attempt, data, signal), {
         ...rest,
