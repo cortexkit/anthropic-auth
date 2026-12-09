@@ -286,8 +286,6 @@ export interface NativeAnthropicSendScope extends RequestScope, HookSignal {
    * retries of it share one id.
    */
   readonly hostRequestId?: string
-  /** Exact paid-history identity, or null when the host cannot identify a retry. */
-  readonly paidRequestId?: string | null
   /** An extra send reuses the account's credential binding without waiting for quota. */
   readonly extraSend?: {
     readonly kind: 'refusal' | 'thread' | 'source-resend'
@@ -405,6 +403,8 @@ export interface NativeAnthropicStreamErrorContext<P>
  */
 export interface NativeAnthropicAttemptOutcome extends AttemptOutcome {
   readonly localRefusal?: { readonly check: string }
+  /** A paid send delivered a successful reply, including the stop event for SSE. */
+  readonly replyCompleted?: boolean
 }
 
 /**
@@ -427,7 +427,6 @@ export interface NativeAnthropicSource<Q, P> {
   readonly chooseAccount: (
     input: ChooseAccountInput,
     hostRequestId?: string,
-    paidRequestId?: string | null,
   ) => Promise<ChooseAccountResult> | ChooseAccountResult
   /** Discards one queued choice that the installer will not authorize. */
   readonly dropChoice?: (input: AccountRequest) => Promise<void> | void
@@ -575,21 +574,13 @@ export interface NativeAnthropicSource<Q, P> {
   readonly forgetSession?: (sessionID: string) => void
   /** Drop the retry budget when the host finishes the user turn, not an HTTP attempt. */
   readonly forgetTurn?: (sessionID: string) => void
-  /** Establish paid-key history for a new logical request. */
-  readonly beginRequest?: (sessionID: string, hostRequestId: string) => void
-  /** Last known paid-route configuration, used only to bound retained records. */
-  readonly hasConfiguredPaidRoute?: () => boolean | undefined
-  /** Release scope-based subscription state without touching paid history. */
-  readonly clearRequestRouting?: (
-    sessionID: string,
-    hostRequestId: string,
-  ) => void
-  /** Drop paid history and, unless preserved, subscription routing state. */
-  readonly endRequest?: (
-    sessionID: string,
-    hostRequestId: string,
-    options?: { preserveRouting: true },
-  ) => void
+  /**
+   * The host will not send this request again: its last attempt ended with
+   * no retry scheduled, a new request took its place, or the run that owned
+   * it stopped. Drops what only its retries could use (removed logins and a
+   * routing hold).
+   */
+  readonly endRequest?: (sessionID: string, hostRequestId: string) => void
 }
 
 export interface NativeAnthropicAdapterLogger {
@@ -661,12 +652,10 @@ export interface NativeAnthropicAdapter<Q, P> {
     readonly chooseAccount: (
       input: ChooseAccountInput,
       hostRequestId?: string,
-      paidRequestId?: string | null,
     ) => Promise<ChooseAccountResult>
     readonly accountHeaders: (
       request: AccountRequest & HookSignal,
       hostRequestId?: string,
-      paidRequestId?: string | null,
     ) => Promise<AccountHeadersResult<NativeAnthropicAttemptData<P>>>
     readonly dropChoice: (input: AccountRequest) => Promise<void> | void
   }
@@ -1213,6 +1202,7 @@ export function createNativeAnthropicAdapter<Q, P>(
   // request asked for (a streamed request's error frames are withheld even
   // when the response has no event-stream content type).
   const modes = new WeakMap<Data, ProviderResponseMode>()
+  const paidStreamStops = new WeakMap<Data, boolean>()
   /**
    * Fails closed for a response whose credentials are gone. A successful
    * response is read by a secretless scope in the request's mode, retired
@@ -1463,7 +1453,6 @@ export function createNativeAnthropicAdapter<Q, P>(
   const accountHeaders = (
     request: AccountRequest & HookSignal,
     hostRequestId?: string,
-    paidRequestId?: string | null,
   ): Promise<AccountHeadersResult<Data>> =>
     tracked(request, async (ensureLive) => {
       const { accountId, ...scope } = request
@@ -1476,7 +1465,6 @@ export function createNativeAnthropicAdapter<Q, P>(
               ...scope,
               ...(signal && { signal }),
               ...(hostRequestId !== undefined && { hostRequestId }),
-              ...(paidRequestId !== undefined && { paidRequestId }),
             },
             accountId,
           ),
@@ -3091,18 +3079,13 @@ export function createNativeAnthropicAdapter<Q, P>(
 
   const adapter: NativeAnthropicAdapter<Q, P>['adapter'] = {
     providerID: ANTHROPIC_PROVIDER_ID,
-    chooseAccount: (
-      input,
-      hostRequestId?: string,
-      paidRequestId?: string | null,
-    ) =>
+    chooseAccount: (input, hostRequestId?: string) =>
       tracked(input, async () => {
         const signal = input.signal ?? requestSignal() ?? undefined
         const choice = await raceWithSignal(signal, async () =>
           source.chooseAccount(
             { ...input, ...(signal && { signal }) },
             hostRequestId,
-            paidRequestId,
           ),
         )
         // The installer honours a hold only while judging a retry.
@@ -3603,6 +3586,15 @@ export function createNativeAnthropicAdapter<Q, P>(
     quotaFromHeaders(headers, status, attempt, hook) {
       const data = attempt.data
       if (!data || !fromUpstream(headers, data)) return undefined
+      // The host can report a clean EOF even if Anthropic never sent the
+      // final event. Require the stop marker before releasing a paid key.
+      if (
+        data.route === 'api' &&
+        status >= 200 &&
+        status < 300 &&
+        headers.get('content-type')?.toLowerCase().includes('text/event-stream')
+      )
+        paidStreamStops.set(data, false)
       const billingSend = billingSends.get(data)
       if (status >= 400 && billingSend && !billingSend.received) {
         // common-auth ends HTTP errors before rewriteResponse. Capture the
@@ -3717,7 +3709,11 @@ export function createNativeAnthropicAdapter<Q, P>(
       if (type === 'content_block_start' || type === 'content_block_delta') {
         return { outputStarted: true }
       }
-      if (type === 'message_stop') return { done: true }
+      if (type === 'message_stop') {
+        if (attempt.data?.route === 'api')
+          paidStreamStops.set(attempt.data, true)
+        return { done: true }
+      }
       if (type !== 'error') return undefined
       const data = attempt.data
       // The error type and message reach both the source's classifier and
@@ -3810,12 +3806,22 @@ export function createNativeAnthropicAdapter<Q, P>(
         release(data)
       const check = localRefusals.get(data)
       const { status, ...rest } = outcome
+      const upstream =
+        dispatchOf(data) !== 'http-relay' || relayUpstream.get(data) === true
       const ended = source.onAttemptEnd?.(contextOf(attempt, data, signal), {
         ...rest,
-        ...(status !== undefined &&
-        (dispatchOf(data) !== 'http-relay' || relayUpstream.get(data) === true)
-          ? { status }
-          : {}),
+        ...(status !== undefined && upstream ? { status } : {}),
+        ...(data.route === 'api' && {
+          replyCompleted:
+            upstream &&
+            status !== undefined &&
+            status >= 200 &&
+            status < 300 &&
+            !outcome.limit &&
+            !outcome.error &&
+            check === undefined &&
+            paidStreamStops.get(data) !== false,
+        }),
         ...(check !== undefined ? { localRefusal: { check } } : {}),
       })
       const wait = <T>(work: () => Promise<T>) => raceWithSignal(signal, work)

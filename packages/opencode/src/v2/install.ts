@@ -52,8 +52,6 @@ export async function installNativeAnthropic<Q, P>(
     finish: () => void
     hostAttempt: number
     hostRequestId: string
-    paidRequestId: string | null
-    tracked: { request: LiveRequest; send: object }
     discardQuotaStop?: () => void
     preserveCache?: () => boolean
     route?: string
@@ -61,7 +59,6 @@ export async function installNativeAnthropic<Q, P>(
   }>()
   const retryWait = new AsyncLocalStorage<{
     hostRequestId: string
-    paidRequestId: string | null
     terminalDelay?: number
     refusal?: RoutingRefusalError
   }>()
@@ -76,146 +73,36 @@ export async function installNativeAnthropic<Q, P>(
       input.model.providerID,
       input.model.id,
     ])
+  // A request's identity, kept per retry scope so the host's retries of it
+  // reuse its id. `kind` is the host's request kind: only a primary request
+  // belongs to the run whose end the session's idle status reports.
   type HostRequest = { sessionID: string; id: string; kind: string }
-  type LiveRequest = HostRequest & {
-    scope: string
-    paid: boolean
-    send?: object
-    settled?: true
-  }
-  const hostRequests = new Map<string, Map<string, LiveRequest>>()
-  const attemptRequests = new WeakMap<
-    NativeAnthropicAttemptData<P>,
-    { request: LiveRequest; send: object }
-  >()
-  // Keep the host's scope-based subscription routing even when a paid retry
-  // cannot be attributed to an individual request.
   const nextHostAttempts = new Map<string, HostRequest & { attempt: number }>()
-  const routingRequests = new Map<string, HostRequest>()
-  const maxRoutingScopes = 512
-  type PaidRetries = Pick<HostRequest, 'sessionID' | 'kind'> & {
-    deciding: number
-    pending: number
-    request?: LiveRequest
-  }
-  const nextPaidAttempts = new Map<string, PaidRetries>()
-  const releasePaidRetries = (key: string, retries: PaidRetries) => {
-    if (
-      !retries.deciding &&
-      !retries.pending &&
-      nextPaidAttempts.get(key) === retries
-    )
-      nextPaidAttempts.delete(key)
-  }
-  const onlyLiveRequest = (key: string) => {
-    const requests = hostRequests.get(key)
-    return requests?.size === 1 ? requests.values().next().value : undefined
-  }
-  const beginRequest = (key: string, input: HostRequest, paid: boolean) => {
-    let requests = hostRequests.get(key)
-    if (!requests) {
-      requests = new Map()
-      hostRequests.set(key, requests)
-    }
-    const request: LiveRequest = { ...input, scope: key, paid }
-    requests.set(request.id, request)
-    if (paid) deps.source.beginRequest?.(request.sessionID, request.id)
-    return request
-  }
-  const endRequest = (request: LiveRequest, preserveRouting?: true) => {
-    const requests = hostRequests.get(request.scope)
-    if (requests?.get(request.id) !== request) return
-    requests.delete(request.id)
-    if (!requests.size) hostRequests.delete(request.scope)
-    if (!request.paid) return
-    if (preserveRouting)
-      deps.source.endRequest?.(request.sessionID, request.id, {
-        preserveRouting,
-      })
-    else deps.source.endRequest?.(request.sessionID, request.id)
-  }
-  const noPaidRoute = () => deps.source.hasConfiguredPaidRoute?.() === false
-  // Without a paid route, retain only the last send in each scope and use
-  // the same scope limit as subscription routing.
-  const trimSubscriptionOnlyRequests = (request: LiveRequest) => {
-    const requests = hostRequests.get(request.scope)
-    if (!requests) return
-    for (const old of requests.values())
-      if (old !== request) endRequest(old, true)
-    hostRequests.delete(request.scope)
-    hostRequests.set(request.scope, requests)
-    while (hostRequests.size > maxRoutingScopes) {
-      const oldest = hostRequests.values().next()
-      if (oldest.done) break
-      for (const old of oldest.value.values()) endRequest(old, true)
-    }
-  }
-  const settleRequest = ({
-    request,
-    send,
-  }: {
-    request: LiveRequest
-    send: object
-  }) => {
-    const requests = hostRequests.get(request.scope)
-    if (
-      requests?.get(request.id) !== request ||
-      request.send !== send ||
-      request.settled
-    )
-      return
-    request.settled = true
-    if (noPaidRoute()) {
-      const latest = [...requests.values()].at(-1)
-      if (latest) trimSubscriptionOnlyRequests(latest)
-      return
-    }
-    // The host can still ask to retry. Keep recent failures in the order
-    // they settled, without retaining every request that never retries.
-    requests.delete(request.id)
-    requests.set(request.id, request)
-    const settled = [...requests.values()].filter((item) => item.settled)
-    for (const old of settled.slice(0, -4)) endRequest(old, true)
-  }
-  // Idle drops the list of tried paid keys even for non-primary sends. Those
-  // sends can still retry a subscription, so preserve their subscription state.
+  const hostRequests = new Map<string, HostRequest>()
+  // The host will not send these requests again, so the source drops the
+  // removed logins and routing hold that only their retries could use.
   const endRequests = (
     sessionID: string,
-    ends: (request: Pick<HostRequest, 'kind'>) => boolean,
+    ends: (request: HostRequest) => boolean,
   ) => {
-    const routingIds = new Set<string>()
+    const ended = new Set<string>()
     for (const [key, next] of nextHostAttempts)
       if (next.sessionID === sessionID && ends(next)) {
         nextHostAttempts.delete(key)
-        routingIds.add(next.id)
+        ended.add(next.id)
       }
-    for (const [key, request] of routingRequests)
+    for (const [key, request] of hostRequests)
       if (request.sessionID === sessionID && ends(request)) {
-        routingRequests.delete(key)
-        routingIds.add(request.id)
+        hostRequests.delete(key)
+        ended.add(request.id)
       }
-    for (const id of routingIds)
-      deps.source.clearRequestRouting?.(sessionID, id)
-    for (const [key, next] of nextPaidAttempts) {
-      if (next.sessionID !== sessionID) continue
-      if (ends(next)) nextPaidAttempts.delete(key)
-      else next.request = undefined
-    }
-    for (const requests of hostRequests.values())
-      for (const request of requests.values())
-        if (request.sessionID === sessionID)
-          endRequest(request, ends(request) ? undefined : true)
+    for (const id of ended) deps.source.endRequest?.(sessionID, id)
   }
   const forgetHostAttempts = (sessionID: string) => {
     for (const [key, next] of nextHostAttempts)
       if (next.sessionID === sessionID) nextHostAttempts.delete(key)
-    for (const [key, request] of routingRequests)
-      if (request.sessionID === sessionID) routingRequests.delete(key)
-    for (const [key, next] of nextPaidAttempts)
-      if (next.sessionID === sessionID) nextPaidAttempts.delete(key)
-    for (const [key, requests] of hostRequests)
-      if (requests.values().next().value?.sessionID === sessionID)
-        hostRequests.delete(key)
+    for (const [key, request] of hostRequests)
+      if (request.sessionID === sessionID) hostRequests.delete(key)
   }
   const attemptFinishers = new Map<string, () => void>()
   const responseCleanups = new WeakMap<Request, () => void>()
@@ -223,12 +110,10 @@ export async function installNativeAnthropic<Q, P>(
     ...native.adapter,
     async chooseAccount(input) {
       const retry = retryWait.getStore()
-      const request = requestFinisher.getStore() ?? retry
       try {
         const choice = await native.adapter.chooseAccount(
           input,
-          request?.hostRequestId,
-          request?.paidRequestId,
+          requestFinisher.getStore()?.hostRequestId ?? retry?.hostRequestId,
         )
         if (retry && isTerminalPoolHold(choice))
           retry.terminalDelay = choice.hold.delayMs
@@ -243,14 +128,12 @@ export async function installNativeAnthropic<Q, P>(
     },
     // Credential lookup belongs to the same logical request as the choice, so
     // the source applies that request's removed logins and routing hold.
-    accountHeaders: (input) => {
-      const request = requestFinisher.getStore() ?? retryWait.getStore()
-      return native.adapter.accountHeaders(
-        input,
-        request?.hostRequestId,
-        request?.paidRequestId,
-      )
-    },
+    accountHeaders: (request) =>
+      native.adapter.accountHeaders(
+        request,
+        requestFinisher.getStore()?.hostRequestId ??
+          retryWait.getStore()?.hostRequestId,
+      ),
     rewriteRequest(input) {
       const request = requestFinisher.getStore()
       if (request) {
@@ -261,7 +144,6 @@ export async function installNativeAnthropic<Q, P>(
         )
         const data = input.attempt.data
         if (data) {
-          attemptRequests.set(data, request.tracked)
           request.discardQuotaStop = () => native.discardQuotaStopMessage(data)
           request.preserveCache = () => native.preservesCacheTemplate(data)
         }
@@ -276,18 +158,6 @@ export async function installNativeAnthropic<Q, P>(
         try {
           await native.adapter.onAttemptEnd?.(attempt, outcome, hook)
         } finally {
-          const tracked = attempt.data && attemptRequests.get(attempt.data)
-          if (tracked && tracked.request.send === tracked.send) {
-            if (
-              !outcome.limit &&
-              !outcome.error &&
-              outcome.status !== undefined &&
-              outcome.status >= 200 &&
-              outcome.status < 300
-            )
-              endRequest(tracked.request, true)
-            else settleRequest(tracked)
-          }
           const finish = attemptFinishers.get(attempt.attemptId)
           attemptFinishers.delete(attempt.attemptId)
           // A body-less OAuth response can end before http.response decides
@@ -357,44 +227,16 @@ export async function installNativeAnthropic<Q, P>(
             }
           })()
         }
-        if (name === 'retry' && 'decision' in draft) {
-          const previous = draft.decision
-          const key = retryScopeKey(draft)
-          const routingRequest = routingRequests.get(key)
-          // The retry hook carries no request identity. If two hooks overlap
-          // or queue retries, neither can vouch for a paid request's history.
-          const existing = nextPaidAttempts.get(key)
-          const request = existing ? undefined : onlyLiveRequest(key)
-          const send = request?.send
-          const retries = existing ?? {
-            sessionID: draft.sessionID,
-            kind: request?.kind ?? routingRequest?.kind ?? 'primary',
-            deciding: 0,
-            pending: 0,
-            request,
-          }
-          if (existing) retries.request = undefined
-          retries.deciding++
-          nextPaidAttempts.set(key, retries)
+        if (name === 'retry') {
+          const previous = 'decision' in draft ? draft.decision : undefined
+          const key = 'decision' in draft ? retryScopeKey(draft) : undefined
+          const request = key ? hostRequests.get(key) : undefined
           const wait: NonNullable<ReturnType<typeof retryWait.getStore>> = {
-            hostRequestId: routingRequest?.id ?? randomUUID(),
-            get paidRequestId() {
-              return request?.paid &&
-                retries.request === request &&
-                onlyLiveRequest(key) === request
-                ? request.id
-                : null
-            },
+            hostRequestId: request?.id || randomUUID(),
           }
-          try {
-            const result = await retryWait.run(wait, () => callback(draft))
-            const exact =
-              request &&
-              retries.request === request &&
-              onlyLiveRequest(key) === request &&
-              send === request.send
-                ? request
-                : undefined
+          const result = await retryWait.run(wait, () => callback(draft))
+          if ('decision' in draft) {
+            const key = retryScopeKey(draft)
             nextHostAttempts.delete(key)
             if (draft.decision.retry) {
               // The installer must have accepted the locally marked pool hold.
@@ -407,37 +249,20 @@ export async function installNativeAnthropic<Q, P>(
                 sessionID: draft.sessionID,
                 attempt: draft.attempt,
                 id: wait.hostRequestId,
-                kind: routingRequest?.kind ?? 'primary',
+                kind: request?.kind ?? 'primary',
               })
-              retries.pending++
-              retries.request = exact
-              while (nextHostAttempts.size > maxRoutingScopes) {
+              while (nextHostAttempts.size > 512) {
                 const first = nextHostAttempts.keys().next().value
-                if (first !== undefined) {
-                  nextHostAttempts.delete(first)
-                  if (noPaidRoute()) nextPaidAttempts.delete(first)
-                }
+                if (first !== undefined) nextHostAttempts.delete(first)
               }
-            } else {
+            } else if (request && hostRequests.get(key) === request) {
               // The host sends this request no more.
-              if (
-                routingRequest &&
-                routingRequests.get(key) === routingRequest
-              ) {
-                routingRequests.delete(key)
-                deps.source.clearRequestRouting?.(
-                  draft.sessionID,
-                  routingRequest.id,
-                )
-              }
-              if (exact) endRequest(exact)
+              hostRequests.delete(key)
+              deps.source.endRequest?.(draft.sessionID, request.id)
             }
-            if (wait.refusal) throw wait.refusal
-            return result
-          } finally {
-            retries.deciding--
-            releasePaidRetries(key, retries)
           }
+          if (wait.refusal) throw wait.refusal
+          return result
         }
         if (name !== 'http.request') return callback(draft)
         // Account choice runs inside http.request, before the host can send it.
@@ -455,7 +280,15 @@ export async function installNativeAnthropic<Q, P>(
         }
         let turn: CacheKeepRealTurn | undefined
         let finalRequest: Request | undefined
-        let completion: NonNullable<ReturnType<typeof requestFinisher.getStore>>
+        let completion: {
+          finish: () => void
+          hostAttempt: number
+          hostRequestId: string
+          discardQuotaStop?: () => void
+          preserveCache?: () => boolean
+          route?: string
+          attemptId?: string
+        }
         const finish = () => {
           try {
             if (completion?.preserveCache?.()) turn?.pause()
@@ -470,60 +303,27 @@ export async function installNativeAnthropic<Q, P>(
         // it once for the next send, including retries unrelated to quota.
         const key = retryScopeKey(input)
         const next = nextHostAttempts.get(key)
-        const nextPaid = nextPaidAttempts.get(key)
         const hostAttempt = next?.attempt ?? 1
         const hostRequestId = next?.id ?? randomUUID()
         nextHostAttempts.delete(key)
-        const resumed =
-          nextPaid?.pending === 1 && !nextPaid.deciding
-            ? nextPaid.request
-            : undefined
-        if (nextPaid?.pending) {
-          nextPaid.pending--
-          releasePaidRetries(key, nextPaid)
-        }
-        // Another send can consume the pending paid retry entry because the
-        // host supplies no request identity. Without that entry, a send cannot
-        // start a paid history while another request is live. If the send that
-        // took the entry already succeeded, no live record remains to check.
-        const request =
-          resumed && onlyLiveRequest(key) === resumed
-            ? resumed
-            : beginRequest(
-                key,
-                {
-                  sessionID: input.sessionID,
-                  id: next || nextPaid ? randomUUID() : hostRequestId,
-                  kind: input.kind,
-                },
-                !next && !nextPaid && !hostRequests.has(key),
-              )
-        if (noPaidRoute()) trimSubscriptionOnlyRequests(request)
-        const send = {}
-        request.send = send
-        request.settled = undefined
+        // A new request in this retry scope replaces the one before it, which
+        // the host can no longer retry.
+        const replaced = hostRequests.get(key)
+        if (replaced && replaced.id !== hostRequestId)
+          deps.source.endRequest?.(replaced.sessionID, replaced.id)
         // Account selection and its eventual HTTP send share the same id;
         // the retry hook keeps it when the host asks to send the request again.
-        const replaced = routingRequests.get(key)
-        if (replaced && replaced.id !== hostRequestId)
-          deps.source.clearRequestRouting?.(replaced.sessionID, replaced.id)
-        routingRequests.delete(key)
-        routingRequests.set(key, {
+        hostRequests.delete(key)
+        hostRequests.set(key, {
           sessionID: input.sessionID,
           id: hostRequestId,
           kind: input.kind,
         })
-        if (routingRequests.size > maxRoutingScopes) {
-          const oldest = routingRequests.keys().next()
-          if (!oldest.done) routingRequests.delete(oldest.value)
+        if (hostRequests.size > 512) {
+          const oldest = hostRequests.keys().next()
+          if (!oldest.done) hostRequests.delete(oldest.value)
         }
-        completion = {
-          finish,
-          hostAttempt,
-          hostRequestId,
-          paidRequestId: request.paid ? request.id : null,
-          tracked: { request, send },
-        }
+        completion = { finish, hostAttempt, hostRequestId }
         try {
           // common-auth scopes these hooks to Anthropic. Other providers never
           // reach this observer, so their turns cannot invalidate a warm target.
@@ -562,7 +362,6 @@ export async function installNativeAnthropic<Q, P>(
           }
           return result
         } finally {
-          if (!completed) settleRequest(completion.tracked)
           if (!completed || completion.route !== 'oauth') finish()
         }
       },
@@ -610,8 +409,10 @@ export async function installNativeAnthropic<Q, P>(
               (event.type === 'session.status' &&
                 event.data.status.type === 'idle')
             ) {
-              // The session's own run has ended. An auxiliary request, such
-              // as a title, may still retry using subscriptions.
+              // Idle reports that the session's own run ended, so none of its
+              // primary requests has a retry left. An auxiliary request, such
+              // as a title, can still be waiting to retry and keeps its id,
+              // removed logins and routing hold.
               endRequests(
                 event.data.sessionID,
                 (request) => request.kind === 'primary',
@@ -663,9 +464,6 @@ export async function installNativeAnthropic<Q, P>(
       // callback that finishes during cleanup cannot return a usable token.
       native.dispose()
       nextHostAttempts.clear()
-      nextPaidAttempts.clear()
-      routingRequests.clear()
-      hostRequests.clear()
       abort.abort()
       cleanup = (async () => {
         await installation.dispose()

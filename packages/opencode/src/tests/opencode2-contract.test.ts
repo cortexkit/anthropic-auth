@@ -1500,23 +1500,31 @@ test('OC2 bounds retained subscription-only requests across scopes', async () =>
     { session: hooks },
     {
       source: source({
-        hasConfiguredPaidRoute: () => false,
-        beginRequest: (_, id) => void started.push(id),
+        authorizeAccount: (input) => {
+          if (input.hostRequestId) started.push(input.hostRequestId)
+          return source().authorizeAccount(input, 'main')
+        },
         endRequest: (_, id) => void ended.push(id),
       }),
     },
     { credential: preparedAnthropicCredential },
   )
   try {
-    for (let i = 0; i < 513; i++) {
-      await hooks.run('http.request', {
+    const send = (i: number) =>
+      hooks.run('http.request', {
         ...scope,
         sessionID: `ses_scope_${i}` as typeof sessionID,
         request: request(),
       })
-    }
+    for (let i = 0; i < 513; i++) await send(i)
     expect(started).toHaveLength(513)
-    expect(ended).toEqual(started.slice(0, 1))
+    const newest = started[512]
+    if (!newest) throw new Error('Missing latest routing slot')
+    expect(ended).toEqual([])
+    await send(512)
+    expect(ended).toEqual([newest])
+    await send(0)
+    expect(ended).toEqual([newest])
   } finally {
     await native.dispose()
   }
