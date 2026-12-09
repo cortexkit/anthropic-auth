@@ -1492,6 +1492,36 @@ test('OC2 preserves vault outage text and code at the installed request hook', a
   }
 })
 
+test('OC2 bounds retained subscription-only requests across scopes', async () => {
+  const hooks = new Hooks()
+  const started: string[] = []
+  const ended: string[] = []
+  const native = await installNativeAnthropic(
+    { session: hooks },
+    {
+      source: source({
+        hasConfiguredPaidRoute: () => false,
+        beginRequest: (_, id) => void started.push(id),
+        endRequest: (_, id) => void ended.push(id),
+      }),
+    },
+    { credential: preparedAnthropicCredential },
+  )
+  try {
+    for (let i = 0; i < 513; i++) {
+      await hooks.run('http.request', {
+        ...scope,
+        sessionID: `ses_scope_${i}` as typeof sessionID,
+        request: request(),
+      })
+    }
+    expect(started).toHaveLength(513)
+    expect(ended).toEqual(started.slice(0, 1))
+  } finally {
+    await native.dispose()
+  }
+})
+
 test('hosted OC2 activation requires a relay and returns only the vault placeholder without local writes', async () => {
   const key = Symbol.for('cortexkit.vault')
   const globals = globalThis as unknown as Record<symbol, unknown>

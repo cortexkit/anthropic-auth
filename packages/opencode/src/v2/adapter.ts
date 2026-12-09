@@ -577,12 +577,14 @@ export interface NativeAnthropicSource<Q, P> {
   readonly forgetTurn?: (sessionID: string) => void
   /** Establish paid-key history for a new logical request. */
   readonly beginRequest?: (sessionID: string, hostRequestId: string) => void
+  /** Last known paid-route configuration, used only to bound retained records. */
+  readonly hasConfiguredPaidRoute?: () => boolean | undefined
   /** Release scope-based subscription state without touching paid history. */
   readonly clearRequestRouting?: (
     sessionID: string,
     hostRequestId: string,
   ) => void
-  /** The host will not send this logical request again. */
+  /** Drop paid history and, unless preserved, subscription routing state. */
   readonly endRequest?: (
     sessionID: string,
     hostRequestId: string,
@@ -2517,8 +2519,8 @@ export function createNativeAnthropicAdapter<Q, P>(
           ensureLive,
         )
       }
-      // The relay envelope and billing inspection await body work after
-      // admission. Check the paid proof again before the host gets the key.
+      // Body preparation awaits after admission. Check that the account is
+      // still eligible before handing the credential to the host.
       if (data.route === 'api') {
         await admit()
         ensureLive()

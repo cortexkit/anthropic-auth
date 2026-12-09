@@ -1958,7 +1958,7 @@ describe('OC2 shared routing relay', () => {
     )
   })
 
-  test("request end preserves another request's removed login", async () => {
+  test('idle ends auxiliary paid history but preserves its removed login', async () => {
     const f = await provedRetry({ fallbackOn: [503] })
     const primaryId = f.authorize.mock.calls.at(-1)?.[0].hostRequestId
     expect(primaryId).toEqual(expect.any(String))
@@ -1969,13 +1969,16 @@ describe('OC2 shared routing relay', () => {
     await f.host.response(firstTitleSend, 503, title)
     expect(await f.host.retry(false, title)).toEqual({ retry: true, delay: 0 })
     const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
-    expect(hostRequestId).toEqual(expect.any(String))
+    if (typeof hostRequestId !== 'string') throw new Error('No title request')
     const owner = { ...title, hostRequestId }
     expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
 
     f.host.idle()
     await handled
-    expect(end.mock.calls).toEqual([[f.input.sessionID, primaryId]])
+    expect(end.mock.calls).toEqual([
+      [f.input.sessionID, primaryId],
+      [f.input.sessionID, hostRequestId, { preserveRouting: true }],
+    ])
     expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
   })
 
@@ -5541,7 +5544,7 @@ test('a successful direct vault send builds six full account views', async () =>
   expect(read).toHaveBeenCalledTimes(6)
 })
 
-test('the installer ends a request only when the host will not send it again', async () => {
+test('the installer ends paid history on success, terminal retry, idle or interruption', async () => {
   const f = await vault([7])
   const native = source(f.runtime, f.paths)
   const ended = spyOn(native, 'endRequest')
@@ -5575,21 +5578,29 @@ test('the installer ends a request only when the host will not send it again', a
   expect(await host.retry(false)).toEqual({ retry: false })
   expect(endedIds()).toEqual([first, second])
 
-  // Idle ends the session's primary requests; a title request may still
-  // retry after it.
+  // Idle ends paid histories even though a title can still retry a subscription.
   await host.send()
   const third = lastId()
   await host.send(title)
   const titled = lastId()
   await host.idle()
-  expect(endedIds()).toEqual([first, second, third])
+  expect(endedIds()).toEqual([first, second, third, titled])
   await host.send()
   const fourth = lastId()
   await host.legacyIdle()
-  expect(endedIds()).toEqual([first, second, third, fourth])
+  expect(endedIds()).toEqual([first, second, third, titled, fourth])
   // An interrupted run abandons the retries of every request kind.
+  await host.send(title)
+  const interruptedTitle = lastId()
   await host.interruptRun()
-  expect(endedIds()).toEqual([first, second, third, fourth, titled])
+  expect(endedIds()).toEqual([
+    first,
+    second,
+    third,
+    titled,
+    fourth,
+    interruptedTitle,
+  ])
   expect(
     ended.mock.calls.every(([session]) => session === scope.sessionID),
   ).toBe(true)
@@ -9119,6 +9130,156 @@ describe('OC2 source over actual native services', () => {
     expect(await native.authorizeAccount(paidScope, 'paid')).toBeUndefined()
   })
 
+  test('OC2 keeps paid key history across serial host retries', async () => {
+    const fixture = await localWithPaidRoute()
+    await fixture.runtime.addApi({
+      routeId: 'second-paid',
+      apiKey: 'second-synthetic-key',
+      baseURL: 'https://second-api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const host = await retryHost(sourceWithQuotaReply(fixture))
+    await host.response(await host.send(), 429)
+    expect(await host.retry()).toMatchObject({ retry: true })
+    const paid = await host.send()
+    expect(paid.headers.get('x-api-key')).toBe('synthetic-api-key')
+    await host.response(paid, 429)
+    expect(
+      await host.retry(true, scope, undefined, undefined, 2),
+    ).toMatchObject({
+      retry: true,
+    })
+    expect((await host.send()).headers.get('x-api-key')).toBe(
+      'second-synthetic-key',
+    )
+  })
+
+  test('OC2 does not reopen a spent key when a peer takes the pending retry', async () => {
+    const fixture = await localWithPaidRoute()
+    const native = sourceWithQuotaReply(fixture)
+    const choose = spyOn(native, 'chooseAccount')
+    const authorize = spyOn(native, 'authorizeAccount')
+    const host = await retryHost(native)
+    await host.response(await host.send(), 429)
+    expect(await host.retry()).toMatchObject({ retry: true })
+    const paid = await host.send()
+    expect(paid.headers.get('x-api-key')).toBe('synthetic-api-key')
+    await host.response(paid, 503)
+    expect(
+      await host.retry(true, scope, undefined, undefined, 2),
+    ).toMatchObject({
+      retry: true,
+    })
+    await addPaidTestSubscription(fixture)
+    const peer = await host.send()
+    expect(peer.headers.get('x-api-key')).toBeNull()
+    choose.mockClear()
+    authorize.mockClear()
+    const retry = await host.send()
+    expect(retry.headers.get('x-api-key')).toBeNull()
+    expect(choose.mock.calls.at(-1)?.[2]).toBeNull()
+    expect(authorize.mock.calls.at(-1)?.[0].paidRequestId).toBeNull()
+  })
+
+  test('OC2 keeps both pending retry sends closed to paid keys', async () => {
+    const native = sourceWithQuotaReply(await localWithPaidRoute())
+    const authorize = spyOn(native, 'authorizeAccount')
+    const host = await retryHost(native)
+    const title = {
+      ...scope,
+      kind: 'title',
+      agent: 'title',
+    } as unknown as typeof scope
+    const first = await host.send(title)
+    const second = await host.send(title)
+    await host.response(first, 503, title)
+    expect(await host.retry(true, title)).toMatchObject({ retry: true })
+    await host.response(second, 503, title)
+    expect(await host.retry(true, title)).toMatchObject({ retry: true })
+    // Both title retries can still arrive after idle ends their paid histories.
+    await host.idle()
+    for (let i = 0; i < 2; i++) {
+      authorize.mockClear()
+      const request = await host.send(title)
+      expect(request.headers.get('x-api-key')).toBeNull()
+      expect(authorize.mock.calls.at(-1)?.[0].paidRequestId).toBeNull()
+      await host.response(request, 200, title)
+      await host.installation.drain()
+    }
+  })
+
+  test('OC2 ends a settled auxiliary request at idle without a retry hook', async () => {
+    const native = sourceWithQuotaReply(await localWithPaidRoute())
+    const begin = spyOn(native, 'beginRequest')
+    const end = spyOn(native, 'endRequest')
+    const host = await retryHost(native)
+    const title = {
+      ...scope,
+      kind: 'title',
+      agent: 'title',
+    } as unknown as typeof scope
+    await host.response(await host.send(title), 503, title)
+    await host.installation.drain()
+    const idleId = begin.mock.calls.at(-1)?.[1]
+    if (idleId === undefined) throw new Error('Missing title request record')
+    await host.idle()
+    expect(end.mock.calls.map(([, id]) => id)).toEqual([idleId])
+  })
+
+  test('OC2 keeps at most four settled records in a paid scope', async () => {
+    const native = sourceWithQuotaReply(await localWithPaidRoute())
+    const begin = spyOn(native, 'beginRequest')
+    const end = spyOn(native, 'endRequest')
+    const authorize = spyOn(native, 'authorizeAccount')
+    const host = await retryHost(native)
+    const title = {
+      ...scope,
+      kind: 'title',
+      agent: 'title',
+    } as unknown as typeof scope
+    authorize.mockRejectedValueOnce(
+      new core.NativeCustodyError('vault-unreachable'),
+    )
+    await expect(host.send(title)).rejects.toMatchObject({
+      code: 'vault-unreachable',
+    })
+    const oldestId = begin.mock.calls.at(-1)?.[1]
+    if (oldestId === undefined) throw new Error('Missing oldest request record')
+    for (let i = 0; i < 3; i++) {
+      await host.response(await host.send(title), 503, title)
+      await host.installation.drain()
+    }
+    expect(end).not.toHaveBeenCalled()
+    await host.response(await host.send(title), 503, title)
+    await host.installation.drain()
+    expect(end.mock.calls.map(([, id]) => id)).toEqual([oldestId])
+  })
+
+  test('OC2 without a paid key keeps one settled record and retries the same subscription', async () => {
+    const fixture = await vault([7])
+    const native = source(fixture.runtime, fixture.paths)
+    const begin = spyOn(native, 'beginRequest')
+    const end = spyOn(native, 'endRequest')
+    const authorize = spyOn(native, 'authorizeAccount')
+    const host = await retryHost(native)
+    await host.response(await host.send(), 503)
+    await host.installation.drain()
+    const firstId = begin.mock.calls.at(-1)?.[1]
+    if (firstId === undefined) throw new Error('Missing first request record')
+    const second = await host.send()
+    const secondRoutingId = authorize.mock.calls.at(-1)?.[0].hostRequestId
+    expect(secondRoutingId).toEqual(expect.any(String))
+    expect(secondRoutingId).not.toBe(firstId)
+    await host.response(second, 503)
+    await host.installation.drain()
+    expect(end.mock.calls.map(([, id]) => id)).toEqual([firstId])
+    expect(await host.retry()).toMatchObject({ retry: true })
+    expect((await host.send()).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-vault-7',
+    )
+    expect(authorize.mock.calls.at(-1)?.[0].hostRequestId).toBe(secondRoutingId)
+  })
+
   test('OC2 keeps a paid request live when another send overlaps its retry scope', async () => {
     const fixture = await localWithPaidRoute()
     let polls = 0
@@ -9138,6 +9299,7 @@ describe('OC2 source over actual native services', () => {
     const owner = authorize.mock.calls.at(-1)?.[0].hostRequestId
     expect(owner).toBeDefined()
 
+    await addPaidTestSubscription(fixture)
     const peer = await host.send()
     expect(ended.mock.calls.map(([, id]) => id)).not.toContain(owner)
 
@@ -9155,13 +9317,13 @@ describe('OC2 source over actual native services', () => {
     expect(polls).toBe(pollsBeforeRetry)
     expect(ended.mock.calls.map(([, id]) => id)).not.toContain(owner)
 
-    const peerId = authorize.mock.calls
+    const peerScope = authorize.mock.calls
       .filter(([send]) => send.hostRequestId !== owner)
-      .at(-1)?.[0].hostRequestId
-    if (peerId === undefined) throw new Error('The peer send named no request')
+      .at(-1)?.[0]
+    expect(peerScope?.paidRequestId).toBeNull()
     await host.response(peer, 200)
     await host.installation.drain()
-    expect(ended.mock.calls.map(([, id]) => id)).toEqual([peerId])
+    expect(ended).not.toHaveBeenCalled()
   })
 
   test('OC2 paid-proof comparison ignores a login the pool refuses in refresh backoff', async () => {

@@ -3860,6 +3860,8 @@ export function createNativeAnthropicSource(
       if (live?.size === 0) livePaid.delete(sessionID)
     },
     beginRequest,
+    hasConfiguredPaidRoute: () =>
+      runtime.peek?.()?.accounts.some((account) => account.type === 'api'),
     forgetSession(sessionID) {
       for (const [requestId, wire] of wireRequests)
         if (wire.sessionID === sessionID) wireRequests.delete(requestId)
