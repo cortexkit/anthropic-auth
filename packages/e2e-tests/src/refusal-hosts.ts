@@ -19,17 +19,33 @@ export const hosts = {
   pi: { pkg: '@earendil-works/pi-coding-agent', version: '1.6.0', bin: 'pi' },
 } as const
 const oc2PlatformPackages = {
-  x64: {
-    pkg: '@opencode/cli-linux-x64',
-    integrity:
-      'sha512-yTgIhVV52NAgbbRQZ+p/Y7nhGIXLuqJQXjE6LpVXjll77YsjFdpOrx1wXWHfswXoZHnwpY4MEKf5Kz40eBBU6g==',
-    sha256: '0ca5e1a52f4854d8c75b60bd10de1bcde087defbde90f1344e6d65dd0c242971',
+  '2.4.6': {
+    x64: {
+      integrity:
+        'sha512-yTgIhVV52NAgbbRQZ+p/Y7nhGIXLuqJQXjE6LpVXjll77YsjFdpOrx1wXWHfswXoZHnwpY4MEKf5Kz40eBBU6g==',
+      sha256:
+        '0ca5e1a52f4854d8c75b60bd10de1bcde087defbde90f1344e6d65dd0c242971',
+    },
+    arm64: {
+      integrity:
+        'sha512-cEi/8gfcYAuYBNfWfvhBfjv37fgdpN4rDEP+x8QXt8OaSQEibJsIneUVUtzi3Bq/J53fAY+kdaNnGwvV2uz94Q==',
+      sha256:
+        'd27224c969353e8733cb246bc15ceba1f80ae9a61e9836bb051f7d9fdf3e379a',
+    },
   },
-  arm64: {
-    pkg: '@opencode/cli-linux-arm64',
-    integrity:
-      'sha512-cEi/8gfcYAuYBNfWfvhBfjv37fgdpN4rDEP+x8QXt8OaSQEibJsIneUVUtzi3Bq/J53fAY+kdaNnGwvV2uz94Q==',
-    sha256: 'd27224c969353e8733cb246bc15ceba1f80ae9a61e9836bb051f7d9fdf3e379a',
+  '2.4.3': {
+    x64: {
+      integrity:
+        'sha512-omqmwxOaacxdw7hsHRZ2d7MX6ivX0iUUBX3WxUIrCXwcliFW9xcnkj86Mn+Cd4PMnc1ACqMKDcOJKjVEIO8NaA==',
+      sha256:
+        'a96b460eb050b92ae49ab6598d6652790870c8e211c325ad907f89ebd54ea184',
+    },
+    arm64: {
+      integrity:
+        'sha512-oDzDRdet9y+pKrhpKpbLxBgijo21QmnrXyj5FpkZYCrnCa/vU1Jq9dVDJDpX1iggM4vn0TRbwUvE4CzlxwgcgA==',
+      sha256:
+        'fc5b7d0be9244aa524cc462a9680206199ee1495f86f697c755168af7b9f48c9',
+    },
   },
 } as const
 
@@ -97,14 +113,18 @@ export async function mustRun(
   return result.stdout
 }
 
-async function installOc2(dir: string, env: Env) {
+async function installOc2(
+  dir: string,
+  env: Env,
+  version: keyof typeof oc2PlatformPackages,
+) {
   const { platform, arch } = process
   if (platform !== 'linux' || (arch !== 'x64' && arch !== 'arm64'))
     throw new Error(
       `OpenCode 2 refusal fixture does not support ${platform}/${arch}`,
     )
-  const { pkg, integrity, sha256 } = oc2PlatformPackages[arch]
-  const { version, bin } = hosts.oc2
+  const { integrity, sha256 } = oc2PlatformPackages[version][arch]
+  const pkg = `@opencode/cli-linux-${arch}`
   // npm verifies the tarball against the lockfile integrity. Install the
   // platform binary directly so no wrapper postinstall can select another one.
   await mustRun(
@@ -126,7 +146,7 @@ async function installOc2(dir: string, env: Env) {
   const path = `node_modules/${pkg}`
   if (lock.packages?.[path]?.integrity !== integrity)
     throw new Error(`Tarball integrity mismatch for ${pkg}@${version}`)
-  const executable = join(dir, path, 'bin', bin)
+  const executable = join(dir, path, 'bin', hosts.oc2.bin)
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(executable)) hash.update(chunk)
   if (hash.digest('hex') !== sha256)
@@ -134,14 +154,21 @@ async function installOc2(dir: string, env: Env) {
   return executable
 }
 
-export async function installHost(host: Host, root: string) {
-  const { pkg, version, bin } = hosts[host]
+export async function installHost(host: Host | 'oc2-legacy', root: string) {
+  const { pkg, version, bin } =
+    host === 'oc2-legacy'
+      ? { ...hosts.oc2, version: '2.4.3' as const }
+      : hosts[host]
   const dir = join(root, host)
   const env = await hostEnv(dir)
   await writeFile(join(dir, 'package.json'), JSON.stringify({ private: true }))
   let executable: string
-  if (host === 'oc2') {
-    executable = await installOc2(dir, env)
+  if (host === 'oc2' || host === 'oc2-legacy') {
+    executable = await installOc2(
+      dir,
+      env,
+      host === 'oc2' ? hosts.oc2.version : '2.4.3',
+    )
   } else {
     await mustRun(
       [
@@ -277,6 +304,7 @@ export type HostFixture = {
   relay?: { url: string; token: string; port: number }
   dump?: boolean
   routingCapture?: string
+  retryCapture?: string
 }
 
 export function routingCaptureSource(file: string | undefined) {

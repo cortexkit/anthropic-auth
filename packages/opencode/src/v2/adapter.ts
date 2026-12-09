@@ -415,18 +415,19 @@ export interface NativeAnthropicAttemptOutcome extends AttemptOutcome {
 export interface NativeAnthropicSource<Q, P> {
   readonly beginRealTurn?: (
     scope: RequestScope,
-  ) => CacheKeepRealTurn | undefined
+    deferPersistence?: boolean,
+  ) => (CacheKeepRealTurn & { confirmPersistence?: () => void }) | undefined
   readonly billingRequest?: (
     input: NativeAnthropicAttemptContext<P>,
   ) => AnthropicBillingRequest | undefined
   /**
-   * Picks the account for one request; `undefined` refuses it. In phase
-   * `retry` it may instead return a hold, which keeps the refused account and
-   * waits the given delay before the host retries.
+   * Picks the account for one request. A capable HTTP host can receive a local
+   * quota reply; in the retry hook a directive can change the host's decision.
    */
   readonly chooseAccount: (
     input: ChooseAccountInput,
     hostRequestId?: string,
+    canAnswerLocalLimit?: boolean,
   ) => Promise<ChooseAccountResult> | ChooseAccountResult
   /** Discards one queued choice that the installer will not authorize. */
   readonly dropChoice?: (input: AccountRequest) => Promise<void> | void
@@ -652,6 +653,7 @@ export interface NativeAnthropicAdapter<Q, P> {
     readonly chooseAccount: (
       input: ChooseAccountInput,
       hostRequestId?: string,
+      canAnswerLocalLimit?: boolean,
     ) => Promise<ChooseAccountResult>
     readonly accountHeaders: (
       request: AccountRequest & HookSignal,
@@ -3097,17 +3099,33 @@ export function createNativeAnthropicAdapter<Q, P>(
 
   const adapter: NativeAnthropicAdapter<Q, P>['adapter'] = {
     providerID: ANTHROPIC_PROVIDER_ID,
-    chooseAccount: (input, hostRequestId?: string) =>
+    chooseAccount: (
+      input,
+      hostRequestId?: string,
+      canAnswerLocalLimit?: boolean,
+    ) =>
       tracked(input, async () => {
         const signal = input.signal ?? requestSignal() ?? undefined
         const choice = await raceWithSignal(signal, async () =>
           source.chooseAccount(
             { ...input, ...(signal && { signal }) },
             hostRequestId,
+            canAnswerLocalLimit,
           ),
         )
-        // The installer honours a hold only while judging a retry.
-        if (typeof choice === 'object' && input.phase === 'retry') return choice
+        if (
+          input.phase === 'retry' &&
+          (typeof choice === 'object' ||
+            (input.localLimit && choice === undefined))
+        )
+          return choice
+        if (
+          input.phase === 'request' &&
+          canAnswerLocalLimit &&
+          typeof choice === 'object' &&
+          'rateLimited' in choice
+        )
+          return choice
         if (typeof choice !== 'string' || !choice) throw refuse(input)
         return choice
       }),

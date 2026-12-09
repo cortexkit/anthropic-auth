@@ -166,6 +166,7 @@ export async function startOc2(fixture: HostFixture): Promise<HostSession> {
   await writeFile(
     join(plugin, 'server.js'),
     `import native, { setupAnthropicAuth } from ${JSON.stringify(native)};
+import { appendFileSync } from 'node:fs';
 ${newer?.source ?? ''}
  ${routingCaptureSource(fixture.routingCapture)}
  globalThis[Symbol.for('cortexkit.anthropic-auth.test-oauth-loopback-origin')] = ${JSON.stringify(origin)};
@@ -222,14 +223,28 @@ ${newer?.source ?? ''}
       },
     },
   });
-  const activation = await ctx.integration.transform(editor => {
+   const activation = await ctx.integration.transform(editor => {
     editor.method.update({
       integrationID: 'anthropic',
       method: { id: ${JSON.stringify(methodID)}, type: 'oauth', label: 'Disposable fixture' },
       authorize: async () => ({ url: '', instructions: 'Synthetic fixture only', mode: 'auto', callback: Promise.resolve(${JSON.stringify(placeholder)}) }),
     });
-  });
-  return async () => { await activation.dispose(); await cleanup(); };
+   });
+   const retryCapture = ${JSON.stringify(fixture.retryCapture)};
+   const captureAbort = new AbortController();
+   const capture = retryCapture && (async () => {
+     for await (const event of ctx.event.subscribe({ signal: captureAbort.signal })) {
+       if (event.type === 'session.retry.scheduled') {
+         appendFileSync(retryCapture, JSON.stringify(event) + '\\n');
+       }
+     }
+   })().catch(error => { if (!captureAbort.signal.aborted) console.error(error); });
+   return async () => {
+     captureAbort.abort();
+     await capture;
+     await activation.dispose();
+     await cleanup();
+   };
 } };
 `,
   )

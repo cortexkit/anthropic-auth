@@ -569,7 +569,8 @@ export async function setupAnthropicAuth(
     onOwnedRequest: () => {
       lifecycle ??= startNativeAnthropicLifecycle(runtime, options.fetch)
     },
-    beginRealTurn: (input) => cacheKeep?.beginRealTurn(input),
+    beginRealTurn: (input, deferPersistence) =>
+      cacheKeep?.beginRealTurn(input, deferPersistence),
   })
   cacheKeep = createNativeCacheKeep({
     ...options.cacheKeep,

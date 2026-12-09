@@ -633,7 +633,7 @@ export function createNativeCacheKeep(
   copies.set(cacheKeepModule, owner)
   const { manager, registry } = owner
   const realTurns = new Set<CacheKeepRealTurn>()
-  const beginRealTurn = (input: RequestScope) => {
+  const beginRealTurn = (input: RequestScope, deferPersistence = false) => {
     if (
       lease.stopped ||
       input.kind !== 'primary' ||
@@ -641,14 +641,22 @@ export function createNativeCacheKeep(
       input.agent === 'prime'
     )
       return undefined
-    owner.persistence.realTurn(input.sessionID, false)
+    let confirmed = false
+    const confirmPersistence = () => {
+      if (confirmed) return
+      confirmed = true
+      owner.persistence.realTurn(input.sessionID, false)
+    }
+    // Exclude warm reads during account selection, but an answered request
+    // should not take ownership of the saved prefix on disk.
+    if (!deferPersistence) confirmPersistence()
     try {
       for (const turn of realTurns) if (!turn.active) realTurns.delete(turn)
       const turn = manager.beginRealTurn(input.sessionID, {
         deferWarmExclusion: owner.rounds.hasRound(input.sessionID),
       })
       realTurns.add(turn)
-      return turn
+      return Object.assign(turn, { confirmPersistence })
     } catch {}
     return undefined
   }

@@ -2,6 +2,7 @@ import {
   afterEach,
   describe,
   expect,
+  mock,
   setSystemTime,
   spyOn,
   test,
@@ -5343,8 +5344,49 @@ async function retryHost(
     await run('http.response', draft)
     return draft.response
   }
+  async function exchange(
+    supportsResponse: boolean,
+    input = scope,
+    credential: string | { apiKey: string } = placeholderSecret('anthropic'),
+    body: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ) {
+    const draft: SessionHooks['http.request'] & { response?: Response } = {
+      ...hostScope(input),
+      ...(supportsResponse ? { response: undefined } : {}),
+      request: new Request('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        signal,
+        headers: {
+          ...(await modelHeaders(input)),
+          ...(typeof credential === 'string'
+            ? { authorization: `Bearer ${credential}` }
+            : { 'x-api-key': credential.apiKey }),
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: input.modelID,
+          max_tokens: 128,
+          messages: [{ role: 'user', content: 'retry contract' }],
+          ...body,
+        }),
+      }),
+    }
+    await run('http.request', draft)
+    if (draft.response) {
+      const received = {
+        ...hostScope(input),
+        request: draft.request,
+        response: draft.response,
+      }
+      await run('http.response', received)
+      return { reply: received.response }
+    }
+    return { sent: draft.request }
+  }
   return {
     installation,
+    exchange,
     modelHeaders,
     rewriteResponse,
     async observe(
@@ -5398,28 +5440,9 @@ async function retryHost(
       body: Record<string, unknown> = {},
       signal?: AbortSignal,
     ) {
-      const draft = {
-        ...hostScope(input),
-        request: new Request('https://api.anthropic.com/v1/messages', {
-          method: 'POST',
-          signal,
-          headers: {
-            ...(await modelHeaders(input)),
-            ...(typeof credential === 'string'
-              ? { authorization: `Bearer ${credential}` }
-              : { 'x-api-key': credential.apiKey }),
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: input.modelID,
-            max_tokens: 128,
-            messages: [{ role: 'user', content: 'retry contract' }],
-            ...body,
-          }),
-        }),
-      }
-      await run('http.request', draft)
-      return draft.request
+      const { sent } = await exchange(false, input, credential, body, signal)
+      if (!sent) throw new Error('Legacy host did not send the request')
+      return sent
     },
     async response(
       request: Request,
@@ -12214,6 +12237,237 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     const host = await retryHost(native)
     return { fixture, native, choose, host }
   }
+
+  async function publishQuota(
+    runtime: NativeAccountRuntime,
+    remaining: number,
+    resetAt?: number,
+  ) {
+    const admitted = await runtime.authorizeLocal('main', { intent: 'serve' })
+    if (admitted.status !== 'usable') throw new Error('Missing fixture login')
+    const checkedAt = Date.now()
+    expect(
+      await runtime.publishLocal(admitted.subject, {
+        quota: {
+          accountIdentity: identity,
+          source: 'poll',
+          checkedAt,
+          five_hour: { usedPercent: 0, remainingPercent: 100, checkedAt },
+          seven_day: {
+            usedPercent: 100 - remaining,
+            remainingPercent: remaining,
+            checkedAt,
+            ...(resetAt === undefined
+              ? {}
+              : { resetsAt: new Date(resetAt).toISOString() }),
+          },
+        },
+      }),
+    ).toBe(true)
+  }
+
+  test.each(['provider exhaustion', 'quota floor', 'killswitch'] as const)(
+    'OC2 answers a local 429 without sending for %s',
+    async (blocker) => {
+      const { fixture, native, host } = await localSticky()
+      await fixture.runtime.updateSettings((settings) => {
+        if (blocker === 'quota floor')
+          settings.quota = {
+            enabled: true,
+            minimumRemaining: { seven_day: 30 },
+          }
+        if (blocker === 'killswitch')
+          settings.killswitch = { enabled: true, main: { seven_day: 20 } }
+      })
+      const authorize = spyOn(native, 'authorizeAccount')
+      const handoff = spyOn(native, 'onResponseHandedToHost')
+      const turn = {
+        active: true,
+        excludeWarms: () => {},
+        allowWarms: () => {},
+        track: () => ({ tracked: false as const, reason: 'fixture' }),
+        confirmPersistence: () => {},
+        pause: () => {},
+        finish: () => {},
+      }
+      const begin = spyOn(
+        Object.assign(native, { beginRealTurn: () => turn }),
+        'beginRealTurn',
+      )
+      const pause = spyOn(turn, 'pause')
+      const finish = spyOn(turn, 'finish')
+      const confirmPersistence = spyOn(turn, 'confirmPersistence')
+      const now = Date.parse('2026-11-17T14:52:00Z')
+      await atTime(now, async () => {
+        await publishQuota(
+          fixture.runtime,
+          blocker === 'provider exhaustion' ? 0 : 10,
+          now + 90_000,
+        )
+        const { reply, sent } = await host.exchange(true)
+        expect(sent).toBeUndefined()
+        expect(reply?.status).toBe(429)
+        expect(reply?.headers.get('retry-after-ms')).toBe('90000')
+        expect(await reply?.json()).toEqual({
+          type: 'error',
+          error: {
+            type: 'rate_limit_error',
+            message:
+              'No account can serve this request until 2026-11-17 14:54 UTC, when the earliest limit resets.',
+          },
+        })
+        expect(authorize).not.toHaveBeenCalled()
+        expect(handoff).not.toHaveBeenCalled()
+        expect(begin).toHaveBeenCalledWith(
+          expect.objectContaining({ sessionID: scope.sessionID }),
+          true,
+        )
+        expect(pause).toHaveBeenCalledTimes(1)
+        expect(finish).not.toHaveBeenCalled()
+        expect(confirmPersistence).not.toHaveBeenCalled()
+        expect(
+          host.installation.installation.accountFor(
+            scope.sessionID,
+            scope.kind,
+          ),
+        ).toBeUndefined()
+        expect(await host.retry(true, scope, undefined, 90000, 2)).toEqual({
+          retry: true,
+          delay: 90000,
+        })
+      })
+    },
+  )
+
+  test('OC2 keeps the sign-in refusal on hosts that can answer locally', async () => {
+    const { fixture, host } = await localSticky()
+    await seedLocalAuthRefusal(fixture.paths, 'dead')
+    await expect(host.exchange(true)).rejects.toMatchObject({
+      name: 'NativeLocalReauthError',
+      status: 401,
+      message: expect.stringContaining(
+        'Main Claude OAuth account requires re-login',
+      ),
+    })
+  })
+
+  test.each(['old host', 'waiting disabled', 'Thalamus'] as const)(
+    'OC2 keeps the quota stop with %s',
+    async (condition) => {
+      const { fixture, native, host } = await localSticky()
+      if (condition === 'waiting disabled')
+        await fixture.runtime.updateSettings((settings) => {
+          settings.routing = {
+            mode: 'sticky-balanced',
+            maxSameAccountWait: '0',
+          }
+        })
+      if (condition === 'Thalamus') waitRecorder()
+      const authorize = spyOn(native, 'authorizeAccount')
+      const now = wholeSecond()
+      await atTime(now, async () => {
+        await publishQuota(fixture.runtime, 0, now + hour)
+        await expect(host.exchange(condition !== 'old host')).rejects.toThrow(
+          'This turn has stopped.',
+        )
+        expect(authorize).not.toHaveBeenCalled()
+      })
+    },
+  )
+
+  test('OC2 sends with the real account chosen when quota returns in the local retry hook', async () => {
+    const { fixture, choose, host } = await localSticky()
+    const now = wholeSecond()
+    await atTime(now, async () => {
+      await publishQuota(fixture.runtime, 0, now + hour)
+      expect((await host.exchange(true)).reply?.status).toBe(429)
+    })
+    await atTime(now + 1000, async () => {
+      await publishQuota(fixture.runtime, 100)
+      expect(await host.retry(true, scope, undefined, 900_000, 2)).toEqual({
+        retry: true,
+        delay: 0,
+      })
+      const retry = choose.mock.calls.at(-1)?.[0]
+      expect(retry).toMatchObject({
+        phase: 'retry',
+        localLimit: { retryAfterMs: 900_000 },
+      })
+      expect(retry?.rerouteFrom).toBeUndefined()
+      expect(
+        (await host.exchange(true)).sent?.headers.get('authorization'),
+      ).toBe(localBearer)
+      expect(choose.mock.calls).toHaveLength(2)
+    })
+  })
+
+  test('OC2 does not open a newly available paid key from the local 429 retry hook', async () => {
+    const fixture = await local()
+    const quotaPoll = mock(() => ({
+      five_hour: { utilization: 0 },
+      seven_day: { utilization: 100, resets_at: futureQuotaReset() },
+    }))
+    const native = sourceWithQuotaReply(fixture, quotaPoll)
+    const choose = spyOn(native, 'chooseAccount')
+    const host = await retryHost(native)
+    const now = wholeSecond()
+    await atTime(now, async () => {
+      await publishQuota(fixture.runtime, 0, now + hour)
+      expect((await host.exchange(true)).reply?.status).toBe(429)
+      await fixture.runtime.addApi({
+        routeId: 'paid',
+        apiKey: 'synthetic-api-key',
+        baseURL: 'https://api-route.invalid',
+        authHeader: 'x-api-key',
+      })
+
+      expect(await host.retry(true, scope, undefined, 900_000, 2)).toEqual({
+        retry: true,
+        delay: 900_000,
+      })
+      expect(await choose.mock.results.at(-1)?.value).toBeUndefined()
+      expect(quotaPoll).not.toHaveBeenCalled()
+
+      // The key can still serve through the ordinary paid fallback rules.
+      const { sent } = await host.exchange(true, {
+        ...scope,
+        sessionID: 'sess_regular_paid_selection',
+      })
+      expect(sent?.headers.get('x-api-key')).toBe('synthetic-api-key')
+      expect(quotaPoll).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  test('OC2 hands the first local 429 over to the full reset wait', async () => {
+    const { fixture, choose, host } = await localSticky(true)
+    const wait = 3 * hour
+    // Keep the fixture credential unexpired when the fake clock wakes the turn.
+    const now = wholeSecond() - wait
+    const delay =
+      stickyRetryAfterWithJitter(scope.sessionID, wait / 1000) * 1000
+    await atTime(now, async () => {
+      await publishQuota(fixture.runtime, 0, now + wait)
+      expect((await host.exchange(true)).reply?.status).toBe(429)
+      expect(await host.retry(true, scope, undefined, 900_000, 2)).toEqual({
+        retry: true,
+        delay,
+      })
+      expect(await choose.mock.results.at(-1)?.value).toEqual({
+        waitThenReselect: { kind: 'terminal', delayMs: delay },
+      })
+    })
+    await atTime(now + delay, async () => {
+      await publishQuota(fixture.runtime, 100)
+      expect(
+        (await host.exchange(true)).sent?.headers.get('authorization'),
+      ).toBe(localBearer)
+    })
+    expect(choose.mock.calls.map(([input]) => input.phase)).toEqual([
+      'request',
+      'retry',
+      'request',
+    ])
+  })
 
   test.each(['reset', 'success'] as const)(
     'OC2 shares a confirmed weekly refusal across sessions until %s',

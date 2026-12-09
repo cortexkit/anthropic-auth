@@ -5,6 +5,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 ## Unreleased
 
 - OpenCode 2 and Pi under Thalamus: a new keep-warm mode, `tool_waits`, keeps a run's prompt cache warm only while it waits on a tool call, and stops once the run has ended.
+- OpenCode 2.4.4 and later shows a retry countdown when no Claude account has enough quota to start a turn, and retries for up to about 2.5 hours. With `wait_for_reset` on, the first reply starts the full wait until the reset. Older OpenCode versions and Thalamus keep their existing behavior. Addresses #855.
 - Pi: when a tool fails with an image in its result, Pi leaves out the image so the conversation can continue instead of failing with an HTTP 400 (#1013).
 - Pi: before using a paid API key in sticky-balanced mode, Pi can switch to a backup subscription whose latest usage check shows room, or try a new sign-in on the same account.
 - OpenCode 1: after a sign-in error, a new Claude login signed in on the same account slot is tried instead of skipped.
