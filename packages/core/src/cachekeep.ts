@@ -678,6 +678,8 @@ export interface CacheKeepRealTurn {
   finish(options?: { retireTentative?: boolean }): void
   /** Release a host being paused without terminally ending its retained target. */
   pause(): void
+  /** Release a turn that answered locally, restoring its predecessor if still latest. */
+  withdraw(): void
 }
 
 const realTurnContext = new AsyncLocalStorage<CacheKeepRealTurn | undefined>()
@@ -937,6 +939,7 @@ export class CacheKeepManager {
       pending: 0,
       leases: new Set<{ id: number; expiresAt: number; expire: () => void }>(),
     }
+    const previousLatest = turns.latest
     turns.latest = id
     turns.pending++
     this.realTurns.set(sessionId, turns)
@@ -1112,6 +1115,10 @@ export class CacheKeepManager {
       finish: ({ retireTentative = false } = {}) =>
         release(false, retireTentative),
       pause: () => release(true),
+      withdraw: () => {
+        if (active && turns.latest === id) turns.latest = previousLatest
+        release(true)
+      },
     }
   }
 

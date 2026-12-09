@@ -55,7 +55,6 @@ export async function installNativeAnthropic<Q, P>(
     hostRequestId: string
     canAnswerLocalLimit: boolean
     localReply?: boolean
-    beginTurn?: () => CacheKeepRealTurn | undefined
     confirmPersistence?: () => void
     discardQuotaStop?: () => void
     preserveCache?: () => boolean
@@ -145,8 +144,6 @@ export async function installNativeAnthropic<Q, P>(
       ),
     rewriteRequest(input) {
       const request = requestFinisher.getStore()
-      const beginTurn = request?.beginTurn
-      const turn = beginTurn?.()
       if (request) {
         request.confirmPersistence?.()
         native.bindHostAttempt(
@@ -163,10 +160,6 @@ export async function installNativeAnthropic<Q, P>(
         request.attemptId = input.attempt.attemptId
         attemptFinishers.set(input.attempt.attemptId, request.finish)
       }
-      if (beginTurn)
-        return withCacheKeepRealTurn(turn, () =>
-          native.adapter.rewriteRequest?.(input),
-        )
       return native.adapter.rewriteRequest?.(input)
     },
     onAttemptEnd(attempt, outcome, hook) {
@@ -310,14 +303,17 @@ export async function installNativeAnthropic<Q, P>(
         let completion: RequestCompletion
         const finish = () => {
           try {
-            // Stock requests and early failures still take their usual cache
-            // ownership, even when they never reach the request rewrite.
-            if (!completion.localReply) {
-              completion.beginTurn?.()
+            if (completion.localReply) {
+              // An earlier response accepted during account selection is
+              // already superseded. Withdrawing doesn't undo that rejection.
+              turn?.withdraw()
+            } else {
+              // Early failures still take their usual cache ownership, even
+              // when they never reach the request rewrite.
               completion.confirmPersistence?.()
+              if (completion.preserveCache?.()) turn?.pause()
+              else turn?.finish()
             }
-            if (completion.preserveCache?.()) turn?.pause()
-            else turn?.finish()
           } catch {}
           signal?.removeEventListener('abort', finish)
           if (completion?.attemptId)
@@ -357,37 +353,22 @@ export async function installNativeAnthropic<Q, P>(
           // common-auth scopes these hooks to Anthropic. Other providers never
           // reach this observer, so their turns cannot invalidate a warm target.
           if (input.model.providerID === 'anthropic') {
-            let began = false
-            const beginTurn = () => {
-              if (!began) {
-                began = true
-                try {
-                  turn = deps.source.beginRealTurn?.(
-                    {
-                      sessionID: input.sessionID,
-                      providerID: input.model.providerID,
-                      modelID: input.model.id,
-                      agent: input.agent,
-                      kind: input.kind,
-                    },
-                    canAnswerLocalLimit,
-                  )
-                  completion.confirmPersistence = turn?.confirmPersistence
-                } catch {}
-              }
-              return turn
-            }
-            const usesPlaceholder =
-              ownership.credential(input.request.headers) ===
+            turn = deps.source.beginRealTurn?.(
+              {
+                sessionID: input.sessionID,
+                providerID: input.model.providerID,
+                modelID: input.model.id,
+                agent: input.agent,
+                kind: input.kind,
+              },
+              canAnswerLocalLimit,
+            )
+            completion.confirmPersistence = turn?.confirmPersistence
+            if (
+              ownership.credential(input.request.headers) !==
               placeholderSecret('anthropic')
-            if (canAnswerLocalLimit && usesPlaceholder) {
-              // A local reply never goes upstream and must not supersede a
-              // primary send still waiting for its response to be accepted.
-              completion.beginTurn = beginTurn
-            } else {
-              beginTurn()
-              if (!usesPlaceholder) finish()
-            }
+            )
+              finish()
           }
         } catch {
           finish()

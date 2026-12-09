@@ -442,6 +442,7 @@ async function fixture(
     if (waitForRestore) {
       await keeperFor(paths.storageId)?.loading
     }
+    let supportsLocalReply = false
     const prepare = async (
       url = 'https://api.anthropic.com/v1/messages',
       extra: Record<string, unknown> = {},
@@ -459,6 +460,7 @@ async function fixture(
             typeof extra.model === 'string' ? extra.model : 'claude-sonnet-4-6',
         },
         kind: 'primary',
+        ...(supportsLocalReply && { response: undefined }),
         request: new Request(url, {
           method: 'POST',
           signal,
@@ -521,6 +523,9 @@ async function fixture(
       respond,
       sent,
       dispose,
+      enableLocalReplies: () => {
+        supportsLocalReply = true
+      },
       setSend: (callback: typeof send) => {
         send = callback
       },
@@ -975,53 +980,138 @@ test('an OC2 API-key real turn ends a live warmed prefix through the request bou
   })
 })
 
-test('OC2 skips a due warm while the real request is still choosing its account', async () => {
+function stallAccountChoice(agent: string) {
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
-  let blocked = false
   const create = sourceFactory.createNativeAnthropicSource
   const creating = spyOn(
     sourceFactory,
     'createNativeAnthropicSource',
   ).mockImplementation((options) => {
     const source = create(options)
-    const choose = source.chooseAccount.bind(source)
     return {
       ...source,
-      chooseAccount: async (input) => {
-        if (blocked && input.agent !== 'cachekeep' && input.agent !== 'prime') {
+      chooseAccount: async (...args) => {
+        if (args[0].agent === agent) {
           entered.resolve()
           await release.promise
         }
-        return choose(input)
+        return source.chooseAccount(...args)
       },
     }
   })
   cleanups.push(() => creating.mockRestore())
+  return { entered: entered.promise, release: release.resolve }
+}
+
+test.each(['stock', 'local-reply-capable'] as const)(
+  'OC2 skips a due warm while a %s host request is still choosing its account',
+  async (host) => {
+    const choice = stallAccountChoice('plan')
+    const f = await fixture()
+    if (host === 'local-reply-capable') f.enableLocalReplies()
+    await f.live()
+    f.due()
+    const abort = new AbortController()
+    const preparing = f
+      .prepare(
+        undefined,
+        { system: 'new in-flight turn' },
+        undefined,
+        abort.signal,
+        'plan',
+      )
+      .catch((error: unknown) => error)
+    try {
+      await choice.entered
+      await f.timers.fire()
+      expect(f.sent).toHaveLength(0)
+    } finally {
+      abort.abort()
+      choice.release()
+      await preparing
+    }
+
+    expect(keeperFor(f.paths.storageId).manager.trackedCount()).toBe(0)
+  },
+)
+
+test('OC2 tool_waits keeps its target without reading the tool wait during account selection', async () => {
+  const choice = stallAccountChoice('plan')
   const f = await fixture()
+  f.enableLocalReplies()
+  const key = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const original = globals[key]
+  let wait: { since: number } | null = { since: f.now() }
+  let reads = 0
+  globals[key] = () => ({
+    cache: () => ({ ttl: 'short', keep_warm: 'tool_waits' }),
+    tool_wait: () => {
+      reads++
+      return wait
+    },
+  })
+  cleanups.push(() => {
+    if (original === undefined) delete globals[key]
+    else globals[key] = original
+  })
+  await f.store.updateSettings((settings) => ({
+    ...settings,
+    cacheKeep: { enabled: false },
+  }))
   await f.live()
-  f.due()
-  blocked = true
+  const manager = keeperFor(f.paths.storageId).manager
+  f.advance(150_000)
+  await manager.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(reads).toBeGreaterThan(0)
+  const readsBeforeSelection = reads
+
+  wait = null
   const abort = new AbortController()
   const preparing = f
-    .prepare(
-      undefined,
-      { system: 'new in-flight turn' },
-      undefined,
-      abort.signal,
-    )
-    .catch((error) => error)
-  await entered.promise
+    .prepare(undefined, {}, undefined, abort.signal, 'plan')
+    .catch((error: unknown) => error)
   try {
-    await f.timers.fire()
-    expect(f.sent).toHaveLength(0)
+    await choice.entered
+    f.advance(150_000)
+    await manager.tick()
+    expect(reads).toBe(readsBeforeSelection)
+    expect(f.sent).toHaveLength(1)
+    expect(manager.warming('ses_oc2_keep')).toEqual({ on: true })
   } finally {
     abort.abort()
-    release.resolve()
+    choice.release()
     await preparing
   }
+})
 
-  expect(keeperFor(f.paths.storageId).manager.trackedCount()).toBe(0)
+test('OC2 abort before rewrite leaves a newer accepted target in place', async () => {
+  const choice = stallAccountChoice('plan')
+  const f = await fixture()
+  f.enableLocalReplies()
+  const manager = keeperFor(f.paths.storageId).manager
+  const abort = new AbortController()
+  const preparing = f
+    .prepare(undefined, {}, undefined, abort.signal, 'plan')
+    .catch((error: unknown) => error)
+  try {
+    await choice.entered
+    await f.live(undefined, { system: 'newer accepted turn' })
+    const body = () => manager.trackedRequest('ses_oc2_keep')?.bodyText
+    const acceptedBody = body()
+    expect(acceptedBody).toContain('newer accepted turn')
+
+    abort.abort()
+    choice.release()
+    expect(await preparing).toBe(abort.signal.reason)
+    expect(body()).toBe(acceptedBody)
+  } finally {
+    abort.abort()
+    choice.release()
+    await preparing
+  }
 })
 
 test('an older OC2 abort cannot unblock or replace a newer in-flight real turn', async () => {

@@ -47,6 +47,7 @@ async function instance(
         finishedTurns++
       },
       pause() {},
+      withdraw() {},
     }),
     chooseAccount() {
       events.push('choose')

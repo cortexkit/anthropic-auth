@@ -12288,6 +12288,7 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
         track: () => ({ tracked: false as const, reason: 'fixture' }),
         confirmPersistence: () => {},
         pause: () => {},
+        withdraw: () => {},
         finish: () => {},
       }
       const begin = spyOn(
@@ -12295,6 +12296,7 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
         'beginRealTurn',
       )
       const pause = spyOn(turn, 'pause')
+      const withdraw = spyOn(turn, 'withdraw')
       const finish = spyOn(turn, 'finish')
       const confirmPersistence = spyOn(turn, 'confirmPersistence')
       const now = Date.parse('2026-11-17T14:52:00Z')
@@ -12318,7 +12320,8 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
         })
         expect(authorize).not.toHaveBeenCalled()
         expect(handoff).not.toHaveBeenCalled()
-        expect(begin).not.toHaveBeenCalled()
+        expect(begin).toHaveBeenCalledTimes(1)
+        expect(withdraw).toHaveBeenCalledTimes(1)
         expect(pause).not.toHaveBeenCalled()
         expect(finish).not.toHaveBeenCalled()
         expect(confirmPersistence).not.toHaveBeenCalled()

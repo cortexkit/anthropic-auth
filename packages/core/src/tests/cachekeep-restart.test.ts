@@ -178,6 +178,61 @@ test('an older real-turn abort neither clears a newer busy lease nor replaces it
   expect(f.sends).toBe(1)
 })
 
+test('withdrawing the latest real turn releases its lease and restores the previous send', async () => {
+  const f = fixture({ ttl: 'long', keep_warm: 'always' })
+  expect(f.track().tracked).toBe(true)
+  const send = f.manager.beginRealTurn(f.input.sessionId, {
+    deferWarmExclusion: true,
+  })
+  const local = f.manager.beginRealTurn(f.input.sessionId)
+
+  f.advance(3_570_000)
+  await f.manager.tick()
+  expect(f.sends).toBe(0)
+  local.withdraw()
+  expect(local.active).toBe(false)
+  expect(f.manager.trackedRequest(f.input.sessionId)?.bodyText).toBe(
+    f.input.bodyText,
+  )
+  await f.manager.tick()
+  expect(f.sends).toBe(1)
+
+  const bodyText = f.input.bodyText.replace('PRIVATE PREFIX', 'accepted send')
+  expect(send.track({ ...f.input, bodyText }).tracked).toBe(true)
+  expect(f.manager.trackedRequest(f.input.sessionId)?.bodyText).toBe(bodyText)
+})
+
+test('withdrawing an older real turn leaves a newer send in charge', () => {
+  const f = fixture()
+  const earlier = f.manager.beginRealTurn(f.input.sessionId)
+  const local = f.manager.beginRealTurn(f.input.sessionId)
+  const newer = f.manager.beginRealTurn(f.input.sessionId)
+
+  local.withdraw()
+  expect(local.active).toBe(false)
+  expect(earlier.track(f.input)).toEqual({
+    tracked: false,
+    reason: 'superseded real turn',
+  })
+  expect(newer.track(f.input).tracked).toBe(true)
+})
+
+test.each(['withdraw', 'pause', 'finish'] as const)(
+  'repeated withdrawals after %s do not change a settled turn',
+  (settle) => {
+    const f = fixture()
+    const earlier = f.manager.beginRealTurn(f.input.sessionId)
+    const local = f.manager.beginRealTurn(f.input.sessionId)
+
+    local[settle]()
+    local.withdraw()
+    local.withdraw()
+    expect(f.manager.hasRealTurn(f.input.sessionId)).toBe(true)
+    expect(earlier.track(f.input).tracked).toBe(settle === 'withdraw')
+    expect(f.manager.hasRealTurn(f.input.sessionId)).toBe(false)
+  },
+)
+
 test.each([false, true])(
   'an expired busy lease accepts a late response only without a newer turn (newer=%s)',
   async (newer) => {
