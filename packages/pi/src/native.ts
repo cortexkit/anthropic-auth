@@ -128,6 +128,22 @@ function foregroundQuota(
   })
 }
 
+function backgroundQuotaBlocked(
+  confirmed: ConfirmedRefusals | undefined,
+  account: NativeAccountSnapshot['accounts'][number],
+  snapshot: NativeAccountSnapshot,
+  modelId?: string,
+  quota = account.quota,
+) {
+  return backgroundExtraUsageBlocked({
+    quota,
+    storage: snapshot.policyStorage,
+    modelId,
+    login: confirmedRefusalLogin(account),
+    confirmed,
+  })
+}
+
 function requestPolicy(
   routeId: string,
   modelId?: string,
@@ -149,13 +165,7 @@ function requestPolicy(
       return { status: 'blocked', reason: 'quota-ineligible' }
     if (
       background &&
-      backgroundExtraUsageBlocked({
-        quota: account.quota,
-        storage: current.policyStorage,
-        modelId,
-        login: confirmedRefusalLogin(account),
-        confirmed: confirmedRefusals,
-      })
+      backgroundQuotaBlocked(confirmedRefusals, account, current, modelId)
     )
       return { status: 'blocked', reason: 'quota-ineligible' }
     const usage = foreground
@@ -885,6 +895,21 @@ export class PiNativeRuntime {
       snapshot,
       modelId,
       routingChoice,
+      quota,
+    )
+  }
+
+  backgroundQuotaBlocked(
+    account: NativeAccountSnapshot['accounts'][number],
+    snapshot: NativeAccountSnapshot,
+    modelId?: string,
+    quota?: OAuthQuotaSnapshot,
+  ) {
+    return backgroundQuotaBlocked(
+      this.confirmedRefusals,
+      account,
+      snapshot,
+      modelId,
       quota,
     )
   }

@@ -7,6 +7,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - OpenCode 2 and Pi under Thalamus: a new keep-warm mode, `tool_waits`, keeps a run's prompt cache warm only while it waits on a tool call, and stops once the run has ended.
 - OpenCode 2.4.4 and later shows a retry countdown when no Claude account has enough quota to start a turn, and retries for up to about 2.5 hours. With `wait_for_reset` on, the first reply starts the full wait until the reset. Older OpenCode versions and Thalamus keep their existing behavior. Addresses #855.
 - OpenCode and Pi can use Claude extra usage after an included limit runs out if you turn on `use_extra_usage`. It is off by default. If Claude refuses extra usage, the plugin will not try it again for that login until the included limit resets (or for one hour if no reset is known), unless you restart the plugin. Local quota errors now say when the plugin stopped without sending. Thanks to the reporter (#1025).
+- Pi: a cache warm-up no longer falls back to a paid API key when the subscription is rate limited.
 
 ## 2.19.0
 

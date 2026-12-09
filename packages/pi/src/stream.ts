@@ -3516,7 +3516,7 @@ export async function firstStreamingError(
 
 // A local completion, not a provider response. Keep routing's quota-wait path
 // able to hand it back without treating a skipped lane start as a refusal.
-const skippedPaidLaneStart = new Response(null, { status: 204 })
+const skippedPaidBackground = new Response(null, { status: 204 })
 
 const ROUTING_NO_ANSWER_WAIT_MS = 240_000
 
@@ -3641,17 +3641,27 @@ async function executeWithFallback(
     return account && !wasRemoved(account) && nativeReady(account)
   }
   const primaryAvailable = () => routeReady(STICKY_ROUTING_MAIN_ACCOUNT_ID)
+  const warmQuotaBlocked = (
+    account: NativeAccountView,
+    quota?: OAuthQuotaSnapshot,
+    modelId = options.model.id,
+  ) =>
+    sdkWarm && native.backgroundQuotaBlocked(account, snapshot, modelId, quota)
   const usageFor = (
     id: string,
     quota?: OAuthQuotaSnapshot,
     modelId = options.model.id,
   ) => {
-    if (options.laneStart || sdkWarm || !routeReady(id)) return undefined
+    if (options.laneStart || !routeReady(id)) return undefined
     const account = accountView(id)
-    return (
-      account &&
-      native.foregroundQuota(account, snapshot, modelId, undefined, quota)
-    )
+    if (!account) return undefined
+    // Apply the same veto as background authorization while choosing a route,
+    // so an exhausted login doesn't stop the walk before another can serve.
+    if (sdkWarm)
+      return warmQuotaBlocked(account, quota, modelId)
+        ? { blocked: true, extra: undefined }
+        : undefined
+    return native.foregroundQuota(account, snapshot, modelId, undefined, quota)
   }
   let { quotaManager, getUsableFallbackAccounts } = getPiRoutingServices(
     options.storagePath,
@@ -4015,6 +4025,7 @@ async function executeWithFallback(
     admitsLogin?: (login: NativeAccountView) => boolean,
     tier?: 'included' | 'extra',
   ): Promise<Response | null> {
+    if (sdkWarm && tier === 'extra') return null
     const useExtraUsage = getUseExtraUsage(storage)
     const usableOAuth = await getUsableFallbackAccounts(storage, {
       modelId: options.model.id,
@@ -4137,7 +4148,8 @@ async function executeWithFallback(
       )
         return { opened, recoveredMain: true as const }
       opened = true
-      if (options.laneStart) return { opened, response: skippedPaidLaneStart }
+      if (options.laneStart || sdkWarm)
+        return { opened, response: skippedPaidBackground }
       const { preflight, response } = await firstStreamingError(
         await sendAnthropicRequest({ ...options, apiAccount: account }),
       )
@@ -4347,15 +4359,20 @@ async function executeWithFallback(
   // Routing chose a login, not a logical route ID. The login may have moved
   // to a different route while the placement snapshot was being refreshed.
   const advisedAccountId = advice
-    ? stickyRoutes?.allRoutes.find(({ id }) => {
+    ? stickyRoutes?.allRoutes.find(({ id, quota }) => {
         const account = accountView(id)
         return (
           account &&
           routeReady(id) &&
           routingChoiceMatches(advice, account) &&
-          (sdkWarm ||
-            !native.foregroundQuota(account, snapshot, options.model.id, advice)
-              ?.blocked)
+          (sdkWarm
+            ? !warmQuotaBlocked(account, quota)
+            : !native.foregroundQuota(
+                account,
+                snapshot,
+                options.model.id,
+                advice,
+              )?.blocked)
         )
       })?.id
     : undefined
@@ -4620,7 +4637,8 @@ async function executeWithFallback(
           return (
             account &&
             routingChoiceMatches(answer, account) &&
-            routeReady(candidate.id)
+            routeReady(candidate.id) &&
+            !warmQuotaBlocked(account, candidate.quota)
           )
         })
       }
@@ -5040,7 +5058,7 @@ async function executeWithFallback(
     STICKY_ROUTING_MAIN_ACCOUNT_ID,
     quotaManager.getMain(mainAccountId)?.quota,
   )
-  if (primaryUsage?.extra || primaryUsage?.blocked) {
+  if (primaryUsage?.extra || (!sdkWarm && primaryUsage?.blocked)) {
     // The ordered modes still decide within a tier, but an included-quota
     // fallback can serve without charging extra usage on the main login.
     const fallback = await tryFallbackAccounts(
@@ -5063,11 +5081,14 @@ async function executeWithFallback(
   }
 
   if (!primaryAvailable() || primaryUsage?.blocked) {
-    if (!fallbackFirst || getUseExtraUsage(storage)) {
-      const fallback = await tryFallbackAccounts()
+    if (!fallbackFirst || (!sdkWarm && getUseExtraUsage(storage))) {
+      const fallback = await tryFallbackAccounts(
+        undefined,
+        sdkWarm ? 'included' : undefined,
+      )
       if (fallback) return fallback
     }
-    if (primaryUsage?.blocked && !advice) {
+    if (primaryUsage?.blocked && !sdkWarm && !advice) {
       // An overage denial or a local floor is not proof for a paid send.
       // The paid walk still requires a fresh general-exhaustion poll per key.
       const paid = await tryPaidFallbackAccounts()
@@ -5471,11 +5492,13 @@ export function streamCortexKitAnthropic(
         }),
       )
 
-      if (response === skippedPaidLaneStart) {
+      if (response === skippedPaidBackground) {
         options?.signal?.throwIfAborted()
         output.content.push({
           type: 'text',
-          text: 'Lane start skipped on a paid route.',
+          text: laneStart
+            ? 'Lane start skipped on a paid route.'
+            : 'Cache warm-up skipped on a paid route.',
         })
         output.stopReason = 'stop'
         stream.push({ type: 'done', reason: 'stop', message: output })

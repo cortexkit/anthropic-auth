@@ -12511,67 +12511,101 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     })
   })
 
-  test('OC2 rotates a local token on 401 when Fable is using extra usage', async () => {
-    const refreshedAccess = 'sk-ant-oat01-fable-refreshed'
-    const refreshToken = mock(async () => ({
-      access: refreshedAccess,
-      refresh: 'rotated-refresh',
-      expires: Date.now() + hour,
-      expiresIn: hour / 1000,
-    }))
-    const fixture = await local(
-      {
-        refreshToken,
-        resolveIdentity: async () => ({
-          accountUuid: identity as ProviderAccountUuid,
-          deviceId: 'fixture',
-          sessionId: 'fixture',
-        }),
-      },
-      cleanups,
-      false,
-      { use_extra_usage: true },
-    )
-    const admitted = await fixture.runtime.authorizeLocal('main', {
-      intent: 'serve',
-    })
-    if (admitted.status !== 'usable') throw new Error('Missing fixture login')
-    const checkedAt = Date.now()
-    const included = { checkedAt, usedPercent: 0, remainingPercent: 100 }
-    expect(
-      await fixture.runtime.publishLocal(admitted.subject, {
-        quota: {
-          accountIdentity: identity,
-          source: 'poll',
-          checkedAt,
-          five_hour: included,
-          seven_day: included,
-          scoped: [
-            {
-              id: 'fable',
-              title: 'Fable',
-              modelName: 'Fable',
-              checkedAt,
-              remainingPercent: 0,
-              usedPercent: 100,
-              resetsAt: new Date(checkedAt + hour).toISOString(),
-            },
-          ],
-          extraUsage: extraBudget,
+  test.each([
+    'already in extra usage',
+    'entering extra usage',
+    'back on included quota',
+  ] as const)(
+    'OC2 local Fable 401 follows send admission (%s)',
+    async (transition) => {
+      const refreshedAccess = 'sk-ant-oat01-fable-refreshed'
+      const refreshToken = mock(async () => ({
+        access: refreshedAccess,
+        refresh: 'rotated-refresh',
+        expires: Date.now() + hour,
+        expiresIn: hour / 1000,
+      }))
+      const fixture = await local(
+        {
+          refreshToken,
+          resolveIdentity: async () => ({
+            accountUuid: identity as ProviderAccountUuid,
+            deviceId: 'fixture',
+            sessionId: 'fixture',
+          }),
         },
-      }),
-    ).toBe(true)
-    const host = await retryHost(source(fixture.runtime, fixture.paths))
-    const request = { ...scope, modelID: 'claude-fable-5-1' }
-    const first = await host.send(request)
-    expect(first.headers.get('authorization')).toBe(localBearer)
-    await host.response(first, 401, request)
-    expect(await host.retry(true, request)).toEqual({ retry: true, delay: 0 })
-    expect((await host.send(request)).headers.get('authorization')).toBe(
-      `Bearer ${refreshedAccess}`,
-    )
-    expect(refreshToken).toHaveBeenCalledTimes(1)
-  })
+        cleanups,
+        false,
+        { use_extra_usage: true },
+      )
+      const admitted = await fixture.runtime.authorizeLocal('main', {
+        intent: 'serve',
+      })
+      if (admitted.status !== 'usable') throw new Error('Missing fixture login')
+      let pollAt = Date.now() - 3
+      const publish = async (exhausted?: 'five-hour' | 'fable') => {
+        const checkedAt = ++pollAt
+        const included = { checkedAt, usedPercent: 0, remainingPercent: 100 }
+        const empty = { checkedAt, usedPercent: 100, remainingPercent: 0 }
+        const resetsAt = new Date(checkedAt + hour).toISOString()
+        expect(
+          await fixture.runtime.publishLocal(admitted.subject, {
+            quota: {
+              accountIdentity: identity,
+              source: 'poll',
+              checkedAt,
+              five_hour:
+                exhausted === 'five-hour' ? { ...empty, resetsAt } : included,
+              seven_day: included,
+              scoped: [
+                {
+                  id: 'fable',
+                  title: 'Fable',
+                  modelName: 'Fable',
+                  ...(exhausted === 'fable' ? empty : included),
+                  resetsAt,
+                },
+              ],
+              extraUsage: extraBudget,
+            },
+          }),
+        ).toBe(true)
+      }
+      const includedSend = transition === 'back on included quota'
+      const entersExtra = transition === 'entering extra usage'
+      await publish(
+        includedSend ? 'five-hour' : entersExtra ? undefined : 'fable',
+      )
+      const native = source(fixture.runtime, fixture.paths)
+      const host = await retryHost(native)
+      if (includedSend || entersExtra) {
+        const admit = native.admitRequest!
+        spyOn(native, 'admitRequest').mockImplementationOnce(
+          async (...args) => {
+            await publish(entersExtra ? 'fable' : undefined)
+            return admit(...args)
+          },
+        )
+      }
+      const request = { ...scope, modelID: 'claude-fable-5-1' }
+      const first = await host.send(request)
+      expect(first.headers.get('authorization')).toBe(localBearer)
+      if (includedSend) await publish('fable')
+      await host.response(first, 401, request)
+      if (includedSend) {
+        expect(refreshToken).not.toHaveBeenCalled()
+      } else {
+        expect(await host.retry(true, request)).toEqual({
+          retry: true,
+          delay: 0,
+        })
+        expect((await host.send(request)).headers.get('authorization')).toBe(
+          `Bearer ${refreshedAccess}`,
+        )
+        expect(refreshToken).toHaveBeenCalledTimes(1)
+      }
+    },
+  )
 
   test('OC2 rotates a vault token without losing the exemption from an included 429', async () => {
     const fixture = await vault([7])

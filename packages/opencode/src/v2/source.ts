@@ -1912,7 +1912,7 @@ export function createNativeAnthropicSource(
         }
       }
     }
-    return { snapshot: current, account }
+    return { snapshot: current, account, extraUsage: usesExtra || undefined }
   }
 
   // The user's gateway from their own settings file, read from memory.
@@ -3425,7 +3425,6 @@ export function createNativeAnthropicSource(
         retry: choice?.retry ?? false,
         relayFallback,
         quota: account.quota,
-        ...(usesExtra && { extraUsage: usesExtra }),
         extraUsageEnabled: getUseExtraUsage(snapshot.policyStorage),
         ...(heldClaim !== undefined && { heldFrom: heldClaim }),
       }
@@ -3654,9 +3653,9 @@ export function createNativeAnthropicSource(
           modelID: input.modelID,
           laneStart: input.laneStart ?? state.scope.laneStart,
         },
-        ...(input.laneStart && {
-          extraUsage: undefined,
-        }),
+        // Quota can change after credential lookup. Response handling must
+        // use the billing tier that admitted the send.
+        extraUsage: admission.extraUsage,
       })
     },
     assertBackgroundHandoff(provenance) {

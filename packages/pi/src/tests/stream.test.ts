@@ -5547,6 +5547,145 @@ describe('Pi API fallback routing helpers', () => {
     },
   )
 
+  test.each([
+    { enabled: true, mainRefuses: false },
+    { enabled: false, mainRefuses: true },
+    { enabled: true, mainRefuses: true },
+  ])(
+    'Pi SDK warm uses only included quota (extra usage: $enabled, main answers 429: $mainRefuses)',
+    async ({ enabled, mainRefuses }) => {
+      tempDir = await mkdtemp(join(tmpdir(), 'pi-warm-included-'))
+      const storagePath = join(tempDir, 'anthropic-auth.json')
+      const checkedAt = Date.now()
+      const reset = Math.floor(checkedAt / 1000) * 1000 + 3_600_000
+      const resetsAt = new Date(reset).toISOString()
+      const window = (remainingPercent: number) => ({
+        checkedAt,
+        resetsAt,
+        remainingPercent,
+        usedPercent: 100 - remainingPercent,
+      })
+      const included = {
+        source: 'poll' as const,
+        checkedAt,
+        five_hour: window(100),
+        seven_day: window(100),
+      }
+      const money = { currency: 'USD', exponent: 2 }
+      const exhausted = {
+        ...included,
+        seven_day: window(0),
+        extraUsage: {
+          used: { ...money, amountMinor: 100 },
+          limit: { ...money, amountMinor: 1000 },
+          exhausted: false,
+        },
+      }
+      const fallback = (id: string, quota: typeof included) => ({
+        id,
+        type: 'oauth' as const,
+        access: `sk-ant-oat01-${id}`,
+        refresh: `${id}-refresh`,
+        expires: checkedAt + 3_600_000,
+        quota,
+      })
+      await saveNativePiFixture(
+        {
+          version: 1,
+          main: { type: 'opencode', provider: 'anthropic' },
+          routing: { mode: 'main-first' },
+          quota: { mainQuota: mainRefuses ? included : exhausted },
+          accounts: mainRefuses
+            ? [
+                {
+                  id: 'paid',
+                  type: 'api',
+                  apiKey: 'synthetic-paid',
+                  baseURL: 'https://paid.invalid',
+                  authHeader: 'x-api-key',
+                },
+              ]
+            : [
+                fallback('exhausted', exhausted),
+                fallback('included', included),
+              ],
+        },
+        storagePath,
+      )
+      const saved = process.env.ANTHROPIC_AUTH_SETTINGS_FILE
+      const file = join(tempDir, 'settings.jsonc')
+      await writeFile(
+        file,
+        JSON.stringify({
+          schema_version: 1,
+          use_extra_usage: enabled,
+          routing_mode: 'main-first',
+          max_same_account_wait: 'off',
+          refresh_enabled: false,
+        }),
+      )
+      process.env.ANTHROPIC_AUTH_SETTINGS_FILE = file
+      const sent: string[] = []
+      globalThis.fetch = mock(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = input instanceof Request ? input.url : String(input)
+          if (!url.includes('/v1/messages'))
+            return Response.json({
+              five_hour: { utilization: 0 },
+              seven_day: { utilization: 100, resets_at: resetsAt },
+            })
+          const headers = new Headers(
+            init?.headers ??
+              (input instanceof Request ? input.headers : undefined),
+          )
+          const credential =
+            headers.get('x-api-key') ?? headers.get('authorization')
+          sent.push(credential ?? 'missing')
+          if (mainRefuses && credential === 'Bearer sk-ant-oat01-main-access')
+            return Response.json(
+              { type: 'error', error: { type: 'rate_limit_error' } },
+              {
+                status: 429,
+                headers: {
+                  'anthropic-ratelimit-unified-7d-status': 'rejected',
+                  'anthropic-ratelimit-unified-7d-reset': String(reset / 1000),
+                },
+              },
+            )
+          return Response.json({
+            type: 'message',
+            content: [{ type: 'text', text: 'ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          })
+        },
+      ) as unknown as typeof fetch
+      try {
+        const response = await __executePiWithFallbackForTest({
+          model: anthropicModel,
+          context: anthropicContext,
+          storagePath,
+          streamOptions: {
+            apiKey: 'sk-ant-oat01-main-access',
+            sessionId: 'pi-warm-included',
+            maxTokens: 1,
+          },
+        })
+        await response.body?.cancel()
+        expect(sent).toEqual([
+          mainRefuses
+            ? 'Bearer sk-ant-oat01-main-access'
+            : 'Bearer sk-ant-oat01-included',
+        ])
+        expect(response.status).toBe(mainRefuses ? 204 : 200)
+      } finally {
+        if (saved === undefined) delete process.env.ANTHROPIC_AUTH_SETTINGS_FILE
+        else process.env.ANTHROPIC_AUTH_SETTINGS_FILE = saved
+        sessionCacheActivity.forget('pi-warm-included')
+      }
+    },
+  )
+
   test('wait_for_reset resumes Pi once after a three-hour pool reset with no intermediate sends', async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'pi-reset-wait-'))
     const storagePath = join(tempDir, 'anthropic-auth.json')
