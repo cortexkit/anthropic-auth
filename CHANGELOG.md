@@ -2,7 +2,7 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
-## Unreleased
+## 2.20.0
 
 - OpenCode 2 and Pi under Thalamus: a new keep-warm mode, `tool_waits`, keeps a run's prompt cache warm only while it waits on a tool call, and stops once the run has ended.
 - OpenCode 2.4.4 and later shows a retry countdown when no Claude account has enough quota to start a turn, and retries for up to about 2.5 hours. With `wait_for_reset` on, the first reply starts the full wait until the reset. Older OpenCode versions and Thalamus keep their existing behavior. Addresses #855.
