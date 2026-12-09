@@ -55,8 +55,6 @@ import {
   peekRoutingAccount,
   primeAccountEvidence,
   provedLimitWindows,
-  quotaExhaustionFromHeaders,
-  quotaFieldSource,
   quotaPollProvesGeneralExhaustion,
   quotaRefusalDetails,
   quotaRefusalTiming,
@@ -199,8 +197,11 @@ type PaidChoice = { readonly accountId: string }
 type RequestChain = {
   readonly sessionID: string
   readonly hostRequestId?: string
+  readonly paidRequestId?: string | null
 }
 const chainKey = (chain: RequestChain) => chain.hostRequestId ?? ''
+const paidId = (chain: RequestChain) =>
+  chain.paidRequestId === undefined ? chain.hostRequestId : chain.paidRequestId
 // Bound the per-session request records; a session rarely has more than a
 // few requests in flight at once.
 const MAX_CHAINS_PER_SESSION = 64
@@ -552,12 +553,10 @@ export function createNativeAnthropicSource(
   const servedTurns = new Set<string>()
   // Logins a request's retries removed, kept for that request alone, so that
   // overlapping requests in one session neither reopen nor inherit each
-  // other's removals. One case still mixes: when the host retries one of two
-  // concurrent requests with the same session, agent and model, the retry
-  // hook names only the session, so the installer cannot tell which request
-  // it retries (common-auth reports this case as ambiguous) and both share
-  // one host request id. A request's removals last until its retries end
-  // (the installer calls endRequest) or the session is forgotten.
+  // other's removals. When two requests share a retry scope, the host does
+  // not identify which one it retries; subscription routing still follows the
+  // scope, but a paid choice needs a separately identified live request.
+  // Removals last until the request's retries end or its session is forgotten.
   const removedLogins = new Map<string, Map<string, Set<string>>>()
   // A caller that names no request (a keep-warm or Prime send, or a direct
   // source caller) is its own unnamed request: it never sees the removals of
@@ -654,41 +653,45 @@ export function createNativeAnthropicSource(
     chains?.delete(chainKey(chain))
     if (chains?.size === 0) routingReservations.delete(chain.sessionID)
   }
-  // Only the request that chose a paid route may authorize it, once, for
-  // that key. Unnamed calls cannot match the choice to the send.
-  const paidChoices = new Map<
-    string,
-    Map<string, PaidChoice & { scopeKey: string }>
-  >()
+  type PaidHistory = {
+    tried: Set<string>
+    choice?: PaidChoice & { scopeKey: string }
+  }
+  const livePaid = new Map<string, Map<string, PaidHistory>>()
+  const paidHistory = (chain: RequestChain) => {
+    const id = paidId(chain)
+    return id ? livePaid.get(chain.sessionID)?.get(id) : undefined
+  }
+  // Only a new host request can establish an empty history. A retry or a
+  // credential lookup cannot tell whether a missing record spent a key.
+  const beginRequest = (sessionID: string, hostRequestId: string) => {
+    let requests = livePaid.get(sessionID)
+    if (!requests) {
+      requests = new Map()
+      livePaid.set(sessionID, requests)
+    }
+    if (!requests.has(hostRequestId))
+      requests.set(hostRequestId, { tried: new Set() })
+  }
   const rememberPaidChoice = (
     input: ChooseAccountInput & RequestChain,
     choice: PaidChoice,
   ) => {
-    if (!input.hostRequestId) return
-    let choices = paidChoices.get(input.sessionID)
-    if (!choices) {
-      choices = new Map()
-      paidChoices.set(input.sessionID, choices)
-    }
-    choices.set(input.hostRequestId, {
+    const history = paidHistory(input)
+    if (!history || history.tried.has(choice.accountId)) return false
+    history.choice = {
       ...choice,
       scopeKey: key(input, choice.accountId),
-    })
-    while (choices.size > MAX_CHAINS_PER_SESSION) {
-      const oldest = choices.keys().next().value
-      if (oldest !== undefined) choices.delete(oldest)
     }
+    return true
   }
   const dropPaidChoice = (chain: RequestChain) => {
-    if (!chain.hostRequestId) return
-    const choices = paidChoices.get(chain.sessionID)
-    choices?.delete(chain.hostRequestId)
-    if (choices?.size === 0) paidChoices.delete(chain.sessionID)
+    const history = paidHistory(chain)
+    if (history) delete history.choice
   }
   // Record the login that actually went out, not its slot: a slot may name a
   // different subscription by the time the request considers paying.
-  type TriedRoutes = { paid: Set<string>; slots: Map<string, string> }
-  const triedRoutes = new Map<string, Map<string, TriedRoutes>>()
+  const triedRoutes = new Map<string, Map<string, Map<string, string>>>()
   const triedFor = (chain: RequestChain) =>
     chain.hostRequestId
       ? triedRoutes.get(chain.sessionID)?.get(chain.hostRequestId)
@@ -701,7 +704,7 @@ export function createNativeAnthropicSource(
     }
     let tried = requests.get(chain.hostRequestId)
     if (!tried) {
-      tried = { paid: new Set(), slots: new Map() }
+      tried = new Map()
       requests.set(chain.hostRequestId, tried)
       if (requests.size > MAX_CHAINS_PER_SESSION) {
         const oldest = requests.keys().next().value
@@ -714,8 +717,8 @@ export function createNativeAnthropicSource(
     scope: NativeAnthropicSendScope,
     accountId: string,
   ) => {
-    if (!scope.hostRequestId) return undefined
-    const choice = paidChoices.get(scope.sessionID)?.get(scope.hostRequestId)
+    const history = paidHistory(scope)
+    const choice = history?.choice
     if (choice?.scopeKey !== key(scope, accountId)) return undefined
     dropPaidChoice(scope)
     return choice
@@ -728,11 +731,9 @@ export function createNativeAnthropicSource(
       if (held.claimedBy === attemptId) return { chain, held }
     return undefined
   }
-  // A request's retries have ended: drop what only those retries could use.
-  const endRequest = (chain: RequestChain) => {
+  const clearRequestRouting = (chain: RequestChain) => {
     clearRemovals(chain)
     dropReservation(chain)
-    dropPaidChoice(chain)
     if (chain.hostRequestId) {
       const requests = triedRoutes.get(chain.sessionID)
       requests?.delete(chain.hostRequestId)
@@ -1442,20 +1443,22 @@ export function createNativeAnthropicSource(
       })())
   }
   const paidCandidate = (
-    input: ChooseAccountInput,
+    input: ChooseAccountInput & RequestChain,
     snapshot: NativeAccountSnapshot,
-  ) =>
-    snapshot.mode === 'local'
+  ) => {
+    const history = paidHistory(input)
+    return history && snapshot.mode === 'local'
       ? snapshot.accounts.find(
           (account) =>
             account.type === 'api' &&
             nativeAccountCanServe(account) &&
             account.id !== input.rerouteFrom?.accountId &&
-            !triedFor(input)?.paid.has(account.id),
+            !history.tried.has(account.id),
         )
       : undefined
+  }
   const paidFallback = async (
-    input: ChooseAccountInput,
+    input: ChooseAccountInput & RequestChain,
     snapshot: NativeAccountSnapshot,
     poll: ReturnType<typeof paidProbe>,
     onSavedZeroDisproved?: () => void,
@@ -1842,7 +1845,6 @@ export function createNativeAnthropicSource(
     provenance: NativeSourceProvenance,
     state: State,
     quota: OAuthQuotaSnapshot,
-    generalExhausted: boolean,
   ) {
     if (provenance.kind !== 'local') return undefined
     const binding = provenance.subject.binding
@@ -1851,7 +1853,7 @@ export function createNativeAnthropicSource(
       lineage: nativeLocalQuotaLineage(binding),
       accountUuid: binding.identity,
       entry: { quota, checkedAt, refreshAfter: checkedAt },
-      generalExhausted,
+      generalExhausted: false,
       routeBeforeSave: true,
     }
     return runtime.quotaObservations.hold(state.account.id, observation)
@@ -1890,7 +1892,10 @@ export function createNativeAnthropicSource(
     const reason = `relay-direct:${input.attemptId}`
     if (!retries.has(reason)) {
       retries.set(reason, {
-        scope: retryScope(input),
+        scope: {
+          ...retryScope(input),
+          paidRequestId: paidId(state.scope),
+        },
         reason,
         accountId: input.accountId,
         account: state.account,
@@ -1969,11 +1974,15 @@ export function createNativeAnthropicSource(
     async chooseAccount(
       choice: ChooseAccountInput,
       hostRequestId?: string,
+      paidRequestId?: string | null,
     ): Promise<ChooseAccountResult> {
       // The request this choice serves keeps its own removed logins and
       // routing reservation.
-      const input: ChooseAccountInput & RequestChain =
-        hostRequestId === undefined ? choice : { ...choice, hostRequestId }
+      const input: ChooseAccountInput & RequestChain = {
+        ...choice,
+        ...(hostRequestId !== undefined && { hostRequestId }),
+        ...(paidRequestId !== undefined && { paidRequestId }),
+      }
       // Credential maintenance and quota readings may occur without selecting
       // an account. Returning undefined must not consume a pending retry,
       // queue an account choice, or create, move or delete a session pin.
@@ -2128,7 +2137,7 @@ export function createNativeAnthropicSource(
       const lastRefuserLogin =
         (lastRefuser === undefined
           ? undefined
-          : triedFor(input)?.slots.get(lastRefuser)) ??
+          : triedFor(input)?.get(lastRefuser)) ??
         (refusedLogin &&
         (refusedLogin.accountIdentity || refusedLogin.credentialId)
           ? routingLoginKey(refusedLogin)
@@ -2496,7 +2505,8 @@ export function createNativeAnthropicSource(
         }
         // Without a paid route, retain the usual terminal wait. Otherwise
         // consider the wait only after subscriptions and the key are ruled out.
-        if (!paidCandidate(input, snapshot)) {
+        const hasPaidCandidate = !!paidCandidate(input, snapshot)
+        if (!hasPaidCandidate) {
           const terminalHold = holdForTerminalPool()
           if (terminalHold) return terminalHold
         }
@@ -2717,13 +2727,14 @@ export function createNativeAnthropicSource(
             assertTransport(snapshot, gateway())
             continue
           }
-          if (api && input.hostRequestId) {
-            rememberPaidChoice(input, api)
+          if (api && rememberPaidChoice(input, api)) {
             logLocalRetryChoice(api.accountId)
             return api.accountId
           }
-          const terminalHold = holdForTerminalPool()
-          if (terminalHold) return terminalHold
+          if (hasPaidCandidate) {
+            const terminalHold = holdForTerminalPool()
+            if (terminalHold) return terminalHold
+          }
           const holdForPool = poolHold()
           if (holdForPool) return holdForPool
         }
@@ -2840,6 +2851,7 @@ export function createNativeAnthropicSource(
       dropHeldRetry(input.sessionID, input.limit.reason)
     },
     async authorizeAccount(scope, accountId, onRefusal) {
+      const history = paidHistory(scope)
       const paidChoice = scope.extraSend
         ? undefined
         : takePaidChoice(scope, accountId)
@@ -2864,8 +2876,7 @@ export function createNativeAnthropicSource(
         queue?.findIndex(
           (retry) =>
             retry.account.type !== 'api' ||
-            (!!scope.hostRequestId &&
-              retry.scope.hostRequestId === scope.hostRequestId),
+            (!!history && paidId(retry.scope) === paidId(scope)),
         ) ?? -1
       const next = nextIndex >= 0 ? queue?.[nextIndex] : undefined
       const heldClaim =
@@ -2910,7 +2921,10 @@ export function createNativeAnthropicSource(
       if (choice && !sameAccount(account, choice.account)) return undefined
       // The chooser's one-shot choice permits a new paid send. A queued
       // direct resend instead belongs to the same attempt, request and key.
-      const paidResend = choice?.direct && choice.account.type === 'api'
+      const paidResend =
+        choice?.direct &&
+        choice.account.type === 'api' &&
+        history?.tried.has(accountId)
       if (account.type === 'api' && !paidChoice && !paidResend) {
         onRefusal?.('account-policy')
         return undefined
@@ -2944,6 +2958,10 @@ export function createNativeAnthropicSource(
           ))
         )
           return undefined
+        if (choice.auth.route === 'api' && paidHistory(scope) !== history) {
+          onRefusal?.('account-policy')
+          return undefined
+        }
         if (
           served?.receipt?.expiresAtMs !== undefined &&
           served.receipt.expiresAtMs !== null &&
@@ -3001,17 +3019,15 @@ export function createNativeAnthropicSource(
           kind: 'api',
           subject: material.subject,
         }
-        if (scope.hostRequestId && !paidResend) {
-          const tried = rememberRoute({
-            ...scope,
-            hostRequestId: scope.hostRequestId,
-          })
-          if (tried.paid.has(accountId)) {
-            onRefusal?.('account-policy')
-            return undefined
-          }
-          tried.paid.add(accountId)
+        if (
+          !history ||
+          paidHistory(scope) !== history ||
+          (!paidResend && history.tried.has(accountId))
+        ) {
+          onRefusal?.('account-policy')
+          return undefined
         }
+        history.tried.add(accountId)
         states.set(provenance, common)
         recordServed(scope, account)
         const headers: HeaderEdits =
@@ -3216,7 +3232,7 @@ export function createNativeAnthropicSource(
         rememberRoute({
           ...input,
           hostRequestId: input.hostRequestId,
-        }).slots.set(
+        }).set(
           input.accountId,
           routingLoginKey(servingRoutingLogin(state, input.provenance)),
         )
@@ -3335,8 +3351,9 @@ export function createNativeAnthropicSource(
       const pollPaid = paidProbe(active)
       const modelID = state.scope.modelID
       let snapshot = await readSnapshot(signal, modelID)
-      const retry: ChooseAccountInput = {
+      const retry: ChooseAccountInput & RequestChain = {
         ...input,
+        paidRequestId: paidId(state.scope),
         modelID,
         phase: 'retry',
         hostAttempt: input.hostAttempt + 1,
@@ -3582,30 +3599,7 @@ export function createNativeAnthropicSource(
           ? incoming
           : joinQuota(previous, incoming, receivedAt)
       state.quota = quota
-      const confirmed = quotaExhaustionFromHeaders(
-        headers,
-        undefined,
-        receivedAt,
-      )
-      const generalExhausted = GENERAL_QUOTA_WINDOWS.some((key) => {
-        const reply = incoming[key]
-        const joined = quota[key]
-        return (
-          confirmed[key] &&
-          reply?.remainingPercent === 0 &&
-          joined?.remainingPercent === 0 &&
-          reply.usedPercent === joined.usedPercent &&
-          reply.checkedAt === joined.checkedAt &&
-          reply.resetsAt === joined.resetsAt &&
-          quotaFieldSource(quota, key) === 'headers'
-        )
-      })
-      const held = holdLocalReading(
-        input.provenance,
-        state,
-        quota,
-        generalExhausted,
-      )
+      const held = holdLocalReading(input.provenance, state, quota)
       // Publish these headers with the provenance of the send that observed
       // them. The runtime's account and authority fences decide whether to
       // keep the observation. The write is started, not awaited:
@@ -3855,9 +3849,17 @@ export function createNativeAnthropicSource(
       stickyQuotaRetries.clear(sessionID)
       turnIds.delete(sessionID)
     },
-    endRequest(sessionID, hostRequestId) {
-      endRequest({ sessionID, hostRequestId })
+    clearRequestRouting(sessionID, hostRequestId) {
+      clearRequestRouting({ sessionID, hostRequestId })
     },
+    endRequest(sessionID, hostRequestId, options) {
+      if (!options?.preserveRouting)
+        clearRequestRouting({ sessionID, hostRequestId })
+      const live = livePaid.get(sessionID)
+      live?.delete(hostRequestId)
+      if (live?.size === 0) livePaid.delete(sessionID)
+    },
+    beginRequest,
     forgetSession(sessionID) {
       for (const [requestId, wire] of wireRequests)
         if (wire.sessionID === sessionID) wireRequests.delete(requestId)
@@ -3871,7 +3873,7 @@ export function createNativeAnthropicSource(
       removedLogins.delete(sessionID)
       grantedHolds.delete(sessionID)
       routingReservations.delete(sessionID)
-      paidChoices.delete(sessionID)
+      livePaid.delete(sessionID)
       triedRoutes.delete(sessionID)
       sessions.get(sessionID)?.abort()
       sessions.delete(sessionID)
@@ -3938,7 +3940,7 @@ export function createNativeAnthropicSource(
       cacheAttempts.clear()
       removedLogins.clear()
       routingReservations.clear()
-      paidChoices.clear()
+      livePaid.clear()
       triedRoutes.clear()
       closed = true
       for (const active of sessions.values()) active.abort()

@@ -286,6 +286,8 @@ export interface NativeAnthropicSendScope extends RequestScope, HookSignal {
    * retries of it share one id.
    */
   readonly hostRequestId?: string
+  /** Exact paid-history identity, or null when the host cannot identify a retry. */
+  readonly paidRequestId?: string | null
   /** An extra send reuses the account's credential binding without waiting for quota. */
   readonly extraSend?: {
     readonly kind: 'refusal' | 'thread' | 'source-resend'
@@ -425,6 +427,7 @@ export interface NativeAnthropicSource<Q, P> {
   readonly chooseAccount: (
     input: ChooseAccountInput,
     hostRequestId?: string,
+    paidRequestId?: string | null,
   ) => Promise<ChooseAccountResult> | ChooseAccountResult
   /** Discards one queued choice that the installer will not authorize. */
   readonly dropChoice?: (input: AccountRequest) => Promise<void> | void
@@ -572,13 +575,19 @@ export interface NativeAnthropicSource<Q, P> {
   readonly forgetSession?: (sessionID: string) => void
   /** Drop the retry budget when the host finishes the user turn, not an HTTP attempt. */
   readonly forgetTurn?: (sessionID: string) => void
-  /**
-   * The host will not send this request again: its last attempt ended with
-   * no retry scheduled, a new request took its place, or the run that owned
-   * it stopped. Drops what only its retries could use (removed logins and a
-   * routing hold).
-   */
-  readonly endRequest?: (sessionID: string, hostRequestId: string) => void
+  /** Establish paid-key history for a new logical request. */
+  readonly beginRequest?: (sessionID: string, hostRequestId: string) => void
+  /** Release scope-based subscription state without touching paid history. */
+  readonly clearRequestRouting?: (
+    sessionID: string,
+    hostRequestId: string,
+  ) => void
+  /** The host will not send this logical request again. */
+  readonly endRequest?: (
+    sessionID: string,
+    hostRequestId: string,
+    options?: { preserveRouting: true },
+  ) => void
 }
 
 export interface NativeAnthropicAdapterLogger {
@@ -650,10 +659,12 @@ export interface NativeAnthropicAdapter<Q, P> {
     readonly chooseAccount: (
       input: ChooseAccountInput,
       hostRequestId?: string,
+      paidRequestId?: string | null,
     ) => Promise<ChooseAccountResult>
     readonly accountHeaders: (
       request: AccountRequest & HookSignal,
       hostRequestId?: string,
+      paidRequestId?: string | null,
     ) => Promise<AccountHeadersResult<NativeAnthropicAttemptData<P>>>
     readonly dropChoice: (input: AccountRequest) => Promise<void> | void
   }
@@ -1450,6 +1461,7 @@ export function createNativeAnthropicAdapter<Q, P>(
   const accountHeaders = (
     request: AccountRequest & HookSignal,
     hostRequestId?: string,
+    paidRequestId?: string | null,
   ): Promise<AccountHeadersResult<Data>> =>
     tracked(request, async (ensureLive) => {
       const { accountId, ...scope } = request
@@ -1462,6 +1474,7 @@ export function createNativeAnthropicAdapter<Q, P>(
               ...scope,
               ...(signal && { signal }),
               ...(hostRequestId !== undefined && { hostRequestId }),
+              ...(paidRequestId !== undefined && { paidRequestId }),
             },
             accountId,
           ),
@@ -3076,13 +3089,18 @@ export function createNativeAnthropicAdapter<Q, P>(
 
   const adapter: NativeAnthropicAdapter<Q, P>['adapter'] = {
     providerID: ANTHROPIC_PROVIDER_ID,
-    chooseAccount: (input, hostRequestId?: string) =>
+    chooseAccount: (
+      input,
+      hostRequestId?: string,
+      paidRequestId?: string | null,
+    ) =>
       tracked(input, async () => {
         const signal = input.signal ?? requestSignal() ?? undefined
         const choice = await raceWithSignal(signal, async () =>
           source.chooseAccount(
             { ...input, ...(signal && { signal }) },
             hostRequestId,
+            paidRequestId,
           ),
         )
         // The installer honours a hold only while judging a retry.

@@ -283,6 +283,7 @@ test('Ultra fresh weekly-only poll passes policy and selects the local OpenCode 
     five_hour: null,
     seven_day: { utilization: weekly, resets_at: futureQuotaReset() },
   }))
+  native.beginRequest?.(scope.sessionID, 'paid-owner')
   expect(await native.chooseAccount(scope, 'paid-owner')).toBe('paid-ultra')
   // A later poll: the join orders readings by clock, and at an equal clock
   // keeps the more used window, so this reading needs its own clock.
@@ -369,6 +370,7 @@ test('Ultra paid API authorization still requires a fresh weekly reading', async
     },
   })
   expect(await native.authorizeAccount(paidScope, 'paid-ultra')).toBeUndefined()
+  native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
   expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
     'paid-ultra',
   )
@@ -5560,9 +5562,11 @@ test('the installer ends a request only when the host will not send it again', a
     agent: 'title',
   } as unknown as typeof scope
 
-  // A new request in the same retry scope replaces the one before it.
+  // Finishing the response ends its own request before the next send.
   await host.response(await host.send(), 200)
+  await host.installation.drain()
   const first = lastId()
+  expect(endedIds()).toEqual([first])
   await host.send()
   const second = lastId()
   expect(second).not.toBe(first)
@@ -8676,6 +8680,7 @@ describe('OC2 source over actual native services', () => {
         'paid',
       ),
     ).toBeUndefined()
+    native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
     generalUtilization = 100
     expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
       'paid',
@@ -8739,6 +8744,7 @@ describe('OC2 source over actual native services', () => {
         ),
       })
       cleanups.push(() => native.close())
+      native.beginRequest?.(scope.sessionID, 'poll-owner')
       const route = await native.chooseAccount(paidRetry, 'poll-owner')
       expect(urls).toEqual([core.QUOTA_URL])
       const observation = fixture.runtime.quotaObservations.get('main')
@@ -8875,6 +8881,7 @@ describe('OC2 source over actual native services', () => {
       token: 'synthetic-relay-token',
     })
     const native = sourceWithQuotaReply(fixture)
+    native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
     expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
       'paid',
     )
@@ -8910,6 +8917,7 @@ describe('OC2 source over actual native services', () => {
   test('ending a named request discards its unused paid choice', async () => {
     const fixture = await localWithPaidRoute()
     const native = sourceWithQuotaReply(fixture)
+    native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
     expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
       'paid',
     )
@@ -8927,11 +8935,17 @@ describe('OC2 source over actual native services', () => {
       authHeader: 'x-api-key',
     })
     const native = sourceWithQuotaReply(fixture)
-    const owner = { ...paidRetry, signal: new AbortController().signal }
+    native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
     const other = { ...scope, signal: new AbortController().signal }
-    const decision = await native.chooseAccount(owner)
+    const decision = await native.chooseAccount(
+      paidRetry,
+      paidScope.hostRequestId,
+    )
     expect(await native.authorizeAccount(other, 'paid')).toBeUndefined()
-    expect(decision).toBeUndefined()
+    expect(decision).toBe('paid')
+    expect((await native.authorizeAccount(paidScope, 'paid'))?.route).toBe(
+      'api',
+    )
   })
 
   test('a decision-owned poll can prove exhaustion after the save fails', async () => {
@@ -8955,6 +8969,7 @@ describe('OC2 source over actual native services', () => {
     )
     cleanups.push(() => afterSave.mockRestore())
     const native = sourceWithQuotaReply(fixture)
+    native.beginRequest?.(scope.sessionID, 'owner')
     expect(await native.chooseAccount(paidRetry, 'owner')).toBe('paid')
     expect(
       (
@@ -9015,6 +9030,7 @@ describe('OC2 source over actual native services', () => {
       polls++
       return { five_hour: { utilization: 100, resets_at: futureQuotaReset() } }
     })
+    native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
     expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
       alternate,
     )
@@ -9038,6 +9054,7 @@ describe('OC2 source over actual native services', () => {
     const paidPolls = () =>
       fetchQuota.mock.calls.filter((args) => args[5]).length
     const native = sourceWithQuotaReply(fixture)
+    native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
     const chooseAfter = (accountId: string) =>
       native.chooseAccount(
         { ...paidRetry, rerouteFrom: { ...paidRetry.rerouteFrom, accountId } },
@@ -9057,10 +9074,101 @@ describe('OC2 source over actual native services', () => {
     expect(paidPolls()).toBe(2)
   })
 
+  test('OC2 keeps a live request’s spent key after 64 other chains send', async () => {
+    const fixture = await localWithPaidRoute()
+    const native = sourceWithQuotaReply(fixture)
+    native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
+    const oauth = await native.authorizeAccount(paidScope, 'main')
+    if (!oauth) throw new Error('Missing subscription authorization')
+    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
+      'paid',
+    )
+    expect((await native.authorizeAccount(paidScope, 'paid'))?.route).toBe(
+      'api',
+    )
+    for (let i = 0; i < 64; i++) {
+      native.beginRequest?.(paidScope.sessionID, `parallel-request-${i}`)
+      native.commitRequest?.({
+        ...context(oauth.provenance),
+        hostRequestId: `parallel-request-${i}`,
+      })
+    }
+
+    expect(
+      await native.chooseAccount(paidRetry, paidScope.hostRequestId),
+    ).not.toBe('paid')
+    expect(await native.authorizeAccount(paidScope, 'paid')).toBeUndefined()
+  })
+
+  test('OC2 cannot reopen a paid key after its request history is lost', async () => {
+    const fixture = await localWithPaidRoute()
+    const native = sourceWithQuotaReply(fixture)
+    native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
+    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
+      'paid',
+    )
+    expect((await native.authorizeAccount(paidScope, 'paid'))?.route).toBe(
+      'api',
+    )
+    if (!native.forgetSession) throw new Error('Missing session cleanup')
+    native.forgetSession(paidScope.sessionID)
+
+    expect(
+      await native.chooseAccount(paidRetry, paidScope.hostRequestId),
+    ).not.toBe('paid')
+    expect(await native.authorizeAccount(paidScope, 'paid')).toBeUndefined()
+  })
+
+  test('OC2 keeps a paid request live when another send overlaps its retry scope', async () => {
+    const fixture = await localWithPaidRoute()
+    let polls = 0
+    const native = sourceWithQuotaReply(fixture, () => {
+      polls++
+      return { five_hour: { utilization: 100, resets_at: futureQuotaReset() } }
+    })
+    const ended = spyOn(native, 'endRequest')
+    const authorize = spyOn(native, 'authorizeAccount')
+    const chooser = spyOn(native, 'chooseAccount')
+    const host = await retryHost(native)
+    const main = await host.send()
+    await host.response(main, 429)
+    expect(await host.retry()).toMatchObject({ retry: true })
+    const paid = await host.send()
+    expect(paid.headers.get('x-api-key')).toBe('synthetic-api-key')
+    const owner = authorize.mock.calls.at(-1)?.[0].hostRequestId
+    expect(owner).toBeDefined()
+
+    const peer = await host.send()
+    expect(ended.mock.calls.map(([, id]) => id)).not.toContain(owner)
+
+    await fixture.runtime.addApi({
+      routeId: 'second-paid',
+      apiKey: 'second-synthetic-key',
+      baseURL: 'https://second-api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    await host.response(paid, 429)
+    const pollsBeforeRetry = polls
+    chooser.mockClear()
+    await host.retry()
+    expect(chooser.mock.calls.at(-1)?.[2]).toBeNull()
+    expect(polls).toBe(pollsBeforeRetry)
+    expect(ended.mock.calls.map(([, id]) => id)).not.toContain(owner)
+
+    const peerId = authorize.mock.calls
+      .filter(([send]) => send.hostRequestId !== owner)
+      .at(-1)?.[0].hostRequestId
+    if (peerId === undefined) throw new Error('The peer send named no request')
+    await host.response(peer, 200)
+    await host.installation.drain()
+    expect(ended.mock.calls.map(([, id]) => id)).toEqual([peerId])
+  })
+
   test('OC2 paid-proof comparison ignores a login the pool refuses in refresh backoff', async () => {
     const fixture = await localWithPaidRoute()
     const { paths, runtime } = fixture
     const native = sourceWithQuotaReply(fixture)
+    native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
     const alternate = await addPaidTestSubscription(fixture)
     const auth = await runtime.authorizeLocal(alternate)
     if (auth.status !== 'usable') throw new Error('Missing alternate login')
@@ -9222,6 +9330,7 @@ describe('OC2 source over actual native services', () => {
         seven_day: { utilization: 50 },
       }
     })
+    native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
     expect(await native.chooseAccount(scope, paidScope.hostRequestId)).toBe(
       'main',
     )
@@ -9244,6 +9353,7 @@ describe('OC2 source over actual native services', () => {
         five_hour: { utilization: 50 },
         seven_day: { utilization: 50 },
       }))
+      native.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
       const other = await native.authorizeAccount(scope, 'main')
       if (other?.route !== 'oauth' || other.provenance.kind !== 'local')
         throw new Error('Missing OAuth request already in flight')
@@ -9473,6 +9583,7 @@ describe('OC2 source over actual native services', () => {
         }
         expect(polls).toEqual([core.QUOTA_URL])
         if (scenario === 'newer room before dispatch') {
+          native.beginRequest?.(scope.sessionID, 'next-request')
           expect(await native.chooseAccount(paidRetry, 'next-request')).toBe(
             'paid',
           )
@@ -9514,7 +9625,7 @@ describe('OC2 source over actual native services', () => {
     expect(await native.authorizeAccount(scope, 'paid')).toBeUndefined()
   })
 
-  test('OpenCode 2 keeps live header proof when the quota join keeps an equivalent saved window', async () => {
+  test('OpenCode 2 holds the joined header reading when a saved window is equivalent', async () => {
     const fixture = await local()
     await fixture.runtime.addApi({
       routeId: 'paid',
@@ -9527,8 +9638,7 @@ describe('OC2 source over actual native services', () => {
       const localAuth = await fixture.runtime.authorizeLocal('main')
       if (localAuth.status !== 'usable')
         throw new Error('Native proof was not admitted')
-      // The saved display-rounded zero ties with the new header window, but
-      // only the new response actually proves exhaustion.
+      // The saved display-rounded zero ties with the new header window.
       expect(
         await fixture.runtime.publishLocal(localAuth.subject, {
           quota: {
@@ -9553,12 +9663,11 @@ describe('OC2 source over actual native services', () => {
       const held = fixture.runtime.quotaObservations.get('main')
       expect(held?.entry.quota.five_hour).toEqual(incoming?.five_hour)
       expect(held?.entry.quota.five_hour).not.toBe(incoming?.five_hour)
-      expect(held?.generalExhausted).toBe(true)
       expect(await native.authorizeAccount(scope, 'paid')).toBeUndefined()
     })
   })
 
-  test('OpenCode 2 upgrades an equally dated held header zero only with raw proof', async () => {
+  test('OpenCode 2 deduplicates equivalent header readings without recording paid proof', async () => {
     const fixture = await local()
     const native = source(fixture.runtime, fixture.paths)
     const auth = await native.authorizeAccount(scope, 'main')
@@ -9582,14 +9691,9 @@ describe('OC2 source over actual native services', () => {
 
       const confirmed = receive('1')
       expect(confirmed?.five_hour).toEqual(rounded?.five_hour)
-      const upgraded = fixture.runtime.quotaObservations.get('main')
-      expect(upgraded?.entry.quota).toBe(heldQuota)
-      expect(upgraded?.generalExhausted).toBe(true)
-
-      receive('0.996')
-      expect(
-        fixture.runtime.quotaObservations.get('main')?.generalExhausted,
-      ).toBe(true)
+      const observed = fixture.runtime.quotaObservations.get('main')
+      expect(observed?.entry.quota).toBe(heldQuota)
+      expect(observed?.generalExhausted).toBe(false)
     })
   })
 
@@ -9663,6 +9767,7 @@ describe('OC2 source over actual native services', () => {
       quota: { enabled: true, minimumRemaining: { five_hour: 1 } },
     }))
     setSystemTime(new Date(now + 1000))
+    afterRestart.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
     expect(
       await afterRestart.chooseAccount(scope, paidScope.hostRequestId),
     ).toBe('paid')
@@ -9761,7 +9866,10 @@ describe('OC2 source over actual native services', () => {
         quota: { enabled: true, minimumRemaining: { five_hour: 1 } },
       }))
       setSystemTime(new Date(now + 1000))
-      expect(await afterRestart.chooseAccount(scope)).toBe('main')
+      afterRestart.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
+      expect(
+        await afterRestart.chooseAccount(scope, paidScope.hostRequestId),
+      ).toBe('main')
       expect(polls).toBe(1)
     },
   )
@@ -9912,6 +10020,7 @@ describe('OC2 source over actual native services', () => {
       ),
     })
     cleanups.push(() => afterRestart.close())
+    afterRestart.beginRequest?.(paidScope.sessionID, paidScope.hostRequestId)
     return { afterRestart, checkedAt, polls: () => polls, weeklyReset }
   }
 
@@ -9924,14 +10033,17 @@ describe('OC2 source over actual native services', () => {
       // Read before the poll, both logins wait for a known reset. The paid
       // route's poll shows main has half of its window left, so main serves.
       expect(
-        await afterRestart.chooseAccount({
-          ...scope,
-          phase: 'retry',
-          rerouteFrom: {
-            accountId: 'work',
-            limit: { status: 429, reason: 'provider-429' },
+        await afterRestart.chooseAccount(
+          {
+            ...scope,
+            phase: 'retry',
+            rerouteFrom: {
+              accountId: 'work',
+              limit: { status: 429, reason: 'provider-429' },
+            },
           },
-        }),
+          paidScope.hostRequestId,
+        ),
       ).toBe('main')
       expect(polls()).toBe(1)
     },
@@ -9941,7 +10053,7 @@ describe('OC2 source over actual native services', () => {
     const { afterRestart, checkedAt, polls } =
       await savedZeroBeforeTerminalHold()
     setSystemTime(new Date(checkedAt))
-    const auth = await afterRestart.authorizeAccount(scope, 'main')
+    const auth = await afterRestart.authorizeAccount(paidScope, 'main')
     if (auth?.route !== 'oauth')
       throw new Error('Native OAuth was not admitted')
     const before = polls()
@@ -9963,7 +10075,7 @@ describe('OC2 source over actual native services', () => {
     const { afterRestart, checkedAt, polls, weeklyReset } =
       await savedZeroBeforeTerminalHold('headers', true)
     setSystemTime(new Date(checkedAt))
-    const auth = await afterRestart.authorizeAccount(scope, 'main')
+    const auth = await afterRestart.authorizeAccount(paidScope, 'main')
     if (auth?.route !== 'oauth')
       throw new Error('Native OAuth was not admitted')
     const message = await afterRestart.quotaStopMessage?.({
