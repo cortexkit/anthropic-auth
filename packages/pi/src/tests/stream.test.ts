@@ -5278,16 +5278,27 @@ describe('Pi API fallback routing helpers', () => {
     ])
   })
 
-  test.each(
-    (['main-first', 'fallback-first', 'sticky-balanced'] as const).flatMap(
+  test.each([
+    ...(['main-first', 'fallback-first', 'sticky-balanced'] as const).flatMap(
       (mode) =>
         (['five_hour', 'seven_day', 'scoped'] as const).flatMap((window) =>
-          [false, true].map((enabled) => ({ window, enabled, mode })),
+          [false, true].map((enabled) => ({
+            window,
+            enabled,
+            mode,
+            kind: 'turn',
+          })),
         ),
     ),
-  )(
-    'Pi extra usage on $window in $mode (opt-in: $enabled)',
-    async ({ window, enabled, mode }) => {
+    ...[false, true].map((enabled) => ({
+      window: 'scoped' as const,
+      enabled,
+      mode: 'main-first' as const,
+      kind: 'SDK warm',
+    })),
+  ])(
+    'Pi $kind extra usage on $window in $mode (opt-in: $enabled)',
+    async ({ window, enabled, mode, kind }) => {
       tempDir = await mkdtemp(join(tmpdir(), 'pi-extra-usage-'))
       const storagePath = join(tempDir, 'anthropic-auth.json')
       process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
@@ -5380,15 +5391,23 @@ describe('Pi API fallback routing helpers', () => {
         )
       }) as unknown as typeof fetch
       try {
+        const warm = kind === 'SDK warm'
         const stream = streamCortexKitAnthropic(
           { ...anthropicModel, id: 'claude-fable-5-1' },
           anthropicContext,
-          { apiKey: 'sk-ant-oat01-main-access', sessionId: 'pi-extra-usage' },
+          {
+            apiKey: 'sk-ant-oat01-main-access',
+            sessionId: 'pi-extra-usage',
+            ...(warm && { maxTokens: 1 }),
+          },
+          undefined,
+          undefined,
+          warm ? 'agent-loop' : 'direct',
         )
         for await (const _event of stream) {
           // Drain the response before counting sends.
         }
-        const sends = enabled || mode !== 'sticky-balanced'
+        const sends = warm ? !enabled : enabled || mode !== 'sticky-balanced'
         expect(messages).toBe(sends ? 1 : 0)
         expect((await stream.result()).errorMessage === undefined).toBe(sends)
       } finally {

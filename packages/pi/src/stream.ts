@@ -383,6 +383,10 @@ export function untrackPiCacheKeepTurn(sessionId?: string) {
   } catch {}
 }
 
+function isPiSdkWarm(options: SimpleStreamOptions | undefined) {
+  return options?.maxTokens === 1
+}
+
 function piPrimarySession(
   storagePath: string,
   options: SimpleStreamOptions | undefined,
@@ -393,7 +397,7 @@ function piPrimarySession(
     origin !== 'agent-loop' ||
     !options?.sessionId ||
     options.cacheRetention === 'none' ||
-    options.maxTokens === 1
+    isPiSdkWarm(options)
   )
     return undefined
   const session = primarySessions.get(options.sessionId)
@@ -1559,6 +1563,10 @@ async function sendAnthropicRequestAttempt(
   const storage = snapshot.policyStorage
   const mode = snapshot.refusalFallbackMode ?? DEFAULT_REFUSAL_FALLBACK_MODE
   setDumpEnabled(isDumpPersistentlyEnabled(storage))
+  const sdkWarm = isPiSdkWarm(options.streamOptions)
+  // The SDK's one-token cache warm is background work, just like Prime.
+  const oauthIntent =
+    options.prime || options.laneStart || sdkWarm ? 'background' : 'foreground'
   const routeId = options.oauthAccountId ?? STICKY_ROUTING_MAIN_ACCOUNT_ID
   const selected = snapshot.accounts.find((account) => account.id === routeId)
   if (!options.apiAccount && selected && removedLogin(selected))
@@ -1579,7 +1587,7 @@ async function sendAnthropicRequestAttempt(
         routeId,
         options.streamOptions?.signal,
         options.model.id,
-        options.prime || options.laneStart ? 'background' : 'foreground',
+        oauthIntent,
         options.routingChoice,
       )
     ).accountIdentity
@@ -1952,7 +1960,7 @@ async function sendAnthropicRequestAttempt(
         routeId,
         init.signal ?? undefined,
         targetPlan ? physicalModel : requestedModel,
-        options.prime || options.laneStart ? 'background' : 'foreground',
+        oauthIntent,
         options.routingChoice,
         underHeldAdmission(),
       )
@@ -2103,7 +2111,7 @@ async function sendAnthropicRequestAttempt(
     !forkHead &&
     !options.apiAccount &&
     !options.laneStart &&
-    options.streamOptions?.maxTokens !== 1
+    !sdkWarm
   const planRound = (sessionId: string): RefusalFallbackRoundPlan => {
     const route = roundRoutes.get(sessionId)
     if (route && route.storagePath === options.storagePath) {
@@ -3569,6 +3577,7 @@ async function executeWithFallback(
     options.model.id,
   )
   let storage = snapshot.policyStorage
+  const sdkWarm = isPiSdkWarm(options.streamOptions)
   const routingRelay = routingState.relay
   const routingSessionId = options.streamOptions?.sessionId
   const retryKey = routingSessionId
@@ -3637,8 +3646,8 @@ async function executeWithFallback(
     quota?: OAuthQuotaSnapshot,
     modelId = options.model.id,
   ) => {
-    const account =
-      !options.laneStart && routeReady(id) ? accountView(id) : undefined
+    if (options.laneStart || sdkWarm || !routeReady(id)) return undefined
+    const account = accountView(id)
     return (
       account &&
       native.foregroundQuota(account, snapshot, modelId, undefined, quota)
@@ -4344,8 +4353,9 @@ async function executeWithFallback(
           account &&
           routeReady(id) &&
           routingChoiceMatches(advice, account) &&
-          !native.foregroundQuota(account, snapshot, options.model.id, advice)
-            ?.blocked
+          (sdkWarm ||
+            !native.foregroundQuota(account, snapshot, options.model.id, advice)
+              ?.blocked)
         )
       })?.id
     : undefined
@@ -5257,7 +5267,7 @@ export function streamCortexKitAnthropic(
     noticeSession &&
     wait?.setWorkingMessage &&
     requestOrigin === 'agent-loop' &&
-    options?.maxTokens !== 1 &&
+    !isPiSdkWarm(options) &&
     options?.cacheRetention !== 'none' &&
     !piForkHeadSession(options)
   ) {

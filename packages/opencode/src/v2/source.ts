@@ -4173,13 +4173,21 @@ export function createNativeAnthropicSource(
           runtime.authorizeLocal(input.accountId, {
             rejectedAccessToken: state.access,
             signal,
+            // Rotating a rejected token must not lose the attempt's extra-usage policy.
             policy: (account, snapshot) =>
-              routingRelay.policy(
-                input.sessionID,
-                account,
-                snapshot,
-                state.scope.modelID,
-              ),
+              state.extraUsage
+                ? foregroundPolicy(
+                    state.scope,
+                    withMainDisproof(account, snapshot),
+                    snapshot,
+                    state.scope.modelID,
+                  )
+                : routingRelay.policy(
+                    input.sessionID,
+                    account,
+                    snapshot,
+                    state.scope.modelID,
+                  ),
           }),
         )
         if (sharedRouting && signal.aborted) return undefined
