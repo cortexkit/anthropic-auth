@@ -107,6 +107,28 @@
         }
       ]
     },
+    "use_extra_usage": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "default": {
+              "type": "boolean"
+            },
+            "opencode": {
+              "type": "boolean"
+            },
+            "pi": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
     "refusal_fallback": {
       "enum": ["client", "server", "off"]
     },

@@ -151,6 +151,7 @@ export function resolveSettingsRecord(
       mode: values.routing_mode,
       maxSameAccountWait: legacyWait(values.max_same_account_wait),
       waitForReset: values.wait_for_reset,
+      useExtraUsage: values.use_extra_usage,
     },
     fallbackOn: values.fallback_on,
     refresh: {

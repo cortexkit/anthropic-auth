@@ -128,6 +128,22 @@ complete `{account, host, five_hour, seven_day, scoped}` entries. `host` is
 or account identity. Entries may not overlap for the same account and host.
 The legacy aliases `5h` and `1w` are not valid keys here.
 
+## Use Claude extra usage
+
+`use_extra_usage` is a boolean, **false by default**. Set it in the user
+settings file for OpenCode 1, OpenCode 2 and Pi. It accepts `opencode` and
+`pi` overrides, but not model overrides.
+
+```jsonc
+{ "schema_version": 1, "use_extra_usage": true }
+```
+
+This setting doesn't enable extra usage on your Claude subscription. It lets
+the plugin send a foreground request when an included five-hour, seven-day or
+model weekly limit is used up and the last usage check shows extra usage still
+available. Anthropic may charge you for that request. Prime and keep-warm do
+not use this setting.
+
 ## Wait for a quota reset
 
 `wait_for_reset` is a boolean, **false by default**. Set it to `true` in the
