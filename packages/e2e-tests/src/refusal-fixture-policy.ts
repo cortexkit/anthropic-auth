@@ -1,4 +1,5 @@
 import { readFile, rename, writeFile } from 'node:fs/promises'
+import { isDeepStrictEqual } from 'node:util'
 import {
   createNativeAccountRuntime,
   type NativePoolPaths,
@@ -51,7 +52,7 @@ export function fixturePolicy(
       await rename(next, settingsPath)
     },
     async quota(quota: OAuthQuotaSnapshot) {
-      return usingRuntime(async (runtime) => {
+      const reading = await usingRuntime(async (runtime) => {
         const admitted = await runtime.authorizeLocal('main', {
           intent: 'serve',
         })
@@ -59,18 +60,28 @@ export function fixturePolicy(
           throw new Error(
             `Unexpected fixture authorization result: ${admitted.status}`,
           )
+        const reading = {
+          ...quota,
+          accountIdentity: admitted.validation.binding.identity,
+        }
         if (
-          !(await runtime.publishLocal(admitted.validation, {
-            quota: {
-              ...quota,
-              accountIdentity: admitted.validation.binding.identity,
-            },
-          }))
+          !(await runtime.publishLocal(admitted.validation, { quota: reading }))
         )
           throw new Error(
             'Synthetic quota was not published for the fixture account',
           )
+        return reading
       })
+      // The writer's reads include queued quota, which close can discard if
+      // the pool stays locked. Check what the separate host process can read.
+      const saved = await usingRuntime(async (runtime) => {
+        const snapshot = await runtime.read()
+        return snapshot.accounts.find((account) => account.id === 'main')?.quota
+      })
+      if (!isDeepStrictEqual(saved, reading))
+        throw new Error(
+          'Synthetic quota was not persisted for the fixture account',
+        )
     },
     logout: () => usingRuntime((runtime) => runtime.remove('main')),
     relay: ({ url, token }: { url: string; token: string }) =>

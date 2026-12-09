@@ -295,7 +295,10 @@ test('Pi API-key acceptance has no runner cache report', async () => {
       })
     if (url.includes('/api/oauth/usage'))
       return Response.json({
-        five_hour: { utilization: 100 },
+        five_hour: {
+          utilization: 100,
+          resets_at: new Date(Date.now() + 3600_000).toISOString(),
+        },
         seven_day: { utilization: 100 },
       })
     if (!url.includes('/v1/messages')) return Response.json({})

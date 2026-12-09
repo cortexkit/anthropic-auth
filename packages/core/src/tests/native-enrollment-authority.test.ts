@@ -1,8 +1,12 @@
 import { expect } from 'bun:test'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { disconnectClaustrumEnrollment } from '@cortexkit/common-auth/claustrum'
+import {
+  disconnectClaustrumEnrollment,
+  readClaustrumEnrollmentStatus,
+  vaultAuthority,
+} from '@cortexkit/common-auth/claustrum'
 
 import { getHostClaustrumEnrollmentPaths } from '../claustrum-enrollment.ts'
 import { readNativeEnrollmentMode } from '../native-enrollment-authority.ts'
@@ -46,6 +50,25 @@ async function fixture(host: 'opencode' | 'pi') {
 for (const host of ['opencode', 'pi'] as const) {
   test(`${host} without enrollment stays local and does not read or write account authority`, async () => {
     const f = await fixture(host)
+    expect(await readNativeEnrollmentMode(host, f.env)).toBe('local')
+    expect(await f.bytes()).toEqual(f.before)
+  })
+
+  test(`${host} pending enrollment without a token stays local`, async () => {
+    const f = await fixture(host)
+    await writeFile(
+      f.enrollment.statePath,
+      JSON.stringify({
+        version: 1,
+        phase: 'pending',
+        proposedName: `anthropic-auth-${host}`,
+        requestSecret: '01'.repeat(32),
+        requestId: 'fixture-request',
+        createdAt: 1,
+        updatedAt: 1,
+      }),
+      { mode: 0o600 },
+    )
     expect(await readNativeEnrollmentMode(host, f.env)).toBe('local')
     expect(await f.bytes()).toEqual(f.before)
   })
@@ -99,24 +122,91 @@ for (const host of ['opencode', 'pi'] as const) {
   })
 }
 
-test('one host enrollment cannot activate the other host', async () => {
+test('an explicit OpenCode enrollment file wins over the default file', async () => {
   const f = await fixture('opencode')
-  await writeFile(
-    f.enrollment.tokenPath,
-    JSON.stringify({ token: 'd'.repeat(64), token_generation: 1 }),
-    { mode: 0o600 },
-  )
-  const env = {
-    ...f.env,
-    PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE: join(
-      f.root,
-      'pi-enrollment.json',
-    ),
+  const stateHome = join(f.root, 'state')
+  const stateDir = join(stateHome, 'cortexkit', 'anthropic-auth')
+  await mkdir(stateDir, { recursive: true, mode: 0o700 })
+  const defaultPath = join(stateDir, 'opencode-enrollment.json')
+  const defaultEnv = { XDG_STATE_HOME: stateHome }
+  const overridePath = join(f.root, 'fixture-override.json')
+  const overrideEnv = {
+    ...defaultEnv,
+    OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE: overridePath,
   }
-  expect(await readNativeEnrollmentMode('opencode', env)).toBe('claustrum')
-  expect(await readNativeEnrollmentMode('pi', env)).toBe('local')
+  const token = JSON.stringify({ token: 'd'.repeat(64), token_generation: 1 })
+  await writeFile(defaultPath, token, { mode: 0o600 })
+  expect(await readNativeEnrollmentMode('opencode', defaultEnv)).toBe(
+    'claustrum',
+  )
+  expect(
+    await readNativeEnrollmentMode('opencode', overrideEnv).catch(
+      () => 'refused',
+    ),
+  ).toBe('local')
+
+  await writeFile(defaultPath, 'fixture-malformed-default', { mode: 0o600 })
+  await writeFile(overridePath, token, { mode: 0o600 })
+  expect(
+    await readNativeEnrollmentMode('opencode', overrideEnv).catch(
+      () => 'refused',
+    ),
+  ).toBe('claustrum')
   expect(await f.bytes()).toEqual(f.before)
 })
+
+for (const enrolled of ['opencode', 'pi'] as const) {
+  test(`${enrolled} enrollment is not read by or used to activate the other host`, async () => {
+    const f = await fixture(enrolled)
+    const opencodePath = join(f.root, 'opencode-enrollment.json')
+    const piPath = join(f.root, 'pi-enrollment.json')
+    await writeFile(
+      enrolled === 'opencode' ? opencodePath : piPath,
+      JSON.stringify({ token: 'd'.repeat(64), token_generation: 1 }),
+      { mode: 0o600 },
+    )
+    const env = {
+      OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE: opencodePath,
+      PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE: piPath,
+    }
+    const authorityReads: Parameters<typeof vaultAuthority>[] = []
+    const statusReads: Parameters<typeof readClaustrumEnrollmentStatus>[] = []
+    const dependencies = {
+      enrollmentAuthority: (...args: Parameters<typeof vaultAuthority>) => {
+        authorityReads.push(args)
+        return vaultAuthority(...args)
+      },
+      readClaustrumEnrollmentStatus: (
+        ...args: Parameters<typeof readClaustrumEnrollmentStatus>
+      ) => {
+        statusReads.push(args)
+        return readClaustrumEnrollmentStatus(...args)
+      },
+    }
+    for (const [host, tokenPath] of [
+      ['opencode', opencodePath],
+      ['pi', piPath],
+    ] as const) {
+      authorityReads.length = 0
+      statusReads.length = 0
+      expect(await readNativeEnrollmentMode(host, env, dependencies)).toBe(
+        host === enrolled ? 'claustrum' : 'local',
+      )
+      const expected: Parameters<typeof readClaustrumEnrollmentStatus>[] = [
+        [
+          {
+            tokenPath,
+            statePath: join(f.root, `${host}-enrollment-state.json`),
+          },
+          `anthropic-auth-${host}`,
+        ],
+      ]
+      expect(authorityReads).toEqual(expected)
+      expect(statusReads).toEqual(expected)
+    }
+    expect(await f.bytes()).toEqual(f.before)
+  })
+}
 
 test('vault file identity is stable and disjoint from every local recovery file', async () => {
   const f = await fixture('opencode')

@@ -23,6 +23,12 @@ import {
   legacyCacheKeepStoreDirectory,
 } from '../cachekeep-store.ts'
 import { signRequestBody } from '../cch.ts'
+import {
+  __setLogTestSink,
+  getLogLevel,
+  type LogTestRecord,
+  setLogLevel,
+} from '../logger.ts'
 import { withNativeLock } from '../native-lock-observer.ts'
 
 const session = 'session'
@@ -116,6 +122,50 @@ async function storeFixture() {
   const claims = `${store.directory}.claims`
   return { root, store, makeStore, target, claims }
 }
+
+test('restart summary distinguishes a valid record from an expired record and a future format', async () => {
+  const { root, store, makeStore, target } = await storeFixture()
+  const now = target.nextPrewarmAt
+  const restarted = makeStore(undefined, () => now)
+  const expiredId = 'at-expiry'
+  const futureId = 'future-format'
+  const futureKey = createHash('sha256').update(futureId).digest('hex')
+  const logs: LogTestRecord[] = []
+  const level = getLogLevel()
+  try {
+    store.changed(target)
+    store.changed({ ...target, id: expiredId, cacheExpiresAt: now })
+    await store.drain()
+    await store.releaseClaims(() => true)
+    const saved = JSON.parse(
+      gunzipSync(
+        await readFile(join(store.directory, `${key}.json.gz`)),
+      ).toString(),
+    )
+    await writeFile(
+      join(store.directory, `${futureKey}.json.gz`),
+      gzipSync(JSON.stringify({ ...saved, id: futureId, v: 2 })),
+      { mode: 0o600 },
+    )
+    setLogLevel('info')
+    __setLogTestSink((record) => logs.push(record))
+
+    await restarted.load(now, () => true)
+
+    expect(await readdir(store.directory)).toEqual([`${key}.json.gz`])
+    expect(
+      logs.filter(({ message }) => message === 'restart records loaded'),
+    ).toEqual([
+      expect.objectContaining({ payload: { restored: 1, dropped: 2 } }),
+    ])
+  } finally {
+    __setLogTestSink(null)
+    setLogLevel(level)
+    await restarted.releaseClaims(() => true)
+    await store.releaseClaims(() => true)
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 async function holdClaimLock(directory: string) {
   const entered = Promise.withResolvers<void>()
@@ -587,6 +637,50 @@ test('a superseded warm reservation cannot verify a peer-owned claim', async () 
     await contender.drain()
     await contender.releaseClaims(() => true)
     await store.releaseClaims(() => true)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a staged reservation does not publish after a newer body supersedes it', async () => {
+  const { root, target } = await storeFixture()
+  const staged = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const store = new CacheKeepStore({
+    root,
+    storageId: 'test',
+    pluginVersion: 'test',
+    ownerOnly: {
+      platform: 'win32',
+      privateFiles: {
+        verifySafeParent: async (path) => ({ ok: true, path }),
+        verifyOwnerOnly: async () => ({ ok: true }),
+        createPrivateDirectory: async (path) => {
+          await mkdir(path, { mode: 0o700 })
+        },
+        readPrivateFile: readFile,
+        createPrivateFile: async (path, bytes) => {
+          await writeFile(path, bytes ?? '', { flag: 'wx', mode: 0o600 })
+          staged.resolve()
+          await resume.promise
+        },
+      },
+    },
+  })
+  const reservation = store.reserveWarm(target)
+  try {
+    expect(
+      await Promise.race([
+        staged.promise.then(() => 'staged'),
+        reservation.then(() => 'finished before staging'),
+      ]),
+    ).toBe('staged')
+    store.changed({ ...target, bodyText: '{"system":"newer"}' })
+    resume.resolve()
+    expect(await reservation).toBe('ownership-unverified')
+  } finally {
+    resume.resolve()
+    await reservation
+    await store.drain()
     await rm(root, { recursive: true, force: true })
   }
 })

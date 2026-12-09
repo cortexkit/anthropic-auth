@@ -8,6 +8,7 @@ import {
   custodyTombstoneKey,
   custodyTombstoneOAuth,
   fetchOAuthQuotaSnapshot,
+  NativeCustodyError,
   readNativeEnrollmentMode,
   SERVER_SIDE_FALLBACK_BETA,
   THINKING_BINDING_CONTROLS_BETA,
@@ -27,7 +28,6 @@ import {
 } from '../v2/activation'
 import {
   createNativeAnthropicAdapter,
-  NativeAnthropicRevokedError,
   type NativeAnthropicSource,
   NativeAnthropicTransportRefusal,
 } from '../v2/adapter'
@@ -195,8 +195,127 @@ describe('OpenCode 2 published installation contract', () => {
       'session.idle',
       'session.status',
     ])
+    expect(filters).toContainEqual(['session.execution.interrupted'])
     expect(deleted).toEqual(['ses_deleted'])
     expect(idle).toEqual(['ses_legacy', 'ses_idle'])
+  })
+
+  test('a host that refuses the interrupted event type still delivers idle and deletion', async () => {
+    // A host may refuse a type it does not know either when subscribe is
+    // called or when the stream is first read.
+    for (const refusal of ['on subscribe', 'on read'] as const) {
+      const deleted: string[] = []
+      const idle: string[] = []
+      const warnings: string[] = []
+      const debugs: string[] = []
+      const refuses = (types?: readonly string[]) =>
+        types?.includes('session.execution.interrupted') === true
+      const deliver = async function* (types?: readonly string[]) {
+        if (refuses(types)) throw new Error('unknown event type')
+        yield {
+          type: 'session.deleted',
+          data: { sessionID: 'ses_deleted' },
+        }
+        yield { type: 'session.idle', data: { sessionID: 'ses_idle' } }
+      }
+      const subscribe = (options?: { types?: readonly string[] }) => {
+        if (refusal === 'on subscribe' && refuses(options?.types))
+          throw new Error('unknown event type')
+        return deliver(options?.types)
+      }
+      const native = await installNativeAnthropic(
+        {
+          session: new Hooks(),
+          event: {
+            subscribe: subscribe as NonNullable<
+              OpenCode2HookContext['event']
+            >['subscribe'],
+          },
+        },
+        {
+          source: source({ forgetTurn: (id) => void idle.push(id) }),
+          onSessionDeleted: (id) => void deleted.push(id),
+          log: {
+            warn: (message) => void warnings.push(message),
+            debug: (message) => void debugs.push(message),
+          },
+        },
+        { credential: preparedAnthropicCredential },
+      )
+      // Let the listeners settle before disposal aborts their subscriptions.
+      await Bun.sleep(0)
+      await native.dispose()
+      expect({ refusal, deleted, idle }).toEqual({
+        refusal,
+        deleted: ['ses_deleted'],
+        idle: ['ses_idle'],
+      })
+      expect(debugs).toEqual(['not listening for interrupted runs'])
+      expect(warnings).not.toContain('stopped listening for session deletion')
+    }
+  })
+
+  test('disposal joins the interrupted-run listener before returning', async () => {
+    const stopped = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const finished = Promise.withResolvers<void>()
+    let iteratorStarted = false
+    let iteratorFinished = false
+    const install = (held: boolean) =>
+      installNativeAnthropic(
+        {
+          session: new Hooks(),
+          event: {
+            subscribe: async function* (options) {
+              const signal = options?.signal
+              if (
+                !signal ||
+                !options?.types?.some(
+                  (type) => type === 'session.execution.interrupted',
+                )
+              )
+                return
+              if (held) iteratorStarted = true
+              try {
+                if (!signal.aborted) {
+                  await new Promise<void>((resolve) => {
+                    signal.addEventListener('abort', () => resolve(), {
+                      once: true,
+                    })
+                  })
+                }
+                if (held) {
+                  stopped.resolve()
+                  await release.promise
+                }
+                throw new Error('unknown event type')
+              } finally {
+                if (held) {
+                  iteratorFinished = true
+                  finished.resolve()
+                }
+              }
+            },
+          },
+        },
+        { source: source() },
+        { credential: preparedAnthropicCredential },
+      )
+    const control = await install(false)
+    const native = await install(true)
+    const disposed = native.dispose().then(() => iteratorFinished)
+    const settled = Promise.allSettled([disposed])
+    try {
+      expect(await Promise.race([stopped.promise, settled])).toBeUndefined()
+      expect(
+        await Promise.race([control.dispose().then(() => 'control'), settled]),
+      ).toBe('control')
+    } finally {
+      release.resolve()
+      await Promise.all([control.dispose(), settled])
+      if (iteratorStarted) await finished.promise
+    }
+    expect(await disposed).toBe(true)
   })
 
   test('an API-key transport failure cannot leave an installer busy lease behind', async () => {
@@ -969,13 +1088,13 @@ describe('OpenCode 2 published installation contract', () => {
     const hooks = new Hooks()
     const completion =
       Promise.withResolvers<Awaited<ReturnType<Source['authorizeAccount']>>>()
-    const entered = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<AbortSignal | undefined>()
     const native = await installNativeAnthropic(
       { session: hooks },
       {
         source: source({
-          authorizeAccount: () => {
-            entered.resolve()
+          authorizeAccount: ({ signal }) => {
+            entered.resolve(signal)
             return completion.promise
           },
         }),
@@ -986,16 +1105,20 @@ describe('OpenCode 2 published installation contract', () => {
     const result = hooks
       .run('http.request', draft)
       .catch((error: unknown) => error)
-    await entered.promise
+    const signal = await entered.promise
     const cleanup = native.dispose()
-    completion.resolve({
-      route: 'oauth',
-      accessToken: 'revoked-synthetic',
-      credentialId: 'synthetic-credential-row',
-      provenance: { version: 7 },
-    })
-    expect(await result).toBeInstanceOf(NativeAnthropicRevokedError)
-    await cleanup
+    try {
+      expect(signal?.aborted).toBe(true)
+      expect(await result).toBe(signal?.reason)
+    } finally {
+      completion.resolve({
+        route: 'oauth',
+        accessToken: 'revoked-synthetic',
+        credentialId: 'synthetic-credential-row',
+        provenance: { version: 7 },
+      })
+      await cleanup
+    }
     expect(draft.request.headers.get('authorization')).toBe(
       `Bearer ${placeholderSecret('anthropic')}`,
     )
@@ -1341,6 +1464,70 @@ describe('Claude login methods follow vault enrollment', () => {
       await native.dispose()
     }
   })
+})
+
+test('OC2 preserves vault outage text and code at the installed request hook', async () => {
+  const hooks = new Hooks()
+  const native = await installNativeAnthropic(
+    { session: hooks },
+    {
+      source: source({
+        authorizeAccount: () => {
+          throw new NativeCustodyError('vault-unreachable')
+        },
+      }),
+    },
+    { credential: preparedAnthropicCredential },
+  )
+  try {
+    await expect(
+      hooks.run('http.request', { ...scope, request: request() }),
+    ).rejects.toMatchObject({
+      code: 'vault-unreachable',
+      message:
+        'The vault could not be reached. Claude requests fail until it answers again.',
+    })
+  } finally {
+    await native.dispose()
+  }
+})
+
+test('OC2 bounds retained subscription-only requests across scopes', async () => {
+  const hooks = new Hooks()
+  const started: string[] = []
+  const ended: string[] = []
+  const native = await installNativeAnthropic(
+    { session: hooks },
+    {
+      source: source({
+        authorizeAccount: (input) => {
+          if (input.hostRequestId) started.push(input.hostRequestId)
+          return source().authorizeAccount(input, 'main')
+        },
+        endRequest: (_, id) => void ended.push(id),
+      }),
+    },
+    { credential: preparedAnthropicCredential },
+  )
+  try {
+    const send = (i: number) =>
+      hooks.run('http.request', {
+        ...scope,
+        sessionID: `ses_scope_${i}` as typeof sessionID,
+        request: request(),
+      })
+    for (let i = 0; i < 513; i++) await send(i)
+    expect(started).toHaveLength(513)
+    const newest = started[512]
+    if (!newest) throw new Error('Missing latest routing slot')
+    expect(ended).toEqual([])
+    await send(512)
+    expect(ended).toEqual([newest])
+    await send(0)
+    expect(ended).toEqual([newest])
+  } finally {
+    await native.dispose()
+  }
 })
 
 test('hosted OC2 activation requires a relay and returns only the vault placeholder without local writes', async () => {

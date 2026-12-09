@@ -20,6 +20,7 @@ import {
   resolvePathOptions,
 } from './path-options.ts'
 import { auxiliaryRequestSignal, raceWithSignal } from './request-abort.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 import { getMaxSameAccountWait, getWaitForReset } from './routing.ts'
 import {
   readThreeWayBoolean,
@@ -1274,7 +1275,7 @@ export function quotaWindowHasReset(
   window: AccountQuotaWindow | undefined,
   now = Date.now(),
 ) {
-  return Date.parse(window?.resetsAt ?? '') <= now
+  return parseQuotaResetTime(window?.resetsAt ?? '') <= now
 }
 
 export function quotaSnapshotPassesModelScope(
@@ -1297,6 +1298,7 @@ export function quotaSnapshotPassesModelScope(
 export function quotaSnapshotPassesPolicy(
   quota: OAuthQuotaSnapshot | undefined,
   storage: AccountSettingsReaderInput | null,
+  includeWindow?: (window: AccountQuotaWindow | undefined) => boolean,
 ) {
   if (!quotaEnabled(storage)) return true
   const thresholds = getQuotaMinimumRemainingThresholds(storage)
@@ -1304,6 +1306,7 @@ export function quotaSnapshotPassesPolicy(
   for (const key of ['five_hour', 'seven_day'] as const) {
     if (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota)) continue
     const window = quota?.[key]
+    if (includeWindow && !includeWindow(window)) continue
     if (!window || !Number.isFinite(window.remainingPercent)) {
       sawUnknownWindow = true
       continue
@@ -1406,6 +1409,7 @@ export function killswitchPassesPolicy(
   accountId?: string,
   modelId?: string,
   now = Date.now(),
+  includeWindow?: (window: AccountQuotaWindow | undefined) => boolean,
 ) {
   if (!isKillswitchEnabled(storage)) return true
   const thresholds = getKillswitchThresholdsForAccount(storage, accountId)
@@ -1413,6 +1417,7 @@ export function killswitchPassesPolicy(
   for (const key of ['five_hour', 'seven_day'] as const) {
     if (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota)) continue
     const window = quota?.[key]
+    if (includeWindow && !includeWindow(window)) continue
     // Each configured floor needs its own reading. A present window below
     // its floor blocks even when the other window has no enabled floor.
     if (!window || !Number.isFinite(window.remainingPercent)) {
@@ -1430,9 +1435,10 @@ export function killswitchPassesPolicy(
   if (modelId) {
     // An explicit empty scope list proves there is no model carve-out;
     // absent scope metadata cannot prove a configured model floor is met.
-    if (thresholds.scoped > 0 && quota?.scoped === undefined) return false
+    if (!includeWindow && thresholds.scoped > 0 && quota?.scoped === undefined)
+      return false
     const scopedWindow = getScopedQuotaWindowForModel(quota, modelId)
-    if (scopedWindow) {
+    if (scopedWindow && (!includeWindow || includeWindow(scopedWindow))) {
       if (quotaWindowHasReset(scopedWindow, now)) {
         if (thresholds.scoped > 0) return false
         sawUnknownWindow = true
@@ -1534,7 +1540,7 @@ export function quotaRefusalTiming(input: {
     let usableAt: number | undefined
     let limitName = ''
     for (const { window, name } of blockers) {
-      const resetAt = Date.parse(window?.resetsAt ?? '')
+      const resetAt = parseQuotaResetTime(window?.resetsAt ?? '')
       if (!Number.isFinite(resetAt) || resetAt <= now) {
         unknown = true
         break
@@ -1675,7 +1681,9 @@ export function getQuotaNextRefreshAt(
     const window = quota?.[key]
     if (!window) return capAtOldestWindow(now + intervalMs)
     if (window.remainingPercent >= thresholds[key]) continue
-    const resetTime = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN
+    const resetTime = window.resetsAt
+      ? parseQuotaResetTime(window.resetsAt)
+      : Number.NaN
     if (!Number.isFinite(resetTime) || resetTime <= now) {
       return capAtOldestWindow(now + intervalMs)
     }

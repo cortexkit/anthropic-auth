@@ -183,10 +183,12 @@ async function fixture(
             core.settingsDefinition,
             options,
           )
-          const get: typeof handle.get = (name, context) => {
-            settingsIO++
-            return handle.get(name, context)
-          }
+          const get = new Proxy(handle.get, {
+            apply(target, receiver, args) {
+              settingsIO++
+              return Reflect.apply(target, receiver, args)
+            },
+          })
           return {
             ...handle,
             get,
@@ -324,24 +326,17 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
   type Connection = Awaited<
     ReturnType<Plugin.Context['integration']['connection']['active']>
   >
+  type CredentialEvent = {
+    type: 'credential.updated' | 'credential.switched'
+    data: { integrationID?: string }
+  }
   const initial = Promise.withResolvers<Connection>()
   let active = initial.promise
   const registrations = new Map<string, 'oauth'>()
   let transform: Parameters<Plugin.Context['model']['transform']>[0] | undefined
-  let publish: ((event: unknown) => void) | undefined
+  const pricingSubscriptions: (readonly string[] | undefined)[] = []
+  let publish: ((event: CredentialEvent) => Promise<void>) | undefined
   let reloads = 0
-  let onReload: (() => void) | undefined
-  const expectReload = () => {
-    const before = reloads
-    const reloaded = Promise.withResolvers<void>()
-    onReload = reloaded.resolve
-    return async () => {
-      await Promise.race([reloaded.promise, Bun.sleep(2_000)])
-      // Let a second reload from the same action land before the count check.
-      await Bun.sleep(20)
-      expect(reloads).toBe(before + 1)
-    }
-  }
   const registration = { dispose: async () => {} }
   const host = {
     model: {
@@ -351,7 +346,6 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
       },
       reload: async () => {
         reloads++
-        onReload?.()
       },
     },
     integration: {
@@ -376,21 +370,40 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
         types,
       }: {
         signal: AbortSignal
-        types?: string[]
-      }) =>
-        types?.includes('credential.switched')
-          ? new ReadableStream({
-              start(controller) {
-                publish = (event) => controller.enqueue(event)
-                signal.addEventListener('abort', () => controller.close(), {
-                  once: true,
-                })
-              },
+        types?: readonly string[]
+      }) => {
+        if (types?.length && types.every((type) => type.startsWith('session.')))
+          return (async function* () {})()
+        pricingSubscriptions.push(types?.slice())
+        const stream = new ReadableStream<{
+          event: CredentialEvent
+          acknowledge: () => void
+        }>({
+          start(controller) {
+            publish = async (event) => {
+              if (!types?.includes(event.type)) return
+              const handled = Promise.withResolvers<void>()
+              controller.enqueue({ event, acknowledge: handled.resolve })
+              await handled.promise
+            }
+            signal.addEventListener('abort', () => controller.close(), {
+              once: true,
             })
-          : (async function* () {})(),
+          },
+        })
+        return (async function* () {
+          for await (const { event, acknowledge } of stream) {
+            try {
+              yield event
+            } finally {
+              // The watcher has dispatched the event when it asks for the next.
+              acknowledge()
+            }
+          }
+        })()
+      },
     },
   } as unknown as Partial<Plugin.Context>
-  await f.start(undefined, host)
 
   const listPrice = [
     { input: 1, output: 4, cache: { read: 0.2, write: 1.25 } },
@@ -437,42 +450,49 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
   const price = () => prices().known
   const connection = (id: string, method: 'oauth' | 'key' | undefined) =>
     ({ type: 'credential', id, label: id, method }) as Connection
-  const select = async (next: Connection, event?: unknown) => {
+  const select = async (next: Connection, event?: CredentialEvent) => {
+    // A settled lookup lets the pricing refresh resume before the next event.
     active = Promise.resolve(next)
-    const checkReload = expectReload()
-    publish!(
+    const before = reloads
+    await publish!(
       event ?? {
         type: 'credential.switched',
         data: { integrationID: 'anthropic' },
       },
     )
-    await checkReload()
+    expect(reloads).toBe(before + 1)
   }
-  expect(price()).toEqual(listPrice)
-  expect(registrations.get(CLAUDE_POOL_LOGIN_METHOD_ID)).toBe('oauth')
-  expect(registrations.get(CLAUDE_VAULT_ACTIVATION_METHOD_ID)).toBe('oauth')
-  const checkInitialReload = expectReload()
-  initial.resolve(
-    connection('pool', registrations.get(CLAUDE_POOL_LOGIN_METHOD_ID)),
-  )
-  await checkInitialReload()
+  try {
+    await f.start(undefined, host)
+    expect(pricingSubscriptions).toEqual([
+      ['credential.updated', 'credential.switched'],
+    ])
+    expect(price()).toEqual(listPrice)
+    expect(reloads).toBe(0)
+    expect(registrations.get(CLAUDE_POOL_LOGIN_METHOD_ID)).toBe('oauth')
+    expect(registrations.get(CLAUDE_VAULT_ACTIVATION_METHOD_ID)).toBe('oauth')
+  } finally {
+    initial.resolve(
+      connection('pool', registrations.get(CLAUDE_POOL_LOGIN_METHOD_ID)),
+    )
+    // The watcher was already waiting on this lookup before the test joined it.
+    await initial.promise
+  }
+  expect(reloads).toBe(1)
   expect(prices()).toEqual({
     known: zeroPrice,
     unknown: zeroPrice,
     other: listPrice,
   })
 
-  const failedRead = Promise.withResolvers<Connection>()
-  active = failedRead.promise
-  const failure = new Error('temporary connection lookup failure')
-  const ignoredRejection = active.catch(() => {})
-  publish!({
+  const beforeFailedRead = reloads
+  active = Promise.reject(new Error('temporary connection lookup failure'))
+  void active.catch(() => {})
+  await publish!({
     type: 'credential.updated',
     data: { integrationID: 'anthropic' },
   })
-  failedRead.reject(failure)
-  await ignoredRejection
-  await Bun.sleep(0)
+  expect(reloads).toBe(beforeFailedRead)
   expect(price()).toEqual(zeroPrice)
 
   await select(connection('api-key', 'key'))
@@ -491,11 +511,86 @@ test('OpenCode 2 shows zero prices only for active OAuth unless opted out', asyn
   expect(price()).toEqual(listPrice)
 
   await select(connection('pool', 'oauth'))
-  const checkSettingsReload = expectReload()
+  const beforeSettingsChange = reloads
   await put(f.target, { cost_zeroing_enabled: false })
   await f.changed()
-  await checkSettingsReload()
+  expect(reloads).toBe(beforeSettingsChange + 1)
   expect(price()).toEqual(listPrice)
+})
+
+test('OpenCode 2 pricing watcher ignores events of other types', async () => {
+  const f = await fixture()
+  await put(f.target, {})
+  type Connection = Awaited<
+    ReturnType<Plugin.Context['integration']['connection']['active']>
+  >
+  let reads = 0
+  const activeConnection = {
+    type: 'credential',
+    id: 'pool',
+    label: 'pool',
+    method: 'oauth',
+  } as Connection
+  const publishers: ((event: unknown) => Promise<void>)[] = []
+  const publish = (event: unknown) =>
+    Promise.all(publishers.map((send) => send(event)))
+  const registration = { dispose: async () => {} }
+  const host = {
+    model: {
+      transform: async () => registration,
+      reload: async () => {},
+    },
+    integration: {
+      transform: async () => registration,
+      connection: {
+        active: () => {
+          reads++
+          return Promise.resolve(activeConnection)
+        },
+      },
+    },
+    event: {
+      // Older hosts ignore the requested types and deliver every event.
+      subscribe: async function* ({ signal }: { signal: AbortSignal }) {
+        const stream = new ReadableStream<{
+          event: unknown
+          acknowledge: () => void
+        }>({
+          start(controller) {
+            publishers.push((event) => {
+              const handled = Promise.withResolvers<void>()
+              controller.enqueue({ event, acknowledge: handled.resolve })
+              return handled.promise
+            })
+            signal.addEventListener('abort', () => controller.close(), {
+              once: true,
+            })
+          },
+        })
+        for await (const { event, acknowledge } of stream) {
+          try {
+            yield event
+          } finally {
+            acknowledge()
+          }
+        }
+      },
+    },
+  } as unknown as Partial<Plugin.Context>
+  await f.start(undefined, host)
+
+  expect(reads).toBe(1)
+  await publish({ type: 'session.updated', data: {} })
+  expect(reads).toBe(1)
+  await publish({ type: 'message.updated', data: {} })
+  expect(reads).toBe(1)
+  await publish({
+    type: 'credential.updated',
+    data: { integrationID: 'openai' },
+  })
+  expect(reads).toBe(1)
+  await publish({ type: 'credential.updated', data: {} })
+  expect(reads).toBe(2)
 })
 
 test('OpenCode 2 starts opted-in Prime before any model request', async () => {
@@ -632,7 +727,7 @@ async function startImportRace(firstAcquirer: 'winner' | 'loser') {
     f.starts.map((started) => [
       started.mode,
       !!started.service,
-      started.diagnostic?.importRaceLost === true,
+      started.diagnostic?.importRefused === true,
     ]),
   ).toEqual(
     firstAcquirer === 'winner'
@@ -783,6 +878,120 @@ test('OC2 import race shares the loser-first runtime and refuses file-held edits
   expect(await fs.readFile(f.target, 'utf8')).toBe(beforeFile)
 })
 
+async function dispatchDebugLogging(plugin: {
+  runtime: core.NativeAccountRuntime
+  source: sourceFactory.NativeSource
+}) {
+  const menu = createNativeMenuCapabilities({
+    runtime: plugin.runtime,
+    source: plugin.source,
+    start: async () => {},
+  })
+  try {
+    return await menu.dispatch(
+      { action: 'logging-level', values: { level: 'debug' } },
+      {},
+    )
+  } finally {
+    await menu.close()
+  }
+}
+
+test('OC2 does not lose a logging edit acknowledged before the import record', async () => {
+  const f = await fixture()
+  await f.store.updateSettings(() => ({
+    logging: { level: 'info' },
+    killswitch: { enabled: true },
+  }))
+  await put(f.target, { log_level: 'warn' })
+  const firstPlanned = Promise.withResolvers<void>()
+  const secondPlanned = Promise.withResolvers<void>()
+  const published = Promise.withResolvers<void>()
+  const allowRecord = Promise.withResolvers<void>()
+  let attempts = 0
+  const interceptor = await interceptImport(f, async (write) => {
+    if (++attempts === 1) {
+      firstPlanned.resolve()
+      await secondPlanned.promise
+      const result = await write()
+      published.resolve()
+      await allowRecord.promise
+      return result
+    }
+    secondPlanned.resolve()
+    await published.promise
+    return write()
+  })
+  const record = interceptor.paths.records.beside.imports.opencode
+  const winner = f.start()
+  const winnerFinishedEarly = winner.then(() => {
+    throw new Error('Winner finished before the import record gate opened')
+  })
+  let loser: ReturnType<typeof f.start> | undefined
+  const edit = await (async () => {
+    try {
+      await Promise.race([firstPlanned.promise, winnerFinishedEarly])
+      loser = f.start()
+      const plugin = await Promise.race([loser, winnerFinishedEarly])
+      expect(attempts).toBe(2)
+      expect(parse(await fs.readFile(f.target, 'utf8'))).toMatchObject({
+        killswitch_enabled: { opencode: true },
+      })
+      expect(await fs.exists(record)).toBe(false)
+      return await dispatchDebugLogging(plugin)
+    } finally {
+      secondPlanned.resolve()
+      published.resolve()
+      allowRecord.resolve()
+      await Promise.allSettled([winner, loser])
+    }
+  })()
+  expect(await fs.exists(record)).toBe(true)
+  await (await winner).dispose()
+  await (await loser)?.dispose()
+  await interceptor.dispose()
+
+  const fresh = await f.start()
+  expect(f.starts.at(-1)?.mode).toBe('user-file')
+  expect((await fresh.runtime.read()).policyStorage.logging?.level).toBe(
+    edit.ok ? 'debug' : 'warn',
+  )
+})
+
+test('OC2 does not lose a logging edit acknowledged after a non-stale import failure', async () => {
+  const f = await fixture()
+  await f.store.updateSettings(() => ({
+    logging: { level: 'info' },
+    killswitch: { enabled: true },
+  }))
+  await put(f.target, { log_level: 'warn' })
+  let attempts = 0
+  const interceptor = await interceptImport(f, async (write) => {
+    if (++attempts === 1) throw new Error('Settings writer unavailable')
+    return write()
+  })
+  const record = interceptor.paths.records.beside.imports.opencode
+  const loser = await f.start()
+  expect(attempts).toBe(1)
+  expect(await fs.exists(record)).toBe(false)
+  const winner = await f.start()
+  expect(attempts).toBe(2)
+  expect(await fs.exists(record)).toBe(true)
+  expect(loser.runtime.drainRoutingPublications).toBe(
+    winner.runtime.drainRoutingPublications,
+  )
+  const edit = await dispatchDebugLogging(loser)
+  await winner.dispose()
+  await loser.dispose()
+  await interceptor.dispose()
+
+  const fresh = await f.start()
+  expect(f.starts.at(-1)?.mode).toBe('user-file')
+  expect((await fresh.runtime.read()).policyStorage.logging?.level).toBe(
+    edit.ok ? 'debug' : 'warn',
+  )
+})
+
 test('OC2 loser-first runtime does not adopt the pre-import snapshot during deletion grace', async () => {
   const f = await fixture()
   await f.store.updateSettings(() => ({ killswitch: { enabled: true } }))
@@ -830,7 +1039,7 @@ test('OC2 loser-first runtime does not adopt the pre-import snapshot during dele
     core.isKillswitchEnabled((await loser.runtime.read()).policyStorage),
   ).toBe(true)
   expect(f.starts[0]?.service).toBeUndefined()
-  expect(f.starts[0]?.diagnostic?.importRaceLost).toBe(true)
+  expect(f.starts[0]?.diagnostic?.importRefused).toBe(true)
 })
 
 test('OC2 import loser saves store-only edits after the import record appears', async () => {
@@ -838,6 +1047,7 @@ test('OC2 import loser saves store-only edits after the import record appears', 
   await f.store.updateSettings(() => ({
     quota: { minimumRemaining: { five_hour: 10 } },
     nativeAccountOrder: ['old'],
+    killswitch: { enabled: false },
   }))
   await put(f.target, { log_level: 'warn' })
   const replacement = { quota_minimum_remaining_five_hour: 42 }
@@ -854,7 +1064,7 @@ test('OC2 import loser saves store-only edits after the import record appears', 
   const enable = await loser.runtime.updateSettings((settings) => {
     settings.killswitch = { enabled: true }
   })
-  expect(enable.outcome).toBe('updated')
+  expect(enable).toMatchObject({ outcome: 'refused', reason: restartText })
   await writeSettingsImportRecord(interceptor.paths, 'opencode')
   const order = await loser.runtime.updateSettings((settings) => {
     settings.nativeAccountOrder = ['new']
@@ -862,11 +1072,11 @@ test('OC2 import loser saves store-only edits after the import record appears', 
   expect(order.outcome).toBe('updated')
   const mixed = await loser.runtime.updateSettings((settings) => {
     settings.nativeAccountOrder = ['discarded']
-    settings.killswitch = { enabled: false }
+    settings.killswitch = { enabled: true }
   })
   expect(mixed).toMatchObject({ outcome: 'refused', reason: restartText })
   expect(await f.store.readSettings()).toMatchObject({
-    settings: { nativeAccountOrder: ['new'], killswitch: { enabled: true } },
+    settings: { nativeAccountOrder: ['new'], killswitch: { enabled: false } },
   })
   expect(parse(await fs.readFile(f.target, 'utf8'))).toEqual(replacement)
 })

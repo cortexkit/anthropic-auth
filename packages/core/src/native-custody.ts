@@ -168,7 +168,8 @@ export type NativeCustodyReporterSource =
   | 'relay_message_parse'
 
 export interface NativeCustodyLogger {
-  warn: (message: string, data?: unknown) => void
+  warn: (message: string, data?: { class: 'vault-unreachable' }) => void
+  info?: (message: string, data: { downMs: number }) => void
   debug: (message: string, data?: unknown) => void
 }
 
@@ -247,6 +248,7 @@ export type NativeCustodyErrorCode =
   | 'not-enrolled'
   | 'invalid-token'
   | 'unavailable'
+  | 'vault-unreachable'
   | 'identity-changed'
   | 'identity-unasserted'
   | 'insufficient-validity'
@@ -270,6 +272,7 @@ function nativeCode(value: unknown): NativeCustodyErrorCode {
     case 'not-enrolled':
     case 'invalid-token':
     case 'unavailable':
+    case 'vault-unreachable':
     case 'identity-changed':
     case 'identity-unasserted':
     case 'insufficient-validity':
@@ -297,7 +300,11 @@ export class NativeCustodyError extends Error {
 
   constructor(code: NativeCustodyErrorCode) {
     const safeCode = nativeCode(code)
-    super(`Native custody refused: ${safeCode}`)
+    super(
+      safeCode === 'vault-unreachable'
+        ? 'The vault could not be reached. Claude requests fail until it answers again.'
+        : `Native custody refused: ${safeCode}`,
+    )
     this.name = 'NativeCustodyError'
     this.code = safeCode
   }
@@ -360,9 +367,13 @@ export function createNativeCustody(
   const hosted = isVaultHosted()
   const connect = options.connect
   const logger = options.logger
+  const now = options.now ?? Date.now
   let closed = false
   let authorityChanged = false
   let revoked = false
+  // The shared custody primitive owns vault transitions once it detects an
+  // outage. Keep only the warning's start time and whether it predates custody.
+  let outageLog: { since: number; owner: 'accessor' | 'custody' } | undefined
   let client: NativeCustodyClient | undefined
   let connecting: Promise<NativeCustodyClient> | undefined
   const onClose = new Set<() => void>()
@@ -423,7 +434,7 @@ export function createNativeCustody(
       // Local shutdown and adapter validation are not evidence of a vault outage.
       if (error instanceof NativeCustodyError)
         throw new ClaustrumConsumerError(
-          error.code,
+          error.code === 'vault-unreachable' ? 'unavailable' : error.code,
           'Native custody operation refused',
         )
       if (classifyVaultFailure(error) === 'unreachable')
@@ -642,10 +653,19 @@ export function createNativeCustody(
       // its own fresh marker read cannot bypass the process authority latch.
       setTimeoutImpl: hosted ? guardedTimer : setTimer,
       clearTimeoutImpl: clearTimer,
+      onTransportLost: () => vaultLost('custody'),
+      onReachable: () => vaultRecovered('custody'),
+      // A hosted custody is created only after the accessor connects, so its
+      // first vault answer, even a refusal, ends a warning logged before then.
+      onFirstAnswer: () => vaultRecovered('accessor'),
       // Supply logger callbacks so common-auth cannot select its default logger.
       // Only the fixed messages below reach the caller; record details never do.
       logger: {
-        warn: () => logger?.warn('Native custody inventory record skipped'),
+        warn: (message) => {
+          if (message === 'skipped malformed vault record')
+            logger?.warn('Native custody inventory record skipped')
+        },
+        info: () => {},
         debug: () => logger?.debug('Native custody failure reported'),
       },
     })
@@ -664,6 +684,26 @@ export function createNativeCustody(
   }
   if (!hosted) primitive = makePrimitive()
 
+  function vaultLost(owner: 'accessor' | 'custody') {
+    if (outageLog) {
+      if (owner === 'custody') outageLog.owner = owner
+      return
+    }
+    outageLog = { since: now(), owner }
+    setImmediate(() =>
+      logger?.warn('vault unreachable; Claude requests fail until it answers', {
+        class: 'vault-unreachable',
+      }),
+    )
+  }
+
+  function vaultRecovered(owner: 'accessor' | 'custody') {
+    if (outageLog?.owner !== owner) return
+    const downMs = Math.max(0, now() - outageLog.since)
+    outageLog = undefined
+    setImmediate(() => logger?.info?.('vault reachable again', { downMs }))
+  }
+
   async function run<T>(
     operation: () => Promise<T>,
     signal?: AbortSignal,
@@ -680,6 +720,9 @@ export function createNativeCustody(
     try {
       const result = await Promise.race([operation(), interrupted])
       check(signal)
+      // An actual answer can close a pre-client warning. Shared custody
+      // ends its own outages only through the reachability callback.
+      if (primitive) vaultRecovered('accessor')
       return result
     } catch (error) {
       if (
@@ -689,6 +732,20 @@ export function createNativeCustody(
       )
         revoked = true
       check(signal)
+      if (
+        error instanceof ClaustrumUnreachableError ||
+        (hosted &&
+          !primitive &&
+          error instanceof ClaustrumCredentialError &&
+          classifyVaultFailure(error) === 'unreachable')
+      ) {
+        // Only log failures before the shared custody exists here. An
+        // authorization can still refuse after a concurrent probe recovered.
+        if (!primitive) vaultLost('accessor')
+        throw new NativeCustodyError('vault-unreachable')
+      }
+      if (primitive && error instanceof ClaustrumCredentialError)
+        vaultRecovered('accessor')
       // Copy no vault error details into public errors. Map only common-auth's
       // closed error kind; discard code, message, cause and data.
       throw new NativeCustodyError(
@@ -727,6 +784,7 @@ export function createNativeCustody(
         check(signal)
         const owner = currentPrimitive()
         const inventory = await owner.discover(signal)
+        check(signal)
         return inventory
       }, signal),
     authorize: (identity, signal) =>
@@ -767,6 +825,10 @@ export function createNativeCustody(
         await ready()
         check()
         requireReceipt(receipt)
+        // For a receipt reused during an outage, common-auth handles a 401
+        // locally: it evicts only the exact served version, synchronously.
+        // Common-auth never lets an older read replace a newer kept entry,
+        // so a newer entry always survives.
         await currentPrimitive().reportFailure(receipt, status, reporterSource)
       }),
     prepareRetry: async (served, signal) => {
@@ -778,7 +840,7 @@ export function createNativeCustody(
         retryUsed.add(served)
       }
       if (served.fromKeptReceipt) {
-        primitive?.forget(served.credentialId)
+        await custody.reportFailure(served, 401, 'direct')
         return { retry: false, reason: 'reauthorize-failed' }
       }
       if (served.assertedAccountIdentity === undefined) {

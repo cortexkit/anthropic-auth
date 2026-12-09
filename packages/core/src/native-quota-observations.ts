@@ -5,7 +5,10 @@ import {
   quotaSnapshotCheckedAt,
 } from './accounts.ts'
 import { logger } from './logger.ts'
-import { createNativeUsagePublisher } from './native-usage-publication.ts'
+import {
+  createNativeUsagePublisher,
+  usageLockTimeoutReported,
+} from './native-usage-publication.ts'
 import type { NativeLocalPoolBinding } from './pool-binding.ts'
 import {
   joinQuota,
@@ -235,6 +238,7 @@ export class NativeQuotaObservations extends Map<
         if (skip) return
         let kept = false
         let cancelled = false
+        let reported = false
         try {
           // Readings published after this one may already carry all of it.
           const later = poll
@@ -256,12 +260,14 @@ export class NativeQuotaObservations extends Map<
             cancelled = true
             throw error
           }
+          reported = usageLockTimeoutReported(error)
           // A quota bookkeeping failure must not reject a successful poll.
         } finally {
           if (!kept) {
             if (this.get(accountId) === observation) this.delete(accountId)
             this.forgetPoll(accountId, observation)
-            if (!cancelled) logger.warn('quota', 'Quota publication discarded')
+            if (!cancelled && !reported)
+              logger.warn('quota', 'Quota publication discarded')
           }
         }
       }),
@@ -271,24 +277,33 @@ export class NativeQuotaObservations extends Map<
   /**
    * Registers a response-header reading before its detached save starts, so
    * routing in this process sees it while the save waits on file locks. A
-   * reading already covered by the same credential lineage is not registered,
-   * but it can confirm exhaustion if both readings have the same timestamp.
+   * reading already covered by a held reading from the same credential record
+   * and version is not registered, but it can confirm exhaustion for an
+   * equivalent header reading from the same millisecond without taking over
+   * its save.
    */
   hold(accountId: string, observation: NativeQuotaObservation): boolean {
     const current = this.get(accountId)
+    const now = this.clock()
     if (
       current &&
       current.lineage === observation.lineage &&
-      quotaDominates(current.entry.quota, observation.entry.quota, this.clock())
+      quotaDominates(current.entry.quota, observation.entry.quota, now)
     ) {
-      // The normalized windows can match even when only one raw header proves
-      // exhaustion. Keep the held reading and its save ownership intact.
+      // Display rounding can make two header readings identical even when
+      // only one raw reply confirms exhaustion. Upgrade the proof only when
+      // the held reading covers the same windows and has the same routing scope.
       if (
         !current.generalExhausted &&
         observation.generalExhausted &&
+        !isPoll(current) &&
+        !isPoll(observation) &&
         current.accountUuid === observation.accountUuid &&
+        (current.routeBeforeSave === true) ===
+          (observation.routeBeforeSave === true) &&
         quotaSnapshotCheckedAt(current.entry.quota) ===
-          quotaSnapshotCheckedAt(observation.entry.quota)
+          quotaSnapshotCheckedAt(observation.entry.quota) &&
+        quotaDominates(observation.entry.quota, current.entry.quota, now)
       )
         current.generalExhausted = true
       return false
@@ -319,5 +334,9 @@ export class NativeQuotaObservations extends Map<
 
   hasPendingPublications(): boolean {
     return this.publications.hasPending()
+  }
+
+  countDroppedPublications(count: number): void {
+    this.publications.countDropped(count)
   }
 }

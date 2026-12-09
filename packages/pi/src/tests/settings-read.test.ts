@@ -108,10 +108,12 @@ function settingsOptions(): PiSettingsOptions {
             settingsDefinition,
             options,
           )
-          const get: typeof handle.get = (name, context) => {
-            settingsReads++
-            return handle.get(name, context)
-          }
+          const get = new Proxy(handle.get, {
+            apply(target, receiver, args) {
+              settingsReads++
+              return Reflect.apply(target, receiver, args)
+            },
+          })
           return {
             ...handle,
             get,
@@ -474,6 +476,15 @@ test('Pi serves legacy settings after a failed import write without retrying unt
       throw new Error('Expected the Pi account reader')
     await commands.readAccounts()
     await commands.readStatus('routing', {})
+    expect(
+      await commands.dispatch(
+        { action: 'logging-level', values: { level: 'debug' } },
+        {},
+      ),
+    ).toEqual({
+      ok: false,
+      text: 'Settings were not changed: restart the plugin to use the settings file, then try again.',
+    })
     expect(await fs.readFile(file, 'utf8')).toBe(before)
     await write({
       killswitch_enabled: { default: false, pi: true },

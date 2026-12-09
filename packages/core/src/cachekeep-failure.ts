@@ -37,6 +37,7 @@ const CUSTODY_CODES = [
   'not-enrolled',
   'invalid-token',
   'unavailable',
+  'vault-unreachable',
   'identity-changed',
   'identity-unasserted',
   'insufficient-validity',

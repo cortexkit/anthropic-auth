@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { NativeCustodyError } from '@cortexkit/anthropic-auth-core'
 import { reportThrownFailure } from '../cli-failure.ts'
 
 const prefix = 'CLI failure metadata: '
@@ -143,6 +144,16 @@ test('stderr metadata respects exact known credential redaction even for an othe
     `${prefix}{"error":{"name":"Error"},"saveError":{"name":"Error","code":"EPERM"}}\n`,
   ])
   expect(output.stderr.join('')).not.toContain('EACCES')
+})
+
+test('stderr metadata keeps the vault outage code but not private vault detail', async () => {
+  const error = Object.assign(new NativeCustodyError('vault-unreachable'), {
+    message: 'private vault detail',
+  })
+  const output = await refusedReport(error, new Error('diagnostic save failed'))
+  expect(output.stderr).toEqual([
+    `${prefix}{"error":{"name":"NativeCustodyError","code":"vault-unreachable"},"saveError":{"name":"Error"}}\n`,
+  ])
 })
 
 test('stderr metadata never invokes accessors or proxy traps on either error', async () => {

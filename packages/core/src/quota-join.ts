@@ -35,6 +35,7 @@ import type {
   QuotaFieldSources,
 } from './accounts.ts'
 import { quotaFieldSource, quotaSnapshotOmitsFiveHour } from './accounts.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 
 /** A clock further ahead of the local clock than this is read as now plus this margin. */
 export const QUOTA_FUTURE_CLOCK_MARGIN_MS = 60_000
@@ -134,7 +135,7 @@ function compareNumbers(a: number, b: number) {
 }
 
 function resetTime(window: AccountQuotaWindow) {
-  const parsed = Date.parse(window.resetsAt ?? '')
+  const parsed = parseQuotaResetTime(window.resetsAt ?? '')
   return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY
 }
 

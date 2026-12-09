@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn } from 'bun:test'
+import * as timers from 'node:timers/promises'
 import { gunzipSync } from 'node:zlib'
 import {
+  custodyTombstoneOAuth,
+  SELECTION_WAIT_ENDED_MESSAGE,
   sessionCacheActivity,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
@@ -17,9 +20,12 @@ import {
   bindPoolAccounts,
   createFallbackStorage,
   getPlugin,
+  mainOnlyVault,
   syntheticFallbackAccountUuid,
   syntheticMainAccountUuid,
+  syntheticMainIdentity,
   useTempAccountFile,
+  useVaultAccountFile,
   withNativeAdmission,
 } from './support/opencode1-pool-fixture'
 import {
@@ -30,8 +36,11 @@ import {
 } from './support/opencode1-test-context'
 import { extractUrl, MESSAGES_URL } from './test-fetch'
 
+// Hooks have their own deadlines. Allow time for fixture I/O and for teardown
+// to join a timed-out body before the next case replaces its mocks.
+const FIXTURE_HOOK_TIMEOUT_MS = 30_000
 const ctx = createOpencode1TestContext()
-installOpencode1TestHooks(ctx)
+installOpencode1TestHooks(ctx, { teardownTimeoutMs: FIXTURE_HOOK_TIMEOUT_MS })
 const relayTest = createOpencode1Test(ctx)
 const globals = globalThis as Record<symbol, unknown>
 const key = Symbol.for('cortexkit.routing')
@@ -131,7 +140,10 @@ describe('OC1 shared routing relay', () => {
     timing.mark('setup start')
   })
   // Each case installs its own pool before loading the plugin.
-  installLoaderSetup(ctx, { migrateEmptyPool: false })
+  installLoaderSetup(ctx, {
+    migrateEmptyPool: false,
+    teardownTimeoutMs: FIXTURE_HOOK_TIMEOUT_MS,
+  })
   beforeEach(() => timing?.mark('setup complete (no empty pool migration)'))
 
   async function fixture(
@@ -374,6 +386,9 @@ describe('OC1 shared routing relay', () => {
                   : {
                       five_hour: {
                         utilization: paidBackup ? 100 : 0,
+                        ...(paidBackup && {
+                          resets_at: new Date(now + 3600_000).toISOString(),
+                        }),
                       },
                       seven_day: { utilization: 0 },
                     },
@@ -409,6 +424,10 @@ describe('OC1 shared routing relay', () => {
       },
     })
     trace.mark('plugin creation end; loader start')
+    const handles = getPluginTestHandles(plugin)
+    // Disposing the plugin stops future refreshes but does not join the
+    // startup refresh. Finish it before restoring this case's fetch and pool.
+    getBodyLifetime(ctx).trackDetached(handles.fallbackRefreshReady)
     const loader = (await plugin.auth!.loader!(
       async () => ({
         type: 'oauth',
@@ -452,13 +471,78 @@ describe('OC1 shared routing relay', () => {
       sends,
       send,
       bodies,
-      ...getPluginTestHandles(plugin),
+      ...handles,
     }
   }
 
   const mainBearer = 'Bearer sk-ant-oat01-main-access'
   const fallbackBearer = 'Bearer sk-ant-oat01-fallback-access'
   const healthyFallbackBearer = 'Bearer sk-ant-oat01-third-access'
+
+  test('OC1 stops a selection wait that wakes after the request deadline', async () => {
+    const f = await fixture()
+    let now = Date.now()
+    let asks = 0
+    const date = spyOn(Date, 'now').mockImplementation(() => now)
+    const realSleep = timers.setTimeout
+    const sleep = spyOn(timers, 'setTimeout').mockImplementation(
+      <T>(
+        ms?: number,
+        value?: T,
+        options?: Parameters<typeof realSleep>[2],
+      ) => {
+        if (ms !== 1_000 || asks !== 1) return realSleep<T>(ms, value, options)
+        now += 240_001
+        return realSleep<T>(0, value, options)
+      },
+    )
+    setRouting(() => ({
+      accountFor: async () => {
+        if (++asks === 1)
+          return {
+            refused: {
+              code: 'account_selection_refused',
+              routing_code: 'account_selection_unavailable',
+              retry_after_secs: 1,
+            },
+          }
+        // If a second ask escapes the deadline, restore the credential clock
+        // so the test fails on the extra ask, not on token expiry.
+        date.mockRestore()
+        return { account_id: syntheticMainAccountUuid, credential_id: 'local' }
+      },
+    }))
+    try {
+      const response = await f.send()
+      expect(asks).toBe(1)
+      expect(response.status).toBe(403)
+      expect(await response.json()).toMatchObject({
+        error: { message: SELECTION_WAIT_ENDED_MESSAGE },
+      })
+      expect(f.sends).toEqual([])
+    } finally {
+      sleep.mockRestore()
+      date.mockRestore()
+    }
+  })
+
+  test('OC1 keeps a usable sticky pin in local custody', async () => {
+    const f = await fixture()
+    const asks: Record<string, unknown>[] = []
+    setRouting(() => ({
+      accountFor: async (request: Record<string, unknown>) => {
+        asks.push(request)
+        return { account_id: syntheticMainAccountUuid, credential_id: 'local' }
+      },
+    }))
+
+    expect(await (await f.send()).text()).toBe('ok')
+    expect(await (await f.send()).text()).toBe('ok')
+    expect(asks).toHaveLength(2)
+    expect(asks[0]).toMatchObject({ waits_for_selection: true })
+    expect(asks[1]).not.toHaveProperty('waits_for_selection')
+    expect(f.sends).toEqual([mainBearer, mainBearer])
+  })
 
   for (const mode of ['main-first', 'fallback-first'] as const) {
     test.each(['poll', 'rounded headers', 'past reset', 'stale poll'] as const)(
@@ -1378,11 +1462,14 @@ describe('OC1 shared routing relay', () => {
   }
 
   for (const mode of ['main-first', 'fallback-first'] as const) {
-    test.each([true, false])(
-      `${mode} allows confirmed paid fallback only after a null retry probe (%s)`,
-      async (advised) => {
+    describe(mode, () => {
+      let f: Awaited<ReturnType<typeof fixture>>
+      // Offline migration uses durable filesystem writes. Keep it out of the
+      // request test's deadline, and give each case its own migrated pool.
+      beforeEach(() => {
+        timing!.mark(`${mode} paid fallback setup`)
         let sends = 0
-        const f = await fixture(
+        const setup = fixture(
           'paid backup',
           () =>
             ++sends === 1
@@ -1390,27 +1477,40 @@ describe('OC1 shared routing relay', () => {
               : new Response('paid'),
           undefined,
           mode,
-        )
-        let asks = 0
-        setRouting(() => ({
-          accountFor: async () =>
-            ++asks === 1 || advised
-              ? { account_id: syntheticMainAccountUuid, credential_id: 'local' }
-              : null,
-        }))
-        const response = await f.send()
-        expect(asks).toBe(2)
-        expect(response.status).toBe(advised ? 429 : 200)
-        expect(await response.text()).toBe(
-          advised ? 'usage limit reached' : 'paid',
-        )
-        expect(f.sends).toEqual(
-          advised
-            ? ['Bearer sk-ant-oat01-main-access']
-            : ['Bearer sk-ant-oat01-main-access', 'Bearer paid-key'],
-        )
-      },
-    )
+        ).then((installed) => {
+          f = installed
+        })
+        getBodyLifetime(ctx).trackDetached(setup)
+        return setup
+      }, FIXTURE_HOOK_TIMEOUT_MS)
+
+      test.each([true, false])(
+        `${mode} allows confirmed paid fallback only after a null retry probe (%s)`,
+        async (advised) => {
+          let asks = 0
+          setRouting(() => ({
+            accountFor: async () =>
+              ++asks === 1 || advised
+                ? {
+                    account_id: syntheticMainAccountUuid,
+                    credential_id: 'local',
+                  }
+                : null,
+          }))
+          const response = await f.send()
+          expect(asks).toBe(2)
+          expect(response.status).toBe(advised ? 429 : 200)
+          expect(await response.text()).toBe(
+            advised ? 'usage limit reached' : 'paid',
+          )
+          expect(f.sends).toEqual(
+            advised
+              ? ['Bearer sk-ant-oat01-main-access']
+              : ['Bearer sk-ant-oat01-main-access', 'Bearer paid-key'],
+          )
+        },
+      )
+    })
   }
 
   for (const [mode, quotaMode] of [
@@ -1637,6 +1737,213 @@ describe('OC1 shared routing relay', () => {
       error: { code: 'account_selection_final' },
     })
     expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
+  })
+
+  describe('sticky vault main retry', () => {
+    const main = {
+      account_id: syntheticMainIdentity,
+      credential_id: 'oauth:anthropic',
+    }
+    const rebound = { ...main, account_id: syntheticFallbackAccountUuid(0) }
+    const oldBearer = 'Bearer sk-ant-oat01-vault-main-old'
+    const newBearer = 'Bearer sk-ant-oat01-vault-main-new'
+
+    async function vaultFixture() {
+      let login = main
+      let rebindAfterFailure = false
+      const base = mainOnlyVault()
+      const vault: typeof base = {
+        ...base,
+        async listScoped() {
+          const listed = await base.listScoped()
+          return {
+            ...listed,
+            view: login.account_id,
+            rows: listed.rows.map((row) => ({
+              ...row,
+              accountId: login.account_id,
+              recordVersion: login === main ? 1 : 2,
+            })),
+          }
+        },
+        async getScoped({ credentialId }) {
+          return {
+            credentialId,
+            accountId: login.account_id,
+            material: (login === main ? oldBearer : newBearer).slice(7),
+            recordVersion: login === main ? 1 : 2,
+            expiresAtMs: Date.now() + 3600_000,
+          }
+        },
+        async reportAuthFailureScoped() {},
+      }
+      await useVaultAccountFile(
+        ctx,
+        createFallbackStorage({
+          routing: { mode: 'sticky-balanced' },
+          accounts: [],
+        }),
+        vault,
+      )
+      const sends: Array<string | null> = []
+      globalThis.fetch = mock(
+        withNativeAdmission(
+          ctx,
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const url = extractUrl(input)
+            if (url.includes('/api/oauth/usage'))
+              return Response.json({
+                five_hour: { utilization: 0 },
+                seven_day: { utilization: 0 },
+              })
+            if (url.includes('/v1/messages')) {
+              sends.push(new Headers(init?.headers).get('authorization'))
+              if (sends.length === 1) {
+                if (rebindAfterFailure) {
+                  login = rebound
+                  await getPluginTestHandles(plugin).scopedRuntime.refresh()
+                }
+                return new Response('main refused', { status: 403 })
+              }
+              return new Response('served')
+            }
+            throw new Error(`Unexpected request: ${url}`)
+          },
+        ),
+      ) as unknown as typeof fetch
+      const plugin = await getPlugin(ctx, undefined, undefined, {
+        claustrumScopedConnect: async () => vault,
+      })
+      const handles = getPluginTestHandles(plugin)
+      getBodyLifetime(ctx).trackDetached(handles.fallbackRefreshReady)
+      const loader = (await plugin.auth!.loader!(
+        async () => custodyTombstoneOAuth('anthropic'),
+        { models: {} } as any,
+      )) as any
+      await handles.fallbackRefreshReady
+      await handles.scopedRuntime.refresh()
+      const offers: unknown[] = []
+      setRouting(() => ({
+        accountFor: async (request: { candidates?: { accounts: unknown } }) => {
+          offers.push(request.candidates?.accounts)
+          return offers.length === 1 ? main : null
+        },
+      }))
+      return {
+        offers,
+        sends,
+        send: (rebind: boolean): Promise<Response> => {
+          rebindAfterFailure = rebind
+          return loader.fetch(MESSAGES_URL, {
+            method: 'POST',
+            headers: { 'x-session-affinity': 'ses_relay_oc1_vault_main_retry' },
+            body: JSON.stringify({
+              model: 'claude-sonnet-5',
+              messages: [{ role: 'user', content: 'hello' }],
+              max_tokens: 10,
+            }),
+          })
+        },
+      }
+    }
+
+    let f: Awaited<ReturnType<typeof vaultFixture>>
+    beforeEach(async () => {
+      f = await vaultFixture()
+    }, FIXTURE_HOOK_TIMEOUT_MS)
+
+    test('retries the rebound vault main login when routing gives no answer', async () => {
+      const response = await f.send(true)
+      expect(f.offers).toEqual([[main], [rebound]])
+      expect(response.status).toBe(200)
+      expect(await response.text()).toBe('served')
+      expect(f.sends).toEqual([oldBearer, newBearer])
+    })
+
+    test('does not retry the same failed vault main login', async () => {
+      const response = await f.send(false)
+      expect(f.offers).toEqual([[main], [main]])
+      expect(response.status).toBe(403)
+      expect(await response.text()).toBe('main refused')
+      expect(f.sends).toEqual([oldBearer])
+    })
+
+    for (const [name, scenario, status, body] of [
+      [
+        'honors advice for the rebound vault main login',
+        'routed',
+        200,
+        'served',
+      ],
+      [
+        'does not retry the rebound vault main login below the quota floor',
+        'low',
+        403,
+        'main refused',
+      ],
+      [
+        'does not send again when the rebound vault main login refuses',
+        'refused',
+        403,
+        'rebound refused',
+      ],
+    ] as const) {
+      test(name, async () => {
+        if (scenario === 'routed')
+          setRouting(() => ({
+            accountFor: async (request: {
+              candidates?: { accounts: unknown }
+            }) => {
+              f.offers.push(request.candidates?.accounts)
+              return f.offers.length === 1 ? main : rebound
+            },
+          }))
+
+        let reboundPolls = 0
+        const transport = globalThis.fetch
+        globalThis.fetch = Object.assign(
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const url = extractUrl(input)
+            const reboundRequest =
+              new Headers(init?.headers).get('authorization') === newBearer
+            if (
+              scenario !== 'refused' &&
+              reboundRequest &&
+              url.includes('/api/oauth/usage')
+            ) {
+              reboundPolls++
+              return Response.json({
+                five_hour: { utilization: 95 },
+                seven_day: { utilization: 0 },
+              })
+            }
+            const response = await transport(input, init)
+            if (
+              scenario === 'refused' &&
+              reboundRequest &&
+              url.includes('/v1/messages') &&
+              f.sends.length === 2
+            ) {
+              await response.body?.cancel()
+              return new Response('rebound refused', { status: 403 })
+            }
+            return response
+          },
+          { preconnect: transport.preconnect },
+        )
+
+        const response = await f.send(true)
+        const responseBody = await response.text()
+
+        expect(f.offers).toEqual([[main], [rebound]])
+        if (scenario !== 'refused') expect(reboundPolls).toBeGreaterThan(0)
+        expect(f.sends).toEqual(
+          scenario === 'low' ? [oldBearer] : [oldBearer, newBearer],
+        )
+        expect(response.status).toBe(status)
+        expect(responseBody).toBe(body)
+      })
+    }
   })
 
   for (const [mode, token] of [

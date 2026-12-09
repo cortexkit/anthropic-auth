@@ -4,17 +4,23 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   acquireNativeAccountRuntime,
+  createNativeAccountRuntime,
+  createNativePoolStore,
   type NativeAccountRuntime,
+  type NativeAccountView,
   type NativeCustodyClient,
   type OAuthQuotaSnapshot,
+  type ProviderAccountUuid,
   QUOTA_URL,
   resolveNativePoolPaths,
 } from '@cortexkit/anthropic-auth-core'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import {
   fromNativeQuotaMap,
   nativeQuotaCodec,
   toNativeQuotaMap,
 } from '../../../core/src/native-quota-codec.ts'
+import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
 import { insulaBackground } from '../../../core/src/tests/insula-watch-fixture.ts'
 import { initializeNativeTestAuthority } from '../../../core/src/tests/native-authority-fixture.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
@@ -99,6 +105,243 @@ test('OpenCode 2 sweeps old local poll fields while the serving account receives
   await (await tick.promise)()
   expect(calls).toEqual(['main'])
 })
+
+test('OpenCode 2 quota backoff leaves other sweep work eligible', async () => {
+  const now = Date.now()
+  const accounts: NativeAccountView[] = [
+    {
+      id: 'main',
+      source: 'local',
+      type: 'oauth',
+      enabled: true,
+      lastQuotaRefreshError: {
+        message: 'Synthetic usage refusal',
+        status: 429,
+        checkedAt: now,
+        nextRetryAt: now + 60_000,
+      },
+    },
+    { id: 'fallback', source: 'local', type: 'oauth', enabled: true },
+  ]
+  const tick = Promise.withResolvers<() => unknown>()
+  const quotaCalls: string[] = []
+  const profileCalls: string[] = []
+  const runtime = {
+    async read() {
+      return {
+        mode: 'local',
+        policyStorage: { quota: { enabled: true } },
+        accounts,
+      }
+    },
+    vault: {
+      watch(options: Parameters<NativeAccountRuntime['vault']['watch']>[0]) {
+        tick.resolve(() => options.onRefresh?.())
+        return { ready: Promise.resolve(), close() {} }
+      },
+    },
+    async fetchQuota(id: string) {
+      quotaCalls.push(id)
+    },
+    async fetchProfile(id: string) {
+      profileCalls.push(id)
+    },
+  } as unknown as NativeAccountRuntime
+  const lifecycle = startNativeAnthropicLifecycle(runtime)
+  deferCleanup(() => lifecycle.dispose())
+  await (await tick.promise)()
+  expect(quotaCalls).toEqual(['fallback'])
+  expect(profileCalls).toEqual(['main', 'fallback'])
+})
+
+for (const mode of ['claustrum', 'local'] as const) {
+  test(`OpenCode 2 quota sweeps honor 429 but not 403 backoff (${mode})`, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'oc2-quota-backoff-'))
+    let runtime: NativeAccountRuntime | undefined
+    let lifecycle: ReturnType<typeof startNativeAnthropicLifecycle> | undefined
+    deferCleanup(async () => {
+      try {
+        await lifecycle?.dispose()
+        await runtime?.close()
+      } finally {
+        await rm(root, { force: true, recursive: true })
+      }
+    })
+    const paths = await ownPoolPaths(root)
+    await initializeNativeTestAuthority(paths)
+    const enrollment = join(root, 'enrollment.json')
+    const initial = Date.now()
+    let now = initial
+    const expires = initial + 3_600_000
+    const clock = spyOn(Date, 'now').mockImplementation(() => now)
+    deferCleanup(() => clock.mockRestore())
+    const client: NativeCustodyClient = {
+      async listScoped() {
+        return {
+          view: 'quota-backoff',
+          grants: undefined,
+          grantTuples: undefined,
+          rows: [
+            {
+              id: 'oauth:anthropic',
+              accountId: identity,
+              credentialType: 'oauth',
+              categories: ['anthropic-native'],
+              serves: ['anthropic'],
+              providerIds: [],
+              refreshAdapter: 'anthropic',
+              operations: ['read'],
+              state: 'active',
+              recordVersion: 1,
+              createdAtMs: null,
+            },
+          ],
+        }
+      },
+      async getScoped({ credentialId }) {
+        return {
+          credentialId,
+          accountId: identity,
+          material: 'synthetic-vault-access',
+          recordVersion: 1,
+          expiresAtMs: expires,
+        }
+      },
+      async reportAuthFailureScoped() {},
+      close() {},
+    }
+    if (mode === 'claustrum') {
+      await writeFile(
+        enrollment,
+        JSON.stringify({ token: '01'.repeat(32), token_generation: 1 }),
+        { mode: 0o600 },
+      )
+    } else {
+      const store = createNativePoolStore({ paths, quota: nativeQuotaCodec })
+      try {
+        await store.initialize()
+        await store.add({
+          id: 'fixture-primary',
+          identity,
+          credential: {
+            type: 'oauth',
+            access: 'sk-ant-oat01-synthetic-local-access',
+            refresh: 'synthetic-refresh',
+            expires,
+          },
+        })
+        await store.updateSettings((settings) => {
+          settings.mainAccountId = 'fixture-primary'
+        })
+      } finally {
+        await store.close()
+      }
+    }
+    runtime = createNativeAccountRuntime({
+      paths,
+      host: 'opencode',
+      vault: {
+        env: { OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE: enrollment },
+        connect: async () => client,
+        now: () => now,
+      },
+      local: {
+        now: () => now,
+        resolveIdentity: async () => ({
+          accountUuid: identity as ProviderAccountUuid,
+          deviceId: 'synthetic-device',
+          sessionId: 'synthetic-session',
+        }),
+      },
+    })
+    if (mode === 'claustrum') await runtime.vault.refresh()
+    else expect((await runtime.authorizeLocal('main')).status).toBe('usable')
+    expect((await runtime.read()).mode).toBe(mode)
+    let tick: (() => void | Promise<void>) | undefined
+    const watch = spyOn(runtime.vault, 'watch').mockImplementation(
+      (options) => {
+        tick = options.onRefresh
+        return { ready: Promise.resolve(), close() {} }
+      },
+    )
+    deferCleanup(() => watch.mockRestore())
+    let quotaRequests = 0
+    const transport: typeof fetch = Object.assign(
+      async (input: Parameters<typeof fetch>[0]) =>
+        new Response('synthetic refusal', {
+          status:
+            String(input) === QUOTA_URL && ++quotaRequests === 1 ? 429 : 403,
+        }),
+      { preconnect: fetch.preconnect },
+    )
+    lifecycle = startNativeAnthropicLifecycle(runtime, transport)
+    if (!tick) throw new Error('Missing lifecycle sweep')
+
+    const publication =
+      mode === 'local' ? spyOn(runtime, 'publishLocal') : undefined
+    deferCleanup(() => publication?.mockRestore())
+    // The sweep must honor backoff before the error publication can reach disk.
+    const lease = await acquireRefreshFileLock({
+      name: 'native-runtime',
+      path:
+        mode === 'claustrum' ? nativeVaultPaths(paths).runtime : paths.runtime,
+      // Advancing the clock to the retry boundary must not expire the lease.
+      ttlMs: 120_000,
+    })
+    if (!lease) throw new Error('Missing runtime lock')
+    try {
+      await expect(runtime.fetchQuota('main', transport)).rejects.toMatchObject(
+        {
+          status: 429,
+        },
+      )
+      expect(
+        (await runtime.read()).accounts.find((row) => row.id === 'main')
+          ?.lastQuotaRefreshError,
+      ).toMatchObject({
+        status: 429,
+        nextRetryAt: initial + 60_000,
+      })
+      await tick()
+      expect(quotaRequests).toBe(1)
+
+      now = initial + 59_999
+      await tick()
+      expect(quotaRequests).toBe(1)
+
+      if (mode === 'local') {
+        const foregroundCalls: string[] = []
+        const foreground: typeof fetch = Object.assign(
+          async (input: Parameters<typeof fetch>[0]) => {
+            foregroundCalls.push(String(input))
+            return new Response('synthetic refusal', { status: 403 })
+          },
+          { preconnect: fetch.preconnect },
+        )
+        const refusal = await runtime
+          .fetchQuota('main', foreground)
+          .catch((error: unknown) => error)
+        expect(foregroundCalls).toEqual([QUOTA_URL])
+        expect(refusal).toMatchObject({ status: 403 })
+      }
+
+      now = initial + 60_000
+      await tick()
+      expect(quotaRequests).toBe(2)
+      await tick()
+      expect(quotaRequests).toBe(3)
+      if (publication) expect(publication).toHaveBeenCalledTimes(1)
+      await lease.assertOwned()
+    } finally {
+      await lease.release()
+      if (publication)
+        await Promise.allSettled(
+          publication.mock.results.map(({ value }) => value),
+        )
+      await runtime.vault.quotaObservations.drain()
+    }
+  })
+}
 
 test('OpenCode 2 applies cached Insula poll fields on the next vault sweep despite fresh headers', async () => {
   const root = await mkdtemp(join(tmpdir(), 'oc2-vault-quota-sweep-'))

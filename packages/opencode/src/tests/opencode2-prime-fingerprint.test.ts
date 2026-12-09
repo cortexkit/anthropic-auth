@@ -29,7 +29,7 @@ const SUCCESSOR = {
 }
 const DAY = 24 * 60 * 60_000
 
-async function fixture() {
+async function fixture({ rateLimitFirstUsage = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'oc2-prime-fingerprint-'))
   deferCleanup(() => rm(directory, { recursive: true, force: true }))
   const paths = await resolveNativePoolPaths(
@@ -140,16 +140,21 @@ async function fixture() {
   // missing stored reset as due and fires instead of recording window-active.
   const pastReset = new Date(Date.now() - 120_000).toISOString()
   const tokens: Array<string | null> = []
+  let quotaReads = 0
   const countingFetch: typeof fetch = Object.assign(
     async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       const request =
         input instanceof Request ? input : new Request(String(input), init)
       const url = new URL(request.url)
-      if (url.pathname === '/api/oauth/usage')
+      if (url.pathname === '/api/oauth/usage') {
+        quotaReads++
+        if (rateLimitFirstUsage && quotaReads === 1)
+          return new Response('synthetic quota refusal', { status: 429 })
         return Response.json({
           five_hour: { utilization: 0, resets_at: pastReset },
           seven_day: { utilization: 0, resets_at: pastReset },
         })
+      }
       if (url.pathname !== '/v1/messages')
         throw new Error(`Prime fingerprint test refused ${url.pathname}`)
       tokens.push(request.headers.get('authorization'))
@@ -196,6 +201,8 @@ async function fixture() {
     markerDir,
     tokens,
     runtime,
+    fetchUsage: () => runtime.fetchQuota('main', countingFetch),
+    quotaReads: () => quotaReads,
     async replace(identity: string) {
       successorIdentity = identity
       await store.replace(
@@ -224,6 +231,29 @@ test('a due OC2 account fires once through the real Prime manager', async () => 
     (row) => row.id === 'main',
   )
   expect(account?.prime?.count).toBe(1)
+})
+
+test('OC2 Prime respects the usage API cooldown from a non-Prime check', async () => {
+  const { manager, runtime, fetchUsage, quotaReads, tokens } = await fixture({
+    rateLimitFirstUsage: true,
+  })
+  await expect(fetchUsage()).rejects.toMatchObject({ status: 429 })
+  await runtime.drainQuotaPublications()
+  const retryAt = (await runtime.read()).policyStorage.quota
+    ?.mainLastQuotaApiError?.nextRetryAt
+  if (!retryAt)
+    throw new Error('the usage check did not publish its retry deadline')
+  let now = retryAt - 1
+  manager.updateOptions({ ...manager.options, now: () => now })
+
+  await manager.tick()
+  expect(quotaReads()).toBe(1)
+  expect(tokens).toEqual([])
+
+  now = retryAt
+  await manager.tick()
+  expect(quotaReads()).toBe(2)
+  expect(tokens).toEqual([`Bearer ${ACCESS}`])
 })
 
 for (const stage of ['after evidence', 'after claim'] as const) {

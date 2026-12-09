@@ -1,7 +1,11 @@
 import {
   type AnthropicBillingWarming,
   type ClaudeGateway,
+  ConfirmedRefusals,
+  chooseExhaustedWindow,
+  classifyQuotaExhaustionFromHeaders,
   claudeGatewayModelUrl,
+  confirmedRefusalLogin,
   createExhaustedNoRouteResponse,
   createNativeLocalNoRouteError,
   createNativeUsagePublisher,
@@ -15,6 +19,7 @@ import {
   getKillswitchThresholdsForAccount,
   getMaxSameAccountWait,
   getQuotaCheckIntervalMs,
+  getQuotaNextRefreshAt,
   getRoutingMode,
   getScopedQuotaWindowForModel,
   getWaitForReset,
@@ -36,13 +41,13 @@ import {
   type NativeLocalCredentialValidation as NativeKnownCredentialSubject,
   type NativePoolPaths,
   type NativeQuotaObservation,
+  NativeTransientAccountError,
   NativeVaultNoAccountError,
   NativeVaultQuotaPolicyError,
   nativeAccountCanServe,
   nativeAccountPolicy,
   nativeLocalAccountRefusal,
   nativeLocalQuotaLineage,
-  nativePollQuotaGenerallyExhausted,
   nativeValidationRetryAt,
   normalizeQuotaHeaders,
   type OAuthQuotaSnapshot,
@@ -50,7 +55,8 @@ import {
   type ProviderAccountUuid,
   peekRoutingAccount,
   primeAccountEvidence,
-  quotaExhaustionFromHeaders,
+  provedLimitWindows,
+  quotaPollProvesGeneralExhaustion,
   quotaRefusalDetails,
   quotaRefusalTiming,
   quotaSnapshotCheckedAt,
@@ -58,7 +64,9 @@ import {
   quotaWindowHasReset,
   RELAY_PROXY_REFUSAL,
   type RetryAccountCandidate,
+  RoutingRefusalError,
   type RoutingWaitClock,
+  raceWithSignal,
   readNativeAccountsForRequest,
   readSessionCachePolicy,
   readThreeWayBoolean,
@@ -67,6 +75,8 @@ import {
   reportSessionCacheTouch,
   requestCacheLifetimeMs,
   requestSignal,
+  routingHasHeldAccount,
+  runWithChildRequestSignal,
   type StickyQuotaBlocker,
   StickyQuotaRetryCounter,
   StickySessionRouter,
@@ -128,9 +138,28 @@ export type NativeSourceProvenance =
   | { readonly kind: 'api'; readonly subject: NativeApiSubject }
 
 type Authorization = NativeAnthropicAuthorization<NativeSourceProvenance>
+const servingLogin = (provenance: NativeSourceProvenance) =>
+  provenance.kind === 'vault'
+    ? provenance.credentialId
+    : provenance.kind === 'local'
+      ? localMessageThreadCredential(provenance.subject.binding)
+      : undefined
+
 type OnAccountRefusal = (reason: NativeAccountRefusalReason) => void
 type State = {
-  readonly scope: RequestScope
+  readonly scope: RequestScope & RequestChain
+  /**
+   * The model the send was authorized for, resolved as the account chooser
+   * resolves it. Body rewriting can later name another serving model, but a
+   * routing reservation was granted for this one.
+   */
+  readonly reservationModelID?: string
+  /**
+   * For a host retry that makes an attempt's send again (the relay's direct
+   * resend or the resend with a rotated credential), the earlier attempt
+   * whose routing hold this send continues.
+   */
+  readonly heldFrom?: string
   readonly active: AbortController
   readonly account: NativeAccountView
   readonly snapshot?: NativeAccountSnapshot
@@ -138,26 +167,45 @@ type State = {
   readonly access?: string
   readonly retry: boolean
   readonly relayFallback: boolean
+  readonly paidUse?: PaidKeyUse
   quota?: OAuthQuotaSnapshot
   responseHeaders?: Headers
   exhaustionReported?: boolean
 }
 type Retry = {
-  readonly scope: RequestScope
+  readonly scope: RequestScope & RequestChain
   readonly reason: string
   readonly accountId: string
   readonly account: NativeAccountView
   readonly direct?: boolean
   readonly auth?: Authorization
   readonly retry: boolean
+  readonly paidUse?: PaidKeyUse
 }
 
-// Only the general OAuth windows can authorize paid API fallback. A model's
-// scoped exhaustion alone must not open a paid route.
-const quotaSnapshotIsExhausted = (quota: OAuthQuotaSnapshot | undefined) =>
-  (['five_hour', 'seven_day'] as const).some(
-    (window) => (quota?.[window]?.remainingPercent ?? 1) <= 0,
-  )
+const GENERAL_QUOTA_WINDOWS = ['five_hour', 'seven_day'] as const
+
+type PaidReading = {
+  readonly lineage: string
+  readonly reply: OAuthQuotaSnapshot
+}
+type PaidChoice = { readonly accountId: string }
+type PaidKeyUse = { readonly scopeKey: string; readonly accountId: string }
+
+/**
+ * One logical request in a session: its first send and the host's retries of
+ * it. The installer names it with the host request id it gives the account
+ * chooser and every send. Callers that pass no id (direct source callers and
+ * background sends) are treated as one unnamed request.
+ */
+type RequestChain = {
+  readonly sessionID: string
+  readonly hostRequestId?: string
+}
+const chainKey = (chain: RequestChain) => chain.hostRequestId ?? ''
+// Bound the per-session request records; a session rarely has more than a
+// few requests in flight at once.
+const MAX_CHAINS_PER_SESSION = 64
 
 // Match common-auth: the ten retry labels are 2 through 11, inclusive.
 const HOST_RETRY_LIMIT = 10
@@ -172,6 +220,13 @@ function resetFitsRetryBudget(input: ChooseAccountInput, delayMs: number) {
 
 // Only this source may authorize the installer to bypass the ordinary cap.
 const terminalPoolHolds = new WeakSet<RetryHold>()
+const retryRoutingRefusals = new WeakSet<RoutingRefusalError>()
+
+export function isRetryRoutingRefusal(
+  error: unknown,
+): error is RoutingRefusalError {
+  return error instanceof RoutingRefusalError && retryRoutingRefusals.has(error)
+}
 
 export function isTerminalPoolHold(
   choice: ChooseAccountResult,
@@ -182,6 +237,144 @@ export function isTerminalPoolHold(
     terminalPoolHolds.has(choice)
   )
 }
+
+function quotaFailureDecision(
+  input: ChooseAccountInput,
+  snapshot: NativeAccountSnapshot,
+  account: NativeAccountView,
+  modelID: string,
+  responseHeaders?: Headers,
+  unconfirmedRetry?: Parameters<
+    typeof decideStickyQuotaFailure
+  >[0]['unconfirmedRetry'],
+) {
+  const now = Date.now()
+  const quota =
+    responseHeaders ||
+    stickyQuotaSnapshotIsFresh(
+      account.quota,
+      snapshot.policyStorage,
+      now,
+      modelID,
+    )
+      ? account.quota
+      : undefined
+  const decision = decideStickyQuotaFailure({
+    quota,
+    modelId: modelID,
+    responseHeaders,
+    sessionId: input.sessionID,
+    unconfirmedRetry,
+    holdUntil: sessionCacheActivity.holdUntil(
+      input.sessionID,
+      account.id,
+      now,
+      getMaxSameAccountWait(snapshot.policyStorage),
+    ),
+    now,
+  })
+  const resetWithJitterMs =
+    decision.action === 'hold'
+      ? stickyRetryAfterWithJitter(
+          input.sessionID,
+          decision.retryAfterSeconds,
+        ) * 1000
+      : undefined
+  const holdMs =
+    resetWithJitterMs !== undefined &&
+    resetFitsRetryBudget(input, resetWithJitterMs)
+      ? resetWithJitterMs
+      : undefined
+  return { decision, holdMs, quota, now }
+}
+
+function startAccountLimitHold(sessionId: string, holdMs: number): RetryHold {
+  // OpenCode 2 caps each wait. If the user allows waits up to cache expiry,
+  // each retry still checks the original deadline.
+  const delayMs = Math.min(MAX_HOST_RETRY_MS, holdMs)
+  startRoutingWait({
+    sessionId,
+    reason: 'account_limit',
+    delayMs,
+    nextMs: Date.now() + delayMs,
+  })
+  return { hold: { delayMs } }
+}
+
+function retainDelayMs(headers?: Headers) {
+  return Number(
+    stickyRetainRetryHeaders(headers ?? new Headers()).get('retry-after-ms'),
+  )
+}
+
+function startRateLimitHold(
+  sessionId: string,
+  delayMs: number,
+  counter: StickyQuotaRetryCounter,
+): RetryHold {
+  startRoutingWait({
+    sessionId,
+    reason: 'rate_limited',
+    delayMs,
+    nextMs: Date.now() + delayMs,
+    attempt: counter.attempt(sessionId),
+  })
+  return { hold: { delayMs } }
+}
+
+function hasSharedRouting() {
+  try {
+    return (
+      typeof Reflect.get(globalThis, Symbol.for('cortexkit.routing')) ===
+      'function'
+    )
+  } catch {
+    return false
+  }
+}
+
+function isRemovalStatus(
+  status: number | undefined,
+  storage: NativeAccountSnapshot['policyStorage'],
+) {
+  return (
+    status === 401 ||
+    status === 403 ||
+    (status !== undefined &&
+      status >= 500 &&
+      status < 600 &&
+      storage.fallbackOn?.includes(status) === true)
+  )
+}
+
+// For local attempt tracking, a new sign-in replaces the login even when the
+// account UUID sent to routing stays the same.
+type RoutingLogin = Pick<
+  NativeAccountView,
+  'accountIdentity' | 'credentialId' | 'binding'
+>
+const routingLoginKey = (account: RoutingLogin) =>
+  JSON.stringify([
+    account.accountIdentity,
+    account.credentialId ?? 'local',
+    nativeLocalQuotaLineage(account.binding),
+  ])
+
+const servingRoutingLogin = (
+  state: State,
+  provenance: NativeSourceProvenance,
+) =>
+  provenance.kind === 'vault'
+    ? {
+        accountIdentity: state.receipt?.assertedAccountIdentity,
+        credentialId: provenance.credentialId,
+      }
+    : provenance.kind === 'local'
+      ? {
+          accountIdentity: provenance.subject.binding.identity,
+          binding: provenance.subject.binding,
+        }
+      : state.account
 
 /**
  * An unconfirmed 429 gets at most two short same-account retries per turn.
@@ -219,71 +412,28 @@ function stickyHold(
   // Only a current reading can show when the blocking windows reset.
   if (!account) return undefined
   const responseHeaders = refusalFor(account)
-  const decision = decideStickyQuotaFailure({
-    quota:
-      responseHeaders ||
-      stickyQuotaSnapshotIsFresh(
-        account.quota,
-        snapshot.policyStorage,
-        Date.now(),
-        modelID,
-      )
-        ? account.quota
-        : undefined,
-    modelId: modelID,
+  const { decision, holdMs } = quotaFailureDecision(
+    input,
+    snapshot,
+    account,
+    modelID,
     responseHeaders,
-    sessionId: input.sessionID,
-    unconfirmedRetry: {
+    {
       counter,
       sessionId: input.sessionID,
       turnId,
       accountId: account.id,
     },
-    holdUntil: sessionCacheActivity.holdUntil(
+  )
+  if (decision.action === 'retain')
+    return startRateLimitHold(
       input.sessionID,
-      account.id,
-      Date.now(),
-      getMaxSameAccountWait(snapshot.policyStorage),
-    ),
-  })
-  if (decision.action === 'retain') {
-    const result = {
-      hold: {
-        delayMs: Number(
-          stickyRetainRetryHeaders(responseHeaders ?? new Headers()).get(
-            'retry-after-ms',
-          ),
-        ),
-      },
-    }
-    startRoutingWait({
-      sessionId: input.sessionID,
-      reason: 'rate_limited',
-      delayMs: result.hold.delayMs,
-      nextMs: Date.now() + result.hold.delayMs,
-      attempt: counter.attempt(input.sessionID),
-    })
-    return result
-  }
-  if (decision.action !== 'hold') return undefined
-  const resetWithJitterMs =
-    stickyRetryAfterWithJitter(input.sessionID, decision.retryAfterSeconds) *
-    1000
-  if (!resetFitsRetryBudget(input, resetWithJitterMs)) return undefined
-  grant(account.id, Date.now() + resetWithJitterMs)
-  const result = {
-    hold: {
-      // OpenCode 2 caps each wait; under "max", retries recheck the original cache expiry.
-      delayMs: Math.min(MAX_HOST_RETRY_MS, resetWithJitterMs),
-    },
-  }
-  startRoutingWait({
-    sessionId: input.sessionID,
-    reason: 'account_limit',
-    delayMs: result.hold.delayMs,
-    nextMs: Date.now() + result.hold.delayMs,
-  })
-  return result
+      retainDelayMs(responseHeaders),
+      counter,
+    )
+  if (holdMs === undefined) return undefined
+  grant(account.id, Date.now() + holdMs)
+  return startAccountLimitHold(input.sessionID, holdMs)
 }
 
 export type NativeCacheRequestPrepared = Parameters<
@@ -348,7 +498,7 @@ export interface NativeSourceOptions {
   readonly fetch?: typeof fetch
   readonly routingWaitClock?: RoutingWaitClock
   /** Resolve a host model alias to the upstream ID before request-local policy. */
-  readonly resolveModelId?: (scope: RequestScope) => Promise<string>
+  readonly resolveModelId?: (scope: NativeAnthropicSendScope) => Promise<string>
 }
 
 export interface NativeSource
@@ -391,6 +541,7 @@ export function createNativeAnthropicSource(
   options: NativeSourceOptions,
 ): NativeSource {
   const { runtime } = options
+  const confirmedRefusals = new ConfirmedRefusals()
   const usagePublications = createNativeUsagePublisher('native-auth')
   const routingRelay = createRoutingRelay(async (subject) => {
     const snapshot = await runtime.read()
@@ -401,12 +552,217 @@ export function createNativeAnthropicSource(
     )?.quota
   }, options.routingWaitClock)
   const servedTurns = new Set<string>()
+  // Logins a request's retries removed, kept for that request alone, so that
+  // overlapping requests in one session neither reopen nor inherit each
+  // other's removals. The host cannot identify which request it retries when
+  // two share a scope, so their subscription routing follows that scope.
+  // Removals last until the request's retries end or its session is forgotten.
+  const removedLogins = new Map<string, Map<string, Set<string>>>()
+  // A caller that names no request (a keep-warm or Prime send, or a direct
+  // source caller) is its own unnamed request: it never sees the removals of
+  // the session's named requests.
+  const isRemoved = (chain: RequestChain, account: RoutingLogin) =>
+    removedLogins
+      .get(chain.sessionID)
+      ?.get(chainKey(chain))
+      ?.has(routingLoginKey(account)) === true
+  const hasRemovals = (chain: RequestChain) =>
+    removedLogins.get(chain.sessionID)?.has(chainKey(chain)) === true
+  const removeLogin = (chain: RequestChain, account: RoutingLogin) => {
+    let chains = removedLogins.get(chain.sessionID)
+    if (!chains) {
+      chains = new Map()
+      removedLogins.set(chain.sessionID, chains)
+    }
+    let removed = chains.get(chainKey(chain))
+    if (!removed) {
+      removed = new Set()
+      chains.set(chainKey(chain), removed)
+      while (chains.size > MAX_CHAINS_PER_SESSION) {
+        const oldest = chains.keys().next().value
+        if (oldest !== undefined) chains.delete(oldest)
+      }
+    }
+    removed.add(routingLoginKey(account))
+  }
+  const clearRemovals = (chain: RequestChain) => {
+    const chains = removedLogins.get(chain.sessionID)
+    chains?.delete(chainKey(chain))
+    if (chains?.size === 0) removedLogins.delete(chain.sessionID)
+  }
   const stickyQuotaRetries = new StickyQuotaRetryCounter()
-  // The latest same-account hold granted for confirmed exhaustion, by session:
-  // the held account and when its reset, with jitter, ends. Entries leave with
-  // forgetSession, which also bounds the map.
-  const grantedHolds = new Map<string, { accountId: string; untilMs: number }>()
+  // Local waits target the provider reset.
+  const grantedHolds = new Map<
+    string,
+    {
+      accountId: string
+      accountIdentity?: string
+      login?: string
+      untilMs: number
+      admissionOnly?: true
+    }
+  >()
+  // An explicit routing hold sets its own wait deadline and reserves one send
+  // independently of the reset. The reservation belongs to the request whose
+  // retry routing answered (with the shared-id caveat noted for removals).
+  // It then belongs to the host attempt whose send passes final admission:
+  // preparing that send again before it is handed to the host keeps the
+  // claim, and no other attempt, retry or request can use it. The hold
+  // admits every physical send of the claiming attempt, including the
+  // requested-model resend after a fallback target's 400, and is spent when
+  // the claiming attempt ends (after a 400, only once that resend can no
+  // longer come: see onAttemptEnd). Two host retries continue it, because
+  // each is the same send made again: the relay's single direct resend after
+  // the attempt's HTTP relay fails before Anthropic answers, and the single
+  // resend with a rotated credential after Anthropic answers 401. The
+  // retry's attempt takes the claim over.
+  type RoutingReservation = {
+    readonly accountId: string
+    readonly accountIdentity?: string
+    readonly login?: string
+    readonly routingWaitUntilMs: number
+    readonly scopeKey: string
+    // The host attempt that claimed the hold at final admission.
+    claimedBy?: string
+    // Set once the claiming send is handed to the host. The hold then admits
+    // no new wait: a later 429 on the login is judged as a new refusal.
+    sent?: true
+    // The reason naming the host retry scheduled for the claiming attempt
+    // that inherits the claim: the relay's direct resend or the resend with
+    // a rotated credential.
+    heldRetry?: string
+  }
+  const routingReservations = new Map<string, Map<string, RoutingReservation>>()
+  const reservationFor = (chain: RequestChain) =>
+    routingReservations.get(chain.sessionID)?.get(chainKey(chain))
+  const reserve = (chain: RequestChain, reservation: RoutingReservation) => {
+    let chains = routingReservations.get(chain.sessionID)
+    if (!chains) {
+      chains = new Map()
+      routingReservations.set(chain.sessionID, chains)
+    }
+    chains.delete(chainKey(chain))
+    chains.set(chainKey(chain), reservation)
+    while (chains.size > MAX_CHAINS_PER_SESSION) {
+      const oldest = chains.keys().next().value
+      if (oldest !== undefined) chains.delete(oldest)
+    }
+  }
+  const dropReservation = (chain: RequestChain) => {
+    const chains = routingReservations.get(chain.sessionID)
+    chains?.delete(chainKey(chain))
+    if (chains?.size === 0) routingReservations.delete(chain.sessionID)
+  }
+  // A raw usage poll authorizes just one choice. Use the same handoff as
+  // subscription routing to pass that choice to credential lookup.
+  const paidChoices = new Map<
+    string,
+    Map<string, PaidChoice & { scopeKey: string }>
+  >()
+  const rememberPaidChoice = (
+    input: ChooseAccountInput & RequestChain,
+    choice: PaidChoice,
+  ) => {
+    if (!input.hostRequestId || paidKeyInUse(input, choice.accountId))
+      return false
+    let choices = paidChoices.get(input.sessionID)
+    if (!choices) {
+      choices = new Map()
+      paidChoices.set(input.sessionID, choices)
+    }
+    choices.set(input.hostRequestId, {
+      ...choice,
+      scopeKey: key(input, choice.accountId),
+    })
+    if (choices.size > MAX_CHAINS_PER_SESSION) {
+      const oldest = choices.keys().next().value
+      if (oldest !== undefined) choices.delete(oldest)
+    }
+    return true
+  }
+  const dropPaidChoice = (chain: RequestChain) => {
+    if (!chain.hostRequestId) return
+    const choices = paidChoices.get(chain.sessionID)
+    choices?.delete(chain.hostRequestId)
+    if (choices?.size === 0) paidChoices.delete(chain.sessionID)
+  }
+  // Record the login that actually went out, not its slot: a slot may name a
+  // different subscription by the time the request considers paying.
+  const triedRoutes = new Map<string, Map<string, Map<string, string>>>()
+  const triedFor = (chain: RequestChain) =>
+    chain.hostRequestId
+      ? triedRoutes.get(chain.sessionID)?.get(chain.hostRequestId)
+      : undefined
+  const rememberRoute = (chain: RequestChain & { hostRequestId: string }) => {
+    let requests = triedRoutes.get(chain.sessionID)
+    if (!requests) {
+      requests = new Map()
+      triedRoutes.set(chain.sessionID, requests)
+    }
+    let tried = requests.get(chain.hostRequestId)
+    if (!tried) {
+      tried = new Map()
+      requests.set(chain.hostRequestId, tried)
+      if (requests.size > MAX_CHAINS_PER_SESSION) {
+        const oldest = requests.keys().next().value
+        if (oldest !== undefined) requests.delete(oldest)
+      }
+    }
+    return tried
+  }
+  const takePaidChoice = (
+    scope: NativeAnthropicSendScope,
+    accountId: string,
+  ) => {
+    if (!scope.hostRequestId) return undefined
+    const choice = paidChoices.get(scope.sessionID)?.get(scope.hostRequestId)
+    if (choice?.scopeKey !== key(scope, accountId)) return undefined
+    dropPaidChoice(scope)
+    return choice
+  }
+  // The reservation a host attempt claimed, found by the attempt alone:
+  // attempt ids are unique, and an ending attempt may no longer name its
+  // request.
+  const claimedReservation = (sessionID: string, attemptId: string) => {
+    for (const [chain, held] of routingReservations.get(sessionID) ?? [])
+      if (held.claimedBy === attemptId) return { chain, held }
+    return undefined
+  }
+  const endRequest = (chain: RequestChain) => {
+    clearRemovals(chain)
+    dropReservation(chain)
+    dropPaidChoice(chain)
+    if (chain.hostRequestId) {
+      const requests = triedRoutes.get(chain.sessionID)
+      requests?.delete(chain.hostRequestId)
+      if (requests?.size === 0) triedRoutes.delete(chain.sessionID)
+    }
+  }
+  // The attempt's send is to be made again as the host retry `reason`: the
+  // relay's direct resend after the relay failed before Anthropic answered,
+  // or the resend with a rotated credential after a 401. That retry
+  // continues the hold the attempt claimed.
+  const linkHeldRetry = (
+    input: { sessionID: string; attemptId: string },
+    reason: string,
+  ) => {
+    const claimed = claimedReservation(input.sessionID, input.attemptId)
+    if (claimed) claimed.held.heldRetry = reason
+  }
+  // Drops a hold that only the host retry `reason` could continue.
+  const dropHeldRetry = (sessionID: string, reason: string) => {
+    for (const [chain, held] of routingReservations.get(sessionID) ?? [])
+      if (held.heldRetry === reason)
+        dropReservation({
+          sessionID,
+          ...(chain !== '' && { hostRequestId: chain }),
+        })
+  }
   const turnIds = new Map<string, string>()
+  const clearTurnRouting = (sessionID: string) => {
+    stickyQuotaRetries.clear(sessionID)
+    turnIds.delete(sessionID)
+  }
   // Vault mode keeps session affinity in its own file, named by the snapshot,
   // so vault sessions never read or write the local account's routing state.
   // Local mode uses the destination from the runtime's existing authority read.
@@ -454,7 +810,7 @@ export function createNativeAnthropicSource(
   const retries = new Map<string, Retry>()
   const refusalHeaders = new Map<
     string,
-    { sessionID: string; headers: Headers; receivedAt: number }
+    { sessionID: string; headers: Headers; receivedAt: number; login: string }
   >()
   const recoveries = new Map<string, Retry[]>()
   const sessions = new Map<string, AbortController>()
@@ -465,7 +821,7 @@ export function createNativeAnthropicSource(
   // body has already ended when the host asks whether the reply may continue.
   const servedAccounts = new Map<
     string,
-    { scope: RequestScope; account: NativeAccountView }
+    { scope: RequestScope & RequestChain; account: NativeAccountView }
   >()
   const reported = new WeakSet<NativeCustodyReceipt>()
   let closed = false
@@ -483,22 +839,29 @@ export function createNativeAnthropicSource(
       setDumpEnabled(isDumpPersistentlyEnabled(snapshot.policyStorage))
     } catch {}
   }
-  const readDumpEnabled = async (): Promise<boolean> => {
+  const readDumpEnabled = async (signal?: AbortSignal): Promise<boolean> => {
     try {
-      const snapshot = await runtime.read()
-      syncDumpEnabled(snapshot)
-      return isDumpPersistentlyEnabled(snapshot.policyStorage)
+      const enabled = await raceWithSignal(signal, () =>
+        runtime.readDumpEnabled(),
+      )
+      try {
+        setDumpEnabled(enabled)
+      } catch {}
+      return enabled
     } catch {
       return false
     }
   }
 
-  const retryScope = (scope: RequestScope): RequestScope => ({
+  const retryScope = (
+    scope: RequestScope & RequestChain,
+  ): RequestScope & RequestChain => ({
     providerID: scope.providerID,
     sessionID: scope.sessionID,
     kind: scope.kind,
     modelID: scope.modelID,
     agent: scope.agent,
+    ...(scope.hostRequestId && { hostRequestId: scope.hostRequestId }),
   })
   const key = (scope: RequestScope, accountId: string) =>
     JSON.stringify([
@@ -509,7 +872,45 @@ export function createNativeAnthropicSource(
       scope.agent,
       accountId,
     ])
-  const controller = (scope: RequestScope) => {
+  const paidScopeKey = (scope: RequestScope) =>
+    JSON.stringify([
+      scope.sessionID,
+      scope.agent,
+      scope.providerID,
+      scope.modelID,
+    ])
+  const paidScopes = new Map<
+    string,
+    { sessionID: string; keys: Map<string, PaidKeyUse> }
+  >()
+  // Keep a key unavailable until its send produces a complete reply. This
+  // also covers a host fetch that fails without handing us a response.
+  const paidKeyInUse = (scope: RequestScope, accountId: string) =>
+    paidScopes.get(paidScopeKey(scope))?.keys.get(accountId)
+  const usePaidKey = (scope: RequestScope, accountId: string) => {
+    const scopeKey = paidScopeKey(scope)
+    let entry = paidScopes.get(scopeKey)
+    if (!entry) {
+      entry = { sessionID: scope.sessionID, keys: new Map() }
+      paidScopes.set(scopeKey, entry)
+      if (paidScopes.size > 512) {
+        const oldest = paidScopes.keys().next().value
+        if (oldest !== undefined) paidScopes.delete(oldest)
+      }
+    }
+    if (entry.keys.has(accountId)) return undefined
+    const use = { scopeKey, accountId }
+    entry.keys.set(accountId, use)
+    return use
+  }
+  const completePaidUse = (use: PaidKeyUse) => {
+    const entry = paidScopes.get(use.scopeKey)
+    // A reply from before idle must not clear a newer use of this key.
+    if (entry?.keys.get(use.accountId) !== use) return
+    entry.keys.delete(use.accountId)
+    if (!entry.keys.size) paidScopes.delete(use.scopeKey)
+  }
+  const controller = (scope: NativeAnthropicSendScope) => {
     if (closed) throw new Error('Native Anthropic source is closed')
     let current = sessions.get(scope.sessionID)
     if (!current) {
@@ -520,7 +921,7 @@ export function createNativeAnthropicSource(
         if (!first.done) source.forgetSession?.(first.value)
       }
     }
-    const signal = requestSignal()
+    const signal = scope.signal ?? requestSignal()
     return signal
       ? {
           signal: AbortSignal.any([current.signal, signal]),
@@ -528,21 +929,84 @@ export function createNativeAnthropicSource(
         }
       : current
   }
+  // When the usage check made before opening a paid key shows that main still
+  // has room, keep that reading through reselection and authorization, even if
+  // its background save failed. It only adds to the same login's fresh quota;
+  // no other slot or replacement login inherits it.
+  let mainDisproof: PaidReading | undefined
+  const withMainDisproof = (
+    account: NativeAccountView,
+    view: NativeAccountSnapshot,
+  ) => {
+    const reading = mainDisproof
+    if (
+      view.mode !== 'local' ||
+      account.id !== 'main' ||
+      !reading ||
+      account.accountIdentity !== reading.reply.accountIdentity ||
+      nativeLocalQuotaLineage(account.binding) !== reading.lineage
+    )
+      return account
+    const { reply } = reading
+    const now = Date.now()
+    if (
+      getQuotaNextRefreshAt(
+        reply,
+        view.policyStorage,
+        quotaSnapshotCheckedAt(reply),
+      ) <= now
+    )
+      return account
+    return { ...account, quota: joinQuota(account.quota, reply, now) }
+  }
+  const readSnapshot = (signal: AbortSignal, modelID?: string) =>
+    raceWithSignal(signal, async () => {
+      const snapshot = await runtime.read(modelID)
+      return mainDisproof
+        ? {
+            ...snapshot,
+            accounts: snapshot.accounts.map((account) =>
+              withMainDisproof(account, snapshot),
+            ),
+          }
+        : snapshot
+    })
+  const resolveModel = (scope: NativeAnthropicSendScope, signal: AbortSignal) =>
+    raceWithSignal(signal, async () =>
+      remapModelId(
+        (await options.resolveModelId?.({ ...scope, signal })) ?? scope.modelID,
+      ),
+    )
+  // Response hooks have their own installer lifetime, but still stop when the
+  // session or the request that served the credential is cancelled.
+  const responseSignal = (state: State, signal?: AbortSignal) =>
+    signal
+      ? AbortSignal.any([state.active.signal, signal])
+      : state.active.signal
   const eligible = (
     account: NativeAccountView,
     snapshot: NativeAccountSnapshot,
     modelID: string,
-    sessionID = '',
+    chain: RequestChain = { sessionID: '' },
     extraSend?: NativeAnthropicSendScope['extraSend'],
-  ) =>
-    nativeAccountCanServe(account) &&
-    (extraSend
-      ? account.type === 'oauth' &&
-        extraSendPolicy(account, snapshot, modelID, sessionID, extraSend.kind)
-          .status === 'allowed'
-      : account.type === 'api' ||
-        routingRelay.policy(sessionID, account, snapshot, remapModelId(modelID))
-          .status === 'allowed')
+  ) => {
+    const { sessionID } = chain
+    return (
+      nativeAccountCanServe(account) &&
+      !isRemoved(chain, account) &&
+      (extraSend
+        ? account.type === 'oauth' &&
+          extraSendPolicy(account, snapshot, modelID, sessionID, extraSend.kind)
+            .status === 'allowed'
+        : account.type === 'api' ||
+          routingRelay.policy(
+            sessionID,
+            account,
+            snapshot,
+            remapModelId(modelID),
+          ).status === 'allowed')
+    )
+  }
 
   const extraSendPolicy = (
     account: NativeAccountView,
@@ -595,11 +1059,13 @@ export function createNativeAnthropicSource(
     account: NativeAccountView,
     modelID: string,
     now: number,
+    prune = true,
   ) => {
     const refusalKey = key({ ...scope, modelID }, account.id)
     const refusal = refusalHeaders.get(refusalKey)
-    if (!refusal || !account.quota) return refusal?.headers
-    const rejected = quotaExhaustionFromHeaders(
+    if (!refusal || refusal.login !== routingLoginKey(account)) return undefined
+    if (!account.quota) return refusal.headers
+    const { quota: rejected } = classifyQuotaExhaustionFromHeaders(
       refusal.headers,
       modelID,
       refusal.receivedAt,
@@ -640,19 +1106,214 @@ export function createNativeAnthropicSource(
         now,
       })
     ) {
-      refusal.headers = headers
+      if (prune) refusal.headers = headers
       return headers
     }
-    refusalHeaders.delete(refusalKey)
+    if (prune) refusalHeaders.delete(refusalKey)
     return undefined
+  }
+
+  const sharedQuotaFailure = (
+    input: ChooseAccountInput,
+    snapshot: NativeAccountSnapshot,
+    modelID: string,
+    chargeUnconfirmedRetry = false,
+  ) => {
+    if (input.phase !== 'retry' || input.rerouteFrom?.limit.status !== 429)
+      return undefined
+    // Confirmed exhaustion is evidence about the refused login, not a local
+    // eligibility check. The login may already be below the user's minimum
+    // remaining quota for a local send.
+    const account = snapshot.accounts.find(
+      (row) => row.id === input.rerouteFrom?.accountId && row.type === 'oauth',
+    )
+    if (!account || isRemoved(input, account)) return undefined
+    const refusal = refusalHeaders.get(key({ ...input, modelID }, account.id))
+    // The default route can be reassigned without changing its local id.
+    if (refusal && refusal.login !== routingLoginKey(account)) return undefined
+    const responseHeaders = refusalInForce(
+      input,
+      account,
+      modelID,
+      Date.now(),
+      false,
+    )
+    const unconfirmedRetry =
+      chargeUnconfirmedRetry &&
+      getRoutingMode(snapshot.policyStorage) === 'sticky-balanced' &&
+      eligible(account, snapshot, modelID, input)
+        ? {
+            counter: stickyQuotaRetries,
+            sessionId: input.sessionID,
+            turnId: turnIds.get(input.sessionID) ?? input.kind,
+            accountId: account.id,
+          }
+        : undefined
+    const { decision, holdMs, quota, now } = quotaFailureDecision(
+      input,
+      snapshot,
+      account,
+      modelID,
+      responseHeaders,
+      unconfirmedRetry,
+    )
+    if (decision.action === 'retain')
+      return {
+        kind: 'unconfirmed' as const,
+        account,
+        delayMs: unconfirmedRetry ? retainDelayMs(responseHeaders) : undefined,
+      }
+    if (
+      decision.action === 'migrate' &&
+      decision.reason === 'unconfirmed-retry-limit'
+    )
+      return { kind: 'unconfirmed' as const, account, delayMs: undefined }
+    const proof = provedLimitWindows(
+      responseHeaders ?? new Headers(),
+      quota,
+      modelID,
+      now,
+    )
+    // An expired reading is not an exhausted window with an unknown reset.
+    const exhausted = chooseExhaustedWindow(
+      {
+        ...proof,
+        windows: proof.windows.filter(
+          ({ resetsAtMs }) => resetsAtMs === undefined || resetsAtMs > now,
+        ),
+      },
+      now,
+    )
+    const holdUntilMs = holdMs === undefined ? undefined : now + holdMs
+    return {
+      kind: 'proved' as const,
+      account,
+      holdUntilMs,
+      exhausted,
+      observedAtMs: refusal?.receivedAt,
+    }
+  }
+
+  const hasGrantedHold = (
+    scope: RequestScope,
+    account: NativeAccountView,
+    now: number,
+    forAdmission = false,
+  ) => {
+    const held = grantedHolds.get(scope.sessionID)
+    return (
+      held?.accountId === account.id &&
+      held.untilMs !== undefined &&
+      now < held.untilMs &&
+      (forAdmission || !held.admissionOnly)
+    )
+  }
+  /**
+   * Whether `scope`'s request holds an unspent routing reservation for this
+   * login. `attemptId` names the send asking at final admission: once one
+   * send has claimed the reservation, no other send of the request can use
+   * it. A credential lookup passes no send and needs an unclaimed one.
+   */
+  const hasRoutingReservation = (
+    scope: RequestScope & RequestChain,
+    account: NativeAccountView,
+    modelID: string,
+    login: string | undefined,
+    attemptId?: string,
+  ) => {
+    const held = reservationFor(scope)
+    return (
+      held !== undefined &&
+      held.scopeKey === key({ ...scope, modelID }, account.id) &&
+      held.accountIdentity === account.accountIdentity &&
+      held.login === login &&
+      (held.claimedBy === undefined || held.claimedBy === attemptId)
+    )
+  }
+  /**
+   * Whether `scope` is an extra send made by the host attempt that claimed
+   * this login's routing reservation. The requested-model resend after a
+   * fallback target's 400 is a send of that attempt, and so is the resend's
+   * own direct send after its relay fails. The claimed hold admits them as
+   * it admitted the attempt's first send. Other extra sends (a client
+   * refusal retry or a thread recovery) are never admitted under a hold.
+   */
+  const heldExtraSend = (
+    scope: NativeAnthropicSendScope & RequestChain,
+    account: NativeAccountView,
+    modelID: string,
+    login = confirmedRefusalLogin(account),
+  ) => {
+    const extra = scope.extraSend
+    return (
+      extra?.kind === 'source-resend' &&
+      extra.attemptId !== undefined &&
+      reservationFor(scope)?.claimedBy === extra.attemptId &&
+      hasRoutingReservation(scope, account, modelID, login, extra.attemptId)
+    )
+  }
+  /**
+   * `reservation` names the model the request was authorized for, when body
+   * rewriting sends a different one, and the send asking at final admission.
+   */
+  const confirmedBlocker = (
+    scope: RequestScope & RequestChain,
+    account: NativeAccountView,
+    modelID: string,
+    ignoreGrantedHold = false,
+    now = Date.now(),
+    login = confirmedRefusalLogin(account),
+    reservation?: { modelID: string; attemptId?: string },
+  ) =>
+    !ignoreGrantedHold &&
+    (hasRoutingReservation(
+      scope,
+      account,
+      reservation?.modelID ?? modelID,
+      login,
+      reservation?.attemptId,
+    ) ||
+      (grantedHolds.get(scope.sessionID)?.login === login &&
+        hasGrantedHold(scope, account, now, true)))
+      ? undefined
+      : confirmedRefusals.blocker(
+          login,
+          modelID,
+          login === confirmedRefusalLogin(account) ? account.quota : undefined,
+          now,
+        )
+  // The host reserves a retry on the refused account when it accepts a hold.
+  // Preserve admission for that retry without changing account selection.
+  const permitHeldAdmission = (
+    scope: RequestScope,
+    account: NativeAccountView,
+    modelID: string,
+    holdUntil?: number,
+  ) => {
+    if (holdUntil !== undefined) {
+      grantedHolds.set(scope.sessionID, {
+        accountId: account.id,
+        accountIdentity: account.accountIdentity,
+        login: confirmedRefusalLogin(account),
+        untilMs: holdUntil,
+      })
+      return
+    }
+    const blocker = confirmedBlocker(scope, account, modelID, true)
+    if (blocker)
+      grantedHolds.set(scope.sessionID, {
+        accountId: account.id,
+        accountIdentity: account.accountIdentity,
+        login: confirmedRefusalLogin(account),
+        untilMs: blocker.resetAt,
+        admissionOnly: true,
+      })
   }
 
   /**
    * Confirmed exhaustion that keeps `account` from serving this request until
-   * a reset, read from the same evidence a sticky hold decision uses: the raw
-   * headers of this scope's latest 429 from the account, and its stored
-   * reading when those headers exist or the reading is fresh. Undefined while
-   * a hold this session was granted for the account has not yet ended.
+   * a reset, read from the login-wide record and the evidence used for sticky
+   * holds. The existing hold exception applies only to the session granted it.
    */
   const exhaustionInForce = (
     scope: RequestScope,
@@ -662,15 +1323,10 @@ export function createNativeAnthropicSource(
     ignoreGrantedHold = false,
   ) => {
     const now = Date.now()
-    const held = grantedHolds.get(scope.sessionID)
-    if (
-      !ignoreGrantedHold &&
-      held?.accountId === account.id &&
-      now < held.untilMs
-    )
+    if (!ignoreGrantedHold && hasGrantedHold(scope, account, now))
       return undefined
     const responseHeaders = refusalInForce(scope, account, modelID, now)
-    return stickyQuotaBlockerInForce({
+    const existing = stickyQuotaBlockerInForce({
       quota:
         responseHeaders ||
         stickyQuotaSnapshotIsFresh(
@@ -685,6 +1341,13 @@ export function createNativeAnthropicSource(
       modelId: modelID,
       now,
     })
+    const confirmed = confirmedBlocker(scope, account, modelID, true, now)
+    return existing &&
+      (!confirmed ||
+        existing.resetAt === undefined ||
+        existing.resetAt >= confirmed.resetAt)
+      ? existing
+      : confirmed
   }
   const poolDecision = (
     input: ChooseAccountInput,
@@ -749,7 +1412,7 @@ export function createNativeAnthropicSource(
       []
     const declines: NativeAccountView[] = []
     for (const account of snapshot.accounts) {
-      if (account.type !== 'oauth') continue
+      if (account.type !== 'oauth' || isRemoved(input, account)) continue
       const policy = routingRelay.policy(
         input.sessionID,
         account,
@@ -760,11 +1423,18 @@ export function createNativeAnthropicSource(
       if (policy.status !== 'allowed') continue
       if (account.source === 'local') {
         // Do not count a local credential whose refresh cannot serve a request.
-        const admission = await runtime.authorizeLocal(account.id, {
-          signal: active.signal,
-          policy: (row, view) =>
-            routingRelay.policy(input.sessionID, row, view, modelID),
-        })
+        const admission = await raceWithSignal(active.signal, () =>
+          runtime.authorizeLocal(account.id, {
+            signal: active.signal,
+            policy: (row, view) =>
+              routingRelay.policy(
+                input.sessionID,
+                withMainDisproof(row, view),
+                view,
+                modelID,
+              ),
+          }),
+        )
         active.signal.throwIfAborted()
         if (admission.status !== 'usable') {
           if (
@@ -781,42 +1451,122 @@ export function createNativeAnthropicSource(
     }
     return { oauth, policies, validationWaits, declines }
   }
-  const paidFallback = async (
-    input: ChooseAccountInput,
-    snapshot: NativeAccountSnapshot,
-    active: { signal: AbortSignal },
-  ) => {
-    // Only general subscription exhaustion opens the pay-per-token route.
-    const main = snapshot.accounts.find(
-      (account) => account.id === 'main' && account.type === 'oauth',
-    )
-    if (!main) return undefined
-    let quota = main.quota
-    if (
-      input.rerouteFrom?.limit.status === 429 ||
-      !stickyQuotaSnapshotIsFresh(quota, snapshot.policyStorage)
-    ) {
-      try {
-        quota = await runtime.fetchQuota('main', options.fetch, active.signal)
-      } catch {
-        return undefined
-      }
+  const primaryOAuth = (snapshot: NativeAccountSnapshot) =>
+    snapshot.accounts.find((row) => row.id === 'main' && row.type === 'oauth')
+  const paidProbe = (active: { signal: AbortSignal }) => {
+    let latest:
+      | { accountId: string; reading: Promise<PaidReading | undefined> }
+      | undefined
+    return (main: NativeAccountView, accountId: string) => {
+      if (latest?.accountId === accountId) return latest.reading
+      const reading = (async () => {
+        let raw: PaidReading | undefined
+        const lineage = nativeLocalQuotaLineage(main.binding)
+        if (!lineage) return undefined
+        try {
+          await raceWithSignal(active.signal, () =>
+            runtime.fetchQuota(
+              'main',
+              options.fetch,
+              active.signal,
+              undefined,
+              undefined,
+              (reply) => {
+                if (reply.accountIdentity !== main.accountIdentity) return
+                raw = { lineage, reply }
+              },
+            ),
+          )
+        } catch {
+          active.signal.throwIfAborted()
+          return undefined
+        }
+        active.signal.throwIfAborted()
+        return raw
+      })()
+      // Every poll reads the main subscription's quota, whichever key asked.
+      // Keep only the newest reading, so a key never opens on an older reading
+      // that a later poll has replaced.
+      latest = { accountId, reading }
+      return reading
     }
-    active.signal.throwIfAborted()
-    if (!quotaSnapshotIsExhausted(quota)) return undefined
-    return snapshot.accounts.find(
-      (account) =>
-        account.type === 'api' &&
-        nativeAccountCanServe(account) &&
-        account.id !== input.rerouteFrom?.accountId,
-    )?.id
   }
-  const terminalPoolDecision = async (
+  const paidCandidate = (
+    input: ChooseAccountInput & RequestChain,
+    snapshot: NativeAccountSnapshot,
+    skipped?: ReadonlySet<string>,
+  ) => {
+    return input.hostRequestId && snapshot.mode === 'local'
+      ? snapshot.accounts.find(
+          (account) =>
+            account.type === 'api' &&
+            nativeAccountCanServe(account) &&
+            account.id !== input.rerouteFrom?.accountId &&
+            !skipped?.has(account.id) &&
+            !paidKeyInUse(input, account.id),
+        )
+      : undefined
+  }
+  const paidFallback = async (
+    input: ChooseAccountInput & RequestChain,
+    snapshot: NativeAccountSnapshot,
+    poll: ReturnType<typeof paidProbe>,
+    onSavedZeroDisproved?: () => void,
+    acceptChoice?: (choice: PaidChoice) => boolean,
+  ): Promise<
+    | { choice: PaidChoice; exhausted?: never }
+    | { choice?: never; exhausted: OAuthQuotaSnapshot }
+    | undefined
+  > => {
+    const main = primaryOAuth(snapshot)
+    const lineage = nativeLocalQuotaLineage(main?.binding)
+    if (!main?.accountIdentity || !lineage) return undefined
+    const skipped = new Set<string>()
+    let exhausted: OAuthQuotaSnapshot | undefined
+    for (;;) {
+      const accountId = paidCandidate(input, snapshot, skipped)?.id
+      if (accountId === undefined) return exhausted && { exhausted }
+      const reading = await poll(main, accountId)
+      if (
+        !reading ||
+        reading.lineage !== lineage ||
+        reading.reply.accountIdentity !== main.accountIdentity
+      )
+        return undefined
+      const { reply } = reading
+      if (quotaPollProvesGeneralExhaustion(reply)) {
+        const choice = { accountId }
+        if (
+          !paidKeyInUse(input, accountId) &&
+          (!acceptChoice || acceptChoice(choice))
+        )
+          return { choice }
+        // A peer can take this key while the poll is running. Its replacement
+        // needs its own reading rather than inheriting this key's proof.
+        skipped.add(accountId)
+        exhausted = reply
+        continue
+      }
+      // A saved zero can keep main out of the subscription pool or set the
+      // timing for a hold. A positive reply warrants rebuilding that choice.
+      if (
+        GENERAL_QUOTA_WINDOWS.some(
+          (key) =>
+            (main.quota?.[key]?.remainingPercent ?? 1) <= 0 &&
+            (reply[key]?.remainingPercent ?? 0) > 0,
+        )
+      ) {
+        if (onSavedZeroDisproved) mainDisproof = reading
+        onSavedZeroDisproved?.()
+      }
+      return undefined
+    }
+  }
+  const terminalPoolDecision = (
     input: ChooseAccountInput,
     snapshot: NativeAccountSnapshot,
     modelID: string,
     advice: unknown,
-    active: { signal: AbortSignal },
   ) => {
     if (
       advice ||
@@ -832,7 +1582,10 @@ export function createNativeAnthropicSource(
     // Include accounts blocked by a quota floor: they can be the first to
     // recover, but an unknown or stale blocker cannot justify a long wait.
     const eligible = snapshot.accounts.filter(
-      (row) => row.type === 'oauth' && nativeAccountCanServe(row),
+      (row) =>
+        row.type === 'oauth' &&
+        nativeAccountCanServe(row) &&
+        !isRemoved(input, row),
     )
     if (!eligible.some((row) => row.id === input.rerouteFrom?.accountId))
       return undefined
@@ -852,12 +1605,7 @@ export function createNativeAnthropicSource(
     if (
       timing.resetWaitMs === undefined ||
       timing.resetAt === undefined ||
-      timing.resetAt - now > MAX_TERMINAL_HOLD_MS ||
-      (snapshot.mode !== 'claustrum' &&
-        snapshot.accounts.some(
-          (row) => row.type === 'api' && nativeAccountCanServe(row),
-        ) &&
-        (await paidFallback(input, snapshot, active)))
+      timing.resetAt - now > MAX_TERMINAL_HOLD_MS
     )
       return undefined
     const delayMs = Math.min(timing.resetWaitMs, MAX_TERMINAL_HOLD_MS)
@@ -873,6 +1621,42 @@ export function createNativeAnthropicSource(
     account.source === expected.source &&
     account.accountIdentity === expected.accountIdentity &&
     account.credentialId === expected.credentialId
+  const heldRetryUntil = (
+    input: ChooseAccountInput & RequestChain,
+    snapshot: NativeAccountSnapshot,
+    modelID: string,
+  ) => {
+    const refused = input.rerouteFrom
+    // A hold whose send was already handed to the host is spent for retry
+    // decisions: a later refusal of that send is judged afresh.
+    const current = reservationFor(input)
+    const reservation = current?.sent ? undefined : current
+    const held = reservation ?? grantedHolds.get(input.sessionID)
+    const waitUntil = reservation
+      ? reservation.routingWaitUntilMs
+      : grantedHolds.get(input.sessionID)?.untilMs
+    if (
+      input.phase !== 'retry' ||
+      refused?.limit.status !== 429 ||
+      held?.accountId !== refused.accountId ||
+      waitUntil === undefined ||
+      waitUntil <= Date.now()
+    )
+      return undefined
+    const scopeKey = key({ ...input, modelID }, held.accountId)
+    if (reservation && reservation.scopeKey !== scopeKey) return undefined
+    const served = servedAccounts.get(scopeKey)
+    const account = snapshot.accounts.find((row) => row.id === held.accountId)
+    if (
+      account &&
+      nativeAccountCanServe(account) &&
+      !isRemoved(input, account) &&
+      account.accountIdentity === held.accountIdentity &&
+      confirmedRefusalLogin(account) === held.login &&
+      (!served || sameAccount(account, served.account))
+    )
+      return waitUntil
+  }
   const recordServed = (scope: RequestScope, account: NativeAccountView) => {
     servedBy.set(scope.sessionID, account.id)
     const servedKey = key(scope, account.id)
@@ -887,22 +1671,78 @@ export function createNativeAnthropicSource(
     accountId: string,
     modelID: string,
     route: 'oauth' | 'api',
-    active: AbortController,
+    active: { signal: AbortSignal },
     scope: NativeAnthropicSendScope,
     onRefusal?: (reason: NativeAccountRefusalReason) => void,
+    send?: {
+      login: string | undefined
+      routingLogin: RoutingLogin
+      attemptId: string
+      // The model the send was authorized for, which a routing reservation
+      // names even when a fallback round sends another model.
+      reservationModelID: string
+      // The attempt whose routing hold this send continues: the relay's
+      // direct resend or the rotated-credential resend takes over the claim
+      // of the attempt it makes again.
+      heldFrom?: string
+    },
+    // A credential lookup for a host retry that continues a hold names the
+    // attempt whose hold it continues.
+    heldClaim?: string,
   ) => {
-    const current = await runtime.read(modelID)
-    syncDumpEnabled(current)
+    const current = await readSnapshot(active.signal, modelID)
     active.signal.throwIfAborted()
+    syncDumpEnabled(current)
     assertTransport(current, route === 'oauth' ? gateway() : undefined)
     const account = current.accounts.find((row) => row.id === accountId)
+    const sameLogin =
+      !send ||
+      (account &&
+        routingLoginKey(send.routingLogin) === routingLoginKey(account))
+    const held = reservationFor(scope)
+    const inherits =
+      send?.heldFrom !== undefined &&
+      held?.heldRetry !== undefined &&
+      held.claimedBy === send.heldFrom
+    const reservation = send
+      ? {
+          modelID: send.reservationModelID,
+          attemptId: inherits ? send.heldFrom : send.attemptId,
+        }
+      : heldClaim !== undefined
+        ? { modelID, attemptId: heldClaim }
+        : undefined
+    // An extra send that the routing hold claimed by its own attempt admits
+    // is checked as that attempt's first send was.
+    const underHold =
+      !!account &&
+      !!sameLogin &&
+      heldExtraSend(
+        scope,
+        account,
+        send?.reservationModelID ?? modelID,
+        send?.login,
+      )
+    const extraRules = underHold ? undefined : scope.extraSend
     if (
       !account ||
       account.type !== route ||
-      !eligible(account, current, modelID, scope.sessionID, scope.extraSend) ||
+      !eligible(account, current, modelID, scope, extraRules) ||
+      (send && isRemoved(scope, send.routingLogin)) ||
+      (!underHold &&
+        confirmedBlocker(
+          scope,
+          account,
+          modelID,
+          !!scope.extraSend || !sameLogin,
+          Date.now(),
+          send?.login,
+          reservation,
+        )) ||
       (scope.extraSend &&
         (credentialFor(account) !== scope.extraSend.credentialId ||
-          exhaustionInForce(scope, account, current, modelID, true)))
+          (!underHold &&
+            exhaustionInForce(scope, account, current, modelID, true))))
     ) {
       onRefusal?.(
         !account || !nativeAccountCanServe(account)
@@ -911,18 +1751,31 @@ export function createNativeAnthropicSource(
       )
       return false
     }
-    if (route === 'api') {
-      const main = current.accounts.find(
-        (row) => row.id === 'main' && row.type === 'oauth',
+    // Credential lookup and final admission both need the reservation. Final
+    // admission claims it for this send's attempt, with no await since the
+    // check above, so no other attempt can use it; the claim ends with the
+    // attempt. Preparing the same send again finds its own claim.
+    if (
+      send &&
+      reservation &&
+      !scope.extraSend &&
+      sameLogin &&
+      hasRoutingReservation(
+        scope,
+        account,
+        reservation.modelID,
+        send.login,
+        reservation.attemptId,
       )
-      if (
-        !(
-          !!main &&
-          stickyQuotaSnapshotIsFresh(main.quota, current.policyStorage) &&
-          quotaSnapshotIsExhausted(main.quota)
-        )
-      )
-        return false
+    ) {
+      const claimed = reservationFor(scope)
+      if (claimed) {
+        claimed.claimedBy = send.attemptId
+        if (inherits) {
+          delete claimed.heldRetry
+          delete claimed.sent
+        }
+      }
     }
     return { snapshot: current, account }
   }
@@ -953,6 +1806,7 @@ export function createNativeAnthropicSource(
     snapshot: NativeAccountSnapshot,
     direct: boolean,
     route: 'oauth' | 'api',
+    signal: AbortSignal,
   ) => {
     // The gateway is read once per authorization; the adapter uses this
     // value for the send. The URL is not known yet, so the dispatch below is
@@ -985,7 +1839,7 @@ export function createNativeAnthropicSource(
       }
     // Account and status data exclude the relay secret. Obtain it through the
     // private transport accessor immediately before preparing the send.
-    const relay = await runtime.getRelayConfig()
+    const relay = await raceWithSignal(signal, () => runtime.getRelayConfig())
     if (!relay)
       throw new Error(
         'request refused: native HTTP relay configuration is unavailable',
@@ -1070,7 +1924,7 @@ export function createNativeAnthropicSource(
       lineage: nativeLocalQuotaLineage(binding),
       accountUuid: binding.identity,
       entry: { quota, checkedAt, refreshAfter: checkedAt },
-      generalExhausted: nativePollQuotaGenerallyExhausted(quota),
+      generalExhausted: false,
       routeBeforeSave: true,
     }
     return runtime.quotaObservations.hold(state.account.id, observation)
@@ -1102,11 +1956,33 @@ export function createNativeAnthropicSource(
     )
   }
 
+  const queueDirectResend = (
+    input: NativeAnthropicAttemptContext<NativeSourceProvenance>,
+    state: State,
+  ) => {
+    const reason = `relay-direct:${input.attemptId}`
+    if (!retries.has(reason)) {
+      retries.set(reason, {
+        scope: retryScope(input),
+        reason,
+        accountId: input.accountId,
+        account: state.account,
+        direct: true,
+        retry: false,
+        ...(state.paidUse && { paidUse: state.paidUse }),
+      })
+      boundRetries()
+      linkHeldRetry(input, reason)
+    }
+    return { reason }
+  }
+
   const source: NativeSource = {
     async allowsDirectRefusalRetry(input) {
       return (
         states.get(input.provenance)?.relayFallback === true &&
-        (await runtime.getRelayConfig())?.fallbackToDirect === true
+        (await raceWithSignal(input.signal, () => runtime.getRelayConfig()))
+          ?.fallbackToDirect === true
       )
     },
     isRefusalFallbackCurrent(input) {
@@ -1165,24 +2041,32 @@ export function createNativeAnthropicSource(
     },
     beginRealTurn: options.beginRealTurn,
     async chooseAccount(
-      input: ChooseAccountInput,
+      choice: ChooseAccountInput,
+      hostRequestId?: string,
     ): Promise<ChooseAccountResult> {
+      // The request this choice serves keeps its own removed logins and
+      // routing reservation.
+      const input: ChooseAccountInput & RequestChain =
+        hostRequestId === undefined ? choice : { ...choice, hostRequestId }
       // Credential maintenance and quota readings may occur without selecting
       // an account. Returning undefined must not consume a pending retry,
       // queue an account choice, or create, move or delete a session pin.
       const active = controller(input)
+      const { signal } = active
+      dropPaidChoice(input)
+      signal.throwIfAborted()
       options.onOwnedRequest?.()
-      const modelID = remapModelId(
-        (await options.resolveModelId?.(input)) ?? input.modelID,
-      )
-      let snapshot = await runtime.read(modelID)
+      const modelID = await resolveModel(input, signal)
+      let snapshot = await readSnapshot(signal, modelID)
+      signal.throwIfAborted()
       syncDumpEnabled(snapshot)
-      active.signal.throwIfAborted()
       // Account selection rejects a WebSocket relay before any OAuth token
       // refresh or retrieval starts.
       assertTransport(snapshot, gateway())
       if (snapshot.mode === 'claustrum') {
-        snapshot = await readNativeAccountsForRequest(runtime, active.signal)
+        snapshot = await raceWithSignal(signal, () =>
+          readNativeAccountsForRequest(runtime, signal),
+        )
         snapshot = {
           ...snapshot,
           policyStorage:
@@ -1215,499 +2099,789 @@ export function createNativeAnthropicSource(
             // Admission: for a vault account the runtime may answer from its
             // cached insula reading (the vault daemon's quota monitor), then
             // polls on a miss; it never refreshes that cache here.
-            await runtime.fetchQuota(
-              account.id,
-              options.fetch,
-              active.signal,
-              undefined,
-              'admission',
+            await raceWithSignal(signal, () =>
+              runtime.fetchQuota(
+                account.id,
+                options.fetch,
+                active.signal,
+                undefined,
+                'admission',
+              ),
             )
             refreshed = true
           } catch {
             active.signal.throwIfAborted()
           }
         }
-        if (refreshed) snapshot = await runtime.read(modelID)
+        if (refreshed) snapshot = await readSnapshot(signal, modelID)
         active.signal.throwIfAborted()
       }
+      const retryReason = input.rerouteFrom?.limit.reason
       if (
-        input.rerouteFrom &&
-        /^(vault-newer|local-newer|relay-direct):/.test(
-          input.rerouteFrom.limit.reason,
-        )
+        retryReason &&
+        /^(vault-newer|local-newer|relay-direct):/.test(retryReason)
       )
         return undefined
-      if (input.phase === 'request') servedTurns.delete(input.sessionID)
-      const assignment = await routerFor(snapshot).readAssignment(
-        input.sessionID,
+      if (input.phase === 'request') {
+        servedTurns.delete(input.sessionID)
+        clearRemovals(input)
+      }
+      const lastRefuser = input.rerouteFrom?.accountId
+      const sharedRouting = hasSharedRouting()
+      const heldUntil = sharedRouting
+        ? heldRetryUntil(input, snapshot, modelID)
+        : undefined
+      // Wait only until the original hold expires. Asking again would clear
+      // the routing admission that lets the refused login retry.
+      if (heldUntil !== undefined)
+        return startAccountLimitHold(
+          input.sessionID,
+          Math.max(0, heldUntil - Date.now()),
+        )
+      // This request has moved on from its routing hold. Other requests in
+      // the session keep theirs.
+      dropReservation(input)
+      const failure = sharedRouting
+        ? sharedQuotaFailure(input, snapshot, modelID, true)
+        : undefined
+      const proved = failure?.kind === 'proved' ? failure : undefined
+      const retainDelay = (account: NativeAccountView) =>
+        failure?.kind === 'unconfirmed' && sameAccount(account, failure.account)
+          ? failure.delayMs
+          : undefined
+      const localLimitHold = (
+        account: NativeAccountView,
+        holdUntilMs: number,
+      ) => {
+        permitHeldAdmission(input, account, modelID, holdUntilMs)
+        return startAccountLimitHold(
+          input.sessionID,
+          Math.max(0, holdUntilMs - Date.now()),
+        )
+      }
+      const assignment = await raceWithSignal(signal, () =>
+        routerFor(snapshot).readAssignment(input.sessionID),
       )
       active.signal.throwIfAborted()
-      const advice = await routingRelay.accountFor(
-        input.sessionID,
-        modelID,
-        routingCandidates(snapshot.accounts),
-        {
-          // OpenCode times this middleware without aborting it and offers no
-          // pre-send retry. Waiting longer leaves the routing wait running
-          // after the host returns a generic header timeout.
-          capacityWait:
-            input.phase === 'retry'
-              ? { maxInRequestMs: 0 }
-              : {
-                  maxInRequestMs: CAPACITY_WAIT_BUDGET_MS,
-                  stopWithinBudget: true,
-                },
-          signal: active.signal,
-          warmCredentialId: routingWarmCredential(
-            snapshot.accounts,
-            assignment,
-            input.sessionID,
-          ),
-        },
+      const continueFrom =
+        proved?.exhausted &&
+        proved.account.accountIdentity &&
+        nativeAccountCanServe(proved.account) &&
+        !isRemoved(input, proved.account)
+          ? {
+              ...proved.exhausted,
+              accountIdentity: proved.account.accountIdentity,
+              credentialId: proved.account.credentialId,
+              observedAtMs: proved.observedAtMs,
+            }
+          : undefined
+      if (
+        proved?.holdUntilMs !== undefined &&
+        !continueFrom &&
+        nativeAccountCanServe(proved.account) &&
+        !isRemoved(input, proved.account)
       )
+        return localLimitHold(proved.account, proved.holdUntilMs)
+      // An exhausted window with no routing pool name cannot go on the wire.
+      // If no hold or continue applies, leave the failed login out of the ask.
+      const refusedStatus = input.rerouteFrom?.limit.status
+      const served =
+        lastRefuser === undefined
+          ? undefined
+          : servedAccounts.get(key(input, lastRefuser))
+      const refusedLogin =
+        input.phase === 'retry' && lastRefuser !== undefined
+          ? ((served?.scope.hostRequestId === input.hostRequestId
+              ? served?.account
+              : undefined) ??
+            snapshot.accounts.find((account) => account.id === lastRefuser))
+          : undefined
+      // The slot may now hold another login, or the refuser may have moved.
+      // Use the login that actually went out when the host identified its chain.
+      const lastRefuserLogin =
+        (lastRefuser === undefined
+          ? undefined
+          : triedFor(input)?.get(lastRefuser)) ??
+        (refusedLogin &&
+        (refusedLogin.accountIdentity || refusedLogin.credentialId)
+          ? routingLoginKey(refusedLogin)
+          : undefined)
+      const isLastRefuser = (account: NativeAccountView) =>
+        lastRefuserLogin === undefined
+          ? account.id === lastRefuser
+          : routingLoginKey(account) === lastRefuserLogin
+      const removal =
+        sharedRouting &&
+        refusedLogin?.type === 'oauth' &&
+        isLastRefuser(refusedLogin) &&
+        (isRemovalStatus(refusedStatus, snapshot.policyStorage) ||
+          (refusedStatus === 429 &&
+            !continueFrom &&
+            (failure?.kind !== 'unconfirmed' || failure.delayMs === undefined)))
+      if (removal) removeLogin(input, refusedLogin)
+      const offeredAccounts = (view: NativeAccountSnapshot) =>
+        routingCandidates(view.accounts).filter((row) => !isRemoved(input, row))
+      const candidates = offeredAccounts(snapshot)
+      let answeredOffer = candidates
+      const askOptions = {
+        // OpenCode times this middleware without aborting it and offers no
+        // pre-send retry. Waiting longer leaves the routing wait running
+        // after the host returns a generic header timeout.
+        capacityWait:
+          input.phase === 'retry'
+            ? { maxInRequestMs: 0 }
+            : {
+                maxInRequestMs: CAPACITY_WAIT_BUDGET_MS,
+                stopWithinBudget: true as const,
+              },
+        signal: active.signal,
+        warmCredentialId: routingWarmCredential(
+          candidates,
+          assignment,
+          input.sessionID,
+        ),
+      }
+      const noOffer =
+        hasRemovals(input) &&
+        !candidates.some((account) => account.accountIdentity)
+      if (noOffer)
+        routingRelay.override(input.sessionID, 'no remaining account to offer')
+      const advice = noOffer
+        ? undefined
+        : await raceWithSignal(signal, async () => {
+            try {
+              if (!continueFrom)
+                return await routingRelay.accountFor(
+                  input.sessionID,
+                  modelID,
+                  candidates,
+                  {
+                    ...askOptions,
+                    requestId: hostRequestId,
+                    waitsForSelection:
+                      input.phase === 'request' &&
+                      !routingHasHeldAccount(
+                        assignment,
+                        candidates,
+                        snapshot.mode,
+                        modelID,
+                        input.modelID,
+                      ),
+                    refreshSelectionOffer: async () => {
+                      const fresh = await readSnapshot(signal, modelID)
+                      assertTransport(fresh, gateway())
+                      // Routing can answer with a login that joined during the wait.
+                      answeredOffer = offeredAccounts(fresh)
+                      return {
+                        candidates: answeredOffer,
+                        warmCredentialId: routingWarmCredential(
+                          answeredOffer,
+                          routerFor(fresh).peekAssignment(input.sessionID),
+                          input.sessionID,
+                        ),
+                      }
+                    },
+                  },
+                )
+              // Response handling has already scheduled the exhausted report.
+              return await routingRelay.continueAfterLimit(
+                input.sessionID,
+                modelID,
+                candidates,
+                continueFrom,
+                askOptions,
+              )
+            } catch (error) {
+              if (
+                input.phase !== 'retry' ||
+                !(error instanceof RoutingRefusalError)
+              )
+                throw error
+              // The host will not retry a refused ask; capacity text must
+              // tell the user to retry manually rather than promise a retry.
+              const refusal =
+                error.code === 'concurrency_full'
+                  ? new RoutingRefusalError(
+                      {
+                        code: error.code,
+                        resetsAtMs: error.resetsAtMs,
+                        retryAfterSecs: error.retryAfterSecs,
+                      },
+                      Date.now(),
+                      true,
+                      error.reason,
+                    )
+                  : error
+              retryRoutingRefusals.add(refusal)
+              throw refusal
+            }
+          })
       active.signal.throwIfAborted()
       if (advice) {
-        snapshot = await runtime.read(modelID)
+        snapshot = await readSnapshot(signal, modelID)
         active.signal.throwIfAborted()
         assertTransport(snapshot, gateway())
       }
-      const { oauth, policies, validationWaits, declines } = await oauthPool(
-        input,
-        snapshot,
-        modelID,
-        active,
-      )
-      const lastRefuser = input.rerouteFrom?.accountId
-      const excluded = input.phase === 'retry' ? input.excluded : undefined
-      const previouslyRefused = (account: NativeAccountView) =>
-        excluded?.includes(account.id)
-      const checkedHostBlockers = new Map<
-        string,
-        NonNullable<RetryAccountCandidate['hostBlocker']> | null
-      >()
-      const blockerFor = (account: NativeAccountView) => {
-        const blocker = exhaustionInForce(
+      // A paid route's poll can show that main still has quota after
+      // all. The choice then runs once more with that fresh reading.
+      let rechecked = false
+      for (;;) {
+        const { oauth, policies, validationWaits, declines } = await oauthPool(
           input,
-          account,
           snapshot,
           modelID,
-          input.phase === 'retry',
+          active,
         )
-        if (input.phase === 'retry')
-          checkedHostBlockers.set(account.id, blocker?.reason ?? null)
-        return blocker
-      }
-      const overriddenPolicies = new Map<string, NativeAccountPolicy>()
-      const retryPool = (routes: readonly NativeAccountView[]) => () => {
-        const eligibleIds = new Set(routes.map((account) => account.id))
-        const oauthIds = new Set(oauth.map((account) => account.id))
-        return snapshot.accounts
-          .filter((account) => account.type === 'oauth')
-          .map((account, order): RetryAccountCandidate => {
-            const id = account.id
-            const policy = overriddenPolicies.get(id) ?? policies.get(id)
-            const limits = policy?.quotaPolicyLimits
-            const blocker = checkedHostBlockers.get(id)
-            const ineligibleReason: WarmRetryRejection | undefined =
-              eligibleIds.has(id)
-                ? undefined
-                : id === lastRefuser
-                  ? 'excluded'
-                  : (limits?.[0] ??
-                    (blocker
-                      ? 'quota-exhausted'
-                      : !oauthIds.has(id)
-                        ? 'credential-unavailable'
-                        : excluded?.includes(id)
-                          ? 'excluded'
-                          : 'not-candidate'))
-            return {
-              candidate: {
-                accountId: id,
-                order,
-                quota: account.quota ?? { kind: 'unknown' },
-              },
-              hostBlocker: blocker,
-              policyLimits: limits,
-              ineligibleReason,
+        const excluded = input.phase === 'retry' ? input.excluded : undefined
+        const previouslyRefused = (account: NativeAccountView) =>
+          account.id === lastRefuser
+            ? isLastRefuser(account)
+            : excluded?.includes(account.id)
+        const checkedHostBlockers = new Map<
+          string,
+          NonNullable<RetryAccountCandidate['hostBlocker']> | null
+        >()
+        const blockerFor = (account: NativeAccountView) => {
+          const blocker = exhaustionInForce(
+            input,
+            account,
+            snapshot,
+            modelID,
+            input.phase === 'retry',
+          )
+          if (input.phase === 'retry')
+            checkedHostBlockers.set(account.id, blocker?.reason ?? null)
+          return blocker
+        }
+        const overriddenPolicies = new Map<string, NativeAccountPolicy>()
+        const retryPool = (routes: readonly NativeAccountView[]) => () => {
+          const eligibleIds = new Set(routes.map((account) => account.id))
+          const oauthIds = new Set(oauth.map((account) => account.id))
+          return snapshot.accounts
+            .filter((account) => account.type === 'oauth')
+            .map((account, order): RetryAccountCandidate => {
+              const id = account.id
+              const policy = overriddenPolicies.get(id) ?? policies.get(id)
+              const limits = policy?.quotaPolicyLimits
+              const blocker = checkedHostBlockers.get(id)
+              const ineligibleReason: WarmRetryRejection | undefined =
+                eligibleIds.has(id)
+                  ? undefined
+                  : isLastRefuser(account) || isRemoved(input, account)
+                    ? 'excluded'
+                    : (limits?.[0] ??
+                      (blocker
+                        ? 'quota-exhausted'
+                        : !oauthIds.has(id)
+                          ? 'credential-unavailable'
+                          : previouslyRefused(account)
+                            ? 'excluded'
+                            : 'not-candidate'))
+              return {
+                candidate: {
+                  accountId: id,
+                  order,
+                  quota: account.quota ?? { kind: 'unknown' },
+                },
+                hostBlocker: blocker,
+                policyLimits: limits,
+                ineligibleReason,
+              }
+            })
+        }
+        const advisedAccountId =
+          advice &&
+          snapshot.accounts.find((row) => routingChoiceMatches(advice, row))?.id
+        let refusedRoutingPick = false
+        if (advice) {
+          const account = oauth.find((row) => routingChoiceMatches(advice, row))
+          const routes = oauth.map((row, order) => ({
+            accountId: row.id,
+            order,
+            quota: row.quota ?? { kind: 'unknown' as const },
+          }))
+          const supportedHold =
+            !advice.hold ||
+            (input.phase === 'retry' && !!account && isLastRefuser(account))
+          const implicitHoldUntil =
+            continueFrom &&
+            !advice.hold &&
+            routingChoiceMatches(advice, continueFrom)
+              ? proved?.holdUntilMs
+              : undefined
+          const retainMs =
+            account && isLastRefuser(account) ? retainDelay(account) : undefined
+          const acceptsRoutingPick = (pick: NativeAccountView) => {
+            if (confirmedBlocker(input, pick, modelID, true)) {
+              refusedRoutingPick = true
+              return false
             }
-          })
-      }
-      const advisedAccountId =
-        advice &&
-        snapshot.accounts.find((row) => routingChoiceMatches(advice, row))?.id
-      if (advice) {
-        const account = oauth.find((row) => routingChoiceMatches(advice, row))
-        const candidates = oauth.map((row, order) => ({
-          accountId: row.id,
-          order,
-          quota: row.quota ?? { kind: 'unknown' as const },
-        }))
-        const supportedHold =
-          !advice.hold ||
-          (input.phase === 'retry' && lastRefuser === account?.id)
-        const acceptsRoutingPick = (pick: NativeAccountView) => {
-          if (pick.id === lastRefuser) return false
-          if (input.phase !== 'retry') return true
-          if (blockerFor(pick)) return false
-          return (
-            !previouslyRefused(pick) ||
-            !oauth.some(
-              (row) =>
-                row.id !== lastRefuser &&
-                !previouslyRefused(row) &&
-                !blockerFor(row),
+            if (isLastRefuser(pick) && retainMs === undefined) return false
+            return input.phase !== 'retry' || !blockerFor(pick)
+          }
+          if (
+            account &&
+            answeredOffer.some((candidate) =>
+              routingChoiceMatches(advice, candidate),
+            ) &&
+            supportedHold &&
+            (advice.hold ||
+              implicitHoldUntil !== undefined ||
+              acceptsRoutingPick(account))
+          ) {
+            const selected = await runWithChildRequestSignal(signal, () =>
+              routerFor(snapshot).resolve({
+                sessionId: input.sessionID,
+                family: stickyRouteFamilyForModel(modelID),
+                modelId: modelID,
+                affinityModelId: input.modelID,
+                candidates: routes.filter(
+                  (row) => row.accountId === account.id,
+                ),
+                retainAccountIds: new Set([account.id]),
+                ...(snapshot.mode === 'claustrum'
+                  ? {
+                      accountIdentities: new Map([
+                        [account.id, advice.account_id],
+                      ]),
+                    }
+                  : {}),
+                storage: snapshot.policyStorage,
+                inputBytes: 1,
+                preserveOnNoCandidate: true,
+                routingAccountId: account.id,
+                preferWarmRetryAccount:
+                  input.phase === 'retry' &&
+                  !advice.hold &&
+                  implicitHoldUntil === undefined &&
+                  retainMs === undefined,
+                retryPool: retryPool([account]),
+              }),
             )
+            active.signal.throwIfAborted()
+            if (selected?.migrated && retainMs === undefined)
+              stickyQuotaRetries.clear(input.sessionID)
+            if (selected) {
+              if (implicitHoldUntil !== undefined)
+                return localLimitHold(account, implicitHoldUntil)
+              if (advice.hold) {
+                const routingWaitUntilMs =
+                  Date.now() + advice.hold.retry_after_ms
+                // The routing hold replaces any local hold this session had.
+                grantedHolds.delete(input.sessionID)
+                reserve(input, {
+                  accountId: account.id,
+                  accountIdentity: account.accountIdentity,
+                  login: confirmedRefusalLogin(account),
+                  routingWaitUntilMs,
+                  scopeKey: key({ ...input, modelID }, account.id),
+                })
+                startRoutingWait({
+                  sessionId: input.sessionID,
+                  reason: 'routing_hold',
+                  delayMs: advice.hold.retry_after_ms,
+                  nextMs: routingWaitUntilMs,
+                })
+                return { hold: { delayMs: advice.hold.retry_after_ms } }
+              }
+              if (retainMs !== undefined)
+                return startRateLimitHold(
+                  input.sessionID,
+                  retainMs,
+                  stickyQuotaRetries,
+                )
+              return selected.accountId
+            }
+          }
+          // OpenCode 2 can hold only when retrying the same refused account.
+          routingRelay.override(
+            input.sessionID,
+            !supportedHold
+              ? 'hold requires the same refused retry account'
+              : 'unknown account, credential or account policy',
+          )
+          // Discard quota exemptions before making our own subscription choice.
+          oauth.splice(
+            0,
+            oauth.length,
+            ...oauth.filter((account) => {
+              const policy = routingRelay.policy(
+                input.sessionID,
+                account,
+                snapshot,
+                modelID,
+              )
+              overriddenPolicies.set(account.id, policy)
+              return policy.status === 'allowed'
+            }),
           )
         }
+        // A refusal from a held account ends its hold unless this probe grants
+        // another one.
         if (
-          account &&
-          supportedHold &&
-          (advice.hold || acceptsRoutingPick(account))
-        ) {
-          const selected = await routerFor(snapshot).resolve({
+          input.rerouteFrom &&
+          grantedHolds.get(input.sessionID)?.accountId ===
+            input.rerouteFrom.accountId
+        )
+          grantedHolds.delete(input.sessionID)
+        if (proved?.holdUntilMs !== undefined) {
+          const account = snapshot.accounts.find(
+            (row) => isLastRefuser(row) && sameAccount(row, proved.account),
+          )
+          if (
+            account &&
+            nativeAccountCanServe(account) &&
+            !isRemoved(input, account)
+          )
+            return localLimitHold(account, proved.holdUntilMs)
+        }
+        const refused = oauth.find(isLastRefuser)
+        const retainMs = refused && retainDelay(refused)
+        if (retainMs !== undefined)
+          return startRateLimitHold(
+            input.sessionID,
+            retainMs,
+            stickyQuotaRetries,
+          )
+        const holdForTerminalPool = () => {
+          const terminal = terminalPoolDecision(
+            input,
+            snapshot,
+            modelID,
+            advice,
+          )
+          if (!terminal) return undefined
+          const hold: RetryHold = {
+            hold: {
+              kind: 'terminal',
+              delayMs: terminal.timing.resetWaitMs,
+              target: terminal.target,
+            },
+          }
+          terminalPoolHolds.add(hold)
+          startRoutingWait({
             sessionId: input.sessionID,
-            family: stickyRouteFamilyForModel(modelID),
-            modelId: modelID,
-            affinityModelId: input.modelID,
-            candidates: candidates.filter(
-              (row) => row.accountId === account.id,
-            ),
-            retainAccountIds: new Set([account.id]),
-            ...(snapshot.mode === 'claustrum'
-              ? {
-                  accountIdentities: new Map([[account.id, advice.account_id]]),
-                }
-              : {}),
-            storage: snapshot.policyStorage,
-            inputBytes: 1,
-            preserveOnNoCandidate: true,
-            routingAccountId: account.id,
-            preferWarmRetryAccount: input.phase === 'retry' && !advice.hold,
-            retryPool: retryPool([account]),
+            reason: 'account_free',
+            delayMs: hold.hold.delayMs,
+            nextMs: terminal.target,
           })
+          return hold
+        }
+        // Without a paid route, retain the usual terminal wait. Otherwise
+        // consider the wait only after subscriptions and the key are ruled out.
+        const hasPaidCandidate = !!paidCandidate(input, snapshot)
+        if (!hasPaidCandidate) {
+          const terminalHold = holdForTerminalPool()
+          if (terminalHold) return terminalHold
+        }
+        const hold = sharedRouting
+          ? undefined
+          : stickyHold(
+              input,
+              snapshot,
+              oauth,
+              modelID,
+              stickyQuotaRetries,
+              turnIds.get(input.sessionID) ?? input.kind,
+              (accountId, untilMs) => {
+                const account = oauth.find((row) => row.id === accountId)
+                grantedHolds.set(input.sessionID, {
+                  accountId,
+                  accountIdentity: account?.accountIdentity,
+                  untilMs,
+                  login: account && confirmedRefusalLogin(account),
+                })
+              },
+              (account) => refusalInForce(input, account, modelID, Date.now()),
+            )
+        if (hold) return hold
+        // After considering holds, leave out the last refuser and any account
+        // with confirmed exhaustion. Retry on an untried account first; only
+        // revisit an earlier refuser if no untried account can serve.
+        const exhausted: StickyQuotaBlocker[] = []
+        const usable = oauth.filter((account) => {
+          if (isLastRefuser(account)) return false
+          const blocked = blockerFor(account)
+          if (blocked) exhausted.push(blocked)
+          return !blocked
+        })
+        const untried = excluded
+          ? usable.filter((row) => !previouslyRefused(row))
+          : usable
+        const routes = untried.length ? untried : usable
+        const logLocalRetryChoice = (accountId: string) => {
+          if (input.phase === 'retry')
+            logRetryAccountChoice({
+              sessionId: input.sessionID,
+              accountId,
+              family: stickyRouteFamilyForModel(modelID),
+              modelId: modelID,
+              storage: snapshot.policyStorage,
+              routingUsable: false,
+              routingAccountId: advisedAccountId,
+              pinnedAccountId: assignment?.accountId,
+              preferredAccountId: input.previousAccountId,
+              candidates: retryPool(routes),
+            })
+        }
+        // As in the vault refusal, a sign-in failure takes precedence over quota.
+        const quotaExplainsRefusal = () =>
+          exhausted.length > 0 &&
+          !snapshot.accounts.some(
+            (account) =>
+              account.type === 'oauth' &&
+              account.enabled &&
+              account.state === 'needs_reauth',
+          )
+        const exhaustedRefusal = () =>
+          createExhaustedNoRouteResponse({
+            exhausted,
+            storage: snapshot.policyStorage,
+            sessionId: input.sessionID,
+          })
+        const refusal = async (response: Response) => {
+          const details = quotaRefusalDetails(response)
+          if (details)
+            response = createQuotaRefusalResponse(
+              details.reason,
+              details.timing,
+              Date.now(),
+              {
+                retry: 'manual',
+                providerLimitNames: details.providerLimitNames,
+              },
+            )
+          return await raceWithSignal(signal, () =>
+            NativeVaultQuotaPolicyError.fromResponse(response),
+          )
+        }
+        // The sticky deadline decides when to move, not when to stop a turn
+        // whose entire eligible pool is exhausted. With no alternate route,
+        // let the host recheck the refused account in bounded gaps.
+        const poolHold = (): RetryHold | undefined => {
+          const delayMs = poolDecision(
+            input,
+            snapshot,
+            oauth,
+            modelID,
+            advice,
+          )?.delayMs
+          if (delayMs === undefined) return undefined
+          const held = oauth.find(isLastRefuser)
+          if (held) permitHeldAdmission(input, held, modelID)
+          startRoutingWait({
+            sessionId: input.sessionID,
+            reason: 'account_free',
+            delayMs,
+            nextMs: Date.now() + delayMs,
+          })
+          return { hold: { delayMs } }
+        }
+        if (getRoutingMode(snapshot.policyStorage) === 'sticky-balanced') {
+          const candidates = routes.map((account, order) => ({
+            accountId: account.id,
+            order,
+            quota: account.quota ?? { kind: 'unknown' as const },
+          }))
+          const selected = await runWithChildRequestSignal(signal, () =>
+            routerFor(snapshot).resolve({
+              sessionId: input.sessionID,
+              family: stickyRouteFamilyForModel(modelID),
+              modelId: modelID,
+              affinityModelId: input.modelID,
+              candidates,
+              retainAccountIds: new Set(routes.map((account) => account.id)),
+              // Vault routes are bound to the verified account UUID they served,
+              // so a route whose UUID changed (a replaced vault default) is
+              // re-placed instead of keeping another account's session pin. List
+              // every vault account with a UUID, even ones quota excludes from
+              // `candidates`. Local routes omit the map and keep their old pins.
+              ...(snapshot.mode === 'claustrum'
+                ? {
+                    accountIdentities: new Map(
+                      snapshot.accounts.flatMap((account) =>
+                        account.accountIdentity
+                          ? [[account.id, account.accountIdentity] as const]
+                          : [],
+                      ),
+                    ),
+                  }
+                : {}),
+              storage: snapshot.policyStorage,
+              inputBytes: 1,
+              preferredAccountId: input.previousAccountId,
+              preferWarmRetryAccount: input.phase === 'retry',
+              retryPool: retryPool(routes),
+              rejectedRoutingAccountId: advisedAccountId,
+              // A refusal leaves the host in charge; it must not clear its route.
+              preserveOnNoCandidate: true,
+            }),
+          )
           active.signal.throwIfAborted()
-          if (selected?.migrated) stickyQuotaRetries.clear(input.sessionID)
           if (selected) {
-            if (advice.hold) {
-              startRoutingWait({
-                sessionId: input.sessionID,
-                reason: 'routing_hold',
-                delayMs: advice.hold.retry_after_ms,
-                nextMs: Date.now() + advice.hold.retry_after_ms,
-              })
-              return { hold: { delayMs: advice.hold.retry_after_ms } }
-            }
+            if (
+              selected.migrated ||
+              (input.rerouteFrom &&
+                selected.accountId !== input.rerouteFrom.accountId)
+            )
+              stickyQuotaRetries.clear(input.sessionID)
             return selected.accountId
           }
+        } else {
+          const mode = getRoutingMode(snapshot.policyStorage)
+          const ordered =
+            mode === 'fallback-first'
+              ? [
+                  ...routes.filter((account) => account.id !== 'main'),
+                  ...routes.filter((account) => account.id === 'main'),
+                ]
+              : [
+                  ...routes.filter((account) => account.id === 'main'),
+                  ...routes.filter((account) => account.id !== 'main'),
+                ]
+          const warm =
+            input.phase === 'retry'
+              ? sessionCacheActivity.warmRetryAccount(
+                  input.sessionID,
+                  ordered,
+                  (account) => account.id,
+                )
+              : undefined
+          const selected = warm ?? ordered[0]
+          if (selected) {
+            logLocalRetryChoice(selected.id)
+            return selected.id
+          }
         }
-        // OpenCode 2 can hold only when retrying the same refused account.
-        routingRelay.override(
-          input.sessionID,
-          !supportedHold
-            ? 'hold requires the same refused retry account'
-            : 'unknown account, credential or account policy',
-        )
-        // Discard quota exemptions before making our own subscription choice.
-        oauth.splice(
-          0,
-          oauth.length,
-          ...oauth.filter((account) => {
-            const policy = routingRelay.policy(
-              input.sessionID,
-              account,
+        if (snapshot.mode === 'claustrum') {
+          const holdForPool = poolHold()
+          if (holdForPool) return holdForPool
+          let response: Response
+          try {
+            response = createNativeVaultNoRouteResponse({
               snapshot,
-              modelID,
-            )
-            overriddenPolicies.set(account.id, policy)
-            return policy.status === 'allowed'
-          }),
-        )
-      }
-      // A refusal from a held account ends its hold unless this probe grants
-      // another one.
-      if (
-        input.rerouteFrom &&
-        grantedHolds.get(input.sessionID)?.accountId ===
-          input.rerouteFrom.accountId
-      )
-        grantedHolds.delete(input.sessionID)
-      const terminal = await terminalPoolDecision(
-        input,
-        snapshot,
-        modelID,
-        advice,
-        active,
-      )
-      if (terminal) {
-        const hold: RetryHold = {
-          hold: {
-            kind: 'terminal',
-            delayMs: terminal.timing.resetWaitMs,
-            target: terminal.target,
-          },
+              sessionId: input.sessionID,
+              modelId: modelID,
+              policies,
+              providerBlockers: exhausted,
+              sticky:
+                getRoutingMode(snapshot.policyStorage) === 'sticky-balanced',
+            })
+          } catch (error) {
+            // The vault's no-route builder explains a refusal only by the user's
+            // own quota policy, such as the quota floor (the minimum remaining
+            // quota they set), and throws when none applies. Accounts left out
+            // because they're confirmed out of quota get the plain exhausted
+            // refusal instead, unless a sign-in failure explains it.
+            if (!(error instanceof NativeVaultNoAccountError)) throw error
+            if (!quotaExplainsRefusal()) throw error
+            response = exhaustedRefusal()
+          }
+          throw await refusal(response)
         }
-        terminalPoolHolds.add(hold)
-        startRoutingWait({
-          sessionId: input.sessionID,
-          reason: 'account_free',
-          delayMs: hold.hold.delayMs,
-          nextMs: terminal.target,
-        })
-        return hold
-      }
-      const hold = stickyHold(
-        input,
-        snapshot,
-        oauth,
-        modelID,
-        stickyQuotaRetries,
-        turnIds.get(input.sessionID) ?? input.kind,
-        (accountId, untilMs) =>
-          grantedHolds.set(input.sessionID, { accountId, untilMs }),
-        (account) => refusalInForce(input, account, modelID, Date.now()),
-      )
-      if (hold) return hold
-      // After considering holds, leave out the last refuser and any account
-      // with confirmed exhaustion. Retry on an untried account first; only
-      // revisit an earlier refuser if no untried account can serve.
-      const exhausted: StickyQuotaBlocker[] = []
-      const usable = oauth.filter((account) => {
-        if (account.id === lastRefuser) return false
-        const blocked = blockerFor(account)
-        if (blocked) exhausted.push(blocked)
-        return !blocked
-      })
-      const untried = excluded
-        ? usable.filter((row) => !previouslyRefused(row))
-        : usable
-      const routes = untried.length ? untried : usable
-      const logLocalRetryChoice = (accountId: string) => {
-        if (input.phase === 'retry')
-          logRetryAccountChoice({
-            sessionId: input.sessionID,
-            accountId,
-            family: stickyRouteFamilyForModel(modelID),
-            modelId: modelID,
-            storage: snapshot.policyStorage,
-            routingUsable: false,
-            routingAccountId: advisedAccountId,
-            pinnedAccountId: assignment?.accountId,
-            preferredAccountId: input.previousAccountId,
-            candidates: retryPool(routes),
-          })
-      }
-      // As in the vault refusal, a sign-in failure takes precedence over quota.
-      const quotaExplainsRefusal =
-        exhausted.length > 0 &&
-        !snapshot.accounts.some(
-          (account) =>
-            account.type === 'oauth' &&
-            account.enabled &&
-            account.state === 'needs_reauth',
-        )
-      const exhaustedRefusal = () =>
-        createExhaustedNoRouteResponse({
-          exhausted,
-          storage: snapshot.policyStorage,
-          sessionId: input.sessionID,
-        })
-      const refusal = async (response: Response) => {
-        const details = quotaRefusalDetails(response)
-        if (details)
-          response = createQuotaRefusalResponse(
-            details.reason,
-            details.timing,
-            Date.now(),
-            { retry: 'manual', providerLimitNames: details.providerLimitNames },
-          )
-        return await NativeVaultQuotaPolicyError.fromResponse(response)
-      }
-      // The sticky deadline decides when to move, not when to stop a turn
-      // whose entire eligible pool is exhausted. With no alternate route,
-      // let the host recheck the refused account in bounded gaps.
-      const poolHold = (): RetryHold | undefined => {
-        const delayMs = poolDecision(
-          input,
-          snapshot,
-          oauth,
-          modelID,
-          advice,
-        )?.delayMs
-        if (delayMs === undefined) return undefined
-        startRoutingWait({
-          sessionId: input.sessionID,
-          reason: 'account_free',
-          delayMs,
-          nextMs: Date.now() + delayMs,
-        })
-        return { hold: { delayMs } }
-      }
-      if (getRoutingMode(snapshot.policyStorage) === 'sticky-balanced') {
-        const candidates = routes.map((account, order) => ({
-          accountId: account.id,
-          order,
-          quota: account.quota ?? { kind: 'unknown' as const },
-        }))
-        const selected = await routerFor(snapshot).resolve({
-          sessionId: input.sessionID,
-          family: stickyRouteFamilyForModel(modelID),
-          modelId: modelID,
-          affinityModelId: input.modelID,
-          candidates,
-          retainAccountIds: new Set(routes.map((account) => account.id)),
-          // Vault routes are bound to the verified account UUID they served,
-          // so a route whose UUID changed (a replaced vault default) is
-          // re-placed instead of keeping another account's session pin. List
-          // every vault account with a UUID, even ones quota excludes from
-          // `candidates`. Local routes omit the map and keep their old pins.
-          ...(snapshot.mode === 'claustrum'
-            ? {
-                accountIdentities: new Map(
-                  snapshot.accounts.flatMap((account) =>
-                    account.accountIdentity
-                      ? [[account.id, account.accountIdentity] as const]
-                      : [],
-                  ),
-                ),
-              }
-            : {}),
-          storage: snapshot.policyStorage,
-          inputBytes: 1,
-          preferredAccountId: input.previousAccountId,
-          preferWarmRetryAccount: input.phase === 'retry',
-          retryPool: retryPool(routes),
-          rejectedRoutingAccountId: advisedAccountId,
-          // A refusal leaves the host in charge; it must not clear its route.
-          preserveOnNoCandidate: true,
-        })
-        active.signal.throwIfAborted()
-        if (selected) {
-          if (
-            selected.migrated ||
-            (input.rerouteFrom &&
-              selected.accountId !== input.rerouteFrom.accountId)
-          )
-            stickyQuotaRetries.clear(input.sessionID)
-          return selected.accountId
-        }
-      } else {
-        const mode = getRoutingMode(snapshot.policyStorage)
-        const ordered =
-          mode === 'fallback-first'
-            ? [
-                ...routes.filter((account) => account.id !== 'main'),
-                ...routes.filter((account) => account.id === 'main'),
-              ]
-            : [
-                ...routes.filter((account) => account.id === 'main'),
-                ...routes.filter((account) => account.id !== 'main'),
-              ]
-        const warm =
-          input.phase === 'retry'
-            ? sessionCacheActivity.warmRetryAccount(
-                input.sessionID,
-                ordered,
-                (account) => account.id,
-              )
-            : undefined
-        const selected = warm ?? ordered[0]
-        if (selected) {
-          logLocalRetryChoice(selected.id)
-          return selected.id
-        }
-      }
-      if (snapshot.mode === 'claustrum') {
-        const holdForPool = poolHold()
-        if (holdForPool) return holdForPool
-        let response: Response
-        try {
-          response = createNativeVaultNoRouteResponse({
+        if (!advice) {
+          let savedZeroDisproved = false
+          const api = await paidFallback(
+            input,
             snapshot,
-            sessionId: input.sessionID,
+            paidProbe(active),
+            () => {
+              savedZeroDisproved = true
+            },
+            (choice) => rememberPaidChoice(input, choice),
+          )
+          if (savedZeroDisproved && !rechecked) {
+            // The poll showed main has room that the saved reading missed. Choose
+            // again from a re-read snapshot, with a fresh paid poll per key
+            // (paidProbe is created anew for each pass).
+            rechecked = true
+            snapshot = await readSnapshot(signal, modelID)
+            active.signal.throwIfAborted()
+            assertTransport(snapshot, gateway())
+            continue
+          }
+          if (api?.choice) {
+            logLocalRetryChoice(api.choice.accountId)
+            return api.choice.accountId
+          }
+          if (hasPaidCandidate) {
+            const terminalHold = holdForTerminalPool()
+            if (terminalHold) return terminalHold
+          }
+          const holdForPool = poolHold()
+          if (holdForPool) return holdForPool
+          if (api?.exhausted && !exhausted.length) {
+            // The refused login can be absent from the subscription pool.
+            // Its poll still explains the refusal when all keys were taken.
+            const blocked = stickyQuotaBlockerInForce({
+              quota: api.exhausted,
+              modelId: modelID,
+              now: Date.now(),
+            })
+            if (blocked) exhausted.push(blocked)
+          }
+        }
+        // Explain the earliest check only for a login that could otherwise serve.
+        let earliestCheck = Infinity
+        for (const { account, retryAt } of validationWaits)
+          if (
+            !isLastRefuser(account) &&
+            !blockerFor(account) &&
+            routingRelay.policy(input.sessionID, account, snapshot, modelID)
+              .status === 'allowed'
+          )
+            earliestCheck = Math.min(earliestCheck, retryAt)
+        const validationMessage = Number.isFinite(earliestCheck)
+          ? formatNativeValidationBackoffMessage(formatPrimeTime(earliestCheck))
+          : undefined
+        if (declines.length) {
+          const quotaReason =
+            !advice && quotaExplainsRefusal()
+              ? quotaRefusalDetails(exhaustedRefusal())?.reason
+              : undefined
+          const reauth = createNativeLocalNoRouteError({
+            snapshot,
             modelId: modelID,
+            declinedIds: declines
+              .filter(
+                (account) =>
+                  routingRelay.policy(
+                    input.sessionID,
+                    account,
+                    snapshot,
+                    modelID,
+                  ).status === 'allowed',
+              )
+              .map((account) => account.id),
             policies,
-            providerBlockers: exhausted,
             sticky:
               getRoutingMode(snapshot.policyStorage) === 'sticky-balanced',
+            otherReasons: [quotaReason, validationMessage].filter(
+              (reason) => reason !== undefined,
+            ),
           })
-        } catch (error) {
-          // The vault's no-route builder explains a refusal only by the user's
-          // own quota policy, such as the quota floor (the minimum remaining
-          // quota they set), and throws when none applies. Accounts left out
-          // because they're confirmed out of quota get the plain exhausted
-          // refusal instead, unless a sign-in failure explains it.
-          if (!(error instanceof NativeVaultNoAccountError)) throw error
-          if (!quotaExplainsRefusal) throw error
-          response = exhaustedRefusal()
+          if (reauth) throw reauth
         }
-        throw await refusal(response)
+        // With no routing advice, a local pool that is out of quota stops with a
+        // quota refusal that names the limit and its reset time.
+        if ((!advice || refusedRoutingPick) && quotaExplainsRefusal())
+          throw await refusal(exhaustedRefusal())
+        if (validationMessage) throw new Error(validationMessage)
+        return undefined
       }
-      if (!advice) {
-        const api = await paidFallback(input, snapshot, active)
-        if (api) {
-          logLocalRetryChoice(api)
-          return api
-        }
-        const holdForPool = poolHold()
-        if (holdForPool) return holdForPool
-      }
-      // Explain the earliest check only for a login that could otherwise serve.
-      let earliestCheck = Infinity
-      for (const { account, retryAt } of validationWaits)
-        if (
-          account.id !== lastRefuser &&
-          !blockerFor(account) &&
-          routingRelay.policy(input.sessionID, account, snapshot, modelID)
-            .status === 'allowed'
-        )
-          earliestCheck = Math.min(earliestCheck, retryAt)
-      const validationMessage = Number.isFinite(earliestCheck)
-        ? formatNativeValidationBackoffMessage(formatPrimeTime(earliestCheck))
-        : undefined
-      if (declines.length) {
-        const quotaReason =
-          !advice && quotaExplainsRefusal
-            ? quotaRefusalDetails(exhaustedRefusal())?.reason
-            : undefined
-        const reauth = createNativeLocalNoRouteError({
-          snapshot,
-          modelId: modelID,
-          declinedIds: declines
-            .filter(
-              (account) =>
-                routingRelay.policy(input.sessionID, account, snapshot, modelID)
-                  .status === 'allowed',
-            )
-            .map((account) => account.id),
-          policies,
-          sticky: getRoutingMode(snapshot.policyStorage) === 'sticky-balanced',
-          otherReasons: [quotaReason, validationMessage].filter(
-            (reason) => reason !== undefined,
-          ),
-        })
-        if (reauth) throw reauth
-      }
-      // With no routing advice, a local pool that is out of quota stops with a
-      // quota refusal that names the limit and its reset time.
-      if (!advice && quotaExplainsRefusal)
-        throw await refusal(exhaustedRefusal())
-      if (validationMessage) throw new Error(validationMessage)
-      return undefined
     },
     dropChoice() {
-      // Account choices retain no authorization. Session routing pins outlive
-      // an unused choice; same-account recoveries have their own release hook.
+      // Session routing pins outlive an unused choice. The end of the named
+      // request drops any unclaimed paid proof.
     },
     async retrySameAccount(input) {
       if (input.continuation === 'interrupted-read') {
         const served = servedAccounts.get(key(input, input.accountId))
-        if (!served) return undefined
+        // A new paid attempt must go through the chooser's own usage check.
+        if (!served || served.account.type === 'api') return undefined
         const active = controller(input)
-        const modelID = remapModelId(
-          (await options.resolveModelId?.(input)) ?? input.modelID,
-        )
-        const snapshot = await runtime.read(modelID)
+        const modelID = await resolveModel(input, active.signal)
+        const snapshot = await readSnapshot(active.signal, modelID)
         active.signal.throwIfAborted()
         assertTransport(snapshot, gateway())
         const account = snapshot.accounts.find(
@@ -1715,7 +2889,7 @@ export function createNativeAnthropicSource(
         )
         return account &&
           sameAccount(account, served.account) &&
-          eligible(account, snapshot, modelID, input.sessionID)
+          eligible(account, snapshot, modelID, input)
           ? { accountId: input.accountId }
           : undefined
       }
@@ -1730,10 +2904,8 @@ export function createNativeAnthropicSource(
       // on can never be handed to a later request.
       retries.delete(retry.reason)
       const active = controller(input)
-      const modelID = remapModelId(
-        (await options.resolveModelId?.(input)) ?? input.modelID,
-      )
-      const snapshot = await runtime.read(modelID)
+      const modelID = await resolveModel(input, active.signal)
+      const snapshot = await readSnapshot(active.signal, modelID)
       active.signal.throwIfAborted()
       assertTransport(snapshot, gateway())
       const account = snapshot.accounts.find(
@@ -1742,7 +2914,7 @@ export function createNativeAnthropicSource(
       if (
         !account ||
         !sameAccount(account, retry.account) ||
-        !eligible(account, snapshot, modelID, input.sessionID)
+        !eligible(account, snapshot, modelID, input)
       )
         return undefined
       const queueKey = key(input, input.accountId)
@@ -1759,24 +2931,66 @@ export function createNativeAnthropicSource(
         queue?.findIndex((retry) => retry.reason === input.limit?.reason) ?? -1
       if (index !== -1) queue?.splice(index, 1)
       if (queue?.length === 0) recoveries.delete(queueKey)
+      dropHeldRetry(input.sessionID, input.limit.reason)
     },
     async authorizeAccount(scope, accountId, onRefusal) {
+      const paidChoice = scope.extraSend
+        ? undefined
+        : takePaidChoice(scope, accountId)
       const active = controller(scope)
+      const { signal } = active
       const { extraSend } = scope
       const modelID = extraSend
         ? scope.modelID
-        : remapModelId((await options.resolveModelId?.(scope)) ?? scope.modelID)
-      const snapshot = await runtime.read(modelID)
+        : await resolveModel(scope, signal)
+      const snapshot = await readSnapshot(signal, modelID)
+      signal.throwIfAborted()
       syncDumpEnabled(snapshot)
-      active.signal.throwIfAborted()
       assertTransport(snapshot, gateway())
       const account = snapshot.accounts.find((row) => row.id === accountId)
+      const queueKey = key(scope, accountId)
+      const queue = extraSend ? undefined : recoveries.get(queueKey)
+      // A host retry that makes an attempt's send again (the relay's direct
+      // resend or the rotated-credential resend) is admitted under the
+      // routing hold that attempt claimed, and under no other.
+      const held = reservationFor(scope)
+      const nextIndex =
+        queue?.findIndex(
+          (retry) =>
+            retry.account.type !== 'api' ||
+            (!!scope.hostRequestId &&
+              retry.scope.hostRequestId === scope.hostRequestId),
+        ) ?? -1
+      const next = nextIndex >= 0 ? queue?.[nextIndex] : undefined
+      const heldClaim =
+        next !== undefined &&
+        held?.heldRetry !== undefined &&
+        held.heldRetry === next.reason
+          ? held.claimedBy
+          : undefined
+      // An extra send that the routing hold claimed by its own attempt admits
+      // is checked as that attempt's first send was.
+      const underHold = !!account && heldExtraSend(scope, account, modelID)
+      const extraRules = underHold ? undefined : extraSend
       if (
         !account ||
-        !eligible(account, snapshot, modelID, scope.sessionID, extraSend) ||
+        !eligible(account, snapshot, modelID, scope, extraRules) ||
+        (!underHold &&
+          confirmedBlocker(
+            scope,
+            account,
+            modelID,
+            !!extraSend,
+            Date.now(),
+            undefined,
+            heldClaim === undefined
+              ? undefined
+              : { modelID, attemptId: heldClaim },
+          )) ||
         (extraSend &&
           (credentialFor(account) !== extraSend.credentialId ||
-            exhaustionInForce(scope, account, snapshot, modelID, true)))
+            (!underHold &&
+              exhaustionInForce(scope, account, snapshot, modelID, true))))
       ) {
         onRefusal?.(
           !account || !nativeAccountCanServe(account)
@@ -1785,11 +2999,29 @@ export function createNativeAnthropicSource(
         )
         return undefined
       }
-      const queueKey = key(scope, accountId)
-      const queue = extraSend ? undefined : recoveries.get(queueKey)
-      const choice = queue?.shift()
+      const choice = nextIndex >= 0 ? queue?.splice(nextIndex, 1)[0] : undefined
       if (queue?.length === 0) recoveries.delete(queueKey)
       if (choice && !sameAccount(account, choice.account)) return undefined
+      // The chooser's poll permits a new paid send. A relay's direct resend
+      // instead continues the existing use of the same key.
+      const paidResend = choice?.paidUse
+      if (
+        account.type === 'api' &&
+        (paidResend
+          ? paidKeyInUse(scope, accountId) !== paidResend
+          : !paidChoice)
+      ) {
+        onRefusal?.('account-policy')
+        return undefined
+      }
+      // Another authorization may claim the same key before this lookup
+      // finishes. Nothing was sent, so let the host retry with a fresh choice.
+      if (
+        account.type === 'api' &&
+        !paidResend &&
+        paidKeyInUse(scope, accountId)
+      )
+        throw new NativeTransientAccountError()
       const {
         dispatch,
         relayFallback,
@@ -1800,10 +3032,12 @@ export function createNativeAnthropicSource(
           extraSend?.kind === 'refusal' ||
           choice?.direct === true,
         account.type,
+        signal,
       )
       const gatewayField = sendGateway ? { gateway: sendGateway } : {}
       active.signal.throwIfAborted()
       if (choice?.auth) {
+        const served = states.get(choice.auth.provenance)
         if (
           !(await admitted(
             accountId,
@@ -1812,24 +3046,31 @@ export function createNativeAnthropicSource(
             active,
             scope,
             onRefusal,
+            undefined,
+            heldClaim,
           ))
         )
           return undefined
-        const served = states.get(choice.auth.provenance)
         if (
           served?.receipt?.expiresAtMs !== undefined &&
           served.receipt.expiresAtMs !== null &&
           served.receipt.expiresAtMs < Date.now() + 300_000
         )
           return undefined
-        if (served)
+        if (served) {
+          // The prepared state copies the rejected send's; only this lookup
+          // says which claim, if any, the resend continues.
+          const { heldFrom: _earlier, ...rest } = served
           states.set(choice.auth.provenance, {
-            ...served,
+            ...rest,
             scope: { ...scope, modelID },
+            reservationModelID: modelID,
             account,
             active,
             relayFallback,
+            ...(heldClaim !== undefined && { heldFrom: heldClaim }),
           })
+        }
         recordServed(scope, account)
         if (choice.auth.route === 'api') return { ...choice.auth, dispatch }
         const { gateway: _earlier, ...auth } = choice.auth
@@ -1837,31 +3078,47 @@ export function createNativeAnthropicSource(
       }
       const common = {
         scope: { ...scope, modelID },
+        reservationModelID: modelID,
         active,
         account,
         retry: choice?.retry ?? false,
         relayFallback,
         quota: account.quota,
+        ...(heldClaim !== undefined && { heldFrom: heldClaim }),
       }
       if (account.type === 'api') {
-        const main = snapshot.accounts.find(
-          (row) => row.id === 'main' && row.type === 'oauth',
+        const material = await raceWithSignal(signal, () =>
+          runtime.authorizeApi(accountId, signal),
         )
-        if (
-          !main ||
-          !stickyQuotaSnapshotIsFresh(main.quota, snapshot.policyStorage) ||
-          !quotaSnapshotIsExhausted(main.quota)
-        )
-          return undefined
-        const material = await runtime.authorizeApi(accountId, active.signal)
         active.signal.throwIfAborted()
-        if (!(await admitted(accountId, modelID, 'api', active, scope)))
+        if (
+          !(await admitted(
+            accountId,
+            modelID,
+            'api',
+            active,
+            scope,
+            onRefusal,
+            undefined,
+            heldClaim,
+          ))
+        )
           return undefined
         const provenance: NativeSourceProvenance = {
           kind: 'api',
           subject: material.subject,
         }
-        states.set(provenance, common)
+        const paidUse = paidResend
+          ? paidKeyInUse(scope, accountId) === paidResend
+            ? paidResend
+            : undefined
+          : usePaidKey(scope, accountId)
+        if (!paidUse) {
+          if (!paidResend) throw new NativeTransientAccountError()
+          onRefusal?.('account-policy')
+          return undefined
+        }
+        states.set(provenance, { ...common, paidUse })
         recordServed(scope, account)
         const headers: HeaderEdits =
           material.authHeader === 'authorization-bearer'
@@ -1876,7 +3133,9 @@ export function createNativeAnthropicSource(
         }
       }
       if (account.source === 'vault') {
-        const receipt = await runtime.authorizeVault(accountId, active.signal)
+        const receipt = await raceWithSignal(signal, () =>
+          runtime.authorizeVault(accountId, signal),
+        )
         active.signal.throwIfAborted()
         if (
           (extraSend && receipt.credentialId !== extraSend.credentialId) ||
@@ -1894,6 +3153,8 @@ export function createNativeAnthropicSource(
             active,
             scope,
             onRefusal,
+            undefined,
+            heldClaim,
           ))
         )
           return undefined
@@ -1922,19 +3183,26 @@ export function createNativeAnthropicSource(
           ),
         }
       }
-      const material = await runtime.authorizeLocal(accountId, {
-        signal: active.signal,
-        policy: (row, view) =>
-          extraSend
-            ? extraSendPolicy(
-                row,
-                view,
-                modelID,
-                scope.sessionID,
-                extraSend.kind,
-              )
-            : routingRelay.policy(scope.sessionID, row, view, modelID),
-      })
+      const material = await raceWithSignal(signal, () =>
+        runtime.authorizeLocal(accountId, {
+          signal: active.signal,
+          policy: (row, view) =>
+            extraRules
+              ? extraSendPolicy(
+                  row,
+                  view,
+                  modelID,
+                  scope.sessionID,
+                  extraRules.kind,
+                )
+              : routingRelay.policy(
+                  scope.sessionID,
+                  withMainDisproof(row, view),
+                  view,
+                  modelID,
+                ),
+        }),
+      )
       active.signal.throwIfAborted()
       if (material.status !== 'usable') {
         const retryAt = nativeValidationRetryAt(material)
@@ -1947,7 +3215,16 @@ export function createNativeAnthropicSource(
         return undefined
       }
       if (
-        !(await admitted(accountId, modelID, 'oauth', active, scope, onRefusal))
+        !(await admitted(
+          accountId,
+          modelID,
+          'oauth',
+          active,
+          scope,
+          onRefusal,
+          undefined,
+          heldClaim,
+        ))
       )
         return undefined
       const provenance: NativeSourceProvenance = {
@@ -1972,16 +3249,13 @@ export function createNativeAnthropicSource(
     },
     async requestOptions(input, onRefusal) {
       const active = controller(input)
-      const snapshot = await runtime.read(input.modelID)
-      syncDumpEnabled(snapshot)
+      const snapshot = await readSnapshot(active.signal, input.modelID)
       active.signal.throwIfAborted()
+      syncDumpEnabled(snapshot)
       const account = snapshot.accounts.find(
         (row) => row.id === input.accountId,
       )
-      if (
-        !account ||
-        !eligible(account, snapshot, input.modelID, input.sessionID)
-      ) {
+      if (!account || !eligible(account, snapshot, input.modelID, input)) {
         onRefusal?.(
           !account || !nativeAccountCanServe(account)
             ? 'account-unavailable'
@@ -2013,9 +3287,16 @@ export function createNativeAnthropicSource(
           input.accountId,
           input.modelID,
           input.route,
-          state.active,
+          { signal: responseSignal(state, input.signal) },
           input,
           onRefusal,
+          {
+            login: servingLogin(input.provenance),
+            routingLogin: servingRoutingLogin(state, input.provenance),
+            attemptId: input.attemptId,
+            reservationModelID: state.reservationModelID ?? input.modelID,
+            ...(state.heldFrom !== undefined && { heldFrom: state.heldFrom }),
+          },
         ))
       if (!state || !admission)
         throw new Error(
@@ -2028,10 +3309,31 @@ export function createNativeAnthropicSource(
         scope: { ...state.scope, modelID: input.modelID },
       })
     },
-    isDumpEnabled: () => readDumpEnabled(),
+    commitRequest(input) {
+      // The send is now handed to the host. Its attempt keeps the claim until
+      // it ends, but the hold can no longer start another wait. The adapter
+      // calls this only for sends that passed final admission; extra sends
+      // never claim one.
+      const held = reservationFor(input)
+      if (held?.claimedBy !== undefined && held.claimedBy === input.attemptId)
+        held.sent = true
+      const state = states.get(input.provenance)
+      if (input.route === 'oauth' && state && input.hostRequestId)
+        rememberRoute({
+          ...input,
+          hostRequestId: input.hostRequestId,
+        }).set(
+          input.accountId,
+          routingLoginKey(servingRoutingLogin(state, input.provenance)),
+        )
+    },
+    isDumpEnabled: readDumpEnabled,
     onCompletedFallbackRequest: options.onCompletedFallbackRequest,
     onRequestPrepared: async (input) => {
-      const bodyText = await signRequestBody(input.bodyText)
+      const bodyText = await raceWithSignal(input.signal, () =>
+        signRequestBody(input.bodyText),
+      )
+      input.signal?.throwIfAborted()
       if (
         input.route === 'oauth' &&
         input.agent !== 'prime' &&
@@ -2053,14 +3355,19 @@ export function createNativeAnthropicSource(
           if (oldest !== undefined) cacheAttempts.delete(oldest)
         }
       }
+      // Refusal fallback publishes its own template. The live attempt above
+      // still needs to join the final wire request to the host's acceptance.
+      if (input.deferCacheTemplate) return
       const state = states.get(input.provenance)
-      return options.onRequestPrepared?.({
-        ...input,
-        bodyText,
-        ...(state?.snapshot && {
-          admission: { snapshot: state.snapshot, account: state.account },
+      return raceWithSignal(input.signal, async () =>
+        options.onRequestPrepared?.({
+          ...input,
+          bodyText,
+          ...(state?.snapshot && {
+            admission: { snapshot: state.snapshot, account: state.account },
+          }),
         }),
-      })
+      )
     },
     onFinalRequestPrepared(input) {
       const cached = cacheAttempts.get(input.attemptId)
@@ -2129,28 +3436,14 @@ export function createNativeAnthropicSource(
       const state = states.get(input.provenance)
       if (!state || state.active.signal.aborted || input.route !== 'oauth')
         return undefined
+      const signal = responseSignal(state, input.signal)
+      const active = { signal }
+      const pollPaid = paidProbe(active)
       const modelID = state.scope.modelID
-      const snapshot = await runtime.read(modelID)
-      const assignment = await routerFor(snapshot).readAssignment(
-        input.sessionID,
-      )
-      const advice = await routingRelay.accountFor(
-        input.sessionID,
-        modelID,
-        routingCandidates(snapshot.accounts),
-        {
-          // This probe only decides the text of an existing 429 response.
-          capacityWait: { maxInRequestMs: 0 },
-          signal: state.active.signal,
-          warmCredentialId: routingWarmCredential(
-            snapshot.accounts,
-            assignment,
-            input.sessionID,
-          ),
-        },
-      )
-      const retry: ChooseAccountInput = {
+      let snapshot = await readSnapshot(signal, modelID)
+      const retry: ChooseAccountInput & RequestChain = {
         ...input,
+        hostRequestId: input.hostRequestId ?? state.scope.hostRequestId,
         modelID,
         phase: 'retry',
         hostAttempt: input.hostAttempt + 1,
@@ -2159,31 +3452,85 @@ export function createNativeAnthropicSource(
           limit: { status: 429, reason: 'provider-429' },
         },
       }
-      const terminal = await terminalPoolDecision(
-        retry,
-        snapshot,
-        modelID,
-        advice,
-        state.active,
+      // Paid usage is tracked by the model the host named, not the model
+      // resolved for subscription quota or rewritten into the request body.
+      const paidRetry = { ...retry, modelID: input.modelID }
+      const sharedRouting = hasSharedRouting()
+      if (
+        sharedRouting &&
+        heldRetryUntil(retry, snapshot, modelID) !== undefined
       )
+        return undefined
+      const failure = sharedRouting
+        ? sharedQuotaFailure(retry, snapshot, modelID)
+        : undefined
+      const proved = failure?.kind === 'proved' ? failure : undefined
+      if (proved?.holdUntilMs !== undefined) return undefined
+      // Only the retry hook counts a same-login retry and acts on the answer.
+      if (
+        failure?.kind === 'unconfirmed' &&
+        getRoutingMode(snapshot.policyStorage) === 'sticky-balanced'
+      )
+        return undefined
+      // Only the retry chooser sends a continue or asks with the login removed.
+      // A response-text ask would clear the admission before either operation.
+      const advice = sharedRouting
+        ? undefined
+        : await raceWithSignal(signal, async () => {
+            const assignment = await routerFor(snapshot).readAssignment(
+              input.sessionID,
+            )
+            return routingRelay.accountFor(
+              input.sessionID,
+              modelID,
+              routingCandidates(snapshot.accounts),
+              {
+                requestId: input.hostRequestId,
+                // This probe only decides the text of an existing 429 response.
+                capacityWait: { maxInRequestMs: 0 },
+                signal,
+                warmCredentialId: routingWarmCredential(
+                  snapshot.accounts,
+                  assignment,
+                  input.sessionID,
+                ),
+              },
+            )
+          })
+      let terminalZeroDisproved = false
+      let terminal = terminalPoolDecision(retry, snapshot, modelID, advice)
+      if (
+        terminal &&
+        (
+          await paidFallback(paidRetry, snapshot, pollPaid, () => {
+            terminalZeroDisproved = true
+          })
+        )?.choice
+      )
+        return undefined
+      // The wait was timed from main's saved header zero, which the paid
+      // route's poll just disproved. Decide again with the reading that poll
+      // saved, as the retry chooser does, so the text matches its choice.
+      // This text probe never authorizes a paid send; the chooser must poll
+      // for itself if it reaches a key.
+      if (terminalZeroDisproved) {
+        snapshot = await readSnapshot(signal, modelID)
+        terminal = terminalPoolDecision(retry, snapshot, modelID, advice)
+      }
       if (terminal) {
         const waiting = createQuotaRefusalResponse(
           'No Claude account can take this request until a quota window resets.',
           terminal.timing,
         )
-        const body = (await waiting.json()) as { error: { message: string } }
+        const body = (await raceWithSignal(signal, () => waiting.json())) as {
+          error: { message: string }
+        }
         return body.error.message
       }
-      const { oauth } = await oauthPool(input, snapshot, modelID, state.active)
+      const { oauth } = await oauthPool(input, snapshot, modelID, active)
       const decision = poolDecision(retry, snapshot, oauth, modelID, advice)
       if (!decision || decision.delayMs !== undefined) return undefined
-      if (
-        snapshot.mode !== 'claustrum' &&
-        snapshot.accounts.some(
-          (row) => row.type === 'api' && nativeAccountCanServe(row),
-        ) &&
-        (await paidFallback(retry, snapshot, state.active))
-      )
+      if ((await paidFallback(paidRetry, snapshot, pollPaid))?.choice)
         return undefined
       const refusal = createExhaustedNoRouteResponse({
         exhausted: decision.exhausted,
@@ -2198,7 +3545,9 @@ export function createNativeAnthropicSource(
         Date.now(),
         { retry: 'manual' },
       )
-      const body = (await manual.json()) as { error: { message: string } }
+      const body = (await raceWithSignal(signal, () => manual.json())) as {
+        error: { message: string }
+      }
       return body.error.message
     },
     responseOptions(input) {
@@ -2210,6 +3559,8 @@ export function createNativeAnthropicSource(
         modelID: states.get(input.provenance)?.scope.modelID ?? input.modelID,
       })
       const usage = (message: unknown) => {
+        // Keep the fallback model's token counts out of the requested model's warm budget.
+        if (input.hasJoinedRefusalRetry?.()) return
         if (
           !cached ||
           cached.signal?.aborted ||
@@ -2250,6 +3601,15 @@ export function createNativeAnthropicSource(
       const state = states.get(input.provenance)
       const cacheAttempt = cacheAttempts.get(input.attemptId)
       if (state) {
+        const login = input.route === 'oauth' && servingLogin(input.provenance)
+        if (login)
+          confirmedRefusals.observeResponse(
+            login,
+            state.scope.modelID,
+            input.status,
+            headers,
+            receivedAt,
+          )
         if (
           input.route === 'oauth' &&
           input.status >= 200 &&
@@ -2280,6 +3640,9 @@ export function createNativeAnthropicSource(
             sessionID: input.sessionID,
             headers,
             receivedAt,
+            login: routingLoginKey(
+              servingRoutingLogin(state, input.provenance),
+            ),
           })
           if (refusalHeaders.size > 512) {
             const oldest = refusalHeaders.keys().next().value
@@ -2358,26 +3721,42 @@ export function createNativeAnthropicSource(
     async limitFromResponse(input) {
       const state = states.get(input.provenance)
       if (!state) return undefined
-      if (input.status === 401 && state.receipt) {
-        if (!reported.has(state.receipt)) {
-          reported.add(state.receipt)
-          await runtime.vault.reportFailure(
-            state.receipt,
-            401,
-            input.dispatch === 'http-relay' ? 'relay_status_field' : 'direct',
-          )
+      const signal = responseSignal(state, input.signal)
+      if (signal.aborted) return undefined
+      const sharedRouting = input.route === 'oauth' && hasSharedRouting()
+      const terminal401 = () =>
+        sharedRouting && !signal.aborted
+          ? { reason: 'provider-401', status: 401 }
+          : undefined
+      const waitForRefresh = <T>(work: () => Promise<T>) =>
+        raceWithSignal(signal, work).catch((error: unknown) => {
+          if (!sharedRouting || !signal.aborted) throw error
+          return undefined
+        })
+      const served = state.receipt
+      if (input.status === 401 && served) {
+        if (!reported.has(served)) {
+          await waitForRefresh(() => {
+            reported.add(served)
+            return runtime.vault.reportFailure(
+              served,
+              401,
+              input.dispatch === 'http-relay' ? 'relay_status_field' : 'direct',
+            )
+          })
         }
-        if (state.retry || state.active.signal.aborted) return undefined
-        const active = state.active
-        const result = await runtime.vault.prepareRetry(
-          state.receipt,
-          active.signal,
+        if (state.retry || signal.aborted) return terminal401()
+        const result = await waitForRefresh(() =>
+          runtime.vault.prepareRetry(served, signal),
         )
-        active.signal.throwIfAborted()
-        if (!result.retry) return undefined
+        if (sharedRouting && signal.aborted) return undefined
+        signal.throwIfAborted()
+        if (!result) return undefined
+        if (!result.retry)
+          return result.code === 'not-active' ? undefined : terminal401()
         const receipt = result.receipt
         const identity = receipt.assertedAccountIdentity
-        if (!identity) return undefined
+        if (!identity) return terminal401()
         const provenance: NativeSourceProvenance = {
           kind: 'vault',
           credentialId: receipt.credentialId,
@@ -2403,6 +3782,9 @@ export function createNativeAnthropicSource(
           },
         })
         boundRetries()
+        // The rotated-credential resend continues any routing hold this
+        // attempt claimed.
+        linkHeldRetry(input, reason)
         return { reason, status: 401 }
       }
       if (
@@ -2411,22 +3793,30 @@ export function createNativeAnthropicSource(
         state.access &&
         !state.retry
       ) {
-        if (state.active.signal.aborted) return undefined
-        const active = state.active
-        const result = await runtime.authorizeLocal(input.accountId, {
-          rejectedAccessToken: state.access,
-          signal: active.signal,
-          policy: (account, snapshot) =>
-            routingRelay.policy(
-              input.sessionID,
-              account,
-              snapshot,
-              state.scope.modelID,
-            ),
-        })
-        active.signal.throwIfAborted()
-        if (result.status !== 'usable' || result.access === state.access)
+        const result = await waitForRefresh(() =>
+          runtime.authorizeLocal(input.accountId, {
+            rejectedAccessToken: state.access,
+            signal,
+            policy: (account, snapshot) =>
+              routingRelay.policy(
+                input.sessionID,
+                account,
+                snapshot,
+                state.scope.modelID,
+              ),
+          }),
+        )
+        if (sharedRouting && signal.aborted) return undefined
+        signal.throwIfAborted()
+        if (!result) return undefined
+        if (
+          (result.status === 'failed' &&
+            result.failure.classification === 'invalid-grant') ||
+          (result.status === 'refused' && result.reason === 'invalid-grant')
+        )
           return undefined
+        if (result.status !== 'usable' || result.access === state.access)
+          return terminal401()
         const provenance: NativeSourceProvenance = {
           kind: 'local',
           subject: result.subject,
@@ -2452,9 +3842,13 @@ export function createNativeAnthropicSource(
           },
         })
         boundRetries()
+        linkHeldRetry(input, reason)
         return { reason, status: 401 }
       }
-      const snapshot = await runtime.read()
+      if (sharedRouting && input.status === 401) return terminal401()
+      if (sharedRouting && input.status === 403)
+        return { reason: 'provider-403', status: 403 }
+      const snapshot = await readSnapshot(signal)
       if (shouldFallbackStatus(input.status, snapshot.policyStorage))
         return { reason: `provider-${input.status}`, status: input.status }
       return undefined
@@ -2463,21 +3857,11 @@ export function createNativeAnthropicSource(
       const state = states.get(input.provenance)
       if (
         !state?.relayFallback ||
-        state.active.signal.aborted ||
+        responseSignal(state, input.signal).aborted ||
         !(input.status === 401 || input.status >= 500)
       )
         return undefined
-      const reason = `relay-direct:${input.attemptId}`
-      retries.set(reason, {
-        scope: retryScope(input),
-        reason,
-        accountId: input.accountId,
-        account: state.account,
-        direct: true,
-        retry: false,
-      })
-      boundRetries()
-      return { reason }
+      return queueDirectResend(input, state)
     },
     limitFromStreamError(input) {
       const state = states.get(input.provenance)
@@ -2492,55 +3876,80 @@ export function createNativeAnthropicSource(
       if (
         input.dispatch === 'http-relay' &&
         state?.relayFallback &&
-        !state.active.signal.aborted &&
+        !responseSignal(state, input.signal).aborted &&
         error.status === undefined
       ) {
-        const reason = `relay-direct:${input.attemptId}`
-        retries.set(reason, {
-          scope: retryScope(input),
-          reason,
-          accountId: input.accountId,
-          account: state.account,
-          direct: true,
-          retry: false,
-        })
-        boundRetries()
-        return { reason }
+        return queueDirectResend(input, state)
       }
       return undefined
     },
     async onAttemptEnd(input, outcome) {
+      // The routing hold this attempt claimed is spent with it, with two
+      // exceptions. A host retry that makes its send again (the relay's
+      // direct resend or the rotated-credential resend) is still to take the
+      // claim over. And after Anthropic answers the claiming send with a 400,
+      // which the host treats as the attempt's end, the adapter may still
+      // resend the requested model in place of a rejected fallback target.
+      // That resend is a send of this attempt, so the claim stays bound to the
+      // ended attempt for it alone, until the request's next choice, its end
+      // or the session's end drops it.
+      const claimed = claimedReservation(input.sessionID, input.attemptId)
+      if (
+        claimed &&
+        claimed.held.heldRetry === undefined &&
+        outcome.status !== 400
+      )
+        dropReservation({
+          sessionID: input.sessionID,
+          ...(claimed.chain !== '' && { hostRequestId: claimed.chain }),
+        })
       const cached = cacheAttempts.get(input.attemptId)
       if (cached) cached.ended = true
       if (cached?.handedOff || outcome.status === undefined)
         cacheAttempts.delete(input.attemptId)
-      await options.onAttemptEnd?.(input, outcome)
       const state = states.get(input.provenance)
-      if (!state) return
-      try {
-        if (
-          outcome.status === 401 &&
-          state.receipt &&
-          !reported.has(state.receipt)
-        ) {
-          reported.add(state.receipt)
-          await runtime.vault.reportFailure(
-            state.receipt,
+      states.delete(input.provenance)
+      if (state?.paidUse && outcome.replyCompleted)
+        completePaidUse(state.paidUse)
+      // The observer's synchronous work releases its attempt bookkeeping,
+      // even on abandonment. Only its asynchronous work is interruptible.
+      const observer = Promise.resolve(options.onAttemptEnd?.(input, outcome))
+      void observer.catch(() => {})
+      if (state && !outcome.localRefusal && outcome.status !== undefined)
+        usagePublications.publish(() =>
+          publish(input.provenance, state, { lastUsed: Date.now() }),
+        )
+      const signal = input.signal
+      const served = state?.receipt
+      let reportFailure: (() => Promise<void>) | undefined
+      if (outcome.status === 401 && served) {
+        reportFailure = async () => {
+          if (reported.has(served)) return
+          reported.add(served)
+          return runtime.vault.reportFailure(
+            served,
             401,
             input.dispatch === 'http-relay' ? 'relay_status_field' : 'direct',
           )
         }
-        if (!outcome.localRefusal && outcome.status !== undefined)
-          usagePublications.publish(() =>
-            publish(input.provenance, state, { lastUsed: Date.now() }),
-          )
-      } finally {
-        states.delete(input.provenance)
       }
+      // When custody serves a cached receipt during an outage, reporting its
+      // rejection evicts that version locally without calling the vault.
+      // Start the eviction before any abortable observer wait.
+      const eviction = served?.fromKeptReceipt ? reportFailure?.() : undefined
+      void eviction?.catch(() => {})
+      if (signal?.aborted) return
+      await raceWithSignal(signal, () => observer)
+      if (eviction) await raceWithSignal(signal, () => eviction)
+      else if (reportFailure) await raceWithSignal(signal, reportFailure)
     },
     forgetTurn(sessionID) {
-      stickyQuotaRetries.clear(sessionID)
-      turnIds.delete(sessionID)
+      clearTurnRouting(sessionID)
+      for (const [key, scope] of paidScopes)
+        if (scope.sessionID === sessionID) paidScopes.delete(key)
+    },
+    endRequest(sessionID, hostRequestId) {
+      endRequest({ sessionID, hostRequestId })
     },
     forgetSession(sessionID) {
       for (const [requestId, wire] of wireRequests)
@@ -2552,7 +3961,11 @@ export function createNativeAnthropicSource(
       for (const [key, value] of refusalHeaders)
         if (value.sessionID === sessionID) refusalHeaders.delete(key)
       servedTurns.delete(sessionID)
+      removedLogins.delete(sessionID)
       grantedHolds.delete(sessionID)
+      routingReservations.delete(sessionID)
+      paidChoices.delete(sessionID)
+      triedRoutes.delete(sessionID)
       sessions.get(sessionID)?.abort()
       sessions.delete(sessionID)
       servedBy.delete(sessionID)
@@ -2576,7 +3989,10 @@ export function createNativeAnthropicSource(
       }),
     servedAccount: (sessionID) => servedBy.get(sessionID),
     resetRouting: async (sessionID) => {
-      source.forgetTurn?.(sessionID)
+      // Resetting the session's routing also returns the logins its requests
+      // removed. It does not end the run or reopen failed paid keys.
+      clearTurnRouting(sessionID)
+      removedLogins.delete(sessionID)
       await routerFor(await runtime.read()).clear(sessionID)
     },
     async primeEvidence(provenance) {
@@ -2613,6 +4029,11 @@ export function createNativeAnthropicSource(
     close() {
       wireRequests.clear()
       cacheAttempts.clear()
+      removedLogins.clear()
+      routingReservations.clear()
+      paidChoices.clear()
+      paidScopes.clear()
+      triedRoutes.clear()
       closed = true
       for (const active of sessions.values()) active.abort()
       sessions.clear()
@@ -2621,7 +4042,8 @@ export function createNativeAnthropicSource(
       retries.clear()
       return Promise.all([
         usagePublications.close(),
-        source.drainRoutingPublications(),
+        runtime.drainRoutingPublications(),
+        ...[...routers.values()].map((router) => router.close()),
       ]).then(() => {})
     },
   }

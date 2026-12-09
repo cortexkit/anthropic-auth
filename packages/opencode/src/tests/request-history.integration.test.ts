@@ -39,7 +39,12 @@ import {
   createOpencode1TestContext,
   installOpencode1TestHooks,
 } from './support/opencode1-test-context.ts'
-import { extractUrl, MESSAGES_URL } from './test-fetch'
+import {
+  exhaustedQuotaReply,
+  extractUrl,
+  MESSAGES_URL,
+  QUOTA_URL,
+} from './test-fetch'
 
 const testContext = createOpencode1TestContext()
 installOpencode1TestHooks(testContext)
@@ -124,13 +129,7 @@ describe('OpenCode 1 OAuth and paid request shaping', () => {
                 oauth_account: { account_uuid: 'service-tier-account' },
               }),
             )
-          if (url.includes('/api/oauth/usage'))
-            return Promise.resolve(
-              Response.json({
-                five_hour: { utilization: 100 },
-                seven_day: { utilization: 50 },
-              }),
-            )
+          if (url === QUOTA_URL) return exhaustedQuotaReply()
           if (url.includes('/v1/messages')) {
             const headers = new Headers(init?.headers)
             sent.push({
@@ -925,14 +924,14 @@ describe('meaningful trailing assistant history', () => {
       withNativeAdmission(
         (input: string | URL | Request, init?: RequestInit) => {
           const url = extractUrl(input)
+          if (url === QUOTA_URL) return exhaustedQuotaReply()
           if (url.includes('/v1/messages')) {
             const headers = new Headers(init?.headers)
             modelDispatches.push(
               headers.get('x-api-key') ?? headers.get('authorization') ?? '',
             )
-            // The upstream five-hour utilization header proves 100% usage.
-            // Paid API-key fallback requires confirmed OAuth exhaustion;
-            // selecting fallback-first alone does not permit paid requests.
+            // The header makes the next request check quota before considering
+            // the paid route. Only the usage poll can confirm exhaustion.
             return Promise.resolve(
               new Response('{}', {
                 status: 200,
@@ -1351,27 +1350,30 @@ describe('claude-start integration', () => {
       const sent: Array<{ body: Record<string, unknown>; headers: Headers }> =
         []
       globalThis.fetch = mock(
-        withNativeAdmission((_input: unknown, init?: RequestInit) => {
-          const headers = new Headers(init?.headers)
-          sent.push({ body: JSON.parse(String(init?.body)), headers })
-          return Promise.resolve(
-            new Response('{}', {
-              status: 200,
-              headers:
-                headers.get('authorization') ===
-                'Bearer sk-ant-oat01-main-access'
-                  ? {
-                      'anthropic-ratelimit-unified-representative-claim':
-                        'five_hour',
-                      'anthropic-ratelimit-unified-5h-utilization': '1',
-                      'anthropic-ratelimit-unified-5h-reset': '1784246400',
-                      'anthropic-ratelimit-unified-7d-utilization': '0.4',
-                      'anthropic-ratelimit-unified-7d-reset': '1784628000',
-                    }
-                  : undefined,
-            }),
-          )
-        }),
+        withNativeAdmission(
+          (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            if (extractUrl(input) === QUOTA_URL) return exhaustedQuotaReply()
+            const headers = new Headers(init?.headers)
+            sent.push({ body: JSON.parse(String(init?.body)), headers })
+            return Promise.resolve(
+              new Response('{}', {
+                status: 200,
+                headers:
+                  headers.get('authorization') ===
+                  'Bearer sk-ant-oat01-main-access'
+                    ? {
+                        'anthropic-ratelimit-unified-representative-claim':
+                          'five_hour',
+                        'anthropic-ratelimit-unified-5h-utilization': '1',
+                        'anthropic-ratelimit-unified-5h-reset': '1784246400',
+                        'anthropic-ratelimit-unified-7d-utilization': '0.4',
+                        'anthropic-ratelimit-unified-7d-reset': '1784628000',
+                      }
+                    : undefined,
+              }),
+            )
+          },
+        ),
       ) as unknown as typeof fetch
       const plugin = await getPlugin()
       const result = await plugin.auth.loader(
@@ -1479,30 +1481,34 @@ describe('claude-start integration', () => {
     )
     const sent: Array<{ body: Record<string, unknown>; headers: Headers }> = []
     globalThis.fetch = mock(
-      withNativeAdmission((_input: unknown, init?: RequestInit) => {
-        const headers = new Headers(init?.headers)
-        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
-        sent.push({ body, headers })
-        if (headers.get('x-api-key') === 'api-fails-key') {
-          return Promise.resolve(new Response('{}', { status: 429 }))
-        }
-        return Promise.resolve(
-          new Response('{}', {
-            status: 200,
-            headers:
-              headers.get('authorization') === 'Bearer sk-ant-oat01-main-access'
-                ? {
-                    'anthropic-ratelimit-unified-representative-claim':
-                      'five_hour',
-                    'anthropic-ratelimit-unified-5h-utilization': '1',
-                    'anthropic-ratelimit-unified-5h-reset': '1784246400',
-                    'anthropic-ratelimit-unified-7d-utilization': '0.4',
-                    'anthropic-ratelimit-unified-7d-reset': '1784628000',
-                  }
-                : undefined,
-          }),
-        )
-      }),
+      withNativeAdmission(
+        (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          if (extractUrl(input) === QUOTA_URL) return exhaustedQuotaReply()
+          const headers = new Headers(init?.headers)
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          sent.push({ body, headers })
+          if (headers.get('x-api-key') === 'api-fails-key') {
+            return Promise.resolve(new Response('{}', { status: 429 }))
+          }
+          return Promise.resolve(
+            new Response('{}', {
+              status: 200,
+              headers:
+                headers.get('authorization') ===
+                'Bearer sk-ant-oat01-main-access'
+                  ? {
+                      'anthropic-ratelimit-unified-representative-claim':
+                        'five_hour',
+                      'anthropic-ratelimit-unified-5h-utilization': '1',
+                      'anthropic-ratelimit-unified-5h-reset': '1784246400',
+                      'anthropic-ratelimit-unified-7d-utilization': '0.4',
+                      'anthropic-ratelimit-unified-7d-reset': '1784628000',
+                    }
+                  : undefined,
+            }),
+          )
+        },
+      ),
     ) as unknown as typeof fetch
     const plugin = await getPlugin()
     const result = await plugin.auth.loader(

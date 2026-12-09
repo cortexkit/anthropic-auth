@@ -4,6 +4,8 @@ import {
   type AccountStorage,
   acquireNativeAccountRuntime,
   type ClaudeGateway,
+  ConfirmedRefusals,
+  confirmedRefusalLogin,
   createNativeUsagePublisher,
   decidePiStateLayout,
   formatNativeValidationBackoffMessage,
@@ -16,6 +18,7 @@ import {
   isVaultHosted,
   killswitchPassesPolicy,
   LEGACY_STATE_LAYOUT,
+  localMessageThreadCredential,
   logger,
   NativeAccountRefusal,
   type NativeAccountRuntime,
@@ -82,10 +85,18 @@ export function piAttemptAccessToken(attempt: PiNativeAttempt): string {
     : attempt.admission.access
 }
 
+function servingLogin(attempt: PiNativeAttempt) {
+  return attempt.source === 'vault'
+    ? attempt.receipt.credentialId
+    : localMessageThreadCredential(attempt.admission.binding)
+}
+
 function requestPolicy(
   routeId: string,
   modelId?: string,
   routingChoice?: RoutingChoice,
+  confirmedRefusals?: ConfirmedRefusals,
+  heldChoice?: RoutingChoice,
 ) {
   return (
     account: NativeAccountSnapshot['accounts'][number],
@@ -95,6 +106,17 @@ function requestPolicy(
       return { status: 'blocked', reason: 'account-disabled' }
     if (account.source === 'local' && current.mode !== 'local')
       return { status: 'blocked', reason: 'local-mode-unavailable' }
+    if (heldChoice && !routingChoiceMatches(heldChoice, account))
+      return { status: 'blocked', reason: 'quota-ineligible' }
+    if (
+      !heldChoice &&
+      confirmedRefusals?.blocker(
+        confirmedRefusalLogin(account),
+        modelId,
+        account.quota,
+      )
+    )
+      return { status: 'blocked', reason: 'quota-ineligible' }
     if (routingChoice && routingChoiceMatches(routingChoice, account))
       return { status: 'allowed' }
     const storage = current.policyStorage
@@ -199,6 +221,7 @@ export interface PiVaultPollOptions {
 
 export class PiNativeRuntime {
   private publishedRuntime?: NativeAccountRuntime
+  private readonly confirmedRefusals = new ConfirmedRefusals()
   private readonly pendingReports = new Set<Promise<void>>()
 
   /** Join started failure reports, never model sends waiting for headers. */
@@ -217,15 +240,23 @@ export class PiNativeRuntime {
   private closing: Promise<void> | undefined
   prime: PiPrimeLease | undefined
   readonly usagePublications = createNativeUsagePublisher('native-auth')
-  private readonly routingPublications = new Set<{ drain(): Promise<void> }>()
+  private readonly routingPublications = new Map<
+    { drain(): Promise<void> },
+    () => Promise<void>
+  >()
 
-  ownRoutingPublications(router: { drain(): Promise<void> }) {
-    this.routingPublications.add(router)
+  ownRoutingPublications(
+    router: { drain(): Promise<void> },
+    release: () => Promise<void>,
+  ) {
+    if (this.closed) return false
+    this.routingPublications.set(router, release)
+    return true
   }
 
   async drainRoutingPublications() {
     await Promise.all([
-      ...[...this.routingPublications].map((router) => router.drain()),
+      ...[...this.routingPublications.keys()].map((router) => router.drain()),
       this.initialization.then(
         (runtime) => runtime.drainRoutingPublications(),
         () => {},
@@ -459,8 +490,13 @@ export class PiNativeRuntime {
     modelId?: string,
     intent: 'serve' | 'cachekeep' = 'serve',
     routingChoice?: RoutingChoice,
+    resumeRoutingHold = false,
   ): Promise<PiNativeAttempt> {
     const background = intent === 'cachekeep'
+    const heldChoice =
+      !background && resumeRoutingHold && routingChoice?.hold
+        ? routingChoice
+        : undefined
     const runtime = await this.service()
     const snapshot = await runtime.read()
     const account = snapshot.accounts.find(
@@ -470,7 +506,13 @@ export class PiNativeRuntime {
       throw background
         ? new NativeAccountRefusal('account-unavailable')
         : new Error('Pi native OAuth route is unavailable')
-    const policy = requestPolicy(routeId, modelId, routingChoice)
+    const policy = requestPolicy(
+      routeId,
+      modelId,
+      routingChoice,
+      this.confirmedRefusals,
+      heldChoice,
+    )
     if (policy(account, snapshot).status === 'blocked')
       throw background
         ? new NativeAccountRefusal('account-policy')
@@ -496,6 +538,18 @@ export class PiNativeRuntime {
         !admitted ||
         current.mode !== 'claustrum' ||
         admitted.accountIdentity !== receipt.assertedAccountIdentity ||
+        (heldChoice
+          ? !routingChoiceMatches(heldChoice, {
+              accountIdentity: receipt.assertedAccountIdentity,
+              credentialId: receipt.credentialId,
+            })
+          : this.confirmedRefusals.blocker(
+              receipt.credentialId,
+              modelId,
+              admitted.credentialId === receipt.credentialId
+                ? admitted.quota
+                : undefined,
+            )) ||
         policy(admitted, current).status === 'blocked'
       )
         throw background
@@ -530,6 +584,8 @@ export class PiNativeRuntime {
       throw background
         ? new NativeAccountRefusal('account-unavailable')
         : new Error('Pi native OAuth admission refused')
+    if (heldChoice && admission.binding.identity !== heldChoice.account_id)
+      throw new Error('Pi native OAuth admission refused')
     return {
       source: 'local',
       accountIdentity: admission.binding.identity,
@@ -543,8 +599,20 @@ export class PiNativeRuntime {
     signal?: AbortSignal,
     modelId?: string,
     routingChoice?: RoutingChoice,
+    resumeRoutingHold = false,
   ): Promise<PiNativeAttempt | undefined> {
+    // A rotated credential for a send under an accepted routing hold is still
+    // that send's login, so it is admitted under the hold like authorize().
+    const heldChoice =
+      resumeRoutingHold && routingChoice?.hold ? routingChoice : undefined
     const runtime = await this.service()
+    const policy = requestPolicy(
+      routeId,
+      modelId,
+      routingChoice,
+      this.confirmedRefusals,
+      heldChoice,
+    )
     if (served.source === 'vault') {
       const current = await runtime.read()
       const account = current.accounts.find(
@@ -553,8 +621,7 @@ export class PiNativeRuntime {
       if (
         !account ||
         current.mode !== 'claustrum' ||
-        requestPolicy(routeId, modelId, routingChoice)(account, current)
-          .status === 'blocked'
+        policy(account, current).status === 'blocked'
       )
         return undefined
       const decision = await runtime.vault.prepareRetry(served.receipt, signal)
@@ -577,8 +644,19 @@ export class PiNativeRuntime {
         !admitted ||
         after.mode !== 'claustrum' ||
         admitted.accountIdentity !== decision.receipt.assertedAccountIdentity ||
-        requestPolicy(routeId, modelId, routingChoice)(admitted, after)
-          .status === 'blocked'
+        (heldChoice
+          ? !routingChoiceMatches(heldChoice, {
+              accountIdentity: decision.receipt.assertedAccountIdentity,
+              credentialId: decision.receipt.credentialId,
+            })
+          : this.confirmedRefusals.blocker(
+              decision.receipt.credentialId,
+              modelId,
+              admitted.credentialId === decision.receipt.credentialId
+                ? admitted.quota
+                : undefined,
+            )) ||
+        policy(admitted, after).status === 'blocked'
       )
         return undefined
       return {
@@ -591,11 +669,12 @@ export class PiNativeRuntime {
       intent: 'refresh',
       rejectedAccessToken: served.admission.access,
       signal,
-      policy: requestPolicy(routeId, modelId, routingChoice),
+      policy,
     })
     if (
       admission.status !== 'usable' ||
       admission.binding.identity !== served.accountIdentity ||
+      (heldChoice && admission.binding.identity !== heldChoice.account_id) ||
       admission.access === served.admission.access
     )
       return undefined
@@ -646,6 +725,20 @@ export class PiNativeRuntime {
       )
   }
 
+  observeConfirmedResponse(
+    attempt: PiNativeAttempt,
+    model: string,
+    status: number,
+    headers: Headers,
+  ): void {
+    this.confirmedRefusals.observeResponse(
+      servingLogin(attempt),
+      model,
+      status,
+      headers,
+    )
+  }
+
   observeQuotaHeaders(
     served: PiNativeAttempt,
     headers: Headers,
@@ -688,7 +781,9 @@ export class PiNativeRuntime {
           () => {},
         ),
       ])
-      await this.drainRoutingPublications()
+      await Promise.all(
+        [...this.routingPublications.values()].map((release) => release()),
+      )
       this.routingPublications.clear()
       await this.initialization.then(
         async (runtime) => {

@@ -841,6 +841,7 @@ describe('auth.loader', () => {
   async function runQuotaRefreshWithFailedStorageReload(
     clearExistingRouting: boolean,
   ) {
+    const oldMerge = bodyLifetime().gate()
     await useTempAccountFile(
       bindPoolAccounts(
         createFallbackStorage({ routing: { mode: 'fallback-first' } }),
@@ -859,14 +860,26 @@ describe('auth.loader', () => {
             ),
           )
         }
+        if (extractUrl(input).startsWith(MESSAGES_URL))
+          return oldMerge.wait.then(() => new Response('{}', { status: 200 }))
         return Promise.resolve(new Response('{}', { status: 200 }))
       }),
     ) as unknown as typeof fetch
 
+    // The startup sweep detaches its sidebar write. Let it finish before
+    // arranging the order of the request's writes.
+    const startupMerged = bodyLifetime().gate()
+    __setSidebarStateWriteTestHooks({
+      afterMergeRead: () => startupMerged.open(),
+    })
     const plugin = await getPlugin(
       createMockClient(),
       testContext.tempConfigDir,
     )
+    await getPluginTestHandles(plugin).fallbackRefreshReady
+    await startupMerged.wait
+    await drainSidebarWrites()
+    __setSidebarStateWriteTestHooks(null)
     const loaded = await plugin.auth.loader(
       () =>
         Promise.resolve({
@@ -877,13 +890,33 @@ describe('auth.loader', () => {
         }),
       { models: {} },
     )
-    // Establish the plugin's actual route before testing a quota-only write.
-    await getPluginTestHandles(plugin).fallbackRefreshReady
+    // Simulate another session showing main. Hold the preflight quota write
+    // after it has preserved main. The provider reply waits for that merge so
+    // the request cannot queue its fallback route first.
     await seedSidebarRouting('main', 'main', Date.now())
-    const response = await loaded.fetch(MESSAGES_URL, EMPTY_POST)
-    expect(response.status).toBe(200)
-    const routed = await waitForSidebarState((s) => s.activeId === 'fallback-1')
-    expect(routed.activeId).toBe('fallback-1')
+    const releaseOldMerge = bodyLifetime().gate()
+    const requestQueued = bodyLifetime().gate()
+    __setSidebarStateWriteTestHooks({
+      afterMergeRead: async () => {
+        oldMerge.open()
+        await releaseOldMerge.wait
+      },
+      onEnqueue: (authoritative) => {
+        if (authoritative) requestQueued.open()
+      },
+    })
+    try {
+      const request = loaded.fetch(MESSAGES_URL, EMPTY_POST)
+      await oldMerge.wait
+      const response = await request
+      expect(response.status).toBe(200)
+      await requestQueued.wait
+    } finally {
+      releaseOldMerge.open()
+    }
+    await getPluginTestHandles(plugin).drainSidebarRouteWrites()
+    __setSidebarStateWriteTestHooks(null)
+    expect((await getSidebarState()).activeId).toBe('fallback-1')
     if (clearExistingRouting) {
       const current = await getSidebarState()
       await setSidebarState({
@@ -896,32 +929,33 @@ describe('auth.loader', () => {
       await seedSidebarRouting('fallback-1', 'fallback-first', Date.now())
     }
 
-    let signalBlocked!: () => void
-    const blocked = new Promise<void>((resolve) => {
-      signalBlocked = resolve
-    })
-    let releaseWrite!: () => void
-    const released = new Promise<void>((resolve) => {
-      releaseWrite = resolve
-    })
+    const blocked = bodyLifetime().gate()
+    const releaseWrite = bodyLifetime().gate()
     let shouldBlock = true
+    let quotaWrites = 0
+    const refreshQueued = bodyLifetime().gate()
     __setSidebarStateWriteTestHooks({
+      onEnqueue: (authoritative) => {
+        // The forced quota sweep and the menu action each queue a display write.
+        if (!authoritative && ++quotaWrites === 2) refreshQueued.open()
+      },
       beforeRename: async () => {
         if (!shouldBlock) return
         shouldBlock = false
-        signalBlocked()
-        await released
+        blocked.open()
+        await releaseWrite.wait
       },
     })
 
     const blockingWrite = setSidebarState(await getSidebarState())
-    await blocked
     try {
+      await blocked.wait
       const refreshed = await applyMenuAction(plugin, 'session-1', {
         sectionId: 'Quota',
         actionId: 'quota-refresh',
       })
       expect(refreshed.ok).toBe(true)
+      await refreshQueued.wait
       // Quota polls return before publishing to the pool config. Drain those
       // writes so a pending rename cannot recreate the file during the swap.
       await getPluginTestHandles(plugin).scopedRuntime.drainQuotaPublications()
@@ -932,7 +966,7 @@ describe('auth.loader', () => {
       await rm(accountFile)
       await mkdir(accountFile)
     } finally {
-      releaseWrite()
+      releaseWrite.open()
     }
     await blockingWrite
     await drainSidebarWrites()
@@ -997,7 +1031,7 @@ describe('auth.loader', () => {
     expect(state.route).toBe('fallback-first')
   })
 
-  test('/claude-quota preserves fresher routing from another session', async () => {
+  async function openMenuWithFreshSidebarRouting() {
     const releaseStartupQuota = bodyLifetime().gate()
     const startupSidebarMerged = bodyLifetime().gate()
     await useTempAccountFile(
@@ -1057,38 +1091,62 @@ describe('auth.loader', () => {
       afterMergeRead: () => startupSidebarMerged.open(),
     })
     releaseStartupQuota.open()
-    await startupSidebarMerged.wait
-    await drainSidebarWrites()
-    __setSidebarStateWriteTestHooks(null)
+    const handles = getPluginTestHandles(plugin)
+    const startup = Promise.all([
+      startupSidebarMerged.wait,
+      handles.fallbackRefreshReady,
+    ]).then(drainSidebarWrites)
+    try {
+      await startup
+    } finally {
+      __setSidebarStateWriteTestHooks(null)
+    }
 
-    await expectHandledCommandResponse(
-      plugin['command.execute.before']({
-        command: 'claude',
-        arguments: '',
-        sessionID: 'session-1',
-      }),
-    )
-    await drainSidebarWrites()
+    async function openMenu() {
+      await expectHandledCommandResponse(
+        plugin['command.execute.before']({
+          command: 'claude',
+          arguments: '',
+          sessionID: 'session-1',
+        }),
+      )
+      await drainSidebarWrites()
+    }
+    await openMenu()
 
     const state = await getSidebarState()
     expect(state.activeId).toBe('fallback-b')
     expect(state.route).toBe('fallback-first')
+    return { handles, openMenu }
+  }
 
+  test('/claude preserves cached routing after the sidebar file ages', async () => {
+    const { openMenu } = await openMenuWithFreshSidebarRouting()
     await seedSidebarRouting(
       'fallback-b',
       'fallback-first',
       Date.now() - 11 * 60 * 1000,
     )
-    await expectHandledCommandResponse(
-      plugin['command.execute.before']({
-        command: 'claude',
-        arguments: '',
-        sessionID: 'session-1',
-      }),
-    )
+    await openMenu()
+
+    const state = await getSidebarState()
+    expect(state.activeId).toBe('fallback-b')
+    expect(state.route).toBe('fallback-first')
+  })
+
+  test('refreshSidebarQuota uses cached routing instead of a different aged route on disk', async () => {
+    const { handles } = await openMenuWithFreshSidebarRouting()
+    await seedSidebarRouting('main', 'main', Date.now() - 11 * 60 * 1000)
+    expect(await getSidebarState()).toMatchObject({
+      activeId: 'main',
+      route: 'main',
+    })
+    const agedAt = (await getSidebarState()).lastUpdated
+    await handles.refreshSidebarQuota()
     await drainSidebarWrites()
 
     const stateAfterStaleFile = await getSidebarState()
+    expect(stateAfterStaleFile.lastUpdated).toBeGreaterThan(agedAt)
     expect(stateAfterStaleFile.activeId).toBe('fallback-b')
     expect(stateAfterStaleFile.route).toBe('fallback-first')
   })

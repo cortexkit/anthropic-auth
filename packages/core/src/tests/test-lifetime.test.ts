@@ -11,8 +11,37 @@ import {
 
 const childMode = process.env.NATIVE_TEST_LIFETIME_CHILD
 const childName = 'controlled fixture deadline'
+const heldCase = 'held fixture cleanup'
+const followingCase = 'the following case drains its own lifetime'
 
-if (childMode) {
+if (childMode === 'isolated') {
+  const { test, deferCleanup } = createTestLifetimeSuite()
+  const release = Promise.withResolvers<void>()
+  const firstCleaned = Promise.withResolvers<void>()
+  let firstState: 'pending' | 'held' | 'cleaned' = 'pending'
+  let followingCleaned = false
+
+  test(heldCase, () => {
+    deferCleanup(async () => {
+      firstState = 'held'
+      await release.promise
+      firstState = 'cleaned'
+      firstCleaned.resolve()
+    })
+  })
+  test(followingCase, () => {
+    expect(firstState).toBe('held')
+    deferCleanup(() => {
+      followingCleaned = true
+    })
+  })
+  afterAll(async () => {
+    // Keep the first cleanup held through the following case's teardown.
+    release.resolve()
+    await firstCleaned.promise
+    console.log(`LIFETIME_ISOLATED_RESULT ${firstState} ${followingCleaned}`)
+  })
+} else if (childMode) {
   if (childMode !== 'managed' && childMode !== 'unsafe')
     throw new Error('Invalid lifetime fixture mode')
   const root = process.env.NATIVE_TEST_LIFETIME_ROOT
@@ -126,6 +155,35 @@ if (childMode) {
   })
 } else {
   const { test, deferCleanup } = createTestLifetimeSuite()
+
+  test('a timed-out fixture teardown cannot time out the following case', async () => {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        'test',
+        fileURLToPath(import.meta.url),
+        '--timeout',
+        '100',
+      ],
+      {
+        cwd: fileURLToPath(new URL('../../', import.meta.url)),
+        env: { ...process.env, NATIVE_TEST_LIFETIME_CHILD: 'isolated' },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    )
+    const [exit, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ])
+    expect(exit, stderr).toBe(1)
+    expect(stderr).toContain(`(fail) ${heldCase}`)
+    expect(stderr).toContain('a beforeEach/afterEach hook timed out')
+    expect(stderr).toContain(`(pass) ${followingCase}`)
+    expect(stderr).toContain('\n 1 fail\n')
+    expect(stdout).toContain('LIFETIME_ISOLATED_RESULT cleaned true')
+  })
 
   test('lifetime finish waits for the entire body including final reads', async () => {
     const lifetime = new TestLifetime()

@@ -616,16 +616,20 @@ describe('PrimeManager storage namespaces', () => {
         refreshQuota: async () => config.quota!.mainQuota ?? {},
         accountIdentity: async () => '11111111-1111-4111-8111-111111111111',
       }
-      let loads = 0
       let winnerSends = 0
       let loserSends = 0
       const winner = manager({
         ...shared,
         storagePath: '/config/winner/accounts.json',
         loadStorage: async () => {
-          if (++loads === 3 && ending === 'stopped') {
-            entered.resolve()
-            await release.promise
+          if (ending === 'stopped') {
+            const markers = await readdir(join(markerDir, 'accounts')).catch(
+              () => [],
+            )
+            if (markers.length > 0) {
+              entered.resolve()
+              await release.promise
+            }
           }
           return config
         },
@@ -774,7 +778,6 @@ describe('PrimeManager storage namespaces', () => {
   test('disabling after a verified claim releases both owned markers', async () => {
     const markerDir = await tempMarkerRoot()
     const reset = Date.now() - PRIME_DUE_OFFSET_MS
-    let loads = 0
     let fires = 0
     const mgr = manager({
       storagePath: '/config/disable/accounts.json',
@@ -782,7 +785,10 @@ describe('PrimeManager storage namespaces', () => {
       now: () => reset + PRIME_DUE_OFFSET_MS,
       loadStorage: async () => {
         const config = storage(reset)
-        if (++loads === 3) config.prime!.enabled = false
+        const markers = await readdir(join(markerDir, 'accounts')).catch(
+          () => [],
+        )
+        if (markers.length > 0) config.prime!.enabled = false
         return config
       },
       refreshQuota: async () => storage(reset).quota!.mainQuota!,

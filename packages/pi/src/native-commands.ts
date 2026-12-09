@@ -421,11 +421,11 @@ export function createPiNativeCommands(
           return 'Anthropic account update in progress; try status again shortly.'
         snapshot = lastStatusSnapshot
       }
-      if (
+      const needsRoster =
         (command === 'account' || command === 'quota') &&
-        snapshot.mode === 'claustrum' &&
-        !(await runtime.vault.read())
-      )
+        snapshot.mode === 'claustrum'
+      const roster = needsRoster ? await runtime.vault.read() : undefined
+      if (needsRoster && !roster)
         return 'Claustrum roster is unavailable; no verified account view has been discovered.'
       const storage = snapshot.policyStorage
       const settingsStatus = (summary: string) => {
@@ -484,6 +484,9 @@ export function createPiNativeCommands(
               (account) =>
                 `${account.id}: ${account.label ?? account.id} (${account.type}, ${account.enabled ? 'enabled' : 'disabled'}, ${account.source}${account.state ? `, ${formatNativeAccountState(account)}` : ''}${formatOAuthAccountTier(account.profile) ? `, ${formatOAuthAccountTier(account.profile)}` : ''}); identity: ${account.accountIdentity ?? 'unverified'}${account.lastRefreshError ? `; refresh: ${account.lastRefreshError.permanent ? 'requires login' : 'backoff'}` : ''}`,
             ),
+            ...(roster?.complete === false
+              ? ['The vault account list is incomplete.']
+              : []),
             ...(isVaultHosted()
               ? [VAULT_HOST_STATUS]
               : formatEnrollmentStatus(

@@ -51,11 +51,14 @@ const { test, gate, deferCleanup } = suite
  */
 type Owner = Pick<TestLifetime, 'gate' | 'trackDetached'>
 
+const PRIMARY_ROW = 'primary-row'
 const IDENTITY = '11111111-2222-4333-8444-555555555555'
+const FALLBACK_IDENTITY = '11111111-2222-4333-8444-555555555556'
 // Synthetic OAuth access tokens. The provider stand-in repeats whichever one
 // it actually received, so every scrubbed value below was really sent.
 const FIRST = 'sk-ant-oat01-primeBoundarySyntheticFirstAccess0123'
 const ROTATED = 'sk-ant-oat01-primeBoundarySyntheticRotatedAccess456'
+const FALLBACK = 'sk-ant-oat01-primeBoundarySyntheticFallbackAccess789'
 const DAY = 24 * 60 * 60_000
 const CHUNK = new Uint8Array(64 * 1024).fill(0x20)
 const encoder = new TextEncoder()
@@ -349,7 +352,7 @@ const headerLines = (headers: Headers) =>
  * body, as a classifier may.
  */
 async function primeFixture(
-  provider: ReturnType<typeof startProvider>,
+  provider: Pick<ReturnType<typeof startProvider>, 'fetch' | 'drain'>,
   readBody: boolean,
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'oc2-prime-boundary-'))
@@ -396,7 +399,7 @@ async function primeFixture(
   })
   const store = createNativePoolStore({ paths, quota: nativeQuotaCodec })
   await store.add({
-    id: 'primary-row',
+    id: PRIMARY_ROW,
     identity: IDENTITY,
     credential: {
       type: 'oauth',
@@ -406,7 +409,7 @@ async function primeFixture(
     },
   })
   await store.updateSettings(() => ({
-    mainAccountId: 'primary-row',
+    mainAccountId: PRIMARY_ROW,
     quota: { enabled: false },
     routing: { mode: 'main-first' },
   }))
@@ -425,7 +428,7 @@ async function primeFixture(
       version: 1,
       storageId: paths.storageId,
       accounts: {
-        'primary-row': {
+        [PRIMARY_ROW]: {
           binding,
           credentialValidation: {
             binding,
@@ -445,10 +448,12 @@ async function primeFixture(
     paths,
     host: 'opencode',
     local: {
-      resolveIdentity: async () => ({
+      resolveIdentity: async (access) => ({
         deviceId: 'synthetic-device',
         sessionId: 'synthetic-session',
-        accountUuid: IDENTITY as ProviderAccountUuid,
+        accountUuid: (access === FALLBACK
+          ? FALLBACK_IDENTITY
+          : IDENTITY) as ProviderAccountUuid,
       }),
       refreshToken: async (input) => {
         refreshes.push(input.refreshToken)
@@ -545,6 +550,7 @@ async function primeFixture(
     outcomes,
     refreshes,
     held,
+    dispose: () => prime.dispose(),
     send: async () =>
       prime.manager.options.sendPrime(
         'main',
@@ -568,7 +574,9 @@ const savedQuota = async (
   fixture: Awaited<ReturnType<typeof primeFixture>>,
 ) => {
   const read = await fixture.store.read()
-  return read.status === 'ready' ? read.rows[0]?.quota : undefined
+  return read.status === 'ready'
+    ? read.rows.find((row) => row.id === PRIMARY_ROW)?.quota
+    : undefined
 }
 
 /** Hold one quota write without acquiring the credential-file locks needed by refresh. */
@@ -944,42 +952,46 @@ test('OC2 attempt end detaches quota persistence and a later choice routes by th
   })
   const records = publicationRecords()
   const fixture = await primeFixture(provider, false)
-  await fixture.runtime.addApi({
-    routeId: 'paid',
-    apiKey: 'synthetic-paid-account',
-    baseURL: 'https://api.anthropic.com',
-    authHeader: 'x-api-key',
+  // Header quota can change subscription routing, but cannot authorize a paid key.
+  await fixture.runtime.loginOAuth({
+    routeId: 'fallback',
+    credential: {
+      access: FALLBACK,
+      refresh: 'primeBoundarySyntheticFallbackRefresh',
+      expires: Date.now() + DAY,
+    },
   })
-  const quota = holdQuota(fixture)
-  let completed = false
-  const sending = fixture.send().then((result) => {
-    completed = true
-    return result
-  })
-  suite.trackDetached(sending)
-  await quota.entered.wait
-  await quota.ending.wait
-  expect(await sending).toMatchObject({ ok: true, status: 200 })
-  expect(completed).toBe(true)
-  // The save is still held: the pool file has no quota yet, but the runtime
-  // snapshot already carries the reading this process received.
-  expect(await savedQuota(fixture)).toBeUndefined()
-  expect(
-    (await primeCounters(fixture.runtime))?.quota?.five_hour?.remainingPercent,
-  ).toBe(0)
+  await fixture.runtime.updateSettings((settings) => ({
+    ...settings,
+    quota: {
+      enabled: true,
+      minimumRemaining: { five_hour: 1 },
+      failClosedOnUnknownQuota: false,
+    },
+  }))
   const input = {
     providerID: 'anthropic',
     modelID: 'claude-haiku-4-5',
     sessionID: 'later-saved-quota-choice',
     agent: 'build',
     kind: 'primary' as const,
-    phase: 'retry' as const,
-    rerouteFrom: {
-      accountId: 'main',
-      limit: { reason: 'provider-503', status: 503 },
-    },
+    phase: 'request' as const,
   }
-  expect(await fixture.source.chooseAccount(input)).toBe('paid')
+  expect(await fixture.source.chooseAccount(input)).toBe('main')
+
+  const quota = holdQuota(fixture)
+  const sending = fixture.send()
+  suite.trackDetached(sending)
+  await quota.entered.wait
+  await quota.ending.wait
+  expect(await sending).toMatchObject({ ok: true, status: 200 })
+  // The save is still held: the pool file has no quota yet, but the runtime
+  // snapshot already carries the reading this process received.
+  expect(await savedQuota(fixture)).toBeUndefined()
+  expect(
+    (await primeCounters(fixture.runtime))?.quota?.five_hour?.remainingPercent,
+  ).toBe(0)
+  expect(await fixture.source.chooseAccount(input)).toBe('fallback')
   expect(await savedQuota(fixture)).toBeUndefined()
   quota.release.open()
   await quota.published.wait
@@ -1017,6 +1029,84 @@ test('OC2 Prime records one successful send usage and keeps no credential afterw
   })
   expect(account?.quota?.five_hour?.remainingPercent).toBe(75)
   expectNoCredential(fixture.seen)
+})
+
+test('disposing OC2 Prime aborts a stalled success body without resending', async () => {
+  const reachedBody = Promise.withResolvers<AbortSignal>()
+  const releaseBody = Promise.withResolvers<void>()
+  let pull: Promise<void> | undefined
+  let sends = 0
+  const provider = {
+    fetch: Object.assign(
+      async (input: Parameters<typeof fetch>[0]) => {
+        if (!(input instanceof Request)) throw new Error('Expected a request')
+        sends++
+        const { signal } = input
+        let cancelled = false
+        return new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode('{"usage":{"input_tokens":1}}'),
+                )
+              },
+              pull(controller) {
+                reachedBody.resolve(signal)
+                pull = releaseBody.promise.then(() => {
+                  if (!cancelled) controller.close()
+                })
+                return pull
+              },
+              cancel() {
+                cancelled = true
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          {
+            headers: {
+              'content-type': 'application/json',
+              'request-id': 'req_prime_stalled',
+            },
+          },
+        )
+      },
+      {
+        preconnect() {
+          throw new Error('Prime tests never preconnect')
+        },
+      },
+    ),
+    drain: async () => {
+      await pull
+    },
+  }
+  const fixture = await primeFixture(provider, true)
+  fixture.own(() => releaseBody.resolve())
+  const outcome = fixture.send()
+  const settled = Promise.allSettled([outcome])
+  try {
+    const signal = await Promise.race([reachedBody.promise, settled])
+    if (!(signal instanceof AbortSignal)) throw new Error('Body was not read')
+    expect(signal.aborted).toBe(false)
+    const disposal = fixture.dispose()
+    expect(signal.aborted).toBe(true)
+    releaseBody.resolve()
+    expect(await outcome).toMatchObject({
+      ok: false,
+      dispatched: true,
+    })
+    expect(fixture.held()).toBe(0)
+    expect(sends).toBe(1)
+    expect(fixture.outcomes).toEqual([{ status: 200, reason: 'failed' }])
+    await disposal
+  } finally {
+    releaseBody.resolve()
+    await fixture.dispose()
+    await settled
+    await provider.drain()
+  }
 })
 
 for (const status of [200, 429]) {

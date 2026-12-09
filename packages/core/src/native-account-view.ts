@@ -52,6 +52,8 @@ export interface NativeAccountView {
   lastRefreshError?: AccountOperationError
   /** The current local login can no longer be refreshed. */
   localAuthDecline?: 'invalid-grant'
+  /** Admission only: the current local credential is temporarily barred from refresh. */
+  readonly localRefreshBackoffUntil?: number
   lastQuotaRefreshError?: AccountOperationError
   quotaErrorClearedAt?: number
   quotaErrorGeneration?: number
@@ -677,6 +679,11 @@ export function projectNativeAccountViews(input: {
             Date.now(),
           )
         : undefined
+    const backoffUntil =
+      restriction?.status === 'blocked' &&
+      restriction.reason === 'refresh-backoff'
+        ? entry?.lastRefreshError?.nextRetryAt
+        : undefined
     accounts.push({
       id,
       type: row.type,
@@ -705,6 +712,9 @@ export function projectNativeAccountViews(input: {
       restriction.reason === 'invalid-grant'
         ? { localAuthDecline: restriction.reason }
         : {}),
+      ...(backoffUntil === undefined
+        ? {}
+        : { localRefreshBackoffUntil: backoffUntil }),
       ...(quota ? { quota } : {}),
       ...(row.credential?.type === 'api'
         ? {
@@ -869,5 +879,17 @@ export function projectNativeAccountViews(input: {
       mainAuthLineageId: mainEntry?.authLineageId,
     }
   }
-  return structuredClone({ mode, settings, accounts, policyStorage })
+  const snapshot: NativeAccountSnapshot = structuredClone({
+    mode,
+    settings,
+    accounts,
+    policyStorage,
+  })
+  // Hide the deadline after cloning so display copies and serialization omit it.
+  for (const account of snapshot.accounts)
+    if (account.localRefreshBackoffUntil !== undefined)
+      Object.defineProperty(account, 'localRefreshBackoffUntil', {
+        enumerable: false,
+      })
+  return snapshot
 }

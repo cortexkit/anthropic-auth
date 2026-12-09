@@ -9,6 +9,7 @@ import {
   __setLogTestSink,
   type AccountStorage,
   CACHE_KEEP_MAX_BODY_BYTES,
+  CacheKeepClaim,
   CacheKeepManager,
   CacheKeepStore,
   type CacheKeepTarget,
@@ -58,7 +59,12 @@ import {
   installOpencode1TestHooks,
   lifetimeSignal,
 } from './support/opencode1-test-context.ts'
-import { extractUrl, MESSAGES_URL } from './test-fetch'
+import {
+  exhaustedQuotaReply,
+  extractUrl,
+  MESSAGES_URL,
+  QUOTA_URL,
+} from './test-fetch'
 
 const testContext = createOpencode1TestContext()
 installOpencode1TestHooks(testContext)
@@ -382,6 +388,54 @@ describe('auth.loader', () => {
     ).toContain('first live prefix')
   })
 
+  test('OC1 keeps a live prefix accepted after the scan acquires its claim', async () => {
+    let now = Date.now()
+    const clock = { now: () => now }
+    await warmFixture()
+    globalThis.fetch = mock(
+      withNativeAdmission(() =>
+        Response.json({
+          stop_reason: 'end_turn',
+          usage: { cache_read_input_tokens: 1500 },
+        }),
+      ),
+    ) as unknown as typeof fetch
+    const id = 'oc1-live-during-claim'
+    const original = await getPlugin(undefined, '/original-project', clock)
+    await acceptRequest(original, id, 'saved prefix')
+    await original.dispose()
+    testContext.livePlugins.delete(original)
+
+    const checked = lifetimeSignal(testContext)
+    const resume = lifetimeSignal(testContext)
+    let claimHeld = false
+    const isCurrent = CacheKeepClaim.prototype.isCurrent
+    const inspect = spyOn(
+      CacheKeepClaim.prototype,
+      'isCurrent',
+    ).mockImplementationOnce(async function (this: CacheKeepClaim) {
+      claimHeld = await isCurrent.call(this)
+      checked.raise()
+      await resume.raised
+      return claimHeld
+    })
+    const plugin = await getPlugin(undefined, '/restarting-project', clock)
+    const handles = getPluginTestHandles(plugin)
+    try {
+      await checked.raised
+      expect(claimHeld).toBe(true)
+      now += 1_000
+      await acceptRequest(plugin, id, 'new live prefix')
+    } finally {
+      resume.raise()
+      inspect.mockRestore()
+      await handles.drainDispatchWork()
+    }
+    expect(handles.cacheKeepManager.trackedRequest(id)?.bodyText).toContain(
+      'new live prefix',
+    )
+  })
+
   test.each([{ shift: -500 }, { shift: 500 }])(
     'OC1 failed tracking during a restore scan respects freshness ($shift ms clock step)',
     async ({ shift }) => {
@@ -477,6 +531,17 @@ describe('auth.loader', () => {
           await expect(readFile(record)).rejects.toMatchObject({
             code: 'ENOENT',
           })
+
+        resume.raise()
+        const otherHandles = getPluginTestHandles(other)
+        await otherHandles.drainDispatchWork()
+        expect(
+          track.mock.calls.filter(
+            ([input]) => input.retained && input.sessionId === id,
+          ),
+        ).toEqual([])
+        expect(manager.trackedRequest(id)).toBeUndefined()
+        expect(otherHandles.cacheKeepManager.trackedRequest(id)).toBeUndefined()
       } finally {
         track.mockRestore()
         scan.mockRestore()
@@ -1940,6 +2005,7 @@ describe('cache diagnostics', () => {
       globalThis.fetch = mock(
         withNativeAdmission(
           (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            if (extractUrl(input) === QUOTA_URL) return exhaustedQuotaReply()
             expect(extractUrl(input)).toBe(
               'https://api.kie.ai/claude/v1/messages?beta=true',
             )

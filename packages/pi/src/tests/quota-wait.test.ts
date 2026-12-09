@@ -9,6 +9,7 @@ import {
 } from '@earendil-works/pi-ai'
 import {
   markPiAccountHold,
+  markPiSendFailure,
   type PiQuotaWaitOptions,
   withPiQuotaWait,
 } from '../quota-wait.ts'
@@ -201,6 +202,73 @@ test('Pi waits inside the stream and resumes the same account after showing and 
   expect(await (await result).text()).toBe('served')
   expect(sends).toBe(1)
   expect(clock.messages.at(-1)).toBeUndefined()
+})
+
+const acceptedRoutingHold = (clock: Clock, resume: () => Promise<Response>) =>
+  withPiQuotaWait({
+    run: async () =>
+      markPiAccountHold(
+        new Response(null, {
+          status: 429,
+          headers: { 'retry-after': '1' },
+        }),
+        {
+          accountId: 'main',
+          resetAt: clock.now + 50,
+          reason: 'routing_hold',
+          refusedLoginChoice: { account_id: 'main', credential_id: 'login' },
+        },
+      ),
+    resume,
+    wait: clock.options,
+  })
+
+test.each([403, 503, 529, 'transport error'] as const)(
+  'an accepted routing hold forwards the reserved send outcome: %s',
+  async (outcome) => {
+    const clock = new Clock()
+    const error = new Error('connection reset by peer')
+    // The send was attempted and failed in transport.
+    markPiSendFailure(error)
+    const upstream =
+      outcome === 'transport error'
+        ? undefined
+        : new Response('upstream failure', { status: outcome })
+    const pending = acceptedRoutingHold(clock, async () => {
+      if (!upstream) throw error
+      return upstream
+    })
+    await clock.scheduled.promise
+    expect(clock.delay).toBe(50)
+    clock.callback?.()
+    if (upstream) {
+      const final = await pending
+      expect(final).toBe(upstream)
+      expect(await final.text()).toBe('upstream failure')
+    } else await expect(pending).rejects.toBe(error)
+  },
+)
+
+test('an accepted routing hold keeps a local refusal before the reserved send as a manual refusal', async () => {
+  const clock = new Clock()
+  const pending = acceptedRoutingHold(clock, async () => {
+    throw new Error('The selected OAuth account cannot serve this request.')
+  })
+  await clock.scheduled.promise
+  clock.callback?.()
+  const final = await pending
+  expect(final.status).toBe(412)
+  expect(final.headers.has('retry-after')).toBe(false)
+  const message = `Anthropic request failed: HTTP ${final.status} ${await final.text()}`
+  expect(message).toContain(
+    'The selected OAuth account cannot serve this request.',
+  )
+  expect(
+    isRetryableAssistantError({
+      stopReason: 'error',
+      errorMessage: message,
+    } as AssistantMessage),
+  ).toBe(false)
 })
 
 test.each(['resume', 'abort'] as const)(

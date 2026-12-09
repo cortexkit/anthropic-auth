@@ -504,6 +504,28 @@ test('background sweep takes a fresh insula reading and sends no usage GET', asy
   expect(stored?.quotaCheckedAt).toBe(fetchedAt)
 })
 
+test('a cache-only background read uses the warmed Insula reading without refreshing it', async () => {
+  let readingAt = fetchedAt
+  const f = await fixture(() => [
+    entry(uuid2, { fetchedAt: new Date(readingAt).toISOString() }),
+  ])
+  const route = f.routeOf(uuid2)
+  await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'background')
+  f.clock.now += 61_000
+  readingAt = f.clock.now
+
+  const quota = await f.runtime.fetchQuota(
+    route,
+    f.usage,
+    undefined,
+    undefined,
+    'background-cache',
+  )
+  expect(f.counts.insula).toBe(1)
+  expect(f.counts.usage).toEqual([])
+  expect(quota.five_hour?.checkedAt).toBe(fetchedAt)
+})
+
 test('the primary account is looked up in insula by its roster row account id, not its logical id', async () => {
   const f = await fixture(() => [entry(uuid)])
   const quota = await f.runtime.fetchQuota(
@@ -1123,6 +1145,74 @@ test('the source switch is logged once per change with fixed codes and no identi
     f.routeOf(uuid2),
   ])
     expect(text).not.toContain(secret)
+})
+
+test('the next fresh Insula reading ends unreachable fallback', async () => {
+  const records = captureLogs()
+  const recoveredAt = now + 61_000
+  let reachable = false
+  const f = await fixture(() => {
+    if (!reachable) throw new Error('insula unavailable')
+    return [entry(uuid2, { fetchedAt: new Date(recoveredAt).toISOString() })]
+  })
+  const route = f.routeOf(uuid2)
+  const sweep = () =>
+    f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'background')
+
+  expect((await sweep()).five_hour?.usedPercent).toBe(10)
+  await f.runtime.drainQuotaPublications()
+  reachable = true
+  f.clock.now = recoveredAt
+
+  const quota = await sweep()
+  await sweep()
+  expect(f.counts.insula).toBe(2)
+  expect(f.counts.usage).toEqual([bearer(workRow.id)])
+  expect(quota.five_hour).toMatchObject({
+    usedPercent: 40,
+    checkedAt: recoveredAt,
+  })
+  expect(
+    records
+      .filter((record) => record.message === 'vault quota source changed')
+      .map((record) => record.payload),
+  ).toEqual([
+    { source: 'fallback', reason: 'unreachable' },
+    { source: 'insula', reason: 'insula-reading' },
+  ])
+})
+
+test('admission logs one source change when its cached Insula reading becomes unreachable', async () => {
+  const f = await fixture(() => [entry(uuid), entry(uuid2)])
+  await f.runtime.fetchQuota(
+    f.routeOf(uuid),
+    f.usage,
+    undefined,
+    undefined,
+    'background',
+  )
+  const records = captureLogs()
+  const route = f.routeOf(uuid2)
+  const admit = () =>
+    f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'admission')
+
+  expect((await admit()).five_hour?.usedPercent).toBe(40)
+  const lookup = spyOn(f.source(), 'lookup').mockReturnValue({
+    miss: 'unreachable',
+  })
+  deferCleanup(() => lookup.mockRestore())
+  await admit()
+  await admit()
+
+  expect(f.counts.usage).toEqual([bearer(workRow.id), bearer(workRow.id)])
+  expect(
+    records
+      .filter((record) => record.message === 'vault quota source changed')
+      .map((record) => record.payload),
+  ).toEqual([
+    { source: 'insula', reason: 'insula-reading' },
+    { source: 'fallback', reason: 'unreachable' },
+  ])
 })
 
 test('miss reason transitions each log one source-change line per account', async () => {

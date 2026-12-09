@@ -3,8 +3,10 @@ import {
   type AnthropicBillingReport,
   type AnthropicBillingRequest,
   observeAnthropicBillingResponse,
+  reportAnthropicBillingFailure,
   withAnthropicBilling,
 } from '../billing.ts'
+import type { CacheChain } from '../cache-chain.ts'
 import { CacheKeepManager } from '../cachekeep.ts'
 import { protectFallbackCreditResponse } from '../fallback-credit.ts'
 import {
@@ -17,7 +19,10 @@ import {
   createServerSideFallbackStreamRewriter,
   logServedServerFallback,
 } from '../server-fallback.ts'
-import { SERVER_SIDE_FALLBACK_BETA } from '../server-fallback-usage.ts'
+import {
+  SERVER_FALLBACK_SIGNATURE_PREFIX,
+  SERVER_SIDE_FALLBACK_BETA,
+} from '../server-fallback-usage.ts'
 
 const key = Symbol.for('cortexkit.routing')
 const globals = globalThis as Record<symbol, unknown>
@@ -60,6 +65,152 @@ const start = {
   type: 'message_start',
   message: { id: 'msg_test', usage: { input_tokens: 12, output_tokens: 0 } },
 }
+
+const serverRequested = 'claude-fable-5-2'
+const serverAnswer = 'claude-opus-5'
+
+function serverBillingRequest(hostRequestId: string): AnthropicBillingRequest {
+  return {
+    ...request,
+    model: serverRequested,
+    serverFallbackBilling: { hostRequestId, requestedModel: serverRequested },
+  }
+}
+
+function serverHandoff(id: string, category: string) {
+  return response([
+    { type: 'message_start', message: { id, model: serverAnswer } },
+    {
+      type: 'content_block_start',
+      index: 0,
+      content_block: {
+        type: 'fallback',
+        from: { model: serverRequested, stop_details: { category } },
+        to: { model: serverAnswer },
+      },
+    },
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'content_block_start',
+      index: 1,
+      content_block: { type: 'text', text: 'fallback answer' },
+    },
+    { type: 'content_block_stop', index: 1 },
+    {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn' },
+      usage: {
+        output_tokens: 7,
+        iterations: [
+          {
+            type: 'message',
+            model: serverRequested,
+            input_tokens: 12,
+            output_tokens: 0,
+          },
+          {
+            type: 'fallback_message',
+            model: serverAnswer,
+            input_tokens: 15,
+            output_tokens: 7,
+          },
+        ],
+      },
+    },
+    { type: 'message_stop' },
+  ])
+}
+
+test('provider fallback billing reads the raw handoff and iterations', async () => {
+  const reports = capture()
+  const published = Promise.withResolvers<AnthropicBillingReport>()
+  const billed = observeAnthropicBillingResponse(
+    { ...serverBillingRequest('host-handoff'), onReport: published.resolve },
+    serverHandoff('msg_handoff', 'cyber'),
+  )
+  const rewrite = createServerSideFallbackStreamRewriter({
+    requestedModel: serverRequested,
+    serverSideFallbackSent: true,
+  })
+  const host = rewrite.push(await billed.text()) + rewrite.flush()
+  await published.promise
+  expect(host).toContain('fallback answer')
+  expect(host).toContain(SERVER_FALLBACK_SIGNATURE_PREFIX)
+  expect(host).not.toContain('"type":"fallback"')
+  expect(host).not.toContain('"category"')
+  expect(reports).toHaveLength(1)
+  expect(reports[0]).toMatchObject({
+    model: serverRequested,
+    outcome: 'completed',
+    provider_response_id: 'msg_handoff',
+  })
+  expect(reports[0]?.fallback).toEqual({
+    host_request_id: 'host-handoff',
+    requested_model: serverRequested,
+    role: 'answer',
+    by: 'provider',
+    cause: 'refused_here',
+    category: 'cyber',
+  })
+  expect(reports[0]?.usage_by_model).toEqual([
+    { model_used: serverRequested, usage: { input: 12, output: 0 } },
+    { model_used: serverAnswer, usage: { input: 15, output: 7 } },
+  ])
+})
+
+test('provider fallback billing keeps facts on their own host request', async () => {
+  const reports = capture()
+  const first = Promise.withResolvers<AnthropicBillingReport>()
+  const ordinary = Promise.withResolvers<AnthropicBillingReport>()
+  const last = Promise.withResolvers<AnthropicBillingReport>()
+  await observeAnthropicBillingResponse(
+    { ...serverBillingRequest('host-first'), onReport: first.resolve },
+    serverHandoff('msg_first', 'cyber'),
+  ).text()
+  await observeAnthropicBillingResponse(
+    { ...serverBillingRequest('host-ordinary'), onReport: ordinary.resolve },
+    response([
+      {
+        type: 'message_start',
+        message: {
+          ...start.message,
+          id: 'msg_ordinary',
+          model: serverRequested,
+        },
+      },
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: { output_tokens: 3 },
+      },
+      { type: 'message_stop' },
+    ]),
+  ).text()
+  await observeAnthropicBillingResponse(
+    { ...serverBillingRequest('host-last'), onReport: last.resolve },
+    serverHandoff('msg_last', 'bio'),
+  ).text()
+  await Promise.all([first.promise, ordinary.promise, last.promise])
+  expect(reports).toHaveLength(3)
+  const byResponse = (id: string) =>
+    reports.find((row) => row.provider_response_id === id)
+  const handoff = {
+    requested_model: serverRequested,
+    role: 'answer',
+    by: 'provider',
+    cause: 'refused_here',
+  }
+  expect(byResponse('msg_ordinary')).toMatchObject({ outcome: 'completed' })
+  expect(
+    ['msg_first', 'msg_ordinary', 'msg_last'].map(
+      (id) => byResponse(id)?.fallback,
+    ),
+  ).toEqual([
+    { ...handoff, host_request_id: 'host-first', category: 'cyber' },
+    undefined,
+    { ...handoff, host_request_id: 'host-last', category: 'bio' },
+  ])
+})
 
 test('redacted responses keep reply text out of server events, logs, and billing reports', async () => {
   const reports = capture()
@@ -345,7 +496,10 @@ test.each(['EOF', 'read error', 'cancel'] as const)(
         expect.objectContaining({
           outcome: 'cut',
           usage: { input: 12, output: 7 },
-          cache: { ttl_ms: 300_000 },
+          cache: {
+            ttl_ms: 300_000,
+            chain: { continued: false, reason: 'not_chained' },
+          },
         }),
       ],
       warmingReads: 0,
@@ -388,6 +542,7 @@ test('billing reports cancellation once and handles split UTF-8 stream frames', 
   const reader = sent.body.getReader()
   for (let i = 0; i < bytes.length; i++) await reader.read()
   await reader.cancel()
+  expect(upstream.body?.locked).toBe(false)
   await Bun.sleep(10)
   expect(reports).toHaveLength(1)
   expect(reports[0]).toMatchObject({
@@ -436,6 +591,232 @@ test('billing reports transport failures without changing the error', async () =
   expect(reports).toHaveLength(1)
   expect(reports[0]).toMatchObject({ outcome: 'failed' })
   expect(reports[0]).not.toHaveProperty('status')
+})
+
+test('all conversation chain values reach the routing accessor unchanged', async () => {
+  const reports = capture()
+  const chains: CacheChain[] = [
+    { continued: true },
+    { continued: false, reason: 'first' },
+    { continued: false, reason: 'expired' },
+    { continued: false, reason: 'account_changed' },
+    { continued: false, reason: 'request_changed' },
+    { continued: false, reason: 'history_changed' },
+    { continued: false, reason: 'not_chained' },
+    { continued: false, reason: 'rejected' },
+  ]
+  for (const [index, cacheChain] of chains.entries()) {
+    const published = Promise.withResolvers<AnthropicBillingReport>()
+    const cache = index === 0 ? undefined : { ttlMs: 300_000 }
+    await observeAnthropicBillingResponse(
+      {
+        ...request,
+        attemptId: `chain-${index}`,
+        cacheChain,
+        cache,
+        onReport: published.resolve,
+      },
+      Response.json({ usage: { output_tokens: 1 } }),
+    ).text()
+    const local = await published.promise
+    expect(local.cache).toEqual({ ...cache, chain: cacheChain })
+    expect(local).not.toHaveProperty('cacheChain')
+  }
+  expect(reports.map(({ attempt_id, cache }) => [attempt_id, cache])).toEqual(
+    chains.map((chain, index) => [
+      `chain-${index}`,
+      { ...(index > 0 && { ttl_ms: 300_000 }), chain },
+    ]),
+  )
+})
+
+test.each(['transport', 'HTTP', 'SSE'] as const)(
+  '%s billing failure can add only the chain, not TTL or warming',
+  async (kind) => {
+    const reports = capture()
+    const baseline = {
+      ...request,
+      attemptId: 'failed-attempt',
+      cache: { ttlMs: 300_000, warming: { on: true } },
+      cacheWarming: () => ({ on: true }),
+    }
+    const cacheChain: CacheChain = { continued: true }
+    const results: AnthropicBillingReport[] = []
+    for (const fields of [{}, { cacheChain }]) {
+      const published = Promise.withResolvers<AnthropicBillingReport>()
+      const billing = { ...baseline, ...fields, onReport: published.resolve }
+      if (kind === 'transport') reportAnthropicBillingFailure(billing)
+      else
+        await observeAnthropicBillingResponse(
+          billing,
+          kind === 'HTTP'
+            ? new Response(null, { status: 500 })
+            : response([start, { type: 'error' }]),
+        ).text()
+      results.push(await published.promise)
+    }
+    const [parent, on] = reports
+    expect(parent?.outcome).toBe('failed')
+    expect(parent).not.toHaveProperty('cache')
+    expect(on).toEqual({ ...parent, cache: { chain: cacheChain } })
+    const [parentResult, onResult] = results
+    if (!parentResult) throw new Error('Missing baseline billing report')
+    expect(onResult).toEqual({ ...parentResult, cache: { chain: cacheChain } })
+  },
+)
+
+test('deferred warming keeps its chain while another publisher reports', async () => {
+  const reports = capture()
+  const warming = Promise.withResolvers<void>()
+  const lateReport = Promise.withResolvers<AnthropicBillingReport>()
+  const events = [
+    start,
+    {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn' },
+      usage: { output_tokens: 4 },
+    },
+    { type: 'message_stop' },
+  ]
+  const billing: AnthropicBillingRequest = {
+    ...request,
+    requestKind: 'title',
+    attemptId: 'same-attempt',
+    cacheWarming: () => ({ on: true }),
+  }
+  await observeAnthropicBillingResponse(
+    {
+      ...billing,
+      cacheWarmingAfter: () => warming.promise,
+      onReport: lateReport.resolve,
+    },
+    response(events),
+  ).text()
+
+  async function publish(fields: Partial<AnthropicBillingRequest>) {
+    const published = Promise.withResolvers<AnthropicBillingReport>()
+    await observeAnthropicBillingResponse(
+      { ...billing, ...fields, onReport: published.resolve },
+      response(events),
+    ).text()
+    return await published.promise
+  }
+
+  await publish({})
+  await publish({})
+  expect(reports).toHaveLength(2)
+  warming.resolve()
+  await lateReport.promise
+
+  const [first, second, deferred] = reports
+  const cache = { warming: { on: true } }
+  const chain = { continued: false, reason: 'not_chained' }
+  // Every conversation report carries its chain alongside warming.
+  for (const report of [first, second, deferred])
+    expect(report?.cache).toEqual({ ...cache, chain })
+  expect(JSON.stringify(second)).toBe(JSON.stringify(first))
+  expect(JSON.stringify(deferred)).toBe(JSON.stringify(first))
+
+  await publish({ cacheWarming: undefined })
+  expect(reports[3]).not.toHaveProperty('cache')
+  await publish({
+    chargeBasis: 'metered_api',
+    cacheChain: { continued: true },
+  })
+  expect(reports[4]?.cache).toEqual(cache)
+})
+
+test('deferred billing keeps the original explicit cache chain', async () => {
+  const reports = capture()
+  const warming = Promise.withResolvers<void>()
+  const deferred = Promise.withResolvers<AnthropicBillingReport>()
+  const next = Promise.withResolvers<AnthropicBillingReport>()
+  const originalChain = { continued: false, reason: 'history_changed' } as const
+  const nextChain = { continued: true } as const
+
+  await observeAnthropicBillingResponse(
+    {
+      ...request,
+      attemptId: 'deferred-origin',
+      cacheChain: originalChain,
+      cacheWarmingAfter: () => warming.promise,
+      onReport: deferred.resolve,
+    },
+    response([
+      start,
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: { output_tokens: 4 },
+      },
+      { type: 'message_stop' },
+    ]),
+  ).text()
+
+  await observeAnthropicBillingResponse(
+    {
+      ...request,
+      attemptId: 'deferred-next',
+      cacheChain: nextChain,
+      onReport: next.resolve,
+    },
+    Response.json({ usage: { output_tokens: 1 } }),
+  ).text()
+  await next.promise
+  const beforeRelease = reports.map(({ attempt_id }) => attempt_id)
+  warming.resolve()
+  await deferred.promise
+
+  expect(beforeRelease).toEqual(['deferred-next'])
+  expect(
+    reports.map(({ attempt_id, outcome, cache }) => [
+      attempt_id,
+      outcome,
+      cache,
+    ]),
+  ).toEqual([
+    ['deferred-next', 'completed', { chain: nextChain }],
+    ['deferred-origin', 'completed', { chain: originalChain }],
+  ])
+})
+
+test('a request without cache activity does not inherit an in-flight cache chain', async () => {
+  const reports = capture()
+  const cached = Promise.withResolvers<AnthropicBillingReport>()
+  const uncached = Promise.withResolvers<AnthropicBillingReport>()
+  const cacheChain = { continued: true } as const
+  const cachedResponse = observeAnthropicBillingResponse(
+    {
+      ...request,
+      attemptId: 'in-flight-cached',
+      cacheChain,
+      onReport: cached.resolve,
+    },
+    Response.json({ usage: { output_tokens: 1 } }),
+  )
+
+  await observeAnthropicBillingResponse(
+    {
+      ...request,
+      attemptId: 'in-flight-uncached',
+      onReport: uncached.resolve,
+    },
+    Response.json({ usage: { output_tokens: 2 } }),
+  ).text()
+  await uncached.promise
+  await cachedResponse.text()
+  await cached.promise
+
+  expect(
+    reports.map(({ attempt_id, outcome, cache }) => [
+      attempt_id,
+      outcome,
+      cache,
+    ]),
+  ).toEqual([
+    ['in-flight-uncached', 'completed', undefined],
+    ['in-flight-cached', 'completed', { chain: cacheChain }],
+  ])
 })
 
 test('no accessor leaves the response untouched and sends nothing', async () => {
@@ -629,9 +1010,19 @@ test.each(['count-cap', 'deadline-missed'] as const)(
     expect(reports.map((report) => [report.outcome, report.cache])).toEqual([
       [
         'completed',
-        { ttl_ms: 300_000, warming: { on: false, stop_reason: stopReason } },
+        {
+          ttl_ms: 300_000,
+          warming: { on: false, stop_reason: stopReason },
+          chain: { continued: false, reason: 'not_chained' },
+        },
       ],
-      ['cut', { ttl_ms: 300_000 }],
+      [
+        'cut',
+        {
+          ttl_ms: 300_000,
+          chain: { continued: false, reason: 'not_chained' },
+        },
+      ],
       ['failed', undefined],
     ])
   },

@@ -24,7 +24,7 @@ Guidance for future audits of intentional tradeoffs in this repository.
 
 ## Logging
 
-- **The temp-file logger uses buffered synchronous writes.** It flushes at a 500ms cadence or 50-line buffer to avoid losing diagnostics on crashes while keeping normal request-path overhead low. Do not flag as a correctness issue without latency measurements showing it is material.
+- **The temp-file logger batches rotation and writes on a single async path** (50 lines or 500 ms) so a slow disk does not block host requests. A fast exit can lose buffered lines if a write is in flight or the sink is in backoff; orderly shutdown can await a bounded drain.
 
 ## Sticky-balanced routing
 

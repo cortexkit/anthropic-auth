@@ -1,9 +1,12 @@
 import { describe, expect, spyOn, test } from 'bun:test'
+import { type CacheChain, messageThreadCacheChain } from '../cache-chain.ts'
 import { buildCacheKeepPrewarmBody, CacheKeepManager } from '../cachekeep.ts'
 import { signRequestBody } from '../cch.ts'
 import {
   __setLogTestSink,
+  formatLogLine,
   getLogLevel,
+  type LogLevel,
   type LogTestRecord,
   logger,
   setLogLevel,
@@ -11,7 +14,6 @@ import {
 import {
   localMessageThreadCredential,
   MESSAGE_THREADS_BETA,
-  type MessageThreadCreateReason,
   type MessageThreadDisposition,
   type MessageThreadInput,
   MessageThreadTracker,
@@ -794,6 +796,52 @@ test.each(['complete', 'cut', 'refusal', 'fallback', 'error'])(
   },
 )
 
+test('a final CR-terminated message_stop completes the thread without changing bytes', async () => {
+  const request = input()
+  const events = [
+    {
+      type: 'message_start',
+      message: {
+        id: 'msg_stream',
+        content: [{ type: 'text', text: 'answer' }],
+      },
+    },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
+    { type: 'message_stop' },
+  ]
+  const lf = await sse(events).text()
+  const cr = lf.replaceAll('\n', '\r')
+  const observe = async (stream: string) => {
+    const tracker = new MessageThreadTracker()
+    const prepare = (turn: MessageThreadInput) =>
+      prepareMessageThreadRequest(tracker, {
+        ...turn,
+        headers: new Headers(),
+        bodyText: JSON.stringify(turn.body),
+      })
+    const first = await prepare(request)
+    const bytes = new TextEncoder().encode(stream)
+    const response = first.observe(
+      new Response(bytes, {
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    )
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes)
+    return { first, next: await prepare(advance(request)) }
+  }
+
+  const control = await observe(lf)
+  const terminated = await observe(cr)
+  const unterminated = await observe(cr.slice(0, -1))
+  const trailingPartial = await observe(`${cr}\nevent: ping\rdata: {`)
+  expect(JSON.parse(control.next.bodyText).thread.type).toBe('continue')
+  expect(JSON.parse(unterminated.next.bodyText).thread.type).toBe('create')
+  expect(JSON.parse(trailingPartial.next.bodyText).thread.type).toBe('create')
+  expect(JSON.parse(terminated.next.bodyText).thread.type).toBe('continue')
+  expect(terminated.first.bodyText).toBe(control.first.bodyText)
+  expect(terminated.next.bodyText).toBe(control.next.bodyText)
+})
+
 test('response cancellation clears the anchor', async () => {
   const tracker = new MessageThreadTracker()
   const request = input()
@@ -1478,15 +1526,16 @@ async function observeAuditReply(
   prepared: ReturnType<MessageThreadTracker['prepare']>,
   id: string,
   content: unknown[],
+  deltas?: ReadonlyMap<number, readonly unknown[]>,
 ) {
   const events: unknown[] = [
     { type: 'message_start', message: { id, content: [] } },
   ]
   for (const [index, block] of content.entries()) {
-    events.push(
-      { type: 'content_block_start', index, content_block: block },
-      { type: 'content_block_stop', index },
-    )
+    events.push({ type: 'content_block_start', index, content_block: block })
+    for (const delta of deltas?.get(index) ?? [])
+      events.push({ type: 'content_block_delta', index, delta })
+    events.push({ type: 'content_block_stop', index })
   }
   events.push(
     { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
@@ -1494,6 +1543,292 @@ async function observeAuditReply(
   )
   await observeMessageThreadResponse(sse(events), prepared).text()
 }
+
+describe('message_thread_reply_diff', () => {
+  const text = { type: 'text', text: '<stream-tag> distinct reply text' }
+  const edited = { type: 'text', text: '<host-tag-longer> distinct reply text' }
+  const thinking = {
+    type: 'thinking',
+    thinking: 'distinct private reasoning',
+    signature: 'distinct-secret-signature',
+  }
+  const tool = {
+    type: 'tool_use',
+    id: 'distinct-call-id',
+    name: 'DistinctToolName',
+    input: { path: 'distinct-tool-argument' },
+  }
+
+  async function compare(
+    recorded: unknown[],
+    received: unknown[],
+    {
+      level = 'debug',
+      deltas,
+      direct = false,
+      continueThread = false,
+    }: {
+      level?: LogLevel
+      deltas?: ReadonlyMap<number, readonly unknown[]>
+      direct?: boolean
+      continueThread?: boolean
+    } = {},
+  ) {
+    const tracker = new MessageThreadTracker()
+    const original = input()
+    original.betas = [...original.betas, MESSAGE_THREADS_BETA]
+    original.body.tools = [{ name: tool.name }]
+    const prepared = tracker.prepare(original)
+    if (direct) {
+      prepared.complete({
+        messageId: 'msg_diff',
+        stopped: true,
+        stopReason: 'end_turn',
+        reply: { role: 'assistant', content: recorded },
+      })
+    } else {
+      await observeAuditReply(prepared, 'msg_diff', recorded, deltas)
+    }
+    const request = advance(original)
+    ;(request.body.messages as unknown[])[1] = {
+      role: 'assistant',
+      content: received,
+    }
+    const oldLevel = getLogLevel()
+    const records: LogTestRecord[] = []
+    setLogLevel(level)
+    __setLogTestSink((record) => records.push(record))
+    try {
+      const outgoing = await prepareMessageThreadRequest(tracker, {
+        session: request.session,
+        account: request.account,
+        credential: request.credential,
+        bodyText: JSON.stringify(request.body, null, 2),
+        headers: new Headers({ 'anthropic-beta': request.betas.join(',') }),
+      })
+      const diffs = records.filter(
+        ({ message }) => message === 'message_thread_reply_diff',
+      )
+      const expectDiff = level === 'debug' && !continueThread
+      expect(diffs).toHaveLength(expectDiff ? 1 : 0)
+      if (expectDiff) {
+        expect(diffs[0]?.level).toBe('debug')
+        expect(records).toContainEqual(
+          expect.objectContaining({
+            message: 'message_thread_create',
+            payload: expect.objectContaining({ reason: 'reply_changed' }),
+          }),
+        )
+      }
+      const wire = outgoing.bodyText
+      expect(JSON.parse(wire).thread).toEqual(
+        continueThread
+          ? { type: 'continue', previous_message_id: 'msg_diff' }
+          : { type: 'create' },
+      )
+      const [record] = diffs
+      return {
+        diff: record?.payload,
+        line: record
+          ? formatLogLine(
+              record.level,
+              record.channel,
+              record.message,
+              record.payload,
+            )
+          : '',
+        wire,
+      }
+    } finally {
+      setLogLevel(oldLevel)
+      __setLogTestSink(null)
+    }
+  }
+
+  test('locates a changed leading text tag and does not change request bytes', async () => {
+    const recorded = [thinking, text, tool]
+    const received = [thinking, edited, tool]
+    const { diff, wire } = await compare(recorded, received)
+    expect(diff).toMatchObject({
+      recorded_block_count: 3,
+      received_block_count: 3,
+      block_index: 1,
+      recorded_type: 'text',
+      received_type: 'text',
+      recorded_length: text.text.length,
+      received_length: edited.text.length,
+      recorded_hash: expect.stringMatching(/^[0-9a-f]{12}$/),
+      received_hash: expect.stringMatching(/^[0-9a-f]{12}$/),
+      diff_chunk: [0, 64],
+      only_on: null,
+    })
+    expect(diff?.recorded_hash).not.toBe(diff?.received_hash)
+    expect(wire).toBe(
+      (await compare(recorded, received, { level: 'info' })).wire,
+    )
+  })
+
+  test('reports the first of two changed reply blocks', async () => {
+    const { diff } = await compare(
+      [thinking, text, tool],
+      [thinking, edited, { ...tool, input: { path: 'edited-argument' } }],
+    )
+    expect(diff).toMatchObject({
+      block_index: 1,
+      recorded_type: 'text',
+      received_type: 'text',
+    })
+  })
+
+  test('does not log a reply difference on continuation', async () => {
+    const { diff } = await compare([text], [text], { continueThread: true })
+    expect(diff).toBeUndefined()
+  })
+
+  test('identifies a thinking block omitted before a matching text block', async () => {
+    const { diff } = await compare([thinking, text], [text])
+    expect(diff).toMatchObject({
+      recorded_block_count: 2,
+      received_block_count: 1,
+      block_index: 0,
+      recorded_type: 'thinking',
+      received_type: null,
+      recorded_length: thinking.thinking.length,
+      recorded_signature_length: thinking.signature.length,
+      received_length: null,
+      diff_chunk: null,
+      only_on: 'recorded',
+    })
+  })
+
+  test('identifies a thinking block inserted before a matching text block', async () => {
+    const { diff } = await compare([text], [thinking, text])
+    expect(diff).toMatchObject({
+      recorded_block_count: 1,
+      received_block_count: 2,
+      block_index: 0,
+      recorded_type: null,
+      received_type: 'thinking',
+      only_on: 'received',
+    })
+  })
+
+  test('reports redacted thinking without logging the redacted data', async () => {
+    const recorded = { type: 'redacted_thinking', data: 'opaque-recorded-data' }
+    const received = { ...recorded, data: 'opaque-received-data' }
+    const { diff, line } = await compare([text, recorded], [text, received])
+    expect(diff).toMatchObject({
+      block_index: 1,
+      recorded_type: 'redacted_thinking',
+      received_type: 'redacted_thinking',
+    })
+    expect(line).not.toContain(recorded.data)
+    expect(line).not.toContain(received.data)
+  })
+
+  test('reports a change to a reply recorded by direct completion', async () => {
+    const { diff } = await compare([text], [edited], { direct: true })
+    expect(diff).toMatchObject({
+      recorded_block_count: 1,
+      block_index: 0,
+      recorded_type: 'text',
+      received_type: 'text',
+    })
+  })
+
+  test('identifies changed tool input without logging any reply content', async () => {
+    const editedTool = { ...tool, input: { path: 'different-tool-argument' } }
+    const { diff, line } = await compare(
+      [text, tool, thinking],
+      [text, editedTool, thinking],
+    )
+    const { line: thinkingLine } = await compare([thinking], [])
+    const { line: textLine } = await compare([text], [edited])
+    const logs = [line, thinkingLine, textLine].join('\n')
+    for (const secret of [
+      text.text,
+      edited.text,
+      tool.id,
+      tool.name,
+      tool.input.path,
+      editedTool.input.path,
+      thinking.thinking,
+      thinking.signature,
+    ])
+      expect(logs).not.toContain(secret)
+    expect(diff).toStrictEqual({
+      event: 'message_thread_reply_diff',
+      recorded_block_count: 3,
+      received_block_count: 3,
+      block_index: 1,
+      recorded_type: 'tool_use',
+      received_type: 'tool_use',
+      recorded_length: JSON.stringify(tool.input).length,
+      received_length: JSON.stringify(editedTool.input).length,
+      recorded_signature_length: null,
+      received_signature_length: null,
+      recorded_hash: expect.stringMatching(/^[0-9a-f]{12}$/),
+      received_hash: expect.stringMatching(/^[0-9a-f]{12}$/),
+      diff_chunk: null,
+      only_on: null,
+    })
+  })
+
+  test('locates a thinking change across streamed chunk boundaries', async () => {
+    const prefix = 'x'.repeat(63)
+    const recorded = { ...thinking, thinking: prefix, signature: '' }
+    const received = {
+      ...thinking,
+      thinking: `${prefix}🧪edited`,
+      signature: 'other-signature',
+    }
+    const { diff } = await compare([recorded], [received], {
+      deltas: new Map([
+        [
+          0,
+          [
+            { type: 'thinking_delta', thinking: '\ud83e' },
+            { type: 'thinking_delta', thinking: '\uddeaoriginal' },
+            { type: 'signature_delta', signature: thinking.signature },
+          ],
+        ],
+      ]),
+    })
+    expect(diff).toMatchObject({
+      recorded_type: 'thinking',
+      received_type: 'thinking',
+      recorded_length: 73,
+      received_length: 71,
+      recorded_signature_length: thinking.signature.length,
+      received_signature_length: received.signature.length,
+      diff_chunk: [64, 128],
+    })
+  })
+
+  test('reports an added text chunk after a full matching chunk', async () => {
+    const prefix = 'x'.repeat(64)
+    const { diff } = await compare(
+      [{ type: 'text', text: prefix }],
+      [{ type: 'text', text: `${prefix}a` }],
+    )
+    expect(diff).toMatchObject({ block_index: 0, diff_chunk: [64, 128] })
+  })
+
+  test('detects a same-length text change past the compared prefix', async () => {
+    const prefix = 'x'.repeat(32_768)
+    const { diff } = await compare(
+      [{ type: 'text', text: `${prefix}a` }],
+      [{ type: 'text', text: `${prefix}b` }],
+    )
+    expect(diff).toMatchObject({
+      block_index: 0,
+      recorded_length: 32_769,
+      received_length: 32_769,
+      diff_chunk: null,
+    })
+    expect(diff?.recorded_hash).not.toBe(diff?.received_hash)
+  })
+})
 
 test('usage-only fallback markers do not change reply fingerprints', async () => {
   const marker = {
@@ -1803,9 +2138,10 @@ test.each([
         { status: 400 },
       )
     let resends = 0
-    const resend = async (text: string) => {
+    const resend = async (text: string, chain: CacheChain) => {
       resends++
       expect(JSON.parse(text).thread).toBeUndefined()
+      expect(chain).toEqual({ continued: false, reason: 'rejected' })
       expect(JSON.parse(text).messages).toEqual(original.body.messages)
       expect(headers.get('anthropic-beta')).toBe('base')
       expect(headers.get('x-client-request-id')).toBe('create-fallback-id')
@@ -1930,6 +2266,7 @@ test.each(['accepted', 'downstream rejected'])(
       headers,
     })
     expect(JSON.parse(request.bodyText).thread.type).toBe('continue')
+    expect(messageThreadCacheChain(request)).toEqual({ continued: true })
     const rejection = Response.json(
       {
         type: 'error',
@@ -1941,9 +2278,10 @@ test.each(['accepted', 'downstream rejected'])(
       { status: 400 },
     )
     let sends = 0
-    const response = await request.recover(rejection, async (body) => {
+    const response = await request.recover(rejection, async (body, chain) => {
       sends++
       expect(JSON.parse(body).thread).toEqual({ type: 'create' })
+      expect(chain).toEqual({ continued: false, reason: 'rejected' })
       expect(JSON.parse(body).messages).toEqual(full.body.messages)
       expect(headers.get('x-client-request-id')).toBe('reanchor-id')
       return sse([
@@ -1958,6 +2296,7 @@ test.each(['accepted', 'downstream rejected'])(
         { type: 'message_stop' },
       ])
     })
+    expect(messageThreadCacheChain(request)).toEqual({ continued: true })
     await request.observe(response).text()
     if (outcome === 'downstream rejected') request.fail()
     expect(sends).toBe(1)
@@ -2001,6 +2340,7 @@ test.each([200, 400])(
       headers,
     })
     const modes = [JSON.parse(request.bodyText).thread?.type]
+    const chains = [messageThreadCacheChain(request)]
     const rejection = (status: number, code: string) =>
       Response.json(
         {
@@ -2012,9 +2352,10 @@ test.each([200, 400])(
         },
         { status },
       )
-    const send = async (text: string) => {
+    const send = async (text: string, chain: CacheChain) => {
       const mode = JSON.parse(text).thread?.type
       modes.push(mode)
+      chains.push(chain)
       expect(headers.get('x-client-request-id')).toBe('three-send-id')
       if (mode === 'create') return rejection(400, 'thread_unsupported_request')
       expect(mode).toBeUndefined()
@@ -2031,13 +2372,81 @@ test.each([200, 400])(
     expect(modes).toEqual(['continue', 'create', undefined])
     await request.recover(rejection(400, 'thread_unsupported_request'), send)
     expect(modes).toHaveLength(3)
+    expect(chains).toEqual([
+      { continued: true },
+      { continued: false, reason: 'rejected' },
+      { continued: false, reason: 'rejected' },
+    ])
     const later = await prepareMessageThreadRequest(
       new MessageThreadTracker(),
       { ...full, bodyText: JSON.stringify(full.body), headers },
     )
     expect(JSON.parse(later.bodyText).thread).toBeUndefined()
+    expect(messageThreadCacheChain(later)).toEqual({
+      continued: false,
+      reason: 'not_chained',
+    })
   },
 )
+
+test('a rejected in-flight continue carries rejected when its account now sends stateless', async () => {
+  const tracker = new MessageThreadTracker()
+  const original = anchor(tracker, {
+    ...input(),
+    account: 'chain-disabled-in-flight',
+    betas: ['base', MESSAGE_THREADS_BETA],
+  })
+  const prepare = (
+    tracker: MessageThreadTracker,
+    request: MessageThreadInput,
+  ) =>
+    prepareMessageThreadRequest(tracker, {
+      ...request,
+      bodyText: JSON.stringify(request.body),
+      headers: new Headers({ 'anthropic-beta': 'base' }),
+    })
+  const full = advance(original)
+  const pending = await prepare(tracker, full)
+  expect(JSON.parse(pending.bodyText).thread.type).toBe('continue')
+  expect(messageThreadCacheChain(pending)).toEqual({ continued: true })
+
+  const other = await prepare(new MessageThreadTracker(), original)
+  const unsupported = Response.json(
+    {
+      error: {
+        type: 'invalid_request_error',
+        details: { error_code: 'thread_unsupported_request' },
+      },
+    },
+    { status: 400 },
+  )
+  await other.recover(
+    unsupported,
+    async () => {
+      throw new Error('Vetoed resend must not be sent')
+    },
+    () => false,
+  )
+
+  const missing = Response.json(
+    {
+      error: {
+        type: 'not_found_error',
+        details: { error_code: 'thread_not_found' },
+      },
+    },
+    { status: 404 },
+  )
+  const sends: Array<[string, CacheChain]> = []
+  const response = await pending.recover(missing, async (body, chain) => {
+    sends.push([body, chain])
+    return new Response('ok')
+  })
+  expect(response.status).toBe(200)
+  expect(sends).toEqual([
+    [JSON.stringify(full.body), { continued: false, reason: 'rejected' }],
+  ])
+})
 
 test('audit resend authorization: refreshed credentials label the recovered anchor', async () => {
   const tracker = new MessageThreadTracker()
@@ -2128,12 +2537,98 @@ test('audit resend authorization: a declined create retry preserves the original
   expect(sent).toBe(false)
   expect(response).toBe(rejected)
   expect(await response.text()).toBe(expected)
-  const later = await prepareMessageThreadRequest(new MessageThreadTracker(), {
-    ...original,
-    bodyText: JSON.stringify(original.body),
-    headers,
+  for (const session of [original.session, undefined]) {
+    const later = await prepareMessageThreadRequest(
+      new MessageThreadTracker(),
+      {
+        ...original,
+        session,
+        bodyText: JSON.stringify(original.body),
+        headers,
+      },
+    )
+    expect(JSON.parse(later.bodyText).thread).toBeUndefined()
+    expect(later.createReason).toBe('stateless')
+    expect(messageThreadCacheChain(later)).toEqual({
+      continued: false,
+      reason: 'not_chained',
+    })
+  }
+  expect(messageThreadCacheChain(request)).toEqual({
+    continued: false,
+    reason: 'first',
   })
-  expect(JSON.parse(later.bodyText).thread).toBeUndefined()
+})
+
+test('thread recovery chain keeps the initial request change after a stateless resend', async () => {
+  const tracker = new MessageThreadTracker()
+  const original = anchor(tracker, {
+    ...input(),
+    account: 'chain-rejected-changed-model',
+    betas: ['base', MESSAGE_THREADS_BETA],
+  })
+  const full = advance(original)
+  const run = async () => {
+    const request = await prepareMessageThreadRequest(tracker, {
+      ...full,
+      bodyText: JSON.stringify({ ...full.body, model: 'another-model' }),
+      headers: new Headers({ 'anthropic-beta': 'base' }),
+    })
+    const before = messageThreadCacheChain(request)
+    const sends: { stateless: boolean; chain: CacheChain }[] = []
+    const response = await request.recover(
+      Response.json(
+        {
+          type: 'error',
+          error: {
+            type: 'invalid_request_error',
+            details: { error_code: 'thread_unsupported_request' },
+          },
+        },
+        { status: 400 },
+      ),
+      async (text, chain) => {
+        sends.push({ stateless: JSON.parse(text).thread === undefined, chain })
+        return new Response('accepted')
+      },
+    )
+    return {
+      before,
+      after: messageThreadCacheChain(request),
+      status: response.status,
+      sends,
+    }
+  }
+
+  expect(await run()).toEqual({
+    before: { continued: false, reason: 'request_changed' },
+    after: { continued: false, reason: 'request_changed' },
+    status: 200,
+    sends: [
+      { stateless: true, chain: { continued: false, reason: 'rejected' } },
+    ],
+  })
+})
+
+test('thread recovery chain reports first for a threaded create without a session', async () => {
+  const { body, credential } = input()
+  const prepared = await prepareMessageThreadRequest(
+    new MessageThreadTracker(),
+    {
+      account: 'chain-sessionless-create',
+      credential,
+      bodyText: JSON.stringify(body),
+      headers: new Headers({ 'anthropic-beta': 'base' }),
+    },
+  )
+
+  expect(JSON.parse(prepared.bodyText).thread).toEqual({
+    type: 'create',
+  })
+  expect(messageThreadCacheChain(prepared)).toEqual({
+    continued: false,
+    reason: 'first',
+  })
 })
 
 test.each([
@@ -3012,7 +3507,9 @@ test.each(['citations', 'future_text_metadata'])(
 )
 
 describe('message thread create diagnostics', () => {
-  function capture(run: (records: LogTestRecord[]) => void) {
+  async function capture(
+    run: (records: LogTestRecord[]) => void | Promise<void>,
+  ) {
     const level = getLogLevel()
     const records: LogTestRecord[] = []
     setLogLevel('debug')
@@ -3020,59 +3517,94 @@ describe('message thread create diagnostics', () => {
       if (record.message === 'message_thread_create') records.push(record)
     })
     try {
-      run(records)
+      await run(records)
     } finally {
       __setLogTestSink(null)
       setLogLevel(level)
     }
   }
 
-  test.each<MessageThreadCreateReason>([
-    'no_anchor',
-    'clock_rollback',
-    'expired',
-    'identity_changed',
-    'too_few_messages',
-    'assistant_missing',
-    'extra_assistant',
-    'reply_invalid',
-    'reply_changed',
-    'fixed_changed',
-    'prefix_changed',
-  ])('explains %s with one debug line', (reason) => {
-    capture((records) => {
-      let now = 1_000
-      const tracker = new MessageThreadTracker(10, () => now)
-      const original = reason === 'no_anchor' ? input() : anchor(tracker)
-      const request = advance(original)
-      const messages = request.body.messages as unknown[]
-      records.length = 0
-      if (reason === 'clock_rollback') now = 999
-      if (reason === 'expired') now += 300_000
-      if (reason === 'identity_changed') request.credential = 'replacement-row'
-      if (reason === 'too_few_messages') messages.pop()
-      if (reason === 'assistant_missing') messages[1] = next
-      if (reason === 'extra_assistant') messages.push(assistant)
-      if (reason === 'reply_invalid')
-        messages[1] = { role: 'assistant', content: [{ type: 'unknown' }] }
-      if (reason === 'reply_changed')
-        messages[1] = { role: 'assistant', content: 'edited reply' }
-      if (reason === 'fixed_changed') request.body.model = 'another-model'
-      if (reason === 'prefix_changed') messages[0] = next
-      expect(tracker.prepare(request).decision.type).toBe('create')
-      expect(records).toHaveLength(1)
-      expect(records[0]?.level).toBe('debug')
-      expect(records[0]?.payload?.reason).toBe(reason)
-      expect(records[0]?.payload?.anchor_present).toBe(reason !== 'no_anchor')
-      expect(records[0]?.payload?.account_equal).toBe(reason !== 'no_anchor')
-      expect(records[0]?.payload?.credential_equal).toBe(
-        reason !== 'no_anchor' && reason !== 'identity_changed',
-      )
-    })
-  })
+  test.each([
+    ['no_anchor', 'first'],
+    ['clock_rollback', 'first'],
+    ['expired', 'expired'],
+    ['identity_changed', 'account_changed'],
+    ['too_few_messages', 'history_changed'],
+    ['assistant_missing', 'history_changed'],
+    ['extra_assistant', 'history_changed'],
+    ['reply_invalid', 'history_changed'],
+    ['reply_changed', 'history_changed'],
+    ['fixed_changed', 'request_changed'],
+    ['prefix_changed', 'history_changed'],
+    ['ttl_order', 'request_changed'],
+  ] as const)(
+    'explains %s with one debug line and carries it on the prepared request',
+    async (reason, chainReason) => {
+      await capture(async (records) => {
+        let now = 1_000
+        const tracker = new MessageThreadTracker(10, () => now)
+        const original = { ...input(), betas: ['base', MESSAGE_THREADS_BETA] }
+        if (reason === 'ttl_order')
+          original.body.system = [
+            {
+              type: 'text',
+              text: 'instructions',
+              cache_control: { type: 'ephemeral' },
+            },
+          ]
+        if (reason !== 'no_anchor') anchor(tracker, original)
+        const request = advance(original)
+        const messages = request.body.messages as unknown[]
+        records.length = 0
+        if (reason === 'clock_rollback') now = 999
+        if (reason === 'expired') now += 300_000
+        if (reason === 'identity_changed')
+          request.credential = 'replacement-row'
+        if (reason === 'too_few_messages') messages.pop()
+        if (reason === 'assistant_missing') messages[1] = next
+        if (reason === 'extra_assistant') messages.push(assistant)
+        if (reason === 'reply_invalid')
+          messages[1] = { role: 'assistant', content: [{ type: 'unknown' }] }
+        if (reason === 'reply_changed')
+          messages[1] = { role: 'assistant', content: 'edited reply' }
+        if (reason === 'fixed_changed') request.body.model = 'another-model'
+        if (reason === 'prefix_changed') messages[0] = next
+        if (reason === 'ttl_order')
+          messages[2] = {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: 'two',
+                cache_control: { type: 'ephemeral', ttl: '1h' },
+              },
+            ],
+          }
+        const prepared = await prepareMessageThreadRequest(tracker, {
+          ...request,
+          headers: new Headers({ 'anthropic-beta': 'base' }),
+          bodyText: JSON.stringify(request.body),
+        })
+        expect(JSON.parse(prepared.bodyText).thread).toEqual({ type: 'create' })
+        expect(prepared.createReason).toBe(reason)
+        expect(messageThreadCacheChain(prepared)).toEqual({
+          continued: false,
+          reason: chainReason,
+        })
+        expect(records).toHaveLength(1)
+        expect(records[0]?.level).toBe('debug')
+        expect(records[0]?.payload?.reason).toBe(reason)
+        expect(records[0]?.payload?.anchor_present).toBe(reason !== 'no_anchor')
+        expect(records[0]?.payload?.account_equal).toBe(reason !== 'no_anchor')
+        expect(records[0]?.payload?.credential_equal).toBe(
+          reason !== 'no_anchor' && reason !== 'identity_changed',
+        )
+      })
+    },
+  )
 
-  test('earlier checks take precedence over later mismatches', () => {
-    capture((records) => {
+  test('earlier checks take precedence over later mismatches', async () => {
+    await capture((records) => {
       let now = 1_000
       const tracker = new MessageThreadTracker(10, () => now)
       const request = advance(anchor(tracker))
@@ -3092,8 +3624,8 @@ describe('message thread create diagnostics', () => {
     })
   })
 
-  test('continues are silent, creates are debug-only and metadata cannot leak request contents', () => {
-    capture((records) => {
+  test('continues are silent, creates are debug-only and metadata cannot leak request contents', async () => {
+    await capture((records) => {
       const tracker = new MessageThreadTracker()
       const original = input()
       original.account = 'private-account-uuid'
@@ -3179,8 +3711,8 @@ describe('message thread create diagnostics', () => {
     'thread_rejected',
     'account_disabled',
     'session_deleted',
-  ])('no_anchor retains %s without an extra event', (disposition) => {
-    capture((records) => {
+  ])('no_anchor retains %s without an extra event', async (disposition) => {
+    await capture((records) => {
       const tracker = new MessageThreadTracker()
       const prepared = tracker.prepare(input())
       prepared.fail(disposition)
@@ -3190,8 +3722,8 @@ describe('message thread create diagnostics', () => {
     })
   })
 
-  test('tracks never seen, superseded and evicted sessions within the session bound', () => {
-    capture((records) => {
+  test('tracks never seen, superseded and evicted sessions within the session bound', async () => {
+    await capture((records) => {
       const tracker = new MessageThreadTracker(2)
       const first = tracker.prepare(input())
       expect(records.at(-1)?.payload?.last_anchor_disposition).toBe(
@@ -3254,3 +3786,235 @@ test.each(['SSE error', 'aborted stream error'] as const)(
     }
   },
 )
+
+describe('cache chain after a failed full send', () => {
+  function send(tracker: MessageThreadTracker, request: MessageThreadInput) {
+    return prepareMessageThreadRequest(tracker, {
+      ...request,
+      bodyText: JSON.stringify(request.body),
+      headers: new Headers({ 'anthropic-beta': 'base' }),
+    })
+  }
+  // The bytes the same request sends from a tracker that never saw a failure.
+  async function unremembered(request: MessageThreadInput) {
+    return (await send(new MessageThreadTracker(), request)).bodyText
+  }
+  function acceptedReply(id: string) {
+    return sse([
+      {
+        type: 'message_start',
+        message: { id, content: [{ type: 'text', text: 'answer' }] },
+      },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
+      { type: 'message_stop' },
+    ])
+  }
+  function editedHistory(request: MessageThreadInput): MessageThreadInput {
+    const edited = advance(request)
+    ;(edited.body.messages as unknown[])[1] = {
+      role: 'assistant',
+      content: 'edited reply',
+    }
+    return edited
+  }
+
+  test('a retry reports the failed send account change until a reply is accepted', async () => {
+    const tracker = new MessageThreadTracker()
+    const original = anchor(tracker, { ...input(), account: 'chain-retry' })
+    const changed = { ...advance(original), credential: 'replacement-row' }
+    const failed = await send(tracker, changed)
+    expect(failed.createReason).toBe('identity_changed')
+    expect(messageThreadCacheChain(failed)).toEqual({
+      continued: false,
+      reason: 'account_changed',
+    })
+    failed.fail('stream_error')
+
+    const retry = await send(tracker, changed)
+    expect(retry.createReason).toBe('no_anchor')
+    expect(messageThreadCacheChain(retry)).toEqual({
+      continued: false,
+      reason: 'account_changed',
+    })
+    expect(retry.bodyText).toBe(failed.bodyText)
+    expect(retry.bodyText).toBe(await unremembered(changed))
+    await retry.observe(acceptedReply('msg_retry')).text()
+
+    // The accepted reply becomes the anchor and clears the remembered reason,
+    // so a later send that again finds no anchor is reported as first.
+    const following = advance(changed)
+    const continued = await send(tracker, following)
+    expect(messageThreadCacheChain(continued)).toEqual({ continued: true })
+    continued.fail('stream_error')
+    const later = await send(tracker, following)
+    expect(later.createReason).toBe('no_anchor')
+    expect(messageThreadCacheChain(later)).toEqual({
+      continued: false,
+      reason: 'first',
+    })
+    expect(later.bodyText).toBe(await unremembered(following))
+  })
+
+  test('a remembered reason stays with its own session', async () => {
+    const tracker = new MessageThreadTracker()
+    const original = anchor(tracker, { ...input(), account: 'chain-sessions' })
+    const edited = editedHistory(original)
+    const failed = await send(tracker, edited)
+    expect(messageThreadCacheChain(failed)).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+    failed.fail('stream_error')
+
+    const other = { ...edited, session: 'other-session' }
+    const elsewhere = await send(tracker, other)
+    expect(messageThreadCacheChain(elsewhere)).toEqual({
+      continued: false,
+      reason: 'first',
+    })
+    expect(elsewhere.bodyText).toBe(await unremembered(other))
+    const retry = await send(tracker, edited)
+    expect(messageThreadCacheChain(retry)).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+    expect(retry.bodyText).toBe(failed.bodyText)
+    expect(retry.bodyText).toBe(await unremembered(edited))
+  })
+
+  test('a failed stateless send remembers nothing while a threaded one does', () => {
+    const tracker = new MessageThreadTracker()
+    const sessions = { threaded: 'threaded', stateless: 'stateless' }
+    for (const session of Object.values(sessions)) {
+      const original = anchor(tracker, { ...input(), session })
+      const failed = tracker.prepare({
+        ...editedHistory(original),
+        stateless: session === sessions.stateless,
+      })
+      expect(messageThreadCacheChain(failed)).toEqual({
+        continued: false,
+        reason:
+          session === sessions.stateless ? 'not_chained' : 'history_changed',
+      })
+      failed.fail('stream_error')
+    }
+    for (const session of Object.values(sessions)) {
+      const request = editedHistory({ ...input(), session })
+      const retry = tracker.prepare(request)
+      expect(retry.createReason).toBe('no_anchor')
+      expect(messageThreadCacheChain(retry)).toEqual({
+        continued: false,
+        reason: session === sessions.stateless ? 'first' : 'history_changed',
+      })
+      expect(JSON.stringify(retry.body)).toBe(
+        JSON.stringify(new MessageThreadTracker().prepare(request).body),
+      )
+    }
+  })
+
+  test('evicting a pending retry drops its reason even when the reason map has room', () => {
+    const tracker = new MessageThreadTracker(1)
+    const edited = editedHistory(anchor(tracker))
+    tracker.prepare(edited).fail('stream_error')
+    const retry = tracker.prepare(edited)
+    expect(messageThreadCacheChain(retry)).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+
+    tracker.prepare({ ...input(), session: 'other-session' })
+    expect(messageThreadCacheChain(tracker.prepare(edited))).toEqual({
+      continued: false,
+      reason: 'first',
+    })
+  })
+
+  test('a failed full send after anchor expiry reports expiry on retry', () => {
+    let now = 1_000_000
+    const tracker = new MessageThreadTracker(2, () => now)
+    const request = advance(anchor(tracker))
+    now += 6 * 60_000
+    const failed = tracker.prepare(request)
+    expect(failed.createReason).toBe('expired')
+    failed.fail('stream_error')
+
+    const retry = tracker.prepare(request)
+    expect(retry.createReason).toBe('no_anchor')
+    expect(messageThreadCacheChain(retry)).toEqual({
+      continued: false,
+      reason: 'expired',
+    })
+  })
+
+  test('a second retry still reports the reason if the first retry fails', () => {
+    const tracker = new MessageThreadTracker()
+    const edited = editedHistory(anchor(tracker))
+    tracker.prepare(edited).fail('stream_error')
+    const firstRetry = tracker.prepare(edited)
+    expect(messageThreadCacheChain(firstRetry)).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+    firstRetry.fail('stream_error')
+
+    expect(messageThreadCacheChain(tracker.prepare(edited))).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+  })
+
+  test('a stateless send does not report a prior threaded failure reason', () => {
+    const tracker = new MessageThreadTracker()
+    const edited = editedHistory(anchor(tracker))
+    const failed = tracker.prepare(edited)
+    expect(messageThreadCacheChain(failed)).toEqual({
+      continued: false,
+      reason: 'history_changed',
+    })
+    failed.fail('stream_error')
+
+    const stateless = tracker.prepare({ ...edited, stateless: true })
+    expect(stateless.createReason).toBe('stateless')
+    expect(messageThreadCacheChain(stateless)).toEqual({
+      continued: false,
+      reason: 'not_chained',
+    })
+  })
+
+  test.each<MessageThreadDisposition>(['session_deleted', 'session_closed'])(
+    'forgetting a session as %s drops its remembered reason',
+    (disposition) => {
+      const tracker = new MessageThreadTracker()
+      const edited = editedHistory(anchor(tracker))
+      tracker.prepare(edited).fail('stream_error')
+      tracker.forget(edited.session, disposition)
+      expect(messageThreadCacheChain(tracker.prepare(edited))).toEqual({
+        continued: false,
+        reason: 'first',
+      })
+    },
+  )
+
+  test('remembered reasons stay within the session bound', () => {
+    const tracker = new MessageThreadTracker(2)
+    const sessions = ['first-session', 'second-session', 'third-session']
+    for (const session of sessions) {
+      const edited = editedHistory(anchor(tracker, { ...input(), session }))
+      tracker.prepare(edited).fail('stream_error')
+    }
+    expect(
+      (tracker as unknown as { failedSendReasons: Map<string, unknown> })
+        .failedSendReasons.size,
+    ).toBe(2)
+    const chains = sessions.map((session) =>
+      messageThreadCacheChain(
+        tracker.prepare(editedHistory({ ...input(), session })),
+      ),
+    )
+    expect(chains).toEqual([
+      { continued: false, reason: 'first' },
+      { continued: false, reason: 'history_changed' },
+      { continued: false, reason: 'history_changed' },
+    ])
+  })
+})

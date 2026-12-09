@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { OAuthQuotaSnapshot } from '../accounts.ts'
+import { provedLimitWindows } from '../routing-reports.ts'
 import { SessionCacheActivity } from '../session-cache-activity.ts'
 import {
   decideStickyQuotaFailure,
@@ -171,6 +172,120 @@ describe('sticky quota hold', () => {
         now: NOW,
       }).action,
     ).toBe('retain')
+  })
+
+  test('an unnamed weekly rejection proves only the Fable scoped window', () => {
+    const reset = NOW + 60_000
+    const responseHeaders = new Headers({
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-5h-status': 'allowed',
+      'anthropic-ratelimit-unified-7d-status': 'allowed',
+      'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_oi-reset': String(reset / 1000),
+    })
+    const input = { quota: undefined, responseHeaders, now: NOW }
+    const modelId = 'claude-fable-5-2'
+    expect(decideStickyQuotaFailure({ ...input, modelId })).toEqual({
+      action: 'migrate',
+      reason: 'model-scoped',
+    })
+    expect(
+      provedLimitWindows(responseHeaders, undefined, modelId, NOW),
+    ).toEqual({
+      windows: [{ window: 'scoped', pool: 'fable', resetsAtMs: reset }],
+    })
+    const stored: OAuthQuotaSnapshot = {
+      source: 'poll',
+      scoped: [
+        {
+          id: 'claude-weekly-scoped-fable-alias',
+          title: 'Fable weekly',
+          modelName: 'Fable',
+          modelId: 'claude-fable-alias',
+          usedPercent: 100,
+          remainingPercent: 0,
+          checkedAt: NOW,
+        },
+      ],
+    }
+    expect(provedLimitWindows(responseHeaders, stored, modelId, NOW)).toEqual({
+      windows: [{ window: 'scoped', pool: 'fable', resetsAtMs: reset }],
+    })
+    expect(
+      decideStickyQuotaFailure({ ...input, modelId: 'claude-sonnet-4-6' })
+        .action,
+    ).toBe('retain')
+    responseHeaders.set('anthropic-ratelimit-unified-status', 'allowed')
+    expect(decideStickyQuotaFailure({ ...input, modelId }).action).toBe(
+      'retain',
+    )
+  })
+
+  test.each(['7d_fable', '5h'] as const)(
+    'opaque Fable rejection does not override explicit %s proof',
+    (suffix) => {
+      const explicitReset = NOW + 60_000
+      const responseHeaders = new Headers({
+        'anthropic-ratelimit-unified-status': 'rejected',
+        [`anthropic-ratelimit-unified-${suffix}-status`]: 'rejected',
+        [`anthropic-ratelimit-unified-${suffix}-reset`]: String(
+          explicitReset / 1000,
+        ),
+        'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+        'anthropic-ratelimit-unified-7d_oi-reset': String(
+          (NOW + 120_000) / 1000,
+        ),
+      })
+      expect(
+        provedLimitWindows(responseHeaders, undefined, 'claude-fable-5-2', NOW),
+      ).toEqual({
+        windows: [
+          suffix === '5h'
+            ? { window: 'five_hour', resetsAtMs: explicitReset }
+            : { window: 'scoped', pool: 'fable', resetsAtMs: explicitReset },
+        ],
+      })
+    },
+  )
+
+  test('Fable quota proof ignores a named Opus rejection', () => {
+    const responseHeaders = new Headers({
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_opus-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_opus-reset': String(
+        (NOW + 120_000) / 1000,
+      ),
+    })
+    const modelId = 'claude-fable-5-2'
+    expect(
+      decideStickyQuotaFailure({
+        quota: undefined,
+        responseHeaders,
+        modelId,
+        now: NOW,
+      }).action,
+    ).toBe('retain')
+    expect(
+      provedLimitWindows(responseHeaders, undefined, modelId, NOW),
+    ).toEqual({ windows: [] })
+  })
+
+  test('Fable quota proof uses the oi reset even when Opus resets later', () => {
+    const reset = NOW + 60_000
+    const responseHeaders = new Headers({
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_oi-reset': String(reset / 1000),
+      'anthropic-ratelimit-unified-7d_opus-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_opus-reset': String(
+        (NOW + 120_000) / 1000,
+      ),
+    })
+    expect(
+      provedLimitWindows(responseHeaders, undefined, 'claude-fable-5-2', NOW),
+    ).toEqual({
+      windows: [{ window: 'scoped', pool: 'fable', resetsAtMs: reset }],
+    })
   })
 
   test('429 headers override a non-exhausted probe and preserve the latest blocking reset', () => {

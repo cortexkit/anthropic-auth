@@ -139,6 +139,7 @@ const unnamedFableWindowHeaders = {
 test.each([
   ['single rejected scope', 1_796_184_000_000],
   ['multiple rejected scopes', 1_796_270_400_000],
+  ['a later named Opus reset', 1_796_184_000_000],
   ['no reset header', undefined],
 ] as const)(
   'Fable 5.2 reports its weekly pool on an upstream 429 with %s',
@@ -154,6 +155,10 @@ test.each([
       headers.set('anthropic-ratelimit-unified-7d_zz-status', 'allowed')
       headers.set('anthropic-ratelimit-unified-7d_zz-utilization', '1.0')
       headers.set('anthropic-ratelimit-unified-7d_zz-reset', '1796356800')
+    }
+    if (fixture === 'a later named Opus reset') {
+      headers.set('anthropic-ratelimit-unified-7d_opus-status', 'rejected')
+      headers.set('anthropic-ratelimit-unified-7d_opus-reset', '1796270400')
     }
     if (fixture === 'no reset header')
       headers.delete('anthropic-ratelimit-unified-7d_oi-reset')

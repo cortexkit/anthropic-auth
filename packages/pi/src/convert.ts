@@ -391,18 +391,29 @@ function convertMessages(
       const appendToolResult = (toolResult: ToolResultMessage) => {
         const toolUseId = sanitizeToolId(toolResult.toolCallId)
         if (!expectedToolCallIds.delete(toolUseId)) return
-        let content = convertTextAndImages(toolResult.content)
-        // Anthropic rejects tool_result with is_error=true but empty content
+        let content: ReturnType<typeof convertTextAndImages>
+        // Anthropic requires non-empty, text-only error results. Drop images
+        // before conversion so an image-only error doesn't promise an attachment.
         if (
           toolResult.isError &&
-          (!content || (Array.isArray(content) && content.length === 0))
+          toolResult.content.some((item) => item.type !== 'text')
         ) {
-          content = [{ type: 'text', text: 'Error' }]
+          content = toolResult.content
+            .filter((item) => item.type === 'text')
+            .map(({ text }) => ({ type: 'text', text: sanitize(text) }))
+          content.push({
+            type: 'text',
+            text: '[non-text content omitted from error result]',
+          })
+        } else {
+          content = convertTextAndImages(toolResult.content)
+          if (toolResult.isError && !content)
+            content = [{ type: 'text', text: 'Error' }]
         }
         toolResults.push({
           type: 'tool_result',
           tool_use_id: toolUseId,
-          content: content,
+          content,
           is_error: toolResult.isError,
         })
       }

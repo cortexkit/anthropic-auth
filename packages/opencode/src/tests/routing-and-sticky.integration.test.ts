@@ -2011,7 +2011,10 @@ describe('auth.loader', () => {
           return Promise.resolve(
             new Response(
               JSON.stringify({
-                five_hour: { utilization: 100 },
+                five_hour: {
+                  utilization: 100,
+                  resets_at: new Date(checkedAt + 3600_000).toISOString(),
+                },
                 seven_day: { utilization: 100 },
                 limits: [
                   {

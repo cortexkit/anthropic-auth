@@ -1,7 +1,18 @@
 import { expect, spyOn } from 'bun:test'
+import { randomUUID } from 'node:crypto'
+import { constants } from 'node:fs'
 import * as filesystem from 'node:fs/promises'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import { disconnectClaustrumEnrollment } from '@cortexkit/common-auth/claustrum'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { ClaudeOAuthRefreshError } from '../auth.ts'
@@ -22,70 +33,454 @@ import {
 import {
   acquireNativeAccountRuntime,
   createNativeAccountRuntime,
+  type NativeAccountRuntime,
   nativeAccountPolicy,
 } from '../native-account-runtime.ts'
 import { nativeLocalCredentialValidationMatches } from '../native-credential-validation.ts'
+import { readNativeEnrollmentMode } from '../native-enrollment-authority.ts'
 import {
   createNativeLocalCredentialService,
   type NativeLocalCredentialServiceOptions,
 } from '../native-local-credential-service.ts'
+import { publishNativeEmptyInit } from '../native-migration.ts'
 import { fromNativeQuotaMap, nativeQuotaCodec } from '../native-quota-codec.ts'
 import {
   NativeQuotaObservations,
   nativePollQuotaGenerallyExhausted,
 } from '../native-quota-observations.ts'
 import * as runtimeWriter from '../native-runtime.ts'
-import { readNativeRuntime } from '../native-runtime.ts'
+import {
+  isNativeRuntimeStagingName,
+  type NativeRuntimeState,
+  readNativeRuntime,
+} from '../native-runtime.ts'
 import { createNativeUsagePublisher } from '../native-usage-publication.ts'
 import { nativeVaultPaths } from '../native-vault-paths.ts'
-import { resolveNativePoolPaths } from '../pool-paths.ts'
+import {
+  resolveLocalRoutingDestination,
+  resolveNativePoolPaths,
+} from '../pool-paths.ts'
 import { createNativePoolStore, nativePoolStoreLocks } from '../pool-store.ts'
 import { effectiveRelayStatus, effectiveRelayTransport } from '../relay.ts'
+import { StickySessionRouter } from '../sticky-routing.ts'
 import { initializeNativeTestAuthority } from './native-authority-fixture.ts'
 import { holdNativeRelayLock } from './native-relay-lock-fixture.ts'
 import { createTestLifetimeSuite } from './test-lifetime.ts'
 
 const { test, deferCleanup, gate, trackDetached } = createTestLifetimeSuite()
 const uuid = '11111111-2222-4333-8444-555555555555' as ProviderAccountUuid
+const fallbackUuid =
+  'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' as ProviderAccountUuid
 const now = 1_000_000
-// A bookkeeping write that ignores a held pool lock finishes well inside this
-// bound; one that waits on the lock would block for the lock's whole acquire
-// timeout, so it misses the bound and the test fails.
-const BOOKKEEPING_BOUND_MS = 3_000
 async function localSubject(f: Awaited<ReturnType<typeof fixture>>) {
   const admission = await f.runtime.authorizeLocal('main')
   if (admission.status !== 'usable')
     throw new Error('Missing fixture authorization')
   return admission.subject
 }
+
+function holdQuotaMetadataSync(runtimePath: string) {
+  const staged = gate()
+  const release = gate()
+  const stages: string[] = []
+  const open = filesystem.open
+  const spy = spyOn(filesystem, 'open').mockImplementation(
+    async (path, flags, mode) => {
+      const file = await open(path, flags, mode)
+      if (
+        typeof path === 'string' &&
+        (path.startsWith(`${runtimePath}.native-runtime-metadata.`) ||
+          path.startsWith(`${runtimePath}.native-runtime.`))
+      ) {
+        const sync = file.sync.bind(file)
+        file.sync = async () => {
+          const saved = JSON.parse(
+            await readFile(path, 'utf8'),
+          ) as NativeRuntimeState
+          if (saved.accounts['imported-main']?.quotaErrorClearedAt === now) {
+            stages.push(path)
+            if (stages.length === 1) {
+              staged.open()
+              await release.wait
+            }
+          }
+          await sync()
+        }
+      }
+      return file
+    },
+  )
+  deferCleanup(() => spy.mockRestore())
+  return { staged: staged.wait, release: release.open, stages }
+}
+
+function beforeMetadataRelease<T>(work: Promise<T>): Promise<T> {
+  trackDetached(work)
+  return work
+}
+
+function observeLocalPublications(runtime: NativeAccountRuntime) {
+  const publication = spyOn(runtime, 'publishLocal')
+  deferCleanup(() => publication.mockRestore())
+  return {
+    publication,
+    // The runtime drain stops waiting after a grace period, even if a write is still pending.
+    joinPublications: () =>
+      Promise.allSettled(publication.mock.results.map(({ value }) => value)),
+  }
+}
+
+async function fixtureWithColdFallback(
+  clock = () => now,
+  onLockEvent?: NativeLocalCredentialServiceOptions['onLockEvent'],
+) {
+  const f = await fixture({
+    now: clock,
+    ...(onLockEvent && { onLockEvent }),
+    resolveIdentity: async (access) => ({
+      deviceId: 'synthetic-device',
+      sessionId: 'synthetic-session',
+      accountUuid: access.endsWith('fallback-access') ? fallbackUuid : uuid,
+    }),
+  })
+  await f.store.add({
+    id: 'fallback',
+    identity: fallbackUuid,
+    credential: {
+      type: 'oauth',
+      access: 'sk-ant-oat01-fallback-access',
+      refresh: 'fallback-refresh',
+      expires: now + 3_600_000,
+    },
+  })
+  const subject = await localSubject(f)
+  const before = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+  expect(
+    before.status === 'ready' &&
+      before.state.accounts.fallback?.credentialValidation,
+  ).toBeUndefined()
+  return { ...f, subject }
+}
+
+test('quota metadata: a cold fallback request proceeds while the main poll fsync is held', async () => {
+  const f = await fixtureWithColdFallback()
+  const held = holdQuotaMetadataSync(f.paths.runtime)
+  const { joinPublications } = observeLocalPublications(f.runtime)
+  const transport = Object.assign(
+    async () => Response.json({ five_hour: { utilization: 100 } }),
+    { preconnect: fetch.preconnect },
+  )
+  try {
+    const quota = await f.runtime.fetchQuota('main', transport)
+    expect(quota.five_hour?.remainingPercent).toBe(0)
+    await held.staged
+    // The request cannot use the fallback account until its credential check is saved to disk.
+    const fallback = await beforeMetadataRelease(
+      f.runtime.authorizeLocal('fallback'),
+    )
+    expect(fallback.status).toBe('usable')
+    const durable = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+    expect(durable).toMatchObject({
+      status: 'ready',
+      state: {
+        accounts: {
+          fallback: {
+            credentialValidation: { binding: { identity: fallbackUuid } },
+          },
+        },
+      },
+    })
+  } finally {
+    held.release()
+    await joinPublications()
+  }
+})
+
+test('quota metadata: a newer metadata write survives a retry', async () => {
+  const f = await fixture()
+  const subject = await localSubject(f)
+  const held = holdQuotaMetadataSync(f.paths.runtime)
+  const write = f.runtime.publishLocal(subject, {
+    quotaErrorClearedAt: now,
+    lastUsed: now,
+  })
+  trackDetached(write)
+  let kept: boolean
+  try {
+    await held.staged
+    // Bypass the in-process metadata queue to model a separate process writing the same file.
+    await runtimeWriter.updateNativeRuntimeMetadata(
+      f.paths.runtime,
+      f.paths.storageId,
+      (current) => {
+        const row = current.accounts[subject.binding.rowId]!
+        row.lastUsed = now + 1
+        row.quotaErrorGeneration = 4
+        return current
+      },
+    )
+  } finally {
+    held.release()
+    kept = await write
+  }
+  expect(kept).toBe(true)
+  expect(held.stages).toHaveLength(2)
+  expect(new Set(held.stages).size).toBe(2)
+  const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+  expect(saved).toMatchObject({
+    status: 'ready',
+    state: {
+      accounts: {
+        'imported-main': {
+          lastUsed: now + 1,
+          quotaErrorGeneration: 4,
+          quotaErrorClearedAt: now,
+        },
+      },
+    },
+  })
+})
+
+test('quota metadata: a concurrent credential validation survives a retry', async () => {
+  const f = await fixtureWithColdFallback()
+  const held = holdQuotaMetadataSync(f.paths.runtime)
+  const write = f.runtime.publishLocal(f.subject, { quotaErrorClearedAt: now })
+  trackDetached(write)
+  let proof: unknown
+  let kept: boolean
+  try {
+    await held.staged
+    expect(
+      (await beforeMetadataRelease(f.runtime.authorizeLocal('fallback')))
+        .status,
+    ).toBe('usable')
+    const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+    proof =
+      saved.status === 'ready' &&
+      saved.state.accounts.fallback?.credentialValidation
+    expect(proof).toBeTruthy()
+  } finally {
+    held.release()
+    kept = await write
+  }
+  expect(kept).toBe(true)
+  expect(held.stages).toHaveLength(2)
+  const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+  expect(saved).toMatchObject({
+    status: 'ready',
+    state: {
+      accounts: {
+        'imported-main': { quotaErrorClearedAt: now },
+        fallback: { credentialValidation: proof },
+      },
+    },
+  })
+})
+
+test('quota metadata: an under-lock fence refusal discards the stage without retrying', async () => {
+  const f = await fixture()
+  const subject = await localSubject(f)
+  const before = await readFile(f.paths.runtime)
+  let acquired = false
+  let checks = 0
+  const update = runtimeWriter.updateNativeRuntimeMetadata
+  const spy = spyOn(
+    runtimeWriter,
+    'updateNativeRuntimeMetadata',
+  ).mockImplementation((path, storageId, change, hooks) =>
+    update(path, storageId, change, {
+      ...hooks,
+      onLockEvent: (event) => {
+        if (event.type === 'acquired') acquired = true
+        if (event.type === 'released') acquired = false
+      },
+      beforePublish: async () => {
+        await hooks?.beforePublish?.()
+        if (acquired) checks++
+        throw new Error('Fence refused')
+      },
+    }),
+  )
+  deferCleanup(() => spy.mockRestore())
+  const held = holdQuotaMetadataSync(f.paths.runtime)
+  held.release()
+  expect(
+    await f.runtime.publishLocal(subject, { quotaErrorClearedAt: now }),
+  ).toBe(false)
+  expect(checks).toBe(1)
+  expect(held.stages).toHaveLength(1)
+  expect(await readFile(f.paths.runtime)).toEqual(before)
+  expect(await readdir(dirname(f.paths.runtime))).not.toContain(
+    basename(held.stages[0]!),
+  )
+})
+
+test('quota metadata: an under-lock missing runtime is not recreated or retried', async () => {
+  const f = await fixture()
+  const subject = await localSubject(f)
+  const held = holdQuotaMetadataSync(f.paths.runtime)
+  const before = await readFile(f.paths.runtime)
+  const moved = `${f.paths.runtime}.moved`
+  const write = f.runtime.publishLocal(subject, { quotaErrorClearedAt: now })
+  trackDetached(write)
+  try {
+    await held.staged
+    await rename(f.paths.runtime, moved)
+  } finally {
+    held.release()
+  }
+  expect(await write).toBe(false)
+  expect(await readNativeRuntime(f.paths.runtime, f.paths.storageId)).toEqual({
+    status: 'missing',
+  })
+  expect(await readFile(moved)).toEqual(before)
+  expect(held.stages).toHaveLength(1)
+  expect(await readdir(dirname(f.paths.runtime))).not.toContain(
+    basename(held.stages[0]!),
+  )
+})
+
+test('quota metadata: first OAuth polls after empty-init work despite earlier API bookkeeping refusals', async () => {
+  // Model the pool rows becoming visible before their account adds finish
+  // initializing the runtime file. Empty-init itself only writes the journal.
+  const f = await fixture({}, false, 'empty-init')
+  await f.store.add({
+    id: 'early-api',
+    credential: {
+      type: 'api',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api.anthropic.com',
+    },
+  })
+  const readRuntime = () =>
+    readNativeRuntime(f.paths.runtime, f.paths.storageId)
+  expect(await readRuntime()).toEqual({ status: 'missing' })
+
+  const previousLevel = getLogLevel()
+  const warnings: LogTestRecord[] = []
+  setLogLevel('warn')
+  __setLogTestSink((record) => warnings.push(record))
+  deferCleanup(() => {
+    __setLogTestSink(null)
+    setLogLevel(previousLevel)
+  })
+
+  // A served API request does not need OAuth validation. Its bookkeeping
+  // is detached and silently declines to create the missing runtime file.
+  const api = await f.runtime.authorizeApi('early-api')
+  const usage = createNativeUsagePublisher('early-api')
+  deferCleanup(() => usage.close())
+  const kept: boolean[] = []
+  for (let i = 0; i < 2; i++) {
+    usage.publish(async (signal) => {
+      kept.push(
+        await f.runtime.publishApi(api.subject, { lastUsed: now + i }, signal),
+      )
+    })
+    await usage.drain()
+  }
+  expect(kept).toEqual([false, false])
+  expect(await readRuntime()).toEqual({ status: 'missing' })
+
+  // The first OAuth poll must have a durable credential proof before sending.
+  const proofAtDispatch: boolean[] = []
+  const transport = Object.assign(
+    async () => {
+      const saved = await readRuntime()
+      proofAtDispatch.push(
+        saved.status === 'ready' &&
+          saved.state.accounts['imported-main']?.credentialValidation?.binding
+            .identity === uuid,
+      )
+      return Response.json({ five_hour: { utilization: 20 } })
+    },
+    { preconnect: fetch.preconnect },
+  )
+  for (let i = 0; i < 2; i++) {
+    const quota = await f.runtime.fetchQuota('main', transport)
+    expect(quota.five_hour?.remainingPercent).toBe(80)
+    await f.runtime.drainQuotaPublications()
+  }
+  expect(proofAtDispatch).toEqual([true, true])
+  expect(f.counts).toEqual({ lookups: 1, refresh: 0 })
+  expect(await f.runtime.publishApi(api.subject, { lastUsed: now + 2 })).toBe(
+    true,
+  )
+  expect(await readRuntime()).toMatchObject({
+    status: 'ready',
+    state: {
+      accounts: {
+        'imported-main': { quotaErrorClearedAt: now },
+        'early-api': { lastUsed: now + 2 },
+      },
+    },
+  })
+  expect(warnings).toEqual([])
+})
+
+test('quota metadata: sweep removes only old metadata stages for this runtime', async () => {
+  const f = await fixture()
+  const subject = await localSubject(f)
+  const paths = {
+    old: `${f.paths.runtime}.native-runtime-metadata.123.0.${randomUUID()}.partial`,
+    young: `${f.paths.runtime}.native-runtime-metadata.123.1.${randomUUID()}.partial`,
+    lockedWriter: `${f.paths.runtime}.native-runtime.${randomUUID()}.partial`,
+    otherRuntime: `${f.paths.runtime}-other.native-runtime-metadata.123.2.${randomUUID()}.partial`,
+  }
+  const oldTime = new Date(Date.now() - 60 * 60_000)
+  for (const [kind, path] of Object.entries(paths)) {
+    await writeFile(path, 'not an account document', { mode: 0o600 })
+    if (kind !== 'young') await utimes(path, oldTime, oldTime)
+  }
+  const open = filesystem.open
+  const spy = spyOn(filesystem, 'open').mockImplementation(
+    (path, flags, mode) => open(path, flags, mode),
+  )
+  deferCleanup(() => spy.mockRestore())
+  expect(
+    await f.runtime.publishLocal(subject, { quotaErrorClearedAt: now }),
+  ).toBe(true)
+  expect(
+    spy.mock.calls.some(([path]) =>
+      Object.values(paths).some((stage) => stage === path),
+    ),
+  ).toBe(false)
+  const names = await readdir(dirname(f.paths.runtime))
+  expect(names).not.toContain(basename(paths.old))
+  for (const path of [paths.young, paths.lockedWriter, paths.otherRuntime])
+    expect(names).toContain(basename(path))
+})
+
 test('local bookkeeping refuses an account replaced immediately before runtime rename', async () => {
   const f = await fixture()
   const subject = await localSubject(f)
-  const update = runtimeWriter.updateNativeRuntime
-  const writer = spyOn(runtimeWriter, 'updateNativeRuntime').mockImplementation(
-    (path, storageId, change, hooks) =>
-      update(path, storageId, change, {
-        ...hooks,
-        beforeRename: async () => {
-          await f.store.replace(
-            'imported-main',
-            {
-              type: 'oauth',
-              access: 'sk-ant-oat01-replacement-access',
-              refresh: 'replacement-refresh',
-              expires: now + 3600_000,
+  const update = runtimeWriter.updateNativeRuntimeMetadata
+  const writer = spyOn(
+    runtimeWriter,
+    'updateNativeRuntimeMetadata',
+  ).mockImplementation((path, storageId, change, hooks) =>
+    update(path, storageId, change, {
+      ...hooks,
+      beforeRename: async () => {
+        await f.store.replace(
+          'imported-main',
+          {
+            type: 'oauth',
+            access: 'sk-ant-oat01-replacement-access',
+            refresh: 'replacement-refresh',
+            expires: now + 3600_000,
+          },
+          { identity: uuid },
+          {
+            attribution: {
+              credentialEpoch: subject.binding.credentialEpoch,
+              identity: uuid,
             },
-            { identity: uuid },
-            {
-              attribution: {
-                credentialEpoch: subject.binding.credentialEpoch,
-                identity: uuid,
-              },
-            },
-          )
-          await hooks?.beforeRename?.()
-        },
-      }),
+          },
+        )
+        await hooks?.beforeRename?.()
+      },
+    }),
   )
   deferCleanup(() => writer.mockRestore())
   expect(await f.runtime.publishLocal(subject, { lastUsed: now })).toBe(false)
@@ -131,8 +526,8 @@ test('local quota coalescer merges poll-owned fields and keeps observation order
     checkedAt: now + 2,
     five_hour: { usedPercent: 90, remainingPercent: 10, checkedAt: now + 2 },
   }
-  // Establish the poll before headers; a late older poll deliberately retains
-  // the legacy whole-snapshot precedence instead of adding poll-only fields.
+  // The poll supplies model limits, credits, and binding independently of the
+  // five-hour window, which a newer header can replace.
   expect(
     await f.runtime.publishLocal(subject, { quota: poll, lastUsed: now + 2 }),
   ).toBe(true)
@@ -189,8 +584,7 @@ test('local quota coalescer merges poll-owned fields and keeps observation order
       }),
     ]),
   ).toEqual([true, true])
-  // Store acceptance does not override the codec: the newer stored snapshot
-  // wins as a whole when the accepted poll is older.
+  // A later poll group does not replace a window it read at an earlier time.
   expect((await f.runtime.read()).accounts[0]?.quota?.five_hour).toEqual({
     ...header.five_hour,
     checkedAt: now + 5,
@@ -269,31 +663,33 @@ test('local runtime metadata combines across handles and each close drains its p
 test('local readers reject bookkeeping if replacement lands after the final row check', async () => {
   const f = await fixture()
   const subject = await localSubject(f)
-  const update = runtimeWriter.updateNativeRuntime
-  const writer = spyOn(runtimeWriter, 'updateNativeRuntime').mockImplementation(
-    (path, storageId, change, hooks) =>
-      update(path, storageId, change, {
-        ...hooks,
-        beforeRename: async () => {
-          await hooks?.beforeRename?.()
-          await f.store.replace(
-            'imported-main',
-            {
-              type: 'oauth',
-              access: 'sk-ant-oat01-replacement-access',
-              refresh: 'replacement-refresh',
-              expires: now + 3600_000,
+  const update = runtimeWriter.updateNativeRuntimeMetadata
+  const writer = spyOn(
+    runtimeWriter,
+    'updateNativeRuntimeMetadata',
+  ).mockImplementation((path, storageId, change, hooks) =>
+    update(path, storageId, change, {
+      ...hooks,
+      beforeRename: async () => {
+        await hooks?.beforeRename?.()
+        await f.store.replace(
+          'imported-main',
+          {
+            type: 'oauth',
+            access: 'sk-ant-oat01-replacement-access',
+            refresh: 'replacement-refresh',
+            expires: now + 3600_000,
+          },
+          { identity: uuid },
+          {
+            attribution: {
+              credentialEpoch: subject.binding.credentialEpoch,
+              identity: uuid,
             },
-            { identity: uuid },
-            {
-              attribution: {
-                credentialEpoch: subject.binding.credentialEpoch,
-                identity: uuid,
-              },
-            },
-          )
-        },
-      }),
+          },
+        )
+      },
+    }),
   )
   deferCleanup(() => writer.mockRestore())
   expect(
@@ -348,28 +744,15 @@ for (const lockIndex of [0, 1]) {
     })
     if (!lease) throw new Error('Pool fixture lock unavailable')
     deferCleanup(() => lease.release())
-    let finished = false
-    const write = f.runtime
-      .publishLocal(subject, { lastUsed: now })
-      .then((kept) => {
-        finished = kept
-      })
+    const write = f.runtime.publishLocal(subject, { lastUsed: now })
     trackDetached(write)
     try {
-      let timer: ReturnType<typeof setTimeout> | undefined
-      await Promise.race([
-        write,
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, BOOKKEEPING_BOUND_MS)
-        }),
-      ])
-      clearTimeout(timer)
-      expect(finished).toBe(true)
+      expect(await write).toBe(true)
       await lease.assertOwned()
     } finally {
       await lease.release()
+      await write
     }
-    await write
   })
 }
 async function fixture(
@@ -377,6 +760,7 @@ async function fixture(
   // Store the main row without an account UUID, as a row whose account was
   // never confirmed.
   unresolved = false,
+  initialization: 'migration' | 'empty-init' = 'migration',
 ) {
   const parent = new URL(
     '../../../../node_modules/.cache/native-account-runtime/',
@@ -386,7 +770,18 @@ async function fixture(
   const root = await mkdtemp(join(parent, 'fixture-'))
   deferCleanup(() => rm(root, { recursive: true, force: true }))
   const paths = await resolveNativePoolPaths(join(root, 'anthropic-auth.json'))
-  await initializeNativeTestAuthority(paths)
+  if (initialization === 'empty-init') {
+    await publishNativeEmptyInit({
+      paths,
+      env: {},
+      routingDestinationPath: resolveLocalRoutingDestination(
+        'opencode',
+        paths,
+        {},
+      ),
+      processFence: async () => {},
+    })
+  } else await initializeNativeTestAuthority(paths)
   const store = createNativePoolStore({
     paths,
     quota: nativeQuotaCodec,
@@ -449,6 +844,32 @@ async function fixture(
 test('native runtime reports the selected local settings file', async () => {
   const f = await fixture()
   expect(await f.runtime.getSettingsPath()).toBe(f.paths.config)
+})
+
+test('native runtime closes its vault sticky router', async () => {
+  const f = await fixture()
+  const seen: StickySessionRouter[] = []
+  const drain = StickySessionRouter.prototype.drain
+  const observe = spyOn(
+    StickySessionRouter.prototype,
+    'drain',
+  ).mockImplementation(function (this: StickySessionRouter) {
+    seen.push(this)
+    return drain.call(this)
+  })
+  try {
+    await f.runtime.drainRoutingPublications()
+  } finally {
+    observe.mockRestore()
+  }
+  expect(seen).toHaveLength(1)
+  const close = spyOn(seen[0]!, 'close')
+  try {
+    await f.runtime.close()
+    expect(close.mock.calls.length).toBe(1)
+  } finally {
+    close.mockRestore()
+  }
 })
 
 test('native facade reads no legacy authority and does not import legacy persistence', async () => {
@@ -799,6 +1220,610 @@ test('local quota auth failures never arm quota backoff while 429 still does', a
       expect(error).toMatchObject({ status: 429, nextRetryAt: now + 60_000 })
     else expect(error).toBeUndefined()
   }
+})
+
+test('a failed local quota poll reports backoff while its publication lock is held', async () => {
+  const acquiring = gate()
+  let observePublication = false
+  const f = await fixture({
+    onLockEvent(event) {
+      if (
+        observePublication &&
+        event.name === 'native-runtime' &&
+        event.type === 'acquiring'
+      )
+        acquiring.open()
+    },
+  })
+  await localSubject(f)
+  const { joinPublications } = observeLocalPublications(f.runtime)
+  const lease = await acquireRefreshFileLock({
+    path: f.paths.runtime,
+    name: 'native-runtime',
+    ttlMs: 10_000,
+  })
+  if (!lease) throw new Error('Runtime fixture lock unavailable')
+  try {
+    observePublication = true
+    await failedQuotaPoll(f, 'main')
+    await acquiring.wait
+    const snapshot = await f.runtime.read()
+    const failure = snapshot.accounts[0]?.lastQuotaRefreshError
+    expect(failure).toMatchObject({
+      status: 429,
+      nextRetryAt: now + 60_000,
+    })
+    expect(snapshot.policyStorage.quota?.mainLastQuotaApiError).toEqual(failure)
+    await lease.assertOwned()
+  } finally {
+    await lease.release()
+    await joinPublications()
+  }
+})
+
+async function failedQuotaPoll(
+  f: Awaited<ReturnType<typeof fixture>>,
+  routeId: string,
+  status = 429,
+) {
+  const transport: typeof fetch = Object.assign(
+    async () => new Response('quota request failed', { status }),
+    { preconnect: fetch.preconnect },
+  )
+  await expect(f.runtime.fetchQuota(routeId, transport)).rejects.toMatchObject({
+    status,
+  })
+}
+
+test('a failed local quota poll projects fallback 503 backoff into policy before saving', async () => {
+  const acquiring = gate()
+  let observePublication = false
+  const f = await fixtureWithColdFallback(undefined, (event) => {
+    if (
+      observePublication &&
+      event.name === 'native-runtime' &&
+      event.type === 'acquiring'
+    )
+      acquiring.open()
+  })
+  expect((await f.runtime.authorizeLocal('fallback')).status).toBe('usable')
+  const { joinPublications } = observeLocalPublications(f.runtime)
+  const lease = await acquireRefreshFileLock({
+    path: f.paths.runtime,
+    name: 'native-runtime',
+    ttlMs: 10_000,
+  })
+  if (!lease) throw new Error('Runtime fixture lock unavailable')
+  try {
+    observePublication = true
+    await failedQuotaPoll(f, 'fallback', 503)
+    await acquiring.wait
+    const snapshot = await f.runtime.read()
+    const account = snapshot.accounts.find((row) => row.id === 'fallback')
+    const policy = snapshot.policyStorage.accounts.find(
+      (row) => row.id === 'fallback',
+    )
+    expect(account?.lastQuotaRefreshError).toMatchObject({
+      status: 503,
+      checkedAt: now,
+      accountIdentity: fallbackUuid,
+    })
+    expect(account?.lastQuotaRefreshError?.nextRetryAt ?? 0).toBeGreaterThan(
+      now,
+    )
+    expect(policy?.type === 'oauth' && policy.lastQuotaRefreshError).toEqual(
+      account?.lastQuotaRefreshError,
+    )
+    await lease.assertOwned()
+  } finally {
+    await lease.release()
+    await joinPublications()
+  }
+}, 10_000)
+
+test('a failed local quota poll cannot arm backoff across a credential epoch change', async () => {
+  const f = await fixture()
+  const previous = await localSubject(f)
+  const release = gate()
+  const publish = f.runtime.publishLocal
+  const { publication, joinPublications } = observeLocalPublications(f.runtime)
+  publication.mockImplementation(async (subject, patch, signal) => {
+    if (patch.lastQuotaRefreshError) await release.wait
+    return publish(subject, patch, signal)
+  })
+  try {
+    await failedQuotaPoll(f, 'main')
+    expect(
+      (await f.runtime.read()).accounts[0]?.lastQuotaRefreshError?.status,
+    ).toBe(429)
+    await f.runtime.putAccount({
+      routeId: 'imported-main',
+      replace: true,
+      accountIdentity: uuid,
+      credential: {
+        type: 'oauth',
+        access: 'synthetic-replacement-access',
+        refresh: 'synthetic-replacement-refresh',
+        expires: now + 3_600_000,
+      },
+    })
+    const snapshot = await f.runtime.read()
+    const main = snapshot.accounts.find((row) => row.id === 'main')
+    expect(main?.binding?.rowId).toBe(previous.binding.rowId)
+    expect(main?.binding?.identity).toBe(uuid)
+    expect(main?.binding?.credentialEpoch ?? 0).toBeGreaterThan(
+      previous.binding.credentialEpoch,
+    )
+    expect(main?.lastQuotaRefreshError).toBeUndefined()
+    expect(snapshot.policyStorage.quota?.mainLastQuotaApiError).toBeUndefined()
+  } finally {
+    release.open()
+    await joinPublications()
+  }
+})
+
+test('a failed local quota poll keeps newer pending backoff through older failures and writes', async () => {
+  let clock = now
+  const f = await fixture({ now: () => clock })
+  await localSubject(f)
+  const releases = [gate(), gate(), gate()]
+  const publications: Promise<boolean>[] = []
+  const publish = f.runtime.publishLocal
+  const observer = spyOn(f.runtime, 'publishLocal').mockImplementation(
+    (subject, patch, signal) => {
+      const release = releases[publications.length]
+      if (!release || !patch.lastQuotaRefreshError)
+        return publish(subject, patch, signal)
+      const work = release.wait.then(() => publish(subject, patch, signal))
+      publications.push(work)
+      return work
+    },
+  )
+  deferCleanup(() => observer.mockRestore())
+  try {
+    await failedQuotaPoll(f, 'main')
+    clock = now + 200
+    await failedQuotaPoll(f, 'main')
+    clock = now + 100
+    await failedQuotaPoll(f, 'main')
+    expect(publications).toHaveLength(3)
+    expect(
+      (await f.runtime.read()).policyStorage.quota?.mainLastQuotaApiError
+        ?.checkedAt,
+    ).toBe(now + 200)
+
+    releases[0]?.open()
+    const first = publications[0]
+    if (!first) throw new Error('Missing first quota publication')
+    expect(await first).toBe(true)
+    expect(
+      (await f.runtime.read()).policyStorage.quota?.mainLastQuotaApiError
+        ?.checkedAt,
+    ).toBe(now + 200)
+  } finally {
+    for (const release of releases) release.open()
+    await Promise.allSettled(publications)
+  }
+})
+
+test('a failed local quota poll neither rewinds disk backoff nor hides a newer success', async () => {
+  let clock = now
+  const f = await fixture({ now: () => clock })
+  await localSubject(f)
+  const { publication, joinPublications } = observeLocalPublications(f.runtime)
+  clock = now + 200
+  try {
+    await failedQuotaPoll(f, 'main')
+  } finally {
+    await joinPublications()
+  }
+  await expect(publication.mock.results[0]?.value).resolves.toBe(true)
+  publication.mockClear()
+  const readDisk = () => readNativeRuntime(f.paths.runtime, f.paths.storageId)
+  const newerFailure = {
+    status: 'ready',
+    state: {
+      accounts: {
+        'imported-main': { lastQuotaRefreshError: { checkedAt: now + 200 } },
+      },
+    },
+  }
+  const holdPublication = () =>
+    acquireRefreshFileLock({
+      path: f.paths.runtime,
+      name: 'native-runtime',
+      ttlMs: 10_000,
+    })
+  const lease = await holdPublication()
+  if (!lease) throw new Error('Runtime fixture lock unavailable')
+  try {
+    clock = now + 100
+    await failedQuotaPoll(f, 'main')
+    expect(publication.mock.calls.map(([, patch]) => patch)).toMatchObject([
+      { lastQuotaRefreshError: { status: 429, checkedAt: now + 100 } },
+    ])
+    expect(
+      (await f.runtime.read()).policyStorage.quota?.mainLastQuotaApiError
+        ?.checkedAt,
+    ).toBe(now + 200)
+    expect(await readDisk()).toMatchObject(newerFailure)
+    await lease.assertOwned()
+  } finally {
+    await lease.release()
+    await joinPublications()
+  }
+  // Wait for the older attempt before checking that it did not overwrite the newer value.
+  await expect(publication.mock.results[0]?.value).resolves.toBe(true)
+  expect(await readDisk()).toMatchObject(newerFailure)
+  publication.mockClear()
+
+  const successLease = await holdPublication()
+  if (!successLease) throw new Error('Runtime fixture lock unavailable')
+  try {
+    clock = now + 300
+    const transport: typeof fetch = Object.assign(
+      async () =>
+        Response.json({
+          five_hour: {
+            utilization: 20,
+            resets_at: new Date(now + 3_600_000).toISOString(),
+          },
+        }),
+      { preconnect: fetch.preconnect },
+    )
+    await f.runtime.fetchQuota('main', transport)
+    const snapshot = await f.runtime.read()
+    expect(snapshot.accounts[0]?.quotaErrorClearedAt).toBe(now + 300)
+    expect(snapshot.policyStorage.quota?.mainLastQuotaApiError).toBeUndefined()
+    await successLease.assertOwned()
+  } finally {
+    await successLease.release()
+    await joinPublications()
+  }
+  await expect(publication.mock.results[0]?.value).resolves.toBe(true)
+})
+
+test('a failed local quota poll keeps its backoff after the metadata lock deadline', async () => {
+  let wallClock = now
+  let holdingLease = false
+  const monotonicClock = performance.now.bind(performance)
+  let restoreClock = () => {}
+  const f = await fixture({
+    now: () => wallClock,
+    onLockEvent(event) {
+      if (
+        !holdingLease ||
+        event.name !== 'native-runtime' ||
+        event.type !== 'acquiring'
+      )
+        return
+      let first = true
+      const clock = spyOn(performance, 'now').mockImplementation(() => {
+        if (!first) return monotonicClock() + 16_000
+        first = false
+        return monotonicClock()
+      })
+      restoreClock = () => clock.mockRestore()
+    },
+  })
+  await localSubject(f)
+  const lease = await acquireRefreshFileLock({
+    path: f.paths.runtime,
+    name: 'native-runtime',
+    ttlMs: 60_000,
+  })
+  if (!lease) throw new Error('Runtime fixture lock unavailable')
+  const { publication, joinPublications } = observeLocalPublications(f.runtime)
+  const transport: typeof fetch = Object.assign(
+    async () => new Response('rate limited', { status: 429 }),
+    { preconnect: fetch.preconnect },
+  )
+  try {
+    holdingLease = true
+    await expect(f.runtime.fetchQuota('main', transport)).rejects.toMatchObject(
+      {
+        status: 429,
+      },
+    )
+    await expect(publication.mock.results[0]?.value).rejects.toMatchObject({
+      code: 'runtime-busy',
+    })
+    restoreClock()
+    restoreClock = () => {}
+    await lease.assertOwned()
+
+    wallClock = now + 16_000
+    const snapshot = await f.runtime.read()
+    const failure = { status: 429, checkedAt: now, nextRetryAt: now + 60_000 }
+    expect([
+      snapshot.accounts.find((account) => account.id === 'main')
+        ?.lastQuotaRefreshError,
+      snapshot.policyStorage.quota?.mainLastQuotaApiError,
+    ]).toMatchObject([failure, failure])
+  } finally {
+    await lease.release()
+    try {
+      await joinPublications()
+    } finally {
+      restoreClock()
+    }
+  }
+}, 10_000)
+
+async function localQuotaBackoffs(
+  f: Awaited<ReturnType<typeof fixture>>,
+  route: 'main' | 'fallback' = 'main',
+) {
+  const snapshot = await f.runtime.read()
+  const policyRow = snapshot.policyStorage.accounts.find(
+    (account) => account.id === route,
+  )
+  return [
+    snapshot.accounts.find((account) => account.id === route)
+      ?.lastQuotaRefreshError,
+    route === 'main'
+      ? snapshot.policyStorage.quota?.mainLastQuotaApiError
+      : policyRow?.type === 'oauth'
+        ? policyRow.lastQuotaRefreshError
+        : undefined,
+  ]
+}
+
+async function pollRateLimitedLocalQuota(
+  f: Awaited<ReturnType<typeof fixture>>,
+  route: 'main' | 'fallback' = 'main',
+) {
+  const transport: typeof fetch = Object.assign(
+    async () => new Response('rate limited', { status: 429 }),
+    { preconnect: fetch.preconnect },
+  )
+  const poll = f.runtime.fetchQuota(route, transport)
+  try {
+    await expect(poll).rejects.toThrow()
+    await expect(poll).rejects.toMatchObject({ status: 429 })
+  } finally {
+    await f.runtime.drainQuotaPublications()
+  }
+}
+
+test('an unpublished local quota backoff expires in both views without another write', async () => {
+  let wallClock = now
+  const f = await fixture({ now: () => wallClock })
+  await localSubject(f)
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  await pollRateLimitedLocalQuota(f)
+  const failure = { status: 429, nextRetryAt: now + 60_000 }
+
+  wallClock = now + 59_999
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+  wallClock = now + 60_000
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
+  expect(publication).toHaveBeenCalledTimes(1)
+})
+
+test('a later successful local quota poll clears an unpublished backoff', async () => {
+  let wallClock = now
+  const f = await fixture({ now: () => wallClock })
+  await localSubject(f)
+  // Neither poll writes to disk, so the clear has to happen in memory.
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  await pollRateLimitedLocalQuota(f)
+  const failure = { status: 429, nextRetryAt: now + 60_000 }
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+
+  wallClock = now + 1_000
+  const transport: typeof fetch = Object.assign(
+    async () => Response.json({ five_hour: { utilization: 20 } }),
+    { preconnect: fetch.preconnect },
+  )
+  expect(await f.runtime.fetchQuota('main', transport)).toMatchObject({
+    five_hour: { remainingPercent: 80 },
+  })
+  await f.runtime.drainQuotaPublications()
+  expect(publication).toHaveBeenCalledTimes(2)
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
+})
+
+test('a same-tick successful local quota poll clears an unpublished backoff', async () => {
+  const f = await fixture()
+  await localSubject(f)
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  await pollRateLimitedLocalQuota(f)
+  const failure = { status: 429, checkedAt: now, nextRetryAt: now + 60_000 }
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+
+  const transport: typeof fetch = Object.assign(
+    async () => Response.json({ five_hour: { utilization: 20 } }),
+    { preconnect: fetch.preconnect },
+  )
+  expect(await f.runtime.fetchQuota('main', transport)).toMatchObject({
+    checkedAt: now,
+  })
+  await f.runtime.drainQuotaPublications()
+  expect(publication).toHaveBeenCalledTimes(2)
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
+})
+
+test('an older success cannot clear a newer held local quota backoff', async () => {
+  let wallClock = now
+  const f = await fixture({ now: () => wallClock })
+  const subject = await localSubject(f)
+  const readDisk = async () => {
+    const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+    return saved.status === 'ready'
+      ? saved.state.accounts[subject.binding.rowId]?.lastQuotaRefreshError
+      : saved.status
+  }
+  const diskBefore = await readDisk()
+  const failure = {
+    status: 429,
+    checkedAt: now + 1_000,
+    nextRetryAt: now + 61_000,
+  }
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  const entered = gate()
+  const release = gate()
+  const response = Response.json({ five_hour: { utilization: 20 } })
+  const json = response.json.bind(response)
+  const reader = spyOn(response, 'json').mockImplementation(async () => {
+    entered.open()
+    await release.wait
+    return json()
+  })
+  deferCleanup(() => reader.mockRestore())
+  const transport: typeof fetch = Object.assign(async () => response, {
+    preconnect: fetch.preconnect,
+  })
+  const poll = f.runtime.fetchQuota('main', transport)
+  const settled = Promise.allSettled([poll])
+  try {
+    expect(await Promise.race([entered.wait.then(() => true), settled])).toBe(
+      true,
+    )
+    wallClock = now + 1_000
+    await pollRateLimitedLocalQuota(f)
+    expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+    expect(await readDisk()).toEqual(diskBefore)
+  } finally {
+    release.open()
+    await settled
+    await f.runtime.drainQuotaPublications()
+  }
+  expect(await poll).toMatchObject({
+    checkedAt: now,
+  })
+  expect(publication).toHaveBeenCalledTimes(2)
+  expect(
+    publication.mock.calls.map(([target, patch]) => [
+      target.binding.rowId,
+      patch,
+    ]),
+  ).toMatchObject([
+    [subject.binding.rowId, { lastQuotaRefreshError: failure }],
+    [subject.binding.rowId, { quota: { checkedAt: now } }],
+  ])
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+  expect(await readDisk()).toEqual(diskBefore)
+}, 10_000)
+
+test('a newer unpublished local quota backoff replaces the first failure', async () => {
+  let wallClock = now
+  const f = await fixture({ now: () => wallClock })
+  await localSubject(f)
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  await pollRateLimitedLocalQuota(f)
+  const first = { status: 429, checkedAt: now, nextRetryAt: now + 60_000 }
+  expect(await localQuotaBackoffs(f)).toMatchObject([first, first])
+
+  wallClock = now + 1_000
+  await pollRateLimitedLocalQuota(f)
+  const newer = {
+    status: 429,
+    checkedAt: wallClock,
+    nextRetryAt: wallClock + 120_000,
+    retryCount: 2,
+  }
+  expect(await localQuotaBackoffs(f)).toMatchObject([newer, newer])
+  wallClock = first.nextRetryAt
+  expect(await localQuotaBackoffs(f)).toMatchObject([newer, newer])
+})
+
+test('a successful main poll clears only its own local quota backoff', async () => {
+  let wallClock = now
+  const f = await fixtureWithColdFallback(() => wallClock)
+  expect(await f.runtime.authorizeLocal('fallback')).toMatchObject({
+    status: 'usable',
+  })
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  await pollRateLimitedLocalQuota(f)
+  await pollRateLimitedLocalQuota(f, 'fallback')
+  const failure = { status: 429, checkedAt: now, nextRetryAt: now + 60_000 }
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+  expect(await localQuotaBackoffs(f, 'fallback')).toMatchObject([
+    failure,
+    failure,
+  ])
+
+  wallClock = now + 1_000
+  const transport: typeof fetch = Object.assign(
+    async () => Response.json({ five_hour: { utilization: 20 } }),
+    { preconnect: fetch.preconnect },
+  )
+  expect(await f.runtime.fetchQuota('main', transport)).toMatchObject({
+    checkedAt: wallClock,
+  })
+  await f.runtime.drainQuotaPublications()
+  expect(publication).toHaveBeenCalledTimes(3)
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
+  expect(await localQuotaBackoffs(f, 'fallback')).toMatchObject([
+    failure,
+    failure,
+  ])
+}, 10_000)
+
+test('main local quota backoff expiry keeps the still-active fallback backoff', async () => {
+  let wallClock = now
+  const f = await fixtureWithColdFallback(() => wallClock)
+  expect(await f.runtime.authorizeLocal('fallback')).toMatchObject({
+    status: 'usable',
+  })
+  const publication = spyOn(f.runtime, 'publishLocal').mockResolvedValue(false)
+  deferCleanup(() => publication.mockRestore())
+  await pollRateLimitedLocalQuota(f)
+  wallClock = now + 1_000
+  await pollRateLimitedLocalQuota(f, 'fallback')
+  const main = { status: 429, checkedAt: now, nextRetryAt: now + 60_000 }
+  const fallback = {
+    status: 429,
+    checkedAt: wallClock,
+    nextRetryAt: wallClock + 60_000,
+  }
+  expect(await localQuotaBackoffs(f)).toMatchObject([main, main])
+  expect(await localQuotaBackoffs(f, 'fallback')).toMatchObject([
+    fallback,
+    fallback,
+  ])
+
+  wallClock = main.nextRetryAt
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
+  expect(await localQuotaBackoffs(f, 'fallback')).toMatchObject([
+    fallback,
+    fallback,
+  ])
+  wallClock = fallback.nextRetryAt
+  expect(await localQuotaBackoffs(f, 'fallback')).toEqual([
+    undefined,
+    undefined,
+  ])
+  expect(publication).toHaveBeenCalledTimes(2)
+}, 10_000)
+
+test('publishing a local quota backoff removes its in-memory copy', async () => {
+  const f = await fixture()
+  await localSubject(f)
+  const base = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+  await pollRateLimitedLocalQuota(f)
+  const failure = { status: 429, nextRetryAt: now + 60_000 }
+  const disk = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+  expect(disk).toMatchObject({
+    status: 'ready',
+    state: {
+      accounts: { 'imported-main': { lastQuotaRefreshError: failure } },
+    },
+  })
+  expect(await localQuotaBackoffs(f)).toMatchObject([failure, failure])
+
+  // Read without the saved error to check that the in-memory copy is gone too.
+  const read = spyOn(runtimeWriter, 'readNativeRuntime').mockResolvedValue(base)
+  deferCleanup(() => read.mockRestore())
+  expect(await localQuotaBackoffs(f)).toEqual([undefined, undefined])
+  expect(read).toHaveBeenCalledWith(f.paths.runtime, f.paths.storageId)
 })
 
 test('shutdown cancels a failed quota poll waiting to persist its backoff', async () => {
@@ -1370,6 +2395,245 @@ test('authorization recovers an interrupted replacement epoch without reusing ol
   )
   expect((await f.runtime.read()).accounts[0]?.prime?.count).toBe(1)
 })
+
+const epochPolicyRefusal = {
+  status: 'refused',
+  reason: 'quota-ineligible',
+  persisted: false,
+} as const
+
+function authorizeForEpochRepair(
+  runtime: Awaited<ReturnType<typeof fixture>>['runtime'],
+) {
+  return runtime.authorizeLocal('main', {
+    policy: () => ({ status: 'blocked', reason: 'quota-ineligible' }),
+  })
+}
+
+async function replaceEpochFixture(
+  f: Awaited<ReturnType<typeof fixture>>,
+  suffix: string,
+) {
+  await f.store.replace(
+    'imported-main',
+    {
+      type: 'oauth',
+      access: ['sk-ant-oat01', 'fixture', suffix].join('-'),
+      refresh: `synthetic-refresh-${suffix}`,
+      expires: now + 4_000_000,
+    },
+    { identity: uuid },
+  )
+}
+
+test('interrupted replacement epoch repair skips generations and keeps lastUsed', async () => {
+  const f = await fixture()
+  const previous = await localSubject(f)
+  expect(await f.runtime.publishLocal(previous, { lastUsed: now })).toBe(true)
+  await replaceEpochFixture(f, 'first')
+  await replaceEpochFixture(f, 'second')
+
+  expect(await authorizeForEpochRepair(f.runtime)).toEqual(epochPolicyRefusal)
+  const saved = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+  expect(saved).toMatchObject({
+    status: 'ready',
+    state: {
+      accounts: {
+        'imported-main': {
+          binding: { credentialEpoch: previous.binding.credentialEpoch + 2 },
+          lastUsed: now,
+        },
+      },
+    },
+  })
+})
+
+test('two authorizations that see the stale epoch publish only one repair', async () => {
+  const firstRename = gate()
+  const bothRepairs = gate()
+  let observeRepairs = false
+  let repairs = 0
+  const f = await fixture({
+    onLockEvent(event) {
+      if (
+        observeRepairs &&
+        event.type === 'acquiring' &&
+        event.name === 'pool-config'
+      ) {
+        if (++repairs === 2) bothRepairs.open()
+      }
+    },
+  })
+  const previous = await localSubject(f)
+  await f.store.replace(
+    'imported-main',
+    {
+      type: 'oauth',
+      access: 'sk-ant-oat01-synthetic-replaced-access',
+      refresh: 'synthetic-replaced-refresh',
+      expires: now + 4_000_000,
+    },
+    { identity: uuid },
+  )
+
+  const open = filesystem.open
+  let temporaryWrites = 0
+  const stages = spyOn(filesystem, 'open').mockImplementation(
+    (path, flags, mode) => {
+      // The Windows writer reopens the stage after owner-only creation.
+      if (
+        (flags === 'wx' || flags === constants.O_RDWR) &&
+        typeof path === 'string' &&
+        dirname(path) === dirname(f.paths.runtime) &&
+        isNativeRuntimeStagingName(f.paths.runtime, basename(path))
+      )
+        temporaryWrites++
+      return open(path, flags, mode)
+    },
+  )
+  deferCleanup(() => stages.mockRestore())
+  const rename = filesystem.rename
+  let renames = 0
+  const writer = spyOn(filesystem, 'rename').mockImplementation(
+    async (from, to) => {
+      if (to !== f.paths.runtime) return rename(from, to)
+      if (renames === 0) {
+        // Both callers must decide to repair before the new epoch reaches disk.
+        firstRename.open()
+        await bothRepairs.wait
+      }
+      await rename(from, to)
+      renames++
+    },
+  )
+  deferCleanup(() => writer.mockRestore())
+  // Block serving after the repair so validation writes cannot affect the count.
+  observeRepairs = true
+  const first = authorizeForEpochRepair(f.runtime)
+  let second: typeof first | undefined
+  try {
+    expect(
+      await Promise.race([firstRename.wait.then(() => 'rename'), first]),
+    ).toBe('rename')
+    second = authorizeForEpochRepair(f.runtime)
+    expect(
+      await Promise.race([
+        bothRepairs.wait.then(() => 'repair'),
+        first,
+        second,
+      ]),
+    ).toBe('repair')
+    expect(await Promise.all([first, second])).toEqual([
+      epochPolicyRefusal,
+      epochPolicyRefusal,
+    ])
+    expect(repairs).toBe(2)
+    expect(renames).toBe(1)
+    expect(temporaryWrites).toBe(1)
+  } finally {
+    bothRepairs.open()
+    await Promise.allSettled([first, second])
+    writer.mockRestore()
+    stages.mockRestore()
+  }
+
+  const next = await f.runtime.authorizeLocal('main')
+  expect(next).toMatchObject({
+    status: 'usable',
+    binding: {
+      credentialEpoch: previous.binding.credentialEpoch + 1,
+      identity: uuid,
+    },
+  })
+  expect(f.counts).toEqual({ lookups: 2, refresh: 0 })
+})
+
+for (const [loss, change] of [
+  ['identity', 'a missing identity'],
+  ['binding', 'a changed binding'],
+  ['custody', 'a change of custody'],
+] as const) {
+  test(`interrupted replacement epoch repair refuses ${change}`, async () => {
+    const f = await fixture()
+    const previous = await localSubject(f)
+    const binding = {
+      ...previous.binding,
+      credentialEpoch: previous.binding.credentialEpoch + 1,
+    }
+    await replaceEpochFixture(f, 'winner')
+
+    const readPool = () =>
+      Promise.all([readFile(f.paths.config), readFile(f.paths.state)])
+    type PoolFiles = Awaited<ReturnType<typeof readPool>>
+    const writePool = ([config, state]: PoolFiles) =>
+      Promise.all([
+        writeFile(f.paths.config, config),
+        writeFile(f.paths.state, state),
+      ])
+    let replacement: PoolFiles | undefined
+    if (loss === 'binding') {
+      const winner = await readPool()
+      await replaceEpochFixture(f, 'later')
+      replacement = await readPool()
+      await writePool(winner)
+    }
+
+    const read = f.runtime.read.bind(f.runtime)
+    const snapshots = spyOn(f.runtime, 'read').mockImplementation(read)
+    deferCleanup(() => snapshots.mockRestore())
+    const update = runtimeWriter.updateNativeRuntime
+    let injected = false
+    let custodyAtRepair: 'local' | 'claustrum' | undefined
+    const writer = spyOn(
+      runtimeWriter,
+      'updateNativeRuntime',
+    ).mockImplementation(async (path, storageId, change, hooks) => {
+      if (injected || path !== f.paths.runtime)
+        return update(path, storageId, change, hooks)
+      injected = true
+      // A competing repair can publish this epoch before the caller gets the lock.
+      const { identity: _identity, ...unresolved } = binding
+      await update(path, storageId, (current) => {
+        current.accounts[binding.rowId] = {
+          binding: loss === 'identity' ? unresolved : binding,
+        }
+        return current
+      })
+      return update(
+        path,
+        storageId,
+        async (current) => {
+          if (replacement) await writePool(replacement)
+          if (loss === 'custody') {
+            const enrollment = getHostClaustrumEnrollmentPaths(
+              'opencode',
+              f.env,
+            )
+            await writeFile(
+              enrollment.tokenPath,
+              JSON.stringify({ token: 'd'.repeat(64), token_generation: 1 }),
+              { mode: 0o600 },
+            )
+            custodyAtRepair = await readNativeEnrollmentMode('opencode', f.env)
+          }
+          return change(current)
+        },
+        hooks,
+      )
+    })
+    deferCleanup(() => writer.mockRestore())
+
+    const result = authorizeForEpochRepair(f.runtime)
+    await expect(result).rejects.toThrow()
+    expect(injected).toBe(true)
+    if (loss === 'custody') expect(custodyAtRepair).toBe('claustrum')
+    // A later snapshot can also refuse the request. Check that repair stops first.
+    expect(snapshots).toHaveBeenCalledTimes(1)
+    await expect(result).rejects.toMatchObject({
+      code: loss === 'custody' ? 'runtime-io' : 'publication-refused',
+    })
+  })
+}
 
 test('private relay access and mutation require current native authority', async () => {
   const f = await fixture()
@@ -2891,22 +4155,32 @@ test('a local poll does not confirm exhaustion from newer saved headers', async 
 
 test('slow superseded poll publication cannot overwrite newer quota on disk', async () => {
   let clock = now
-  const f = await fixture({ now: () => clock })
+  const committed = gate()
+  let observeCommit = false
+  const f = await fixture({
+    now: () => clock,
+    onLockEvent(event) {
+      if (
+        observeCommit &&
+        event.type === 'released' &&
+        event.name === 'pool-state'
+      )
+        committed.open()
+    },
+  })
   const held = gate()
   const arrived = gate()
   const publish = f.runtime.publishLocal.bind(f.runtime)
   let first = true
-  const delayed = spyOn(f.runtime, 'publishLocal').mockImplementation(
-    async (subject, patch) => {
-      if (patch.quota && first) {
-        first = false
-        arrived.open()
-        await held.wait
-      }
-      return publish(subject, patch)
-    },
-  )
-  deferCleanup(() => delayed.mockRestore())
+  const { publication, joinPublications } = observeLocalPublications(f.runtime)
+  publication.mockImplementation(async (subject, patch, signal) => {
+    if (patch.quota && first) {
+      first = false
+      arrived.open()
+      await held.wait
+    }
+    return publish(subject, patch, signal)
+  })
   const transport: typeof fetch = Object.assign(
     async () =>
       Response.json({
@@ -2917,46 +4191,36 @@ test('slow superseded poll publication cannot overwrite newer quota on disk', as
       }),
     { preconnect: fetch.preconnect },
   )
-  await f.runtime.fetchQuota('main', transport)
-  await arrived.wait
-  clock++
-  await f.runtime.fetchQuota('main', transport)
-  // Persist the newer reading while the older writer is still held outside its locks.
-  const latest = f.runtime.quotaObservations.get('main')!
-  const admission = await f.runtime.authorizeLocal('main')
-  if (admission.status !== 'usable') throw new Error('Expected usable account')
-  await publish(admission.subject, { quota: latest.entry.quota })
-  // Accepted readings are coalesced; this separate handle sees only disk.
-  const committedNewerQuota = async () => {
-    const deadline = performance.now() + 1_000
-    while (true) {
-      const stored = await f.store.read()
-      if (stored.status !== 'ready') throw new Error('Expected ready pool')
-      const quota = stored.rows.find((row) => row.id === 'imported-main')?.quota
-      if (quota && fromNativeQuotaMap(quota).five_hour?.checkedAt === now + 1)
-        return stored
-      if (performance.now() >= deadline)
-        throw new Error(
-          'Newer quota reading was not committed to disk within 1000 ms',
-        )
-      await new Promise((resolve) => setTimeout(resolve, 25))
-    }
+  let before: Awaited<ReturnType<typeof f.store.read>>
+  try {
+    await f.runtime.fetchQuota('main', transport)
+    await arrived.wait
+    const subject = await localSubject(f)
+    clock++
+    observeCommit = true
+    await f.runtime.fetchQuota('main', transport)
+    // Persist the newer reading while the older writer is still held outside its locks.
+    const latest = f.runtime.quotaObservations.get('main')!
+    expect(await publish(subject, { quota: latest.entry.quota })).toBe(true)
+    await committed.wait
+    // Accepted readings are coalesced; this separate handle sees only disk.
+    before = await f.store.read()
+    if (before.status !== 'ready') throw new Error('Expected ready pool')
+    const quota = before.rows.find((row) => row.id === 'imported-main')?.quota
+    expect(quota && fromNativeQuotaMap(quota).five_hour).toMatchObject({
+      checkedAt: now + 1,
+      remainingPercent: 2,
+    })
+  } finally {
+    held.open()
+    await joinPublications()
   }
-  const before = await committedNewerQuota()
-  expect(
-    fromNativeQuotaMap(
-      before.rows.find((row) => row.id === 'imported-main')?.quota,
-    ).five_hour,
-  ).toMatchObject({ checkedAt: now + 1, remainingPercent: 2 })
-  held.open()
-  await f.runtime.drainQuotaPublications()
-  expect(
-    (await f.runtime.read()).accounts[0]?.quota?.five_hour?.remainingPercent,
-  ).toBe(2)
-  // Draining publications does not wait for disk writes; close flushes the writer.
+  const snapshot = await f.runtime.read()
+  expect(snapshot.accounts[0]?.quota?.five_hour?.remainingPercent).toBe(2)
+  // An accepted publication can still be queued; close flushes the pool writer.
   await f.runtime.close()
   expect(await f.store.read()).toEqual(before)
-})
+}, 15_000)
 
 for (const resetRefresh of [false, true]) {
   test(
