@@ -12,6 +12,7 @@ import type {
 import {
   __setLogTestSink,
   getLogLevel,
+  isOAuthAccount,
   type LogTestRecord,
   resolveNativePoolPaths,
   setLogLevel,
@@ -27,6 +28,7 @@ import { forgetPiLaneStarts, queuePiLaneStart } from '../lane-start.ts'
 import { closePiNativeRuntime, getPiNativeRuntime } from '../native.ts'
 import {
   __executePiWithFallbackForTest,
+  __getPiRoutingServicesForTest,
   __setPiQuotaCallPauseForTest,
   streamCortexKitAnthropic,
 } from '../stream.ts'
@@ -1397,8 +1399,15 @@ test('Pi sticky migration handles a subscription that becomes ready during roste
   ])
 })
 
-for (const withKey of [true, false]) {
-  test(`Pi sticky migration uses refreshed backup quota before spending (key configured: ${withKey})`, async () => {
+for (const { withKey, sharedReading } of [
+  { withKey: true, sharedReading: false },
+  { withKey: false, sharedReading: false },
+  { withKey: true, sharedReading: true },
+]) {
+  const name = sharedReading
+    ? 'Pi sticky migration uses backup quota seeded by another request before spending'
+    : `Pi sticky migration uses refreshed backup quota before spending (key configured: ${withKey})`
+  test(name, async () => {
     recordQuotaPauses()
     const { storagePath } = await ownDirectory('pi-sticky-refreshed-backup-')
     await saveNativePiFixture(
@@ -1445,6 +1454,12 @@ for (const withKey of [true, false]) {
           usedPercent: 10,
           resetsAt: new Date(reset).toISOString(),
         }
+        const lowWindow = {
+          ...window,
+          checkedAt: checkedAt - 60_000,
+          remainingPercent: 5,
+          usedPercent: 95,
+        }
         // The latest timestamp keeps this reading in the cache, but the
         // low five-hour window is old enough for sticky admission to poll it.
         await saveNativePiFixture(
@@ -1458,12 +1473,7 @@ for (const withKey of [true, false]) {
                 refresh: 'backup-refresh',
                 quota: {
                   checkedAt,
-                  five_hour: {
-                    ...window,
-                    checkedAt: checkedAt - 60_000,
-                    remainingPercent: 5,
-                    usedPercent: 95,
-                  },
+                  five_hour: sharedReading ? window : lowWindow,
                   seven_day: window,
                 },
               },
@@ -1472,6 +1482,47 @@ for (const withKey of [true, false]) {
           storagePath,
           { primary: false },
         )
+        if (sharedReading) {
+          const snapshot = await getPiNativeRuntime(storagePath).view()
+          const backup = snapshot.policyStorage.accounts
+            .filter(isOAuthAccount)
+            .find(({ id }) => id === 'backup')
+          if (!backup) throw new Error('Missing fixture backup')
+          const { quotaManager } = __getPiRoutingServicesForTest(
+            storagePath,
+            snapshot,
+          )
+          // Native dispatch checks the persisted quota. Model the eligibility
+          // scan still seeing the old five-hour window in its shared cache.
+          quotaManager.seedFallbacksFromAccounts([
+            {
+              ...backup,
+              quota: { checkedAt, five_hour: lowWindow, seven_day: window },
+            },
+          ])
+          const isStale = quotaManager.isFallbackStale.bind(quotaManager)
+          const stale = spyOn(quotaManager, 'isFallbackStale')
+          stale.mockImplementationOnce((...args) => {
+            // Let the eligibility scan reject the old reading, then seed
+            // the shared cache before the migration reads it again.
+            queueMicrotask(() => {
+              const freshAt = Math.max(Date.now(), checkedAt + 1)
+              const fresh = { ...window, checkedAt: freshAt }
+              quotaManager.seedFallbacksFromAccounts([
+                {
+                  ...backup,
+                  quota: {
+                    checkedAt: freshAt,
+                    five_hour: fresh,
+                    seven_day: fresh,
+                  },
+                },
+              ])
+            })
+            return isStale(...args)
+          })
+          deferCleanup(() => stale.mockRestore())
+        }
         return stickyPaidRefusal(reset)
       }
       return eventStream(healthy('replacement answered'))
@@ -1481,7 +1532,7 @@ for (const withKey of [true, false]) {
     expect(trace).toEqual([
       `poll Bearer ${MAIN_ACCESS}`,
       `Bearer ${MAIN_ACCESS}`,
-      `poll Bearer ${BACKUP_ACCESS}`,
+      ...(sharedReading ? [] : [`poll Bearer ${BACKUP_ACCESS}`]),
       withKey ? `Bearer ${BACKUP_ACCESS}` : `poll Bearer ${MAIN_ACCESS}`,
     ])
     if (withKey) {

@@ -3704,20 +3704,15 @@ async function executeWithFallback(
             account,
             'admission',
           )
-          // A backup excluded by its old reading may now have room. Let the
-          // candidate policy checks use the new reading before spending.
-          if (
-            beforePaidFallback &&
-            stickyQuotaAdmissionIsFresh(
-              accountQuota,
-              storage,
-              Date.now(),
-              modelId,
-            )
-          )
-            usableIds.add(account.id)
         } catch {}
       }
+      // Another request may have refreshed the shared reading after the first
+      // eligibility scan. Check the current reading against policy before paying.
+      if (
+        beforePaidFallback &&
+        stickyQuotaAdmissionIsFresh(accountQuota, storage, Date.now(), modelId)
+      )
+        usableIds.add(account.id)
       allRoutes.push({
         id: account.id,
         quota: accountQuota,
