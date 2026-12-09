@@ -226,6 +226,7 @@ export function createStickyNoRouteResponse(input: {
   sessionId?: string | null
   vaultPolicyLimits?: readonly NativeQuotaPolicyLimit[]
   providerLimitNames?: readonly string[]
+  routingMode?: 'main-first' | 'fallback-first' | 'sticky-balanced'
   waitForReset?: boolean
   modelId?: string
   now?: number
@@ -272,7 +273,7 @@ export function createStickyNoRouteResponse(input: {
     ? `${input.providerLimitNames?.length ? 'Quota policy blocks some vault accounts' : 'No vault account currently satisfies quota policy'}: ${limitNames.join(', ')}. Open /claude → Killswitch / Quota to change these limits.`
     : scopedBlocked && modelName
       ? `${modelName} weekly limit reached, no routable OAuth accounts.`
-      : 'No OAuth account currently satisfies sticky-balanced quota policy.'
+      : `No OAuth account currently satisfies ${input.routingMode ?? 'sticky-balanced'} quota policy.`
   return createQuotaRefusalResponse(reason, timing, now, {
     providerLimitNames: input.providerLimitNames,
   })
@@ -848,7 +849,7 @@ function quotaBlockerInForce(
  * It names the window that resets first across those accounts.
  */
 export function createExhaustedNoRouteResponse(input: {
-  exhausted: readonly StickyQuotaBlocker[]
+  exhausted: readonly Pick<StickyQuotaBlocker, 'resetAt' | 'limitName'>[]
   providerRefused?: boolean
   providerLimitNames?: readonly string[]
   storage?: AccountStorage | null
@@ -857,7 +858,10 @@ export function createExhaustedNoRouteResponse(input: {
 }): Response {
   const now = input.now ?? Date.now()
   const earliest = input.exhausted
-    .filter((row): row is StickyQuotaExhaustion => row.resetAt !== undefined)
+    .filter(
+      (row): row is Pick<StickyQuotaExhaustion, 'resetAt' | 'limitName'> =>
+        row.resetAt !== undefined,
+    )
     .sort((a, b) => a.resetAt - b.resetAt)[0]
   return createQuotaRefusalResponse(
     input.providerRefused

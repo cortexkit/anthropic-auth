@@ -1,5 +1,6 @@
 import {
   type AccountStorage,
+  getQuotaCheckIntervalMs,
   getScopedQuotaWindowForModel,
   isKillswitchEnabled,
   killswitchPassesPolicy,
@@ -11,18 +12,57 @@ import {
   quotaSnapshotPassesPolicy,
   quotaWindowHasReset,
 } from './accounts.ts'
+import type { ConfirmedRefusals } from './confirmed-refusals.ts'
 import { getUseExtraUsage } from './routing.ts'
 import {
   type StickyQuotaBlocker,
+  stickyQuotaAdmissionIsFresh,
   stickyQuotaBlockerInForce,
 } from './sticky-routing.ts'
 
-export function extraUsagePollHasRoom(quota: OAuthQuotaSnapshot | undefined) {
-  // Only a usage check supplies the budget; response headers cannot reopen it.
+export function extraUsagePollShowsRoom(quota: OAuthQuotaSnapshot | undefined) {
   return (
     quota?.extraUsage?.exhausted === false &&
     quotaFieldSource(quota, 'extraUsage') === 'poll' &&
     quotaPollCheckedAt(quota) > 0
+  )
+}
+
+export function extraUsagePollHasRoom(
+  quota: OAuthQuotaSnapshot | undefined,
+  storage: AccountStorage | null,
+  modelId?: string,
+  now = Date.now(),
+) {
+  // Fresh response headers can update the included windows, not the budget.
+  const pollAt = quotaPollCheckedAt(quota)
+  return (
+    extraUsagePollShowsRoom(quota) &&
+    pollAt <= now &&
+    now - pollAt < getQuotaCheckIntervalMs(storage) &&
+    (quotaSnapshotHasStandardWindows(quota)
+      ? stickyQuotaAdmissionIsFresh(quota, storage, now, modelId)
+      : !quotaWindowHasReset(getScopedQuotaWindowForModel(quota, modelId), now))
+  )
+}
+
+/** Synthetic requests must not charge extra usage when included quota is exhausted. */
+export function backgroundExtraUsageBlocked(input: {
+  quota: OAuthQuotaSnapshot | undefined
+  storage: AccountStorage | null
+  modelId?: string
+  confirmed?: ConfirmedRefusals
+  login?: string
+  now?: number
+}) {
+  const { quota, storage, modelId, confirmed, login, now = Date.now() } = input
+  return (
+    getUseExtraUsage(storage) &&
+    Boolean(
+      confirmed?.extraUsageBlocker(login, now) ||
+        confirmed?.includedWindowBlocker(login, modelId, quota, now) ||
+        stickyQuotaBlockerInForce({ quota, modelId, now }),
+    )
   )
 }
 
@@ -39,13 +79,13 @@ export function foregroundExtraUsage(input: {
   now?: number
 }): StickyQuotaBlocker | undefined {
   const { quota, storage, accountId, modelId } = input
+  const now = input.now ?? Date.now()
   if (
     !getUseExtraUsage(storage) ||
     input.overageRefused ||
-    !extraUsagePollHasRoom(quota)
+    !extraUsagePollHasRoom(quota, storage, modelId, now)
   )
     return undefined
-  const now = input.now ?? Date.now()
   const included =
     input.confirmedIncluded ??
     stickyQuotaBlockerInForce({ quota, modelId, now })

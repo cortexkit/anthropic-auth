@@ -74,6 +74,7 @@ import { requestLockProbe } from '../../../core/src/tests/native-request-lock-fi
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { MockRelayServer } from '../../../e2e-tests/src/mock-relay.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
+import { LANE_START_REQUEST_HEADER } from '../lane-start.ts'
 import { drainNotifications } from '../rpc/notifications.ts'
 import { COMMAND_MODAL_NAMES } from '../rpc/protocol.ts'
 import { drainSidebarWrites, getSidebarState } from '../sidebar-state.ts'
@@ -928,6 +929,7 @@ async function sendNative(
   sessionId = `synthetic-session-${directory}`,
   stream = false,
   signal?: AbortSignal,
+  extraHeaders?: Record<string, string>,
 ) {
   const options = await load(plugin, async () =>
     custodyTombstoneOAuth('anthropic'),
@@ -938,6 +940,7 @@ async function sendNative(
     headers: {
       'content-type': 'application/json',
       'x-session-affinity': sessionId,
+      ...extraHeaders,
     },
     body: JSON.stringify({
       model,
@@ -3925,6 +3928,7 @@ async function stickyVaultRejectedFirstSend(
     fallback?: boolean
     acceptFirst?: boolean
     repeatRefusal?: boolean
+    settings?: Record<string, unknown>
   } = {},
 ) {
   const fixture = await migrateServingFixture(
@@ -4052,6 +4056,7 @@ async function stickyVaultRejectedFirstSend(
         routing_mode: options.routingMode ?? 'sticky-balanced',
         quota_enabled: options.useExtraUsage === undefined ? 'off' : 'on',
         refresh_enabled: false,
+        ...options.settings,
       }),
     )
   }
@@ -4206,6 +4211,86 @@ for (const [mode, window] of [
       await response.body?.cancel()
     })
   }
+}
+
+for (const kind of ['Prime', 'keep-warm', 'lane start'] as const) {
+  test(`OC1 ${kind} does not send on known exhausted included quota with extra usage on`, async () => {
+    const checkedAt = Date.now()
+    const resetsAt = new Date(checkedAt + 3_600_000).toISOString()
+    const money = { currency: 'USD', exponent: 2 }
+    const { plugin, served } = await stickyVaultRejectedFirstSend(
+      false,
+      undefined,
+      {
+        fallback: false,
+        acceptFirst: true,
+        useExtraUsage: true,
+        routingMode: 'main-first',
+        quota: () => ({
+          source: 'poll',
+          checkedAt,
+          seven_day: {
+            checkedAt,
+            resetsAt,
+            remainingPercent: 0,
+            usedPercent: 100,
+          },
+          extraUsage: {
+            used: { ...money, amountMinor: 100 },
+            limit: { ...money, amountMinor: 1000 },
+            exhausted: false,
+          },
+        }),
+        settings: {
+          claude_cache_enabled: 'on',
+          claude_cache_mode: 'hybrid',
+          cache_keep_enabled: true,
+          cache_keep_always: true,
+        },
+      },
+    )
+    await load(plugin, async () => custodyTombstoneOAuth('anthropic'))
+    const handles = getPluginTestHandles(plugin)
+    if (kind === 'Prime') {
+      const prime = handles.primeManager
+      if (!(prime instanceof PrimeManager))
+        throw new Error('Missing Prime fixture')
+      const evidence = await prime.options.getAccountEvidence('main')
+      if (!evidence) throw new Error('Missing Prime fixture evidence')
+      await prime.options.sendPrime('main', evidence)
+    } else if (kind === 'keep-warm') {
+      const keep = handles.cacheKeepManager
+      if (!(keep instanceof CacheKeepManager))
+        throw new Error('Missing keep-warm fixture')
+      const target = {
+        sessionId: 'oc1-background-extra',
+        url: 'https://api.anthropic.com/v1/messages',
+        headers: new Headers({ 'content-type': 'application/json' }),
+        bodyText: cacheKeepPrewarmBody,
+        oauthAccountId: 'main',
+      }
+      const { policyStorage: storage } = await handles.nativeAccounts.read()
+      keep.track({ ...target, storage, cacheMode: 'hybrid' })
+      await keep.prewarmNow({ ...target, isSubagent: false })
+    } else {
+      const lane = await sendNative(
+        plugin,
+        'claude-sonnet-4-6',
+        'oc1-extra-lane',
+        false,
+        undefined,
+        {
+          [LANE_START_REQUEST_HEADER]: '1',
+        },
+      )
+      await lane.body?.cancel()
+    }
+    expect(served).toEqual([])
+    const foreground = await sendNative(plugin)
+    expect(foreground.status).toBe(200)
+    await foreground.body?.cancel()
+    expect(served).toEqual(['oauth:anthropic'])
+  })
 }
 
 for (const fallback of [false, true]) {

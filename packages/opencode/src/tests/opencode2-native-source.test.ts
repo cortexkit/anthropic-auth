@@ -12324,10 +12324,10 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     resetAt?: number,
     extraUsage?: core.OAuthQuotaSnapshot['extraUsage'],
     routeId = 'main',
+    checkedAt = Date.now(),
   ) {
     const admitted = await runtime.authorizeLocal(routeId, { intent: 'serve' })
     if (admitted.status !== 'usable') throw new Error('Missing fixture login')
-    const checkedAt = Date.now()
     expect(
       await runtime.publishLocal(admitted.subject, {
         quota: {
@@ -12348,6 +12348,102 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
       }),
     ).toBe(true)
   }
+
+  test.each(['cachekeep', 'prime'] as const)(
+    'OC2 %s cannot use extra usage after a real included-limit refusal',
+    async (agent) => {
+      const fixture = await local(undefined, cleanups, false, {
+        use_extra_usage: true,
+      })
+      const reset = wholeSecond() + hour
+      await publishQuota(fixture.runtime, 100, reset, extraBudget)
+      const native = source(fixture.runtime, fixture.paths)
+      const host = await retryHost(native)
+      const { sent } = await host.exchange(true)
+      if (!sent) throw new Error('Expected the included-quota request to send')
+      await host.rewriteResponse(
+        sent,
+        Response.json(
+          {},
+          {
+            status: 429,
+            headers: weeklyRejected(reset),
+          },
+        ),
+      )
+
+      const background = { ...scope, agent, sessionID: `background-${agent}` }
+      expect(await native.authorizeAccount(background, 'main')).toBeUndefined()
+      const foreground = await native.authorizeAccount(scope, 'main')
+      expect(foreground?.route).toBe('oauth')
+    },
+  )
+
+  test('OC2 cannot send on a stale extra-usage budget after quota refresh fails', async () => {
+    const fixture = await local(undefined, cleanups, false, {
+      use_extra_usage: true,
+      quota_enabled: 'on',
+    })
+    const now = wholeSecond()
+    const reset = now + hour
+    const native = source(fixture.runtime, fixture.paths)
+    const host = await retryHost(native)
+    await atTime(now, async () => {
+      await publishQuota(fixture.runtime, 100, reset, extraBudget)
+      await host.response(await host.send(), 429, scope, weeklyRejected(reset))
+    })
+    const poll = spyOn(fixture.runtime, 'fetchQuota').mockRejectedValue(
+      new Error('quota unavailable'),
+    )
+    await atTime(now + 301_000, async () => {
+      const { sent } = await host.exchange(true)
+      expect(poll).toHaveBeenCalled()
+      expect(sent).toBeUndefined()
+    })
+  })
+
+  test('OC2 lane start does not send on known exhausted included quota with extra usage on', async () => {
+    const fixture = await local(undefined, cleanups, false, {
+      use_extra_usage: true,
+      quota_enabled: 'on',
+    })
+    await publishQuota(fixture.runtime, 0, wholeSecond() + hour, extraBudget)
+    const host = await retryHost(source(fixture.runtime, fixture.paths), {
+      wire: createNativeWirePolicy(),
+    })
+    expect((await host.send()).headers.get('authorization')).toBe(localBearer)
+    await host.observe([contextText('user', LANE_START_TEXT, 'msg_lane')])
+    expect((await host.modelHeaders())[LANE_START_REQUEST_HEADER]).toBe('1')
+    await expect(host.send()).rejects.toThrow()
+  })
+
+  test('OC2 cannot send an overage-denied login again when Thalamus names it', async () => {
+    const fixture = await local(undefined, cleanups, false, {
+      use_extra_usage: true,
+      quota_enabled: 'on',
+    })
+    await publishQuota(fixture.runtime, 100, wholeSecond() + hour, extraBudget)
+    const native = source(fixture.runtime, fixture.paths)
+    const host = await retryHost(native)
+    waitRecorder(() => ({ account_id: identity, credential_id: 'local' }))
+    const first = await host.exchange(true)
+    if (!first.sent)
+      throw new Error('Expected the included-quota request to send')
+    await host.rewriteResponse(
+      first.sent,
+      Response.json(
+        {},
+        {
+          status: 429,
+          headers: { 'anthropic-ratelimit-unified-overage-status': 'rejected' },
+        },
+      ),
+    )
+
+    await expect(
+      host.send({ ...scope, sessionID: 'overage-denied-by-provider' }),
+    ).rejects.toThrow()
+  })
 
   test('OC2 keeps an extra-usage pin but places a new session on included quota', async () => {
     const fixture = await local(undefined, cleanups, false, {

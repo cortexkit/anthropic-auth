@@ -1,7 +1,7 @@
 import {
+  getScopedQuotaWindowForModel,
   type OAuthQuotaSnapshot,
   quotaFieldSource,
-  quotaPollCheckedAt,
 } from './accounts.ts'
 import { localMessageThreadCredential } from './message-threads.ts'
 import {
@@ -9,7 +9,6 @@ import {
   normalizeAnthropicModelId,
 } from './model-capabilities.ts'
 import type { NativeAccountView } from './native-account-view.ts'
-import { extraUsagePollHasRoom } from './quota-extra-usage.ts'
 import { classifyQuotaExhaustionFromHeaders } from './quota-headers.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
 import {
@@ -57,13 +56,14 @@ export class ConfirmedRefusals {
   private readonly includedWindows = new Map<string, Map<WindowKind, Refusal>>()
   private readonly overage = new Map<
     string,
-    { resetAt: number | undefined; recordedAt: number }
+    { resetAt: number; limitName: string }
   >()
 
   observeExtraUsageRefusal(input: {
     login: string
     model?: string
     headers: Headers
+    quota?: OAuthQuotaSnapshot
     attemptedOverage?: StickyQuotaBlocker
     now?: number
   }) {
@@ -74,38 +74,44 @@ export class ConfirmedRefusals {
         'rejected'
     )
       return
-    const blocker =
-      stickyQuotaBlockerInForce({
-        quota: undefined,
-        responseHeaders: input.headers,
-        modelId: input.model,
-        now,
-      }) ?? input.attemptedOverage
-    const overageReset = input.headers.get(
-      'anthropic-ratelimit-unified-overage-reset',
-    )
-    const resetMs = overageReset?.trim()
-      ? new Date(Number(overageReset) * 1000).getTime()
-      : NaN
-    const resetAt = blocker?.resetAt ?? (resetMs > now ? resetMs : undefined)
-    this.overage.delete(input.login)
-    this.overage.set(input.login, { resetAt, recordedAt: now })
-    trimOldest(this.overage, MAX_LOGINS)
+    const headerBlocker = stickyQuotaBlockerInForce({
+      quota: undefined,
+      responseHeaders: input.headers,
+      modelId: input.model,
+      now,
+    })
+    const included = headerBlocker ?? input.attemptedOverage
+    const { quota, model } = input
+    const field =
+      included?.reason === 'five-hour'
+        ? 'five_hour'
+        : included?.reason === 'seven-day'
+          ? 'seven_day'
+          : 'scoped'
+    const window =
+      field === 'scoped'
+        ? getScopedQuotaWindowForModel(quota, model)
+        : quota?.[field]
+    const pollReset = !included
+      ? stickyQuotaBlockerInForce({ quota, modelId: model, now })?.resetAt
+      : quotaFieldSource(quota, field) === 'poll'
+        ? parseQuotaResetTime(window?.resetsAt ?? '')
+        : undefined
+    // A poll can show budget even after an organization or model denied the
+    // spend. Only the end of the included window clears that refusal.
+    const resetAt =
+      headerBlocker?.resetAt ??
+      (pollReset !== undefined && pollReset > now ? pollReset : now + 3_600_000)
+    for (const [login, denial] of this.overage)
+      if (denial.resetAt <= now) this.overage.delete(login)
+    this.overage.set(input.login, { resetAt, limitName: 'extra usage' })
   }
 
-  extraUsageBlocker(
-    login: string | undefined,
-    quota: OAuthQuotaSnapshot | undefined,
-    now = Date.now(),
-  ) {
+  extraUsageBlocker(login: string | undefined, now = Date.now()) {
     if (login === undefined) return undefined
     const denial = this.overage.get(login)
     if (!denial) return undefined
-    if (
-      (denial.resetAt !== undefined && denial.resetAt <= now) ||
-      (extraUsagePollHasRoom(quota) &&
-        quotaPollCheckedAt(quota) > denial.recordedAt)
-    ) {
+    if (denial.resetAt <= now) {
       this.overage.delete(login)
       return undefined
     }

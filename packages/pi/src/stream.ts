@@ -1562,7 +1562,7 @@ async function sendAnthropicRequestAttempt(
         routeId,
         options.streamOptions?.signal,
         options.model.id,
-        options.prime || options.laneStart ? 'serve' : 'foreground',
+        options.prime || options.laneStart ? 'background' : 'foreground',
         options.routingChoice,
       )
     ).accountIdentity
@@ -1934,7 +1934,7 @@ async function sendAnthropicRequestAttempt(
         routeId,
         init.signal ?? undefined,
         targetPlan ? physicalModel : requestedModel,
-        options.prime || options.laneStart ? 'serve' : 'foreground',
+        options.prime || options.laneStart ? 'background' : 'foreground',
         options.routingChoice,
         underHeldAdmission(),
       )
@@ -3971,6 +3971,7 @@ async function executeWithFallback(
     admitsLogin?: (login: NativeAccountView) => boolean,
     tier?: 'included' | 'extra',
   ): Promise<Response | null> {
+    const useExtraUsage = getUseExtraUsage(storage)
     const usableOAuth = await getUsableFallbackAccounts(storage, {
       modelId: options.model.id,
     })
@@ -3978,7 +3979,11 @@ async function executeWithFallback(
       usableOAuth.map((account) => [account.id, account]),
     )
     const oauthRoute = (configured: OAuthAccount) => {
-      if (!routeReady(configured.id)) return undefined
+      if (
+        !routeReady(configured.id) ||
+        (useExtraUsage && refusedOAuth.has(configured.id))
+      )
+        return undefined
       const view = accountView(configured.id)
       if (admitsLogin && (!view || !admitsLogin(view))) return undefined
       const account = usableOAuthById.get(configured.id) ?? configured
@@ -4002,23 +4007,27 @@ async function executeWithFallback(
       const route = oauthRoute(account)
       return route ? [route] : []
     })
-    if (getUseExtraUsage(storage))
-      remainingOAuth.sort(
-        (a, b) =>
-          Number(!!usageFor(a.id, fallbackQuota(a))?.extra) -
-          Number(!!usageFor(b.id, fallbackQuota(b))?.extra),
-      )
+    const isExtra = (account?: OAuthAccount) =>
+      !!account &&
+      useExtraUsage &&
+      !!usageFor(account.id, fallbackQuota(account))?.extra
+    if (useExtraUsage)
+      remainingOAuth.sort((a, b) => Number(isExtra(a)) - Number(isExtra(b)))
     while (remainingOAuth.length) {
+      // Cache warmth breaks ties within a billing tier, not across tiers.
+      const nextIsExtra = isExtra(remainingOAuth[0])
       const warm = refusedOAuth.size
         ? sessionCacheActivity.warmRetryAccount(
             options.streamOptions?.sessionId,
             remainingOAuth.filter(
               (account) =>
                 !refusedOAuth.has(account.id) &&
-                !stickyQuotaBlockerInForce({
-                  quota: fallbackQuota(account),
-                  modelId: options.model.id,
-                }),
+                isExtra(account) === nextIsExtra &&
+                (nextIsExtra ||
+                  !stickyQuotaBlockerInForce({
+                    quota: fallbackQuota(account),
+                    modelId: options.model.id,
+                  })),
             ),
             (account) => account.id,
           )
@@ -5006,6 +5015,17 @@ async function executeWithFallback(
       const fallback = await tryFallbackAccounts()
       if (fallback) return fallback
     }
+    if (primaryUsage?.blocked && !advice) {
+      // An overage denial or a local floor is not proof for a paid send.
+      // The paid walk still requires a fresh general-exhaustion poll per key.
+      const paid = await tryPaidFallbackAccounts()
+      if (paid.response) return paid.response
+      if (paid.recoveredMain)
+        return sendAnthropicRequest({
+          ...options,
+          oauthAccountId: STICKY_ROUTING_MAIN_ACCOUNT_ID,
+        })
+    }
     if (snapshot.mode === 'claustrum')
       return createNativeVaultNoRouteResponse({
         snapshot: await vaultRefusalSnapshot(),
@@ -5033,6 +5053,7 @@ async function executeWithFallback(
         .filter((account) => account.quota)
         .map((account) => account.id),
       storage,
+      routingMode: primaryUsage?.blocked ? routingMode : undefined,
       sessionId: options.streamOptions?.sessionId,
       modelId: options.model.id,
       providerLimitNames: Array.from(
@@ -5141,6 +5162,7 @@ async function executeWithFallback(
             oauthAccountId: STICKY_ROUTING_MAIN_ACCOUNT_ID,
           })
         if (
+          !replacement?.ok &&
           !paid.opened &&
           triedBeforeWalk.size &&
           (!fallbackFirst || paid.modelScopeExhausted)

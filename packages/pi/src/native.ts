@@ -3,12 +3,13 @@ import { resolve } from 'node:path'
 import {
   type AccountStorage,
   acquireNativeAccountRuntime,
+  backgroundExtraUsageBlocked,
   type ClaudeGateway,
   ConfirmedRefusals,
   confirmedRefusalLogin,
   createNativeUsagePublisher,
   decidePiStateLayout,
-  extraUsagePollHasRoom,
+  extraUsagePollShowsRoom,
   foregroundExtraUsage,
   formatNativeValidationBackoffMessage,
   getAccountStatePath,
@@ -84,7 +85,12 @@ export type PiNativeAttempt = (
       accountIdentity: string
       receipt: NativeCustodyReceipt
     }
-) & { extraUsage?: StickyQuotaBlocker; extraUsageEnabled?: boolean }
+) & {
+  extraUsage?: StickyQuotaBlocker
+  extraUsageEnabled?: boolean
+  extraUsageQuota?: OAuthQuotaSnapshot
+  background?: boolean
+}
 
 export function piAttemptAccessToken(attempt: PiNativeAttempt): string {
   return attempt.source === 'vault'
@@ -121,7 +127,7 @@ function foregroundQuota(
       undefined,
       confirmedReasons,
     ) ?? stickyQuotaBlockerInForce({ quota, modelId })
-  const overage = included && confirmed?.extraUsageBlocker(login, quota)
+  const overage = confirmed?.extraUsageBlocker(login)
   const extra =
     included &&
     foregroundExtraUsage({
@@ -139,7 +145,7 @@ function foregroundQuota(
     included,
     extra,
     blocked:
-      !!overage || (!!included && extraUsagePollHasRoom(quota) && !extra),
+      !!overage || (!!included && extraUsagePollShowsRoom(quota) && !extra),
   }
 }
 
@@ -150,6 +156,7 @@ function requestPolicy(
   confirmedRefusals?: ConfirmedRefusals,
   heldChoice?: RoutingChoice,
   foreground = false,
+  background = false,
 ) {
   return (
     account: NativeAccountSnapshot['accounts'][number],
@@ -160,6 +167,17 @@ function requestPolicy(
     if (account.source === 'local' && current.mode !== 'local')
       return { status: 'blocked', reason: 'local-mode-unavailable' }
     if (heldChoice && !routingChoiceMatches(heldChoice, account))
+      return { status: 'blocked', reason: 'quota-ineligible' }
+    if (
+      background &&
+      backgroundExtraUsageBlocked({
+        quota: account.quota,
+        storage: current.policyStorage,
+        modelId,
+        login: confirmedRefusalLogin(account),
+        confirmed: confirmedRefusals,
+      })
+    )
       return { status: 'blocked', reason: 'quota-ineligible' }
     const usage = foreground
       ? foregroundQuota(
@@ -552,7 +570,7 @@ export class PiNativeRuntime {
     routeId: string,
     signal?: AbortSignal,
     modelId?: string,
-    intent: 'serve' | 'foreground' | 'cachekeep' = 'serve',
+    intent: 'serve' | 'foreground' | 'cachekeep' | 'background' = 'serve',
     routingChoice?: RoutingChoice,
     resumeRoutingHold = false,
   ): Promise<PiNativeAttempt> {
@@ -577,6 +595,7 @@ export class PiNativeRuntime {
       this.confirmedRefusals,
       heldChoice,
       intent === 'foreground',
+      background || intent === 'background',
     )
     const extraUsageMetadata = (
       row: NativeAccountSnapshot['accounts'][number],
@@ -585,6 +604,7 @@ export class PiNativeRuntime {
       intent === 'foreground' && getUseExtraUsage(view.policyStorage)
         ? {
             extraUsageEnabled: true,
+            extraUsageQuota: row.quota,
             extraUsage: this.foregroundQuota(row, view, modelId, routingChoice)
               ?.extra,
           }
@@ -648,6 +668,7 @@ export class PiNativeRuntime {
         accountIdentity: receipt.assertedAccountIdentity,
         receipt,
         ...extraUsageMetadata(admitted, current),
+        ...((background || intent === 'background') && { background: true }),
       }
     }
     const admission = await runtime.authorizeLocal(routeId, { signal, policy })
@@ -674,6 +695,7 @@ export class PiNativeRuntime {
       accountIdentity: admission.binding.identity,
       admission,
       ...extraUsageMetadata(account, snapshot),
+      ...((background || intent === 'background') && { background: true }),
     }
   }
 
@@ -696,8 +718,17 @@ export class PiNativeRuntime {
       routingChoice,
       this.confirmedRefusals,
       heldChoice,
-      !!served.extraUsage,
+      !!served.extraUsageEnabled,
+      served.background,
     )
+    // Rotation changes the token, not the quota evidence for the login.
+    const extraUsageMetadata = served.extraUsageEnabled
+      ? {
+          extraUsage: served.extraUsage,
+          extraUsageEnabled: true,
+          extraUsageQuota: served.extraUsageQuota,
+        }
+      : {}
     if (served.source === 'vault') {
       const current = await runtime.read()
       const account = current.accounts.find(
@@ -748,6 +779,8 @@ export class PiNativeRuntime {
         source: 'vault',
         accountIdentity: decision.receipt.assertedAccountIdentity,
         receipt: decision.receipt,
+        ...extraUsageMetadata,
+        ...(served.background && { background: true }),
       }
     }
     const admission = await runtime.authorizeLocal(routeId, {
@@ -767,6 +800,8 @@ export class PiNativeRuntime {
       source: 'local',
       accountIdentity: served.accountIdentity,
       admission,
+      ...extraUsageMetadata,
+      ...(served.background && { background: true }),
     }
   }
 
@@ -825,6 +860,7 @@ export class PiNativeRuntime {
           login,
           model,
           headers,
+          quota: attempt.extraUsageQuota,
           attemptedOverage: attempt.extraUsage,
         })
     }

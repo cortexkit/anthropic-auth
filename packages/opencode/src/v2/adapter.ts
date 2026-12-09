@@ -281,6 +281,8 @@ export interface NativeAnthropicAttemptData<P> {
 type HookSignal = { readonly signal?: AbortSignal }
 
 export interface NativeAnthropicSendScope extends RequestScope, HookSignal {
+  /** The synthetic lane start is identified by its internal request header. */
+  readonly laneStart?: boolean
   /**
    * The installer's id for the logical request: its first send and the host's
    * retries of it share one id.
@@ -1921,6 +1923,9 @@ export function createNativeAnthropicAdapter<Q, P>(
       wait(async () =>
         source.admitRequest?.({
           ...contextOf(attempt, data, signal),
+          ...(correlation[LANE_START_REQUEST_HEADER] === '1' && {
+            laneStart: true,
+          }),
           modelID: remapModelId(
             isRecord(finalPayload) && typeof finalPayload.model === 'string'
               ? finalPayload.model

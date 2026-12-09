@@ -133,7 +133,24 @@ test('only an included limit and a known unspent poll can grant foreground overa
   ).toBeUndefined()
 })
 
-test('a 429 records the refusal’s own reset until that reset or a newer poll with room', () => {
+test('a stale budget cannot authorize extra usage even when included headers are fresh', () => {
+  const staleAt = now + 5 * 60_000
+  const mixed: OAuthQuotaSnapshot = {
+    ...quota,
+    five_hour: { ...window(80), checkedAt: staleAt },
+    fieldSources: { five_hour: 'headers' },
+  }
+  expect(
+    foregroundExtraUsage({
+      quota: mixed,
+      storage,
+      accountId: 'main',
+      now: staleAt,
+    }),
+  ).toBeUndefined()
+})
+
+test('an overage denial lasts until the included reset in the 429 despite a newer budget poll', () => {
   const ledger = new ConfirmedRefusals()
   const responseReset = now + 120_000
   const headers = new Headers({
@@ -145,46 +162,66 @@ test('a 429 records the refusal’s own reset until that reset or a newer poll w
     login: 'login',
     model: modelId,
     headers,
+    quota,
     now: now + 1,
   })
-  expect(ledger.extraUsageBlocker('login', quota, now + 2)?.resetAt).toBe(
+  expect(ledger.extraUsageBlocker('login', now + 2)?.resetAt).toBe(
     responseReset,
   )
-  expect(
-    ledger.extraUsageBlocker('replacement', quota, now + 2),
-  ).toBeUndefined()
-  const headersOnly = {
-    ...quota,
-    checkedAt: now + 2,
-    seven_day: { ...window(0), checkedAt: now + 2 },
-    fieldSources: { seven_day: 'headers' as const },
+  expect(ledger.extraUsageBlocker('replacement', now + 2)).toBeUndefined()
+  const newer = { ...quota, checkedAt: now + 2 }
+  const input = {
+    quota: newer,
+    storage,
+    accountId: 'main',
+    modelId,
+    now: now + 2,
   }
-  expect(ledger.extraUsageBlocker('login', headersOnly, now + 2)).toBeDefined()
+  expect(foregroundExtraUsage(input)).toBeDefined()
   expect(
-    ledger.extraUsageBlocker(
-      'login',
-      {
-        ...quota,
-        checkedAt: now + 2,
-        extraUsage: { ...budget, exhausted: true },
-      },
-      now + 2,
-    ),
-  ).toBeDefined()
-  expect(
-    ledger.extraUsageBlocker(
-      'login',
-      { ...quota, checkedAt: now + 2 },
-      now + 2,
-    ),
+    foregroundExtraUsage({
+      ...input,
+      overageRefused: !!ledger.extraUsageBlocker('login', now + 2),
+    }),
   ).toBeUndefined()
+  expect(ledger.extraUsageBlocker('login', responseReset)).toBeUndefined()
+})
+
+test('an overage-only 429 without an included reset blocks the login for one hour', () => {
+  const ledger = new ConfirmedRefusals()
+  const headers = new Headers({
+    'anthropic-ratelimit-unified-overage-status': 'rejected',
+    'anthropic-ratelimit-unified-overage-reset': String(
+      (now + 86_400_000) / 1000,
+    ),
+  })
   ledger.observeExtraUsageRefusal({
     login: 'login',
     model: modelId,
     headers,
-    now: now + 1,
+    now,
   })
-  expect(
-    ledger.extraUsageBlocker('login', quota, responseReset),
-  ).toBeUndefined()
+  expect(ledger.extraUsageBlocker('login', reset - 1)?.resetAt).toBe(reset)
+  expect(ledger.extraUsageBlocker('login', reset)).toBeUndefined()
+})
+
+test('an overage-only 429 uses the included reset from the poll when known', () => {
+  const ledger = new ConfirmedRefusals()
+  const weeklyReset = now + 2 * 3_600_000
+  ledger.observeExtraUsageRefusal({
+    login: 'login',
+    headers: new Headers({
+      'anthropic-ratelimit-unified-overage-status': 'rejected',
+    }),
+    quota: {
+      ...quota,
+      seven_day: {
+        ...window(0),
+        resetsAt: new Date(weeklyReset).toISOString(),
+      },
+    },
+    now,
+  })
+  expect(ledger.extraUsageBlocker('login', reset)?.resetAt).toBe(weeklyReset)
+  expect(ledger.extraUsageBlocker('login', weeklyReset)).toBeUndefined()
 })

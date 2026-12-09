@@ -1,5 +1,6 @@
 import {
   type AnthropicBillingWarming,
+  backgroundExtraUsageBlocked,
   type ClaudeGateway,
   ConfirmedRefusals,
   chooseExhaustedWindow,
@@ -152,7 +153,7 @@ const servingLogin = (provenance: NativeSourceProvenance) =>
 
 type OnAccountRefusal = (reason: NativeAccountRefusalReason) => void
 type State = {
-  readonly scope: RequestScope & RequestChain
+  readonly scope: NativeAnthropicSendScope & RequestChain
   /**
    * The model the send was authorized for, resolved as the account chooser
    * resolves it. Body rewriting can later name another serving model, but a
@@ -997,6 +998,7 @@ export function createNativeAnthropicSource(
       !isRemoved(chain, account) &&
       (extraSend
         ? account.type === 'oauth' &&
+          !backgroundBlocked(chain, account, snapshot, modelID) &&
           extraSendPolicy(account, snapshot, modelID, sessionID, extraSend.kind)
             .status === 'allowed'
         : account.type === 'api' ||
@@ -1351,11 +1353,24 @@ export function createNativeAnthropicSource(
     snapshot: NativeAccountSnapshot,
   ) =>
     getUseExtraUsage(snapshot.policyStorage)
-      ? confirmedRefusals.extraUsageBlocker(
-          confirmedRefusalLogin(account),
-          account.quota,
-        )
+      ? confirmedRefusals.extraUsageBlocker(confirmedRefusalLogin(account))
       : undefined
+  const isBackground = (scope: NativeAnthropicSendScope) =>
+    scope.agent === 'cachekeep' || scope.agent === 'prime' || scope.laneStart
+  const backgroundBlocked = (
+    scope: NativeAnthropicSendScope,
+    account: NativeAccountView,
+    snapshot: NativeAccountSnapshot,
+    modelID: string,
+  ) =>
+    isBackground(scope) &&
+    backgroundExtraUsageBlocked({
+      quota: account.quota,
+      storage: snapshot.policyStorage,
+      modelId: modelID,
+      login: confirmedRefusalLogin(account),
+      confirmed: confirmedRefusals,
+    })
   const includedForExtraUsage = (
     scope: RequestScope,
     account: NativeAccountView,
@@ -1380,6 +1395,7 @@ export function createNativeAnthropicSource(
   ) => {
     if (
       !getUseExtraUsage(snapshot.policyStorage) ||
+      isBackground(scope) ||
       !nativeAccountCanServe(account) ||
       account.type !== 'oauth'
     )
@@ -1408,6 +1424,8 @@ export function createNativeAnthropicSource(
     snapshot: NativeAccountSnapshot,
     modelID: string,
   ): NativeAccountPolicy => {
+    if (backgroundBlocked(scope, account, snapshot, modelID))
+      return { status: 'blocked', reason: 'quota-ineligible' }
     const policy = routingRelay.policy(
       scope.sessionID,
       account,
@@ -1853,9 +1871,7 @@ export function createNativeAnthropicSource(
       account.type !== route ||
       !eligible(account, current, modelID, scope, extraRules) ||
       (send && isRemoved(scope, send.routingLogin)) ||
-      (!scope.extraSend &&
-        overageBlocker(account, current) &&
-        includedForExtraUsage(scope, account, current, modelID)) ||
+      overageBlocker(account, current) ||
       (!usesExtra &&
         !underHold &&
         confirmedBlocker(
@@ -2480,11 +2496,12 @@ export function createNativeAnthropicSource(
               snapshot,
               modelID,
               input.phase === 'retry',
-            ) ??
-            (overageBlocker(account, snapshot) &&
-              includedForExtraUsage(input, account, snapshot, modelID))
+            ) ?? overageBlocker(account, snapshot)
           if (input.phase === 'retry')
-            checkedHostBlockers.set(account.id, blocker?.reason ?? null)
+            checkedHostBlockers.set(
+              account.id,
+              blocker && 'reason' in blocker ? blocker.reason : null,
+            )
           return extraUsageFor(input, account, snapshot, modelID)
             ? undefined
             : blocker
@@ -2547,12 +2564,12 @@ export function createNativeAnthropicSource(
               : undefined
           const retainMs =
             account && isLastRefuser(account) ? retainDelay(account) : undefined
+          const overageDenied = account && overageBlocker(account, snapshot)
+          if (overageDenied) refusedRoutingPick = true
           const acceptsRoutingPick = (pick: NativeAccountView) => {
             if (
-              (overageBlocker(pick, snapshot) &&
-                includedForExtraUsage(input, pick, snapshot, modelID)) ||
-              (confirmedBlocker(input, pick, modelID, true) &&
-                !extraUsageFor(input, pick, snapshot, modelID))
+              confirmedBlocker(input, pick, modelID, true) &&
+              !extraUsageFor(input, pick, snapshot, modelID)
             ) {
               refusedRoutingPick = true
               return false
@@ -2566,11 +2583,7 @@ export function createNativeAnthropicSource(
               routingChoiceMatches(advice, candidate),
             ) &&
             supportedHold &&
-            !(
-              overageBlocker(account, snapshot) &&
-              includedForExtraUsage(input, account, snapshot, modelID) &&
-              !isLastRefuser(account)
-            ) &&
+            !overageDenied &&
             (advice.hold ||
               implicitHoldUntil !== undefined ||
               acceptsRoutingPick(account))
@@ -2752,7 +2765,8 @@ export function createNativeAnthropicSource(
         // After considering holds, leave out the last refuser and any account
         // with confirmed exhaustion. Retry on an untried account first; only
         // revisit an earlier refuser if no untried account can serve.
-        const exhausted: StickyQuotaBlocker[] = []
+        const exhausted: Pick<StickyQuotaBlocker, 'resetAt' | 'limitName'>[] =
+          []
         const usable = oauth.filter((account) => {
           if (isLastRefuser(account)) return false
           const blocked = blockerFor(account)
@@ -3308,9 +3322,7 @@ export function createNativeAnthropicSource(
       if (
         !account ||
         !eligible(account, snapshot, modelID, scope, extraRules) ||
-        (!extraSend &&
-          overageBlocker(account, snapshot) &&
-          includedForExtraUsage(scope, account, snapshot, modelID)) ||
+        overageBlocker(account, snapshot) ||
         (!usesExtra &&
           !underHold &&
           confirmedBlocker(
@@ -3423,7 +3435,9 @@ export function createNativeAnthropicSource(
         quota: account.quota,
         ...(usesExtra && { extraUsage: usesExtra }),
         extraUsageEnabled:
-          !extraSend && getUseExtraUsage(snapshot.policyStorage),
+          !extraSend &&
+          !isBackground(scope) &&
+          getUseExtraUsage(snapshot.policyStorage),
         ...(heldClaim !== undefined && { heldFrom: heldClaim }),
       }
       if (account.type === 'api') {
@@ -3646,7 +3660,15 @@ export function createNativeAnthropicSource(
         ...state,
         snapshot: admission.snapshot,
         account: admission.account,
-        scope: { ...state.scope, modelID: input.modelID },
+        scope: {
+          ...state.scope,
+          modelID: input.modelID,
+          laneStart: input.laneStart ?? state.scope.laneStart,
+        },
+        ...(input.laneStart && {
+          extraUsage: undefined,
+          extraUsageEnabled: false,
+        }),
       })
     },
     commitRequest(input) {
@@ -3959,12 +3981,13 @@ export function createNativeAnthropicSource(
               login,
               model: state.scope.modelID,
               headers,
+              quota: state.account.quota,
               attemptedOverage: state.extraUsage,
               now: receivedAt,
             })
           if (input.status === 429 && state.extraUsage) {
-            // A second poll can reopen this login for the next turn, not for
-            // a retry of the request it just refused.
+            // Do not reconsider the login inside this request even if the
+            // included window resets while the host is retrying.
             removeLogin(
               state.scope,
               servingRoutingLogin(state, input.provenance),
