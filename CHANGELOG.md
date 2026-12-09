@@ -2,7 +2,7 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
-## Unreleased
+## 2.19.0
 
 - Pi: when a tool fails with an image in its result, Pi leaves out the image so the conversation can continue instead of failing with an HTTP 400 (#1013).
 - Pi: before using a paid API key in sticky-balanced mode, Pi can switch to a backup subscription whose latest usage check shows room, or try a new sign-in on the same account.
