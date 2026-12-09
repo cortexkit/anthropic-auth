@@ -12318,11 +12318,8 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
         })
         expect(authorize).not.toHaveBeenCalled()
         expect(handoff).not.toHaveBeenCalled()
-        expect(begin).toHaveBeenCalledWith(
-          expect.objectContaining({ sessionID: scope.sessionID }),
-          true,
-        )
-        expect(pause).toHaveBeenCalledTimes(1)
+        expect(begin).not.toHaveBeenCalled()
+        expect(pause).not.toHaveBeenCalled()
         expect(finish).not.toHaveBeenCalled()
         expect(confirmPersistence).not.toHaveBeenCalled()
         expect(
@@ -12401,6 +12398,24 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     })
   })
 
+  test('OC2 vetoes the local 429 countdown when waiting is turned off', async () => {
+    const { fixture, host } = await localSticky()
+    const now = wholeSecond()
+    await atTime(now, async () => {
+      await publishQuota(fixture.runtime, 0, now + hour)
+      expect((await host.exchange(true)).reply?.status).toBe(429)
+      await fixture.runtime.updateSettings((settings) => {
+        settings.routing = {
+          mode: 'sticky-balanced',
+          maxSameAccountWait: '0',
+        }
+      })
+      expect((await host.retry(true, scope, undefined, 900_000, 2)).retry).toBe(
+        false,
+      )
+    })
+  })
+
   test('OC2 does not open a newly available paid key from the local 429 retry hook', async () => {
     const fixture = await local()
     const quotaPoll = mock(() => ({
@@ -12467,6 +12482,53 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
       'retry',
       'request',
     ])
+  })
+
+  test('OC2 uses the header-confirmed reset for the local reply and full wait after a failed quota refresh', async () => {
+    const { fixture, host } = await localSticky(true)
+    const resetAt = wholeSecond()
+    const now = resetAt - 3 * hour
+    await fixture.runtime.updateSettings((settings) => {
+      settings.quota = { enabled: true }
+    })
+    await atTime(now - hour, async () => {
+      await publishQuota(fixture.runtime, 100)
+      const request = await host.send()
+      await host.response(request, 429, scope, weeklyRejected(resetAt))
+    })
+    const refresh = spyOn(fixture.runtime, 'fetchQuota').mockRejectedValue(
+      new Error('quota refresh unavailable'),
+    )
+    await atTime(now, async () => {
+      const { reply } = await host.exchange(true)
+      expect(refresh).toHaveBeenCalled()
+      expect(reply?.status).toBe(429)
+      expect(reply?.headers.get('retry-after-ms')).toBe('900000')
+      expect(await host.retry(true, scope, undefined, 900_000, 2)).toEqual({
+        retry: true,
+        delay:
+          stickyRetryAfterWithJitter(scope.sessionID, (resetAt - now) / 1000) *
+          1000,
+      })
+    })
+  })
+
+  test('OC2 uses the reset at exact equality with the sticky placement floor', async () => {
+    const { fixture, host } = await localSticky(true)
+    await fixture.runtime.updateSettings((settings) => {
+      settings.quota = { enabled: true, minimumRemaining: { seven_day: 30 } }
+    })
+    const now = wholeSecond()
+    await atTime(now, async () => {
+      await publishQuota(fixture.runtime, 30, now + hour)
+      const { reply } = await host.exchange(true)
+      expect(reply?.status).toBe(429)
+      expect(reply?.headers.get('retry-after-ms')).toBe('900000')
+      expect(await host.retry(true, scope, undefined, 900_000, 2)).toEqual({
+        retry: true,
+        delay: stickyRetryAfterWithJitter(scope.sessionID, hour / 1000) * 1000,
+      })
+    })
   })
 
   test.each(['reset', 'success'] as const)(

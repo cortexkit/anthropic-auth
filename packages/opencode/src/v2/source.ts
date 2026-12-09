@@ -58,6 +58,7 @@ import {
   provedLimitWindows,
   quotaPollProvesGeneralExhaustion,
   quotaRefusalDetails,
+  quotaRefusalRetryAfterSeconds,
   quotaRefusalTiming,
   quotaSnapshotCheckedAt,
   quotaSnapshotHasStandardWindows,
@@ -1572,8 +1573,10 @@ export function createNativeAnthropicSource(
     snapshot: NativeAccountSnapshot,
     modelID: string,
     pool: readonly NativeAccountView[],
-    waitForReset: boolean,
-    now = Date.now(),
+    options: Pick<
+      Parameters<typeof quotaRefusalTiming>[0],
+      'waitForReset' | 'now' | 'includePlacementFloorEquality'
+    >,
   ) =>
     quotaRefusalTiming({
       readings: pool.map(({ quota, accountIdentity, id }) => ({
@@ -1585,14 +1588,14 @@ export function createNativeAnthropicSource(
       modelId: modelID,
       sessionId: input.sessionID,
       sessionTtlMs: sessionCacheActivity.ttlMs(input.sessionID),
-      waitForReset,
-      now,
+      ...options,
     })
   const terminalPoolDecision = (
     input: ChooseAccountInput,
     snapshot: NativeAccountSnapshot,
     modelID: string,
     advice: unknown,
+    localTiming?: (now: number) => ReturnType<typeof quotaRefusalTiming>,
   ) => {
     if (
       advice ||
@@ -1614,14 +1617,12 @@ export function createNativeAnthropicSource(
     )
       return undefined
     const now = Date.now()
-    const timing = poolRefusalTiming(
-      input,
-      snapshot,
-      modelID,
-      eligible,
-      true,
-      now,
-    )
+    const timing =
+      localTiming?.(now) ??
+      poolRefusalTiming(input, snapshot, modelID, eligible, {
+        waitForReset: true,
+        now,
+      })
     if (
       (input.localLimit && timing.retryAfterSeconds === undefined) ||
       timing.resetWaitMs === undefined ||
@@ -2566,13 +2567,16 @@ export function createNativeAnthropicSource(
             retainMs,
             stickyQuotaRetries,
           )
-        const holdForTerminalPool = () => {
+        const holdForTerminalPool = (
+          localTiming?: (now: number) => ReturnType<typeof quotaRefusalTiming>,
+        ) => {
           if (input.localLimit && !localRetry) return undefined
           const terminal = terminalPoolDecision(
             input,
             snapshot,
             modelID,
             advice,
+            localTiming,
           )
           if (!terminal) return undefined
           const delayMs = terminal.timing.resetWaitMs
@@ -2683,30 +2687,6 @@ export function createNativeAnthropicSource(
             NativeVaultQuotaPolicyError.fromResponse(response),
           )
         }
-        const quotaReply = (reason: string): ChooseAccountResult => {
-          if (
-            input.phase !== 'request' ||
-            !canAnswerLocalLimit ||
-            sharedRouting
-          )
-            return undefined
-          const { retryAfterSeconds, resetAt } = poolRefusalTiming(
-            input,
-            snapshot,
-            modelID,
-            quotaPool(input, snapshot),
-            false,
-          )
-          return retryAfterSeconds === undefined
-            ? undefined
-            : {
-                rateLimited: {
-                  reason,
-                  retryAfterMs: retryAfterSeconds * 1000,
-                  ...(resetAt === undefined ? {} : { resetAt }),
-                },
-              }
-        }
         // The sticky deadline decides when to move, not when to stop a turn
         // whose entire eligible pool is exhausted. With no alternate route,
         // let the host recheck the refused account in bounded gaps.
@@ -2807,9 +2787,101 @@ export function createNativeAnthropicSource(
             return selected.id
           }
         }
+        const policyBlockedFor = (
+          account: NativeAccountView,
+          order: number,
+        ) => {
+          if (policies.get(account.id)?.quotaPolicyLimits?.length) return true
+          if (!sticky || !routes.includes(account)) return false
+          let blocked = false
+          stickyRouteCandidateWeight({
+            candidate: {
+              accountId: account.id,
+              order,
+              quota: account.quota ?? { kind: 'unknown' },
+            },
+            family: stickyRouteFamilyForModel(modelID),
+            modelId: modelID,
+            storage: snapshot.policyStorage,
+            onPolicyBlock: () => {
+              blocked = true
+            },
+          })
+          return blocked
+        }
+        const localTiming = (
+          now: number,
+        ): ReturnType<typeof quotaRefusalTiming> => {
+          let resetAt: number | undefined
+          let complete = true
+          for (const [order, account] of quotaPool(input, snapshot).entries()) {
+            // Header-confirmed exhaustion can outlive a snapshot and still
+            // block this login even if its quota refresh failed.
+            const blocker = blockerFor(account)
+            const policyBlocked = policyBlockedFor(account, order)
+            const policyReset = policyBlocked
+              ? poolRefusalTiming(input, snapshot, modelID, [account], {
+                  includePlacementFloorEquality:
+                    sticky && routes.includes(account),
+                  now,
+                }).resetAt
+              : undefined
+            const accountReset = Math.max(
+              blocker?.resetAt ?? -Infinity,
+              policyReset ?? -Infinity,
+            )
+            if (Number.isFinite(accountReset))
+              resetAt = Math.min(resetAt ?? Infinity, accountReset)
+            // Only a reset for every effective blocker can justify a long wait.
+            if (
+              !Number.isFinite(accountReset) ||
+              (blocker && blocker.resetAt === undefined) ||
+              (policyBlocked && policyReset === undefined)
+            )
+              complete = false
+          }
+          return {
+            resetAt,
+            retryAfterSeconds: quotaRefusalRetryAfterSeconds({
+              resetAt,
+              storage: snapshot.policyStorage,
+              sessionTtlMs: sessionCacheActivity.ttlMs(input.sessionID),
+              now,
+            }),
+            resetWaitMs:
+              complete && resetAt !== undefined
+                ? stickyRetryAfterWithJitter(
+                    input.sessionID,
+                    (resetAt - now) / 1000,
+                  ) * 1000
+                : undefined,
+          }
+        }
+        const quotaReply = (reason: string): ChooseAccountResult => {
+          if (
+            input.phase !== 'request' ||
+            !canAnswerLocalLimit ||
+            sharedRouting
+          )
+            return undefined
+          const { retryAfterSeconds, resetAt } = localTiming(Date.now())
+          return retryAfterSeconds === undefined
+            ? undefined
+            : {
+                rateLimited: {
+                  reason,
+                  retryAfterMs: retryAfterSeconds * 1000,
+                  ...(resetAt === undefined ? {} : { resetAt }),
+                },
+              }
+        }
         // A synthetic reply has no refused account. Only subscriptions can
         // serve this retry; a paid key still needs ordinary request selection.
-        if (localRetry) return holdForTerminalPool()
+        if (localRetry) {
+          if (getMaxSameAccountWait(snapshot.policyStorage) === '0')
+            return { hostRetry: 'veto' }
+          return holdForTerminalPool(localTiming)
+        }
         if (snapshot.mode === 'claustrum') {
           const holdForPool = poolHold()
           if (holdForPool) return holdForPool
@@ -2939,29 +3011,10 @@ export function createNativeAnthropicSource(
           const pool = quotaPool(input, snapshot)
           if (
             pool.length &&
-            pool.every((account, order) => {
-              if (
-                policies.get(account.id)?.quotaPolicyLimits?.length ||
-                blockerFor(account)
-              )
-                return true
-              if (!sticky || !routes.includes(account)) return false
-              let policyBlocked = false
-              stickyRouteCandidateWeight({
-                candidate: {
-                  accountId: account.id,
-                  order,
-                  quota: account.quota ?? { kind: 'unknown' },
-                },
-                family: stickyRouteFamilyForModel(modelID),
-                modelId: modelID,
-                storage: snapshot.policyStorage,
-                onPolicyBlock: () => {
-                  policyBlocked = true
-                },
-              })
-              return policyBlocked
-            })
+            pool.every(
+              (account, order) =>
+                policyBlockedFor(account, order) || blockerFor(account),
+            )
           ) {
             const reply = quotaReply(
               pool.length === exhausted.length

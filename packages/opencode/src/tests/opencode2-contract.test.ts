@@ -525,6 +525,77 @@ describe('OpenCode 2 published installation contract', () => {
     }
   })
 
+  test('OC2 local 429 does not supersede a primary send awaiting acceptance', async () => {
+    const hooks = new Hooks()
+    const storage = {
+      ...createEmptyStorage(),
+      cacheKeep: { enabled: true, always: true },
+    }
+    const manager = new CacheKeepManager({ loadStorage: async () => storage })
+    let quotaBlocked = false
+    let trackAccepted: (() => { tracked: boolean }) | undefined
+    let accepted: { tracked: boolean } | undefined
+    const native = await installNativeAnthropic(
+      { session: hooks },
+      {
+        source: source({
+          beginRealTurn: () => manager.beginRealTurn(sessionID),
+          chooseAccount: () =>
+            quotaBlocked
+              ? {
+                  rateLimited: {
+                    reason: 'quota-exhausted',
+                    retryAfterMs: 90000,
+                  },
+                }
+              : 'main',
+          onRequestPrepared: (input) => {
+            const turn = currentCacheKeepRealTurn()
+            if (!turn)
+              throw new Error('Primary send is missing its cache lease')
+            trackAccepted = () =>
+              turn.track({
+                sessionId: sessionID,
+                url: input.url,
+                bodyText: input.bodyText,
+                storage,
+                cacheMode: 'hybrid',
+                headers: new Headers(),
+              })
+          },
+          onResponseHandedToHost: (_request, acceptance) => {
+            if (acceptance) accepted = trackAccepted?.()
+          },
+        }),
+      },
+      { credential: preparedAnthropicCredential },
+    )
+    try {
+      const primary = { ...scope, request: request(), response: undefined }
+      await hooks.run('http.request', primary)
+      expect(primary.request.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-synthetic',
+      )
+      const local: SessionHooks['http.request'] & { response?: Response } = {
+        ...scope,
+        agent: 'plan' as typeof scope.agent,
+        request: request(),
+        response: undefined,
+      }
+      quotaBlocked = true
+      await hooks.run('http.request', local)
+      expect(local.response?.status).toBe(429)
+      await hooks.run('http.response', {
+        ...primary,
+        response: new Response(null, { status: 200 }),
+      })
+      expect(accepted).toMatchObject({ tracked: true })
+    } finally {
+      await native.dispose()
+      await manager.dispose()
+    }
+  })
+
   test('OC2 abort ends a stalled quota preflight without sending a model request', async () => {
     const hooks = new Hooks()
     let entered!: () => void
