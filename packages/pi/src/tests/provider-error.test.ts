@@ -7,6 +7,7 @@ import { basename, join } from 'node:path'
 import type {
   AccountStorage,
   NativeCustodyClient,
+  OAuthQuotaSnapshot,
 } from '@cortexkit/anthropic-auth-core'
 import {
   __setLogTestSink,
@@ -25,6 +26,7 @@ import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.t
 import { forgetPiLaneStarts, queuePiLaneStart } from '../lane-start.ts'
 import { closePiNativeRuntime, getPiNativeRuntime } from '../native.ts'
 import {
+  __executePiWithFallbackForTest,
   __setPiQuotaCallPauseForTest,
   streamCortexKitAnthropic,
 } from '../stream.ts'
@@ -614,6 +616,349 @@ test('Pi fallback-first tries a newly eligible subscription before polling for t
   expect(result.content).toEqual([{ type: 'text', text: 'backup reply' }])
   expect(requests).toEqual([`Bearer ${MAIN_ACCESS}`, `Bearer ${BACKUP_ACCESS}`])
   expect(refresh.mock.calls.filter((args) => args[5])).toHaveLength(0)
+})
+
+for (const secondExhausted of [true, false]) {
+  test(`Pi polls main again after the first paid key refuses (still exhausted: ${secondExhausted})`, async () => {
+    const { storagePath } = await paidFixture()
+    const runtime = await getPiNativeRuntime(storagePath).service()
+    const secondKey = 'synthetic-second-paid-key'
+    await runtime.addApi({
+      routeId: 'second-paid',
+      apiKey: secondKey,
+      baseURL: 'https://second-paid.invalid',
+    })
+    const trace: string[] = []
+    let firstRefused = false
+    useFetch(async (url, init) => {
+      if (url.includes('/api/oauth/usage')) {
+        trace.push('poll')
+        return !firstRefused || secondExhausted
+          ? exhaustedPaidQuota()
+          : usageReading(10, 10)
+      }
+      if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+      const bearer = authorizationOf(init)
+      trace.push(bearer)
+      if (bearer === `Bearer ${MAIN_ACCESS}`)
+        return jsonError(429, 'rate_limit_error', MAIN_ACCESS)
+      if (bearer === `Bearer ${PAID_KEY}`) {
+        firstRefused = true
+        return jsonError(429, 'rate_limit_error', PAID_KEY)
+      }
+      return eventStream(healthy('second key answered'))
+    })
+
+    const result = await runModel(model.id, 'pi-paid-second-poll')
+    expect(trace).toEqual([
+      `Bearer ${MAIN_ACCESS}`,
+      'poll',
+      `Bearer ${PAID_KEY}`,
+      'poll',
+      ...(secondExhausted ? [`Bearer ${secondKey}`] : []),
+    ])
+    if (secondExhausted) {
+      expect(result.content).toEqual([
+        { type: 'text', text: 'second key answered' },
+      ])
+    } else {
+      expect(result.errorMessage).toContain('HTTP 429')
+    }
+  })
+}
+
+test('Pi fallback-first tries a re-signed backup on the same account before a paid key', async () => {
+  const { storagePath } = await paidFixture(PAID_KEY, undefined, {
+    mode: 'fallback-first',
+  })
+  await addSubscription(storagePath, 'backup', BACKUP_ACCESS, true)
+  await saveNativePiFixture(
+    { version: 1, fallbackOn: [429, 503], accounts: [] },
+    storagePath,
+    { primary: false },
+  )
+  const replacementAccess = 'sk-ant-oat01-synthetic-pi-replacement-access'
+  const native = getPiNativeRuntime(storagePath)
+  const backup = async () =>
+    (await native.view()).accounts.find(({ id }) => id === 'backup')
+  const before = await backup()
+  const sends: string[] = []
+  useFetch(async (url, init) => {
+    if (url.includes('/api/oauth/usage')) return exhaustedPaidQuota()
+    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+    const bearer = authorizationOf(init)
+    sends.push(bearer)
+    if (bearer === `Bearer ${BACKUP_ACCESS}`)
+      return jsonError(503, 'overloaded_error', BACKUP_ACCESS)
+    if (bearer === `Bearer ${MAIN_ACCESS}`) {
+      await addSubscription(storagePath, 'backup', replacementAccess, true)
+      return jsonError(429, 'rate_limit_error', MAIN_ACCESS)
+    }
+    return eventStream(healthy('replacement answered'))
+  })
+
+  const result = await runModel(model.id, 'pi-re-signed-backup')
+  const after = await backup()
+  expect(before?.accountIdentity).toBe(fixtureAccountIdentity('backup'))
+  expect(after?.accountIdentity).toBe(before?.accountIdentity)
+  expect(after?.binding?.credentialEpoch).not.toBe(
+    before?.binding?.credentialEpoch,
+  )
+  expect(sends).toEqual([
+    `Bearer ${BACKUP_ACCESS}`,
+    `Bearer ${MAIN_ACCESS}`,
+    `Bearer ${replacementAccess}`,
+  ])
+  expect(result.content).toEqual([
+    { type: 'text', text: 'replacement answered' },
+  ])
+})
+
+for (const withKey of [false, true]) {
+  test(`Pi fallback-first revisits a 503 backup on a model-only main limit (key configured: ${withKey})`, async () => {
+    recordQuotaPauses()
+    const { storagePath } = await ownDirectory('pi-model-limit-revisit-')
+    await saveNativePiFixture(
+      {
+        version: 1,
+        routing: { mode: 'fallback-first' },
+        fallbackOn: [429, 503],
+        accounts: withKey
+          ? [
+              {
+                id: 'paid',
+                type: 'api',
+                apiKey: PAID_KEY,
+                baseURL: 'https://paid.invalid',
+              },
+            ]
+          : [],
+      },
+      storagePath,
+      { mainAccess: MAIN_ACCESS },
+    )
+    await addSubscription(storagePath, 'backup', BACKUP_ACCESS, true)
+    const sends: string[] = []
+    let mainRefused = false
+    useFetch(async (url, init) => {
+      if (url.includes('/api/oauth/usage'))
+        return usageReading(
+          10,
+          mainRefused && authorizationOf(init) === `Bearer ${MAIN_ACCESS}`
+            ? 100
+            : 10,
+        )
+      if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+      sends.push(authorizationOf(init))
+      if (authorizationOf(init) === `Bearer ${MAIN_ACCESS}`) {
+        mainRefused = true
+        return jsonError(429, 'rate_limit_error', MAIN_ACCESS)
+      }
+      if (!mainRefused) return jsonError(503, 'overloaded_error', BACKUP_ACCESS)
+      return eventStream(healthy('backup recovered'))
+    })
+
+    const result = await runModel(FABLE, 'pi-model-limit-revisit')
+    expect(sends).toEqual([
+      `Bearer ${BACKUP_ACCESS}`,
+      `Bearer ${MAIN_ACCESS}`,
+      `Bearer ${BACKUP_ACCESS}`,
+    ])
+    expect(result.content).toEqual([{ type: 'text', text: 'backup recovered' }])
+  })
+}
+
+test('Pi fallback-first tries a newly enabled backup on general exhaustion without a paid key', async () => {
+  recordQuotaPauses()
+  const { storagePath } = await ownDirectory('pi-general-limit-revisit-')
+  await saveNativePiFixture(
+    { version: 1, routing: { mode: 'fallback-first' }, accounts: [] },
+    storagePath,
+    { mainAccess: MAIN_ACCESS },
+  )
+  await addSubscription(storagePath, 'backup', BACKUP_ACCESS, true)
+  const runtime = await getPiNativeRuntime(storagePath).service()
+  await runtime.setEnabled('backup', false)
+  const sends: string[] = []
+  useFetch(async (url, init) => {
+    if (url.includes('/api/oauth/usage'))
+      return authorizationOf(init) === `Bearer ${MAIN_ACCESS}`
+        ? exhaustedPaidQuota(undefined, 10)
+        : usageReading(10, 10)
+    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+    const bearer = authorizationOf(init)
+    sends.push(bearer)
+    if (bearer === `Bearer ${MAIN_ACCESS}`) {
+      await runtime.setEnabled('backup', true)
+      return jsonError(429, 'rate_limit_error', MAIN_ACCESS)
+    }
+    return eventStream(healthy('newly enabled backup answered'))
+  })
+
+  const result = await runModel(model.id, 'pi-general-limit-revisit')
+  expect(sends).toEqual([`Bearer ${MAIN_ACCESS}`, `Bearer ${BACKUP_ACCESS}`])
+  expect(result.content).toEqual([
+    { type: 'text', text: 'newly enabled backup answered' },
+  ])
+})
+
+test('Pi main-first refreshes main usage after a headerless 429 without a paid key', async () => {
+  recordQuotaPauses()
+  const { storagePath } = await ownDirectory('pi-main-usage-refresh-')
+  await saveNativePiFixture(
+    { version: 1, routing: { mode: 'main-first' }, accounts: [] },
+    storagePath,
+    { mainAccess: MAIN_ACCESS },
+  )
+  const trace: string[] = []
+  useFetch(async (url) => {
+    if (url.includes('/api/oauth/usage')) {
+      trace.push('poll')
+      return exhaustedPaidQuota()
+    }
+    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+    trace.push('main')
+    return jsonError(429, 'rate_limit_error', MAIN_ACCESS)
+  })
+
+  const result = await runModel(model.id, 'pi-main-usage-refresh')
+  expect(trace).toEqual(['main', 'poll'])
+  expect(result.errorMessage).toContain('HTTP 429')
+})
+
+function roomInFiveHourWindow(
+  remainingPercent: number,
+  checkedAt: number,
+  reset: number,
+): OAuthQuotaSnapshot {
+  return {
+    source: 'poll',
+    checkedAt,
+    five_hour: {
+      checkedAt,
+      remainingPercent,
+      usedPercent: 100 - remainingPercent,
+      resetsAt: new Date(reset).toISOString(),
+    },
+    seven_day: { checkedAt, remainingPercent: 100, usedPercent: 0 },
+  }
+}
+
+test('Pi resumes on the same fallback login after a quota reset without a paid key', async () => {
+  recordQuotaPauses()
+  const { storagePath } = await ownDirectory('pi-ordered-wait-resume-')
+  let now = Date.now()
+  const clock = spyOn(Date, 'now').mockImplementation(() => now)
+  deferCleanup(() => clock.mockRestore())
+  const backupReset = Math.floor(now / 1_000) * 1_000 + 60_000
+  const mainReset = backupReset + 3_600_000
+  await saveNativePiFixture(
+    {
+      version: 1,
+      routing: { mode: 'main-first', waitForReset: true },
+      killswitch: {
+        enabled: true,
+        main: { five_hour: 20 },
+        accounts: { backup: { five_hour: 10 } },
+      },
+      quota: {
+        enabled: true,
+        mainQuota: roomInFiveHourWindow(10, now, mainReset),
+      },
+      accounts: [
+        {
+          id: 'backup',
+          type: 'oauth',
+          access: BACKUP_ACCESS,
+          refresh: 'synthetic-pi-backup-refresh',
+          quota: roomInFiveHourWindow(90, now, backupReset),
+        },
+      ],
+    },
+    storagePath,
+    { mainAccess: MAIN_ACCESS },
+  )
+  const sends: string[] = []
+  useFetch(async (url, init) => {
+    const bearer = authorizationOf(init)
+    if (url.includes('/api/oauth/usage')) {
+      const main = bearer === `Bearer ${MAIN_ACCESS}`
+      return Response.json({
+        five_hour: {
+          utilization: main ? 90 : now >= backupReset ? 10 : 100,
+          resets_at: new Date(
+            main || now >= backupReset ? mainReset : backupReset,
+          ).toISOString(),
+        },
+        seven_day: { utilization: 0 },
+      })
+    }
+    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+    sends.push(bearer)
+    return now >= backupReset
+      ? eventStream(healthy('backup resumed'))
+      : stickyPaidRefusal(backupReset)
+  })
+  let waits = 0
+  const result = await streamCortexKitAnthropic(
+    model,
+    context,
+    { sessionId: 'pi-ordered-wait-resume' },
+    undefined,
+    {
+      setTimeout: ((callback: () => void) => {
+        waits++
+        now = backupReset + 20_000
+        queueMicrotask(callback)
+        return 1
+      }) as unknown as typeof setTimeout,
+      clearTimeout: (() => {}) as unknown as typeof clearTimeout,
+    },
+  ).result()
+  expect(waits).toBe(1)
+  expect(sends).toEqual([`Bearer ${BACKUP_ACCESS}`, `Bearer ${BACKUP_ACCESS}`])
+  expect(result.content).toEqual([{ type: 'text', text: 'backup resumed' }])
+})
+
+test('Pi sticky migration keeps the provider 429 when the no-key usage refresh fails', async () => {
+  recordQuotaPauses()
+  const { storagePath } = await ownDirectory('pi-sticky-no-key-')
+  const now = Date.now()
+  const reset = now + 3_600_000
+  await saveNativePiFixture(
+    {
+      version: 1,
+      routing: { ...stickyBalanced, maxSameAccountWait: '0' },
+      quota: { enabled: true, mainQuota: roomInFiveHourWindow(90, now, reset) },
+      accounts: [],
+    },
+    storagePath,
+    { mainAccess: MAIN_ACCESS },
+  )
+  const trace: string[] = []
+  useFetch(async (url) => {
+    if (url.includes('/api/oauth/usage')) {
+      trace.push('poll')
+      return new Response('usage endpoint refused', { status: 429 })
+    }
+    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+    trace.push('main')
+    const refusal = stickyPaidRefusal(reset)
+    refusal.headers.set('anthropic-ratelimit-unified-5h-utilization', '1')
+    return refusal
+  })
+
+  const response = await __executePiWithFallbackForTest({
+    model,
+    context,
+    storagePath,
+    streamOptions: { sessionId: 'pi-sticky-no-key' },
+  })
+  expect(response.status).toBe(429)
+  expect(await response.json()).toMatchObject({
+    error: { type: 'rate_limit_error' },
+  })
+  expect(trace).toEqual(['main', 'poll'])
 })
 
 for (const customEndpoint of [false, true]) {
