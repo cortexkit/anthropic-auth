@@ -36,19 +36,6 @@ function finiteHeaderNumber(headers: Headers, name: string) {
   return Number.isFinite(parsed) ? parsed : undefined
 }
 
-/** Use raw utilization for proof checks: display rounding can hide a little room. */
-export function quotaHeaderWindowHasRoom(
-  headers: Headers,
-  name: QuotaWindowName,
-): boolean {
-  const suffix = name === 'five_hour' ? '5h' : '7d'
-  const utilization = finiteHeaderNumber(
-    headers,
-    `${PREFIX}${suffix}-utilization`,
-  )
-  return utilization !== undefined && utilization < 1
-}
-
 function headerResetAt(headers: Headers, suffix: string) {
   const seconds = finiteHeaderNumber(headers, `${PREFIX}${suffix}-reset`)
   if (seconds == null) return undefined

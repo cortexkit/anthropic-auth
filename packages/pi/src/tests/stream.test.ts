@@ -543,11 +543,7 @@ function isolatePiCacheKeep(directory: string) {
   }
 }
 
-test.each([
-  'API key',
-  'source authorization failure',
-  'dropped paid proof',
-] as const)(
+test.each(['API key', 'source authorization failure'] as const)(
   'Pi settles a kept target only when the round ends: %s',
   async (scenario) => {
     tempDir = await mkdtemp(join(tmpdir(), 'pi-round-retire-'))
@@ -585,10 +581,8 @@ test.each([
     const sessionId = `pi-round-retire-${scenario}`
     const source = serverFallbackSource
     const target = 'claude-opus-4-8'
-    let physicalSends = 0
     const fetchImpl = Object.assign(
       async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-        physicalSends++
         const text =
           init?.body instanceof Uint8Array
             ? gunzipSync(init.body).toString()
@@ -675,13 +669,7 @@ test.each([
         }).tracked,
       ).toBe(true)
       beginPiPrimaryTurn(storagePath, sessionId)
-      const send = (
-        apiAccount?: core.NativeAccountView,
-        paid?: Pick<
-          Parameters<typeof __sendPiAnthropicRequestForTest>[0],
-          'paidQuotaProof' | 'hasUntriedSubscription'
-        >,
-      ) =>
+      const send = (apiAccount?: core.NativeAccountView) =>
         __sendPiAnthropicRequestForTest(
           {
             model: source,
@@ -690,51 +678,9 @@ test.each([
             requestOrigin: 'agent-loop',
             streamOptions: { sessionId },
             apiAccount,
-            ...paid,
           },
           { native, fetch: fetchImpl },
         )
-      if (scenario === 'dropped paid proof') {
-        const { accounts } = await native.view()
-        const api = accounts.find(({ id }) => id === 'api-route')
-        const main = accounts.find(({ id }) => id === 'main')
-        if (api?.type !== 'api' || !main?.accountIdentity)
-          throw new Error('Missing fixture accounts')
-        const now = Date.now()
-        const paidQuotaProof = {
-          primaryLogin: JSON.stringify([
-            main.accountIdentity,
-            main.source,
-            main.credentialId,
-            main.binding?.storageId,
-            main.binding?.rowId,
-            main.binding?.credentialEpoch,
-          ]),
-          reply: {
-            accountIdentity: main.accountIdentity,
-            source: 'poll' as const,
-            checkedAt: now,
-            five_hour: {
-              checkedAt: now,
-              remainingPercent: 0,
-              usedPercent: 100,
-              resetsAt: new Date(now + 3_600_000).toISOString(),
-            },
-          },
-        }
-        const warm = manager.trackedRequest(sessionId)
-        expect(warm).toBeDefined()
-        const sendsBefore = physicalSends
-        const hasUntriedSubscription = mock(() => true)
-        await expect(
-          send(api, { paidQuotaProof, hasUntriedSubscription }),
-        ).rejects.toBeDefined()
-        expect(hasUntriedSubscription).toHaveBeenCalledTimes(1)
-        expect(physicalSends).toBe(sendsBefore)
-        expect(piRefusalRoundStatus(sessionId)).toContain(target)
-        expect(manager.trackedRequest(sessionId)).toEqual(warm)
-        return
-      }
       if (scenario === 'API key') {
         const apiAccount = (await native.view()).accounts.find(
           (account) => account.id === 'api-route',

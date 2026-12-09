@@ -1,5 +1,4 @@
 import {
-  type AccountQuotaWindow,
   type AnthropicBillingWarming,
   type ClaudeGateway,
   ConfirmedRefusals,
@@ -53,17 +52,14 @@ import {
   type OAuthQuotaSnapshot,
   type PrimeAccountEvidence,
   type ProviderAccountUuid,
-  parseQuotaResetTime,
   peekRoutingAccount,
   primeAccountEvidence,
   provedLimitWindows,
   quotaExhaustionFromHeaders,
   quotaFieldSource,
-  quotaHeaderWindowHasRoom,
   quotaPollProvesGeneralExhaustion,
   quotaRefusalDetails,
   quotaRefusalTiming,
-  quotaResetsMatch,
   quotaSnapshotCheckedAt,
   quotaSnapshotHasStandardWindows,
   quotaWindowHasReset,
@@ -172,7 +168,6 @@ type State = {
   readonly access?: string
   readonly retry: boolean
   readonly relayFallback: boolean
-  readonly paidProof?: PaidProof
   quota?: OAuthQuotaSnapshot
   responseHeaders?: Headers
   exhaustionReported?: boolean
@@ -184,26 +179,16 @@ type Retry = {
   readonly account: NativeAccountView
   readonly direct?: boolean
   readonly auth?: Authorization
-  readonly paidProof?: PaidProof
-  readonly paidResendNeedsDecision?: true
   readonly retry: boolean
 }
 
 const GENERAL_QUOTA_WINDOWS = ['five_hour', 'seven_day'] as const
-type GeneralQuotaWindow = (typeof GENERAL_QUOTA_WINDOWS)[number]
 
 type PaidReading = {
   readonly lineage: string
   readonly reply: OAuthQuotaSnapshot
 }
-type PaidProof = PaidReading & {
-  readonly disqualified: Partial<Record<GeneralQuotaWindow, AccountQuotaWindow>>
-}
-type PaidChoice = {
-  readonly accountId: string
-  readonly proof: PaidProof
-  readonly direct?: true
-}
+type PaidChoice = { readonly accountId: string }
 
 /**
  * One logical request in a session: its first send and the host's retries of
@@ -669,9 +654,8 @@ export function createNativeAnthropicSource(
     chains?.delete(chainKey(chain))
     if (chains?.size === 0) routingReservations.delete(chain.sessionID)
   }
-  // Only the request that chose a paid route may exchange its proof for the
-  // credential. Unnamed calls have no way to match those two steps. Once
-  // exchanged, the proof lives with the send's provenance.
+  // Only the request that chose a paid route may authorize it, once, for
+  // that key. Unnamed calls cannot match the choice to the send.
   const paidChoices = new Map<
     string,
     Map<string, PaidChoice & { scopeKey: string }>
@@ -703,35 +687,28 @@ export function createNativeAnthropicSource(
   }
   // Record the login that actually went out, not its slot: a slot may name a
   // different subscription by the time the request considers paying.
-  type TriedSubscriptions = { logins: Set<string>; slots: Map<string, string> }
-  const triedSubscriptions = new Map<string, Map<string, TriedSubscriptions>>()
+  type TriedRoutes = { paid: Set<string>; slots: Map<string, string> }
+  const triedRoutes = new Map<string, Map<string, TriedRoutes>>()
   const triedFor = (chain: RequestChain) =>
     chain.hostRequestId
-      ? triedSubscriptions.get(chain.sessionID)?.get(chain.hostRequestId)
+      ? triedRoutes.get(chain.sessionID)?.get(chain.hostRequestId)
       : undefined
-  const rememberSubscription = (
-    chain: RequestChain,
-    accountId: string,
-    login: RoutingLogin,
-  ) => {
-    if (!chain.hostRequestId) return
-    let requests = triedSubscriptions.get(chain.sessionID)
+  const rememberRoute = (chain: RequestChain & { hostRequestId: string }) => {
+    let requests = triedRoutes.get(chain.sessionID)
     if (!requests) {
       requests = new Map()
-      triedSubscriptions.set(chain.sessionID, requests)
+      triedRoutes.set(chain.sessionID, requests)
     }
     let tried = requests.get(chain.hostRequestId)
     if (!tried) {
-      tried = { logins: new Set(), slots: new Map() }
+      tried = { paid: new Set(), slots: new Map() }
       requests.set(chain.hostRequestId, tried)
       if (requests.size > MAX_CHAINS_PER_SESSION) {
         const oldest = requests.keys().next().value
         if (oldest !== undefined) requests.delete(oldest)
       }
     }
-    const loginKey = routingLoginKey(login)
-    tried.logins.add(loginKey)
-    tried.slots.set(accountId, loginKey)
+    return tried
   }
   const takePaidChoice = (
     scope: NativeAnthropicSendScope,
@@ -757,9 +734,9 @@ export function createNativeAnthropicSource(
     dropReservation(chain)
     dropPaidChoice(chain)
     if (chain.hostRequestId) {
-      const requests = triedSubscriptions.get(chain.sessionID)
+      const requests = triedRoutes.get(chain.sessionID)
       requests?.delete(chain.hostRequestId)
-      if (requests?.size === 0) triedSubscriptions.delete(chain.sessionID)
+      if (requests?.size === 0) triedRoutes.delete(chain.sessionID)
     }
   }
   // The attempt's send is to be made again as the host retry `reason`: the
@@ -916,36 +893,6 @@ export function createNativeAnthropicSource(
   // its background save failed. It only adds to the same login's fresh quota;
   // no other slot or replacement login inherits it.
   let mainDisproof: PaidReading | undefined
-  const recordMainDisproof = (
-    lineage: string,
-    quota: OAuthQuotaSnapshot,
-    start = false,
-  ) => {
-    const carried =
-      mainDisproof?.lineage === lineage &&
-      mainDisproof.reply.accountIdentity === quota.accountIdentity
-        ? mainDisproof.reply
-        : undefined
-    if (!start && !carried) return
-    const reply = { ...(start ? quota : carried) }
-    // A partial response can supersede the window it read, but cannot undo
-    // the poll's evidence in a window the response did not read.
-    for (const name of GENERAL_QUOTA_WINDOWS) {
-      const current = quota[name]
-      const previous = carried?.[name]
-      const latest =
-        current && (!previous || current.checkedAt >= previous.checkedAt)
-          ? quota
-          : carried
-      if (!latest?.[name]) continue
-      reply[name] = latest[name]
-      reply.fieldSources = {
-        ...reply.fieldSources,
-        [name]: quotaFieldSource(latest, name),
-      }
-    }
-    mainDisproof = { lineage, reply }
-  }
   const withMainDisproof = (
     account: NativeAccountView,
     view: NativeAccountSnapshot,
@@ -1465,120 +1412,11 @@ export function createNativeAnthropicSource(
   }
   const primaryOAuth = (snapshot: NativeAccountSnapshot) =>
     snapshot.accounts.find((row) => row.id === 'main' && row.type === 'oauth')
-  // Weak references let observations reach proofs during authorization and
-  // handoff without keeping an ended or abandoned request alive.
-  const livePaidProofs = new Set<WeakRef<PaidProof>>()
-  const recordPaidDisproof = (
-    proof: PaidProof,
-    quota: OAuthQuotaSnapshot | undefined,
-    headers?: Headers,
-  ) => {
-    if (!quota || quota.accountIdentity !== proof.reply.accountIdentity) return
-    for (const name of GENERAL_QUOTA_WINDOWS) {
-      const proved = proof.reply[name]
-      const current = quota[name]
-      if (
-        !proved ||
-        !current ||
-        current.checkedAt < proved.checkedAt ||
-        current.checkedAt < (proof.disqualified[name]?.checkedAt ?? -1)
-      )
-        continue
-      const currentReset = parseQuotaResetTime(current.resetsAt ?? '')
-      if (
-        current.remainingPercent > 0 ||
-        (headers && quotaHeaderWindowHasRoom(headers, name)) ||
-        (Number.isFinite(currentReset) &&
-          !quotaResetsMatch(
-            currentReset,
-            parseQuotaResetTime(proved.resetsAt ?? ''),
-          ))
-      )
-        proof.disqualified[name] = current
-    }
-  }
-  const observePaidReading = (
-    lineage: string | undefined,
-    quota: OAuthQuotaSnapshot,
-    headers?: Headers,
-  ) => {
-    if (!lineage) return
-    for (const ref of livePaidProofs) {
-      const proof = ref.deref()
-      if (!proof) livePaidProofs.delete(ref)
-      else if (lineage === proof.lineage)
-        recordPaidDisproof(proof, quota, headers)
-    }
-    recordMainDisproof(lineage, quota)
-  }
-  const paidProofStillApplies = (
-    snapshot: NativeAccountSnapshot,
-    scope: NativeAnthropicSendScope,
-    modelID: string,
-    proof?: PaidProof,
-  ) => {
-    if (!proof || snapshot.mode !== 'local') return false
-    const main = primaryOAuth(snapshot)
-    const { reply } = proof
-    if (
-      !main ||
-      main.accountIdentity !== reply.accountIdentity ||
-      nativeLocalQuotaLineage(main.binding) !== proof.lineage
-    )
-      return false
-    const observed = runtime.quotaObservations.get(main.id)
-    // Outside this source, a reading whose save fails before this check can
-    // disappear from the runtime view. Readings seen here survive publication.
-    recordPaidDisproof(proof, main.quota)
-    if (observed?.lineage === proof.lineage)
-      recordPaidDisproof(proof, observed.entry.quota)
-    // A reading with the same timestamp that shows the same used-up window
-    // and reset, or room only in the other window, cannot revoke a proof.
-    const now = Date.now()
-    const liveWindow = GENERAL_QUOTA_WINDOWS.some((name) => {
-      const read = reply[name]
-      const resetsAt = parseQuotaResetTime(read?.resetsAt ?? '')
-      return (
-        read !== undefined &&
-        Number.isFinite(resetsAt) &&
-        !proof.disqualified[name] &&
-        quotaPollProvesGeneralExhaustion(
-          { source: quotaFieldSource(reply, name), [name]: read },
-          now,
-        )
-      )
-    })
-    // Main stays blocked by the live proved window, even if saving its
-    // reading failed. Any other available, untried login gets priority.
-    const mainLogin = routingLoginKey(main)
-    const tried = triedFor(scope)?.logins
-    return (
-      liveWindow &&
-      !snapshot.accounts.some((account) => {
-        if (account.type !== 'oauth') return false
-        const login = routingLoginKey(account)
-        return (
-          login !== mainLogin &&
-          !tried?.has(login) &&
-          (account.source !== 'local' ||
-            (account.binding !== undefined &&
-              (account.localRefreshBackoffUntil ?? 0) <= now)) &&
-          account.localAuthDecline === undefined &&
-          account.state !== 'unsupported-access' &&
-          eligible(account, snapshot, modelID, scope) &&
-          !exhaustionInForce(scope, account, snapshot, modelID, true)
-        )
-      })
-    )
-  }
   const paidProbe = (active: { signal: AbortSignal }) => {
-    type ProbeReading = PaidReading & { proof?: PaidProof }
-    let result: Promise<ProbeReading | undefined> | undefined
-    // The terminal-hold check and the fallback check are part of one decision.
-    // A response-text probe and the actual retry chooser have separate polls.
+    let result: Promise<PaidReading | undefined> | undefined
     return (main: NativeAccountView) =>
       (result ??= (async () => {
-        let raw: ProbeReading | undefined
+        let raw: PaidReading | undefined
         const lineage = nativeLocalQuotaLineage(main.binding)
         if (!lineage) return undefined
         try {
@@ -1591,12 +1429,7 @@ export function createNativeAnthropicSource(
               undefined,
               (reply) => {
                 if (reply.accountIdentity !== main.accountIdentity) return
-                observePaidReading(lineage, reply)
                 raw = { lineage, reply }
-                if (quotaPollProvesGeneralExhaustion(reply)) {
-                  raw.proof = { lineage, reply, disqualified: {} }
-                  livePaidProofs.add(new WeakRef(raw.proof))
-                }
               },
             ),
           )
@@ -1608,22 +1441,28 @@ export function createNativeAnthropicSource(
         return raw
       })())
   }
+  const paidCandidate = (
+    input: ChooseAccountInput,
+    snapshot: NativeAccountSnapshot,
+  ) =>
+    snapshot.mode === 'local'
+      ? snapshot.accounts.find(
+          (account) =>
+            account.type === 'api' &&
+            nativeAccountCanServe(account) &&
+            account.id !== input.rerouteFrom?.accountId &&
+            !triedFor(input)?.paid.has(account.id),
+        )
+      : undefined
   const paidFallback = async (
     input: ChooseAccountInput,
     snapshot: NativeAccountSnapshot,
     poll: ReturnType<typeof paidProbe>,
     onSavedZeroDisproved?: () => void,
-    direct?: true,
   ): Promise<PaidChoice | undefined> => {
-    if (snapshot.mode !== 'local') return undefined
     const main = primaryOAuth(snapshot)
     const lineage = nativeLocalQuotaLineage(main?.binding)
-    const accountId = snapshot.accounts.find(
-      (account) =>
-        account.type === 'api' &&
-        nativeAccountCanServe(account) &&
-        (direct || account.id !== input.rerouteFrom?.accountId),
-    )?.id
+    const accountId = paidCandidate(input, snapshot)?.id
     if (!main?.accountIdentity || !lineage || accountId === undefined)
       return undefined
     const reading = await poll(main)
@@ -1633,7 +1472,8 @@ export function createNativeAnthropicSource(
       reading.reply.accountIdentity !== main.accountIdentity
     )
       return undefined
-    const { reply, proof } = reading
+    const { reply } = reading
+    if (quotaPollProvesGeneralExhaustion(reply)) return { accountId }
     // A saved zero can keep main out of the subscription pool or set the
     // timing for a hold. A positive reply warrants rebuilding that choice.
     if (
@@ -1643,19 +1483,16 @@ export function createNativeAnthropicSource(
           (reply[key]?.remainingPercent ?? 0) > 0,
       )
     ) {
-      if (onSavedZeroDisproved) recordMainDisproof(lineage, reply, true)
+      if (onSavedZeroDisproved) mainDisproof = reading
       onSavedZeroDisproved?.()
     }
-    if (!proof || !quotaPollProvesGeneralExhaustion(reply)) return undefined
-    return { accountId, proof, direct }
+    return undefined
   }
-  const terminalPoolDecision = async (
+  const terminalPoolDecision = (
     input: ChooseAccountInput,
     snapshot: NativeAccountSnapshot,
     modelID: string,
     advice: unknown,
-    poll: ReturnType<typeof paidProbe>,
-    onSavedZeroDisproved?: () => void,
   ) => {
     if (
       advice ||
@@ -1694,8 +1531,7 @@ export function createNativeAnthropicSource(
     if (
       timing.resetWaitMs === undefined ||
       timing.resetAt === undefined ||
-      timing.resetAt - now > MAX_TERMINAL_HOLD_MS ||
-      (await paidFallback(input, snapshot, poll, onSavedZeroDisproved))
+      timing.resetAt - now > MAX_TERMINAL_HOLD_MS
     )
       return undefined
     const delayMs = Math.min(timing.resetWaitMs, MAX_TERMINAL_HOLD_MS)
@@ -1779,7 +1615,6 @@ export function createNativeAnthropicSource(
     // A credential lookup for a host retry that continues a hold names the
     // attempt whose hold it continues.
     heldClaim?: string,
-    paidProof?: PaidProof,
   ) => {
     const current = await readSnapshot(active.signal, modelID)
     active.signal.throwIfAborted()
@@ -1840,13 +1675,6 @@ export function createNativeAnthropicSource(
           ? 'account-unavailable'
           : 'account-policy',
       )
-      return false
-    }
-    if (
-      route === 'api' &&
-      !paidProofStillApplies(current, scope, modelID, paidProof)
-    ) {
-      onRefusal?.('account-policy')
       return false
     }
     // Credential lookup and final admission both need the reservation. Final
@@ -2060,8 +1888,6 @@ export function createNativeAnthropicSource(
     state: State,
   ) => {
     const reason = `relay-direct:${input.attemptId}`
-    // The host may classify a connection error again after declining a
-    // same-account resend. Keep the pending new decision in that case.
     if (!retries.has(reason)) {
       retries.set(reason, {
         scope: retryScope(input),
@@ -2070,7 +1896,6 @@ export function createNativeAnthropicSource(
         account: state.account,
         direct: true,
         retry: false,
-        paidProof: state.paidProof,
       })
       boundRetries()
       linkHeldRetry(input, reason)
@@ -2155,7 +1980,7 @@ export function createNativeAnthropicSource(
       const active = controller(input)
       const { signal } = active
       dropPaidChoice(input)
-      let pollPaid = paidProbe(active)
+      const pollPaid = paidProbe(active)
       signal.throwIfAborted()
       options.onOwnedRequest?.()
       const modelID = await resolveModel(input, signal)
@@ -2208,13 +2033,6 @@ export function createNativeAnthropicSource(
                 active.signal,
                 undefined,
                 'admission',
-                (reply) => {
-                  if (reply.accountIdentity === account.accountIdentity)
-                    observePaidReading(
-                      nativeLocalQuotaLineage(account.binding),
-                      reply,
-                    )
-                },
               ),
             )
             refreshed = true
@@ -2225,22 +2043,12 @@ export function createNativeAnthropicSource(
         if (refreshed) snapshot = await readSnapshot(signal, modelID)
         active.signal.throwIfAborted()
       }
-      let paidResend = false
       const retryReason = input.rerouteFrom?.limit.reason
       if (
         retryReason &&
         /^(vault-newer|local-newer|relay-direct):/.test(retryReason)
-      ) {
-        const resend = retries.get(retryReason)
-        if (
-          !resend?.paidResendNeedsDecision ||
-          resend.scope.hostRequestId !== input.hostRequestId ||
-          key(resend.scope, resend.accountId) !== key(input, resend.accountId)
-        )
-          return undefined
-        retries.delete(retryReason)
-        paidResend = true
-      }
+      )
+        return undefined
       if (input.phase === 'request') {
         servedTurns.delete(input.sessionID)
         clearRemovals(input)
@@ -2444,7 +2252,6 @@ export function createNativeAnthropicSource(
       // The paid route's one poll can show that main still has quota after
       // all. The choice then runs once more with that fresh reading.
       let rechecked = false
-      let redecided = paidResend
       for (;;) {
         const { oauth, policies, validationWaits, declines } = await oauthPool(
           input,
@@ -2663,27 +2470,14 @@ export function createNativeAnthropicSource(
             retainMs,
             stickyQuotaRetries,
           )
-        let terminalZeroDisproved = false
-        const terminal = await terminalPoolDecision(
-          input,
-          snapshot,
-          modelID,
-          advice,
-          pollPaid,
-          () => {
-            terminalZeroDisproved = true
-          },
-        )
-        // The wait was timed from main's saved zero, which the paid
-        // route's poll just disproved: choose again with the new reading.
-        if (terminalZeroDisproved && !rechecked) {
-          rechecked = true
-          snapshot = await readSnapshot(signal, modelID)
-          active.signal.throwIfAborted()
-          assertTransport(snapshot, gateway())
-          continue
-        }
-        if (terminal) {
+        const holdForTerminalPool = () => {
+          const terminal = terminalPoolDecision(
+            input,
+            snapshot,
+            modelID,
+            advice,
+          )
+          if (!terminal) return undefined
           const hold: RetryHold = {
             hold: {
               kind: 'terminal',
@@ -2699,6 +2493,12 @@ export function createNativeAnthropicSource(
             nextMs: terminal.target,
           })
           return hold
+        }
+        // Without a paid route, retain the usual terminal wait. Otherwise
+        // consider the wait only after subscriptions and the key are ruled out.
+        if (!paidCandidate(input, snapshot)) {
+          const terminalHold = holdForTerminalPool()
+          if (terminalHold) return terminalHold
         }
         const hold = sharedRouting
           ? undefined
@@ -2907,15 +2707,9 @@ export function createNativeAnthropicSource(
         }
         if (!advice) {
           let savedZeroDisproved = false
-          const api = await paidFallback(
-            input,
-            snapshot,
-            pollPaid,
-            () => {
-              savedZeroDisproved = true
-            },
-            paidResend || undefined,
-          )
+          const api = await paidFallback(input, snapshot, pollPaid, () => {
+            savedZeroDisproved = true
+          })
           if (savedZeroDisproved && !rechecked) {
             rechecked = true
             snapshot = await readSnapshot(signal, modelID)
@@ -2924,22 +2718,12 @@ export function createNativeAnthropicSource(
             continue
           }
           if (api && input.hostRequestId) {
-            // While the host still accepts a choice, give subscriptions a new
-            // decision if evidence changed during the poll for the paid route.
-            const current = await readSnapshot(signal, modelID)
-            if (paidProofStillApplies(current, input, modelID, api.proof)) {
-              rememberPaidChoice(input, api)
-              logLocalRetryChoice(api.accountId)
-              return api.accountId
-            }
-            if (!redecided) {
-              redecided = true
-              snapshot = current
-              assertTransport(snapshot, gateway())
-              pollPaid = paidProbe(active)
-              continue
-            }
+            rememberPaidChoice(input, api)
+            logLocalRetryChoice(api.accountId)
+            return api.accountId
           }
+          const terminalHold = holdForTerminalPool()
+          if (terminalHold) return terminalHold
           const holdForPool = poolHold()
           if (holdForPool) return holdForPool
         }
@@ -3022,7 +2806,6 @@ export function createNativeAnthropicSource(
         key(retry.scope, retry.accountId) !== key(input, input.accountId)
       )
         return undefined
-      if (retry.paidResendNeedsDecision) return undefined
       // Remove the prepared retry now, so a retry this call declines or fails
       // on can never be handed to a later request.
       retries.delete(retry.reason)
@@ -3031,16 +2814,6 @@ export function createNativeAnthropicSource(
       const snapshot = await readSnapshot(active.signal, modelID)
       active.signal.throwIfAborted()
       assertTransport(snapshot, gateway())
-      if (
-        retry.paidProof &&
-        !paidProofStillApplies(snapshot, retry.scope, modelID, retry.paidProof)
-      ) {
-        // The retry hook can still ask the chooser for another account. Only
-        // that chooser may exchange the void proof for a new decision.
-        retries.set(retry.reason, { ...retry, paidResendNeedsDecision: true })
-        boundRetries()
-        return undefined
-      }
       const account = snapshot.accounts.find(
         (row) => row.id === input.accountId,
       )
@@ -3090,7 +2863,7 @@ export function createNativeAnthropicSource(
       const nextIndex =
         queue?.findIndex(
           (retry) =>
-            !retry.paidProof ||
+            retry.account.type !== 'api' ||
             (!!scope.hostRequestId &&
               retry.scope.hostRequestId === scope.hostRequestId),
         ) ?? -1
@@ -3135,7 +2908,13 @@ export function createNativeAnthropicSource(
       const choice = nextIndex >= 0 ? queue?.splice(nextIndex, 1)[0] : undefined
       if (queue?.length === 0) recoveries.delete(queueKey)
       if (choice && !sameAccount(account, choice.account)) return undefined
-      const paidProof = choice?.paidProof ?? paidChoice?.proof
+      // The chooser's one-shot choice permits a new paid send. A queued
+      // direct resend instead belongs to the same attempt, request and key.
+      const paidResend = choice?.direct && choice.account.type === 'api'
+      if (account.type === 'api' && !paidChoice && !paidResend) {
+        onRefusal?.('account-policy')
+        return undefined
+      }
       const {
         dispatch,
         relayFallback,
@@ -3144,8 +2923,7 @@ export function createNativeAnthropicSource(
         snapshot,
         extraSend?.kind === 'source-resend' ||
           extraSend?.kind === 'refusal' ||
-          choice?.direct === true ||
-          paidChoice?.direct === true,
+          choice?.direct === true,
         account.type,
         signal,
       )
@@ -3163,7 +2941,6 @@ export function createNativeAnthropicSource(
             onRefusal,
             undefined,
             heldClaim,
-            paidProof,
           ))
         )
           return undefined
@@ -3184,7 +2961,6 @@ export function createNativeAnthropicSource(
             account,
             active,
             relayFallback,
-            paidProof,
             ...(heldClaim !== undefined && { heldFrom: heldClaim }),
           })
         }
@@ -3204,10 +2980,6 @@ export function createNativeAnthropicSource(
         ...(heldClaim !== undefined && { heldFrom: heldClaim }),
       }
       if (account.type === 'api') {
-        if (!paidProofStillApplies(snapshot, scope, modelID, paidProof)) {
-          onRefusal?.('account-policy')
-          return undefined
-        }
         const material = await raceWithSignal(signal, () =>
           runtime.authorizeApi(accountId, signal),
         )
@@ -3222,7 +2994,6 @@ export function createNativeAnthropicSource(
             onRefusal,
             undefined,
             heldClaim,
-            paidProof,
           ))
         )
           return undefined
@@ -3230,7 +3001,18 @@ export function createNativeAnthropicSource(
           kind: 'api',
           subject: material.subject,
         }
-        states.set(provenance, { ...common, paidProof })
+        if (scope.hostRequestId && !paidResend) {
+          const tried = rememberRoute({
+            ...scope,
+            hostRequestId: scope.hostRequestId,
+          })
+          if (tried.paid.has(accountId)) {
+            onRefusal?.('account-policy')
+            return undefined
+          }
+          tried.paid.add(accountId)
+        }
+        states.set(provenance, common)
         recordServed(scope, account)
         const headers: HeaderEdits =
           material.authHeader === 'authorization-bearer'
@@ -3409,8 +3191,6 @@ export function createNativeAnthropicSource(
             reservationModelID: state.reservationModelID ?? input.modelID,
             ...(state.heldFrom !== undefined && { heldFrom: state.heldFrom }),
           },
-          undefined,
-          state.paidProof,
         ))
       if (!state || !admission)
         throw new Error(
@@ -3432,11 +3212,13 @@ export function createNativeAnthropicSource(
       if (held?.claimedBy !== undefined && held.claimedBy === input.attemptId)
         held.sent = true
       const state = states.get(input.provenance)
-      if (input.route === 'oauth' && state)
-        rememberSubscription(
-          input,
+      if (input.route === 'oauth' && state && input.hostRequestId)
+        rememberRoute({
+          ...input,
+          hostRequestId: input.hostRequestId,
+        }).slots.set(
           input.accountId,
-          servingRoutingLogin(state, input.provenance),
+          routingLoginKey(servingRoutingLogin(state, input.provenance)),
         )
     },
     isDumpEnabled: readDumpEnabled,
@@ -3606,30 +3388,22 @@ export function createNativeAnthropicSource(
             )
           })
       let terminalZeroDisproved = false
-      let terminal = await terminalPoolDecision(
-        retry,
-        snapshot,
-        modelID,
-        advice,
-        pollPaid,
-        () => {
+      let terminal = terminalPoolDecision(retry, snapshot, modelID, advice)
+      if (
+        terminal &&
+        (await paidFallback(retry, snapshot, pollPaid, () => {
           terminalZeroDisproved = true
-        },
+        }))
       )
+        return undefined
       // The wait was timed from main's saved header zero, which the paid
       // route's poll just disproved. Decide again with the reading that poll
       // saved, as the retry chooser does, so the text matches its choice.
-      // That poll is recorded for this retry, so main is not polled again for
-      // the saved zero.
+      // This text probe never authorizes a paid send; the chooser must poll
+      // for itself if it reaches a key.
       if (terminalZeroDisproved) {
         snapshot = await readSnapshot(signal, modelID)
-        terminal = await terminalPoolDecision(
-          retry,
-          snapshot,
-          modelID,
-          advice,
-          pollPaid,
-        )
+        terminal = terminalPoolDecision(retry, snapshot, modelID, advice)
       }
       if (terminal) {
         const waiting = createQuotaRefusalResponse(
@@ -3800,12 +3574,6 @@ export function createNativeAnthropicSource(
         ...normalizeQuotaHeaders(headers, receivedAt),
         ...(identity ? { accountIdentity: identity } : {}),
       }
-      if (input.provenance.kind === 'local')
-        observePaidReading(
-          nativeLocalQuotaLineage(input.provenance.subject.binding),
-          incoming,
-          headers,
-        )
       const previous = state.quota
       const quota =
         previous?.accountIdentity !== undefined &&
@@ -4104,7 +3872,7 @@ export function createNativeAnthropicSource(
       grantedHolds.delete(sessionID)
       routingReservations.delete(sessionID)
       paidChoices.delete(sessionID)
-      triedSubscriptions.delete(sessionID)
+      triedRoutes.delete(sessionID)
       sessions.get(sessionID)?.abort()
       sessions.delete(sessionID)
       servedBy.delete(sessionID)
@@ -4171,7 +3939,7 @@ export function createNativeAnthropicSource(
       removedLogins.clear()
       routingReservations.clear()
       paidChoices.clear()
-      triedSubscriptions.clear()
+      triedRoutes.clear()
       closed = true
       for (const active of sessions.values()) active.abort()
       sessions.clear()

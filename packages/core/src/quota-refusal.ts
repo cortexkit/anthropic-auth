@@ -12,31 +12,6 @@ const details = new WeakMap<
 
 export const quotaRefusalDetails = (response: Response) => details.get(response)
 
-const paidKeyProofRefusals = new WeakSet<Response>()
-
-/** No provider was contacted; let the host retry account placement. */
-export function createPaidKeyProofRefusal(): Response {
-  const response = Response.json(
-    {
-      type: 'error',
-      error: {
-        type: 'rate_limit_error',
-        message:
-          'Subscription usage changed before the paid API key was used; retrying with a fresh account choice.',
-      },
-    },
-    {
-      status: 429,
-      headers: { 'content-type': 'application/json', 'retry-after': '1' },
-    },
-  )
-  paidKeyProofRefusals.add(response)
-  return response
-}
-
-export const isPaidKeyProofRefusal = (response: Response): boolean =>
-  paidKeyProofRefusals.has(response)
-
 // Whole minutes only: a capped wait can be a few seconds short of a minute boundary.
 function retryMinutes(seconds: number) {
   const minutes = Math.max(1, Math.ceil(seconds / 60))

@@ -8533,50 +8533,6 @@ describe('OC2 source over actual native services', () => {
     expect((await native.authorizeAccount(scope, 'main'))?.route).toBe('oauth')
     expect(fixture.reports.map((report) => report.recordVersion)).toEqual([7])
   })
-  test('final dispatch admission closes a paid route whose general exhaustion ended after authorization', async () => {
-    const fixture = await local()
-    await fixture.runtime.addApi({
-      routeId: 'paid',
-      apiKey: 'synthetic-api-key',
-      baseURL: 'https://api-route.invalid',
-      authHeader: 'x-api-key',
-    })
-    const localCredential = await fixture.runtime.authorizeLocal('main')
-    if (localCredential.status !== 'usable')
-      throw new Error('Native proof was not admitted')
-    const quota = (remainingPercent: number) => {
-      const checkedAt = Date.now()
-      return {
-        accountIdentity: identity,
-        checkedAt,
-        five_hour: {
-          usedPercent: 100 - remainingPercent,
-          remainingPercent,
-          checkedAt,
-        },
-        seven_day: { usedPercent: 0, remainingPercent: 100, checkedAt },
-      }
-    }
-    const native = sourceWithQuotaReply(fixture)
-    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
-      'paid',
-    )
-    const auth = await native.authorizeAccount(paidScope, 'paid')
-    if (auth?.route !== 'api')
-      throw new Error('Confirmed general exhaustion did not admit paid route')
-    await fixture.runtime.publishLocal(localCredential.subject, {
-      quota: quota(100),
-    })
-    await expect(
-      native.admitRequest?.({
-        ...context(auth.provenance),
-        hostRequestId: paidScope.hostRequestId,
-        accountId: 'paid',
-        route: 'api',
-      }),
-    ).rejects.toThrow('policy changed before dispatch')
-    expect((await native.authorizeAccount(scope, 'main'))?.route).toBe('oauth')
-  })
   test('delayed vault authorization rechecks exact-model policy before releasing a bearer', async () => {
     const fixture = await vault([7, 7, 7])
     const receipt = await fixture.runtime.authorizeVault('main')
@@ -8627,57 +8583,6 @@ describe('OC2 source over actual native services', () => {
     delayed.mockRestore()
     expect((await native.authorizeAccount(scope, 'main'))?.route).toBe('oauth')
     expect(fixture.reports).toHaveLength(0)
-  })
-  test('delayed paid API authorization rechecks general exhaustion before releasing a key', async () => {
-    const fixture = await local()
-    await fixture.runtime.addApi({
-      routeId: 'paid',
-      apiKey: 'synthetic-api-key',
-      baseURL: 'https://api-route.invalid',
-      authHeader: 'x-api-key',
-    })
-    const localCredential = await fixture.runtime.authorizeLocal('main')
-    if (localCredential.status !== 'usable')
-      throw new Error('Native proof was not admitted')
-    const quota = (remainingPercent: number) => {
-      const checkedAt = Date.now()
-      return {
-        accountIdentity: identity,
-        checkedAt,
-        five_hour: {
-          usedPercent: 100 - remainingPercent,
-          remainingPercent,
-          checkedAt,
-        },
-        seven_day: { usedPercent: 0, remainingPercent: 100, checkedAt },
-      }
-    }
-    const entered = Promise.withResolvers<void>()
-    const release = Promise.withResolvers<void>()
-    const original = fixture.runtime.authorizeApi.bind(fixture.runtime)
-    const delayed = spyOn(fixture.runtime, 'authorizeApi').mockImplementation(
-      async (...args) => {
-        entered.resolve()
-        await release.promise
-        return original(...args)
-      },
-    )
-    cleanups.push(() => {
-      release.resolve()
-      delayed.mockRestore()
-    })
-    const native = sourceWithQuotaReply(fixture)
-    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
-      'paid',
-    )
-    const pending = native.authorizeAccount(paidScope, 'paid')
-    await Promise.race([entered.promise, pending])
-    expect(delayed).toHaveBeenCalledTimes(1)
-    await fixture.runtime.publishLocal(localCredential.subject, {
-      quota: quota(100),
-    })
-    release.resolve()
-    expect(await pending).toBeUndefined()
   })
   test('model aliases use request-local scoped quota without contaminating other model requests', async () => {
     const fixture = await local()
@@ -8952,12 +8857,11 @@ describe('OC2 source over actual native services', () => {
             : undefined,
         ),
       ).toMatchObject({ retry: true })
-      const expectedPolls = scenario === 'same reset' ? 1 : 2
-      expect(polls).toBe(expectedPolls)
+      expect(polls).toBe(1)
       const direct = await host.send()
       expect(direct.url).toStartWith('https://api-route.invalid/')
       expect(direct.headers.get('x-api-key')).toBe('synthetic-api-key')
-      expect(polls).toBe(expectedPolls)
+      expect(polls).toBe(1)
     },
   )
 
@@ -9080,239 +8984,6 @@ describe('OC2 source over actual native services', () => {
     return fixture
   }
 
-  test.each([
-    ['newer equivalent reset outside UTC', 1, 0, 'same', true],
-    ['newer changed reset outside UTC', 1, 0, 'earlier', false],
-    ['same-tick room', 0, 50, 'same', false],
-    ['same-tick changed reset', 0, 0, 'later', false],
-    ['same-tick agreement', 0, 0, 'same', true],
-  ] as const)(
-    'OC2 paid-proof comparison handles %s',
-    async (scenario, age, remainingPercent, resetChange, allowed) => {
-      const fixture = await localWithPaidRoute()
-      const { runtime } = fixture
-      const now = Math.floor(Date.now() / 1000) * 1000
-      const previousTZ = process.env.TZ
-      process.env.TZ = 'Etc/GMT-2'
-      try {
-        expect(new Date(now).getTimezoneOffset()).toBe(-120)
-        await atTime(now, async () => {
-          const reset = now + 3 * 3_600_000
-          const resetISO = new Date(reset).toISOString()
-          const provingReset = scenario.endsWith('outside UTC')
-            ? resetISO.slice(0, -1)
-            : resetISO
-          const native = sourceWithQuotaReply(fixture, () => ({
-            five_hour: { utilization: 100, resets_at: provingReset },
-          }))
-          expect(
-            await native.chooseAccount(paidRetry, paidScope.hostRequestId),
-          ).toBe('paid')
-          const auth = await native.authorizeAccount(paidScope, 'paid')
-          if (auth?.route !== 'api') throw new Error('Missing paid proof')
-          await runtime.drainQuotaPublications()
-
-          const main = (await runtime.read()).accounts.find(
-            ({ id }) => id === 'main',
-          )
-          const lineage = core.nativeLocalQuotaLineage(main?.binding)
-          if (!lineage) throw new Error('Missing main quota lineage')
-          const checkedAt = now + age
-          const delta =
-            resetChange === 'earlier' ? -2 : resetChange === 'later' ? 1 : 0
-          const quota = {
-            accountIdentity: identity,
-            source: 'headers' as const,
-            checkedAt,
-            five_hour: {
-              checkedAt,
-              usedPercent: 100 - remainingPercent,
-              remainingPercent,
-              resetsAt: new Date(reset + delta * 3_600_000).toISOString(),
-            },
-          }
-          setSystemTime(new Date(checkedAt))
-          const held = runtime.quotaObservations.get('main')
-          if (held) runtime.quotaObservations.forget('main', held)
-          expect(
-            runtime.quotaObservations.hold('main', {
-              lineage,
-              accountUuid: identity,
-              entry: { checkedAt, refreshAfter: checkedAt, quota },
-              generalExhausted: false,
-            }),
-          ).toBe(true)
-          const pending = native.admitRequest?.({
-            ...context(auth.provenance),
-            hostRequestId: paidScope.hostRequestId,
-            accountId: 'paid',
-            route: 'api',
-          })
-          if (allowed) await pending
-          else
-            await expect(pending).rejects.toThrow(
-              'policy changed before dispatch',
-            )
-        })
-      } finally {
-        if (previousTZ === undefined) delete process.env.TZ
-        else process.env.TZ = previousTZ
-      }
-    },
-  )
-
-  test.each([
-    ['fractional reset agrees with the header', 321, 0, '1', true],
-    ['rounded reset agrees across a second boundary', 999, 1, '1', true],
-    ['reset changes by more than a second', 321, 2, '1', false],
-    ['header shows room despite rounding to 100%', 0, 0, '0.996', false],
-  ] as const)(
-    'OC2 paid-proof header comparison: %s',
-    async (_scenario, pollFraction, headerSeconds, utilization, allowed) => {
-      const fixture = await localWithPaidRoute()
-      const now = Math.floor(Date.now() / 1000) * 1000
-      await atTime(now, async () => {
-        const reset = now + 3_600_000
-        const native = sourceWithQuotaReply(fixture, () => ({
-          five_hour: {
-            utilization: 100,
-            resets_at: new Date(reset + pollFraction).toISOString(),
-          },
-        }))
-        const other = await native.authorizeAccount(
-          { ...scope, hostRequestId: 'concurrent-main' },
-          'main',
-        )
-        if (other?.route !== 'oauth') throw new Error('Missing main login')
-        expect(
-          await native.chooseAccount(paidRetry, paidScope.hostRequestId),
-        ).toBe('paid')
-        const paid = await native.authorizeAccount(paidScope, 'paid')
-        if (paid?.route !== 'api') throw new Error('Missing paid proof')
-
-        setSystemTime(new Date(now + 1))
-        const headerQuota = native.quotaFromHeaders?.(
-          new Headers({
-            'anthropic-ratelimit-unified-5h-utilization': utilization,
-            'anthropic-ratelimit-unified-5h-reset': String(
-              reset / 1000 + headerSeconds,
-            ),
-          }),
-          {
-            ...context(other.provenance),
-            hostRequestId: 'concurrent-main',
-            status: 200,
-          },
-        )
-        expect(headerQuota?.five_hour?.remainingPercent).toBe(0)
-        const pending = native.admitRequest?.({
-          ...context(paid.provenance),
-          hostRequestId: paidScope.hostRequestId,
-          accountId: 'paid',
-          route: 'api',
-        })
-        if (allowed) await pending
-        else
-          await expect(pending).rejects.toThrow(
-            'policy changed before dispatch',
-          )
-      })
-    },
-  )
-
-  test.each(['reset passes', 'subscription recovers'] as const)(
-    'the host does not receive a paid request when %s after early admission',
-    async (change) => {
-      const fixture = await local()
-      const now = Math.floor(Date.now() / 1000) * 1000
-      await atTime(now, async () => {
-        const { runtime, store } = fixture
-        await runtime.addApi({
-          routeId: 'paid',
-          apiKey: 'synthetic-api-key',
-          baseURL: 'https://api-route.invalid',
-          authHeader: 'x-api-key',
-        })
-        const credential = await runtime.authorizeLocal('main')
-        if (credential.status !== 'usable')
-          throw new Error('Missing local OAuth')
-        const resetsAt = new Date(now + 1000).toISOString()
-        const quota = (checkedAt: number, remainingPercent: number) => ({
-          accountIdentity: identity,
-          source: 'poll' as const,
-          checkedAt,
-          five_hour: {
-            usedPercent: 100 - remainingPercent,
-            remainingPercent,
-            checkedAt,
-            resetsAt,
-          },
-        })
-        await runtime.publishLocal(credential.subject, { quota: quota(now, 0) })
-        await store.updateSettings((settings) => ({
-          ...settings,
-          quota: { enabled: true, minimumRemaining: { five_hour: 1 } },
-        }))
-        let polls = 0
-        const native = sourceWithQuotaReply(fixture, () => {
-          polls++
-          return { five_hour: { utilization: 100, resets_at: resetsAt } }
-        })
-        const harvest = spyOn(native, 'quotaFromHeaders')
-        const classify = spyOn(native, 'limitFromResponse')
-        const billFailure = spyOn(core, 'reportAnthropicBillingFailure')
-        const billResponse = spyOn(core, 'createAnthropicBillingObserver')
-        const commit = spyOn(native, 'commitRequest')
-        const end = spyOn(native, 'onAttemptEnd')
-        cleanups.push(() => {
-          harvest.mockRestore()
-          classify.mockRestore()
-          billFailure.mockRestore()
-          billResponse.mockRestore()
-          commit.mockRestore()
-          end.mockRestore()
-        })
-        const admit = native.admitRequest!.bind(native)
-        let beforeHandoff: string | undefined
-        const intercepted = spyOn(native, 'admitRequest').mockImplementation(
-          async (input) => {
-            await admit(input)
-            if (input.route !== 'api' || beforeHandoff !== undefined) return
-            if (change === 'reset passes') setSystemTime(new Date(now + 1000))
-            else {
-              setSystemTime(new Date(now + 1))
-              await runtime.publishLocal(credential.subject, {
-                quota: quota(now + 1, 50),
-              })
-            }
-            await runtime.drainQuotaPublications()
-            beforeHandoff = await readFile(fixture.paths.runtime, 'utf8')
-          },
-        )
-        cleanups.push(() => intercepted.mockRestore())
-        const host = await retryHost(native)
-        // The installer can only return a Request from its request hook.
-        // Refusing before that handoff leaves no response for it to classify.
-        await expect(host.send()).rejects.toThrow(
-          'policy changed before dispatch',
-        )
-        await host.installation.drain()
-        expect(beforeHandoff).toBeDefined()
-        expect(await readFile(fixture.paths.runtime, 'utf8')).toBe(
-          beforeHandoff!,
-        )
-        expect(harvest).not.toHaveBeenCalled()
-        expect(classify).not.toHaveBeenCalled()
-        expect(billFailure).not.toHaveBeenCalled()
-        expect(billResponse).not.toHaveBeenCalled()
-        expect(commit).not.toHaveBeenCalled()
-        expect(end.mock.calls).toHaveLength(1)
-        expect(end.mock.calls[0]?.[1].status).toBeUndefined()
-        expect(polls).toBe(1)
-      })
-    },
-  )
-
   async function addPaidTestSubscription(
     fixture: Awaited<ReturnType<typeof local>>,
   ) {
@@ -9336,23 +9007,54 @@ describe('OC2 source over actual native services', () => {
     return alternate.id
   }
 
-  test('a newly eligible untried subscription voids the paid proof', async () => {
-    const fixture = await local()
+  test('OC2 chooses an eligible subscription without polling for the paid route', async () => {
+    const fixture = await localWithPaidRoute()
+    const alternate = await addPaidTestSubscription(fixture)
+    let polls = 0
+    const native = sourceWithQuotaReply(fixture, () => {
+      polls++
+      return { five_hour: { utilization: 100, resets_at: futureQuotaReset() } }
+    })
+    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
+      alternate,
+    )
+    expect(polls).toBe(0)
+  })
+
+  test('OC2 polls for each paid choice but never revisits a key in the same request', async () => {
+    const fixture = await localWithPaidRoute()
+    await fixture.runtime.updateSettings((settings) => ({
+      ...settings,
+      quota: { enabled: true, minimumRemaining: { five_hour: 1 } },
+    }))
     await fixture.runtime.addApi({
-      routeId: 'paid',
-      apiKey: 'synthetic-api-key',
-      baseURL: 'https://api-route.invalid',
+      routeId: 'second-paid',
+      apiKey: 'second-synthetic-key',
+      baseURL: 'https://second-api-route.invalid',
       authHeader: 'x-api-key',
     })
+    const fetchQuota = spyOn(fixture.runtime, 'fetchQuota')
+    cleanups.push(() => fetchQuota.mockRestore())
+    const paidPolls = () =>
+      fetchQuota.mock.calls.filter((args) => args[5]).length
     const native = sourceWithQuotaReply(fixture)
-    expect(await native.chooseAccount(paidRetry, 'owner')).toBe('paid')
-    await addPaidTestSubscription(fixture)
+    const chooseAfter = (accountId: string) =>
+      native.chooseAccount(
+        { ...paidRetry, rerouteFrom: { ...paidRetry.rerouteFrom, accountId } },
+        paidScope.hostRequestId,
+      )
+    expect(await chooseAfter('main')).toBe('paid')
+    expect((await native.authorizeAccount(paidScope, 'paid'))?.route).toBe(
+      'api',
+    )
+    expect(paidPolls()).toBe(1)
+    await fixture.runtime.drainQuotaPublications()
+    expect(await chooseAfter('paid')).toBe('second-paid')
     expect(
-      await native.authorizeAccount(
-        { ...scope, hostRequestId: 'owner' },
-        'paid',
-      ),
-    ).toBeUndefined()
+      (await native.authorizeAccount(paidScope, 'second-paid'))?.route,
+    ).toBe('api')
+    expect(await chooseAfter('second-paid')).toBeUndefined()
+    expect(paidPolls()).toBe(2)
   })
 
   test('OC2 paid-proof comparison ignores a login the pool refuses in refresh backoff', async () => {
@@ -9415,13 +9117,8 @@ describe('OC2 source over actual native services', () => {
     const fixture = await localWithPaidRoute()
     const { store } = fixture
     let polls = 0
-    const native = sourceWithQuotaReply(fixture, async () => {
+    const native = sourceWithQuotaReply(fixture, () => {
       polls++
-      await addPaidTestSubscription(fixture)
-      await store.updateSettings((settings) => ({
-        ...settings,
-        mainAccountId: 'alternate',
-      }))
       return { five_hour: { utilization: 100, resets_at: futureQuotaReset() } }
     })
     const first = await native.authorizeAccount(paidScope, 'main')
@@ -9430,6 +9127,11 @@ describe('OC2 source over actual native services', () => {
       ...context(first.provenance),
       hostRequestId: paidScope.hostRequestId,
     })
+    await addPaidTestSubscription(fixture)
+    await store.updateSettings((settings) => ({
+      ...settings,
+      mainAccountId: 'alternate',
+    }))
 
     expect(
       await native.chooseAccount(
@@ -9441,7 +9143,7 @@ describe('OC2 source over actual native services', () => {
       route: 'oauth',
       accessToken: 'sk-ant-oat01-native-alternate',
     })
-    expect(polls).toBe(1)
+    expect(polls).toBe(0)
   })
 
   test('OC2 retry chooser can use a new credential epoch for the last refuser’s UUID', async () => {
@@ -9451,17 +9153,8 @@ describe('OC2 source over actual native services', () => {
     const { runtime } = fixture
     const access = 'sk-ant-oat01-native-new-epoch'
     let polls = 0
-    const native = sourceWithQuotaReply(fixture, async () => {
+    const native = sourceWithQuotaReply(fixture, () => {
       polls++
-      await runtime.loginOAuth({
-        routeId: 'main',
-        replace: true,
-        credential: {
-          access,
-          refresh: 'native-new-epoch-refresh',
-          expires: Date.now() + 3600_000,
-        },
-      })
       return { five_hour: { utilization: 100, resets_at: futureQuotaReset() } }
     })
     const first = await native.authorizeAccount(paidScope, 'main')
@@ -9470,6 +9163,15 @@ describe('OC2 source over actual native services', () => {
     native.commitRequest?.({
       ...context(first.provenance),
       hostRequestId: paidScope.hostRequestId,
+    })
+    await runtime.loginOAuth({
+      routeId: 'main',
+      replace: true,
+      credential: {
+        access,
+        refresh: 'native-new-epoch-refresh',
+        expires: Date.now() + 3600_000,
+      },
     })
 
     const chosen = await native.chooseAccount(
@@ -9488,7 +9190,7 @@ describe('OC2 source over actual native services', () => {
       route: 'oauth',
       accessToken: access,
     })
-    expect(polls).toBe(1)
+    expect(polls).toBe(0)
   })
 
   test('OC2 chooser carries the paid poll’s disproof across a failed save', async () => {
@@ -9585,76 +9287,13 @@ describe('OC2 source over actual native services', () => {
     })
   })
 
-  test('OC2 paid admission remembers a contradictory source poll after both saves fail', async () => {
-    const fixture = await localWithPaidRoute()
-    const { runtime } = fixture
-    const now = Math.floor(Date.now() / 1000) * 1000
-    await atTime(now, async () => {
-      const save = spyOn(runtime, 'publishLocal').mockResolvedValue(false)
-      cleanups.push(() => save.mockRestore())
-      let room = false
-      const native = sourceWithQuotaReply(fixture, () => ({
-        five_hour: {
-          utilization: room ? 50 : 100,
-          resets_at: futureQuotaReset(),
-        },
-      }))
-      expect(
-        await native.chooseAccount(paidRetry, paidScope.hostRequestId),
-      ).toBe('paid')
-      const auth = await native.authorizeAccount(paidScope, 'paid')
-      if (auth?.route !== 'api') throw new Error('Missing paid proof')
-      room = true
-      setSystemTime(new Date(now + 1))
-      expect(
-        await native.chooseAccount(paidRetry, 'second-request'),
-      ).toBeUndefined()
-      await runtime.drainQuotaPublications()
-      expect(save).toHaveBeenCalledTimes(2)
-      expect(runtime.quotaObservations.get('main')).toBeUndefined()
-      await expect(
-        native.admitRequest?.({
-          ...context(auth.provenance),
-          hostRequestId: paidScope.hostRequestId,
-          accountId: 'paid',
-          route: 'api',
-        }),
-      ).rejects.toThrow('policy changed before dispatch')
-    })
-  })
-
-  test('the chooser tries a subscription that becomes eligible during its paid poll', async () => {
-    const fixture = await local()
-    await fixture.runtime.addApi({
-      routeId: 'paid',
-      apiKey: 'synthetic-api-key',
-      baseURL: 'https://api-route.invalid',
-      authHeader: 'x-api-key',
-    })
-    let alternate: string | undefined
-    let polls = 0
-    const native = sourceWithQuotaReply(fixture, async () => {
-      polls++
-      alternate ??= await addPaidTestSubscription(fixture)
-      return { five_hour: { utilization: 100, resets_at: futureQuotaReset() } }
-    })
-    const chosen = await native.chooseAccount(
-      paidRetry,
-      paidScope.hostRequestId,
-    )
-    expect(alternate).toBeDefined()
-    expect(chosen).toBe(alternate)
-    expect(polls).toBe(1)
-  })
-
   test.each([
     'saved poll zero',
     'restart with a saved poll zero',
     'past reset',
     'missing reset',
     'live header zero',
-    'reset passes before dispatch',
-    'newer agreeing evidence before dispatch',
+    'newer room before dispatch',
     'interrupted paid read',
     'proven poll zero',
   ] as const)(
@@ -9677,14 +9316,11 @@ describe('OC2 source over actual native services', () => {
             ? new Date(now - 60_000).toISOString()
             : scenario === 'missing reset'
               ? undefined
-              : scenario === 'reset passes before dispatch'
-                ? new Date(now + 1000).toISOString()
-                : futureReset
+              : futureReset
         const provesInitially =
           scenario === 'proven poll zero' ||
           scenario === 'interrupted paid read' ||
-          scenario === 'newer agreeing evidence before dispatch' ||
-          scenario === 'reset passes before dispatch'
+          scenario === 'newer room before dispatch'
         const polls: string[] = []
         const transport = Object.assign(
           async (input: Parameters<typeof fetch>[0]) => {
@@ -9769,40 +9405,35 @@ describe('OC2 source over actual native services', () => {
           (await runtime.read()).accounts.find(({ id }) => id === 'main')?.quota
             ?.five_hour?.remainingPercent,
         ).toBe(0)
-        if (
-          scenario === 'reset passes before dispatch' ||
-          scenario === 'newer agreeing evidence before dispatch'
-        ) {
+        if (scenario === 'newer room before dispatch') {
           const admit = native.admitRequest!.bind(native)
           const intercept = spyOn(native, 'admitRequest').mockImplementation(
             async (...args) => {
               if (args[0].route === 'api') {
                 setSystemTime(new Date(now + 1000))
-                if (scenario === 'newer agreeing evidence before dispatch') {
-                  const auth = await runtime.authorizeLocal('main')
-                  if (auth.status !== 'usable')
-                    throw new Error('Missing local OAuth')
-                  expect(
-                    await runtime.publishLocal(auth.subject, {
-                      quota: {
-                        accountIdentity: identity,
-                        source: 'poll',
+                const auth = await runtime.authorizeLocal('main')
+                if (auth.status !== 'usable')
+                  throw new Error('Missing local OAuth')
+                expect(
+                  await runtime.publishLocal(auth.subject, {
+                    quota: {
+                      accountIdentity: identity,
+                      source: 'poll',
+                      checkedAt: now + 1000,
+                      five_hour: {
+                        usedPercent: 20,
+                        remainingPercent: 80,
                         checkedAt: now + 1000,
-                        five_hour: {
-                          usedPercent: 100,
-                          remainingPercent: 0,
-                          checkedAt: now + 1000,
-                          resetsAt: futureReset,
-                        },
-                        seven_day: {
-                          usedPercent: 50,
-                          remainingPercent: 50,
-                          checkedAt: now + 1000,
-                        },
+                        resetsAt: futureReset,
                       },
-                    }),
-                  ).toBe(true)
-                }
+                      seven_day: {
+                        usedPercent: 50,
+                        remainingPercent: 50,
+                        checkedAt: now + 1000,
+                      },
+                    },
+                  }),
+                ).toBe(true)
               }
               await admit(...args)
             },
@@ -9822,7 +9453,7 @@ describe('OC2 source over actual native services', () => {
         if (
           scenario === 'proven poll zero' ||
           scenario === 'interrupted paid read' ||
-          scenario === 'newer agreeing evidence before dispatch'
+          scenario === 'newer room before dispatch'
         ) {
           expect(dispatched?.ok).toBe(true)
           expect(send).toHaveBeenCalledTimes(1)
@@ -9841,6 +9472,12 @@ describe('OC2 source over actual native services', () => {
           expect(send).not.toHaveBeenCalled()
         }
         expect(polls).toEqual([core.QUOTA_URL])
+        if (scenario === 'newer room before dispatch') {
+          expect(await native.chooseAccount(paidRetry, 'next-request')).toBe(
+            'paid',
+          )
+          expect(polls).toEqual([core.QUOTA_URL, core.QUOTA_URL])
+        }
         expect(
           runtime.quotaObservations.get('main')?.entry.quota.seven_day
             ?.remainingPercent,
@@ -10135,6 +9772,7 @@ describe('OC2 source over actual native services', () => {
   async function savedZeroBeforeTerminalHold(
     savedSource: 'headers' | 'poll' = 'headers',
     weeklyFloorAfterPoll = false,
+    enforceFiveHourFloor = false,
   ) {
     const fixture = await local()
     const now = Math.floor(Date.now() / 1000) * 1000
@@ -10222,11 +9860,13 @@ describe('OC2 source over actual native services', () => {
           policyStorage: {
             ...view.policyStorage,
             routing: { ...view.policyStorage.routing, waitForReset: true },
-            ...(weeklyFloorAfterPoll && {
+            ...((weeklyFloorAfterPoll || enforceFiveHourFloor) && {
               quota: {
                 ...view.policyStorage.quota,
                 enabled: true,
-                minimumRemaining: { five_hour: 0, seven_day: 20 },
+                minimumRemaining: weeklyFloorAfterPoll
+                  ? { five_hour: 0, seven_day: 20 }
+                  : { five_hour: 1 },
               },
             }),
           },
@@ -10279,7 +9919,7 @@ describe('OC2 source over actual native services', () => {
     'OpenCode 2 chooses main instead of a terminal hold when the poll after a restart disproves a saved %s zero',
     async (savedSource) => {
       const { afterRestart, checkedAt, polls } =
-        await savedZeroBeforeTerminalHold(savedSource)
+        await savedZeroBeforeTerminalHold(savedSource, false, true)
       setSystemTime(new Date(checkedAt))
       // Read before the poll, both logins wait for a known reset. The paid
       // route's poll shows main has half of its window left, so main serves.

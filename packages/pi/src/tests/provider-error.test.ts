@@ -8,7 +8,6 @@ import type {
   AccountStorage,
   NativeCustodyClient,
 } from '@cortexkit/anthropic-auth-core'
-import * as Core from '@cortexkit/anthropic-auth-core'
 import {
   __setLogTestSink,
   getLogLevel,
@@ -20,15 +19,12 @@ import type { ScopedInventoryRow } from '@cortexkit/claustrum-client'
 import { mutateVaultRoster } from '@cortexkit/common-auth/claustrum'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import type { Api, Context, Model } from '@earendil-works/pi-ai'
-import { isRetryableAssistantError } from '@earendil-works/pi-ai/compat'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
 import type { TestGate } from '../../../core/src/tests/test-lifetime.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
-import { PiCacheKeep } from '../cachekeep.ts'
 import { forgetPiLaneStarts, queuePiLaneStart } from '../lane-start.ts'
 import { closePiNativeRuntime, getPiNativeRuntime } from '../native.ts'
 import {
-  __executePiWithFallbackForTest,
   __setPiQuotaCallPauseForTest,
   streamCortexKitAnthropic,
 } from '../stream.ts'
@@ -82,8 +78,6 @@ const vaultAccess = (version: number) =>
 const RELAY_TOKEN = 'synthetic-private-relay-token-41c7'
 const MAIN_ACCESS = 'sk-ant-oat01-synthetic-pi-provider-error-main'
 const PAID_KEY = 'synthetic-pi-paid-api-key-2e93'
-const PAID_PROOF_REFUSAL =
-  'Subscription usage changed before the paid API key was used; retrying with a fresh account choice.'
 const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGlj'
 const UNRELATED_BEARER_VALUE = 'synthetic-unrelated-bearer-echo'
 
@@ -539,7 +533,7 @@ function exhaustedPaidQuota(reset = Date.now() + 3600_000, weekly = 100) {
   })
 }
 
-test('Pi does not send a paid request after a newer usage reading shows room', async () => {
+test('Pi sends on its paid poll despite a newer room reading and polls again for the next request', async () => {
   const { directory } = await paidFixture()
   let now = Date.now()
   const clock = spyOn(Date, 'now').mockImplementation(() => now)
@@ -582,137 +576,44 @@ test('Pi does not send a paid request after a newer usage reading shows room', a
   expect(apiAuthorization).toHaveBeenCalledTimes(1)
   expect(polls).toBe(2)
   expect(main?.quota?.five_hour?.remainingPercent).toBe(90)
-  expect(requests).toEqual([`Bearer ${MAIN_ACCESS}`])
-  expect(result.errorMessage).toContain(PAID_PROOF_REFUSAL)
+  expect(requests).toEqual([`Bearer ${MAIN_ACCESS}`, `Bearer ${PAID_KEY}`])
+  expect(result.content).toEqual([{ type: 'text', text: 'paid reply' }])
+
+  const second = await streamCortexKitAnthropic(model, context).result()
+  expect(second.errorMessage).toContain('HTTP 429')
+  expect(polls).toBe(3)
+  expect(apiAuthorization).toHaveBeenCalledTimes(1)
+  expect(requests).toEqual([
+    `Bearer ${MAIN_ACCESS}`,
+    `Bearer ${PAID_KEY}`,
+    `Bearer ${MAIN_ACCESS}`,
+  ])
 })
 
-for (const [newer, outcome] of [
-  ['agrees', 'is confirmed by a newer reading'],
-  ['rounds reset', 'is confirmed by a whole-second reading'],
-  ['changes reset', 'is dropped after a changed reset'],
-  ['expires', 'is dropped after it expires'],
-] as const) {
-  test(`Pi paid handoff when its usage proof ${outcome}`, async () => {
-    const { storagePath } = await paidFixture()
-    let now = Date.now()
-    const wholeSecondReset = Math.floor(now / 1000) * 1000 + 60_000
-    const reset = wholeSecondReset + 321
-    const agrees = newer === 'agrees' || newer === 'rounds reset'
-    const newerReset =
-      newer === 'rounds reset'
-        ? wholeSecondReset
-        : newer === 'agrees'
-          ? reset
-          : reset + 60_000
-    const clock = spyOn(Date, 'now').mockImplementation(() => now)
-    deferCleanup(() => clock.mockRestore())
-    const runtime = await getPiNativeRuntime(storagePath).service()
-    const authorize = runtime.authorizeApi.bind(runtime)
-    let updated = false
-    const apiAuthorization = spyOn(runtime, 'authorizeApi').mockImplementation(
-      async (...args) => {
-        const credential = await authorize(...args)
-        if (!updated) {
-          updated = true
-          now = newer === 'expires' ? reset : now + 1_000
-          if (newer !== 'expires') await runtime.fetchQuota('main')
-        }
-        return credential
-      },
-    )
-    deferCleanup(() => apiAuthorization.mockRestore())
-    const requests: string[] = []
-    let polls = 0
-    useFetch(async (url, init) => {
-      if (url.includes('/api/oauth/usage')) {
-        polls++
-        return exhaustedPaidQuota(
-          updated ? newerReset : reset,
-          agrees ? 20 : 100,
-        )
-      }
-      if (!url.includes('/messages')) return new Response('{}', { status: 503 })
-      const authorization = authorizationOf(init)
-      requests.push(authorization)
-      return authorization === `Bearer ${PAID_KEY}`
-        ? eventStream(healthy('paid reply'))
-        : jsonError(429, 'rate_limit_error', MAIN_ACCESS)
-    })
-
-    const result = await streamCortexKitAnthropic(model, context).result()
-    expect(apiAuthorization).toHaveBeenCalledTimes(1)
-    expect(polls).toBe(newer === 'expires' ? 1 : 2)
-    expect(requests).toEqual([
-      `Bearer ${MAIN_ACCESS}`,
-      ...(agrees ? [`Bearer ${PAID_KEY}`] : []),
-    ])
-    if (agrees) {
-      expect(result.stopReason).toBe('stop')
-      expect(result.content).toEqual([{ type: 'text', text: 'paid reply' }])
-    } else {
-      expect(result.stopReason).toBe('error')
-      expect(result.errorMessage).toContain(PAID_PROOF_REFUSAL)
-    }
-  })
-}
-
-test('Pi returns a local 429 on a dropped proof, then retries in fallback-first order', async () => {
+test('Pi fallback-first tries a newly eligible subscription before polling for the paid key', async () => {
   const { storagePath } = await paidFixture(PAID_KEY, undefined, {
     mode: 'fallback-first',
   })
-  let now = Date.now()
-  const reset = now + 60_000
-  const clock = spyOn(Date, 'now').mockImplementation(() => now)
-  deferCleanup(() => clock.mockRestore())
-  const native = getPiNativeRuntime(storagePath)
-  const runtime = await native.service()
-  const authorize = runtime.authorizeApi.bind(runtime)
-  const apiAuthorization = spyOn(runtime, 'authorizeApi').mockImplementation(
-    async (...args) => {
-      const credential = await authorize(...args)
-      now = reset
-      await addSubscription(storagePath, 'backup', BACKUP_ACCESS, true)
-      return credential
-    },
-  )
-  deferCleanup(() => apiAuthorization.mockRestore())
+  const runtime = await getPiNativeRuntime(storagePath).service()
+  const refresh = spyOn(runtime, 'fetchQuota')
+  deferCleanup(() => refresh.mockRestore())
   const requests: string[] = []
   useFetch(async (url, init) => {
-    const authorization = authorizationOf(init)
-    if (url.includes('/api/oauth/usage'))
-      return authorization === `Bearer ${BACKUP_ACCESS}`
-        ? usageReading(10, 10)
-        : exhaustedPaidQuota(reset)
+    if (url.includes('/api/oauth/usage')) return usageReading(10, 10)
     if (!url.includes('/messages')) return new Response('{}', { status: 503 })
-    requests.push(authorization)
-    if (authorization === `Bearer ${BACKUP_ACCESS}`)
-      return eventStream(healthy('backup reply'))
-    return authorization === `Bearer ${PAID_KEY}`
-      ? eventStream(healthy('paid reply'))
-      : jsonError(429, 'rate_limit_error', MAIN_ACCESS)
+    const bearer = authorizationOf(init)
+    requests.push(bearer)
+    if (bearer === `Bearer ${MAIN_ACCESS}`) {
+      await addSubscription(storagePath, 'backup', BACKUP_ACCESS, true)
+      return jsonError(429, 'rate_limit_error', MAIN_ACCESS)
+    }
+    return eventStream(healthy('backup reply'))
   })
 
-  const response = await __executePiWithFallbackForTest({
-    model,
-    context,
-    storagePath,
-  })
-  expect(apiAuthorization).toHaveBeenCalledTimes(1)
-  expect(requests).toEqual([`Bearer ${MAIN_ACCESS}`])
-  expect(response.status).toBe(429)
-  expect(Object.fromEntries(response.headers)).toEqual({
-    'content-type': 'application/json',
-    'retry-after': '1',
-  })
-  expect(await response.json()).toEqual({
-    type: 'error',
-    error: { type: 'rate_limit_error', message: PAID_PROOF_REFUSAL },
-  })
-  const retry = await runModel(model.id, 'pi-fallback-first-paid-retry')
-  expect(retry.stopReason).toBe('stop')
-  expect(retry.content).toEqual([{ type: 'text', text: 'backup reply' }])
+  const result = await runModel(model.id, 'pi-fallback-first-new-subscription')
+  expect(result.content).toEqual([{ type: 'text', text: 'backup reply' }])
   expect(requests).toEqual([`Bearer ${MAIN_ACCESS}`, `Bearer ${BACKUP_ACCESS}`])
-  expect(apiAuthorization).toHaveBeenCalledTimes(1)
+  expect(refresh.mock.calls.filter((args) => args[5])).toHaveLength(0)
 })
 
 for (const customEndpoint of [false, true]) {
@@ -1081,63 +982,38 @@ function stickyPaidRefusal(reset: number, body?: ReadableStream<Uint8Array>) {
   )
 }
 
-for (const stage of ['roster refresh', 'paid authorization'] as const) {
-  test(`Pi sticky migration handles a subscription that becomes ready during ${stage}`, async () => {
-    const { storagePath } = await paidFixture(
-      PAID_KEY,
-      undefined,
-      stickyBalanced,
-    )
-    const native = getPiNativeRuntime(storagePath)
-    let refused = false
-    let added = false
-    const addBackup = async () => {
-      added = true
-      await addSubscription(storagePath, 'backup', BACKUP_ACCESS, true)
-    }
-    if (stage === 'roster refresh') {
-      const readView = native.view.bind(native)
-      const view = spyOn(native, 'view').mockImplementation(async (...args) => {
-        if (refused && !added) await addBackup()
-        return readView(...args)
-      })
-      deferCleanup(() => view.mockRestore())
-    } else {
-      const runtime = await native.service()
-      const authorize = runtime.authorizeApi.bind(runtime)
-      const auth = spyOn(runtime, 'authorizeApi').mockImplementation(
-        async (...args) => {
-          const credential = await authorize(...args)
-          if (!added) await addBackup()
-          return credential
-        },
-      )
-      deferCleanup(() => auth.mockRestore())
-    }
-
-    const reset = Date.now() + 3_600_000
-    const record = routingFetch(
-      () => {
-        refused = true
-        return stickyPaidRefusal(reset)
-      },
-      () => (refused ? exhaustedPaidQuota(reset) : usageReading(10, 10)),
-    )
-    const result = await runModel(model.id, `pi-sticky-paid-${stage}`)
-    expect(added).toBe(true)
-    if (stage === 'paid authorization') {
-      expect(record.models).toEqual([`Bearer ${MAIN_ACCESS}`])
-      expect(result.stopReason).toBe('error')
-      expect(result.errorMessage).toContain(PAID_PROOF_REFUSAL)
-      const retry = await runModel(model.id, `pi-sticky-paid-${stage}`)
-      expect(retry.stopReason).toBe('stop')
-    } else expect(result.stopReason).toBe('stop')
-    expect(record.models).toEqual([
-      `Bearer ${MAIN_ACCESS}`,
-      `Bearer ${BACKUP_ACCESS}`,
-    ])
+test('Pi sticky migration handles a subscription that becomes ready during roster refresh', async () => {
+  const { storagePath } = await paidFixture(PAID_KEY, undefined, stickyBalanced)
+  const native = getPiNativeRuntime(storagePath)
+  let refused = false
+  let added = false
+  const addBackup = async () => {
+    added = true
+    await addSubscription(storagePath, 'backup', BACKUP_ACCESS, true)
+  }
+  const readView = native.view.bind(native)
+  const view = spyOn(native, 'view').mockImplementation(async (...args) => {
+    if (refused && !added) await addBackup()
+    return readView(...args)
   })
-}
+  deferCleanup(() => view.mockRestore())
+
+  const reset = Date.now() + 3_600_000
+  const record = routingFetch(
+    () => {
+      refused = true
+      return stickyPaidRefusal(reset)
+    },
+    () => (refused ? exhaustedPaidQuota(reset) : usageReading(10, 10)),
+  )
+  const result = await runModel(model.id, 'pi-sticky-roster-refresh')
+  expect(added).toBe(true)
+  expect(result.stopReason).toBe('stop')
+  expect(record.models).toEqual([
+    `Bearer ${MAIN_ACCESS}`,
+    `Bearer ${BACKUP_ACCESS}`,
+  ])
+})
 
 test('Pi sticky migration sends to a ready subscription without waiting for the refused body to cancel', async () => {
   const { storagePath } = await paidFixture(PAID_KEY, undefined, stickyBalanced)
@@ -1186,143 +1062,28 @@ test('Pi sticky migration sends to a ready subscription without waiting for the 
   expect(result.stopReason).toBe('stop')
 })
 
-test('Pi asks shared routing again on the next attempt after paid proof is dropped', async () => {
-  const { storagePath } = await paidFixture(PAID_KEY, undefined, stickyBalanced)
-  const chosenAccess = 'sk-ant-oat01-synthetic-pi-routing-chosen'
-  const mainIdentity = fixtureAccountIdentity('main')
-  const backupIdentity = fixtureAccountIdentity('backup')
-  const chosenIdentity = fixtureAccountIdentity('chosen')
-  const routingKey = Symbol.for('cortexkit.routing')
-  const globals = globalThis as Record<symbol, unknown>
-  const previous = globals[routingKey]
-  const offers: string[][] = []
-  const reports: unknown[] = []
-  let added = false
-  globals[routingKey] = () => ({
-    accountFor: async (request: {
-      mode?: string
-      candidates: { accounts: { account_id: string }[] }
-    }) => {
-      if (request.mode === 'continue') return undefined
-      offers.push(
-        request.candidates.accounts.map(({ account_id }) => account_id),
-      )
-      return {
-        account_id: added ? chosenIdentity : mainIdentity,
-        credential_id: 'local',
-      }
-    },
-    report: (event: unknown) => reports.push(event),
-  })
-  deferCleanup(() => {
-    if (previous === undefined) delete globals[routingKey]
-    else globals[routingKey] = previous
-  })
-  const runtime = await getPiNativeRuntime(storagePath).service()
-  const bill = spyOn(Core, 'observeAnthropicBillingResponse')
-  const failedBill = spyOn(Core, 'reportAnthropicBillingFailure')
-  const headers = spyOn(Core, 'quotaExhaustionFromHeaders')
-  const publishApi = spyOn(runtime, 'publishApi')
-  const thread = spyOn(Core, 'prepareMessageThreadRequest')
-  const keep = spyOn(PiCacheKeep.prototype, 'trackAccepted')
-  const preserve = spyOn(PiCacheKeep.prototype, 'preserveTurn')
-  const diagnostics = spyOn(Core, 'buildCacheDiagnosticsRecord')
-  const retain = spyOn(Core.StickyQuotaRetryCounter.prototype, 'retain')
-  const clear = spyOn(Core.StickyQuotaRetryCounter.prototype, 'clear')
-  const observers = [
-    bill,
-    failedBill,
-    headers,
-    publishApi,
-    thread,
-    keep,
-    preserve,
-    diagnostics,
-    retain,
-    clear,
-  ]
-  deferCleanup(() => {
-    for (const observer of observers) observer.mockRestore()
-  })
-  const observations = () => observers.map(({ mock }) => mock.calls.length)
-  let atHandoff: number[] | undefined
-  let reportsAtHandoff = -1
-  const authorize = runtime.authorizeApi.bind(runtime)
-  const auth = spyOn(runtime, 'authorizeApi').mockImplementation(
-    async (...args) => {
-      const credential = await authorize(...args)
-      if (!added) {
-        await addSubscription(storagePath, 'backup', BACKUP_ACCESS)
-        await addSubscription(storagePath, 'chosen', chosenAccess)
-        added = true
-        atHandoff = observations()
-        reportsAtHandoff = reports.length
-      }
-      return credential
-    },
-  )
-  deferCleanup(() => auth.mockRestore())
-  let refused = false
-  const reset = Date.now() + 3_600_000
-  const record = routingFetch(
-    () => {
-      refused = true
-      return stickyPaidRefusal(reset)
-    },
-    () => (refused ? exhaustedPaidQuota(reset) : usageReading(10, 10)),
-  )
-  const result = await runModel(model.id, 'pi-shared-paid-retry')
-  expect(auth).toHaveBeenCalledTimes(1)
-  expect(offers).toEqual([[mainIdentity]])
-  expect(record.models).toEqual([`Bearer ${MAIN_ACCESS}`])
-  expect(result.stopReason).toBe('error')
-  expect(result.errorMessage).toContain('429')
-  expect(result.errorMessage).toContain(PAID_PROOF_REFUSAL)
-  expect(isRetryableAssistantError(result)).toBe(true)
-  expect(observations()).toEqual(atHandoff!)
-  expect(reports).toHaveLength(reportsAtHandoff)
-  const retry = await runModel(model.id, 'pi-shared-paid-retry')
-  expect(offers).toHaveLength(2)
-  expect(offers[1]).toEqual(
-    expect.arrayContaining([backupIdentity, chosenIdentity]),
-  )
-  expect(record.models).toEqual([
-    `Bearer ${MAIN_ACCESS}`,
-    `Bearer ${chosenAccess}`,
-  ])
-  expect(retry.stopReason).toBe('stop')
-})
-
 for (const mode of [
   'main-first',
   'fallback-first',
   'sticky-balanced',
 ] as const) {
   test(`Pi ${mode} keeps the original provider refusal when the paid poll finds room on main`, async () => {
-    const { storagePath } = await paidFixture(PAID_KEY, undefined, { mode })
+    await paidFixture(PAID_KEY, undefined, { mode })
     const reset = Date.now() + 3_600_000
     let refused = false
-    let added = false
     const record = routingFetch(
       () => {
         refused = true
         return stickyPaidRefusal(reset)
       },
-      async () => {
-        if (refused && !added) {
-          await addSubscription(storagePath, 'backup', BACKUP_ACCESS)
-          added = true
-        }
-        return usageReading(10, 10)
-      },
+      () => usageReading(10, 10),
     )
     const result = await runModel(model.id, `pi-paid-room-${mode}`)
-    expect(added).toBe(true)
+    expect(refused).toBe(true)
     expect(record.models).toEqual([`Bearer ${MAIN_ACCESS}`])
     expect(result.stopReason).toBe('error')
     expect(result.errorMessage).toContain('HTTP 429')
     expect(result.errorMessage).toContain('rate_limit_error')
-    expect(result.errorMessage).not.toContain(PAID_PROOF_REFUSAL)
   })
 }
 

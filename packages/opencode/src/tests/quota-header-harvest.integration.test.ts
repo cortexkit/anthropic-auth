@@ -460,69 +460,12 @@ describe('auth.loader', () => {
       })
     }
 
-    for (const change of [
-      'room in the proved window',
-      'room only in the other window',
-      'an agreeing whole-second reset',
-      'a changed reset',
-      'a token rotation of the same login',
-      'a replacement login for the same account',
-      'a replacement login under shared routing',
-      'a newly eligible fallback',
-      'a newly eligible fallback under sticky routing',
-      'a replacement login and a newly eligible fallback in fallback-first mode',
-      'a discarded quota save',
-    ] as const) {
-      test(`OC1 paid handoff rechecks ${change}`, async () => {
-        const sticky =
-          change === 'a newly eligible fallback under sticky routing'
-        const fallbackFirst =
-          change ===
-          'a replacement login and a newly eligible fallback in fallback-first mode'
-        const enableFallback =
-          sticky || fallbackFirst || change === 'a newly eligible fallback'
-        await useTempAccountFile(
-          harvestStorage(
-            [
-              ...(enableFallback
-                ? createFallbackStorage().accounts.map((account) => ({
-                    ...account,
-                    enabled: false,
-                  }))
-                : []),
-              apiFallbackForHeaderTests,
-            ],
-            sticky || fallbackFirst
-              ? {
-                  routing: {
-                    mode: sticky ? 'sticky-balanced' : 'fallback-first',
-                  },
-                  ...(sticky && { quota: { enabled: true } }),
-                }
-              : {},
-          ),
-        )
+    for (const change of ['newer room', 'discarded save'] as const) {
+      test(`OC1 sends on its paid poll despite ${change}`, async () => {
+        await useTempAccountFile(harvestStorage([apiFallbackForHeaderTests]))
         const lifetime = bodyLifetime()
-        const sharedRouting =
-          change === 'a replacement login under shared routing'
-        const replacement =
-          sharedRouting ||
-          fallbackFirst ||
-          change === 'a replacement login for the same account'
-        const rotation = change === 'a token rotation of the same login'
-        const advise = mock(async () => null)
-        const report = mock(() => {})
-        if (sharedRouting) {
-          const key = Symbol.for('cortexkit.routing')
-          const prior = Object.getOwnPropertyDescriptor(globalThis, key)
-          Reflect.set(globalThis, key, () => ({ accountFor: advise, report }))
-          lifetime.deferCleanup(() => {
-            if (prior) Object.defineProperty(globalThis, key, prior)
-            else Reflect.deleteProperty(globalThis, key)
-          })
-        }
         let discardedSave = false
-        if (change === 'a discarded quota save') {
+        if (change === 'discarded save') {
           const factory = Core.createNativeAccountRuntime
           const factorySpy = spyOn(
             Core,
@@ -548,110 +491,31 @@ describe('auth.loader', () => {
         }
         const plugin = await getPlugin()
         const { quotaManager } = getPluginTestHandles(plugin)
-        let provingPolls = 0
-        const refreshMain = quotaManager.refreshMain.bind(quotaManager)
-        const refresh = spyOn(quotaManager, 'refreshMain').mockImplementation(
-          (...args) => {
-            if (args[4]) provingPolls++
-            return refreshMain(...args)
-          },
-        )
-        lifetime.deferCleanup(() => refresh.mockRestore())
-        const bill = spyOn(Core, 'withAnthropicBilling')
-        const harvest = spyOn(Core, 'quotaExhaustionFromHeaders')
-        const thread = spyOn(Core, 'prepareMessageThreadRequest')
-        const keep = spyOn(Core.CacheKeepManager.prototype, 'track')
-        const diagnostics = spyOn(Core, 'buildCacheDiagnosticsRecord')
-        const retain = spyOn(Core.StickyQuotaRetryCounter.prototype, 'retain')
-        const clear = spyOn(Core.StickyQuotaRetryCounter.prototype, 'clear')
-        const observers = [
-          bill,
-          harvest,
-          thread,
-          keep,
-          diagnostics,
-          retain,
-          clear,
-        ]
-        lifetime.deferCleanup(() => {
-          for (const observer of observers) observer.mockRestore()
-        })
-        const observations = () =>
-          [...observers, report].map(({ mock }) => mock.calls.length)
         const entered = lifetime.gate()
         const release = lifetime.gate()
-        const sends: Array<string | null> = []
-        const polls: Array<string | null> = []
-        const wholeSecondReset = Math.floor(Date.now() / 1000) * 1000 + 3600_000
-        const reset = new Date(wholeSecondReset + 321).toISOString()
-        const nextReset = new Date(Date.now() + 7200_000).toISOString()
-        const newerReset =
-          change === 'a changed reset'
-            ? nextReset
-            : change === 'an agreeing whole-second reset'
-              ? new Date(wholeSecondReset).toISOString()
-              : reset
+        const events: string[] = []
+        let now = Date.now()
+        const clock = spyOn(Date, 'now').mockImplementation(() => now)
+        lifetime.deferCleanup(() => clock.mockRestore())
+        const reset = new Date(now + 3600_000).toISOString()
+        let room = false
         globalThis.fetch = mock(
           withNativeAdmission(
             (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-              const authorization = new Headers(init?.headers).get(
-                'authorization',
-              )
               if (extractUrl(input) === QUOTA_URL) {
-                if (
-                  sticky &&
-                  authorization === 'Bearer sk-ant-oat01-fallback-access'
-                )
-                  return Response.json({
-                    five_hour: { utilization: 20, resets_at: reset },
-                    seven_day: { utilization: 20, resets_at: nextReset },
-                  })
-                polls.push(authorization)
+                events.push(room ? 'poll: room' : 'poll: exhausted')
                 return Response.json({
-                  five_hour: {
-                    utilization:
-                      sticky && sends.length === 0
-                        ? 20
-                        : polls.length > 1 &&
-                            (change === 'room in the proved window' ||
-                              replacement)
-                          ? 20
-                          : 100,
-                    resets_at: polls.length > 1 ? newerReset : reset,
-                  },
-                  ...((sticky || polls.length > 1) && {
-                    seven_day: { utilization: 20, resets_at: nextReset },
-                  }),
+                  five_hour: { utilization: room ? 20 : 100, resets_at: reset },
                 })
               }
-              sends.push(authorization)
-              if (authorization === 'Bearer header-key')
+              if (
+                new Headers(init?.headers).get('authorization') ===
+                'Bearer header-key'
+              ) {
+                events.push('paid')
                 return new Response('paid')
-              if (authorization === 'Bearer sk-ant-oat01-fallback-access')
-                return new Response('subscription')
-              if (authorization === 'Bearer sk-ant-oat01-new-epoch')
-                return new Response('replacement main')
-              if (sharedRouting || sticky)
-                return Response.json(
-                  {
-                    type: 'error',
-                    error: {
-                      type: 'rate_limit_error',
-                      message: 'primary refused',
-                    },
-                  },
-                  {
-                    status: 429,
-                    headers: sticky
-                      ? {
-                          'anthropic-ratelimit-unified-5h-status': 'rejected',
-                          'anthropic-ratelimit-unified-5h-reset': String(
-                            wholeSecondReset / 1000,
-                          ),
-                        }
-                      : { 'retry-after': '5' },
-                  },
-                )
+              }
+              events.push('main')
               return new Response('primary refused', { status: 429 })
             },
           ),
@@ -660,32 +524,28 @@ describe('auth.loader', () => {
           async () => ({ type: 'oauth' as const, ...syntheticMainHostAuth() }),
           { models: {} },
         )
-        const loadThinking = RefusalFallbackRoundEngine.prototype.loadThinking
-        let handedOff = false
-        const spy = spyOn(
-          RefusalFallbackRoundEngine.prototype,
-          'loadThinking',
-        ).mockImplementation(async function (
-          this: RefusalFallbackRoundEngine,
-          sessionId,
-        ) {
-          if (
-            provingPolls === 1 &&
-            !handedOff &&
-            change !== 'a discarded quota save'
+        if (change === 'newer room') {
+          const loadThinking = RefusalFallbackRoundEngine.prototype.loadThinking
+          const hold = spyOn(
+            RefusalFallbackRoundEngine.prototype,
+            'loadThinking',
+          ).mockImplementation(async function (
+            this: RefusalFallbackRoundEngine,
+            sessionId,
           ) {
-            handedOff = true
-            entered.open()
-            await release.wait
-          }
-          return loadThinking.call(this, sessionId)
-        })
-        lifetime.deferCleanup(() => spy.mockRestore())
+            if (events.at(-1) === 'poll: exhausted') {
+              entered.open()
+              await release.wait
+            }
+            return loadThinking.call(this, sessionId)
+          })
+          lifetime.deferCleanup(() => hold.mockRestore())
+        }
         const send = (): Promise<Response> =>
           loader.fetch(MESSAGES_URL, {
             method: 'POST',
             headers: {
-              'x-session-affinity': 'ses_paid_recheck',
+              'x-session-affinity': 'ses_paid_decision',
               'x-cortexkit-request-class': 'main',
             },
             body: JSON.stringify({
@@ -696,129 +556,36 @@ describe('auth.loader', () => {
           })
         const pending = send()
         lifetime.trackDetached(pending)
-        let beforeHandoff: number[] | undefined
-        let asksAtHandoff = 0
-        try {
-          if (change !== 'a discarded quota save') await entered.wait
-          if (replacement) {
-            await replacePoolMainLogin(
-              {
-                access: 'sk-ant-oat01-new-epoch',
-                refresh: 'new-epoch-refresh',
-                expires: Date.now() + 8 * 60 * 60_000,
-              },
-              { sameAccount: true },
-            )
-          }
-          if (rotation) {
-            await refreshPoolMainElsewhere({
-              ...syntheticMainHostAuth(),
-              access: ['sk', 'ant', 'oat01', 'paid-proof-rotation'].join('-'),
-            })
-          }
-          if (enableFallback) {
-            if (!testContext.migratedPool)
-              throw new Error('Missing serving pool')
-            const runtime = createNativeAccountRuntime({
-              paths: testContext.migratedPool.paths,
-              host: 'opencode',
-            })
-            try {
-              await runtime.setEnabled('fallback-1', true)
-              if (sticky) {
-                const fallback = await runtime.authorizeLocal('fallback-1')
-                if (fallback.status !== 'usable')
-                  throw new Error('Missing fallback login')
-                await runtime.fetchQuota('fallback-1', globalThis.fetch)
-                await runtime.drainQuotaPublications()
-              }
-            } finally {
-              runtime.close()
-            }
-          } else if (
-            !replacement &&
-            !rotation &&
-            change !== 'a discarded quota save'
-          ) {
+        if (change === 'newer room') {
+          try {
+            await entered.wait
+            expect(events).toEqual(['main', 'poll: exhausted'])
+            room = true
+            now += 1_000
             await quotaManager.refreshMain(poolMainIdentity(), '')
-            expect(polls).toHaveLength(2)
+            expect(
+              quotaManager.getMain(poolMainIdentity())?.quota.five_hour
+                ?.remainingPercent,
+            ).toBe(80)
+          } finally {
+            release.open()
           }
-          beforeHandoff = observations()
-          asksAtHandoff = advise.mock.calls.length
-        } finally {
-          release.open()
         }
-        const response = await pending
-        const main = 'Bearer sk-ant-oat01-main-access'
-        switch (change) {
-          case 'room in the proved window':
-          case 'a changed reset':
-          case 'a replacement login for the same account':
-          case 'a replacement login under shared routing':
-          case 'a newly eligible fallback':
-          case 'a newly eligible fallback under sticky routing':
-          case 'a replacement login and a newly eligible fallback in fallback-first mode':
-            expect(sends).toEqual([main])
-            expect(provingPolls).toBe(1)
-            if (!sticky)
-              expect(polls).toEqual(
-                change === 'room in the proved window' ||
-                  change === 'a changed reset'
-                  ? [main, main]
-                  : [main],
-              )
-            expect(response.status).toBe(429)
-            expect(Object.fromEntries(response.headers)).toEqual({
-              'content-type': 'application/json',
-              'retry-after': '1',
-            })
-            expect(await response.json()).toEqual({
-              type: 'error',
-              error: {
-                type: 'rate_limit_error',
-                message:
-                  'Subscription usage changed before the paid API key was used; retrying with a fresh account choice.',
-              },
-            })
-            expect(observations()).toEqual(beforeHandoff!)
-            expect(advise).toHaveBeenCalledTimes(asksAtHandoff)
-            if (enableFallback || replacement || change === 'a changed reset') {
-              const next = await send()
-              expect(next.status).toBe(200)
-              expect(await next.text()).toBe(
-                enableFallback
-                  ? 'subscription'
-                  : replacement
-                    ? 'replacement main'
-                    : 'paid',
-              )
-              if (sharedRouting)
-                expect(advise.mock.calls.length).toBeGreaterThan(asksAtHandoff)
-              if (change === 'a changed reset') expect(provingPolls).toBe(2)
-            }
-            break
-          case 'room only in the other window':
-          case 'an agreeing whole-second reset':
-            expect(sends).toEqual([main, 'Bearer header-key'])
-            expect(polls).toEqual([main, main])
-            expect(await response.text()).toBe('paid')
-            break
-          case 'a token rotation of the same login':
-            expect(sends).toEqual([
-              main,
-              `Bearer ${apiFallbackForHeaderTests.apiKey}`,
-            ])
-            expect(polls).toEqual([main])
-            expect(provingPolls).toBe(1)
-            expect(response.status).toBe(200)
-            expect(await response.text()).toBe('paid')
-            break
-          case 'a discarded quota save':
-            expect(discardedSave).toBe(true)
-            expect(sends).toEqual([main, 'Bearer header-key'])
-            expect(polls).toEqual([main])
-            expect(await response.text()).toBe('paid')
-            break
+        expect(await (await pending).text()).toBe('paid')
+        if (change === 'discarded save') {
+          expect(discardedSave).toBe(true)
+          expect(events).toEqual(['main', 'poll: exhausted', 'paid'])
+        } else {
+          expect(events).toEqual([
+            'main',
+            'poll: exhausted',
+            'poll: room',
+            'paid',
+          ])
+          const second = await send()
+          expect(second.status).toBe(429)
+          expect(await second.text()).toBe('primary refused')
+          expect(events.slice(4)).toEqual(['main', 'poll: room'])
         }
       })
     }
