@@ -108,7 +108,10 @@ test('vault provider-only stop lists exhausted windows without hiding sign-in pr
   const response = createNativeVaultNoRouteResponse(input)
   expect(response.status).toBe(429)
   const body = (await response.json()) as { error: { message: string } }
-  expect(body.error.message).toContain('Claude reports every account')
+  expect(body.error.message).toContain(
+    'last usage check found the included limit used up',
+  )
+  expect(body.error.message).not.toContain('Claude reports')
   expect(body.error.message).toContain(
     'Provider limits on other accounts (quota settings cannot raise these): 5-hour, weekly.',
   )

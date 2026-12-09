@@ -144,6 +144,12 @@ model weekly limit is used up and the last usage check shows extra usage still
 available. Anthropic may charge you for that request. Prime and keep-warm do
 not use this setting.
 
+For new local placements, subscriptions with included quota come first, then
+subscriptions with available extra usage, then eligible paid API keys. An
+existing sticky-balanced session can stay with its subscription on extra
+usage. This setting does not override your local quota floor or killswitch.
+When Thalamus names a login, Thalamus still owns the quota decision.
+
 ## Wait for a quota reset
 
 `wait_for_reset` is a boolean, **false by default**. Set it to `true` in the

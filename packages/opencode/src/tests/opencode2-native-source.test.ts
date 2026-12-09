@@ -4422,7 +4422,11 @@ for (const configured of [false, true]) {
   )
 }
 
-async function storage(owned = cleanups, waitForReset = false) {
+async function storage(
+  owned = cleanups,
+  waitForReset = false,
+  userSettings?: Record<string, unknown>,
+) {
   const parent = resolve(
     import.meta.dir,
     '../../../../node_modules/.cache/opencode2-native-source',
@@ -4461,15 +4465,16 @@ async function storage(owned = cleanups, waitForReset = false) {
   // an enrollment file on the machine running them.
   const settingsFile = join(directory, 'settings.jsonc')
   let settingsService: Awaited<ReturnType<typeof openSettingsService>>
-  if (waitForReset) {
+  if (waitForReset || userSettings) {
     await writeFile(
       settingsFile,
       JSON.stringify({
         schema_version: 1,
-        wait_for_reset: true,
+        wait_for_reset: waitForReset,
         quota_enabled: 'off',
         refresh_enabled: false,
         routing_mode: 'sticky-balanced',
+        ...userSettings,
       }),
     )
     const service = await openSettingsService({
@@ -4492,10 +4497,12 @@ async function local(
   localOptions?: Parameters<typeof createNativeAccountRuntime>[0]['local'],
   owned = cleanups,
   waitForReset = false,
+  userSettings?: Record<string, unknown>,
 ) {
   const { paths, store, env, settingsService } = await storage(
     owned,
     waitForReset,
+    userSettings,
   )
   await store.add({
     id: 'primary-row',
@@ -12224,6 +12231,78 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
   // Whole seconds, so header resets round-trip exactly.
   const wholeSecond = () => Math.ceil(Date.now() / 1000) * 1000
 
+  const extraBudget = {
+    used: { currency: 'USD', exponent: 2, amountMinor: 100 },
+    limit: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+    exhausted: false,
+  }
+
+  test.each(
+    (['main-first', 'fallback-first', 'sticky-balanced'] as const).flatMap(
+      (mode) =>
+        (['five_hour', 'seven_day', 'scoped'] as const).map(
+          (window) => [window, mode] as const,
+        ),
+    ),
+  )(
+    'OC2 sends with extra usage after the %s limit in %s only when opted in',
+    async (window, mode) => {
+      const request = { ...scope, modelID: 'claude-fable-5-1' }
+      for (const useExtraUsage of [false, true]) {
+        const fixture = await local(undefined, cleanups, false, {
+          use_extra_usage: useExtraUsage,
+          routing_mode: mode,
+        })
+        const admitted = await fixture.runtime.authorizeLocal('main', {
+          intent: 'serve',
+        })
+        if (admitted.status !== 'usable')
+          throw new Error('Missing fixture login')
+        const checkedAt = Date.now()
+        const reading = (name: typeof window) => ({
+          checkedAt,
+          remainingPercent: window === name ? 0 : 100,
+          usedPercent: window === name ? 100 : 0,
+          resetsAt: new Date(checkedAt + hour).toISOString(),
+        })
+        expect(
+          await fixture.runtime.publishLocal(admitted.subject, {
+            quota: {
+              accountIdentity: identity,
+              source: 'poll',
+              checkedAt,
+              five_hour: reading('five_hour'),
+              seven_day: reading('seven_day'),
+              scoped: [
+                {
+                  ...reading('scoped'),
+                  id: 'fable',
+                  title: 'Fable',
+                  modelName: 'Fable',
+                },
+              ],
+              extraUsage: extraBudget,
+            },
+          }),
+        ).toBe(true)
+        const host = await retryHost(source(fixture.runtime, fixture.paths))
+        const { reply, sent } = await host.exchange(true, request)
+        if (useExtraUsage) {
+          expect(reply).toBeUndefined()
+          expect(sent?.headers.get('authorization')).toBe(localBearer)
+        } else {
+          expect(sent).toBeUndefined()
+          expect(reply?.status).toBe(429)
+          if (window === 'scoped' && mode === 'main-first') {
+            await expect(host.exchange(false, request)).rejects.toThrow(
+              /Fable weekly.*last usage check/,
+            )
+          }
+        }
+      }
+    },
+  )
+
   async function localSticky(waitForReset = false) {
     const fixture = await local(undefined, cleanups, waitForReset)
     await fixture.runtime.updateSettings((settings) => {
@@ -12242,16 +12321,19 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     runtime: NativeAccountRuntime,
     remaining: number,
     resetAt?: number,
+    extraUsage?: core.OAuthQuotaSnapshot['extraUsage'],
+    routeId = 'main',
   ) {
-    const admitted = await runtime.authorizeLocal('main', { intent: 'serve' })
+    const admitted = await runtime.authorizeLocal(routeId, { intent: 'serve' })
     if (admitted.status !== 'usable') throw new Error('Missing fixture login')
     const checkedAt = Date.now()
     expect(
       await runtime.publishLocal(admitted.subject, {
         quota: {
-          accountIdentity: identity,
+          accountIdentity: admitted.subject.binding.identity,
           source: 'poll',
           checkedAt,
+          ...(extraUsage && { extraUsage }),
           five_hour: { usedPercent: 0, remainingPercent: 100, checkedAt },
           seven_day: {
             usedPercent: 100 - remaining,
@@ -12265,6 +12347,141 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
       }),
     ).toBe(true)
   }
+
+  test('OC2 keeps an extra-usage pin but places a new session on included quota', async () => {
+    const fixture = await local(undefined, cleanups, false, {
+      use_extra_usage: true,
+    })
+    const reset = wholeSecond() + hour
+    await publishQuota(fixture.runtime, 0, reset, extraBudget)
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect((await host.exchange(true)).sent?.headers.get('authorization')).toBe(
+      localBearer,
+    )
+    const alternateAccess = 'sk-ant-oat01-native-alternate'
+    await fixture.store.add({
+      id: 'alternate',
+      identity: fallbackIdentity,
+      credential: {
+        type: 'oauth',
+        access: alternateAccess,
+        refresh: 'native-alternate-refresh',
+        expires: Date.now() + hour,
+      },
+    })
+    await seedLocalAuthRefusal(fixture.paths, 'proven', 'alternate')
+    await publishQuota(fixture.runtime, 100, reset, undefined, 'alternate')
+    expect((await host.exchange(true)).sent?.headers.get('authorization')).toBe(
+      localBearer,
+    )
+    const next = await host.exchange(true, {
+      ...scope,
+      sessionID: 'new-extra-placement',
+    })
+    expect(next.sent?.headers.get('authorization')).toBe(
+      `Bearer ${alternateAccess}`,
+    )
+  })
+
+  test.each(['floor', 'killswitch'] as const)(
+    'OC2 keeps the %s over extra usage',
+    async (policy) => {
+      const fixture = await local(undefined, cleanups, false, {
+        use_extra_usage: true,
+        ...(policy === 'floor'
+          ? { quota_enabled: 'on', quota_minimum_remaining_seven_day: 1 }
+          : { killswitch_enabled: true }),
+      })
+      await publishQuota(fixture.runtime, 0, wholeSecond() + hour, extraBudget)
+      const host = await retryHost(source(fixture.runtime, fixture.paths))
+      const { sent, reply } = await host.exchange(true)
+      expect(sent).toBeUndefined()
+      expect(reply?.status).toBe(429)
+    },
+  )
+
+  test('OC2 tries extra usage ahead of a paid key, and a real overage denial blocks the next turn', async () => {
+    const fixture = await local(undefined, cleanups, false, {
+      use_extra_usage: true,
+      routing_mode: 'main-first',
+    })
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const reset = wholeSecond() + hour
+    await publishQuota(fixture.runtime, 0, reset, extraBudget)
+    let quotaPolls = 0
+    const native = sourceWithQuotaReply(fixture, () => {
+      quotaPolls++
+      return {
+        five_hour: { utilization: 0 },
+        seven_day: {
+          utilization: 100,
+          resets_at: new Date(reset).toISOString(),
+        },
+      }
+    })
+    const host = await retryHost(native)
+    const { sent } = await host.exchange(true)
+    expect(sent?.headers.get('authorization')).toBe(localBearer)
+    expect(quotaPolls).toBe(0)
+    if (!sent) throw new Error('Expected the extra-usage subscription to send')
+    const refused = await host.rewriteResponse(
+      sent,
+      Response.json(
+        {
+          type: 'error',
+          error: { type: 'rate_limit_error', message: 'provider-only detail' },
+        },
+        {
+          status: 429,
+          headers: {
+            ...weeklyRejected(reset),
+            'anthropic-ratelimit-unified-overage-status': 'rejected',
+          },
+        },
+      ),
+    )
+    expect(refused.status).toBe(429)
+    const next = await host.exchange(true, {
+      ...scope,
+      sessionID: 'after-extra-usage-denial',
+    })
+    expect(next.sent?.headers.get('authorization')).not.toBe(localBearer)
+    expect(next.sent?.headers.get('x-api-key')).toBe('synthetic-api-key')
+    expect(quotaPolls).toBeGreaterThan(0)
+  })
+
+  test('OC2 reselects an untried subscription when the paid proof discovers extra usage', async () => {
+    const fixture = await local(undefined, cleanups, false, {
+      use_extra_usage: true,
+      routing_mode: 'main-first',
+    })
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const reset = wholeSecond() + hour
+    await publishQuota(fixture.runtime, 0, reset)
+    const host = await retryHost(
+      sourceWithQuotaReply(fixture, () => ({
+        five_hour: { utilization: 0 },
+        seven_day: {
+          utilization: 100,
+          resets_at: new Date(reset).toISOString(),
+        },
+        extra_usage: { is_enabled: true, used_credits: 1, monthly_limit: 10 },
+      })),
+    )
+    const { sent } = await host.exchange(true)
+    expect(sent?.headers.get('authorization')).toBe(localBearer)
+    expect(sent?.headers.get('x-api-key')).toBeNull()
+  })
 
   test.each(['provider exhaustion', 'quota floor', 'killswitch'] as const)(
     'OC2 answers a local 429 without sending for %s',

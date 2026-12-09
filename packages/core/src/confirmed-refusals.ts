@@ -1,12 +1,22 @@
-import { type OAuthQuotaSnapshot, quotaFieldSource } from './accounts.ts'
+import {
+  type OAuthQuotaSnapshot,
+  quotaFieldSource,
+  quotaPollCheckedAt,
+} from './accounts.ts'
 import { localMessageThreadCredential } from './message-threads.ts'
 import {
   type ClaudeModelFamily,
   normalizeAnthropicModelId,
 } from './model-capabilities.ts'
 import type { NativeAccountView } from './native-account-view.ts'
+import { extraUsagePollHasRoom } from './quota-extra-usage.ts'
 import { classifyQuotaExhaustionFromHeaders } from './quota-headers.ts'
-import type { StickyQuotaExhaustion } from './sticky-routing.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
+import {
+  type StickyQuotaBlocker,
+  type StickyQuotaExhaustion,
+  stickyQuotaBlockerInForce,
+} from './sticky-routing.ts'
 
 const MAX_LOGINS = 256
 const MAX_WINDOWS = 8
@@ -44,6 +54,105 @@ export function confirmedRefusalLogin(account: NativeAccountView) {
 /** For observations, the caller supplies the login that sent the authenticated request. */
 export class ConfirmedRefusals {
   private readonly logins = new Map<string, Map<WindowKind, Refusal>>()
+  private readonly includedWindows = new Map<string, Map<WindowKind, Refusal>>()
+  private readonly overage = new Map<
+    string,
+    { resetAt: number | undefined; recordedAt: number }
+  >()
+
+  observeExtraUsageRefusal(input: {
+    login: string
+    model?: string
+    headers: Headers
+    attemptedOverage?: StickyQuotaBlocker
+    now?: number
+  }) {
+    const now = input.now ?? Date.now()
+    if (
+      !input.attemptedOverage &&
+      input.headers.get('anthropic-ratelimit-unified-overage-status') !==
+        'rejected'
+    )
+      return
+    const blocker =
+      stickyQuotaBlockerInForce({
+        quota: undefined,
+        responseHeaders: input.headers,
+        modelId: input.model,
+        now,
+      }) ?? input.attemptedOverage
+    const overageReset = input.headers.get(
+      'anthropic-ratelimit-unified-overage-reset',
+    )
+    const resetMs = overageReset?.trim()
+      ? new Date(Number(overageReset) * 1000).getTime()
+      : NaN
+    const resetAt = blocker?.resetAt ?? (resetMs > now ? resetMs : undefined)
+    this.overage.delete(input.login)
+    this.overage.set(input.login, { resetAt, recordedAt: now })
+    trimOldest(this.overage, MAX_LOGINS)
+  }
+
+  extraUsageBlocker(
+    login: string | undefined,
+    quota: OAuthQuotaSnapshot | undefined,
+    now = Date.now(),
+  ) {
+    if (login === undefined) return undefined
+    const denial = this.overage.get(login)
+    if (!denial) return undefined
+    if (
+      (denial.resetAt !== undefined && denial.resetAt <= now) ||
+      (extraUsagePollHasRoom(quota) &&
+        quotaPollCheckedAt(quota) > denial.recordedAt)
+    ) {
+      this.overage.delete(login)
+      return undefined
+    }
+    return denial
+  }
+
+  observeIncludedWindows(
+    login: string,
+    model: string | undefined,
+    headers: Headers,
+    now = Date.now(),
+  ) {
+    // Keep raw proof separate from the display-rounded header snapshot. A
+    // successful response can also show that it used the last included quota.
+    const { quota } = classifyQuotaExhaustionFromHeaders(headers, model, now)
+    const scoped = quota.scoped?.[0]
+    const windows =
+      this.includedWindows.get(login) ?? new Map<WindowKind, Refusal>()
+    let updated = false
+    for (const [kind, window] of [
+      ['5h', quota.five_hour],
+      ['7d', quota.seven_day],
+      [modelFamily(scoped?.modelId ?? scoped?.modelName), scoped],
+    ] as const) {
+      const resetAt = parseQuotaResetTime(window?.resetsAt ?? '')
+      if (!kind || !(resetAt > now)) continue
+      windows.delete(kind as WindowKind)
+      windows.set(kind as WindowKind, { resetAt, recordedAt: now })
+      trimOldest(windows, MAX_WINDOWS)
+      updated = true
+    }
+    if (!updated) return
+    this.includedWindows.delete(login)
+    this.includedWindows.set(login, windows)
+    trimOldest(this.includedWindows, MAX_LOGINS)
+  }
+
+  includedWindowBlocker(
+    login: string | undefined,
+    model: string | undefined,
+    quota?: OAuthQuotaSnapshot,
+    now = Date.now(),
+  ) {
+    const raw = this.blockerIn(this.includedWindows, login, model, quota, now)
+    const refused = this.blocker(login, model, quota, now)
+    return raw && (!refused || raw.resetAt >= refused.resetAt) ? raw : refused
+  }
 
   observeResponse(
     login: string,
@@ -97,8 +206,18 @@ export class ConfirmedRefusals {
     quota?: OAuthQuotaSnapshot,
     now = Date.now(),
   ): StickyQuotaExhaustion | undefined {
+    return this.blockerIn(this.logins, login, model, quota, now)
+  }
+
+  private blockerIn(
+    logins: Map<string, Map<WindowKind, Refusal>>,
+    login: string | undefined,
+    model: string | undefined,
+    quota: OAuthQuotaSnapshot | undefined,
+    now: number,
+  ): StickyQuotaExhaustion | undefined {
     if (login === undefined) return undefined
-    const windows = this.logins.get(login)
+    const windows = logins.get(login)
     if (!windows) return undefined
     const family = modelFamily(model)
     let blocker: StickyQuotaExhaustion | undefined
@@ -145,7 +264,7 @@ export class ConfirmedRefusals {
                 : `${kind} weekly`,
         }
     }
-    if (!windows.size) this.logins.delete(login)
+    if (!windows.size) logins.delete(login)
     return blocker
   }
 }

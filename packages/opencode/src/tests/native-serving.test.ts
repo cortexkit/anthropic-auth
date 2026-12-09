@@ -32,9 +32,11 @@ import {
   NativeCustodyError,
   type NativeLockEvent,
   NativeTransientAccountError,
+  type OAuthQuotaSnapshot,
   PrimeManager,
   type ProviderAccountUuid,
   publishNativeEmptyInit,
+  type RoutingMode,
   resetClaudeCodeIdentityCachesForTest,
   resetNativeHolderRegistryForTests,
   resetProcessStateLayoutsForTests,
@@ -3917,6 +3919,9 @@ async function stickyVaultRejectedFirstSend(
   options: {
     firstRefusal?: (headers: Record<string, string>) => Response
     waitForReset?: boolean
+    useExtraUsage?: boolean
+    quota?: (accountId: string) => OAuthQuotaSnapshot
+    routingMode?: RoutingMode
     fallback?: boolean
     acceptFirst?: boolean
     repeatRefusal?: boolean
@@ -3959,6 +3964,7 @@ async function stickyVaultRejectedFirstSend(
             checkedAt: Date.now(),
             five_hour: window(),
             seven_day: window(),
+            ...options.quota?.(route.id),
             accountIdentity: receipt.accountIdentity,
           },
         }),
@@ -4034,16 +4040,17 @@ async function stickyVaultRejectedFirstSend(
     }
     return fixture.fetchProvider(input, init)
   })
-  if (options.waitForReset) {
+  if (options.waitForReset || options.useExtraUsage !== undefined) {
     const file = join(directory, 'settings.jsonc')
     process.env.ANTHROPIC_AUTH_SETTINGS_FILE = file
     await writeFile(
       file,
       JSON.stringify({
         schema_version: 1,
-        wait_for_reset: true,
-        routing_mode: 'sticky-balanced',
-        quota_enabled: 'off',
+        wait_for_reset: options.waitForReset ?? false,
+        use_extra_usage: options.useExtraUsage ?? false,
+        routing_mode: options.routingMode ?? 'sticky-balanced',
+        quota_enabled: options.useExtraUsage === undefined ? 'off' : 'on',
         refresh_enabled: false,
       }),
     )
@@ -4131,6 +4138,146 @@ async function weeklyStickyRefusal(
     routingPath,
     upstreamRateLimits: () => upstreamRateLimits,
   }
+}
+
+for (const [mode, window] of [
+  ['sticky-balanced', 'five_hour'],
+  ['sticky-balanced', 'seven_day'],
+  ['sticky-balanced', 'scoped'],
+  ['main-first', 'five_hour'],
+  ['fallback-first', 'seven_day'],
+  ['main-first', 'scoped'],
+  ['fallback-first', 'scoped'],
+] as const) {
+  for (const enabled of [false, true]) {
+    test(`OC1 extra usage on ${window} in ${mode} (opt-in: ${enabled})`, async () => {
+      const checkedAt = Date.now()
+      const resetsAt = new Date(checkedAt + 3_600_000).toISOString()
+      const exhausted = {
+        remainingPercent: 0,
+        usedPercent: 100,
+        checkedAt,
+        resetsAt,
+      }
+      const money = { currency: 'USD', exponent: 2 }
+      const { plugin, served } = await stickyVaultRejectedFirstSend(
+        false,
+        undefined,
+        {
+          fallback: false,
+          acceptFirst: true,
+          useExtraUsage: enabled,
+          routingMode: mode,
+          quota: () => ({
+            source: 'poll',
+            checkedAt,
+            ...(window === 'scoped'
+              ? {
+                  scoped: [
+                    {
+                      ...exhausted,
+                      id: 'fable',
+                      title: 'Fable',
+                      modelName: 'Fable',
+                    },
+                  ],
+                }
+              : { [window]: exhausted }),
+            extraUsage: {
+              used: { ...money, amountMinor: 100 },
+              limit: { ...money, amountMinor: 1000 },
+              exhausted: false,
+            },
+          }),
+        },
+      )
+      const response = await sendNative(
+        plugin,
+        'claude-fable-5-1',
+        'extra-usage',
+      )
+      if (enabled || (mode !== 'sticky-balanced' && window === 'scoped')) {
+        expect(response.status).toBe(200)
+        expect(served).toEqual(['oauth:anthropic'])
+      } else {
+        expect(response.ok).toBe(false)
+        expect(served).toEqual([])
+      }
+      await response.body?.cancel()
+    })
+  }
+}
+
+for (const fallback of [false, true]) {
+  test(`OC1 skips an extra-usage login after a real overage denial (backup: ${fallback})`, async () => {
+    const checkedAt = Date.now()
+    const reset = Math.floor(checkedAt / 1000) * 1000 + 3_600_000
+    const money = { currency: 'USD', exponent: 2 }
+    const { plugin, served } = await stickyVaultRejectedFirstSend(
+      false,
+      undefined,
+      {
+        fallback,
+        useExtraUsage: true,
+        routingMode: 'main-first',
+        quota: (id) =>
+          id !== 'main'
+            ? {}
+            : {
+                source: 'poll',
+                checkedAt,
+                seven_day: {
+                  checkedAt,
+                  usedPercent: 100,
+                  remainingPercent: 0,
+                  resetsAt: new Date(reset).toISOString(),
+                },
+                extraUsage: {
+                  used: { ...money, amountMinor: 100 },
+                  limit: { ...money, amountMinor: 1000 },
+                  exhausted: false,
+                },
+              },
+        firstRefusal: (headers) =>
+          Response.json(
+            {
+              type: 'error',
+              error: {
+                type: 'rate_limit_error',
+                message: 'Synthetic rejection',
+              },
+            },
+            {
+              status: 429,
+              headers: {
+                ...headers,
+                'anthropic-ratelimit-unified-7d-status': 'rejected',
+                'anthropic-ratelimit-unified-7d-reset': String(reset / 1000),
+                'anthropic-ratelimit-unified-overage-status': 'rejected',
+              },
+            },
+          ),
+        acceptFirst: fallback,
+      },
+    )
+    const first = await sendNative(
+      plugin,
+      'claude-opus-5-5',
+      'extra-usage-first',
+    )
+    expect(first.status).toBe(fallback ? 200 : 429)
+    expect(served).toEqual(fallback ? ['oauth:secondary'] : ['oauth:anthropic'])
+    await first.body?.cancel()
+    if (fallback) return
+    const second = await sendNative(
+      plugin,
+      'claude-opus-5-5',
+      'extra-usage-next',
+    )
+    expect(second.ok).toBe(false)
+    expect(served).toEqual(['oauth:anthropic'])
+    await second.body?.cancel()
+  })
 }
 
 test('vault sticky weekly 429 headers skip the usage endpoint and migrate main in the same request', async () => {

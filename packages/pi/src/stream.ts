@@ -66,6 +66,7 @@ import {
   getRoutingMode,
   getScopedQuotaWindowForModel,
   getThinkingPrefixMismatchBehavior,
+  getUseExtraUsage,
   getWaitForReset,
   hasCacheDiagnosticsBeta,
   hostRetryHeaders,
@@ -1460,13 +1461,14 @@ async function sendAnthropicRequestAttempt(
     realSession && piQuotaRetryKey(options.storagePath, realSession)
   const removalTurn = piRemovalTurn(options.context)
   const removedLogin = (account: PiRoutingLogin) =>
-    retryKey &&
-    piHasRoutingAccessor() &&
-    piRemovedLoginKeys(
-      retryKey,
-      removalTurn,
-      options.requestRemovedLogins,
-    )?.has(piRoutingLoginKey(account))
+    options.routingState?.overageRefused?.has(piTriedLoginKey(account)) ||
+    (retryKey &&
+      piHasRoutingAccessor() &&
+      piRemovedLoginKeys(
+        retryKey,
+        removalTurn,
+        options.requestRemovedLogins,
+      )?.has(piRoutingLoginKey(account)))
   const attemptWasRemoved = (attempt: PiNativeAttempt) =>
     removedLogin(piAttemptLogin(attempt))
   const checkRemovedLogin = (attempt: PiNativeAttempt) => {
@@ -1560,7 +1562,7 @@ async function sendAnthropicRequestAttempt(
         routeId,
         options.streamOptions?.signal,
         options.model.id,
-        'serve',
+        options.prime || options.laneStart ? 'serve' : 'foreground',
         options.routingChoice,
       )
     ).accountIdentity
@@ -1684,6 +1686,10 @@ async function sendAnthropicRequestAttempt(
     // The logical route can be rebound after placement. Attribute the result
     // to the credential that actually got an upstream response.
     if (upstreamConfirmed) options.onResponseLogin?.(piAttemptLogin(attempt))
+    if (upstreamConfirmed && status === 429 && attempt.extraUsage)
+      options.routingState?.overageRefused?.add(
+        piTriedLoginKey(piAttemptLogin(attempt)),
+      )
     if (upstreamConfirmed)
       native.observeConfirmedResponse(
         attempt,
@@ -1928,7 +1934,7 @@ async function sendAnthropicRequestAttempt(
         routeId,
         init.signal ?? undefined,
         targetPlan ? physicalModel : requestedModel,
-        'serve',
+        options.prime || options.laneStart ? 'serve' : 'foreground',
         options.routingChoice,
         underHeldAdmission(),
       )
@@ -3478,6 +3484,7 @@ type PiRoutingState = {
   // Keep the sign-in version for paid routing and the account-level routing
   // key for subscription-only retries.
   attemptedOAuth?: Map<string, string>
+  overageRefused?: Set<string>
   attemptedPaid?: Set<string>
   askedInStream?: boolean
   recordHeldFailure?: (
@@ -3514,6 +3521,7 @@ async function executeWithFallback(
   const routingState = options.routingState ?? newPiRoutingState()
   const hostRequestId = options.hostRequestId ?? randomUUID()
   routingState.attemptedOAuth ??= new Map()
+  routingState.overageRefused ??= new Set()
   const { attemptedOAuth, attemptedPaid } = routingState
   options = {
     ...options,
@@ -3542,7 +3550,8 @@ async function executeWithFallback(
   const removedLogins = () =>
     piRemovedLoginKeys(retryKey, removalTurn, options.requestRemovedLogins)
   const wasRemoved = (account: PiRoutingLogin) =>
-    sharedRouting && removedLogins()?.has(piRoutingLoginKey(account))
+    routingState.overageRefused?.has(piTriedLoginKey(account)) ||
+    (sharedRouting && removedLogins()?.has(piRoutingLoginKey(account)))
   const removeLogin = (account: PiRoutingLogin | undefined) =>
     removePiRoutingLogin(
       retryKey,
@@ -3589,6 +3598,18 @@ async function executeWithFallback(
     return account && !wasRemoved(account) && nativeReady(account)
   }
   const primaryAvailable = () => routeReady(STICKY_ROUTING_MAIN_ACCOUNT_ID)
+  const usageFor = (
+    id: string,
+    quota?: OAuthQuotaSnapshot,
+    modelId = options.model.id,
+  ) => {
+    const account =
+      !options.laneStart && routeReady(id) ? accountView(id) : undefined
+    return (
+      account &&
+      native.foregroundQuota(account, snapshot, modelId, undefined, quota)
+    )
+  }
   let { quotaManager, getUsableFallbackAccounts } = getPiRoutingServices(
     options.storagePath,
     snapshot,
@@ -3730,6 +3751,9 @@ async function executeWithFallback(
             ? storage?.refresh?.mainLastRefreshError
             : route.account?.lastRefreshError
         if (isPermanentRefreshError(refreshError)) return []
+        const usage = usageFor(route.id, route.quota, modelId)
+        if (usage?.blocked) return []
+        if (usage?.extra) return [route.id]
         if (
           stickyQuotaAdmissionIsFresh(
             route.quota,
@@ -3774,8 +3798,19 @@ async function executeWithFallback(
         return [route.id]
       }),
     )
-    const candidates: StickyRouteCandidate[] = availableRoutes.flatMap(
+    const candidates = availableRoutes.flatMap<StickyRouteCandidate>(
       (route) => {
+        const usage = usageFor(route.id, route.quota, modelId)
+        if (usage?.blocked) return []
+        if (usage?.extra && route.quota)
+          return [
+            {
+              accountId: route.id,
+              quota: route.quota,
+              order: route.order,
+              extraUsage: true,
+            },
+          ]
         // A poll can omit the standard windows and still prove that this
         // particular model is exhausted.
         if (!quotaSnapshotPassesModelScope(route.quota, modelId, storage))
@@ -3822,7 +3857,7 @@ async function executeWithFallback(
     if (!main || !nativeReady(main) || (!afterRefusal && wasRemoved(main)))
       return undefined
     const identity = main.accountIdentity
-    let generalExhausted = false
+    let rawExhausted: OAuthQuotaSnapshot | undefined
     try {
       const quota = await quotaManager.refreshMain(
         identity,
@@ -3831,14 +3866,20 @@ async function executeWithFallback(
         undefined,
         afterRefusal && identity
           ? (raw) => {
-              generalExhausted =
+              if (
                 raw.accountIdentity === identity &&
                 quotaPollProvesGeneralExhaustion(raw)
+              )
+                rawExhausted = raw
             }
           : undefined,
       )
-      if (generalExhausted)
-        return { generalExhausted: true, modelScopeExhausted: false }
+      if (rawExhausted)
+        return {
+          generalExhausted: true,
+          modelScopeExhausted: false,
+          rawExhausted,
+        }
       const entry = quotaManager.getMain(identity)
       return {
         generalExhausted: false,
@@ -3928,6 +3969,7 @@ async function executeWithFallback(
 
   async function tryFallbackAccounts(
     admitsLogin?: (login: NativeAccountView) => boolean,
+    tier?: 'included' | 'extra',
   ): Promise<Response | null> {
     const usableOAuth = await getUsableFallbackAccounts(storage, {
       modelId: options.model.id,
@@ -3941,6 +3983,10 @@ async function executeWithFallback(
       if (admitsLogin && (!view || !admitsLogin(view))) return undefined
       const account = usableOAuthById.get(configured.id) ?? configured
       const quota = fallbackQuota(account)
+      const usage = usageFor(account.id, quota)
+      if (usage?.blocked) return undefined
+      if (usage?.extra) return tier === 'included' ? undefined : account
+      if (tier === 'extra') return undefined
       if (
         fallbackProviderBlocked(account, quota) ||
         (!usableOAuthById.has(account.id) &&
@@ -3956,6 +4002,12 @@ async function executeWithFallback(
       const route = oauthRoute(account)
       return route ? [route] : []
     })
+    if (getUseExtraUsage(storage))
+      remainingOAuth.sort(
+        (a, b) =>
+          Number(!!usageFor(a.id, fallbackQuota(a))?.extra) -
+          Number(!!usageFor(b.id, fallbackQuota(b))?.extra),
+      )
     while (remainingOAuth.length) {
       const warm = refusedOAuth.size
         ? sessionCacheActivity.warmRetryAccount(
@@ -4015,6 +4067,15 @@ async function executeWithFallback(
       const quota = await pollPrimaryQuota(true)
       if (!quota?.generalExhausted)
         return { opened, modelScopeExhausted: quota?.modelScopeExhausted }
+      const main = primaryAvailable()
+        ? accountView(STICKY_ROUTING_MAIN_ACCOUNT_ID)
+        : undefined
+      if (
+        main &&
+        !attemptedOAuth.has(piTriedLoginKey(main)) &&
+        usageFor(main.id, quota.rawExhausted)?.extra
+      )
+        return { opened, recoveredMain: true as const }
       opened = true
       if (options.laneStart) return { opened, response: skippedPaidLaneStart }
       const { preflight, response } = await firstStreamingError(
@@ -4229,7 +4290,11 @@ async function executeWithFallback(
     ? stickyRoutes?.allRoutes.find(({ id }) => {
         const account = accountView(id)
         return (
-          account && routeReady(id) && routingChoiceMatches(advice, account)
+          account &&
+          routeReady(id) &&
+          routingChoiceMatches(advice, account) &&
+          !native.foregroundQuota(account, snapshot, options.model.id, advice)
+            ?.blocked
         )
       })?.id
     : undefined
@@ -4801,40 +4866,49 @@ async function executeWithFallback(
             return excluded ? [candidate.id] : []
           }),
         )
-        if (
-          routes.candidates.some(
-            (candidate) => !excludedRouteIds.has(candidate.accountId),
-          )
-        ) {
-          // A stalled cancellation must not hold back the migrated request.
-          void pending.body?.cancel().catch(() => {})
-          resolution = await router.resolve({
-            sessionId,
-            family: stickyRouteFamilyForModel(options.model.id),
-            modelId: options.model.id,
-            candidates: routes.candidates,
-            retainAccountIds: routes.retainAccountIds,
-            accountIdentities: vaultAccountIdentities(),
-            storage,
-            inputBytes: initialInputBytes,
-            excludeAccountIds: excludedRouteIds,
-            preferWarmRetryAccount: true,
-          })
-          const migrated = routes.allRoutes.find(
-            (candidate) => candidate.id === resolution?.accountId,
-          )
-          if (resolution && migrated) {
-            clearPiStickyQuotaRetries(options.storagePath, sessionId)
-            route = migrated
-            return hostRetryResponse(await sendRoute(route))
+        const migrate = async () => {
+          if (
+            routes.candidates.some(
+              (candidate) => !excludedRouteIds.has(candidate.accountId),
+            )
+          ) {
+            // A stalled cancellation must not hold back the migrated request.
+            void pending.body?.cancel().catch(() => {})
+            resolution = await router.resolve({
+              sessionId,
+              family: stickyRouteFamilyForModel(options.model.id),
+              modelId: options.model.id,
+              candidates: routes.candidates,
+              retainAccountIds: routes.retainAccountIds,
+              accountIdentities: vaultAccountIdentities(),
+              storage,
+              inputBytes: initialInputBytes,
+              excludeAccountIds: excludedRouteIds,
+              preferWarmRetryAccount: true,
+            })
+            const migrated = routes.allRoutes.find(
+              (candidate) => candidate.id === resolution?.accountId,
+            )
+            if (resolution && migrated) {
+              clearPiStickyQuotaRetries(options.storagePath, sessionId)
+              route = migrated
+              return hostRetryResponse(await sendRoute(route))
+            }
           }
         }
+        const replacement = await migrate()
+        if (replacement) return replacement
         const shouldProvePaid =
           !(advice && !advisedAccountId) &&
           primaryResponseAllowsApiFallback(preflight)
         if (shouldProvePaid) {
           if (hasPaidRoute()) {
             const paid = await tryPaidFallbackAccounts()
+            if (paid.recoveredMain) {
+              routes = await buildStickyRoutes(options.model.id, true)
+              const recovered = await migrate()
+              if (recovered) return recovered
+            }
             if (paid.response) {
               // A stalled cancellation must not hold back the replacement reply.
               void pending.body?.cancel().catch(() => {})
@@ -4882,7 +4956,10 @@ async function executeWithFallback(
 
   const fallbackFirst = routingMode === 'fallback-first'
   if (fallbackFirst) {
-    const fallback = await tryFallbackAccounts()
+    const fallback = await tryFallbackAccounts(
+      undefined,
+      getUseExtraUsage(storage) ? 'included' : undefined,
+    )
     if (fallback) return fallback
   }
   const expiredPrimaryScope =
@@ -4898,8 +4975,23 @@ async function executeWithFallback(
       await quotaManager.refreshMain(mainAccountId, '', undefined, 'admission')
     } catch {}
   }
+  const primaryUsage = usageFor(
+    STICKY_ROUTING_MAIN_ACCOUNT_ID,
+    quotaManager.getMain(mainAccountId)?.quota,
+  )
+  if (primaryUsage?.extra || primaryUsage?.blocked) {
+    // The ordered modes still decide within a tier, but an included-quota
+    // fallback can serve without charging extra usage on the main login.
+    const fallback = await tryFallbackAccounts(
+      undefined,
+      fallbackFirst ? 'extra' : primaryUsage.extra ? 'included' : undefined,
+    )
+    if (fallback) return fallback
+  }
   if (
     !fallbackFirst &&
+    !primaryUsage?.extra &&
+    !primaryUsage?.blocked &&
     (primaryFreshModelScopeExhausted() ||
       (!expiredPrimaryScope &&
         primaryCachedModelScopeExhausted() &&
@@ -4909,8 +5001,8 @@ async function executeWithFallback(
     if (fallback) return fallback
   }
 
-  if (!primaryAvailable()) {
-    if (!fallbackFirst) {
+  if (!primaryAvailable() || primaryUsage?.blocked) {
+    if (!fallbackFirst || getUseExtraUsage(storage)) {
       const fallback = await tryFallbackAccounts()
       if (fallback) return fallback
     }
@@ -4969,7 +5061,7 @@ async function executeWithFallback(
     if (
       !killswitchPassesPolicy(mainQuota, storage, undefined, options.model.id)
     ) {
-      if (!fallbackFirst) {
+      if (!fallbackFirst || getUseExtraUsage(storage)) {
         const fallback = await tryFallbackAccounts()
         if (fallback) return fallback
       }
@@ -5043,6 +5135,11 @@ async function executeWithFallback(
       if (!replacement) {
         const paid = await tryPaidFallbackAccounts()
         replacement = paid.response
+        if (paid.recoveredMain)
+          replacement = await sendAnthropicRequest({
+            ...options,
+            oauthAccountId: STICKY_ROUTING_MAIN_ACCOUNT_ID,
+          })
         if (
           !paid.opened &&
           triedBeforeWalk.size &&
@@ -5063,10 +5160,14 @@ async function executeWithFallback(
         )
       } else if (!fallbackFirst || quota?.modelScopeExhausted) {
         replacement = await tryFallbackAccounts()
+      } else if (getUseExtraUsage(storage)) {
+        replacement = await tryFallbackAccounts(undefined, 'extra')
       }
     }
   } else if (!fallbackFirst) {
     replacement = await tryFallbackAccounts()
+  } else if (getUseExtraUsage(storage)) {
+    replacement = await tryFallbackAccounts(undefined, 'extra')
   }
   if (!replacement) return pending
 

@@ -77,6 +77,7 @@ export type StickyRouteCandidate = {
   accountId: string
   quota: OAuthQuotaSnapshot | QuotaState
   order: number
+  extraUsage?: boolean
 }
 
 export type StickyRouteAssignment = {
@@ -578,6 +579,7 @@ export function stickyRouteCandidateWeight(input: {
   ) {
     return 0
   }
+  if (candidate.extraUsage) return MIN_WEIGHT
   if (
     scopedExpired &&
     (!quotaSnapshotPassesModelScope(quota, input.modelId, storage, now) ||
@@ -847,6 +849,7 @@ function quotaBlockerInForce(
  */
 export function createExhaustedNoRouteResponse(input: {
   exhausted: readonly StickyQuotaBlocker[]
+  providerRefused?: boolean
   providerLimitNames?: readonly string[]
   storage?: AccountStorage | null
   sessionId?: string | null
@@ -857,7 +860,9 @@ export function createExhaustedNoRouteResponse(input: {
     .filter((row): row is StickyQuotaExhaustion => row.resetAt !== undefined)
     .sort((a, b) => a.resetAt - b.resetAt)[0]
   return createQuotaRefusalResponse(
-    'Claude reports every account that could take this request as out of quota.',
+    input.providerRefused
+      ? 'Claude refused this request because its quota limit was reached.'
+      : 'The plugin’s last usage check found the included limit used up.',
     {
       resetAt: earliest?.resetAt,
       limitName: earliest?.limitName ?? input.exhausted[0]?.limitName,
@@ -1750,6 +1755,7 @@ export class StickySessionRouter {
         return undefined
       }
       if (
+        warm.extraUsage ||
         stickyQuotaBlockerInForce({
           quota: warm.quota,
           modelId: input.modelId,
@@ -1892,9 +1898,21 @@ export class StickySessionRouter {
     if (affinityChanged || identityChanged) {
       delete state.assignments[key]
     }
+    // Keep an eligible pin above, but never let a positive extra-usage weight
+    // compete with included quota for a new placement, even a preferred one.
+    const placementCandidates =
+      candidates.some((candidate) => candidate.extraUsage) &&
+      candidates.some(
+        (candidate) =>
+          !candidate.extraUsage &&
+          stickyRouteCandidateWeight({ ...input, candidate, now: retryNow }) >
+            0,
+      )
+        ? candidates.filter((candidate) => !candidate.extraUsage)
+        : candidates
     const preferred =
       !affinityChanged && !identityChanged && input.preferredAccountId
-        ? candidates.find(
+        ? placementCandidates.find(
             (candidate) =>
               candidate.accountId === input.preferredAccountId &&
               stickyRouteCandidateWeight({
@@ -1911,7 +1929,11 @@ export class StickySessionRouter {
         ? routed
         : (retryPick ??
           preferred ??
-          this.selectCandidate({ ...input, candidates, state }))
+          this.selectCandidate({
+            ...input,
+            candidates: placementCandidates,
+            state,
+          }))
     if (!selected) {
       if (current && !input.preserveOnNoCandidate) {
         delete state.assignments[key]
