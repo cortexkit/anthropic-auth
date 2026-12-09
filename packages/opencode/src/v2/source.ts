@@ -758,6 +758,10 @@ export function createNativeAnthropicSource(
         })
   }
   const turnIds = new Map<string, string>()
+  const clearTurnRouting = (sessionID: string) => {
+    stickyQuotaRetries.clear(sessionID)
+    turnIds.delete(sessionID)
+  }
   // Vault mode keeps session affinity in its own file, named by the snapshot,
   // so vault sessions never read or write the local account's routing state.
   // Local mode uses the destination from the runtime's existing authority read.
@@ -3874,8 +3878,7 @@ export function createNativeAnthropicSource(
       else if (reportFailure) await raceWithSignal(signal, reportFailure)
     },
     forgetTurn(sessionID) {
-      stickyQuotaRetries.clear(sessionID)
-      turnIds.delete(sessionID)
+      clearTurnRouting(sessionID)
       for (const [key, scope] of paidScopes)
         if (scope.sessionID === sessionID) paidScopes.delete(key)
     },
@@ -3920,9 +3923,9 @@ export function createNativeAnthropicSource(
       }),
     servedAccount: (sessionID) => servedBy.get(sessionID),
     resetRouting: async (sessionID) => {
-      source.forgetTurn?.(sessionID)
       // Resetting the session's routing also returns the logins its requests
-      // removed.
+      // removed. It does not end the run or reopen failed paid keys.
+      clearTurnRouting(sessionID)
       removedLogins.delete(sessionID)
       await routerFor(await runtime.read()).clear(sessionID)
     },

@@ -9073,6 +9073,22 @@ describe('OC2 source over actual native services', () => {
     )
   })
 
+  test('OC2 resetting subscription routing does not reopen a failed paid key', async () => {
+    const fixture = await localWithPaidRoute()
+    await addSecondPaidRoute(fixture)
+    const native = sourceWithQuotaReply(fixture)
+    const host = await retryHost(native)
+    const paid = await sendWithPaidFallback(host)
+    expect(paid.headers.get('x-api-key')).toBe('synthetic-api-key')
+    await host.response(paid, 400)
+    await host.installation.drain()
+
+    await native.resetRouting(scope.sessionID)
+    expect((await sendWithPaidFallback(host)).headers.get('x-api-key')).toBe(
+      'second-synthetic-key',
+    )
+  })
+
   test('OC2 a stock Anthropic request does not block the pool from using paid keys', async () => {
     const fixture = await localWithPaidRoute()
     const { runtime } = fixture
