@@ -460,8 +460,161 @@ describe('auth.loader', () => {
       })
     }
 
-    for (const change of ['newer room', 'discarded save'] as const) {
-      test(`OC1 sends on its paid poll despite ${change}`, async () => {
+    for (const secondUtilization of [100, 20]) {
+      test(`OC1 polls again after the first paid key refuses (second utilization ${secondUtilization}%)`, async () => {
+        await useTempAccountFile(
+          harvestStorage([
+            apiFallbackForHeaderTests,
+            {
+              ...apiFallbackForHeaderTests,
+              id: 'second-api',
+              apiKey: 'second-key',
+            },
+          ]),
+        )
+        const events: string[] = []
+        const reset = new Date(Date.now() + 3600_000).toISOString()
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              if (extractUrl(input) === QUOTA_URL) {
+                const utilization = events.includes('first paid key')
+                  ? secondUtilization
+                  : 100
+                events.push(`poll: ${utilization}%`)
+                return Response.json({
+                  five_hour: { utilization, resets_at: reset },
+                })
+              }
+              switch (new Headers(init?.headers).get('authorization')) {
+                case 'Bearer header-key':
+                  events.push('first paid key')
+                  return new Response('first key refused', { status: 429 })
+                case 'Bearer second-key':
+                  events.push('second paid key')
+                  return new Response('second key served')
+                default:
+                  events.push('main')
+                  return new Response('main refused', { status: 429 })
+              }
+            },
+          ),
+        ) as unknown as typeof fetch
+        const plugin = await getPlugin()
+        const loader = await plugin.auth.loader(
+          async () => ({ type: 'oauth' as const, ...syntheticMainHostAuth() }),
+          { models: {} },
+        )
+        const response = await loader.fetch(MESSAGES_URL, EMPTY_POST)
+        expect(events).toEqual([
+          'main',
+          'poll: 100%',
+          'first paid key',
+          `poll: ${secondUtilization}%`,
+          ...(secondUtilization === 100 ? ['second paid key'] : []),
+        ])
+        expect(response.status).toBe(secondUtilization === 100 ? 200 : 429)
+        expect(await response.text()).toBe(
+          secondUtilization === 100 ? 'second key served' : 'first key refused',
+        )
+      })
+    }
+
+    for (const paidConfigured of [true, false]) {
+      test(`OC1 sticky migration handles a newly usable subscription (paid configured: ${paidConfigured})`, async () => {
+        const lifetime = bodyLifetime()
+        let now = Date.now()
+        const clock = spyOn(Date, 'now').mockImplementation(() => now)
+        lifetime.deferCleanup(() => clock.mockRestore())
+        const reset = new Date(now + 3600_000).toISOString()
+        const quota = (remainingPercent: number) => ({
+          source: 'poll' as const,
+          checkedAt: now,
+          five_hour: {
+            checkedAt: now,
+            resetsAt: reset,
+            usedPercent: 100 - remainingPercent,
+            remainingPercent,
+          },
+          seven_day: { checkedAt: now, usedPercent: 0, remainingPercent: 100 },
+        })
+        const storage = createFallbackStorage({
+          routing: { mode: 'sticky-balanced' },
+        })
+        storage.accounts = storage.accounts.map((account) =>
+          account.type === 'oauth' ? { ...account, quota: quota(0) } : account,
+        )
+        if (paidConfigured) storage.accounts.push(apiFallbackForHeaderTests)
+        Object.assign(storage.quota!, {
+          mainQuota: quota(80),
+          mainQuotaCheckedAt: now,
+        })
+        await useTempAccountFile(bindPoolAccounts(storage))
+
+        const sends: Array<string | null> = []
+        let refreshedBackup = false
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              const authorization = new Headers(init?.headers).get(
+                'authorization',
+              )
+              if (extractUrl(input) === QUOTA_URL) {
+                const backup =
+                  authorization === 'Bearer sk-ant-oat01-fallback-access'
+                if (backup && sends.length) refreshedBackup = true
+                const hasRoom = backup ? sends.length > 0 : sends.length === 0
+                return Response.json({
+                  five_hour: {
+                    utilization: hasRoom ? 20 : 100,
+                    resets_at: reset,
+                  },
+                  seven_day: { utilization: 0 },
+                })
+              }
+              sends.push(authorization)
+              if (authorization === 'Bearer sk-ant-oat01-main-access') {
+                // The backup's old reading no longer counts as fresh on migration.
+                now += 6 * 60_000
+                return new Response('main refused', { status: 429 })
+              }
+              return new Response('fallback served')
+            },
+          ),
+        ) as unknown as typeof fetch
+        const plugin = await getPlugin()
+        const { quotaManager } = getPluginTestHandles(plugin)
+        const proofPoll = spyOn(quotaManager, 'refreshMain')
+        lifetime.deferCleanup(() => proofPoll.mockRestore())
+        const loader = await plugin.auth.loader(
+          async () => ({ type: 'oauth' as const, ...syntheticMainHostAuth() }),
+          { models: {} },
+        )
+        const response = await loader.fetch(MESSAGES_URL, {
+          ...EMPTY_POST,
+          headers: { 'x-session-affinity': 'ses_sticky_paid_migration' },
+        })
+        await response.text()
+        expect(refreshedBackup).toBe(true)
+        expect(sends).toEqual([
+          'Bearer sk-ant-oat01-main-access',
+          ...(paidConfigured ? ['Bearer sk-ant-oat01-fallback-access'] : []),
+        ])
+        expect(proofPoll.mock.calls.filter((args) => args[4])).toHaveLength(0)
+        if (paidConfigured) expect(response.status).toBe(200)
+      })
+    }
+
+    for (const change of [
+      'newer room',
+      'discarded save',
+      'vault enrollment',
+    ] as const) {
+      const name =
+        change === 'vault enrollment'
+          ? 'OC1 blocks a paid send if custody changes during request preparation'
+          : `OC1 sends on its paid poll despite ${change}`
+      test(name, async () => {
         await useTempAccountFile(harvestStorage([apiFallbackForHeaderTests]))
         const lifetime = bodyLifetime()
         let discardedSave = false
@@ -505,7 +658,10 @@ describe('auth.loader', () => {
               if (extractUrl(input) === QUOTA_URL) {
                 events.push(room ? 'poll: room' : 'poll: exhausted')
                 return Response.json({
-                  five_hour: { utilization: room ? 20 : 100, resets_at: reset },
+                  five_hour: {
+                    utilization: room ? 20 : 100,
+                    resets_at: reset,
+                  },
                 })
               }
               if (
@@ -521,10 +677,13 @@ describe('auth.loader', () => {
           ),
         ) as unknown as typeof fetch
         const loader = await plugin.auth.loader(
-          async () => ({ type: 'oauth' as const, ...syntheticMainHostAuth() }),
+          async () => ({
+            type: 'oauth' as const,
+            ...syntheticMainHostAuth(),
+          }),
           { models: {} },
         )
-        if (change === 'newer room') {
+        if (change !== 'discarded save') {
           const loadThinking = RefusalFallbackRoundEngine.prototype.loadThinking
           const hold = spyOn(
             RefusalFallbackRoundEngine.prototype,
@@ -555,21 +714,41 @@ describe('auth.loader', () => {
             }),
           })
         const pending = send()
-        lifetime.trackDetached(pending)
-        if (change === 'newer room') {
+        lifetime.trackDetached(Promise.allSettled([pending]))
+        if (change !== 'discarded save') {
           try {
             await entered.wait
             expect(events).toEqual(['main', 'poll: exhausted'])
-            room = true
-            now += 1_000
-            await quotaManager.refreshMain(poolMainIdentity(), '')
-            expect(
-              quotaManager.getMain(poolMainIdentity())?.quota.five_hour
-                ?.remainingPercent,
-            ).toBe(80)
+            if (change === 'vault enrollment') {
+              const pool = testContext.migratedPool
+              if (!pool) throw new Error('Missing serving pool')
+              await filesystem.writeFile(
+                pool.enrollmentPath,
+                JSON.stringify({
+                  token: 'ab'.repeat(32),
+                  token_generation: 1,
+                }),
+                { mode: 0o600 },
+              )
+            } else {
+              room = true
+              now += 1_000
+              await quotaManager.refreshMain(poolMainIdentity(), '')
+              expect(
+                quotaManager.getMain(poolMainIdentity())?.quota.five_hour
+                  ?.remainingPercent,
+              ).toBe(80)
+            }
           } finally {
             release.open()
           }
+        }
+        if (change === 'vault enrollment') {
+          await expect(pending).rejects.toMatchObject({
+            code: 'route-unavailable',
+          })
+          expect(events).toEqual(['main', 'poll: exhausted'])
+          return
         }
         expect(await (await pending).text()).toBe('paid')
         if (change === 'discarded save') {
