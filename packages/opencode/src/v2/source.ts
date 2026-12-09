@@ -1484,7 +1484,9 @@ export function createNativeAnthropicSource(
         active.signal.throwIfAborted()
         return raw
       })()
-      // Each poll reads main's quota, so it supersedes any earlier key's proof.
+      // Every poll reads the main subscription's quota, whichever key asked.
+      // Keep only the newest reading, so a key never opens on an older reading
+      // that a later poll has replaced.
       latest = { accountId, reading }
       return reading
     }
@@ -2789,7 +2791,9 @@ export function createNativeAnthropicSource(
             (choice) => rememberPaidChoice(input, choice),
           )
           if (savedZeroDisproved && !rechecked) {
-            // The new pass starts with no paid proof: main's quota changed.
+            // The poll showed main has room that the saved reading missed. Choose
+            // again from a re-read snapshot, with a fresh paid poll per key
+            // (paidProbe is created anew for each pass).
             rechecked = true
             snapshot = await readSnapshot(signal, modelID)
             active.signal.throwIfAborted()
