@@ -707,12 +707,22 @@ test('OC1 keeps included quota ahead of a warm subscription using extra usage', 
   ])
 })
 
-test('OC1 vetoes a Thalamus pick after an explicit overage-only 429', async () => {
+async function overageRefusalFixture({
+  freshBudget,
+}: {
+  freshBudget: boolean
+}) {
   const { owner } = await localFixture(false)
   const file = join(owner.directory, 'settings.jsonc')
   await writeFile(
     file,
-    JSON.stringify({ use_extra_usage: true, refresh_enabled: false }),
+    JSON.stringify({
+      schema_version: 1,
+      routing_mode: 'main-first',
+      quota_enabled: 'on',
+      use_extra_usage: true,
+      refresh_enabled: false,
+    }),
   )
   process.env.ANTHROPIC_AUTH_SETTINGS_FILE = file
   const key = Symbol.for('cortexkit.routing')
@@ -727,14 +737,19 @@ test('OC1 vetoes a Thalamus pick after an explicit overage-only 429', async () =
     if (previous === undefined) Reflect.deleteProperty(globalThis, key)
     else Reflect.set(globalThis, key, previous)
   })
+  const resetsAt = new Date(Date.now() + 3_600_000).toISOString()
   let sends = 0
   owner.network.current = async (url) => {
-    if (url.includes('/api/claude_cli/bootstrap'))
+    if (url.includes('/api/oauth/usage'))
       return Response.json({
-        oauth_account: { account_uuid: MAIN_IDENTITY },
+        five_hour: { utilization: 0, resets_at: resetsAt },
+        seven_day: { utilization: 0, resets_at: resetsAt },
+        ...(freshBudget && {
+          extra_usage: { is_enabled: true, used_credits: 1, monthly_limit: 10 },
+        }),
       })
     if (!url.includes('/v1/messages')) return Response.json({})
-    if (++sends > 1) return eventStream(healthy('should not send again'))
+    if (++sends > 1) return eventStream(healthy('request sent again'))
     const response = jsonError(429, 'rate_limit_error', LOCAL_ACCESS)
     response.headers.set(
       'anthropic-ratelimit-unified-overage-status',
@@ -742,16 +757,71 @@ test('OC1 vetoes a Thalamus pick after an explicit overage-only 429', async () =
     )
     return response
   }
-  const plugin = await createPlugin(owner)
+  const { pause } = recordedQuotaPause()
+  const plugin = await createPlugin(owner, undefined, pause)
+  const { nativeAccounts: runtime } = getPluginTestHandles(plugin)
+  const login = await runtime.authorizeLocal('main')
+  if (login.status !== 'usable') throw new Error('Missing fixture login')
+  expect(login.binding.identity).toBe(MAIN_IDENTITY)
+  if (freshBudget) {
+    const checkedAt = Date.now()
+    const window = {
+      remainingPercent: 100,
+      usedPercent: 0,
+      checkedAt,
+      resetsAt,
+    }
+    const money = { currency: 'USD', exponent: 2 }
+    expect(
+      await runtime.publishLocal(login.subject, {
+        quota: {
+          accountIdentity: login.binding.identity,
+          source: 'poll',
+          checkedAt,
+          five_hour: window,
+          seven_day: window,
+          extraUsage: {
+            used: { ...money, amountMinor: 100 },
+            limit: { ...money, amountMinor: 1000 },
+            exhausted: false,
+          },
+        },
+      }),
+    ).toBe(true)
+  }
   const first = await sendNative(owner, plugin, 'overage-refusal')
   expect(first.status).toBe(429)
   await first.body?.cancel()
+  expect(sends).toBe(1)
+  const snapshot = await runtime.read()
+  expect(snapshot.policyStorage.routing?.useExtraUsage).toBe(true)
+  const budget = snapshot.accounts.find((account) => account.id === 'main')
+    ?.quota?.extraUsage
+  if (freshBudget) expect(budget?.exhausted).toBe(false)
+  else expect(budget).toBeUndefined()
+  return { owner, plugin, sends: () => sends }
+}
+
+test('OC1 treats extra usage as off without a budget poll and sends the next Thalamus pick after an overage-only 429', async () => {
+  const { owner, plugin, sends } = await overageRefusalFixture({
+    freshBudget: false,
+  })
+  const second = await sendNative(owner, plugin, 'overage-next-request')
+  expect(second.status).toBe(200)
+  await second.text()
+  expect(sends()).toBe(2)
+})
+
+test('OC1 vetoes the next Thalamus pick after an overage-only 429 when a fresh budget poll shows room', async () => {
+  const { owner, plugin, sends } = await overageRefusalFixture({
+    freshBudget: true,
+  })
   await expect(
     sendNative(owner, plugin, 'overage-next-request'),
   ).rejects.toThrow(
     'cannot serve the requested model under current quota policy',
   )
-  expect(sends).toBe(1)
+  expect(sends()).toBe(1)
 })
 
 /** Records every plugin log line, at debug level, until the body ends. */
