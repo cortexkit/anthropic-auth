@@ -403,7 +403,7 @@ export interface NativeAnthropicStreamErrorContext<P>
  */
 export interface NativeAnthropicAttemptOutcome extends AttemptOutcome {
   readonly localRefusal?: { readonly check: string }
-  /** A successful paid send delivered an Anthropic message_stop event. */
+  /** A successful paid send delivered an Anthropic message stop. */
   readonly replyCompleted?: boolean
 }
 
@@ -878,14 +878,22 @@ function parseJson(text: string): unknown {
 }
 
 /** Observe a reply passed through without retrying or changing its bytes. */
-function observeUnjoinedSourceReturn(
+function observeUnjoinedReply(
   response: Response,
   settle: (() => void) | undefined,
+  paidJson?: (completed: boolean) => void,
 ): Response {
-  if (!settle || response.status !== 200 || !response.body) return response
+  if (
+    !response.body ||
+    (paidJson ? !response.ok : !settle || response.status !== 200)
+  ) {
+    paidJson?.(false)
+    return response
+  }
   const contentType = response.headers.get('content-type') ?? ''
   const json =
-    /\bjson\b/i.test(contentType) && !/text\/event-stream/i.test(contentType)
+    !!paidJson ||
+    (/\bjson\b/i.test(contentType) && !/text\/event-stream/i.test(contentType))
   const framer = json ? undefined : createSseFramer()
   const decoder = json ? new TextDecoder() : undefined
   let text = ''
@@ -894,6 +902,7 @@ function observeUnjoinedSourceReturn(
   let started = false
   let hasStopReason = false
   let observing = true
+  let completed = false
   const inspectFrame = (frame: Uint8Array) => {
     const { event, data } = parseSseFrame(
       decodeSseFrame(frame, { streamStart }),
@@ -911,53 +920,61 @@ function observeUnjoinedSourceReturn(
       if (typeof reason === 'string' && reason) hasStopReason = true
     } else if (payload.type === 'message_stop' && hasStopReason) {
       observing = false
-      settle()
+      settle?.()
     }
   }
-  const body = response.body.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        if (observing) {
-          try {
-            if (framer) {
-              for (const frame of framer.push(chunk)) inspectFrame(frame)
-            } else if (decoder) {
-              bytes += chunk.byteLength
-              observing = bytes <= NON_STREAMING_DIAGNOSTICS_MAX_BYTES
-              text = observing
-                ? text + decoder.decode(chunk, { stream: true })
-                : ''
-            }
-          } catch {
-            observing = false
-          }
-        }
-        controller.enqueue(chunk)
-      },
-      flush() {
-        if (!observing) return
+  const observer = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      if (observing) {
         try {
           if (framer) {
-            const tail = framer.finish()
-            if (tail && isTerminatedSseFrame(tail)) inspectFrame(tail)
+            for (const frame of framer.push(chunk)) inspectFrame(frame)
           } else if (decoder) {
-            const message = parseJson(text + decoder.decode())
-            if (
-              isRecord(message) &&
-              message.type === 'message' &&
-              typeof message.stop_reason === 'string' &&
-              message.stop_reason
-            )
-              settle()
+            bytes += chunk.byteLength
+            observing = bytes <= NON_STREAMING_DIAGNOSTICS_MAX_BYTES
+            text = observing
+              ? text + decoder.decode(chunk, { stream: true })
+              : ''
           }
         } catch {
-          // A failed observation must not change the reply the host receives.
-        } finally {
-          text = ''
+          observing = false
         }
-      },
-    }),
-  )
+      }
+      controller.enqueue(chunk)
+    },
+    flush() {
+      if (!observing) return
+      try {
+        if (framer) {
+          const tail = framer.finish()
+          if (tail && isTerminatedSseFrame(tail)) inspectFrame(tail)
+        } else if (decoder) {
+          const message = parseJson(text + decoder.decode())
+          if (isRecord(message) && message.type === 'message') {
+            const reason = message.stop_reason
+            if (paidJson) completed = reason !== null && reason !== undefined
+            else if (typeof reason === 'string' && reason) settle?.()
+          }
+        }
+      } catch {
+        // A failed observation must not change the reply the host receives.
+      } finally {
+        text = ''
+      }
+    },
+  })
+  if (paidJson) {
+    // Settle even if a body read fails or the host cancels before JSON EOF.
+    void response.body.pipeTo(observer.writable).then(
+      () => paidJson(completed),
+      () => paidJson(false),
+    )
+    return copyStreamResponseTiming(
+      response,
+      new Response(observer.readable, response),
+    )
+  }
+  const body = response.body.pipeThrough(observer)
   return copyStreamResponseTiming(response, new Response(body, response))
 }
 
@@ -1203,6 +1220,7 @@ export function createNativeAnthropicAdapter<Q, P>(
   // when the response has no event-stream content type).
   const modes = new WeakMap<Data, ProviderResponseMode>()
   const paidStreamStops = new WeakSet<Data>()
+  const paidJsonReplies = new WeakMap<Data, Promise<boolean>>()
   /**
    * Fails closed for a response whose credentials are gone. A successful
    * response is read by a secretless scope in the request's mode, retired
@@ -3137,6 +3155,14 @@ export function createNativeAnthropicAdapter<Q, P>(
       const billingSend = data ? billingSends.get(data) : undefined
       const physical = data ? physicalSends.get(data) : undefined
       if (data) physicalSends.delete(data)
+      const observeUnjoined = (reply: Response) => {
+        if (data?.route === 'api' && modes.get(data) === 'http') {
+          const { promise, resolve } = Promise.withResolvers<boolean>()
+          paidJsonReplies.set(data, promise)
+          return observeUnjoinedReply(reply, undefined, resolve)
+        }
+        return observeUnjoinedReply(reply, physical?.settleSourceReturn)
+      }
       const threaded = data ? threadRequests.get(data) : undefined
       const failThread = threaded?.thread.fail
       if (data) threadRequests.delete(data)
@@ -3268,10 +3294,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         }
         // The relay's own failure can repeat the relay token or the
         // credential in the envelope it was given.
-        return observeUnjoinedSourceReturn(
-          scrubResponse(data, response),
-          physical?.settleSourceReturn,
-        )
+        return observeUnjoined(scrubResponse(data, response))
       }
       if (data && gzippedSends.has(data)) {
         gzippedSends.delete(data)
@@ -3406,8 +3429,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       ) {
         safe = physical.observeCompletion?.(safe) ?? safe
         safe = joinRefusalFallbackStream(safe, physical.join)
-      } else if (!joined)
-        safe = observeUnjoinedSourceReturn(safe, physical?.settleSourceReturn)
+      } else if (!joined) safe = observeUnjoined(safe)
       let incompleteObserver:
         | ReturnType<typeof createDumpResponseObserver>
         | undefined
@@ -3798,24 +3820,30 @@ export function createNativeAnthropicAdapter<Q, P>(
       const { status, ...rest } = outcome
       const upstream =
         dispatchOf(data) !== 'http-relay' || relayUpstream.get(data) === true
+      const wait = <T>(work: () => Promise<T>) => raceWithSignal(signal, work)
+      let replyCompleted = false
+      if (
+        data.route === 'api' &&
+        status !== undefined &&
+        status >= 200 &&
+        status < 300 &&
+        !outcome.limit &&
+        !outcome.error &&
+        check === undefined
+      ) {
+        // The host can report EOF before the JSON observer parses the reply.
+        // A clean HTTP end alone is not proof of an Anthropic message stop.
+        const json = paidJsonReplies.get(data)
+        replyCompleted =
+          paidStreamStops.has(data) ||
+          (json !== undefined && (await wait(() => json).catch(() => false)))
+      }
       const ended = source.onAttemptEnd?.(contextOf(attempt, data, signal), {
         ...rest,
         ...(status !== undefined && upstream ? { status } : {}),
-        ...(data.route === 'api' && {
-          // A clean HTTP end does not prove a reply completed. The stop
-          // event does, even when a relay omits the upstream request ID.
-          replyCompleted:
-            status !== undefined &&
-            status >= 200 &&
-            status < 300 &&
-            !outcome.limit &&
-            !outcome.error &&
-            check === undefined &&
-            paidStreamStops.has(data),
-        }),
+        ...(data.route === 'api' && { replyCompleted }),
         ...(check !== undefined ? { localRefusal: { check } } : {}),
       })
-      const wait = <T>(work: () => Promise<T>) => raceWithSignal(signal, work)
       const settle = settleWithin(ended, endTimeoutMs, signal).then(
         (result) => {
           if (result === 'timed-out')

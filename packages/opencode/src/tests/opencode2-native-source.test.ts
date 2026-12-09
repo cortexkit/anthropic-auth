@@ -9077,6 +9077,36 @@ describe('OC2 source over actual native services', () => {
     expect(await native.chooseAccount(paidRetry, 'next-request')).toBe('paid')
   })
 
+  test.each([
+    ['completed JSON', '{"type":"message","stop_reason":"end_turn"}', 'paid'],
+    ['bodyless response', null, 'second-paid'],
+    ['invalid JSON', '{', 'second-paid'],
+    [
+      'missing stop reason',
+      '{"type":"message","stop_reason":null}',
+      'second-paid',
+    ],
+  ] as const)(
+    'OC2 releases a non-streamed paid key only after a complete message: %s',
+    async (_scenario, body, nextAccount) => {
+      const fixture = await localWithPaidRoute()
+      await addSecondPaidRoute(fixture)
+      const native = sourceWithQuotaReply(fixture)
+      const host = await retryHost(native)
+      const paid = await sendWithPaidFallback(host, { stream: false })
+      expect(paid.headers.get('x-api-key')).toBe('synthetic-api-key')
+      const reply = await host.rewriteResponse(
+        paid,
+        new Response(body, { headers: { 'content-type': 'application/json' } }),
+      )
+      expect(await reply.text()).toBe(body ?? '')
+      await host.installation.drain()
+      expect(await native.chooseAccount(paidRetry, 'next-request')).toBe(
+        nextAccount,
+      )
+    },
+  )
+
   test('OC2 checks unavailable paid keys under the host model when probing quota stop text', async () => {
     const fixture = await localWithPaidRoute()
     await fixture.runtime.updateSettings((settings) => ({
@@ -9377,6 +9407,51 @@ describe('OC2 source over actual native services', () => {
       }
     },
   )
+
+  test('OC2 polls a freed key again after a later poll shows main has room', async () => {
+    const fixture = await localWithPaidRoute()
+    await addSecondPaidRoute(fixture)
+    let paidPolls = 0
+    const native = sourceWithQuotaReply(fixture, () => ({
+      five_hour: {
+        utilization: paidPolls < 3 ? 100 : 50,
+        resets_at: futureQuotaReset(),
+      },
+      seven_day: { utilization: 50 },
+    }))
+    const fetchQuota = fixture.runtime.fetchQuota.bind(fixture.runtime)
+    let claim: NativeAnthropicAttemptContext<NativeSourceProvenance> | undefined
+    const poll = spyOn(fixture.runtime, 'fetchQuota').mockImplementation(
+      async (...args) => {
+        if (args[5] && ++paidPolls === 2) {
+          const peer = await native.authorizeAccount(paidScope, 'paid')
+          if (peer?.route !== 'api') throw new Error('Peer did not claim key')
+          claim = {
+            ...context(peer.provenance),
+            ...paidScope,
+            accountId: 'paid',
+            route: 'api',
+          }
+        } else if (args[5] && paidPolls === 3 && claim) {
+          // The second key is being polled; the first becomes available again.
+          await native.onAttemptEnd?.(claim, {
+            status: 200,
+            outputStarted: true,
+            replyCompleted: true,
+          })
+        }
+        return fetchQuota(...args)
+      },
+    )
+    cleanups.push(() => poll.mockRestore())
+    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
+      'paid',
+    )
+    await fixture.runtime.drainQuotaPublications()
+
+    expect(await native.chooseAccount(paidRetry, 'contender')).toBeUndefined()
+    expect(paidPolls).toBe(4)
+  })
 
   test('OC2 retries with a fresh paid poll when authorization loses the key to a peer', async () => {
     const fixture = await localWithPaidRoute()

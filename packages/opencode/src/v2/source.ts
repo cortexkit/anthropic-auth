@@ -1454,10 +1454,11 @@ export function createNativeAnthropicSource(
   const primaryOAuth = (snapshot: NativeAccountSnapshot) =>
     snapshot.accounts.find((row) => row.id === 'main' && row.type === 'oauth')
   const paidProbe = (active: { signal: AbortSignal }) => {
-    const readings = new Map<string, Promise<PaidReading | undefined>>()
+    let latest:
+      | { accountId: string; reading: Promise<PaidReading | undefined> }
+      | undefined
     return (main: NativeAccountView, accountId: string) => {
-      const previous = readings.get(accountId)
-      if (previous) return previous
+      if (latest?.accountId === accountId) return latest.reading
       const reading = (async () => {
         let raw: PaidReading | undefined
         const lineage = nativeLocalQuotaLineage(main.binding)
@@ -1483,7 +1484,8 @@ export function createNativeAnthropicSource(
         active.signal.throwIfAborted()
         return raw
       })()
-      readings.set(accountId, reading)
+      // Each poll reads main's quota, so it supersedes any earlier key's proof.
+      latest = { accountId, reading }
       return reading
     }
   }
@@ -2050,7 +2052,6 @@ export function createNativeAnthropicSource(
       const active = controller(input)
       const { signal } = active
       dropPaidChoice(input)
-      const pollPaid = paidProbe(active)
       signal.throwIfAborted()
       options.onOwnedRequest?.()
       const modelID = await resolveModel(input, signal)
@@ -2781,13 +2782,14 @@ export function createNativeAnthropicSource(
           const api = await paidFallback(
             input,
             snapshot,
-            pollPaid,
+            paidProbe(active),
             () => {
               savedZeroDisproved = true
             },
             (choice) => rememberPaidChoice(input, choice),
           )
           if (savedZeroDisproved && !rechecked) {
+            // The new pass starts with no paid proof: main's quota changed.
             rechecked = true
             snapshot = await readSnapshot(signal, modelID)
             active.signal.throwIfAborted()
