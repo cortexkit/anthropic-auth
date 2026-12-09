@@ -403,7 +403,7 @@ export interface NativeAnthropicStreamErrorContext<P>
  */
 export interface NativeAnthropicAttemptOutcome extends AttemptOutcome {
   readonly localRefusal?: { readonly check: string }
-  /** A paid send delivered a successful reply, including the stop event for SSE. */
+  /** A successful paid send delivered an Anthropic message_stop event. */
   readonly replyCompleted?: boolean
 }
 
@@ -1202,7 +1202,7 @@ export function createNativeAnthropicAdapter<Q, P>(
   // request asked for (a streamed request's error frames are withheld even
   // when the response has no event-stream content type).
   const modes = new WeakMap<Data, ProviderResponseMode>()
-  const paidStreamStops = new WeakMap<Data, boolean>()
+  const paidStreamStops = new WeakSet<Data>()
   /**
    * Fails closed for a response whose credentials are gone. A successful
    * response is read by a secretless scope in the request's mode, retired
@@ -3586,15 +3586,6 @@ export function createNativeAnthropicAdapter<Q, P>(
     quotaFromHeaders(headers, status, attempt, hook) {
       const data = attempt.data
       if (!data || !fromUpstream(headers, data)) return undefined
-      // The host can report a clean EOF even if Anthropic never sent the
-      // final event. Require the stop marker before releasing a paid key.
-      if (
-        data.route === 'api' &&
-        status >= 200 &&
-        status < 300 &&
-        headers.get('content-type')?.toLowerCase().includes('text/event-stream')
-      )
-        paidStreamStops.set(data, false)
       const billingSend = billingSends.get(data)
       if (status >= 400 && billingSend && !billingSend.received) {
         // common-auth ends HTTP errors before rewriteResponse. Capture the
@@ -3710,8 +3701,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         return { outputStarted: true }
       }
       if (type === 'message_stop') {
-        if (attempt.data?.route === 'api')
-          paidStreamStops.set(attempt.data, true)
+        if (attempt.data?.route === 'api') paidStreamStops.add(attempt.data)
         return { done: true }
       }
       if (type !== 'error') return undefined
@@ -3812,15 +3802,16 @@ export function createNativeAnthropicAdapter<Q, P>(
         ...rest,
         ...(status !== undefined && upstream ? { status } : {}),
         ...(data.route === 'api' && {
+          // A clean HTTP end does not prove a reply completed. The stop
+          // event does, even when a relay omits the upstream request ID.
           replyCompleted:
-            upstream &&
             status !== undefined &&
             status >= 200 &&
             status < 300 &&
             !outcome.limit &&
             !outcome.error &&
             check === undefined &&
-            paidStreamStops.get(data) !== false,
+            paidStreamStops.has(data),
         }),
         ...(check !== undefined ? { localRefusal: { check } } : {}),
       })

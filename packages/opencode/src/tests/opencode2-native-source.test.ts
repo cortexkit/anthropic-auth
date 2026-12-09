@@ -4629,11 +4629,15 @@ function sourceWithQuotaReply(
     five_hour: { utilization: 100, resets_at: futureQuotaReset() },
     seven_day: { utilization: 50 },
   }),
+  resolveModelId?: Parameters<
+    typeof createNativeAnthropicSource
+  >[0]['resolveModelId'],
 ) {
   const native = createNativeAnthropicSource({
     runtime,
     paths,
     requestOptions: () => ({}),
+    resolveModelId,
     fetch: Object.assign(
       async (input: Parameters<typeof fetch>[0]) => {
         expect(String(input)).toBe(core.QUOTA_URL)
@@ -9050,6 +9054,65 @@ describe('OC2 source over actual native services', () => {
     'event: message_stop\ndata: {"type":"message_stop"}\n\n',
   ].join('')
 
+  test('OC2 reuses a paid relay key after message_stop without a request-id', async () => {
+    const fixture = await localWithPaidRoute()
+    await fixture.runtime.updateRelay({
+      enabled: true,
+      transport: 'http',
+      url: 'https://relay.invalid',
+      token: 'synthetic-relay-token',
+    })
+    const native = sourceWithQuotaReply(fixture)
+    const host = await retryHost(native)
+    const first = await host.send(scope, undefined, { stream: true })
+    await host.response(first, 429, scope, { 'request-id': 'req_main_quota' })
+    expect(await host.retry()).toMatchObject({ retry: true })
+    const paid = await host.send(scope, undefined, { stream: true })
+    expect(paid.url).toStartWith('https://relay.invalid/')
+    expect(await paid.clone().json()).toMatchObject({
+      upstream: { headers: { 'x-api-key': 'synthetic-api-key' } },
+    })
+    await host.streamed(paid, completedPaidTestStream)
+    await host.installation.drain()
+    expect(await native.chooseAccount(paidRetry, 'next-request')).toBe('paid')
+  })
+
+  test('OC2 checks unavailable paid keys under the host model when probing quota stop text', async () => {
+    const fixture = await localWithPaidRoute()
+    await fixture.runtime.updateSettings((settings) => ({
+      ...settings,
+      routing: { mode: 'main-first', waitForReset: true },
+    }))
+    const native = sourceWithQuotaReply(
+      fixture,
+      undefined,
+      async () => scope.modelID,
+    )
+    const alias = { ...paidScope, modelID: 'host-alias' }
+    const oauth = await native.authorizeAccount(alias, 'main')
+    if (oauth?.route !== 'oauth') throw new Error('Missing local OAuth')
+    const fetchQuota = spyOn(fixture.runtime, 'fetchQuota')
+    cleanups.push(() => fetchQuota.mockRestore())
+    expect(
+      await native.chooseAccount(
+        { ...paidRetry, ...alias },
+        alias.hostRequestId,
+      ),
+    ).toBe('paid')
+    expect((await native.authorizeAccount(alias, 'paid'))?.route).toBe('api')
+    await fixture.runtime.drainQuotaPublications()
+
+    expect(
+      await native.quotaStopMessage?.({
+        ...context(oauth.provenance),
+        ...alias,
+        status: 429,
+        hostAttempt: 1,
+      }),
+    ).toContain('Waiting until the reset before retrying.')
+    expect(fetchQuota.mock.calls.filter((args) => args[5])).toHaveLength(1)
+  })
+
   test('OC2 a successful retry taker does not reopen a failed key', async () => {
     const fixture = await localWithPaidRoute()
     await addSecondPaidRoute(fixture)
@@ -9066,7 +9129,7 @@ describe('OC2 source over actual native services', () => {
     // A peer sends during the delay and takes the queued retry choice.
     const peer = await host.send()
     expect(peer.headers.get('x-api-key')).toBe('second-synthetic-key')
-    await host.response(peer, 200)
+    await host.streamed(peer, completedPaidTestStream)
     await host.installation.drain()
     expect((await sendWithPaidFallback(host)).headers.get('x-api-key')).toBe(
       'second-synthetic-key',
@@ -9262,6 +9325,128 @@ describe('OC2 source over actual native services', () => {
     ).toBe('api')
     expect(await chooseAfter('second-paid')).toBeUndefined()
     expect(paidPolls()).toBe(2)
+  })
+
+  test.each([true, false])(
+    'OC2 reselects after a peer claims the key during the poll (backup configured: %s)',
+    async (hasBackup) => {
+      const fixture = await localWithPaidRoute()
+      if (hasBackup) await addSecondPaidRoute(fixture)
+      const native = sourceWithQuotaReply(fixture)
+      const fetchQuota = fixture.runtime.fetchQuota.bind(fixture.runtime)
+      const entered = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      let paidPolls = 0
+      const poll = spyOn(fixture.runtime, 'fetchQuota').mockImplementation(
+        async (...args) => {
+          if (args[5] && ++paidPolls === 2) {
+            entered.resolve()
+            await resume.promise
+          }
+          return fetchQuota(...args)
+        },
+      )
+      cleanups.push(() => poll.mockRestore())
+      expect(
+        await native.chooseAccount(paidRetry, paidScope.hostRequestId),
+      ).toBe('paid')
+      await fixture.runtime.drainQuotaPublications()
+      const peer = { ...paidScope, hostRequestId: 'peer' }
+      const next = native.chooseAccount(
+        { ...paidRetry, hostAttempt: 12 },
+        peer.hostRequestId,
+      )
+      const result = Promise.resolve(next).catch((error: unknown) => error)
+      await entered.promise
+      try {
+        expect((await native.authorizeAccount(paidScope, 'paid'))?.route).toBe(
+          'api',
+        )
+      } finally {
+        resume.resolve()
+      }
+      if (hasBackup) {
+        expect(await result).toBe('second-paid')
+        expect(
+          (await native.authorizeAccount(peer, 'second-paid'))?.route,
+        ).toBe('api')
+        expect(paidPolls).toBe(3)
+      } else {
+        expect(await result).toBeInstanceOf(NativeVaultQuotaPolicyError)
+        expect(paidPolls).toBe(2)
+      }
+    },
+  )
+
+  test('OC2 retries with a fresh paid poll when authorization loses the key to a peer', async () => {
+    const fixture = await localWithPaidRoute()
+    await addSecondPaidRoute(fixture)
+    const native = sourceWithQuotaReply(fixture)
+    await fixture.runtime.updateSettings((settings) => ({
+      ...settings,
+      quota: { enabled: true, minimumRemaining: { five_hour: 1 } },
+    }))
+    const main = await fixture.runtime.authorizeLocal('main')
+    if (main.status !== 'usable') throw new Error('Missing local OAuth')
+    const checkedAt = Date.now()
+    expect(
+      await fixture.runtime.publishLocal(main.subject, {
+        quota: {
+          accountIdentity: identity,
+          source: 'poll',
+          checkedAt,
+          five_hour: {
+            usedPercent: 100,
+            remainingPercent: 0,
+            checkedAt,
+            resetsAt: futureQuotaReset(),
+          },
+          seven_day: { usedPercent: 50, remainingPercent: 50, checkedAt },
+        },
+      }),
+    ).toBe(true)
+    const fetchQuota = spyOn(fixture.runtime, 'fetchQuota')
+    cleanups.push(() => fetchQuota.mockRestore())
+    const paidPolls = () => fetchQuota.mock.calls.filter((args) => args[5])
+    const authorize = fixture.runtime.authorizeApi.bind(fixture.runtime)
+    const entered = Promise.withResolvers<string>()
+    const resume = Promise.withResolvers<void>()
+    let first = true
+    const credentials = spyOn(
+      fixture.runtime,
+      'authorizeApi',
+    ).mockImplementation(async (...args) => {
+      if (first) {
+        first = false
+        entered.resolve(args[0])
+        await resume.promise
+      }
+      return authorize(...args)
+    })
+    cleanups.push(() => credentials.mockRestore())
+    const host = await retryHost(native)
+    const peer = await retryHost(native)
+    const pending = host.send().catch((error: unknown) => error)
+    try {
+      expect(await Promise.race([pending, entered.promise])).toBe('paid')
+      expect((await peer.send()).headers.get('x-api-key')).toBe(
+        'synthetic-api-key',
+      )
+      expect(paidPolls()).toHaveLength(2)
+    } finally {
+      resume.resolve()
+    }
+    expect(core.isNativeTransientAccountError(await pending)).toBe(true)
+    expect(
+      await host.retry(true, scope, {
+        type: 'provider.transport',
+        message: 'Anthropic account update in progress; retry the request',
+      }),
+    ).toMatchObject({ retry: true })
+    expect((await host.send()).headers.get('x-api-key')).toBe(
+      'second-synthetic-key',
+    )
+    expect(paidPolls()).toHaveLength(3)
   })
 
   test('OC2 keeps a failed key when many subscription requests replace routing records', async () => {
@@ -9774,10 +9959,10 @@ describe('OC2 source over actual native services', () => {
           if (!request || !dispatched) throw new Error('Missing paid reply')
           await host.rewriteResponse(request, dispatched)
           await host.installation.drain()
-          expect(await native.chooseAccount(paidRetry, 'next-request')).toBe(
-            'paid',
-          )
-          expect(polls).toEqual([core.QUOTA_URL, core.QUOTA_URL])
+          expect(
+            await native.chooseAccount(paidRetry, 'next-request'),
+          ).toBeUndefined()
+          expect(polls).toEqual([core.QUOTA_URL])
         }
         expect(
           runtime.quotaObservations.get('main')?.entry.quota.seven_day
