@@ -491,6 +491,14 @@ const piAttemptLogin = (attempt: PiNativeAttempt): PiRoutingLogin => ({
   binding: attempt.source === 'local' ? attempt.admission.binding : undefined,
 })
 
+function recordPiTriedLogin(
+  state: PiRoutingState | undefined,
+  attempt: PiNativeAttempt,
+) {
+  const login = piAttemptLogin(attempt)
+  state?.attemptedOAuth?.set(piTriedLoginKey(login), piRoutingLoginKey(login))
+}
+
 function piRemovedLoginKeys(
   key: string,
   turn: number | undefined,
@@ -2717,10 +2725,7 @@ async function sendAnthropicRequestAttempt(
         deadline && request.signal
           ? AbortSignal.any([request.signal, deadline])
           : deadline
-      if (attempt)
-        options.routingState?.attemptedOAuth?.add(
-          piTriedLoginKey(piAttemptLogin(attempt)),
-        )
+      if (attempt) recordPiTriedLogin(options.routingState, attempt)
       if (options.apiAccount) {
         const tried = options.routingState?.attemptedPaid
         if (!tried || tried.has(options.apiAccount.id))
@@ -3014,9 +3019,7 @@ async function sendAnthropicRequestAttempt(
         markRoundSent(attempt)
         if (roundRequest)
           roundEngine.reportRoundSend(roundRequest, options.hostRequestId)
-        options.routingState?.attemptedOAuth?.add(
-          piTriedLoginKey(piAttemptLogin(attempt)),
-        )
+        recordPiTriedLogin(options.routingState, attempt)
         relaySent = true
         authorizing = false
         return {
@@ -3472,7 +3475,9 @@ const ROUTING_NO_ANSWER_WAIT_MS = 240_000
 type PiRoutingState = {
   relay: ReturnType<typeof createRoutingRelay>
   advice?: Promise<RoutingChoice | undefined>
-  attemptedOAuth?: Set<string>
+  // Keep the sign-in version for paid routing and the account-level routing
+  // key for subscription-only retries.
+  attemptedOAuth?: Map<string, string>
   attemptedPaid?: Set<string>
   askedInStream?: boolean
   recordHeldFailure?: (
@@ -3508,7 +3513,7 @@ async function executeWithFallback(
 ): Promise<Response> {
   const routingState = options.routingState ?? newPiRoutingState()
   const hostRequestId = options.hostRequestId ?? randomUUID()
-  routingState.attemptedOAuth ??= new Set()
+  routingState.attemptedOAuth ??= new Map()
   const { attemptedOAuth, attemptedPaid } = routingState
   options = {
     ...options,
@@ -3644,7 +3649,7 @@ async function executeWithFallback(
     )
   }
 
-  async function buildStickyRoutes(modelId: string) {
+  async function buildStickyRoutes(modelId: string, migrating = false) {
     await refreshRoutingSnapshot()
     const mainEntry = quotaManager.getMain(mainAccountId)
     let mainQuota = mainEntry?.quota
@@ -3672,6 +3677,8 @@ async function executeWithFallback(
     const usableById = new Map(
       usableFallbacks.map((account) => [account.id, account]),
     )
+    const usableIds = new Set(usableById.keys())
+    const beforePaidFallback = migrating && hasPaidRoute()
     const allRoutes: PiStickyRoute[] = []
     if (primaryAvailable()) {
       allRoutes.push({
@@ -3697,6 +3704,18 @@ async function executeWithFallback(
             account,
             'admission',
           )
+          // A backup excluded by its old reading may now have room. Let the
+          // candidate policy checks use the new reading before spending.
+          if (
+            beforePaidFallback &&
+            stickyQuotaAdmissionIsFresh(
+              accountQuota,
+              storage,
+              Date.now(),
+              modelId,
+            )
+          )
+            usableIds.add(account.id)
         } catch {}
       }
       allRoutes.push({
@@ -3760,7 +3779,6 @@ async function executeWithFallback(
         return [route.id]
       }),
     )
-    const usableIds = new Set(usableFallbacks.map((account) => account.id))
     const candidates: StickyRouteCandidate[] = availableRoutes.flatMap(
       (route) => {
         // A poll can omit the standard windows and still prove that this
@@ -4764,19 +4782,26 @@ async function executeWithFallback(
           }
         }
         const failedRouteId = route.id
-        routes = await buildStickyRoutes(options.model.id)
+        routes = await buildStickyRoutes(options.model.id, true)
         // A route may now hold a different login. Exclude the current routes
         // that still hold the failed login, not the slot that held it before.
+        const beforePaidFallback = hasPaidRoute()
+        const loginKey = beforePaidFallback
+          ? piTriedLoginKey
+          : piRoutingLoginKey
         const failedLoginKey =
-          failed?.accountIdentity || failed?.credentialId
-            ? piRoutingLoginKey(failed)
+          failed &&
+          (failed.accountIdentity ||
+            failed.credentialId ||
+            (beforePaidFallback && failed.binding))
+            ? loginKey(failed)
             : undefined
         const excludedRouteIds = new Set(
           routes.allRoutes.flatMap((candidate) => {
             const login = accountView(candidate.id)
             const excluded =
               failedLoginKey !== undefined && login
-                ? piRoutingLoginKey(login) === failedLoginKey
+                ? loginKey(login) === failedLoginKey
                 : candidate.id === failedRouteId
             return excluded ? [candidate.id] : []
           }),
@@ -5016,7 +5041,7 @@ async function executeWithFallback(
       // Avoid doubling up on OAuth attempts before spending. If the paid
       // poll fails, a subscription-only retry can still revisit logins from
       // before this walk, but shouldn't repeat the ones just attempted.
-      const triedBeforeWalk = new Set(attemptedOAuth)
+      const triedBeforeWalk = new Set(attemptedOAuth.keys())
       replacement = await tryFallbackAccounts(
         (login) => !triedBeforeWalk.has(piTriedLoginKey(login)),
       )
@@ -5034,12 +5059,16 @@ async function executeWithFallback(
       }
     } else {
       const quota = await pollPrimaryQuota(true)
-      if (
-        !fallbackFirst ||
-        quota?.generalExhausted ||
-        quota?.modelScopeExhausted
-      )
+      if (quota?.generalExhausted) {
+        // After a confirmed general limit, skip subscriptions we've already
+        // tried, even if a local sign-in on the same account has been replaced.
+        const triedLogins = new Set(attemptedOAuth.values())
+        replacement = await tryFallbackAccounts(
+          (login) => !triedLogins.has(piRoutingLoginKey(login)),
+        )
+      } else if (!fallbackFirst || quota?.modelScopeExhausted) {
         replacement = await tryFallbackAccounts()
+      }
     }
   } else if (!fallbackFirst) {
     replacement = await tryFallbackAccounts()

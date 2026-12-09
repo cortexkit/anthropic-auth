@@ -802,6 +802,43 @@ test('Pi fallback-first tries a newly enabled backup on general exhaustion witho
   ])
 })
 
+test('Pi fallback-first skips an already tried backup on general exhaustion without a paid key', async () => {
+  recordQuotaPauses()
+  const { storagePath } = await ownDirectory('pi-general-limit-tried-')
+  await saveNativePiFixture(
+    {
+      version: 1,
+      routing: { mode: 'fallback-first' },
+      fallbackOn: [429, 503],
+      accounts: [],
+    },
+    storagePath,
+    { mainAccess: MAIN_ACCESS },
+  )
+  await addSubscription(storagePath, 'backup', BACKUP_ACCESS, true)
+  const trace: string[] = []
+  useFetch(async (url, init) => {
+    const bearer = authorizationOf(init)
+    if (url.includes('/api/oauth/usage')) {
+      trace.push(`poll ${bearer}`)
+      return exhaustedPaidQuota(undefined, 10)
+    }
+    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+    trace.push(bearer)
+    return bearer === `Bearer ${BACKUP_ACCESS}`
+      ? jsonError(503, 'overloaded_error', BACKUP_ACCESS)
+      : jsonError(429, 'rate_limit_error', MAIN_ACCESS)
+  })
+
+  const result = await runModel(model.id, 'pi-general-limit-tried')
+  expect(trace).toEqual([
+    `Bearer ${BACKUP_ACCESS}`,
+    `Bearer ${MAIN_ACCESS}`,
+    `poll Bearer ${MAIN_ACCESS}`,
+  ])
+  expect(result.errorMessage).toContain('HTTP 429')
+})
+
 test('Pi main-first refreshes main usage after a headerless 429 without a paid key', async () => {
   recordQuotaPauses()
   const { storagePath } = await ownDirectory('pi-main-usage-refresh-')
@@ -1357,6 +1394,134 @@ test('Pi sticky migration handles a subscription that becomes ready during roste
   expect(record.models).toEqual([
     `Bearer ${MAIN_ACCESS}`,
     `Bearer ${BACKUP_ACCESS}`,
+  ])
+})
+
+for (const withKey of [true, false]) {
+  test(`Pi sticky migration uses refreshed backup quota before spending (key configured: ${withKey})`, async () => {
+    recordQuotaPauses()
+    const { storagePath } = await ownDirectory('pi-sticky-refreshed-backup-')
+    await saveNativePiFixture(
+      {
+        version: 1,
+        routing: stickyBalanced,
+        quota: {
+          checkIntervalMinutes: 1,
+          minimumRemaining: { five_hour: 20 },
+        },
+        accounts: withKey
+          ? [
+              {
+                id: 'paid',
+                type: 'api',
+                apiKey: PAID_KEY,
+                baseURL: 'https://paid.invalid',
+              },
+            ]
+          : [],
+      },
+      storagePath,
+      { mainAccess: MAIN_ACCESS },
+    )
+    const trace: string[] = []
+    let refused = false
+    useFetch(async (url, init) => {
+      const bearer = authorizationOf(init)
+      if (url.includes('/api/oauth/usage')) {
+        trace.push(`poll ${bearer}`)
+        return bearer === `Bearer ${MAIN_ACCESS}` && refused
+          ? exhaustedPaidQuota()
+          : usageReading(10, 10)
+      }
+      if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+      trace.push(bearer)
+      if (bearer === `Bearer ${MAIN_ACCESS}`) {
+        refused = true
+        const checkedAt = Date.now()
+        const reset = checkedAt + 3_600_000
+        const window = {
+          checkedAt,
+          remainingPercent: 90,
+          usedPercent: 10,
+          resetsAt: new Date(reset).toISOString(),
+        }
+        // The latest timestamp keeps this reading in the cache, but the
+        // low five-hour window is old enough for sticky admission to poll it.
+        await saveNativePiFixture(
+          {
+            version: 1,
+            accounts: [
+              {
+                id: 'backup',
+                type: 'oauth',
+                access: BACKUP_ACCESS,
+                refresh: 'backup-refresh',
+                quota: {
+                  checkedAt,
+                  five_hour: {
+                    ...window,
+                    checkedAt: checkedAt - 60_000,
+                    remainingPercent: 5,
+                    usedPercent: 95,
+                  },
+                  seven_day: window,
+                },
+              },
+            ],
+          },
+          storagePath,
+          { primary: false },
+        )
+        return stickyPaidRefusal(reset)
+      }
+      return eventStream(healthy('replacement answered'))
+    })
+
+    const result = await runModel(model.id, 'pi-sticky-refreshed-backup')
+    expect(trace).toEqual([
+      `poll Bearer ${MAIN_ACCESS}`,
+      `Bearer ${MAIN_ACCESS}`,
+      `poll Bearer ${BACKUP_ACCESS}`,
+      withKey ? `Bearer ${BACKUP_ACCESS}` : `poll Bearer ${MAIN_ACCESS}`,
+    ])
+    if (withKey) {
+      expect(result.content).toEqual([
+        { type: 'text', text: 'replacement answered' },
+      ])
+    } else {
+      expect(result.errorMessage).toContain('HTTP 429')
+    }
+  })
+}
+
+test('Pi sticky migration tries a re-signed backup on the same account before a paid key', async () => {
+  const { storagePath } = await paidFixture(PAID_KEY, undefined, stickyBalanced)
+  await addSubscription(storagePath, 'backup', BACKUP_ACCESS, true)
+  const replacementAccess = 'sk-ant-oat01-synthetic-pi-replacement-access'
+  const reset = Date.now() + 3_600_000
+  const sends: string[] = []
+  useFetch(async (url, init) => {
+    const bearer = authorizationOf(init)
+    if (url.includes('/api/oauth/usage'))
+      return bearer === `Bearer ${MAIN_ACCESS}`
+        ? exhaustedPaidQuota(reset)
+        : usageReading(10, 10)
+    if (!url.includes('/messages')) return new Response('{}', { status: 503 })
+    sends.push(bearer)
+    if (bearer === `Bearer ${BACKUP_ACCESS}`) {
+      await addSubscription(storagePath, 'backup', replacementAccess, true)
+      return stickyPaidRefusal(reset)
+    }
+    return eventStream(healthy('replacement answered'))
+  })
+
+  const result = await runModel(model.id, 'pi-sticky-re-signed-backup')
+  expect(sends).toEqual([
+    `Bearer ${BACKUP_ACCESS}`,
+    `Bearer ${replacementAccess}`,
+  ])
+  expect(result.content).toEqual([
+    { type: 'text', text: 'replacement answered' },
   ])
 })
 
