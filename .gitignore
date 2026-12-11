@@ -12,10 +12,9 @@ packages/opencode/src/tui/quota-sidebar.js
 .pi/
 
 # Fleet layout: internal docs and tool state under .cortexkit/ stay out of git.
-# Only release notes, skills, rules and WORKER.md may be tracked there.
+# Only release notes, rules and WORKER.md may be tracked there. Skills live in .agents/skills/.
 /.cortexkit/*
 !/.cortexkit/release-notes/
-!/.cortexkit/skills/
 !/.cortexkit/rules/
 !/.cortexkit/WORKER.md
 
