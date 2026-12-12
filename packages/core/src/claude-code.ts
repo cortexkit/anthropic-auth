@@ -203,7 +203,8 @@ export function getClaudeCodeIdentityForVerifiedAccount(
   if (!accountIdentity.trim() || !accountUuid.trim()) {
     throw new Error('A verified provider account identity is required')
   }
-  // Keep the wire persona stable when a login's saved identity gains an organization.
+  // Key the Claude Code identity sent in metadata.user_id by the person, so it stays
+// the same when a login's saved account id gains an organization.
   const base =
     identityCache.get(accountCacheKey(accountUuid, accountIdentity)) ??
     getClaudeCodeIdentity(explicitCacheKey(accountUuid))
