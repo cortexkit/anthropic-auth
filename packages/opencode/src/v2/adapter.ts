@@ -801,6 +801,7 @@ interface PendingSend {
     readonly accessToken: string
     readonly credentialId: string
     readonly identity?: ClaudeCodeIdentity
+    readonly assertedAccountIdentity?: string
   }
   readonly baseURL?: string
   readonly dispatch?: NativeAnthropicDispatch
@@ -1555,6 +1556,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           accessToken: auth.accessToken,
           credentialId: auth.credentialId,
           ...(auth.identity ? { identity: auth.identity } : {}),
+          assertedAccountIdentity: auth.assertedAccountIdentity,
         },
         dispatch: auth.dispatch,
         oauthHeaders: auth.headers,
@@ -2112,6 +2114,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 accessToken: authorized.accessToken,
                 credentialId: authorized.credentialId,
                 identity: authorized.identity,
+                assertedAccountIdentity: authorized.assertedAccountIdentity,
               },
             },
             responseMode,

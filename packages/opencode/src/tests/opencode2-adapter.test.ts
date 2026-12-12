@@ -5607,6 +5607,8 @@ describe.each(['direct', 'http'] as const)(
       ['thread_not_found', 'bare retry'],
       ['thread_not_found', 'different organization'],
       ['thread_not_found', 'replacement credential after bare pin'],
+      ['thread_not_found', 'qualified assertion on the same credential'],
+      ['thread_not_found', 'different assertions under the same bare roster'],
     ])(
       '%s recovery sends at most one full create with the same request id (%s)',
       async (code, accountChange) => {
@@ -5619,6 +5621,23 @@ describe.each(['direct', 'http'] as const)(
             if (!accountChange || result.route !== 'oauth') return result
             const repinned =
               accountChange === 'replacement credential after bare pin'
+            const qualifiedAssertion =
+              accountChange === 'qualified assertion on the same credential'
+            const changedAssertion =
+              accountChange ===
+              'different assertions under the same bare roster'
+            if (qualifiedAssertion || changedAssertion) {
+              return {
+                ...result,
+                assertedAccountIdentity: qualifiedAssertion
+                  ? scope.extraSend
+                    ? orgA
+                    : ACCOUNT_UUID
+                  : scope.extraSend
+                    ? orgB
+                    : orgA,
+              }
+            }
             const accountIdentity = scope.extraSend
               ? accountChange === 'bare retry'
                 ? ACCOUNT_UUID
@@ -5725,7 +5744,8 @@ describe.each(['direct', 'http'] as const)(
         expect(resent).toHaveLength(
           code === 'unrelated' ||
             accountChange === 'different organization' ||
-            accountChange === 'replacement credential after bare pin'
+            accountChange === 'replacement credential after bare pin' ||
+            accountChange === 'different assertions under the same bare roster'
             ? 0
             : 1,
         )
