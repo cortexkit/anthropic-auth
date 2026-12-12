@@ -4866,6 +4866,105 @@ test('Pi sends using scoped credentials without host auth, and never bootstraps 
   )
 })
 
+test('Pi serves and retries using the bare roster identity when the vault asserts a qualified identity', async () => {
+  const f = await fixture()
+  const person = fixtureAccountIdentity('main')
+  const qualified = `${person}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
+  const get = f.client.getScoped
+  f.client.getScoped = async (input) => ({
+    ...(await get(input)),
+    accountId: qualified,
+  })
+  const served = await f.native.authorize('main')
+  expect(served).toMatchObject({
+    source: 'vault',
+    accountIdentity: person,
+    receipt: { assertedAccountIdentity: qualified },
+  })
+  expect(await f.native.retry('main', served)).toMatchObject({
+    source: 'vault',
+    accountIdentity: person,
+    receipt: { assertedAccountIdentity: qualified, recordVersion: 2 },
+  })
+})
+
+for (const kind of ['stream', 'keep-warm'] as const)
+  test(`Pi ${kind} refuses a credential re-pin from a bare identity to another organization`, async () => {
+    const f = await fixture()
+    const person = fixtureAccountIdentity('main')
+    const qualified = `${person}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`
+    const before = await f.native.authorize('main')
+    if (before.source !== 'vault')
+      throw new Error('Missing fixture vault attempt')
+    const replacementCredential = 'oauth:anthropic:replacement'
+    const changed = spyOn(f.native, 'authorize').mockResolvedValue({
+      ...before,
+      accountIdentity: qualified,
+      receipt: {
+        ...before.receipt,
+        accessToken: before.receipt.accessToken,
+        accountIdentity: qualified,
+        assertedAccountIdentity: qualified,
+        credentialId: replacementCredential,
+      },
+    })
+    let sends = 0
+    globalThis.fetch = Object.assign(
+      async () => {
+        sends++
+        return success()
+      },
+      { preconnect: originalFetch.preconnect },
+    )
+    try {
+      if (kind === 'stream') {
+        await expect(
+          __sendPiAnthropicRequestForTest({
+            model,
+            context,
+            storagePath: f.path,
+            oauthAccountId: 'main',
+            expectedAccountIdentity: person,
+          }),
+        ).rejects.toThrow('Pi native OAuth route identity changed')
+      } else {
+        const target = {
+          sessionId: 'org-repin-prewarm',
+          url: 'https://api.anthropic.com/v1/messages',
+          headers: new Headers(),
+          bodyText: JSON.stringify({
+            model: model.id,
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'text',
+                    text: 'hello',
+                    cache_control: { type: 'ephemeral' },
+                  },
+                ],
+              },
+            ],
+          }),
+          oauthAccountId: 'main',
+          oauthAccountIdentity: person,
+          accountStoragePath: f.path,
+          hostMetadata: { credentialId: before.receipt.credentialId },
+        }
+        expect(await __prewarmPiCacheKeepForTest(target)).toMatchObject({
+          ok: false,
+          stage: 'authorization',
+          refusal: 'credential-changed',
+        })
+      }
+      expect(changed).toHaveBeenCalled()
+      expect(sends).toBe(0)
+    } finally {
+      changed.mockRestore()
+    }
+  })
+
 test('Pi shows the vault outage message without sending a request', async () => {
   const f = await fixture()
   let sends = 0

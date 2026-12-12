@@ -21,6 +21,7 @@ import {
   type StickySessionRouter,
 } from '@cortexkit/anthropic-auth-core'
 import { version as pluginVersion } from '../package.json'
+import { piCredentialId } from './native.ts'
 
 type TrackInput = Parameters<CacheKeepManager['track']>[0]
 type ManagerOptions = ConstructorParameters<typeof CacheKeepManager>[0]
@@ -396,6 +397,7 @@ export class PiCacheKeep {
             oauthAccountIdentity: account.accountIdentity,
             hostMetadata: {
               accountIdentity: accountKey(account),
+              credentialId: piCredentialId(account),
             },
             accountStoragePath: storagePath,
             isSubagent: entry.isSubagent,

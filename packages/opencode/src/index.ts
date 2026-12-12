@@ -7877,7 +7877,23 @@ const anthropicAuthPlugin = async (
             }
 
             const requestAuthority = nativeAuthorization
-            let retryFromVault: NativeCustodyReceipt | undefined
+            let retryFromVault:
+              | {
+                  served: NativeCustodyReceipt
+                  successor: NativeCustodyReceipt
+                }
+              | undefined
+            const sameVaultLogin = (
+              a: NativeCustodyReceipt,
+              b: NativeCustodyReceipt,
+            ) =>
+              a.credentialId === b.credentialId &&
+              !!a.accountIdentity &&
+              !!b.accountIdentity &&
+              sameAccount(a.accountIdentity, b.accountIdentity) &&
+              !!a.assertedAccountIdentity &&
+              !!b.assertedAccountIdentity &&
+              sameAccount(a.assertedAccountIdentity, b.assertedAccountIdentity)
             const authorizePhysical = async (rejectedAccessToken?: string) => {
               // Every physical attempt rechecks host admission, including retries.
               await requireCurrentNativeActivation(separateLocalLogin)
@@ -7897,10 +7913,16 @@ const anthropicAuthPlugin = async (
               await requireCurrentNativeActivation(separateLocalLogin)
               init?.signal?.throwIfAborted()
               if (
-                current.accountIdentity !== requestAuthority.accountIdentity ||
                 current.credentialId !== requestAuthority.credentialId ||
-                Boolean(current.scopedAttempt) !==
-                  Boolean(requestAuthority.scopedAttempt)
+                (requestAuthority.scopedAttempt
+                  ? !current.scopedAttempt ||
+                    !sameVaultLogin(
+                      requestAuthority.scopedAttempt,
+                      current.scopedAttempt,
+                    )
+                  : current.scopedAttempt ||
+                    current.accountIdentity !==
+                      requestAuthority.accountIdentity)
               ) {
                 throw new NativeCredentialChangedError(
                   'Native credential authority changed during the request',
@@ -7909,12 +7931,16 @@ const anthropicAuthPlugin = async (
               if (
                 retryFromVault &&
                 (!current.scopedAttempt ||
-                  current.scopedAttempt.credentialId !==
-                    retryFromVault.credentialId ||
-                  current.scopedAttempt.accountIdentity !==
-                    retryFromVault.accountIdentity ||
+                  !sameVaultLogin(
+                    retryFromVault.served,
+                    current.scopedAttempt,
+                  ) ||
+                  !sameVaultLogin(
+                    retryFromVault.successor,
+                    current.scopedAttempt,
+                  ) ||
                   current.scopedAttempt.recordVersion <=
-                    retryFromVault.recordVersion)
+                    retryFromVault.served.recordVersion)
               ) {
                 throw new Error(
                   'Native vault retry has no strict newer same-account receipt',
@@ -8893,7 +8919,10 @@ const anthropicAuthPlugin = async (
                       transport: 'relay',
                     },
                   )
-                  retryFromVault = relay401Attempt
+                  retryFromVault = {
+                    served: relay401Attempt,
+                    successor: rotated,
+                  }
                   relay401Attempt = undefined
                   // sendOnce obtains its own fresh receipt for this HTTP retry.
                   response = await sendOnce()
@@ -8930,7 +8959,7 @@ const anthropicAuthPlugin = async (
                     },
                   )
 
-                  retryFromVault = directAttempt
+                  retryFromVault = { served: directAttempt, successor: rotated }
                   // Transport failures on the new attempt must propagate. They
                   // are not evidence that the new record's token was rejected.
                   response = await directFetch()

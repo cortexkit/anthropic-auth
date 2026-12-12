@@ -1334,6 +1334,65 @@ test('OC1 refuses a fresh vault assertion from another organization of the same 
   ).toHaveLength(0)
 })
 
+for (const [label, before, after, assertBare, status] of [
+  [
+    'serves when roster and assertion become qualified on the same credential',
+    mainIdentity,
+    qualifiedMain,
+    false,
+    200,
+  ],
+  [
+    'refuses when only the roster changes to another organization of the same credential',
+    qualifiedMain,
+    `${mainIdentity}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`,
+    true,
+    401,
+  ],
+] as const)
+  test(`OC1 vault 401 ${label}`, async () => {
+    const fixture = await migrateServingFixture('claustrum', false, before)
+    if (assertBare) fixture.assertDefaultAccount(mainIdentity)
+    const plugin = await createPlugin({
+      claustrumScopedConnect: async () => fixture.scopedClient,
+    })
+    const vault = getPluginTestHandles(plugin).nativeAccounts.vault
+    const sent: string[] = []
+    network.mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      if (url.includes('/v1/messages')) {
+        sent.push(new Headers(init?.headers).get('authorization') ?? '')
+        if (sent.length === 1) {
+          fixture.rotateVault()
+          fixture.replaceDefaultAccount(after)
+          await vault.refresh(undefined, 'ready')
+          return Response.json(
+            { error: { type: 'authentication_error' } },
+            { status: 401 },
+          )
+        }
+      }
+      return fixture.fetchProvider(input, init)
+    })
+    const response = await sendNative(plugin)
+    expect(response.status).toBe(status)
+    await response.text()
+    expect(sent).toEqual(
+      status === 200
+        ? [
+            'Bearer sk-ant-oat01-vault-main-v1',
+            'Bearer sk-ant-oat01-vault-main-v2',
+          ]
+        : ['Bearer sk-ant-oat01-vault-main-v1'],
+    )
+    expect(
+      fixture.scopedReports.map(({ credentialId, recordVersion }) => [
+        credentialId,
+        recordVersion,
+      ]),
+    ).toEqual(status === 200 ? [] : [['oauth:anthropic', 1]])
+  })
+
 test('OC1 saved refresh serves the successor across a pending quota publication', async () => {
   const fixture = await migrateServingFixture('local')
   const warmup = createNativeAccountRuntime({

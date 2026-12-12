@@ -208,6 +208,7 @@ import {
   peekPiNativeSnapshot,
   piAttemptAccessToken,
   piClaudeGatewayFromMemory,
+  piCredentialId,
   resolvePiSettingsFromMemory,
 } from './native.ts'
 import { getPiAccountStoragePath } from './paths.ts'
@@ -830,12 +831,6 @@ function piBillingPayer(attempt: PiNativeAttempt) {
   }
 }
 
-function piCredentialId(account: NativeAccountView | undefined) {
-  return account?.source === 'vault'
-    ? account.credentialId
-    : account?.binding && localMessageThreadCredential(account.binding)
-}
-
 const nativePrewarmAttempts = new Map<
   number,
   {
@@ -896,9 +891,16 @@ const piCacheKeep = new PiCacheKeep(
         typeof body.model === 'string' ? body.model : undefined,
         'cachekeep',
       )
+      const asserted = target.hostMetadata?.assertedAccountIdentity
       if (
         !target.oauthAccountIdentity ||
-        !sameAccount(target.oauthAccountIdentity, served.accountIdentity)
+        !sameAccount(target.oauthAccountIdentity, served.accountIdentity) ||
+        target.hostMetadata?.credentialId !==
+          piBillingPayer(served).credentialId ||
+        (typeof asserted === 'string' &&
+          (served.source !== 'vault' ||
+            !served.receipt.assertedAccountIdentity ||
+            !sameAccount(asserted, served.receipt.assertedAccountIdentity)))
       )
         throw new NativeAccountRefusal('credential-changed')
       const identity = getClaudeCodeIdentityForVerifiedAccount(
@@ -1046,10 +1048,26 @@ export async function getPiTrackedCacheKeepSessions() {
 }
 
 /** Call prewarmNow directly to exercise its provider request without clock or timer mocks. */
-export function __prewarmPiCacheKeepForTest(
+export async function __prewarmPiCacheKeepForTest(
   input: Parameters<CacheKeepManager['prewarmNow']>[0],
 ) {
-  return cacheKeepManager.prewarmNow(input)
+  // Synthetic one-off warms have no tracked target. Bind those fixtures to
+  // the current credential unless the test supplied a previously captured one.
+  const native = getPiNativeRuntime(
+    input.accountStoragePath ?? getPiAccountStoragePath(),
+  )
+  const view = !input.hostMetadata
+    ? await native.view().catch(() => undefined)
+    : undefined
+  const account = view?.accounts.find(
+    ({ id }) => id === (input.oauthAccountId ?? STICKY_ROUTING_MAIN_ACCOUNT_ID),
+  )
+  return cacheKeepManager.prewarmNow({
+    ...input,
+    hostMetadata: input.hostMetadata ?? {
+      credentialId: piCredentialId(account),
+    },
+  })
 }
 
 function mapStopReason(reason: string | null | undefined): StopReason {
@@ -1447,6 +1465,7 @@ async function sendAnthropicRequestAttempt(
     onResponseLogin?: (login: PiRoutingLogin) => void
     requestRemovedLogins?: Set<string>
     expectedAccountIdentity?: string
+    expectedCredentialId?: string
     route?: string
     effortTransitions?: readonly PiEffortTransition[]
     onResolvedToolNames?: (toolNames: ReadonlyMap<string, string>) => void
@@ -1577,26 +1596,33 @@ async function sendAnthropicRequestAttempt(
   if (!options.apiAccount && selected && removedLogin(selected))
     throw new Error('The selected OAuth login was removed for this turn.')
   let verifiedUuid = options.apiAccount ? undefined : selected?.accountIdentity
+  let verifiedCredentialId = options.apiAccount
+    ? undefined
+    : piCredentialId(selected)
   if (
-    options.expectedAccountIdentity &&
-    (!verifiedUuid ||
-      !sameAccount(options.expectedAccountIdentity, verifiedUuid))
+    (options.expectedAccountIdentity &&
+      (!verifiedUuid ||
+        !sameAccount(options.expectedAccountIdentity, verifiedUuid))) ||
+    (options.expectedCredentialId !== undefined &&
+      options.expectedCredentialId !== verifiedCredentialId)
   )
     throw new Error('The selected OAuth account changed while waiting.')
-  if (!options.apiAccount && !verifiedUuid) {
+  if (!options.apiAccount && (!verifiedUuid || !verifiedCredentialId)) {
     if (selected?.source === 'vault')
       throw new Error('Pi vault route identity is unasserted')
     // Validation can learn the UUID of an account that has no verified identity.
-    // This lookup returns only that UUID; the model send authorizes the credential again.
-    verifiedUuid = (
-      await native.authorize(
-        routeId,
-        options.streamOptions?.signal,
-        options.model.id,
-        oauthIntent,
-        options.routingChoice,
-      )
-    ).accountIdentity
+    // Pin the account and credential before the model send authorizes again.
+    const admission = await native.authorize(
+      routeId,
+      options.streamOptions?.signal,
+      options.model.id,
+      oauthIntent,
+      options.routingChoice,
+    )
+    if (verifiedUuid && !sameAccount(verifiedUuid, admission.accountIdentity))
+      throw new Error('The selected OAuth account changed while waiting.')
+    verifiedUuid = admission.accountIdentity
+    verifiedCredentialId = piBillingPayer(admission).credentialId
   }
   let nextAttempt: PiNativeAttempt | undefined
   let physicalModel = options.model.id
@@ -1878,6 +1904,12 @@ async function sendAnthropicRequestAttempt(
       ttlMs: localTtl,
       oauthAccountId: routeId,
       oauthAccountIdentity: verifiedUuid,
+      hostMetadata: {
+        credentialId: piBillingPayer(attempt).credentialId,
+        ...(attempt.source === 'vault' && {
+          assertedAccountIdentity: attempt.receipt.assertedAccountIdentity,
+        }),
+      },
       accountStoragePath: options.storagePath,
     }
     const activeTurn = realTurn?.active ? realTurn : undefined
@@ -1956,6 +1988,7 @@ async function sendAnthropicRequestAttempt(
   // target's 400. The sends run one after another, and the hold is spent
   // when the attempt ends.
   const underHeldAdmission = () => !!heldAdmission && !heldAdmission.used
+  let lastVaultAssertion: string | undefined
   const takeAttempt = async () => {
     let attempt = nextAttempt
     nextAttempt = undefined
@@ -1970,7 +2003,17 @@ async function sendAnthropicRequestAttempt(
       )
     await options.prime?.checkAccount(attempt)
     checkRemovedLogin(attempt)
-    if (!verifiedUuid || !sameAccount(verifiedUuid, attempt.accountIdentity))
+    const assertion =
+      attempt.source === 'vault'
+        ? attempt.receipt.assertedAccountIdentity
+        : undefined
+    if (
+      !verifiedUuid ||
+      !sameAccount(verifiedUuid, attempt.accountIdentity) ||
+      verifiedCredentialId !== piBillingPayer(attempt).credentialId ||
+      (lastVaultAssertion !== undefined &&
+        (!assertion || !sameAccount(lastVaultAssertion, assertion)))
+    )
       throw new Error('Pi native OAuth route identity changed')
     if (
       forkHead &&
@@ -1991,6 +2034,7 @@ async function sendAnthropicRequestAttempt(
         throw new PiForkRefusal('account')
       forkCredential = credential
     }
+    lastVaultAssertion = assertion
     return attempt
   }
   let relayConfig = options.apiAccount
@@ -4215,6 +4259,7 @@ async function executeWithFallback(
             ...options,
             oauthAccountId: account.id,
             expectedAccountIdentity: account.accountIdentity,
+            expectedCredentialId: piCredentialId(account),
             routingChoice: advice,
           }),
         ),
@@ -4501,6 +4546,7 @@ async function executeWithFallback(
           oauthAccountId: selected.id,
           expectedAccountIdentity:
             choice?.account_id ?? accountView(selected.id)?.accountIdentity,
+          expectedCredentialId: piCredentialId(accountView(selected.id)),
           routingChoice: choice,
           onResponseLogin: (login) => {
             servedLogin = login
@@ -4656,6 +4702,7 @@ async function executeWithFallback(
       }
       const heldAccountId = route.id
       const heldAccountIdentity = accountView(route.id)?.accountIdentity
+      const heldCredentialId = piCredentialId(accountView(route.id))
       const holdResponse = (
         retryAfterSeconds: number,
         upstream?: Headers,
@@ -4687,6 +4734,7 @@ async function executeWithFallback(
           {
             accountId: heldAccountId,
             accountIdentity: heldAccountIdentity,
+            credentialId: heldCredentialId,
             resetAt:
               Date.now() +
               (refusedLoginChoice?.hold?.retry_after_ms ??
@@ -5482,6 +5530,7 @@ export function streamCortexKitAnthropic(
                 ...request,
                 oauthAccountId: hold.accountId,
                 expectedAccountIdentity: hold.accountIdentity,
+                expectedCredentialId: hold.credentialId,
                 routingRelay: routingState.relay,
                 routingChoice: advice,
                 onResponseLogin: (login) => {

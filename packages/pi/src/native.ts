@@ -27,6 +27,7 @@ import {
   type NativeAccountRuntime,
   type NativeAccountRuntimeOptions,
   type NativeAccountSnapshot,
+  type NativeAccountView,
   type NativeCustodyClient,
   type NativeCustodyReceipt,
   type NativeCustodyReporterSource,
@@ -56,6 +57,7 @@ import {
   routingChoiceMatches,
   type SettingsService,
   type StickyQuotaBlocker,
+  sameAccount,
   setLogLevel,
 } from '@cortexkit/anthropic-auth-core'
 import {
@@ -89,6 +91,12 @@ export type PiNativeAttempt = (
   extraUsageQuota?: OAuthQuotaSnapshot
   background?: boolean
   assertBackgroundHandoff?: () => void
+}
+
+export function piCredentialId(account: NativeAccountView | undefined) {
+  return account?.source === 'vault'
+    ? account.credentialId
+    : account?.binding && localMessageThreadCredential(account.binding)
 }
 
 export function piAttemptAccessToken(attempt: PiNativeAttempt): string {
@@ -628,7 +636,8 @@ export class PiNativeRuntime {
           const refusal = background && nativeAccountRefusal(error)
           throw refusal || error
         })
-      if (!receipt.assertedAccountIdentity)
+      const { accountIdentity, assertedAccountIdentity } = receipt
+      if (!accountIdentity || !assertedAccountIdentity)
         throw background
           ? new NativeAccountRefusal('account-unavailable')
           : new Error('Pi native OAuth identity is unasserted')
@@ -638,13 +647,18 @@ export class PiNativeRuntime {
       )
       // After the vault lookup, recheck quota limits for this request’s model.
       // A policy refusal must not report the OAuth token as invalid.
+      const sameLogin =
+        !!admitted?.accountIdentity &&
+        admitted.credentialId === receipt.credentialId &&
+        sameAccount(admitted.accountIdentity, accountIdentity) &&
+        sameAccount(admitted.accountIdentity, assertedAccountIdentity)
       if (
         !admitted ||
         current.mode !== 'claustrum' ||
-        admitted.accountIdentity !== receipt.assertedAccountIdentity ||
+        !sameLogin ||
         (heldChoice
           ? !routingChoiceMatches(heldChoice, {
-              accountIdentity: receipt.assertedAccountIdentity,
+              accountIdentity,
               credentialId: receipt.credentialId,
             })
           : !(
@@ -666,14 +680,14 @@ export class PiNativeRuntime {
           ? new NativeAccountRefusal(
               !admitted || current.mode !== 'claustrum'
                 ? 'account-unavailable'
-                : admitted.accountIdentity !== receipt.assertedAccountIdentity
+                : !sameLogin
                   ? 'credential-changed'
                   : 'account-policy',
             )
           : new Error('Pi native quota policy refused the OAuth route')
       return {
         source: 'vault',
-        accountIdentity: receipt.assertedAccountIdentity,
+        accountIdentity,
         receipt,
         ...extraUsageMetadata(admitted, current, receipt.credentialId),
         ...((background || intent === 'background') && { background: true }),
@@ -763,8 +777,10 @@ export class PiNativeRuntime {
         retry: decision.retry,
         reason: decision.retry ? 'rotated' : decision.reason,
       })
-      if (!decision.retry || !decision.receipt.assertedAccountIdentity)
-        return undefined
+      if (!decision.retry) return undefined
+      const { receipt } = decision
+      const { accountIdentity, assertedAccountIdentity } = receipt
+      if (!accountIdentity || !assertedAccountIdentity) return undefined
       const after = await runtime.read()
       const admitted = after.accounts.find(
         (candidate) => candidate.id === routeId,
@@ -772,10 +788,13 @@ export class PiNativeRuntime {
       if (
         !admitted ||
         after.mode !== 'claustrum' ||
-        admitted.accountIdentity !== decision.receipt.assertedAccountIdentity ||
+        !admitted.accountIdentity ||
+        admitted.credentialId !== receipt.credentialId ||
+        !sameAccount(admitted.accountIdentity, accountIdentity) ||
+        !sameAccount(admitted.accountIdentity, assertedAccountIdentity) ||
         (heldChoice
           ? !routingChoiceMatches(heldChoice, {
-              accountIdentity: decision.receipt.assertedAccountIdentity,
+              accountIdentity,
               credentialId: decision.receipt.credentialId,
             })
           : !(
@@ -797,8 +816,8 @@ export class PiNativeRuntime {
         return undefined
       return {
         source: 'vault',
-        accountIdentity: decision.receipt.assertedAccountIdentity,
-        receipt: decision.receipt,
+        accountIdentity,
+        receipt,
         ...extraUsageMetadata,
         ...(served.background && { background: true }),
       }
@@ -811,14 +830,17 @@ export class PiNativeRuntime {
     })
     if (
       admission.status !== 'usable' ||
-      admission.binding.identity !== served.accountIdentity ||
+      !admission.binding.identity ||
+      !sameAccount(served.accountIdentity, admission.binding.identity) ||
+      localMessageThreadCredential(admission.binding) !==
+        localMessageThreadCredential(served.admission.binding) ||
       (heldChoice && admission.binding.identity !== heldChoice.account_id) ||
       admission.access === served.admission.access
     )
       return undefined
     return {
       source: 'local',
-      accountIdentity: served.accountIdentity,
+      accountIdentity: admission.binding.identity,
       admission,
       ...extraUsageMetadata,
       ...(served.background && { background: true }),

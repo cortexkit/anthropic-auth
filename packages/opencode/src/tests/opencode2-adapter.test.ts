@@ -5606,6 +5606,7 @@ describe.each(['direct', 'http'] as const)(
       ['unrelated', undefined],
       ['thread_not_found', 'bare retry'],
       ['thread_not_found', 'different organization'],
+      ['thread_not_found', 'replacement credential after bare pin'],
     ])(
       '%s recovery sends at most one full create with the same request id (%s)',
       async (code, accountChange) => {
@@ -5616,12 +5617,23 @@ describe.each(['direct', 'http'] as const)(
           authorizeAccount(scope) {
             const result = authorize()
             if (!accountChange || result.route !== 'oauth') return result
+            const repinned =
+              accountChange === 'replacement credential after bare pin'
             const accountIdentity = scope.extraSend
               ? accountChange === 'bare retry'
                 ? ACCOUNT_UUID
                 : orgB
-              : orgA
-            return { ...result, identity: { ...IDENTITY, accountIdentity } }
+              : repinned
+                ? ACCOUNT_UUID
+                : orgA
+            return {
+              ...result,
+              credentialId:
+                repinned && scope.extraSend
+                  ? 'replacement-credential'
+                  : result.credentialId,
+              identity: { ...IDENTITY, accountIdentity },
+            }
           },
         })
         const resent: Request[] = []
@@ -5711,7 +5723,9 @@ describe.each(['direct', 'http'] as const)(
         } as never)
         await response?.text()
         expect(resent).toHaveLength(
-          code === 'unrelated' || accountChange === 'different organization'
+          code === 'unrelated' ||
+            accountChange === 'different organization' ||
+            accountChange === 'replacement credential after bare pin'
             ? 0
             : 1,
         )

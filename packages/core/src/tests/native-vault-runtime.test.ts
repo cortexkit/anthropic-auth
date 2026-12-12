@@ -124,6 +124,7 @@ async function fixture(outageWait = false) {
   })
   let rows: readonly Row[] = [listed]
   let version = 7
+  let assertion: string | undefined
   const clock = vaultOutageClock(now)
   let failure: unknown
   let token = '01'.repeat(32)
@@ -146,7 +147,9 @@ async function fixture(outageWait = false) {
       if (failure) throw failure
       return {
         credentialId: input.credentialId,
-        accountId: rows.find((row) => row.id === input.credentialId)?.accountId,
+        accountId:
+          assertion ??
+          rows.find((row) => row.id === input.credentialId)?.accountId,
         material: `synthetic-bearer-${version}`,
         recordVersion: version,
         expiresAtMs: now + 3_600_000,
@@ -196,6 +199,9 @@ async function fixture(outageWait = false) {
     },
     version: (value: number) => {
       version = value
+    },
+    assertion: (value: string) => {
+      assertion = value
     },
     clock: (value: number) => {
       clock.set(value)
@@ -1166,6 +1172,86 @@ test('vault background 401 reports only the final rejected receipt and retries o
   })
   expect(await f.runtime.prepareRetry(served)).toMatchObject({ retry: false })
 })
+
+const firstOrganization = `${uuid}:aaaaaaaa-2222-4333-8444-555555555555`
+const secondOrganization = `${uuid}:bbbbbbbb-2222-4333-8444-555555555555`
+
+for (const [label, roster, assertion, nextRoster, nextAssertion, retry] of [
+  [
+    'refuses a change of roster organization even when both assertions are bare',
+    firstOrganization,
+    uuid,
+    secondOrganization,
+    uuid,
+    false,
+  ],
+  [
+    'refuses a change of asserted organization even while the roster stays bare',
+    uuid,
+    firstOrganization,
+    uuid,
+    secondOrganization,
+    false,
+  ],
+  [
+    'retries when the assertion becomes qualified before the roster',
+    uuid,
+    uuid,
+    uuid,
+    firstOrganization,
+    true,
+  ],
+  [
+    'retries when the roster and assertion become qualified together',
+    uuid,
+    uuid,
+    firstOrganization,
+    firstOrganization,
+    true,
+  ],
+  [
+    'retries a newer version when roster and assertion are both unchanged and bare',
+    uuid,
+    uuid,
+    uuid,
+    uuid,
+    true,
+  ],
+] as const)
+  test(`vault runtime ${label}`, async () => {
+    const f = await fixture()
+    f.rows([{ ...listed, accountId: roster }])
+    f.assertion(assertion)
+    await f.runtime.refresh(undefined, 'ready')
+    const served = await f.runtime.authorize('main')
+    expect(served).toMatchObject({
+      credentialId: id,
+      accountIdentity: roster,
+      assertedAccountIdentity: assertion,
+      recordVersion: 7,
+    })
+
+    f.version(8)
+    f.assertion(nextAssertion)
+    if (nextRoster !== roster) {
+      f.rows([{ ...listed, accountId: nextRoster, recordVersion: 8 }])
+      await f.runtime.refresh(undefined, 'ready')
+    }
+    const result = await f.runtime.prepareRetry(served)
+    if (retry) {
+      expect(result).toMatchObject({
+        retry: true,
+        receipt: {
+          credentialId: id,
+          accountIdentity: nextRoster,
+          assertedAccountIdentity: nextAssertion,
+          recordVersion: 8,
+        },
+      })
+    } else {
+      expect(result).toEqual({ retry: false, reason: 'account-changed' })
+    }
+  })
 
 test('profile retry refuses a receipt superseded during retry authorization', async () => {
   const f = await fixture()

@@ -241,6 +241,8 @@ export type NativeAnthropicAuthorization<P> =
       readonly credentialId: string
       /** The Claude Code identity of the account, when the source knows it. */
       readonly identity?: ClaudeCodeIdentity
+      /** The raw assertion, separate from the roster identity, for a vault send. */
+      readonly assertedAccountIdentity?: string
       /** Additional OAuth request headers; authorization and x-api-key edits are ignored so they cannot replace the authorized bearer. */
       readonly headers?: HeaderEdits
       readonly provenance: P
@@ -2050,6 +2052,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           if (
             !owned.has(data) ||
             authorized?.route !== 'oauth' ||
+            authorized.credentialId !== credentialId ||
             !authorized.accessToken ||
             authorized.gateway ||
             !expectedAccountIdentity ||
@@ -2491,6 +2494,15 @@ export function createNativeAnthropicAdapter<Q, P>(
           authorized?.route !== 'oauth' ||
           !authorized.accessToken ||
           authorized.credentialId !== extraSend.credentialId
+        )
+          return undefined
+        const previousAssertion = send?.oauth?.assertedAccountIdentity
+        const assertion = authorized.assertedAccountIdentity
+        if (
+          (previousAssertion !== undefined || assertion !== undefined) &&
+          (!previousAssertion ||
+            !assertion ||
+            !sameAccount(previousAssertion, assertion))
         )
           return undefined
         const expected = send.oauth?.identity
