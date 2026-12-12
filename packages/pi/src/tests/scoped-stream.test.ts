@@ -2744,10 +2744,21 @@ test('Pi does not send a local sticky placement after its logical route changes 
 
 for (const status of [403, 'proved-limit'] as const) {
   test(`Pi attributes ${status} to the credential that served the sticky attempt`, async () => {
-    const f = await stickyContinueFixture({ replies: [status] })
+    const placementViews: Array<{ credentialId?: string }> = []
+    const oldCredential = 'oauth:anthropic:previous-main'
+    const f = await stickyContinueFixture({
+      replies: [status],
+      modelReply: (send) => {
+        // The authorized credential must match placement at dispatch. Simulate
+        // stale metadata only once the provider has received the physical send.
+        if (send === 1) {
+          for (const view of placementViews) view.credentialId = oldCredential
+        }
+        return undefined
+      },
+    })
     if (!f.routing) throw new Error('Missing fixture routing')
     f.routing.script.push('no-answer', routingWork)
-    const oldCredential = 'oauth:anthropic:previous-main'
     const nativeView = f.native.view.bind(f.native)
     const view = spyOn(f.native, 'view').mockImplementation(async (...args) => {
       const snapshot = await nativeView(...args)
@@ -2755,11 +2766,12 @@ for (const status of [403, 'proved-limit'] as const) {
         ? snapshot
         : {
             ...snapshot,
-            accounts: snapshot.accounts.map((account) =>
-              account.id === 'main'
-                ? { ...account, credentialId: oldCredential }
-                : account,
-            ),
+            accounts: snapshot.accounts.map((account) => {
+              if (account.id !== 'main') return account
+              const projected = { ...account }
+              placementViews.push(projected)
+              return projected
+            }),
           }
     })
     const resolve = spyOn(StickySessionRouter.prototype, 'resolve')
@@ -2768,6 +2780,10 @@ for (const status of [403, 'proved-limit'] as const) {
       resolve.mockRestore()
     })
     expect((await f.run()).stopReason).toBe('stop')
+    expect(placementViews).not.toHaveLength(0)
+    expect(
+      placementViews.every((view) => view.credentialId === oldCredential),
+    ).toBe(true)
     expect(f.sends).toEqual([
       routingMain.credential_id,
       routingWork.credential_id,
