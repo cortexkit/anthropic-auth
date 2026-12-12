@@ -773,6 +773,29 @@ describe('OC2 shared routing relay', () => {
     return request
   }
 
+  test('issue #1032: a fresh Thalamus ask excludes the third unconfirmed refuser without proof', async () => {
+    const f = await provedRetry()
+    let request = f.first
+    for (const turn of [1, 2, 3]) {
+      expect(request.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-oauth:anthropic',
+      )
+      await f.host.response(request, 429, f.input)
+      f.native.forgetTurn?.(f.input.sessionID)
+      expect(f.asks).toHaveLength(turn)
+      request = await f.send()
+    }
+    expect(request.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic:work',
+    )
+    expectOffers(f.asks.at(-1), [workLogin])
+    expect(f.asks.some((ask) => ask.mode === 'continue')).toBe(false)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(f.reports).not.toContainEqual(
+      expect.objectContaining({ outcome: 'exhausted' }),
+    )
+  })
+
   const removalRows = [
     [
       'row B #3 sticky-balanced unconfirmed 429',
@@ -6664,7 +6687,63 @@ describe('OC2 interrupted-read source admission', () => {
 })
 
 describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
-  test('installed unconfirmed 429 holds twice per turn and account before moving', async () => {
+  test.each(['acceptance', 'model change', 'one-hour expiry'] as const)(
+    'OpenCode 2 resets the unconfirmed 429 streak after %s',
+    async (reset) => {
+      const fixture = await vaultWithFallback()
+      let now = Date.now()
+      const native = source(fixture.runtime, fixture.paths, cleanups, {
+        now: () => now,
+        sleep: async () => {},
+      })
+      const host = await retryHost(native)
+      const fail = async (input = scope) => {
+        const request = await host.send(input)
+        await host.response(request, 429, input)
+        expect(await host.retry(false, input)).toEqual({
+          retry: true,
+          delay: 60_000,
+        })
+        return request.headers.get('authorization')
+      }
+      const initial = await fail()
+      expect(await fail()).toBe(initial)
+      if (reset === 'acceptance') {
+        const accepted = await host.send(scope)
+        expect(accepted.headers.get('authorization')).toBe(initial)
+        await host.response(accepted, 200, scope)
+      } else if (reset === 'model change') {
+        await fail({ ...scope, modelID: 'claude-sonnet-4-6' })
+      } else {
+        now += 60 * 60_000 + 1
+      }
+      expect(await fail()).toBe(initial)
+    },
+  )
+
+  test.each(['alternate available', 'only eligible login'] as const)(
+    'OpenCode 2 makes a fresh choice after three unconfirmed 429s with no retry hook: %s',
+    async (pool) => {
+      const fixture = await vaultWithFallback()
+      const single = pool === 'only eligible login'
+      if (single) {
+        fixture.setState('oauth:anthropic:work', 'needs_reauth')
+        await fixture.runtime.vault.refresh()
+      }
+      const host = await retryHost(source(fixture.runtime, fixture.paths))
+      const primary = 'Bearer sk-ant-oat01-oauth:anthropic'
+      for (let turn = 0; turn < 3; turn++) {
+        const request = await host.send()
+        expect(request.headers.get('authorization')).toBe(primary)
+        await host.response(request, 429)
+      }
+      expect((await host.send()).headers.get('authorization')).toBe(
+        single ? primary : `${primary}:work`,
+      )
+    },
+  )
+
+  test('issue #1032: installed unconfirmed 429 holds twice across turns before moving', async () => {
     const fixture = await vaultWithFallback()
     let turnId = '11111111-2222-4333-8444-555555555555'
     const native = createNativeAnthropicSource({
@@ -6691,19 +6770,18 @@ describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
     expect(await choose.mock.results.at(-1)?.value).toEqual({
       hold: { delayMs: 60_000 },
     })
+    native.forgetTurn?.(scope.sessionID)
+    turnId = '88888888-2222-4333-8444-555555555555'
     expect(await fail()).toEqual({ account: first.account, decision: held })
     const otherScope = { ...scope, sessionID: 'other-budget-session' }
     const other = await fail(otherScope)
     expect(other.decision).toEqual(held)
+    native.forgetTurn?.(scope.sessionID)
     turnId = '99999999-2222-4333-8444-555555555555'
-    expect(await fail()).toEqual({ account: first.account, decision: held })
-    expect(await fail()).toEqual({ account: first.account, decision: held })
     expect((await fail()).decision).toEqual({ retry: true, delay: 0 })
     const moved = await fail()
     expect(moved.account).not.toBe(first.account)
     expect(moved.decision).toEqual(held)
-    expect(await fail()).toEqual({ account: moved.account, decision: held })
-    expect((await fail()).decision).toEqual({ retry: true, delay: 0 })
     // The other session still has its own original two-retry allowance.
     turnId = '11111111-2222-4333-8444-555555555555'
     expect(await fail(otherScope)).toEqual({
