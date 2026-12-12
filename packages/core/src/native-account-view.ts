@@ -1,6 +1,7 @@
 import { types } from 'node:util'
 import { fingerprintOf, type PoolRow } from '@cortexkit/common-auth/store'
 
+import { personUuidOf } from './account-identity.ts'
 import {
   type AccountOperationError,
   type AccountStorage,
@@ -771,9 +772,7 @@ export function projectNativeAccountViews(input: {
             label: row.label,
             enabled: row.enabled,
             addedAt: row.addedAt,
-            anthropicAccountUuid: row.accountIdentity as
-              | ProviderAccountUuid
-              | undefined,
+            anthropicAccountUuid: row.accountIdentity,
             claustrumScopedCredentialId: row.credentialId,
             claustrumScopedState: row.state,
             // Quota caches discard replaced logins when this identifier changes.
@@ -848,7 +847,7 @@ export function projectNativeAccountViews(input: {
         ...policyStorage.claustrum,
         primaryAccount: {
           credentialId: main.credentialId,
-          accountId: main.accountIdentity as ProviderAccountUuid,
+          accountId: personUuidOf(main.accountIdentity) as ProviderAccountUuid,
           state: main.state ?? 'cold',
           enabled: main.enabled,
         },

@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { personUuidOf } from './account-identity.ts'
 import { extractBillingPromptId } from './cch.ts'
 import {
   CLAUDE_CODE_ENTRYPOINT,
@@ -184,7 +185,7 @@ async function fetchClaudeCodeAccountUuid(
     } | null
     const accountUuid = data?.oauth_account?.account_uuid
     return typeof accountUuid === 'string' && accountUuid
-      ? (accountUuid as ProviderAccountUuid)
+      ? (personUuidOf(accountUuid) as ProviderAccountUuid)
       : null
   } catch {
     return null
@@ -202,9 +203,10 @@ export function getClaudeCodeIdentityForVerifiedAccount(
   if (!accountIdentity.trim() || !accountUuid.trim()) {
     throw new Error('A verified provider account identity is required')
   }
+  // Keep the wire persona stable when a login's saved identity gains an organization.
   const base =
     identityCache.get(accountCacheKey(accountUuid, accountIdentity)) ??
-    getClaudeCodeIdentity(explicitCacheKey(accountIdentity))
+    getClaudeCodeIdentity(explicitCacheKey(accountUuid))
   const identity = { ...base, accountIdentity, accountUuid }
   cacheAccountIdentity(identity, accountIdentity, accountUuid)
   return identity

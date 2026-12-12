@@ -23,6 +23,7 @@ type Quota = { readonly unified: string | null }
 const UPSTREAM = 'https://api.anthropic.com/v1/messages'
 const IDENTITY = {
   deviceId: 'd'.repeat(64),
+  accountIdentity: '6f1d1c2e-0000-4000-8000-00000000a11c',
   accountUuid: '6f1d1c2e-0000-4000-8000-00000000a11c' as never,
   sessionId: '11111111-2222-4333-8444-555555555555' as never,
 }

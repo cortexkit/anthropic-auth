@@ -4563,6 +4563,7 @@ async function local(
   owned = cleanups,
   waitForReset = false,
   userSettings?: Record<string, unknown>,
+  accountIdentity = identity,
 ) {
   const { paths, store, env, settingsService } = await storage(
     owned,
@@ -4571,7 +4572,7 @@ async function local(
   )
   await store.add({
     id: 'primary-row',
-    identity,
+    identity: accountIdentity,
     credential: {
       type: 'oauth',
       access: 'sk-ant-oat01-native-only',
@@ -5619,6 +5620,62 @@ async function retryHost(
     },
   }
 }
+
+test('OC2 serves, refreshes and resends a qualified local row with identical wire metadata', async () => {
+  const qualified = `${identity}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
+  const bare = await local()
+  const baseline = await retryHost(source(bare.runtime, bare.paths))
+  const firstBare = await baseline.send()
+  const userId = async (request: Request): Promise<string> =>
+    (await request.clone().json()).metadata.user_id
+  const bareUserId = await userId(firstBare)
+  expect(JSON.parse(bareUserId).account_uuid).toBe(identity)
+  await baseline.response(firstBare, 200)
+  await baseline.installation.dispose()
+  const successor = 'sk-ant-oat01-qualified-oc2-successor'
+  const refreshToken = mock(async () => ({
+    access: successor,
+    refresh: 'qualified-oc2-refresh',
+    expires: Date.now() + 3600_000,
+    expiresIn: 3600,
+  }))
+  const resolveIdentity = mock(async () => ({
+    accountUuid: identity as ProviderAccountUuid,
+    deviceId: 'fixture',
+    sessionId: 'fixture',
+  }))
+  const fixture = await local(
+    { refreshToken, resolveIdentity },
+    cleanups,
+    false,
+    undefined,
+    qualified,
+  )
+  const native = source(fixture.runtime, fixture.paths)
+  const classify = spyOn(native, 'limitFromResponse')
+  const host = await retryHost(native)
+  const request = await host.send()
+  expect(request.headers.get('authorization')).toBe(
+    'Bearer sk-ant-oat01-native-only',
+  )
+  expect(await userId(request)).toBe(bareUserId)
+  await host.response(request, 401)
+  expect(refreshToken).toHaveBeenCalledTimes(1)
+  expect(await classify.mock.results.at(-1)?.value).toMatchObject({
+    status: 401,
+    reason: expect.stringMatching(/^local-newer:/),
+  })
+  expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
+  const resend = await host.send()
+  expect(resend.headers.get('authorization')).toBe(`Bearer ${successor}`)
+  expect(await userId(resend)).toBe(bareUserId)
+  expect(await host.response(resend, 200)).toHaveProperty('status', 200)
+  expect(resolveIdentity).toHaveBeenCalledWith(successor, undefined, undefined)
+  expect(
+    (await fixture.runtime.read()).accounts.find(({ id }) => id === 'main')
+      ?.accountIdentity,
+  ).toBe(qualified)
+})
 
 test('a successful direct vault send builds six full account views', async () => {
   const f = await vault([7])

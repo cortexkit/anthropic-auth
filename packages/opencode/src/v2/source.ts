@@ -59,6 +59,7 @@ import {
   type PrimeAccountEvidence,
   type ProviderAccountUuid,
   peekRoutingAccount,
+  personUuidOf,
   primeAccountEvidence,
   provedLimitWindows,
   quotaPollProvesGeneralExhaustion,
@@ -3512,8 +3513,8 @@ export function createNativeAnthropicSource(
           recordVersion: receipt.recordVersion,
         }
         states.set(provenance, { ...common, receipt })
-        const identity = receipt.assertedAccountIdentity
-        if (!identity) {
+        const identity = receipt.accountIdentity
+        if (!identity || !receipt.assertedAccountIdentity) {
           onRefusal?.('account-unavailable')
           return undefined
         }
@@ -3527,7 +3528,7 @@ export function createNativeAnthropicSource(
           ...gatewayField,
           identity: getClaudeCodeIdentityForVerifiedAccount(
             identity,
-            identity as ProviderAccountUuid,
+            personUuidOf(identity) as ProviderAccountUuid,
           ),
         }
       }
@@ -3591,7 +3592,7 @@ export function createNativeAnthropicSource(
         ...gatewayField,
         identity: getClaudeCodeIdentityForVerifiedAccount(
           identity,
-          identity as ProviderAccountUuid,
+          personUuidOf(identity) as ProviderAccountUuid,
         ),
       }
     },
@@ -4136,8 +4137,8 @@ export function createNativeAnthropicSource(
         if (!result.retry)
           return result.code === 'not-active' ? undefined : terminal401()
         const receipt = result.receipt
-        const identity = receipt.assertedAccountIdentity
-        if (!identity) return terminal401()
+        const identity = receipt.accountIdentity
+        if (!identity || !receipt.assertedAccountIdentity) return terminal401()
         const provenance: NativeSourceProvenance = {
           kind: 'vault',
           credentialId: receipt.credentialId,
@@ -4158,7 +4159,7 @@ export function createNativeAnthropicSource(
             provenance,
             identity: getClaudeCodeIdentityForVerifiedAccount(
               identity,
-              identity as ProviderAccountUuid,
+              personUuidOf(identity) as ProviderAccountUuid,
             ),
           },
         })
@@ -4226,7 +4227,7 @@ export function createNativeAnthropicSource(
             provenance,
             identity: getClaudeCodeIdentityForVerifiedAccount(
               identity,
-              identity as ProviderAccountUuid,
+              personUuidOf(identity) as ProviderAccountUuid,
             ),
           },
         })

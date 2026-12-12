@@ -491,6 +491,40 @@ describe('authorization and receipt ownership', () => {
 })
 
 describe('bounded non-reporting retry', () => {
+  test('a qualified vault identity can retry when a newer token asserts only the person', async () => {
+    const f = fixture()
+    const qualified = `${identity.accountIdentity}:org-a`
+    f.material({ accountId: qualified })
+    const served = await f.custody.authorize({
+      ...identity,
+      accountIdentity: qualified,
+    })
+    f.material({ accountId: identity.accountIdentity, recordVersion: 8 })
+    expect(await f.custody.prepareRetry(served)).toMatchObject({
+      retry: true,
+      receipt: {
+        recordVersion: 8,
+        accountIdentity: qualified,
+        assertedAccountIdentity: identity.accountIdentity,
+      },
+    })
+  })
+
+  test('a newer vault token from another organization of the same person cannot retry', async () => {
+    const f = fixture()
+    f.material({ accountId: `${identity.accountIdentity}:org-a` })
+    const served = await f.custody.authorize(identity)
+    // Both vault assertions match the bare account identity, but the organizations differ.
+    f.material({
+      accountId: `${identity.accountIdentity}:org-b`,
+      recordVersion: 8,
+    })
+    expect(await f.custody.prepareRetry(served)).toEqual({
+      retry: false,
+      reason: 'account-changed',
+    })
+  })
+
   test.each([7, 6])(
     'rejects equal or older version %i with version-not-newer',
     async (version) => {

@@ -63,7 +63,7 @@ export type OAuthAccount = AccountBase & {
   type: 'oauth'
   authLineageId?: string
   // Keep the stored field name so older releases can still read the account identity.
-  anthropicAccountUuid?: ProviderAccountUuid
+  anthropicAccountUuid?: string
   /** Non-secret scoped identity; never a capability handle or bearer token. */
   claustrumScopedCredentialId?: string
   claustrumScopedState?: string

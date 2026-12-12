@@ -8,6 +8,7 @@ import {
   LockContentionError,
 } from '@cortexkit/common-auth/fs'
 import { fingerprintOf, POOL_LOCK_DEFAULTS } from '@cortexkit/common-auth/store'
+import { sameAccount } from './account-identity.ts'
 import type {
   AccountOperationError,
   OAuthAccountProfile,
@@ -274,7 +275,7 @@ function tokenFingerprintValue(value: unknown): value is string {
 function accountUuid(value: unknown): value is string {
   return (
     typeof value === 'string' &&
-    /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?::[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?$/i.test(
       value,
     )
   )
@@ -1302,7 +1303,7 @@ function captureLocalValidation(
     !isNativeLocalPoolBinding(event.binding) ||
     event.binding.storageId !== paths.storageId ||
     (event.binding.identity !== undefined &&
-      event.binding.identity !== event.identity) ||
+      !sameAccount(event.binding.identity, event.identity)) ||
     !digest(event.credentialFingerprint) ||
     !dispatchVersion(event.credentialVersion) ||
     !context ||
@@ -1319,7 +1320,10 @@ function captureLocalValidation(
     ].every((value) => value === null || counter(value))
   )
     throw refuse()
-  const destination = { ...event.binding, identity: event.identity }
+  const destination = {
+    ...event.binding,
+    identity: event.binding.identity ?? event.identity,
+  }
   let proof: unknown
   if (event.status === 'persisted') {
     proof = {
@@ -1337,7 +1341,7 @@ function captureLocalValidation(
     )
       throw refuse()
   } else if (event.status === 'validation-observed') {
-    if (event.binding.identity !== event.identity) throw refuse()
+    if (event.binding.identity === undefined) throw refuse()
     proof = {
       binding: destination,
       credentialFingerprint: event.credentialFingerprint,

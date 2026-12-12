@@ -104,6 +104,7 @@ import {
   type ProviderAccountUuid,
   type ProviderErrorResponseScope,
   parseSseFrame,
+  personUuidOf,
   prepareMessageThreadRequest,
   protectFallbackCreditResponse,
   provedLimitWindows,
@@ -147,6 +148,7 @@ import {
   StickyQuotaRetryCounter,
   type StickyRouteCandidate,
   StickySessionRouter,
+  sameAccount,
   sanitizeClaudeCodeRequestBody,
   sendViaRelay,
   sendWithRequestGzip,
@@ -887,7 +889,6 @@ const piCacheKeep = new PiCacheKeep(
       )
       requirePiOAuthOrigin(target.url, runtime.claudeGateway())
       const id = target.oauthAccountId ?? STICKY_ROUTING_MAIN_ACCOUNT_ID
-      const current = await runtime.view()
       const body = JSON.parse(target.bodyText) as Record<string, unknown>
       const served = await runtime.authorize(
         id,
@@ -897,14 +898,12 @@ const piCacheKeep = new PiCacheKeep(
       )
       if (
         !target.oauthAccountIdentity ||
-        served.accountIdentity !== target.oauthAccountIdentity
+        !sameAccount(target.oauthAccountIdentity, served.accountIdentity)
       )
         throw new NativeAccountRefusal('credential-changed')
       const identity = getClaudeCodeIdentityForVerifiedAccount(
-        id === STICKY_ROUTING_MAIN_ACCOUNT_ID
-          ? (current.policyStorage.mainAccountId ?? id)
-          : id,
-        served.accountIdentity as ProviderAccountUuid,
+        served.accountIdentity,
+        personUuidOf(served.accountIdentity) as ProviderAccountUuid,
       )
       headers.delete('anthropic-beta')
       applyPiOAuthRequestHeaders(headers, piAttemptAccessToken(served), {
@@ -1580,7 +1579,8 @@ async function sendAnthropicRequestAttempt(
   let verifiedUuid = options.apiAccount ? undefined : selected?.accountIdentity
   if (
     options.expectedAccountIdentity &&
-    verifiedUuid !== options.expectedAccountIdentity
+    (!verifiedUuid ||
+      !sameAccount(options.expectedAccountIdentity, verifiedUuid))
   )
     throw new Error('The selected OAuth account changed while waiting.')
   if (!options.apiAccount && !verifiedUuid) {
@@ -1602,10 +1602,8 @@ async function sendAnthropicRequestAttempt(
   let physicalModel = options.model.id
   const identity = verifiedUuid
     ? getClaudeCodeIdentityForVerifiedAccount(
-        routeId === STICKY_ROUTING_MAIN_ACCOUNT_ID
-          ? (storage.mainAccountId ?? routeId)
-          : routeId,
-        verifiedUuid as ProviderAccountUuid,
+        verifiedUuid,
+        personUuidOf(verifiedUuid) as ProviderAccountUuid,
       )
     : undefined
   // Pi's per-request `cacheRetention: 'long'` asks for the provider's longest
@@ -1972,7 +1970,7 @@ async function sendAnthropicRequestAttempt(
       )
     await options.prime?.checkAccount(attempt)
     checkRemovedLogin(attempt)
-    if (attempt.accountIdentity !== verifiedUuid)
+    if (!verifiedUuid || !sameAccount(verifiedUuid, attempt.accountIdentity))
       throw new Error('Pi native OAuth route identity changed')
     if (
       forkHead &&

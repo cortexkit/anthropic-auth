@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import {
   __setLogTestSink,
   createNativeAccountRuntime,
+  createNativePoolStore,
   getClaudeCodeIdentityForVerifiedAccount,
   getLogLevel,
   getStickyRoutingStatePath,
@@ -18,6 +19,7 @@ import {
 } from '@cortexkit/anthropic-auth-core'
 import type { Api, Context, Model } from '@earendil-works/pi-ai'
 import { isRetryableAssistantError } from '@earendil-works/pi-ai/compat'
+import { nativeQuotaCodec } from '../../../core/src/native-quota-codec.ts'
 import {
   localAuthFixtureQuota,
   localAuthRefusalScenarios,
@@ -188,6 +190,114 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
     },
   )
 }
+
+test('Pi serves, refreshes and resends a qualified local row with identical wire metadata', async () => {
+  const person = fixtureAccountIdentity('main')
+  const qualified = `${person}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
+  const access = 'sk-ant-oat01-pi-qualified'
+  const successor = 'sk-ant-oat01-pi-qualified-successor'
+  const sent: { authorization: string | null; userId: string }[] = []
+  const lookups: (string | null)[] = []
+  let exchanges = 0
+  globalThis.fetch = Object.assign(
+    async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = new URL(String(input))
+      const authorization = new Headers(init?.headers).get('authorization')
+      if (url.href === TOKEN_URL) {
+        exchanges++
+        return Response.json({
+          access_token: successor,
+          refresh_token: 'pi-qualified-successor-refresh',
+          expires_in: 3600,
+        })
+      }
+      if (url.pathname === '/api/claude_cli/bootstrap') {
+        lookups.push(authorization)
+        return Response.json({ oauth_account: { account_uuid: person } })
+      }
+      if (url.pathname === '/v1/messages') {
+        sent.push({
+          authorization,
+          userId: JSON.parse(String(init?.body)).metadata.user_id,
+        })
+        return authorization === `Bearer ${access}`
+          ? Response.json(
+              { error: { type: 'authentication_error' } },
+              { status: 401 },
+            )
+          : success()
+      }
+      throw new Error(`Unexpected provider request: ${url.pathname}`)
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const paths = await resolveNativePoolPaths(storagePath)
+  const store = createNativePoolStore({ paths, quota: nativeQuotaCodec })
+  try {
+    await store.updateSettings((settings) => ({
+      ...settings,
+      quota: { enabled: false },
+    }))
+    const turn = () =>
+      streamCortexKitAnthropic(model, context, {
+        sessionId: 'qualified-wire',
+      }).result()
+    expect(await turn()).toMatchObject({ stopReason: 'stop' })
+    await store.add({
+      id: 'qualified-row',
+      identity: qualified,
+      credential: {
+        type: 'oauth',
+        access,
+        refresh: 'pi-qualified-refresh',
+        expires: Date.now() + 3600_000,
+      },
+    })
+    await store.updateSettings((settings) => ({
+      ...settings,
+      mainAccountId: 'qualified-row',
+    }))
+    expect(await turn()).toMatchObject({ stopReason: 'stop' })
+    expect(sent.slice(1).map(({ authorization }) => authorization)).toEqual([
+      `Bearer ${access}`,
+      `Bearer ${successor}`,
+    ])
+    expect(lookups).toContain(`Bearer ${access}`)
+    expect(lookups).toContain(`Bearer ${successor}`)
+    expect(exchanges).toBe(1)
+    const userId = sent[0]?.userId
+    expect(JSON.parse(userId ?? '').account_uuid).toBe(person)
+    expect(sent.map((record) => record.userId)).toEqual([
+      userId,
+      userId,
+      userId,
+    ])
+    const read = await store.read()
+    expect(
+      read.status === 'ready' &&
+        read.rows.find((row) => row.id === 'qualified-row')?.identity,
+    ).toBe(qualified)
+    const native = getPiNativeRuntime(storagePath)
+    const authorize = native.authorize.bind(native)
+    const otherOrg = `${person}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`
+    const changed = spyOn(native, 'authorize').mockImplementation(
+      async (...args) => ({
+        ...(await authorize(...args)),
+        accountIdentity: otherOrg,
+      }),
+    )
+    try {
+      const before = sent.length
+      expect(await turn()).toMatchObject({ stopReason: 'error' })
+      expect(changed).toHaveBeenCalled()
+      expect(sent).toHaveLength(before)
+    } finally {
+      changed.mockRestore()
+    }
+  } finally {
+    await store.close()
+  }
+})
 
 test('a failed post-refresh Claude lookup in Pi recovers on the scheduled check', async () => {
   await saveNativePiFixture(

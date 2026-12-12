@@ -91,7 +91,6 @@ import {
   executePrimeCommand,
   executeRoutingCommand,
   FALLBACK_BACKGROUND_TICK_MS,
-  fallbackAccountUuidForLineage,
   foregroundExtraUsagePolicy,
   formatEnrollmentStatus,
   formatNativeAccountState,
@@ -207,6 +206,7 @@ import {
   parseRoutingCommandAction,
   parseSseFrame,
   peekRoutingAccount,
+  personUuidOf,
   prepareMessageThreadRequest,
   primeAccountEvidence,
   primeAccountMatches,
@@ -258,6 +258,7 @@ import {
   StickyQuotaRetryCounter,
   type StickyRouteCandidate,
   StickySessionRouter,
+  sameAccount,
   sendViaRelay,
   sendWithRequestGzip,
   sessionCacheActivity,
@@ -914,13 +915,13 @@ type StickyOAuthLogin = Pick<
 
 type MainQuotaIdentityBinding = {
   quotaKey: string | undefined
-  providerAccountUuid?: ProviderAccountUuid
+  accountIdentity?: string
   generation: number
   routingLineage?: string
 }
 
 type MainQuotaIdentityResolution = MainQuotaIdentityBinding & {
-  providerAccountUuid: ProviderAccountUuid | undefined
+  accountIdentity: string | undefined
   stale: boolean
   state: CustodyStatusState
 }
@@ -933,7 +934,7 @@ type ServedQuotaHeaders = {
   accountId: 'main' | string
   accessToken: string
   authLineageId?: string
-  anthropicAccountUuid?: ProviderAccountUuid | null
+  accountIdentity?: string
   mainQuotaIdentity?: MainQuotaIdentityBinding
   localSubject?: NativeKnownCredentialSubject
   scopedAttempt?: NativeCustodyReceipt
@@ -942,7 +943,9 @@ type ServedQuotaHeaders = {
 function asProviderAccountUuid(
   value: string | null | undefined,
 ): ProviderAccountUuid | undefined {
-  return value as ProviderAccountUuid | undefined
+  return value == null
+    ? undefined
+    : (personUuidOf(value) as ProviderAccountUuid)
 }
 
 type AnthropicProviderModel = {
@@ -1925,14 +1928,14 @@ const anthropicAuthPlugin = async (
     )
   function nativeWireIdentity(accountIdentity: string | undefined) {
     const accountUuid = asProviderAccountUuid(accountIdentity)
-    if (!accountUuid)
+    if (!accountIdentity || !accountUuid)
       throw new Error(
         'Native wire identity requires an admitted provider account',
       )
     // Credential checks already verified the Anthropic account UUID. Use it
     // for both the device identity cache key and the request's account metadata,
     // without another bootstrap request carrying an earlier access token.
-    return getClaudeCodeIdentityForVerifiedAccount(accountUuid, accountUuid)
+    return getClaudeCodeIdentityForVerifiedAccount(accountIdentity, accountUuid)
   }
   class NativeModelPolicyError extends Error {
     constructor(
@@ -2168,7 +2171,10 @@ const anthropicAuthPlugin = async (
       !selected ||
       !nativeAccountCanServe(selected) ||
       selected.source !== account.source ||
-      selected.accountIdentity !== result.accountIdentity
+      (selected.accountIdentity !== undefined &&
+      result.accountIdentity !== undefined
+        ? !sameAccount(selected.accountIdentity, result.accountIdentity)
+        : selected.accountIdentity !== result.accountIdentity)
     )
       throw intent === 'cachekeep'
         ? new NativeAccountRefusal('credential-changed')
@@ -2418,7 +2424,7 @@ const anthropicAuthPlugin = async (
   async function reconcileMainQuotaAccountIdentity(
     accessToken: string,
     quotaKey: string | undefined,
-    providerAccountUuid?: ProviderAccountUuid,
+    accountIdentity?: string,
   ): Promise<void> {
     if (
       mainQuotaIdentityAccessToken === accessToken &&
@@ -2426,9 +2432,9 @@ const anthropicAuthPlugin = async (
     )
       return
     const providerIdentityChanged =
-      mainProviderAccountUuid !== undefined &&
-      providerAccountUuid !== undefined &&
-      mainProviderAccountUuid !== providerAccountUuid
+      mainBoundAccountIdentity !== undefined &&
+      accountIdentity !== undefined &&
+      mainBoundAccountIdentity !== accountIdentity
     mainQuotaIdentityAccessToken = accessToken
     mainQuotaAccountId = quotaKey
     quotaManager.setMainQuotaAccountIdentity(
@@ -2441,7 +2447,7 @@ const anthropicAuthPlugin = async (
   async function resolveMainQuotaAccountIdentity(
     accessToken: string,
     _model?: string,
-    credentialAccountUuid?: string,
+    credentialAccountIdentity?: string,
     credentialRecordVersion?: number,
   ): Promise<MainQuotaIdentityResolution> {
     const resolutionKey = accessToken
@@ -2462,25 +2468,21 @@ const anthropicAuthPlugin = async (
       const nativePrimaryIdentity = currentSnapshot.accounts.find(
         (account) => account.id === 'main',
       )?.accountIdentity
-      const identity = nativeWireIdentity(
-        credentialAccountUuid ?? nativePrimaryIdentity,
-      )
+      const claimedAccountIdentity =
+        credentialAccountIdentity ?? nativePrimaryIdentity
       const scopedCustodyActive = currentSnapshot.mode === 'claustrum'
-      const rosterPrimaryAccountId = scopedCustodyActive
-        ? currentStorage?.claustrum?.primaryAccount?.accountId
-        : undefined
       // A scoped receipt may only bind quota to the account it was served
       // for. If the roster primary or the custody mode changed after the
       // receipt was issued, the receipt's quota must not land on the new
       // account: fail closed without touching the global main identity.
       if (
-        (credentialAccountUuid !== undefined &&
-          credentialAccountUuid !== nativePrimaryIdentity) ||
-        (scopedCustodyActive && credentialAccountUuid === undefined)
+        (credentialAccountIdentity !== undefined &&
+          credentialAccountIdentity !== nativePrimaryIdentity) ||
+        (scopedCustodyActive && credentialAccountIdentity === undefined)
       ) {
         return {
           quotaKey: undefined,
-          providerAccountUuid: undefined,
+          accountIdentity: undefined,
           generation: quotaManager.getMainQuotaIdentityGeneration(),
           stale: true,
           state: 'on-identity-mismatch' as const,
@@ -2491,31 +2493,22 @@ const anthropicAuthPlugin = async (
       // so a slot-keyed quota would never persist. Outside scoped custody,
       // non-oat adapters keep their local slot for quota fencing; it is not a
       // provider identity and must never reach a provider-facing field.
-      const quotaKey =
-        nativePrimaryIdentity ?? rosterPrimaryAccountId ?? mainSlotQuotaKey
-      const persistedProviderAccountUuid =
-        currentStorage?.main?.profile?.providerAccountUuid ??
-        (currentStorage?.main?.profile?.accountIdentity as
-          | ProviderAccountUuid
-          | undefined)
-      const claimedProviderAccountUuid =
-        asProviderAccountUuid(credentialAccountUuid) ??
-        asProviderAccountUuid(identity.accountUuid)
-      const providerAccountUuid = credentialAccountUuid
-        ? claimedProviderAccountUuid
+      const quotaKey = nativePrimaryIdentity ?? mainSlotQuotaKey
+      const persistedAccountIdentity =
+        currentStorage?.main?.profile?.accountIdentity ??
+        currentStorage?.main?.profile?.providerAccountUuid
+      const accountIdentity = credentialAccountIdentity
+        ? claimedAccountIdentity
         : accessToken.startsWith('sk-ant-oat')
-          ? (claimedProviderAccountUuid ??
-            asProviderAccountUuid(persistedProviderAccountUuid))
+          ? (claimedAccountIdentity ?? persistedAccountIdentity)
           : undefined
       const state: CustodyStatusState =
         getClaustrumMode(currentStorage) !== 'claustrum'
           ? 'na'
-          : persistedProviderAccountUuid === undefined ||
-              claimedProviderAccountUuid === undefined
+          : persistedAccountIdentity === undefined ||
+              claimedAccountIdentity === undefined
             ? 'unknown-identity'
-            : persistedProviderAccountUuid !== undefined &&
-                claimedProviderAccountUuid !== undefined &&
-                persistedProviderAccountUuid !== claimedProviderAccountUuid
+            : persistedAccountIdentity !== claimedAccountIdentity
               ? 'on-identity-mismatch'
               : 'on-vault-served'
       if (resolutionGeneration !== mainQuotaIdentityResolutionGeneration) {
@@ -2524,7 +2517,7 @@ const anthropicAuthPlugin = async (
           mainQuotaAccountId !== quotaKey
         return {
           quotaKey,
-          providerAccountUuid,
+          accountIdentity,
           generation: quotaManager.getMainQuotaIdentityGeneration(),
           stale: identityChanged,
           state,
@@ -2533,21 +2526,21 @@ const anthropicAuthPlugin = async (
       await reconcileMainQuotaAccountIdentity(
         accessToken,
         quotaKey,
-        providerAccountUuid,
+        accountIdentity,
       )
       if (
         accessToken.startsWith('sk-ant-oat') &&
-        providerAccountUuid === undefined
+        accountIdentity === undefined
       ) {
         quotaManager.clearMain()
       }
-      mainProviderAccountUuid = providerAccountUuid
+      mainBoundAccountIdentity = accountIdentity
       if (accessToken.startsWith('sk-ant-oat')) {
         mainServedAccessToken = accessToken
       }
       return {
         quotaKey,
-        providerAccountUuid,
+        accountIdentity,
         generation: quotaManager.getMainQuotaIdentityGeneration(),
         stale: false,
         state,
@@ -3013,7 +3006,7 @@ const anthropicAuthPlugin = async (
     storage: AccountStorage,
     _mainAccessToken?: string,
     signal?: AbortSignal,
-    _mainProviderAccountUuid?: ProviderAccountUuid,
+    _mainAccountIdentity?: string,
   ): Promise<AccountStorage> {
     if (process.env.OPENCODE_ANTHROPIC_AUTH_DISABLE_PROFILE_HYDRATION === '1')
       return storage
@@ -3033,8 +3026,8 @@ const anthropicAuthPlugin = async (
     )
     if (
       !account ||
-      !served.anthropicAccountUuid ||
-      account.accountIdentity !== served.anthropicAccountUuid
+      !served.accountIdentity ||
+      account.accountIdentity !== served.accountIdentity
     )
       return null
     // Publish the reading itself: the store joins it with the saved quota
@@ -3083,7 +3076,7 @@ const anthropicAuthPlugin = async (
     )
     if (
       !current?.quota ||
-      current.accountIdentity !== served.anthropicAccountUuid ||
+      current.accountIdentity !== served.accountIdentity ||
       current.source !== account.source
     )
       return null
@@ -3185,14 +3178,14 @@ const anthropicAuthPlugin = async (
         served.scopedAttempt,
       )
       const observation: HeaderRoutingObservation | undefined =
-        lineage && served.anthropicAccountUuid
+        lineage && served.accountIdentity
           ? {
               lineage,
-              accountUuid: served.anthropicAccountUuid,
+              accountUuid: served.accountIdentity,
               entry: {
                 quota: {
                   ...incoming,
-                  accountIdentity: served.anthropicAccountUuid,
+                  accountIdentity: served.accountIdentity,
                 },
                 checkedAt,
                 refreshAfter: checkedAt,
@@ -4179,17 +4172,13 @@ const anthropicAuthPlugin = async (
   // the current local credentials or freshly authorize them through the vault.
   async function getCurrentMainCredential(signal?: AbortSignal): Promise<{
     accessToken: string
-    credentialAccountId?: ProviderAccountUuid
+    accountIdentity?: string
     scopedAttempt?: NativeCustodyReceipt
     localSubject?: NativeKnownCredentialSubject
   }> {
     if (!latestGetActivation || !(await latestGetActivation()).active)
       throw new Error('Native main OAuth activation is not available')
-    const credential = await authorizeOAuth('main', signal)
-    return {
-      ...credential,
-      credentialAccountId: asProviderAccountUuid(credential.accountIdentity),
-    }
+    return authorizeOAuth('main', signal)
   }
 
   async function refreshPrimeMainQuota(): Promise<PrimeRefreshResult> {
@@ -4197,9 +4186,9 @@ const anthropicAuthPlugin = async (
     const resolution = await resolveMainQuotaAccountIdentity(
       credential.accessToken,
       undefined,
-      credential.credentialAccountId,
+      credential.accountIdentity,
     )
-    if (resolution.stale && credential.credentialAccountId !== undefined) {
+    if (resolution.stale && credential.accountIdentity !== undefined) {
       throw new Error('Main account identity changed before the prime refresh')
     }
     // The quota manager may already know about a cooldown that has not been
@@ -5031,7 +5020,7 @@ const anthropicAuthPlugin = async (
   let mainAccountId: string | undefined
   let mainQuotaAccountId: string | undefined
   let mainServedAccessToken: string | undefined
-  let mainProviderAccountUuid: ProviderAccountUuid | undefined
+  let mainBoundAccountIdentity: string | undefined
   let mainQuotaIdentityAccessToken: string | undefined
   let mainQuotaIdentityResolutionGeneration = 0
   const mainQuotaIdentityResolutions = new Map<
@@ -5641,7 +5630,7 @@ const anthropicAuthPlugin = async (
         storage,
         mainAccessToken,
         AbortSignal.timeout(3_000),
-        mainProviderAccountUuid,
+        mainBoundAccountIdentity,
       )
     }
     const statusProjection =
@@ -7654,9 +7643,9 @@ const anthropicAuthPlugin = async (
             accessToken = nativeAuthorization.accessToken
             if (
               oauthAccountId === 'main' &&
-              mainQuotaIdentity?.providerAccountUuid &&
+              mainQuotaIdentity?.accountIdentity &&
               nativeAuthorization.accountIdentity !==
-                mainQuotaIdentity.providerAccountUuid
+                mainQuotaIdentity.accountIdentity
             ) {
               throw new NativeCredentialChangedError(
                 'Main account identity changed after request routing',
@@ -8444,9 +8433,7 @@ const anthropicAuthPlugin = async (
               served = {
                 ...served,
                 accessToken: nativeAuthorization.accessToken,
-                anthropicAccountUuid: asProviderAccountUuid(
-                  nativeAuthorization.accountIdentity,
-                ),
+                accountIdentity: nativeAuthorization.accountIdentity,
                 localSubject: nativeAuthorization.localSubject,
                 scopedAttempt: nativeAuthorization.scopedAttempt,
               }
@@ -8565,7 +8552,6 @@ const anthropicAuthPlugin = async (
               }
             }
 
-            const requestStorageForIdentity = await getRequestStorage()
             let relayConfig: Awaited<
               ReturnType<typeof nativeAccounts.getRelayConfig>
             >
@@ -8702,27 +8688,11 @@ const anthropicAuthPlugin = async (
                 rounds.reportRoundSend(roundPlan.request, hostRequestId)
             }
             await prepareRoundAndThread()
-            const persistedFallbackAccount =
-              oauthAccountId === 'main'
-                ? undefined
-                : requestStorageForIdentity?.accounts.find(
-                    (account): account is OAuthAccount =>
-                      account.id === oauthAccountId && isOAuthAccount(account),
-                  )
-            const persistedFallbackAccountUuid = fallbackAccountUuidForLineage(
-              persistedFallbackAccount,
-              fallbackAuthLineageId,
-            )
             let served = {
               accountId: oauthAccountId,
               accessToken,
               authLineageId: fallbackAuthLineageId,
-              anthropicAccountUuid:
-                asProviderAccountUuid(scopedAttempt?.accountIdentity) ??
-                (oauthAccountId === 'main'
-                  ? mainQuotaIdentity?.providerAccountUuid
-                  : (asProviderAccountUuid(identity.accountUuid) ??
-                    asProviderAccountUuid(persistedFallbackAccountUuid))),
+              accountIdentity: nativeAuthorization.accountIdentity,
               localSubject: nativeAuthorization.localSubject,
               scopedAttempt: nativeAuthorization.scopedAttempt,
               ...(oauthAccountId === 'main' && mainQuotaIdentity
@@ -8775,9 +8745,7 @@ const anthropicAuthPlugin = async (
                   served = {
                     ...served,
                     accessToken: nextAuthorization.accessToken,
-                    anthropicAccountUuid: asProviderAccountUuid(
-                      nextAuthorization.accountIdentity,
-                    ),
+                    accountIdentity: nextAuthorization.accountIdentity,
                     localSubject: nextAuthorization.localSubject,
                     scopedAttempt: nextAttempt,
                   }
@@ -9240,7 +9208,7 @@ const anthropicAuthPlugin = async (
             return routingQuotaEntry(
               'main',
               identity?.routingLineage,
-              identity?.providerAccountUuid,
+              identity?.accountIdentity,
               quotaManager.getMain(identity?.quotaKey ?? mainQuotaAccountId),
               storage,
             )
@@ -9249,7 +9217,7 @@ const anthropicAuthPlugin = async (
             accessToken?: string,
             mainQuotaIdentity?: MainQuotaIdentityBinding,
           ) {
-            if (!accessToken && !mainQuotaIdentity?.providerAccountUuid)
+            if (!accessToken && !mainQuotaIdentity?.accountIdentity)
               return false
             const entry = routingMainQuotaEntry(mainQuotaIdentity)
             // Saved quota can select a paid candidate before authorizing main.
@@ -9258,14 +9226,14 @@ const anthropicAuthPlugin = async (
               entry &&
                 (accessToken ||
                   entry.quota.accountIdentity ===
-                    mainQuotaIdentity?.providerAccountUuid) &&
+                    mainQuotaIdentity?.accountIdentity) &&
                 entry.refreshAfter > Date.now() &&
                 quotaSnapshotIsExhausted(entry.quota) &&
                 (entry.quota.source !== 'headers' ||
                   currentHeaderRoutingObservation(
                     'main',
                     mainQuotaIdentity?.routingLineage,
-                    mainQuotaIdentity?.providerAccountUuid,
+                    mainQuotaIdentity?.accountIdentity,
                   )?.generalExhausted === true ||
                   (['five_hour', 'seven_day'] as const).some(
                     (key) =>
@@ -9281,27 +9249,30 @@ const anthropicAuthPlugin = async (
             signal?: AbortSignal,
           ): Promise<OAuthQuotaSnapshot | undefined> {
             try {
-              let accountUuid: string | undefined =
-                mainQuotaIdentity?.providerAccountUuid
-              if (!accessToken || !accountUuid) {
+              let accountIdentity = mainQuotaIdentity?.accountIdentity
+              if (!accessToken || !accountIdentity) {
                 // Bind a deferred or newly selected main login without
                 // granting admission for the refused model on that login.
                 const primary = await authorizeOAuth('main', signal)
-                if (accountUuid && primary.accountIdentity !== accountUuid)
+                if (
+                  accountIdentity &&
+                  (!primary.accountIdentity ||
+                    !sameAccount(accountIdentity, primary.accountIdentity))
+                )
                   return undefined
-                accountUuid = primary.accountIdentity
+                accountIdentity = primary.accountIdentity
                 accessToken = primary.accessToken
               }
-              if (!accountUuid) return undefined
+              if (!accountIdentity) return undefined
               let exhausted: OAuthQuotaSnapshot | undefined
               await quotaManager.refreshMain(
-                mainQuotaIdentity?.quotaKey ?? accountUuid,
+                mainQuotaIdentity?.quotaKey ?? accountIdentity,
                 accessToken,
                 mainQuotaIdentity?.generation,
                 undefined,
                 (raw) => {
                   if (
-                    raw.accountIdentity === accountUuid &&
+                    raw.accountIdentity === accountIdentity &&
                     quotaPollProvesGeneralExhaustion(raw)
                   )
                     exhausted = raw
@@ -9507,22 +9478,24 @@ const anthropicAuthPlugin = async (
             const isScoped = isScopedCustodyActive(latestStorage)
             if (isScoped) {
               const primary = latestStorage?.claustrum?.primaryAccount
+              const primaryIdentity = latestStorage?.mainAccountId
               const primaryAvailable =
                 primary !== undefined &&
+                primaryIdentity &&
                 nativeAccountCanServe(primary) &&
                 !latestStorage?.claustrum?.disabledAccountIdentities?.includes(
-                  primary.accountId,
+                  primaryIdentity,
                 )
               if (primaryAvailable) {
                 if (
                   mainQuotaIdentity &&
-                  mainQuotaIdentity !== primary.accountId
+                  mainQuotaIdentity !== primaryIdentity
                 ) {
                   // Main can be rebound while the previous login's quota is
                   // still cached. Use only a reading for the new account.
                   const storedQuota = latestStorage?.quota?.mainQuota
                   mainQuota =
-                    storedQuota?.accountIdentity === primary.accountId
+                    storedQuota?.accountIdentity === primaryIdentity
                       ? storedQuota
                       : undefined
                   if (
@@ -9541,7 +9514,7 @@ const anthropicAuthPlugin = async (
                         undefined,
                         'admission',
                       )
-                      if (quota.accountIdentity === primary.accountId)
+                      if (quota.accountIdentity === primaryIdentity)
                         mainQuota = quota
                     } catch {}
                   }
@@ -9550,9 +9523,7 @@ const anthropicAuthPlugin = async (
                   id: STICKY_ROUTING_MAIN_ACCOUNT_ID,
                   access: '',
                   quota: mainQuota,
-                  identity: primary
-                    ? { kind: 'known', accountId: primary.accountId }
-                    : { kind: 'unknown' },
+                  identity: { kind: 'known', accountId: primaryIdentity },
                   order: 0,
                   scoped: true,
                 })
@@ -10552,8 +10523,7 @@ const anthropicAuthPlugin = async (
                 accountStoragePath,
                 parseRequestModel(init?.body) ?? credentialModelId,
               )
-              const requestMainProviderUuid: ProviderAccountUuid | undefined =
-                asProviderAccountUuid(auth.nativeAccountIdentity)
+              const requestMainAccountIdentity = auth.nativeAccountIdentity
               const requestMainScopedAttempt = auth.nativeScopedAttempt
               let requestMainQuotaIdentity:
                 | MainQuotaIdentityResolution
@@ -10562,7 +10532,7 @@ const anthropicAuthPlugin = async (
                 const resolution = await resolveMainQuotaAccountIdentity(
                   auth.access,
                   parseRequestModel(init?.body),
-                  requestMainProviderUuid,
+                  requestMainAccountIdentity,
                   requestMainScopedAttempt?.recordVersion,
                 )
                 if (resolution.stale) {
@@ -10574,15 +10544,15 @@ const anthropicAuthPlugin = async (
                   ...resolution,
                   routingLineage: auth.nativeRoutingLineage,
                 }
-                if (requestMainProviderUuid) {
+                if (requestMainAccountIdentity) {
                   mainServedAccessToken = auth.access
-                  mainProviderAccountUuid = resolution.providerAccountUuid
+                  mainBoundAccountIdentity = resolution.accountIdentity
                 }
               } else if (
                 (auth.modelDenied ||
                   auth.credentialUnavailable ||
                   auth.deferred) &&
-                requestMainProviderUuid
+                requestMainAccountIdentity
               ) {
                 // A known account keeps its quota in the routing inventory
                 // even when model policy or credential backoff blocks serving.
@@ -10591,12 +10561,12 @@ const anthropicAuthPlugin = async (
                 // credential check and fresh account-wide exhaustion proof.
                 await reconcileMainQuotaAccountIdentity(
                   '',
-                  requestMainProviderUuid,
-                  requestMainProviderUuid,
+                  requestMainAccountIdentity,
+                  requestMainAccountIdentity,
                 )
                 requestMainQuotaIdentity = {
-                  quotaKey: requestMainProviderUuid,
-                  providerAccountUuid: requestMainProviderUuid,
+                  quotaKey: requestMainAccountIdentity,
+                  accountIdentity: requestMainAccountIdentity,
                   generation: quotaManager.getMainQuotaIdentityGeneration(),
                   routingLineage: auth.nativeRoutingLineage,
                   stale: false,
@@ -10621,7 +10591,7 @@ const anthropicAuthPlugin = async (
               const currentMainObservation = currentHeaderRoutingObservation(
                 'main',
                 requestMainQuotaIdentity?.routingLineage,
-                requestMainProviderUuid,
+                requestMainAccountIdentity,
                 storage,
               )
               const providerRestriction = auth.deferred
@@ -10636,7 +10606,7 @@ const anthropicAuthPlugin = async (
                           },
                         }
                       : storage,
-                    requestMainProviderUuid,
+                    requestMainAccountIdentity,
                     currentMainObservation?.lineage ===
                       requestMainQuotaIdentity?.routingLineage &&
                       currentMainObservation?.generalExhausted === true,
@@ -11531,7 +11501,7 @@ const anthropicAuthPlugin = async (
                           selected.id === STICKY_ROUTING_MAIN_ACCOUNT_ID &&
                           selected.identity.kind === 'known' &&
                           selected.identity.accountId !==
-                            mainQuotaIdentity?.providerAccountUuid
+                            mainQuotaIdentity?.accountIdentity
                         ) {
                           // Check the credential against the retry selection
                           // so another rebind cannot send on a different account.
@@ -12267,7 +12237,7 @@ const anthropicAuthPlugin = async (
                     routingLineage: auth.nativeRoutingLineage,
                   }
                   mainServedAccessToken = auth.access
-                  mainProviderAccountUuid = resolution.providerAccountUuid
+                  mainBoundAccountIdentity = resolution.accountIdentity
                 }
               }
               if (
@@ -12651,8 +12621,7 @@ const anthropicAuthPlugin = async (
                 ) &&
                 (mainQuota === undefined ||
                   (auth.access.startsWith('sk-ant-oat') &&
-                    requestMainQuotaIdentity?.providerAccountUuid ===
-                      undefined)) &&
+                    requestMainQuotaIdentity?.accountIdentity === undefined)) &&
                 quotaManager.isBackedOff()
               ) {
                 const kept = keptRefusalResponse()
