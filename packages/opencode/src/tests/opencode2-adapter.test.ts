@@ -1373,6 +1373,7 @@ test.each(['continue', 'recovery create', 'recovery stateless'] as const)(
             {
               identity: {
                 ...IDENTITY,
+                accountIdentity: '698c5039-170b-4dd7-acf5-93b1ad59cf44',
                 accountUuid:
                   '698c5039-170b-4dd7-acf5-93b1ad59cf44' as ProviderAccountUuid,
               },
@@ -4301,6 +4302,7 @@ describe('OpenCode 2 native Anthropic adapter: attempts and lifecycle', () => {
             {
               identity: {
                 ...IDENTITY,
+                accountIdentity: '6f1d1c2e-0000-4000-8000-00000000ab07',
                 accountUuid:
                   '6f1d1c2e-0000-4000-8000-00000000ab07' as ProviderAccountUuid,
               },

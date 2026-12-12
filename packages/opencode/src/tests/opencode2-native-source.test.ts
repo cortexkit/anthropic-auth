@@ -5625,12 +5625,13 @@ test('OC2 serves, refreshes and resends a qualified local row with identical wir
   const qualified = `${identity}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
   const bare = await local()
   const baseline = await retryHost(source(bare.runtime, bare.paths))
-  const firstBare = await baseline.send()
+  const bareScope = { ...scope, sessionID: 'ses_native_oc2_bare_person' }
+  const firstBare = await baseline.send(bareScope)
   const userId = async (request: Request): Promise<string> =>
-    (await request.clone().json()).metadata.user_id
+    JSON.parse(await request.clone().text()).metadata.user_id
   const bareUserId = await userId(firstBare)
   expect(JSON.parse(bareUserId).account_uuid).toBe(identity)
-  await baseline.response(firstBare, 200)
+  await baseline.response(firstBare, 200, bareScope)
   await baseline.installation.dispose()
   const successor = 'sk-ant-oat01-qualified-oc2-successor'
   const refreshToken = mock(async () => ({
@@ -5661,10 +5662,12 @@ test('OC2 serves, refreshes and resends a qualified local row with identical wir
   expect(await userId(request)).toBe(bareUserId)
   await host.response(request, 401)
   expect(refreshToken).toHaveBeenCalledTimes(1)
-  expect(await classify.mock.results.at(-1)?.value).toMatchObject({
-    status: 401,
-    reason: expect.stringMatching(/^local-newer:/),
-  })
+  const classification = classify.mock.results.at(-1)
+  if (classification?.type !== 'return')
+    throw new Error('Missing 401 classification')
+  const limit = await classification.value
+  expect(limit?.status).toBe(401)
+  expect(limit?.reason).toMatch(/^local-newer:/)
   expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
   const resend = await host.send()
   expect(resend.headers.get('authorization')).toBe(`Bearer ${successor}`)

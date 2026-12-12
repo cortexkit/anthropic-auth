@@ -266,7 +266,8 @@ test('Pi serves, refreshes and resends a qualified local row with identical wire
     expect(lookups).toContain(`Bearer ${successor}`)
     expect(exchanges).toBe(1)
     const userId = sent[0]?.userId
-    expect(JSON.parse(userId ?? '').account_uuid).toBe(person)
+    if (!userId) throw new Error('Missing wire metadata for the bare account')
+    expect(JSON.parse(userId).account_uuid).toBe(person)
     expect(sent.map((record) => record.userId)).toEqual([
       userId,
       userId,
