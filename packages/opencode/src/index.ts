@@ -91,6 +91,7 @@ import {
   executePrimeCommand,
   executeRoutingCommand,
   FALLBACK_BACKGROUND_TICK_MS,
+  fallbackAccountUuidForLineage,
   foregroundExtraUsagePolicy,
   formatEnrollmentStatus,
   formatNativeAccountState,
@@ -934,7 +935,7 @@ type ServedQuotaHeaders = {
   accountId: 'main' | string
   accessToken: string
   authLineageId?: string
-  accountIdentity?: string
+  accountIdentity?: string | null
   mainQuotaIdentity?: MainQuotaIdentityBinding
   localSubject?: NativeKnownCredentialSubject
   scopedAttempt?: NativeCustodyReceipt
@@ -4172,13 +4173,14 @@ const anthropicAuthPlugin = async (
   // the current local credentials or freshly authorize them through the vault.
   async function getCurrentMainCredential(signal?: AbortSignal): Promise<{
     accessToken: string
-    accountIdentity?: string
+    credentialAccountId?: string
     scopedAttempt?: NativeCustodyReceipt
     localSubject?: NativeKnownCredentialSubject
   }> {
     if (!latestGetActivation || !(await latestGetActivation()).active)
       throw new Error('Native main OAuth activation is not available')
-    return authorizeOAuth('main', signal)
+    const credential = await authorizeOAuth('main', signal)
+    return { ...credential, credentialAccountId: credential.accountIdentity }
   }
 
   async function refreshPrimeMainQuota(): Promise<PrimeRefreshResult> {
@@ -4186,9 +4188,9 @@ const anthropicAuthPlugin = async (
     const resolution = await resolveMainQuotaAccountIdentity(
       credential.accessToken,
       undefined,
-      credential.accountIdentity,
+      credential.credentialAccountId,
     )
-    if (resolution.stale && credential.accountIdentity !== undefined) {
+    if (resolution.stale && credential.credentialAccountId !== undefined) {
       throw new Error('Main account identity changed before the prime refresh')
     }
     // The quota manager may already know about a cooldown that has not been
@@ -8552,6 +8554,7 @@ const anthropicAuthPlugin = async (
               }
             }
 
+            const requestStorageForIdentity = await getRequestStorage()
             let relayConfig: Awaited<
               ReturnType<typeof nativeAccounts.getRelayConfig>
             >
@@ -8688,11 +8691,28 @@ const anthropicAuthPlugin = async (
                 rounds.reportRoundSend(roundPlan.request, hostRequestId)
             }
             await prepareRoundAndThread()
+            const persistedFallbackAccount =
+              oauthAccountId === 'main'
+                ? undefined
+                : requestStorageForIdentity?.accounts.find(
+                    (account): account is OAuthAccount =>
+                      account.id === oauthAccountId && isOAuthAccount(account),
+                  )
+            const persistedFallbackAccountIdentity =
+              fallbackAccountUuidForLineage(
+                persistedFallbackAccount,
+                fallbackAuthLineageId,
+              )
             let served = {
               accountId: oauthAccountId,
               accessToken,
               authLineageId: fallbackAuthLineageId,
-              accountIdentity: nativeAuthorization.accountIdentity,
+              accountIdentity:
+                scopedAttempt?.accountIdentity ??
+                (oauthAccountId === 'main'
+                  ? mainQuotaIdentity?.accountIdentity
+                  : (identity.accountIdentity ??
+                    persistedFallbackAccountIdentity)),
               localSubject: nativeAuthorization.localSubject,
               scopedAttempt: nativeAuthorization.scopedAttempt,
               ...(oauthAccountId === 'main' && mainQuotaIdentity
