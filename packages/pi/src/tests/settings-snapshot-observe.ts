@@ -61,9 +61,10 @@ export async function observeSettings(
   }
   const read = service.read.bind(service)
   service.read = async () => snapshot
+  const accountUuid = fixtureAccountIdentity('main')
   const identity = core.getClaudeCodeIdentityForVerifiedAccount(
-    'main',
-    fixtureAccountIdentity('main'),
+    accountUuid,
+    accountUuid,
   )
   // Fix random wire identity before serialization; no captured bytes are scrubbed.
   Object.assign(identity, {

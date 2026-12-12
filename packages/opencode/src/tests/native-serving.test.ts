@@ -667,10 +667,12 @@ test('entrypoint retains only the plugin factory runtime export', async () => {
 
 const mainIdentity = '11111111-1111-4111-8111-111111111111'
 const fallbackIdentity = '22222222-2222-4222-8222-222222222222'
+const qualifiedMain = `${mainIdentity}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
 
 async function migrateServingFixture(
   mode: 'local' | 'claustrum',
   fallback = false,
+  initialVaultIdentity = mainIdentity,
 ) {
   const paths = await resolveNativePoolPaths(
     configPath,
@@ -686,7 +688,8 @@ async function migrateServingFixture(
   let vaultVersion = 1
   // The account the vault's default credential belongs to; the user can
   // replace it with a different account under the same credential ID.
-  let defaultIdentity = mainIdentity
+  let defaultIdentity = initialVaultIdentity
+  let assertedDefaultIdentity: string | undefined
   const scopedClient: NativeCustodyClient = {
     async listScoped() {
       return {
@@ -734,7 +737,7 @@ async function migrateServingFixture(
         material: `sk-ant-oat01-vault-${credentialId === 'oauth:anthropic' ? 'main' : 'fallback'}-v${vaultVersion}`,
         accountId:
           credentialId === 'oauth:anthropic'
-            ? defaultIdentity
+            ? (assertedDefaultIdentity ?? defaultIdentity)
             : fallbackIdentity,
         recordVersion: vaultVersion,
         expiresAtMs: Date.now() + 8 * 60 * 60_000,
@@ -782,7 +785,7 @@ async function migrateServingFixture(
       expect(
         snapshot.accounts.find((account) => account.id === 'main')
           ?.accountIdentity,
-      ).toBe(mainIdentity)
+      ).toBe(initialVaultIdentity)
     } finally {
       runtime.close()
     }
@@ -920,6 +923,9 @@ async function migrateServingFixture(
     },
     replaceDefaultAccount: (identity: string) => {
       defaultIdentity = identity
+    },
+    assertDefaultAccount: (identity: string) => {
+      assertedDefaultIdentity = identity
     },
   }
 }
@@ -1253,6 +1259,139 @@ test('supervised content after real migration refuses foreground and background 
   await expect(sendNative(plugin)).rejects.toThrow('OPENCODE_AUTH_CONTENT')
   expect(fixture.records).toHaveLength(0)
 })
+
+test('OC1 serves, refreshes and resends a qualified local row with identical wire metadata', async () => {
+  const fixture = await migrateServingFixture('local')
+  const store = createNativePoolStore({
+    paths: fixture.paths,
+    quota: nativeQuotaCodec,
+  })
+  lifetimes.deferCleanup(() => store.close())
+  const plugin = await createPlugin()
+  const initial = await sendNative(plugin)
+  expect(initial.status).toBe(200)
+  await initial.text()
+  await store.add({
+    id: 'qualified-row',
+    identity: qualifiedMain,
+    credential: {
+      type: 'oauth',
+      access: 'sk-ant-oat01-local-main-qualified',
+      refresh: 'synthetic-qualified-refresh',
+      expires: Date.now() + 3600_000,
+    },
+  })
+  await store.updateSettings((settings) => ({
+    ...settings,
+    mainAccountId: 'qualified-row',
+  }))
+
+  let rejected = false
+  network.mockImplementation(async (input, init) => {
+    const response = await fixture.fetchProvider(input, init)
+    const url = input instanceof Request ? input.url : input.toString()
+    if (!rejected && url.includes('/v1/messages')) {
+      rejected = true
+      return Response.json(
+        { error: { type: 'authentication_error' } },
+        { status: 401 },
+      )
+    }
+    return response
+  })
+  const retried = await sendNative(plugin)
+  expect(retried.status).toBe(200)
+  await retried.text()
+  const sends = fixture.records.filter(({ url }) =>
+    url.includes('/v1/messages'),
+  )
+  expect(sends.slice(1).map(({ authorization }) => authorization)).toEqual([
+    'Bearer sk-ant-oat01-local-main-qualified',
+    'Bearer sk-ant-oat01-local-main-rotated',
+  ])
+  const metadata = sends.map(({ body }) => JSON.parse(body).metadata.user_id)
+  expect(JSON.parse(metadata[0]).account_uuid).toBe(mainIdentity)
+  expect(metadata).toEqual([metadata[0], metadata[0], metadata[0]])
+  const read = await store.read()
+  expect(
+    read.status === 'ready' &&
+      read.rows.find((row) => row.id === 'qualified-row')?.identity,
+  ).toBe(qualifiedMain)
+})
+
+test('OC1 refuses a fresh vault assertion from another organization of the same person', async () => {
+  const fixture = await migrateServingFixture('claustrum', false, qualifiedMain)
+  fixture.assertDefaultAccount(
+    `${mainIdentity}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`,
+  )
+  const plugin = await createPlugin({
+    claustrumScopedConnect: async () => fixture.scopedClient,
+  })
+  await expect(sendNative(plugin)).rejects.toThrow('identity-changed')
+  expect(fixture.authorizedGets).toContain('oauth:anthropic')
+  expect(
+    fixture.records.filter(({ url }) => url.includes('/v1/messages')),
+  ).toHaveLength(0)
+})
+
+for (const [label, before, after, assertBare, status] of [
+  [
+    'serves when roster and assertion become qualified on the same credential',
+    mainIdentity,
+    qualifiedMain,
+    false,
+    200,
+  ],
+  [
+    'refuses when only the roster changes to another organization of the same credential',
+    qualifiedMain,
+    `${mainIdentity}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`,
+    true,
+    401,
+  ],
+] as const)
+  test(`OC1 vault 401 ${label}`, async () => {
+    const fixture = await migrateServingFixture('claustrum', false, before)
+    if (assertBare) fixture.assertDefaultAccount(mainIdentity)
+    const plugin = await createPlugin({
+      claustrumScopedConnect: async () => fixture.scopedClient,
+    })
+    const vault = getPluginTestHandles(plugin).nativeAccounts.vault
+    const sent: string[] = []
+    network.mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      if (url.includes('/v1/messages')) {
+        sent.push(new Headers(init?.headers).get('authorization') ?? '')
+        if (sent.length === 1) {
+          fixture.rotateVault()
+          fixture.replaceDefaultAccount(after)
+          await vault.refresh(undefined, 'ready')
+          return Response.json(
+            { error: { type: 'authentication_error' } },
+            { status: 401 },
+          )
+        }
+      }
+      return fixture.fetchProvider(input, init)
+    })
+    const response = await sendNative(plugin)
+    expect(response.status).toBe(status)
+    await response.text()
+    expect(sent).toEqual(
+      status === 200
+        ? [
+            'Bearer sk-ant-oat01-vault-main-v1',
+            'Bearer sk-ant-oat01-vault-main-v2',
+          ]
+        : ['Bearer sk-ant-oat01-vault-main-v1'],
+    )
+    expect(
+      fixture.scopedReports.map(({ credentialId, recordVersion }) => [
+        credentialId,
+        recordVersion,
+      ]),
+    ).toEqual(status === 200 ? [] : [['oauth:anthropic', 1]])
+  })
 
 test('OC1 saved refresh serves the successor across a pending quota publication', async () => {
   const fixture = await migrateServingFixture('local')

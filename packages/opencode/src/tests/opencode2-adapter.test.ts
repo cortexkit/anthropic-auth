@@ -146,6 +146,7 @@ const ACCOUNT_UUID =
   '6f1d1c2e-0000-4000-8000-00000000a11c' as ProviderAccountUuid
 const IDENTITY: ClaudeCodeIdentity = {
   deviceId: 'd'.repeat(64),
+  accountIdentity: ACCOUNT_UUID,
   accountUuid: ACCOUNT_UUID,
   sessionId: '11111111-2222-4333-8444-555555555555',
 }
@@ -1372,6 +1373,7 @@ test.each(['continue', 'recovery create', 'recovery stateless'] as const)(
             {
               identity: {
                 ...IDENTITY,
+                accountIdentity: '698c5039-170b-4dd7-acf5-93b1ad59cf44',
                 accountUuid:
                   '698c5039-170b-4dd7-acf5-93b1ad59cf44' as ProviderAccountUuid,
               },
@@ -4300,6 +4302,7 @@ describe('OpenCode 2 native Anthropic adapter: attempts and lifecycle', () => {
             {
               identity: {
                 ...IDENTITY,
+                accountIdentity: '6f1d1c2e-0000-4000-8000-00000000ab07',
                 accountUuid:
                   '6f1d1c2e-0000-4000-8000-00000000ab07' as ProviderAccountUuid,
               },
@@ -5315,6 +5318,7 @@ describe.each(['direct', 'http'] as const)(
                 change === 'different account' && version === 2
                   ? {
                       ...IDENTITY,
+                      accountIdentity: 'another-account',
                       accountUuid: 'another-account' as ProviderAccountUuid,
                     }
                   : IDENTITY,
@@ -5594,17 +5598,63 @@ describe.each(['direct', 'http'] as const)(
     })
 
     test.each([
-      'thread_not_found',
-      'thread_fingerprint_mismatch',
-      'thread_already_continued',
-      'thread_continue_in_flight',
-      'thread_unsupported_request',
-      'unrelated',
+      ['thread_not_found', undefined],
+      ['thread_fingerprint_mismatch', undefined],
+      ['thread_already_continued', undefined],
+      ['thread_continue_in_flight', undefined],
+      ['thread_unsupported_request', undefined],
+      ['unrelated', undefined],
+      ['thread_not_found', 'bare retry'],
+      ['thread_not_found', 'different organization'],
+      ['thread_not_found', 'replacement credential after bare pin'],
+      ['thread_not_found', 'qualified assertion on the same credential'],
+      ['thread_not_found', 'different assertions under the same bare roster'],
     ])(
-      '%s recovery sends at most one full create with the same request id',
-      async (code) => {
+      '%s recovery sends at most one full create with the same request id (%s)',
+      async (code, accountChange) => {
         process.env.ANTHROPIC_INSECURE = '1'
-        const { source } = makeSource({ authorize })
+        const orgA = `${ACCOUNT_UUID}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
+        const orgB = `${ACCOUNT_UUID}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`
+        const { source } = makeSource({
+          authorizeAccount(scope) {
+            const result = authorize()
+            if (!accountChange || result.route !== 'oauth') return result
+            const repinned =
+              accountChange === 'replacement credential after bare pin'
+            const qualifiedAssertion =
+              accountChange === 'qualified assertion on the same credential'
+            const changedAssertion =
+              accountChange ===
+              'different assertions under the same bare roster'
+            if (qualifiedAssertion || changedAssertion) {
+              return {
+                ...result,
+                assertedAccountIdentity: qualifiedAssertion
+                  ? scope.extraSend
+                    ? orgA
+                    : ACCOUNT_UUID
+                  : scope.extraSend
+                    ? orgB
+                    : orgA,
+              }
+            }
+            const accountIdentity = scope.extraSend
+              ? accountChange === 'bare retry'
+                ? ACCOUNT_UUID
+                : orgB
+              : repinned
+                ? ACCOUNT_UUID
+                : orgA
+            return {
+              ...result,
+              credentialId:
+                repinned && scope.extraSend
+                  ? 'replacement-credential'
+                  : result.credentialId,
+              identity: { ...IDENTITY, accountIdentity },
+            }
+          },
+        })
         const resent: Request[] = []
         const tls: (Bun.TLSOptions | undefined)[] = []
         const native = createNativeAnthropicAdapter({
@@ -5691,7 +5741,14 @@ describe.each(['direct', 'http'] as const)(
           ),
         } as never)
         await response?.text()
-        expect(resent).toHaveLength(code === 'unrelated' ? 0 : 1)
+        expect(resent).toHaveLength(
+          code === 'unrelated' ||
+            accountChange === 'different organization' ||
+            accountChange === 'replacement credential after bare pin' ||
+            accountChange === 'different assertions under the same bare roster'
+            ? 0
+            : 1,
+        )
         if (resent[0]) {
           if (transport === 'direct') {
             expect(resent[0].headers.get('authorization')).toBe(
@@ -5967,6 +6024,7 @@ test.each(['changed identity', 'replacement scope', 'configured 400'])(
               scenario === 'changed identity' && authorizations >= 3
                 ? {
                     ...IDENTITY,
+                    accountIdentity: '6f1d1c2e-0000-4000-8000-00000000b22d',
                     accountUuid:
                       '6f1d1c2e-0000-4000-8000-00000000b22d' as ProviderAccountUuid,
                   }

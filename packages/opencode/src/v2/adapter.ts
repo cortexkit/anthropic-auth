@@ -81,6 +81,7 @@ import {
   rewriteApiKeyRequestBody,
   runWithRequestSignal,
   SERVER_SIDE_FALLBACK_BETA,
+  sameAccount,
   sanitizeClaudeCodeRequestBody,
   sendWithRequestGzip,
   setDumpEnabled as setDumpEnabledCore,
@@ -240,6 +241,8 @@ export type NativeAnthropicAuthorization<P> =
       readonly credentialId: string
       /** The Claude Code identity of the account, when the source knows it. */
       readonly identity?: ClaudeCodeIdentity
+      /** The raw assertion, separate from the roster identity, for a vault send. */
+      readonly assertedAccountIdentity?: string
       /** Additional OAuth request headers; authorization and x-api-key edits are ignored so they cannot replace the authorized bearer. */
       readonly headers?: HeaderEdits
       readonly provenance: P
@@ -798,6 +801,7 @@ interface PendingSend {
     readonly accessToken: string
     readonly credentialId: string
     readonly identity?: ClaudeCodeIdentity
+    readonly assertedAccountIdentity?: string
   }
   readonly baseURL?: string
   readonly dispatch?: NativeAnthropicDispatch
@@ -1552,6 +1556,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           accessToken: auth.accessToken,
           credentialId: auth.credentialId,
           ...(auth.identity ? { identity: auth.identity } : {}),
+          assertedAccountIdentity: auth.assertedAccountIdentity,
         },
         dispatch: auth.dispatch,
         oauthHeaders: auth.headers,
@@ -2007,13 +2012,13 @@ export function createNativeAnthropicAdapter<Q, P>(
       !gateway
     ) {
       const { identity, credentialId } = send.oauth
-      const expectedAccountUuid = identity?.accountUuid
+      const expectedAccountIdentity = identity?.accountIdentity
       let resendAuthorization: NativeAnthropicAuthorization<P> | undefined
       const text = body
       const thread = await wait(async () => {
         const prepared = await prepareMessageThreadRequest(messageThreads, {
           session: input.sessionID,
-          account: expectedAccountUuid ?? input.accountId,
+          account: expectedAccountIdentity ?? input.accountId,
           credential: credentialId,
           bodyText: text,
           replyToolNames: responseToolNameMaps.get(data),
@@ -2049,10 +2054,15 @@ export function createNativeAnthropicAdapter<Q, P>(
           if (
             !owned.has(data) ||
             authorized?.route !== 'oauth' ||
+            authorized.credentialId !== credentialId ||
             !authorized.accessToken ||
             authorized.gateway ||
-            !expectedAccountUuid ||
-            authorized.identity?.accountUuid !== expectedAccountUuid
+            !expectedAccountIdentity ||
+            !authorized.identity?.accountIdentity ||
+            !sameAccount(
+              expectedAccountIdentity,
+              authorized.identity.accountIdentity,
+            )
           )
             return false
           if (
@@ -2104,6 +2114,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 accessToken: authorized.accessToken,
                 credentialId: authorized.credentialId,
                 identity: authorized.identity,
+                assertedAccountIdentity: authorized.assertedAccountIdentity,
               },
             },
             responseMode,
@@ -2485,8 +2496,29 @@ export function createNativeAnthropicAdapter<Q, P>(
         if (
           authorized?.route !== 'oauth' ||
           !authorized.accessToken ||
-          authorized.credentialId !== extraSend.credentialId ||
-          authorized.identity?.accountUuid !== send.oauth?.identity?.accountUuid
+          authorized.credentialId !== extraSend.credentialId
+        )
+          return undefined
+        const previousAssertion = send?.oauth?.assertedAccountIdentity
+        const assertion = authorized.assertedAccountIdentity
+        if (
+          (previousAssertion !== undefined || assertion !== undefined) &&
+          (!previousAssertion ||
+            !assertion ||
+            !sameAccount(previousAssertion, assertion))
+        )
+          return undefined
+        const expected = send.oauth?.identity
+        const observed = authorized.identity
+        if (
+          expected?.accountIdentity && observed?.accountIdentity
+            ? !sameAccount(expected.accountIdentity, observed.accountIdentity)
+            : Boolean(
+                expected?.accountIdentity ||
+                  observed?.accountIdentity ||
+                  expected?.accountUuid ||
+                  observed?.accountUuid,
+              )
         )
           return undefined
         await source.admitRequest?.({
@@ -2675,7 +2707,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         (roundPlan?.kind === 'round' || roundPlan?.kind === 'routed'
           ? input.accountId
           : billing?.input.accountId) ??
-        send.oauth.identity?.accountUuid ??
+        send.oauth.identity?.accountIdentity ??
         input.accountId
       let candidate:
         | Extract<NativeAnthropicAuthorization<P>, { route: 'oauth' }>

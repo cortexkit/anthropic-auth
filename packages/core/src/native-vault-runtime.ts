@@ -18,6 +18,7 @@ import {
   SAFETY_POLL_MS,
 } from '@cortexkit/common-auth/claustrum'
 import { SubcClient } from '@cortexkit/subc-client'
+import { sameAccount } from './account-identity.ts'
 import {
   fetchOAuthQuotaSnapshot,
   type OAuthAccountProfile,
@@ -1438,7 +1439,19 @@ export function createNativeVaultRuntime(
         }
         if (next.credentialId !== served.credentialId)
           return [{ retry: false, reason: 'credential-changed' }, next]
-        if (next.assertedAccountIdentity !== served.assertedAccountIdentity)
+        // A bare assertion alone cannot distinguish two organizations, and
+        // neither can a bare roster row. Check both records of the account.
+        if (
+          !served.accountIdentity ||
+          !next.accountIdentity ||
+          !sameAccount(served.accountIdentity, next.accountIdentity) ||
+          !served.assertedAccountIdentity ||
+          !next.assertedAccountIdentity ||
+          !sameAccount(
+            served.assertedAccountIdentity,
+            next.assertedAccountIdentity,
+          )
+        )
           return [{ retry: false, reason: 'account-changed' }, next]
         if (
           next.fromKeptReceipt ||

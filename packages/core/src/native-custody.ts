@@ -6,6 +6,7 @@ import {
   classifyVaultFailure,
   connectVaultHost,
 } from '@cortexkit/common-auth/claustrum'
+import { sameAccount } from './account-identity.ts'
 import { getHostClaustrumEnrollmentPaths } from './claustrum-enrollment.ts'
 import {
   assertHostAuthorityStable,
@@ -640,6 +641,7 @@ export function createNativeCustody(
         apiKeys: false,
       },
       requireAssertion: true,
+      sameAccount,
       ...(hosted
         ? {}
         : options.readToken
@@ -851,7 +853,8 @@ export function createNativeCustody(
         current = await custody.authorize(
           {
             credentialId: served.credentialId,
-            accountIdentity: served.assertedAccountIdentity,
+            accountIdentity:
+              served.expectedAccountIdentity ?? served.assertedAccountIdentity,
           },
           signal,
         )
@@ -874,7 +877,13 @@ export function createNativeCustody(
       if (current.credentialId !== served.credentialId) {
         return { retry: false, reason: 'credential-changed' }
       }
-      if (current.assertedAccountIdentity !== served.assertedAccountIdentity) {
+      if (
+        current.assertedAccountIdentity === undefined ||
+        !sameAccount(
+          served.assertedAccountIdentity,
+          current.assertedAccountIdentity,
+        )
+      ) {
         return { retry: false, reason: 'account-changed' }
       }
       if (

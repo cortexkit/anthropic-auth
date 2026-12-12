@@ -36,6 +36,7 @@ export {
   setupEnrollment,
   setupUsage,
 } from '@cortexkit/common-auth/setup'
+export { personUuidOf, sameAccount } from './account-identity.ts'
 export * from './accounts.ts'
 export * from './api-key-request.ts'
 export { applyAnthropicApiBaseUrl } from './api-route-url.ts'

@@ -85,6 +85,7 @@ async function recoveryFixture(origin: Origin, isDumpEnabled = () => true) {
       credentialId: 'synthetic-credential-row',
       identity: {
         deviceId: 'd'.repeat(64),
+        accountIdentity: account,
         accountUuid: account as never,
         sessionId: account as never,
       },

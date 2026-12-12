@@ -4563,6 +4563,7 @@ async function local(
   owned = cleanups,
   waitForReset = false,
   userSettings?: Record<string, unknown>,
+  accountIdentity = identity,
 ) {
   const { paths, store, env, settingsService } = await storage(
     owned,
@@ -4571,7 +4572,7 @@ async function local(
   )
   await store.add({
     id: 'primary-row',
-    identity,
+    identity: accountIdentity,
     credential: {
       type: 'oauth',
       access: 'sk-ant-oat01-native-only',
@@ -4749,7 +4750,7 @@ async function vault(
   },
 ) {
   // A read callback can return a different account UUID than the vault roster.
-  const accountId =
+  let accountId =
     typeof accountIdentity === 'string' ? accountIdentity : identity
   const { paths, env, store: localStore } = await storage()
   await writeFile(
@@ -4774,7 +4775,7 @@ async function vault(
   const client: NativeCustodyClient = {
     async listScoped() {
       return {
-        view: 'oc2-native-view',
+        view: `oc2-native-view:${accountId}`,
         rows: [
           {
             id: credentialId,
@@ -4840,7 +4841,19 @@ async function vault(
     },
   }))
   cleanups.push(() => runtime.close())
-  return { runtime, paths, store, localStore, env, gets, reports, client }
+  return {
+    runtime,
+    paths,
+    store,
+    localStore,
+    env,
+    gets,
+    reports,
+    client,
+    setRosterIdentity: (value: string) => {
+      accountId = value
+    },
+  }
 }
 
 /**
@@ -5619,6 +5632,118 @@ async function retryHost(
     },
   }
 }
+
+test('OC2 serves, refreshes and resends a qualified local row with identical wire metadata', async () => {
+  const qualified = `${identity}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
+  const bare = await local()
+  const baseline = await retryHost(source(bare.runtime, bare.paths))
+  const bareScope = { ...scope, sessionID: 'ses_native_oc2_bare_person' }
+  const firstBare = await baseline.send(bareScope)
+  const userId = async (request: Request): Promise<string> =>
+    JSON.parse(await request.clone().text()).metadata.user_id
+  const bareUserId = await userId(firstBare)
+  expect(JSON.parse(bareUserId).account_uuid).toBe(identity)
+  await baseline.response(firstBare, 200, bareScope)
+  await baseline.installation.dispose()
+  const successor = 'sk-ant-oat01-qualified-oc2-successor'
+  const refreshToken = mock(async () => ({
+    access: successor,
+    refresh: 'qualified-oc2-refresh',
+    expires: Date.now() + 3600_000,
+    expiresIn: 3600,
+  }))
+  const resolveIdentity = mock(async () => ({
+    accountUuid: identity as ProviderAccountUuid,
+    deviceId: 'fixture',
+    sessionId: 'fixture',
+  }))
+  const fixture = await local(
+    { refreshToken, resolveIdentity },
+    cleanups,
+    false,
+    undefined,
+    qualified,
+  )
+  const native = source(fixture.runtime, fixture.paths)
+  const classify = spyOn(native, 'limitFromResponse')
+  const host = await retryHost(native)
+  const request = await host.send()
+  expect(request.headers.get('authorization')).toBe(
+    'Bearer sk-ant-oat01-native-only',
+  )
+  expect(await userId(request)).toBe(bareUserId)
+  await host.response(request, 401)
+  expect(refreshToken).toHaveBeenCalledTimes(1)
+  const classification = classify.mock.results.at(-1)
+  if (classification?.type !== 'return')
+    throw new Error('Missing 401 classification')
+  const limit = await classification.value
+  expect(limit?.status).toBe(401)
+  expect(limit?.reason).toMatch(/^local-newer:/)
+  expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
+  const resend = await host.send()
+  expect(resend.headers.get('authorization')).toBe(`Bearer ${successor}`)
+  expect(await userId(resend)).toBe(bareUserId)
+  expect(await host.response(resend, 200)).toHaveProperty('status', 200)
+  expect(resolveIdentity).toHaveBeenCalledWith(successor, undefined, undefined)
+  expect(
+    (await fixture.runtime.read()).accounts.find(({ id }) => id === 'main')
+      ?.accountIdentity,
+  ).toBe(qualified)
+})
+
+const organizationA = `${identity}:aaaaaaaa-2222-4333-8444-555555555555`
+const organizationB = `${identity}:bbbbbbbb-2222-4333-8444-555555555555`
+
+test.each([
+  [
+    'serves when roster and assertion become qualified on the same credential',
+    identity,
+    organizationA,
+    false,
+    true,
+  ],
+  [
+    'refuses when only the roster changes to another organization of the same credential',
+    organizationA,
+    organizationB,
+    true,
+    false,
+  ],
+] as const)(
+  'OC2 vault 401 %s',
+  async (_label, before, after, assertBare, retry) => {
+    const f = await vault([7, 8], assertBare ? () => identity : before)
+    if (assertBare) {
+      f.setRosterIdentity(before)
+      await f.runtime.vault.refresh(undefined, 'ready')
+    }
+    const host = await retryHost(source(f.runtime, f.paths))
+    const served = await host.send()
+    expect(served.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-vault-7',
+    )
+
+    f.setRosterIdentity(after)
+    await f.runtime.vault.refresh(undefined, 'ready')
+    await host.response(served, 401)
+    expect(f.gets.map(({ credentialId }) => credentialId)).toEqual([
+      'oauth:anthropic',
+      'oauth:anthropic',
+    ])
+    expect(await host.retry(false)).toEqual(
+      retry ? { retry: true, delay: 0 } : { retry: false },
+    )
+    if (retry) {
+      const next = await host.send()
+      expect(next.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-vault-8',
+      )
+      const body = JSON.parse(await next.text())
+      expect(JSON.parse(body.metadata.user_id).account_uuid).toBe(identity)
+    }
+  },
+)
 
 test('a successful direct vault send builds six full account views', async () => {
   const f = await vault([7])
@@ -10880,39 +11005,45 @@ describe('OC2 source over actual native services', () => {
     ).toBeUndefined()
     expect(fixture.reports.map((report) => report.recordVersion)).toEqual([7])
   })
-  test('relay-to-direct fallback obtains a fresh receipt and does not report the relay-local 401', async () => {
-    const fixture = await vault([7, 8])
-    await fixture.runtime.updateRelay({
-      enabled: true,
-      transport: 'http',
-      url: 'https://relay.invalid',
-      fallbackToDirect: true,
-      token: 'synthetic-relay-token',
-    })
-    const native = source(fixture.runtime, fixture.paths)
-    await native.chooseAccount(scope)
-    const first = await native.authorizeAccount(scope, 'main')
-    if (!first) throw new Error('Vault authorization refused')
-    expect(first.dispatch?.kind).toBe('http-relay')
-    const limit = await native.limitFromRelayFailure?.({
-      ...context(first.provenance),
-      dispatch: 'http-relay',
-      status: 401,
-    })
-    if (!limit) throw new Error('Direct fallback was not offered')
-    await native.onAttemptEnd?.(
-      { ...context(first.provenance), dispatch: 'http-relay' },
-      { outputStarted: false },
-    )
-    await native.retrySameAccount?.(sameAccountInput(limit))
-    const direct = await native.authorizeAccount(scope, 'main')
-    expect(direct?.dispatch?.kind).toBe('direct')
-    if (direct?.route !== 'oauth')
-      throw new Error('Direct authorization refused')
-    expect(direct.accessToken).toBe('sk-ant-oat01-vault-8')
-    expect(fixture.gets).toHaveLength(2)
-    expect(fixture.reports).toHaveLength(0)
-  })
+  test.each([identity, organizationA])(
+    'relay-to-direct fallback keeps the roster identity with assertion %s and does not report the relay-local 401',
+    async (assertion) => {
+      const fixture = await vault([7, 8], (get) =>
+        get === 1 ? identity : assertion,
+      )
+      await fixture.runtime.updateRelay({
+        enabled: true,
+        transport: 'http',
+        url: 'https://relay.invalid',
+        fallbackToDirect: true,
+        token: 'synthetic-relay-token',
+      })
+      const native = source(fixture.runtime, fixture.paths)
+      await native.chooseAccount(scope)
+      const first = await native.authorizeAccount(scope, 'main')
+      if (!first) throw new Error('Vault authorization refused')
+      expect(first.dispatch?.kind).toBe('http-relay')
+      const limit = await native.limitFromRelayFailure?.({
+        ...context(first.provenance),
+        dispatch: 'http-relay',
+        status: 401,
+      })
+      if (!limit) throw new Error('Direct fallback was not offered')
+      await native.onAttemptEnd?.(
+        { ...context(first.provenance), dispatch: 'http-relay' },
+        { outputStarted: false },
+      )
+      await native.retrySameAccount?.(sameAccountInput(limit))
+      const direct = await native.authorizeAccount(scope, 'main')
+      expect(direct?.dispatch?.kind).toBe('direct')
+      if (direct?.route !== 'oauth')
+        throw new Error('Direct authorization refused')
+      expect(direct.accessToken).toBe('sk-ant-oat01-vault-8')
+      expect(direct.identity?.accountIdentity).toBe(identity)
+      expect(fixture.gets).toHaveLength(2)
+      expect(fixture.reports).toHaveLength(0)
+    },
+  )
   test('same-account recovery rejects a different scope or a replaced account', async () => {
     const fixture = await vault([7, 8])
     const native = source(fixture.runtime, fixture.paths)
