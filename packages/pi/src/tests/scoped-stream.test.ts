@@ -63,6 +63,7 @@ import {
 import { PiCacheKeep } from '../cachekeep.ts'
 import { piForkEffortSnapshots } from '../forks.ts'
 import cortexKitPiAnthropicAuth from '../index.ts'
+import { forgetPiLaneStarts, queuePiLaneStart } from '../lane-start.ts'
 import * as piNative from '../native.ts'
 import {
   closePiNativeRuntime,
@@ -213,9 +214,11 @@ function forkRouting(
     payload: Record<string, unknown>
   }> = []
   const asks: string[] = []
+  const requests: Record<string, unknown>[] = []
   const accessor = (sessionId: string) => ({
-    accountFor: async () => {
+    accountFor: async (request: Record<string, unknown>) => {
       asks.push(sessionId)
+      requests.push(request)
       return (
         accountFor?.() ?? {
           account_id: fixtureAccountIdentity('main'),
@@ -233,7 +236,7 @@ function forkRouting(
     if (original === undefined) delete globals[key]
     else globals[key] = original
   })
-  return { reports, asks }
+  return { reports, asks, requests }
 }
 
 function forkOptions(
@@ -502,6 +505,8 @@ for (const mode of [
       mode === 'plain'
         ? history
         : [...history, { afterAssistantMessages: 1, effort: 'high' }],
+      undefined,
+      'agent-loop',
     ).result()
     expect(result.stopReason).toBe('stop')
     const headBody = normalizedForkBody(bodies[0]!)
@@ -570,6 +575,7 @@ for (const mode of [
       mode === 'head TTL' ? 3_600_000 : 300_000,
     )
     expect(routing.asks.at(-1)).toBe(fork)
+    expect(routing.requests.at(-1)).not.toHaveProperty('step')
     await flushForkReports()
     expect(
       routing.reports.some(
@@ -2187,6 +2193,7 @@ const reboundMainRefusal = 'Fixture rebound main login refused'
 
 type PiWireAsk = {
   mode?: 'continue'
+  step?: 'main'
   request_id?: string
   warm_credential?: string
   candidates?: { accounts: RoutingChoice[] }
@@ -2204,7 +2211,9 @@ function installRunRouting(advance: (ms: number) => void) {
     | RoutingChoice
     | (() => Promise<RoutingChoice>)
     | 'no-answer'
-    | { refused: { code: string; resets_at_ms: number } }
+    | {
+        refused: { code: string; resets_at_ms?: number; routing_code?: string }
+      }
   > = []
   const same = (left: RoutingChoice, right: RoutingChoice) =>
     left.account_id === right.account_id &&
@@ -2794,7 +2803,11 @@ test('Pi local sticky placement excludes a route with only an exhausted window f
 })
 
 test('Pi sticky-balanced routing Row A continues before a fitting hold and sends the replacement choice', async () => {
-  const f = await stickyContinueFixture({ scoped: true, quotaFloor: true })
+  const f = await stickyContinueFixture({
+    scoped: true,
+    quotaFloor: true,
+    requestOrigin: 'agent-loop',
+  })
   if (!f.routing) throw new Error('Missing fixture routing')
   expect((await f.run()).stopReason).toBe('stop')
   expect(f.sends).toEqual([
@@ -2810,8 +2823,10 @@ test('Pi sticky-balanced routing Row A continues before a fitting hold and sends
   expect(f.routing.asks()).toHaveLength(2)
   if (!initial || !continued) throw new Error('Missing fixture asks')
   expect(initial.mode).toBeUndefined()
+  expect(initial.step).toBe('main')
   expect(continued).toMatchObject({
     mode: 'continue',
+    step: 'main',
     warm_credential: routingMain.credential_id,
     candidates: { accounts: [routingMain, routingWork] },
     exhausted: {
@@ -2847,6 +2862,53 @@ test('Pi sticky-balanced routing Row A continues before a fitting hold and sends
       }),
     },
   ])
+})
+
+for (const kind of ['direct', 'summary', 'SDK warm', 'lane start'] as const) {
+  test(`Pi leaves ${kind} asks unmarked`, async () => {
+    const f = await stickyContinueFixture({ replies: [] })
+    const lane =
+      kind === 'lane start' ? queuePiLaneStart(f.sessionId) : undefined
+    if (lane) deferCleanup(() => forgetPiLaneStarts(f.sessionId))
+    const result = await streamCortexKitAnthropic(
+      model,
+      lane
+        ? {
+            ...context,
+            messages: [{ role: 'user', content: lane, timestamp: 0 }],
+          }
+        : context,
+      {
+        sessionId: f.sessionId,
+        ...(kind === 'summary' && { cacheRetention: 'none' }),
+        ...(kind === 'SDK warm' && { maxTokens: 1 }),
+      },
+      undefined,
+      undefined,
+      kind === 'direct' ? 'direct' : 'agent-loop',
+    ).result()
+    expect(result.stopReason).toBe('stop')
+    const asks = f.routing?.asks()
+    expect(asks).toHaveLength(1)
+    expect(asks?.[0]).not.toHaveProperty('step')
+  })
+}
+
+test('Pi spend_limit stops a main step without waiting, sending or billing', async () => {
+  const f = await stickyContinueFixture({ requestOrigin: 'agent-loop' })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push({
+    refused: { code: 'account_selection_final', routing_code: 'spend_limit' },
+  })
+  expect(await f.run()).toMatchObject({
+    stopReason: 'error',
+    errorMessage: expect.stringContaining('Shared routing refused an account'),
+  })
+  expect(f.routing.log).toEqual([
+    { ask: expect.objectContaining({ step: 'main' }) },
+  ])
+  expect(f.sends).toEqual([])
+  expect(f.waits).toEqual([])
 })
 
 test('Pi reports an unnamed Fable weekly limit before exactly one Fable continue', async () => {
@@ -3271,7 +3333,11 @@ for (const { row, replies, fallbackOn } of [
   { row: 'E listed 529', replies: [529], fallbackOn: [529] },
 ]) {
   test(`Pi sticky-balanced routing removal Row ${row} sends the replacement choice`, async () => {
-    const f = await stickyContinueFixture({ replies, fallbackOn })
+    const f = await stickyContinueFixture({
+      replies,
+      fallbackOn,
+      requestOrigin: 'agent-loop',
+    })
     if (!f.routing) throw new Error('Missing fixture routing')
     if (row === 'B #3') {
       for (let attempt = 1; attempt <= 2; attempt++) {
@@ -3286,6 +3352,7 @@ for (const { row, replies, fallbackOn } of [
     expect((await f.run()).stopReason).toBe('stop')
     const asks = f.routing.asks()
     expect(asks).toHaveLength(row === 'B #3' ? 4 : 2)
+    expect(asks.map((ask) => ask.step)).toEqual(Array(asks.length).fill('main'))
     expect(asks[0]?.warm_credential).toBe(routingMain.credential_id)
     expect(asks.at(-1)).toMatchObject({
       candidates: { accounts: [routingWork] },

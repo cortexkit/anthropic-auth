@@ -387,18 +387,24 @@ function isPiSdkWarm(options: SimpleStreamOptions | undefined) {
   return options?.maxTokens === 1
 }
 
+function isPiPrimaryRequest(
+  options: SimpleStreamOptions | undefined,
+  origin: 'agent-loop' | 'direct' | undefined,
+) {
+  // SDK summaries disable caching; SDK cache warms request exactly one token.
+  return (
+    origin === 'agent-loop' &&
+    options?.cacheRetention !== 'none' &&
+    !isPiSdkWarm(options)
+  )
+}
+
 function piPrimarySession(
   storagePath: string,
   options: SimpleStreamOptions | undefined,
   origin: 'agent-loop' | 'direct' | undefined,
 ) {
-  // SDK summaries disable caching; SDK cache warms request exactly one token.
-  if (
-    origin !== 'agent-loop' ||
-    !options?.sessionId ||
-    options.cacheRetention === 'none' ||
-    isPiSdkWarm(options)
-  )
+  if (!options?.sessionId || !isPiPrimaryRequest(options, origin))
     return undefined
   const session = primarySessions.get(options.sessionId)
   return session?.storagePath === storagePath &&
@@ -3580,6 +3586,13 @@ async function executeWithFallback(
   const sdkWarm = isPiSdkWarm(options.streamOptions)
   const routingRelay = routingState.relay
   const routingSessionId = options.streamOptions?.sessionId
+  const forkHead = piForkHeadSession(options.streamOptions)
+  const step =
+    !options.laneStart &&
+    !forkHead &&
+    isPiPrimaryRequest(options.streamOptions, options.requestOrigin)
+      ? 'main'
+      : undefined
   const retryKey = routingSessionId
     ? piQuotaRetryKey(options.storagePath, routingSessionId)
     : ''
@@ -4163,7 +4176,7 @@ async function executeWithFallback(
     return { opened }
   }
 
-  if (piForkHeadSession(options.streamOptions) && routingSessionId) {
+  if (forkHead && routingSessionId) {
     const signal = options.streamOptions?.signal
     // The account comes only from the shared routing answer for the fork's
     // session, which names the head's account (whose cache the fork reads).
@@ -4301,6 +4314,7 @@ async function executeWithFallback(
         candidates,
         {
           requestId: hostRequestId,
+          step,
           capacityWait: 'wait',
           maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
           waitsForSelection: !routingHasHeldAccount(
@@ -4787,6 +4801,7 @@ async function executeWithFallback(
               },
               {
                 capacityWait: { maxInRequestMs: 0 },
+                step,
                 signal,
                 warmCredentialId: routingWarmCredential(
                   candidates,
@@ -4886,6 +4901,7 @@ async function executeWithFallback(
                   candidates,
                   {
                     requestId: randomUUID(),
+                    step,
                     capacityWait: { maxInRequestMs: 0 },
                     signal,
                     warmCredentialId: routingWarmCredential(

@@ -10382,6 +10382,9 @@ const anthropicAuthPlugin = async (
               const laneStartRequest =
                 incomingHeaders.get(LANE_START_REQUEST_HEADER) === '1'
               incomingHeaders.delete(LANE_START_REQUEST_HEADER)
+              const requestMetadata = new Headers(incomingHeaders)
+              const requestClass = takeRequestClassHeader(requestMetadata)
+              const billingRequestKind = takeBillingRequestKind(requestMetadata)
               init = { ...init, headers: incomingHeaders }
               const sessionId =
                 incomingHeaders.get('x-session-affinity') ||
@@ -10413,10 +10416,7 @@ const anthropicAuthPlugin = async (
                 // chosen later, per send, and checks its own quota there.
                 modelId: requestModel ?? undefined,
               }
-              if (
-                sessionId &&
-                takeRequestClassHeader(new Headers(incomingHeaders)) === 'main'
-              ) {
+              if (sessionId && requestClass === 'main') {
                 cacheRequestByTrace.set(trace, {
                   sessionId,
                   sequence: requestSequence,
@@ -10718,6 +10718,12 @@ const anthropicAuthPlugin = async (
                   candidates,
                   {
                     requestId: hostRequestId,
+                    step:
+                      !laneStartRequest &&
+                      requestClass === 'main' &&
+                      billingRequestKind === 'primary'
+                        ? 'main'
+                        : undefined,
                     capacityWait: { maxInRequestMs },
                     waitsForSelection:
                       maxInRequestMs > 0 &&

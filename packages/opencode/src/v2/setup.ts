@@ -503,6 +503,7 @@ export async function setupAnthropicAuth(
     runtime,
     paths,
     fetch: options.fetch,
+    isLaneStart: wire.isLaneStart,
     requestOptions: (input, snapshot) => {
       if (input.agent !== 'cachekeep' && input.agent !== 'prime')
         subagent(input.sessionID)

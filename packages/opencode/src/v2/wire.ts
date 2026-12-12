@@ -54,6 +54,7 @@ export function createNativeWirePolicy(
   }
 
   return {
+    isLaneStart: (sessionID: string) => laneStarts.has(sessionID),
     async install(ctx: {
       session: Pick<Plugin.Context['session'], 'hook'>
     }): Promise<Registration> {
