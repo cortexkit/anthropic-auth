@@ -728,12 +728,14 @@ describe('OC2 shared routing relay', () => {
   ) {
     expect(f.asks).toHaveLength(2)
     expect(f.asks[0]?.mode).not.toBe('continue')
+    expect(f.asks[0]?.step).toBe('main')
     const offered = offeredAccounts(f.asks[1])
     expect(offered).toHaveLength(candidates.length)
     expect(offered).toEqual(expect.arrayContaining(candidates))
     expect(f.asks[1]?.request_id).not.toBe(f.asks[0]?.request_id)
     expect(f.asks[1]).toMatchObject({
       mode: 'continue',
+      step: 'main',
       request_id: expect.any(String),
       warm_credential: defaultLogin.credential_id,
       exhausted: {
@@ -752,6 +754,7 @@ describe('OC2 shared routing relay', () => {
     expect(offered).toHaveLength(2)
     expect(offered).toEqual(expect.arrayContaining([defaultLogin, workLogin]))
     expect(request?.mode).not.toBe('continue')
+    expect(request?.step).toBe('main')
     expect(request?.warm_credential).toBe(defaultLogin.credential_id)
     expect(request?.exhausted).toBeUndefined()
   }
@@ -2503,6 +2506,7 @@ describe('OC2 shared routing relay', () => {
 
     const sent = await host.send()
     expect(requests).toHaveLength(2)
+    expect(requests.map((request) => request.step)).toEqual(['main', 'main'])
     expectOffers(requests[0], [defaultLogin])
     expectOffers(requests[1], [defaultLogin, workLogin])
     expect(requests[1]?.request_id).not.toBe(requests[0]?.request_id)
@@ -3077,11 +3081,20 @@ describe('OC2 shared routing relay', () => {
       const native = source(f.runtime, f.paths)
       const authorize = spyOn(native, 'authorizeAccount')
       const host = await retryHost(native)
-      let asks = 0
-      bridge(() => {
-        asks++
-        return { refused: { code, retry_after_secs: 17 } }
-      })
+      const requests: Record<string, unknown>[] = []
+      const report = mock(() => {})
+      bridge((request) => {
+        requests.push(request)
+        return {
+          refused: {
+            code,
+            retry_after_secs: 17,
+            ...(code === 'account_selection_final' && {
+              routing_code: 'spend_limit',
+            }),
+          },
+        }
+      }, report)
       const message =
         code === 'account_selection_final'
           ? 'Shared routing refused an account for this request.'
@@ -3094,10 +3107,61 @@ describe('OC2 shared routing relay', () => {
       expect(
         await host.retry(false, scope, { type: 'unknown', message }),
       ).toEqual({ retry: false })
-      expect(asks).toBe(1)
+      expect(requests).toEqual([expect.objectContaining({ step: 'main' })])
       expect(authorize).not.toHaveBeenCalled()
+      expect(report).not.toHaveBeenCalled()
     },
   )
+
+  test.each(['title', 'compaction', 'generate'] as const)(
+    'OC2 leaves %s asks unmarked',
+    async (kind) => {
+      const f = await vaultWithFallback()
+      const host = await retryHost(source(f.runtime, f.paths))
+      const requests: Record<string, unknown>[] = []
+      bridge((request) => {
+        requests.push(request)
+        return defaultLogin
+      })
+      const input = { ...scope, kind } as unknown as typeof scope
+      const sent = await host.send(input)
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).not.toHaveProperty('step')
+      await host.response(sent, 200, input)
+    },
+  )
+
+  test('OC2 leaves /claude lane starts unmarked and marks the next primary ask', async () => {
+    const f = await vaultWithFallback()
+    const wire = createNativeWirePolicy()
+    const native = createNativeAnthropicSource({
+      runtime: f.runtime,
+      paths: f.paths,
+      isLaneStart: wire.isLaneStart,
+      requestOptions: wire.requestOptions,
+    })
+    cleanups.push(() => native.close())
+    const host = await retryHost(native, { wire })
+    const requests: Record<string, unknown>[] = []
+    bridge((request) => {
+      requests.push(request)
+      return defaultLogin
+    })
+    await host.observe([contextText('user', LANE_START_TEXT, 'msg_lane')])
+    const lane = await host.send(scope, placeholderSecret('anthropic'), {
+      messages: [{ role: 'user', content: LANE_START_TEXT }],
+      max_tokens: 1,
+    })
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).not.toHaveProperty('step')
+    await host.response(lane, 200)
+    await host.observe([contextText('user', 'real prompt', 'msg_real')])
+    const primary = await host.send()
+    expect(requests).toHaveLength(2)
+    expect(requests[1]).toMatchObject({ step: 'main' })
+    await host.response(primary, 200)
+  })
+
   function bridge(
     accountFor: (
       request: Record<string, unknown>,
@@ -3133,6 +3197,7 @@ describe('OC2 shared routing relay', () => {
       provider: 'anthropic',
       modelId: scope.modelID,
       request_id: expect.any(String),
+      step: 'main',
       refusals: true,
       waits_for_capacity: true,
       candidates: {
@@ -10533,6 +10598,25 @@ describe('OC2 source over actual native services', () => {
     const auth = await afterRestart.authorizeAccount(paidScope, 'main')
     if (auth?.route !== 'oauth')
       throw new Error('Native OAuth was not admitted')
+    const routingKey = Symbol.for('cortexkit.routing')
+    const globals = globalThis as Record<symbol, unknown>
+    const previous = globals[routingKey]
+    const ask = mock(async (_request: Record<string, unknown>) => null)
+    const readAssignment = core.StickySessionRouter.prototype.readAssignment
+    const assignment = spyOn(
+      core.StickySessionRouter.prototype,
+      'readAssignment',
+    ).mockImplementation(async function (this: core.StickySessionRouter, id) {
+      const current = await readAssignment.call(this, id)
+      // Routing can become available after the stop-text probe decided to ask.
+      globals[routingKey] = () => ({ accountFor: ask })
+      return current
+    })
+    cleanups.push(() => {
+      assignment.mockRestore()
+      if (previous === undefined) delete globals[routingKey]
+      else globals[routingKey] = previous
+    })
     const before = polls()
     // Work's 429 asks for the stop text. The paid route's poll shows main has
     // half of its window left, so the retry chooser would pick main; the
@@ -10546,6 +10630,8 @@ describe('OC2 source over actual native services', () => {
       }),
     ).toBeUndefined()
     expect(polls() - before).toBe(1)
+    expect(ask).toHaveBeenCalledTimes(1)
+    expect(ask.mock.calls[0]?.[0]).not.toHaveProperty('step')
   })
 
   test('OpenCode 2 stop text keeps a terminal hold when a different quota floor still blocks main after disproof', async () => {

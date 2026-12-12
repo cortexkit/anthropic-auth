@@ -74,6 +74,7 @@ function routingOffer({ candidates, warmCredentialId }: RoutingOffer) {
 
 type RoutingAskOptions = {
   requestId?: string
+  step?: 'main'
   capacityWait: 'wait' | { maxInRequestMs: number; stopWithinBudget?: true }
   maxNoAnswerWaitMs?: number
   signal?: AbortSignal
@@ -375,6 +376,7 @@ export function createRoutingRelay(
     candidates: readonly RoutingSubject[],
     {
       capacityWait,
+      step,
       maxNoAnswerWaitMs,
       signal,
       warmCredentialId,
@@ -468,6 +470,7 @@ export function createRoutingRelay(
       modelId,
       deadlineMs: ROUTING_ASK_DEADLINE_MS,
       refusals: true,
+      ...(step !== undefined && { step }),
       ...routingOffer({ candidates, warmCredentialId }),
     }
     let input: AskRoutingInput<RoutingCandidate, boolean> =

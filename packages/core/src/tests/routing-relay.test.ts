@@ -411,7 +411,7 @@ test('a selection refresh must leave enough time for a new ask', async () => {
   expect(result).toMatchObject({ reason: 'selection_wait_ended', status: 403 })
 })
 
-test('a selection re-ask rotates the request id when only the warm hint changes', async () => {
+test('a main step keeps its marker when a selection re-ask changes the warm hint', async () => {
   const requests: Record<string, unknown>[] = []
   const { clock } = fakeClock()
   globals[key] = () => ({
@@ -425,6 +425,7 @@ test('a selection re-ask rotates the request id when only the warm hint changes'
   const candidates = [capacityAccount]
   const options = {
     capacityWait: 'wait',
+    step: 'main',
     waitsForSelection: true,
     requestId: 'original-ask',
     refreshSelectionOffer: async () => ({
@@ -440,10 +441,14 @@ test('a selection re-ask rotates the request id when only the warm hint changes'
       options,
     ),
   ).resolves.toEqual(capacitySelection)
-  expect(requests[0]?.request_id).toBe('original-ask')
+  expect(requests[0]).toMatchObject({
+    request_id: 'original-ask',
+    step: 'main',
+  })
   expect(requests[0]).not.toHaveProperty('warm_credential')
   expect(requests[1]).toMatchObject({
     request_id: expect.any(String),
+    step: 'main',
     warm_credential: capacityAccount.credentialId,
   })
   expect(requests[1]?.request_id).not.toBe('original-ask')
@@ -681,6 +686,7 @@ test('capacity wait re-asks the same question and takes the selection without a 
   expect(
     await relay.accountFor('session', 'model', [capacityAccount], {
       capacityWait: 'wait',
+      requestId: 'side-request',
       warmCredentialId: 'credential',
       onCapacityWait: () => {
         notices.push('started')
@@ -689,13 +695,21 @@ test('capacity wait re-asks the same question and takes the selection without a 
     }),
   ).toEqual(capacitySelection)
   expect(requests).toHaveLength(2)
-  expect(requests[0]).toMatchObject({
-    request_id: expect.any(String),
-    waits_for_capacity: true,
-    refusals: true,
-    warm_credential: 'credential',
-    candidates: { accounts: [capacitySelection] },
-  })
+  expect(JSON.stringify(requests[0])).toBe(
+    JSON.stringify({
+      provider: 'anthropic',
+      modelId: 'model',
+      request_id: 'side-request',
+      refusals: true,
+      waits_for_capacity: true,
+      warm_credential: 'credential',
+      candidates: {
+        view_digest:
+          'c7eaf74ae1601bfb35b7b99d470a66b6f28037161cf31d53da2cab10aabeb9aa',
+        accounts: [{ account_id: 'account', credential_id: 'credential' }],
+      },
+    }),
+  )
   expect(requests[1]).toEqual(requests[0])
   expect(relay.admitted('session', capacityAccount)).toBe(true)
   expect(notices).toEqual(['started', 'ended'])
@@ -1046,6 +1060,7 @@ test('host retry cap bounds routing refusals and hosted holds to fifteen minutes
 type WireLogin = { account_id: string; credential_id: string }
 type WireAsk = {
   mode?: 'continue'
+  step?: 'main'
   request_id?: string
   warm_credential?: string
   candidates?: { accounts: WireLogin[] }
@@ -1069,6 +1084,7 @@ function installFakeRouting(clock?: { advance: (ms: number) => void }) {
     | {
         ask: {
           mode: 'continue' | 'ordinary'
+          step?: 'main'
           requestId?: string
           candidates: WireLogin[]
           warmCredentialId?: string
@@ -1090,6 +1106,7 @@ function installFakeRouting(clock?: { advance: (ms: number) => void }) {
       log.push({
         ask: {
           mode: request.mode ?? 'ordinary',
+          ...(request.step !== undefined && { step: request.step }),
           requestId: request.request_id,
           candidates,
           warmCredentialId: request.warm_credential,
@@ -1196,7 +1213,7 @@ test('continue after a limit offers the failed login and names its exhausted win
       'claude-fable-5',
       candidates,
       sevenDayExhausted,
-      options,
+      { ...options, step: 'main' },
     ),
   ).toEqual(otherWire)
   await relay.continueAfterLimit(
@@ -1210,6 +1227,7 @@ test('continue after a limit offers the failed login and names its exhausted win
   expect(asks).toEqual([
     {
       mode: 'continue',
+      step: 'main',
       requestId: expect.stringMatching(UUID),
       candidates: [failedWire, otherWire],
       warmCredentialId: 'other-cred',

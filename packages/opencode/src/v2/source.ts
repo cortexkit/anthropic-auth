@@ -454,6 +454,7 @@ export type NativeCacheRequestPrepared = Parameters<
 export interface NativeSourceOptions {
   readonly runtime: NativeAccountRuntime
   readonly paths: NativePoolPaths
+  readonly isLaneStart?: (sessionID: string) => boolean
   readonly requestOptions: (
     scope: NativeAnthropicRequestContext<NativeSourceProvenance>,
     snapshot: NativeAccountSnapshot,
@@ -2185,6 +2186,10 @@ export function createNativeAnthropicSource(
       // routing reservation.
       const input: ChooseAccountInput & RequestChain =
         hostRequestId === undefined ? choice : { ...choice, hostRequestId }
+      const step =
+        input.kind === 'primary' && !options.isLaneStart?.(input.sessionID)
+          ? ('main' as const)
+          : undefined
       // Credential maintenance and quota readings may occur without selecting
       // an account. Returning undefined must not consume a pending retry,
       // queue an account choice, or create, move or delete a session pin.
@@ -2362,6 +2367,7 @@ export function createNativeAnthropicSource(
       const candidates = offeredAccounts(snapshot)
       let answeredOffer = candidates
       const askOptions = {
+        step,
         // OpenCode times this middleware without aborting it and offers no
         // pre-send retry. Waiting longer leaves the routing wait running
         // after the host returns a generic header timeout.

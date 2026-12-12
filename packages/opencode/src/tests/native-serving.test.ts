@@ -2436,6 +2436,8 @@ function expectedVaultRoutingAsk(includePrimary: boolean) {
     provider: 'anthropic',
     modelId: 'claude-sonnet-4-6',
     request_id: expect.any(String),
+    // An ordinary session step is the agent's own model step.
+    step: 'main',
     refusals: true,
     waits_for_capacity: true,
     candidates: {

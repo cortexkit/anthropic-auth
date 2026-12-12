@@ -2,6 +2,10 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- Uses common-auth 0.68.0. Under Third-Party Harnesses (Thalamus), spending limits now apply to each of an agent's own model steps, not to background requests such as generating a title.
+
 ## 2.20.0
 
 - OpenCode 2 and Pi under Thalamus: a new keep-warm mode, `tool_waits`, keeps a run's prompt cache warm only while it waits on a tool call, and stops once the run has ended.

@@ -7,6 +7,11 @@ import {
   sessionCacheActivity,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
+import { LANE_START_REQUEST_HEADER } from '../lane-start'
+import {
+  BILLING_REQUEST_KIND_HEADER,
+  REQUEST_CLASS_REQUEST_HEADER,
+} from '../request-class'
 import { ROUTING_HOLD_LIMIT_MS } from '../routing-relay'
 import {
   refusalThinkingReply,
@@ -441,13 +446,14 @@ describe('OC1 shared routing relay', () => {
     let requests = 0
     const send = async (
       payload?: Record<string, unknown> | ReadableStream<Uint8Array>,
+      headers?: Record<string, string>,
     ): Promise<Response> => {
       const request = ++requests
       trace.mark(`request ${request} start`)
       try {
         return await loader.fetch(MESSAGES_URL, {
           method: 'POST',
-          headers: { 'x-session-affinity': sessionId },
+          headers: { 'x-session-affinity': sessionId, ...headers },
           body:
             payload instanceof ReadableStream
               ? payload
@@ -526,7 +532,7 @@ describe('OC1 shared routing relay', () => {
     }
   })
 
-  test('OC1 keeps a usable sticky pin in local custody', async () => {
+  test('OC1 marks both initial and held-account asks for a main step', async () => {
     const f = await fixture()
     const asks: Record<string, unknown>[] = []
     setRouting(() => ({
@@ -539,10 +545,37 @@ describe('OC1 shared routing relay', () => {
     expect(await (await f.send()).text()).toBe('ok')
     expect(await (await f.send()).text()).toBe('ok')
     expect(asks).toHaveLength(2)
-    expect(asks[0]).toMatchObject({ waits_for_selection: true })
+    expect(asks[0]).toMatchObject({ waits_for_selection: true, step: 'main' })
+    expect(asks[1]).toMatchObject({ step: 'main' })
     expect(asks[1]).not.toHaveProperty('waits_for_selection')
     expect(f.sends).toEqual([mainBearer, mainBearer])
   })
+
+  test.each(['auxiliary', 'title', 'compaction', 'lane start'])(
+    'OC1 leaves %s asks unmarked',
+    async (kind) => {
+      const f = await fixture()
+      const asks: Record<string, unknown>[] = []
+      setRouting(() => ({
+        accountFor: async (request: Record<string, unknown>) => {
+          asks.push(request)
+          return {
+            account_id: syntheticMainAccountUuid,
+            credential_id: 'local',
+          }
+        },
+      }))
+      const headers: Record<string, string> =
+        kind === 'auxiliary'
+          ? { [REQUEST_CLASS_REQUEST_HEADER]: 'auxiliary' }
+          : kind === 'lane start'
+            ? { [LANE_START_REQUEST_HEADER]: '1' }
+            : { [BILLING_REQUEST_KIND_HEADER]: kind }
+      expect(await (await f.send(undefined, headers)).text()).toBe('ok')
+      expect(asks).toHaveLength(1)
+      expect(asks[0]).not.toHaveProperty('step')
+    },
+  )
 
   for (const mode of ['main-first', 'fallback-first'] as const) {
     test.each(['poll', 'rounded headers', 'past reset', 'stale poll'] as const)(
@@ -2080,18 +2113,23 @@ describe('OC1 shared routing relay', () => {
     'account_selection_final',
   ])('routing refusal %s stops OC1 before any Anthropic send', async (code) => {
     const f = await fixture()
-    let asks = 0
+    const asks: Record<string, unknown>[] = []
+    const report = mock(() => {})
     setRouting(() => ({
-      accountFor: async () => {
-        asks++
+      accountFor: async (request: Record<string, unknown>) => {
+        asks.push(request)
         return {
           refused: {
             code,
             retry_after_secs: 17,
-            routing_code: 'private-router-text',
+            routing_code:
+              code === 'account_selection_final'
+                ? 'spend_limit'
+                : 'private-router-text',
           },
         }
       },
+      report,
     }))
     const response = await f.send()
     expect(response.status).toBe(code === 'account_selection_final' ? 403 : 429)
@@ -2112,8 +2150,9 @@ describe('OC1 shared routing relay', () => {
             : 'Shared routing has no account for this request right now.',
       },
     })
-    expect(asks).toBe(1)
+    expect(asks).toEqual([expect.objectContaining({ step: 'main' })])
     expect(f.sends).toEqual([])
+    expect(report).not.toHaveBeenCalled()
   })
 
   test('long capacity waits return a retryable 429 and use a fresh id on host retry', async () => {
