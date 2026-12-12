@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto'
-
 import {
   acquireRefreshFileLock,
   LockContentionError,
@@ -15,6 +14,7 @@ import {
   type RefreshOutcome,
   type StoredCredential,
 } from '@cortexkit/common-auth/store'
+import { sameAccount } from './account-identity.ts'
 
 import {
   ClaudeOAuthRefreshError,
@@ -1000,7 +1000,10 @@ export function createNativeRefreshCoordinator(
                 reconciliationFailed,
               }
             }
-            if (validatedIdentity !== binding.identity) {
+            if (
+              !validatedIdentity ||
+              !sameAccount(binding.identity, validatedIdentity)
+            ) {
               await reconcile({
                 ...observation(),
                 status: 'refused',
@@ -1016,7 +1019,7 @@ export function createNativeRefreshCoordinator(
             await reconcile({
               ...observation(),
               status: 'validation-observed',
-              identity: binding.identity,
+              identity: validatedIdentity,
               context,
             })
           } else return admission

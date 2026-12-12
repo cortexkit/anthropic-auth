@@ -2229,6 +2229,7 @@ export class CacheKeepManager {
     bodyText: string
     oauthAccountId?: string
     oauthAccountIdentity?: string
+    hostMetadata?: Readonly<Record<string, unknown>>
     accountStoragePath?: string
     isSubagent?: boolean
   }): Promise<CacheKeepPrewarmResult> {
@@ -2257,6 +2258,7 @@ export class CacheKeepManager {
       dayKey: '',
       oauthAccountId: input.oauthAccountId,
       oauthAccountIdentity: input.oauthAccountIdentity,
+      hostMetadata: input.hostMetadata,
       accountStoragePath: input.accountStoragePath,
       isSubagent: input.isSubagent ?? false,
       // Share the tracked request's warm count, admitted cost and state object.

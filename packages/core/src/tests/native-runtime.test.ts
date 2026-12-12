@@ -780,6 +780,37 @@ function state(): NativeRuntimeState {
   return decodeNativeRuntime(structuredClone(full), storageId)
 }
 
+test('a qualified vault quota token must exactly match the recorded account', () => {
+  const record = structuredClone(full)
+  const vault = record.accounts['vault-route']
+  const qualified = `${vaultAccountIdentity}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
+  const otherOrg = `${vaultAccountIdentity}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`
+  vault.binding.accountIdentity = qualified
+  vault.quota = toNativeQuotaMap({ accountIdentity: qualified, checkedAt: 999 })
+  vault.profile.accountIdentity = qualified
+  vault.quotaToken = qualified
+  expect(
+    decodeNativeRuntime(record, storageId).accounts['vault-route'],
+  ).toMatchObject({
+    binding: { accountIdentity: qualified },
+    quotaToken: qualified,
+  })
+  for (const token of [vaultAccountIdentity, otherOrg, `${qualified}:extra`]) {
+    expect(() =>
+      decodeNativeRuntime(
+        {
+          ...record,
+          accounts: {
+            ...record.accounts,
+            'vault-route': { ...vault, quotaToken: token },
+          },
+        },
+        storageId,
+      ),
+    ).toThrow()
+  }
+})
+
 test('native local refresh lineage round-trips explicitly without inferring legacy aliases', async () => {
   const parent = join(
     import.meta.dir,

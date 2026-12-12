@@ -18,6 +18,7 @@ export type PiQuotaWaitOptions = {
 export type PiAccountHold = {
   accountId: string
   accountIdentity?: string
+  credentialId?: string
   resetAt: number
   reason?: 'account_limit' | 'routing_hold'
   refusedLoginChoice?: RoutingChoice

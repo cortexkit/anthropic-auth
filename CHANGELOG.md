@@ -2,6 +2,10 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- OpenCode and Pi can read Claude account IDs that include an organization as well as plain IDs, ahead of separate accounts per organization (#994). This release does not write the new form.
+
 ## 2.21.0
 
 - Uses common-auth 0.68.0. Under Third-Party Harnesses (Thalamus), spending limits now apply to each of an agent's own model steps, not to background requests such as generating a title.

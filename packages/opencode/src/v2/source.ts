@@ -59,6 +59,7 @@ import {
   type PrimeAccountEvidence,
   type ProviderAccountUuid,
   peekRoutingAccount,
+  personUuidOf,
   primeAccountEvidence,
   provedLimitWindows,
   quotaPollProvesGeneralExhaustion,
@@ -87,6 +88,7 @@ import {
   type StickyQuotaBlocker,
   StickyQuotaRetryCounter,
   StickySessionRouter,
+  sameAccount as sameClaudeAccount,
   sessionCacheActivity,
   setDumpEnabled,
   shouldFallbackStatus,
@@ -188,6 +190,7 @@ type Retry = {
   readonly accountId: string
   readonly account: NativeAccountView
   readonly direct?: boolean
+  readonly assertedAccountIdentity?: string
   readonly auth?: Authorization
   readonly retry: boolean
   readonly paidUse?: PaidKeyUse
@@ -1750,6 +1753,16 @@ export function createNativeAnthropicSource(
     account.source === expected.source &&
     account.accountIdentity === expected.accountIdentity &&
     account.credentialId === expected.credentialId
+  const sameRetryAccount = (
+    account: NativeAccountView,
+    expected: NativeAccountView,
+  ) =>
+    account.source === expected.source &&
+    credentialFor(account) === credentialFor(expected) &&
+    (account.accountIdentity === expected.accountIdentity ||
+      (account.accountIdentity !== undefined &&
+        expected.accountIdentity !== undefined &&
+        sameClaudeAccount(expected.accountIdentity, account.accountIdentity)))
   const heldRetryUntil = (
     input: ChooseAccountInput & RequestChain,
     snapshot: NativeAccountSnapshot,
@@ -2104,6 +2117,7 @@ export function createNativeAnthropicSource(
         accountId: input.accountId,
         account: state.account,
         direct: true,
+        assertedAccountIdentity: state.receipt?.assertedAccountIdentity,
         retry: false,
         ...(state.paidUse && { paidUse: state.paidUse }),
       })
@@ -3254,7 +3268,7 @@ export function createNativeAnthropicSource(
       )
       if (
         !account ||
-        !sameAccount(account, retry.account) ||
+        !sameRetryAccount(account, retry.account) ||
         !eligible(account, snapshot, modelID, input)
       )
         return undefined
@@ -3348,7 +3362,7 @@ export function createNativeAnthropicSource(
       }
       const choice = nextIndex >= 0 ? queue?.splice(nextIndex, 1)[0] : undefined
       if (queue?.length === 0) recoveries.delete(queueKey)
-      if (choice && !sameAccount(account, choice.account)) return undefined
+      if (choice && !sameRetryAccount(account, choice.account)) return undefined
       // The chooser's poll permits a new paid send. A relay's direct resend
       // instead continues the existing use of the same key.
       const paidResend = choice?.paidUse
@@ -3385,6 +3399,18 @@ export function createNativeAnthropicSource(
       active.signal.throwIfAborted()
       if (choice?.auth) {
         const served = states.get(choice.auth.provenance)
+        const receipt = served?.receipt
+        if (
+          receipt &&
+          (account.credentialId !== receipt.credentialId ||
+            !account.accountIdentity ||
+            !receipt.accountIdentity ||
+            !sameClaudeAccount(
+              receipt.accountIdentity,
+              account.accountIdentity,
+            ))
+        )
+          return undefined
         if (
           !(await admitted(
             accountId,
@@ -3485,12 +3511,21 @@ export function createNativeAnthropicSource(
           runtime.authorizeVault(accountId, signal),
         )
         active.signal.throwIfAborted()
+        const identity = receipt.accountIdentity
+        const assertion = receipt.assertedAccountIdentity
+        if (!identity || !assertion) {
+          onRefusal?.('account-unavailable')
+          return undefined
+        }
         if (
           (extraSend && receipt.credentialId !== extraSend.credentialId) ||
           (choice &&
             (receipt.credentialId !== choice.account.credentialId ||
-              receipt.assertedAccountIdentity !==
-                choice.account.accountIdentity))
+              !choice.account.accountIdentity ||
+              !sameClaudeAccount(choice.account.accountIdentity, identity) ||
+              !sameClaudeAccount(choice.account.accountIdentity, assertion) ||
+              (choice.assertedAccountIdentity !== undefined &&
+                !sameClaudeAccount(choice.assertedAccountIdentity, assertion))))
         )
           return undefined
         if (
@@ -3512,22 +3547,18 @@ export function createNativeAnthropicSource(
           recordVersion: receipt.recordVersion,
         }
         states.set(provenance, { ...common, receipt })
-        const identity = receipt.assertedAccountIdentity
-        if (!identity) {
-          onRefusal?.('account-unavailable')
-          return undefined
-        }
         if (!extraSend) recordServed(scope, account)
         return {
           route: 'oauth',
           accessToken: receipt.accessToken,
           credentialId: receipt.credentialId,
+          assertedAccountIdentity: assertion,
           provenance,
           dispatch,
           ...gatewayField,
           identity: getClaudeCodeIdentityForVerifiedAccount(
             identity,
-            identity as ProviderAccountUuid,
+            personUuidOf(identity) as ProviderAccountUuid,
           ),
         }
       }
@@ -3591,7 +3622,7 @@ export function createNativeAnthropicSource(
         ...gatewayField,
         identity: getClaudeCodeIdentityForVerifiedAccount(
           identity,
-          identity as ProviderAccountUuid,
+          personUuidOf(identity) as ProviderAccountUuid,
         ),
       }
     },
@@ -4136,8 +4167,8 @@ export function createNativeAnthropicSource(
         if (!result.retry)
           return result.code === 'not-active' ? undefined : terminal401()
         const receipt = result.receipt
-        const identity = receipt.assertedAccountIdentity
-        if (!identity) return terminal401()
+        const identity = receipt.accountIdentity
+        if (!identity || !receipt.assertedAccountIdentity) return terminal401()
         const provenance: NativeSourceProvenance = {
           kind: 'vault',
           credentialId: receipt.credentialId,
@@ -4155,10 +4186,11 @@ export function createNativeAnthropicSource(
             route: 'oauth',
             accessToken: receipt.accessToken,
             credentialId: receipt.credentialId,
+            assertedAccountIdentity: receipt.assertedAccountIdentity,
             provenance,
             identity: getClaudeCodeIdentityForVerifiedAccount(
               identity,
-              identity as ProviderAccountUuid,
+              personUuidOf(identity) as ProviderAccountUuid,
             ),
           },
         })
@@ -4226,7 +4258,7 @@ export function createNativeAnthropicSource(
             provenance,
             identity: getClaudeCodeIdentityForVerifiedAccount(
               identity,
-              identity as ProviderAccountUuid,
+              personUuidOf(identity) as ProviderAccountUuid,
             ),
           },
         })
