@@ -4,7 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
-- Under Third-Party Harnesses (Thalamus), spending limits now apply to each of an agent's own model steps, not to background requests such as generating a title.
+- Uses common-auth 0.68.0. Under Third-Party Harnesses (Thalamus), spending limits now apply to each of an agent's own model steps, not to background requests such as generating a title.
 
 ## 2.20.0
 
