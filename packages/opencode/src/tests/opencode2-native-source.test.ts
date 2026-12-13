@@ -5083,8 +5083,6 @@ async function vaultWithFallback(
     discoveries: () => discoveries,
     setState: (credentialId: string, state: string) =>
       states.set(credentialId, state),
-    setAccountIdentity: (credentialId: string, value: string) =>
-      identities.set(credentialId, value),
     removeCredential: (credentialId: string) => identities.delete(credentialId),
     setDefaultIdentity: (next: string) => {
       identities.set('oauth:anthropic', next)
@@ -11235,74 +11233,6 @@ describe('OC2 source over actual native services', () => {
       7, 8,
     ])
   })
-  for (const [label, primary, changeOrganization] of [
-    ['named bare to combined', false, false],
-    ['named organization switch', false, true],
-    ['main bare to combined', true, false],
-  ] as const) {
-    test(`OC2 vault identity transition: ${label} on a model 401`, async () => {
-      const fixture = await vaultWithFallback(false, {
-        mode: primary ? 'main-first' : 'fallback-first',
-      })
-      const credentialId = primary ? 'oauth:anthropic' : 'oauth:anthropic:work'
-      const person = primary ? identity : fallbackIdentity
-      const after = `${person}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
-      const before = changeOrganization
-        ? `${person}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`
-        : person
-      fixture.setAccountIdentity(credentialId, before)
-      await fixture.runtime.vault.refresh()
-      const oldRoute = (await fixture.runtime.read()).accounts.find(
-        (account) => account.credentialId === credentialId,
-      )?.id
-      if (!oldRoute) throw new Error('Missing fixture vault login')
-      const native = source(fixture.runtime, fixture.paths)
-      const gets: string[] = []
-      const reports: number[] = []
-      let version = 1
-      const get = fixture.client.getScoped
-      fixture.client.getScoped = async (input) => {
-        gets.push(input.credentialId)
-        return {
-          ...(await get(input)),
-          recordVersion: version,
-          material: `scoped-rotation-${version}`,
-        }
-      }
-      fixture.client.reportAuthFailureScoped = async (input) => {
-        reports.push(input.recordVersion)
-      }
-
-      const host = await retryHost(native)
-      const first = await host.send()
-      expect(first.headers.get('authorization')).toBe(
-        'Bearer scoped-rotation-1',
-      )
-      fixture.setAccountIdentity(credentialId, after)
-      version = 2
-      await fixture.runtime.vault.refresh()
-      const newRoute = (await fixture.runtime.read()).accounts.find(
-        (account) => account.credentialId === credentialId,
-      )?.id
-      if (!newRoute) throw new Error('Missing replacement vault login')
-      expect(newRoute !== oldRoute).toBe(!primary)
-      expect(await host.response(first, 401)).toHaveProperty('status', 401)
-      expect(await host.retry(false)).toEqual(
-        changeOrganization ? { retry: false } : { retry: true, delay: 0 },
-      )
-      if (!changeOrganization) {
-        const second = await host.send()
-        expect(second.headers.get('authorization')).toBe(
-          'Bearer scoped-rotation-2',
-        )
-        expect(await host.response(second, 200)).toHaveProperty('status', 200)
-      }
-      expect(gets).toEqual(
-        changeOrganization ? [credentialId] : [credentialId, credentialId],
-      )
-      expect(reports).toEqual([1])
-    })
-  }
   // OpenCode 2 reports a vault 401 when it arrives, before re-authorizing.
   // The source's session signal is the cancellation that reaches the
   // re-authorization; a cancel there must reject, not offer a reroute.

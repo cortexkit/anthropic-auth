@@ -1354,7 +1354,56 @@ export function createNativeVaultRuntime(
         }
       }
       retainRoster(roster)
-      return authorizeRow(logicalId, await rowFor(roster, logicalId), combined)
+      const row = await rowFor(roster, logicalId)
+      if (row?.credentialType !== 'oauth' || !row.accountIdentity)
+        throw new NativeCustodyError('route-unavailable')
+      if (!row.enabled) throw new NativeCustodyError('route-declined')
+      if (!nativeAccountCanServe(row))
+        throw new NativeCustodyError('not-active')
+      const owner = custody
+      const generation = owner.generation ?? 0
+      const receipt = await owner.authorize(
+        {
+          credentialId: row.credentialId,
+          accountIdentity: row.accountIdentity,
+        },
+        combined,
+      )
+      await requireActive(combined)
+      const currentRoster = await readVaultRoster(paths.roster)
+      retainRoster(currentRoster)
+      const current = await rowFor(currentRoster, logicalId)
+      if (
+        !current?.enabled ||
+        current.routeId !== row.routeId ||
+        current.accountIdentity !== row.accountIdentity ||
+        (current.credentialId !== receipt.credentialId &&
+          !current.aliases?.includes(receipt.credentialId))
+      )
+        throw new NativeCustodyError('identity-changed')
+      // A fresh GET does not override a roster revocation observed while it was
+      // pending. The selected row must still be active before its receipt exits.
+      if (!nativeAccountCanServe(current))
+        throw new NativeCustodyError('not-active')
+      // No receipt leaves once the dataset has moved. A credential issued
+      // just before the move is harmless: the vault keeps the token and
+      // reissues it per send, and nothing is written here.
+      await relocation.assertNotRelocated()
+      check(combined)
+      assertCustodyOwner(owner, generation)
+      issued.set(receipt, {
+        routeId: row.routeId,
+        logicalId,
+        owner,
+        generation,
+      })
+      const key = JSON.stringify([
+        row.routeId,
+        receipt.credentialId,
+        receipt.assertedAccountIdentity,
+      ])
+      versions.set(key, Math.max(versions.get(key) ?? 0, receipt.recordVersion))
+      return receipt
     },
     async reportFailure(receipt, status, source) {
       requireIssued(receipt)
@@ -1378,7 +1427,7 @@ export function createNativeVaultRuntime(
         retryUsed.add(served)
         let next: NativeCustodyReceipt
         try {
-          next = await reauthorize(served, route.logicalId, signal)
+          next = await runtime.authorize(route.logicalId, signal)
         } catch (error) {
           check(signal)
           const code =
@@ -1802,99 +1851,6 @@ export function createNativeVaultRuntime(
       return closing
     },
   }
-  async function authorizeRow(
-    logicalId: string,
-    row: NativeVaultRosterDocument['rows'][number] | undefined,
-    combined: AbortSignal,
-    exactCredential = false,
-  ) {
-    if (row?.credentialType !== 'oauth' || !row.accountIdentity)
-      throw new NativeCustodyError('route-unavailable')
-    if (!row.enabled) throw new NativeCustodyError('route-declined')
-    if (!nativeAccountCanServe(row)) throw new NativeCustodyError('not-active')
-    const owner = custody
-    const generation = owner.generation ?? 0
-    const receipt = await owner.authorize(
-      {
-        credentialId: row.credentialId,
-        accountIdentity: row.accountIdentity,
-      },
-      combined,
-    )
-    await requireActive(combined)
-    const currentRoster = await readVaultRoster(paths.roster)
-    retainRoster(currentRoster)
-    const current = await rowFor(currentRoster, logicalId)
-    if (
-      !current?.enabled ||
-      current.routeId !== row.routeId ||
-      current.accountIdentity !== row.accountIdentity ||
-      (current.credentialId !== receipt.credentialId &&
-        (exactCredential || !current.aliases?.includes(receipt.credentialId)))
-    )
-      throw new NativeCustodyError('identity-changed')
-    // A fresh GET does not override a roster revocation observed while it was
-    // pending. The selected row must still be active before its receipt exits.
-    if (!nativeAccountCanServe(current))
-      throw new NativeCustodyError('not-active')
-    // No receipt leaves once the dataset has moved. A credential issued
-    // just before the move is harmless: the vault keeps the token and
-    // reissues it per send, and nothing is written here.
-    await relocation.assertNotRelocated()
-    check(combined)
-    assertCustodyOwner(owner, generation)
-    issued.set(receipt, {
-      routeId: row.routeId,
-      logicalId,
-      owner,
-      generation,
-    })
-    const key = JSON.stringify([
-      row.routeId,
-      receipt.credentialId,
-      receipt.assertedAccountIdentity,
-    ])
-    versions.set(key, Math.max(versions.get(key) ?? 0, receipt.recordVersion))
-    return receipt
-  }
-
-  async function reauthorize(
-    served: NativeCustodyReceipt,
-    logicalId: string,
-    signal?: AbortSignal,
-  ) {
-    try {
-      return await runtime.authorize(logicalId, signal)
-    } catch (error) {
-      const previousIdentity = served.accountIdentity
-      if (
-        !(error instanceof NativeCustodyError) ||
-        error.code !== 'route-unavailable' ||
-        logicalId === 'main' ||
-        !previousIdentity
-      )
-        throw error
-
-      const combined = signalFor(signal)
-      await requireActive(combined)
-      const roster = await readVaultRoster(paths.roster)
-      if (!roster || roster.rows.some((row) => row.routeId === logicalId))
-        throw error
-      // Publishing or rolling back an organization-qualified account ID can
-      // replace a named route without replacing its vault credential.
-      const replacement = roster.rows.find(
-        (row) =>
-          row.credentialId === served.credentialId &&
-          row.accountIdentity &&
-          sameAccount(previousIdentity, row.accountIdentity),
-      )
-      if (!replacement) throw error
-      retainRoster(roster)
-      requireIssued(served)
-      return authorizeRow(replacement.routeId, replacement, combined, true)
-    }
-  }
-
   function currentDisplaySubject(receipt: NativeCustodyReceipt) {
     const { routeId, logicalId } = requireIssued(receipt)
     // Keep only route, account ID, credential ID and version for later checks.

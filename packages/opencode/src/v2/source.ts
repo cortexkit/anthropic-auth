@@ -177,8 +177,6 @@ type State = {
    * whose routing hold this send continues.
    */
   readonly heldFrom?: string
-  /** Host route carried on a vault retry whose current roster route differs. */
-  readonly replayFromRoute?: string
   readonly active: AbortController
   readonly account: NativeAccountView
   readonly snapshot?: NativeAccountSnapshot
@@ -201,7 +199,6 @@ type Retry = {
   readonly direct?: boolean
   readonly assertedAccountIdentity?: string
   readonly auth?: Authorization
-  readonly rotatedFromIdentity?: string
   readonly retry: boolean
   readonly paidUse?: PaidKeyUse
 }
@@ -1835,35 +1832,6 @@ export function createNativeAnthropicSource(
       (account.accountIdentity !== undefined &&
         expected.accountIdentity !== undefined &&
         sameClaudeAccount(expected.accountIdentity, account.accountIdentity)))
-  const accountForRetry = (
-    snapshot: NativeAccountSnapshot,
-    accountId: string,
-    retry?: Retry,
-  ) => {
-    const current = snapshot.accounts.find((row) => row.id === accountId)
-    const previousIdentity = retry?.rotatedFromIdentity
-    if (current || accountId === 'main' || !previousIdentity || !retry?.auth)
-      return current
-    const receipt = states.get(retry.auth.provenance)?.receipt
-    const identity = receipt?.accountIdentity
-    if (
-      !receipt ||
-      !identity ||
-      receipt.credentialId !== retry.account.credentialId
-    )
-      return undefined
-    // The host keeps the original retry ID, even when the roster has moved the
-    // same vault credential to a new route for an organization-qualified ID.
-    return snapshot.accounts.find(
-      (row) =>
-        row.id !== 'main' &&
-        row.source === 'vault' &&
-        row.credentialId === receipt.credentialId &&
-        row.accountIdentity &&
-        sameClaudeAccount(previousIdentity, row.accountIdentity) &&
-        sameClaudeAccount(identity, row.accountIdentity),
-    )
-  }
   const heldRetryUntil = (
     input: ChooseAccountInput & RequestChain,
     snapshot: NativeAccountSnapshot,
@@ -3546,7 +3514,9 @@ export function createNativeAnthropicSource(
       const snapshot = await readSnapshot(active.signal, modelID)
       active.signal.throwIfAborted()
       assertTransport(snapshot, gateway())
-      const account = accountForRetry(snapshot, input.accountId, retry)
+      const account = snapshot.accounts.find(
+        (row) => row.id === input.accountId,
+      )
       if (
         !account ||
         !sameRetryAccount(account, retry.account) ||
@@ -3584,6 +3554,7 @@ export function createNativeAnthropicSource(
       signal.throwIfAborted()
       syncDumpEnabled(snapshot)
       assertTransport(snapshot, gateway())
+      const account = snapshot.accounts.find((row) => row.id === accountId)
       const queueKey = key(scope, accountId)
       const queue = extraSend ? undefined : recoveries.get(queueKey)
       // A host retry that makes an attempt's send again (the relay's direct
@@ -3598,7 +3569,6 @@ export function createNativeAnthropicSource(
               retry.scope.hostRequestId === scope.hostRequestId),
         ) ?? -1
       const next = nextIndex >= 0 ? queue?.[nextIndex] : undefined
-      const account = accountForRetry(snapshot, accountId, next)
       const heldClaim =
         next !== undefined &&
         held?.heldRetry !== undefined &&
@@ -3695,7 +3665,7 @@ export function createNativeAnthropicSource(
           return undefined
         if (
           !(await admitted(
-            account.id,
+            accountId,
             modelID,
             choice.auth.route,
             active,
@@ -3723,7 +3693,6 @@ export function createNativeAnthropicSource(
             account,
             active,
             relayFallback,
-            ...(accountId !== account.id && { replayFromRoute: accountId }),
             ...(heldClaim !== undefined && { heldFrom: heldClaim }),
           })
         }
@@ -3917,12 +3886,9 @@ export function createNativeAnthropicSource(
       const snapshot = await readSnapshot(active.signal, input.modelID)
       active.signal.throwIfAborted()
       syncDumpEnabled(snapshot)
-      const state = states.get(input.provenance)
-      const routeId =
-        state?.replayFromRoute === input.accountId
-          ? state.account.id
-          : input.accountId
-      const account = snapshot.accounts.find((row) => row.id === routeId)
+      const account = snapshot.accounts.find(
+        (row) => row.id === input.accountId,
+      )
       if (!account || !eligible(account, snapshot, input.modelID, input)) {
         onRefusal?.(
           !account || !nativeAccountCanServe(account)
@@ -3939,6 +3905,7 @@ export function createNativeAnthropicSource(
         turnQuotaRetries.clear(input.sessionID)
         turnIds.set(input.sessionID, turnId)
       }
+      const state = states.get(input.provenance)
       if (state)
         states.set(input.provenance, {
           ...state,
@@ -3951,9 +3918,7 @@ export function createNativeAnthropicSource(
       const admission =
         state &&
         (await admitted(
-          state.replayFromRoute === input.accountId
-            ? state.account.id
-            : input.accountId,
+          input.accountId,
           input.modelID,
           input.route,
           { signal: responseSignal(state, input.signal) },
@@ -4506,7 +4471,6 @@ export function createNativeAnthropicSource(
           accountId: input.accountId,
           account: state.account,
           retry: true,
-          rotatedFromIdentity: served.accountIdentity,
           auth: {
             route: 'oauth',
             accessToken: receipt.accessToken,
