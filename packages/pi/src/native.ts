@@ -788,16 +788,15 @@ export class PiNativeRuntime {
     const heldChoice =
       resumeRoutingHold && routingChoice?.hold ? routingChoice : undefined
     const runtime = await this.service()
-    const policyFor = (id: string) =>
-      requestPolicy(
-        id,
-        modelId,
-        routingChoice,
-        this.confirmedRefusals,
-        heldChoice,
-        !!served.extraUsageEnabled && !served.background,
-        served.background,
-      )
+    const policy = requestPolicy(
+      routeId,
+      modelId,
+      routingChoice,
+      this.confirmedRefusals,
+      heldChoice,
+      !!served.extraUsageEnabled && !served.background,
+      served.background,
+    )
     // Rotation changes the token, not the quota evidence for the login.
     const extraUsageMetadata = served.extraUsageEnabled
       ? {
@@ -808,27 +807,14 @@ export class PiNativeRuntime {
         }
       : {}
     if (served.source === 'vault') {
-      const { accountIdentity: previousIdentity, credentialId } = served.receipt
-      const accountFor = (snapshot: NativeAccountSnapshot) =>
-        snapshot.accounts.find((candidate) => candidate.id === routeId) ??
-        // A named route can disappear when the vault changes the spelling of
-        // its account ID. Keep policy attached to the same vault credential.
-        (routeId !== 'main' && previousIdentity
-          ? snapshot.accounts.find(
-              (candidate) =>
-                candidate.id !== 'main' &&
-                candidate.source === 'vault' &&
-                candidate.credentialId === credentialId &&
-                candidate.accountIdentity &&
-                sameAccount(previousIdentity, candidate.accountIdentity),
-            )
-          : undefined)
       const current = await runtime.read()
-      const account = accountFor(current)
+      const account = current.accounts.find(
+        (candidate) => candidate.id === routeId,
+      )
       if (
         !account ||
         current.mode !== 'claustrum' ||
-        policyFor(account.id)(account, current).status === 'blocked'
+        policy(account, current).status === 'blocked'
       )
         return undefined
       const decision = await runtime.vault.prepareRetry(served.receipt, signal)
@@ -846,7 +832,9 @@ export class PiNativeRuntime {
       const { accountIdentity, assertedAccountIdentity } = receipt
       if (!accountIdentity || !assertedAccountIdentity) return undefined
       const after = await runtime.read()
-      const admitted = accountFor(after)
+      const admitted = after.accounts.find(
+        (candidate) => candidate.id === routeId,
+      )
       if (
         !admitted ||
         after.mode !== 'claustrum' ||
@@ -873,7 +861,7 @@ export class PiNativeRuntime {
                 ? admitted.quota
                 : undefined,
             )) ||
-        policyFor(admitted.id)(admitted, after).status === 'blocked'
+        policy(admitted, after).status === 'blocked'
       )
         return undefined
       return {
@@ -888,7 +876,7 @@ export class PiNativeRuntime {
       intent: 'refresh',
       rejectedAccessToken: served.admission.access,
       signal,
-      policy: policyFor(routeId),
+      policy,
     })
     if (
       admission.status !== 'usable' ||

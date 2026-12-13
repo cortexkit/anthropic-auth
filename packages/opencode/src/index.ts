@@ -7933,43 +7933,15 @@ const anthropicAuthPlugin = async (
               // Every physical attempt rechecks host admission, including retries.
               await requireCurrentNativeActivation(separateLocalLogin)
               init?.signal?.throwIfAborted()
-              let physicalRouteId = oauthAccountId
-              let snapshot: NativeAccountSnapshot | undefined
-              if (retryFromVault && oauthAccountId !== 'main') {
-                const { served, successor } = retryFromVault
-                const before = served.accountIdentity
-                const after = successor.accountIdentity
-                snapshot = await nativeAccounts.read()
-                if (
-                  snapshot.mode === 'claustrum' &&
-                  before &&
-                  after &&
-                  served.credentialId === successor.credentialId &&
-                  !snapshot.accounts.some((row) => row.id === oauthAccountId)
-                ) {
-                  // A new roster route can still name the same vault login.
-                  // Run physical admission on that row, not on the old ID.
-                  physicalRouteId =
-                    snapshot.accounts.find(
-                      (row) =>
-                        row.id !== 'main' &&
-                        row.source === 'vault' &&
-                        row.credentialId === successor.credentialId &&
-                        row.accountIdentity &&
-                        sameAccount(before, row.accountIdentity) &&
-                        sameAccount(after, row.accountIdentity),
-                    )?.id ?? oauthAccountId
-                }
-              }
               const current = await authorizeOAuth(
-                physicalRouteId,
+                oauthAccountId,
                 init?.signal ?? undefined,
                 rejectedAccessToken,
                 roundPlan?.kind === 'round' || roundPlan?.kind === 'routed'
                   ? roundPlan.servingModel
                   : modelForIdentity,
                 admissionIntent,
-                snapshot,
+                undefined,
                 relayAffinity ?? undefined,
                 !laneStartRequest,
               )

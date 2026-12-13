@@ -6051,69 +6051,6 @@ test('Pi reports before preparing a kept 401 without replaying or discarding v2'
   expect(sent).toHaveLength(3)
 })
 
-for (const [label, primary, changeOrganization] of [
-  ['named bare to combined', false, false],
-  ['named organization switch', false, true],
-  ['main bare to combined', true, false],
-] as const) {
-  test(`Pi vault identity transition: ${label} on a model 401`, async () => {
-    const f = await fixture()
-    const runtime = await f.native.service()
-    const credentialId = primary ? 'oauth:anthropic' : 'oauth:anthropic:work'
-    const person = fixtureAccountIdentity(primary ? 'main' : 'work')
-    const combined = `${person}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
-    const before = changeOrganization
-      ? `${person}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`
-      : person
-    const index = primary ? 0 : f.rows.length
-    f.rows[index] = row(credentialId, before)
-    await runtime.vault.refresh()
-    const account = (await runtime.read()).accounts.find(
-      (candidate) => candidate.credentialId === credentialId,
-    )
-    if (!account) throw new Error('Missing fixture vault login')
-
-    const sent: (string | null)[] = []
-    globalThis.fetch = Object.assign(
-      async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-        if (!String(input).includes('/v1/messages'))
-          throw new Error('unexpected upstream request')
-        sent.push(new Headers(init?.headers).get('authorization'))
-        if (sent.length === 1) {
-          f.rows[index] = { ...row(credentialId, combined), recordVersion: 2 }
-          await runtime.vault.refresh()
-          const current = (await runtime.read()).accounts.find(
-            (candidate) => candidate.credentialId === credentialId,
-          )
-          expect(current?.accountIdentity).toBe(combined)
-          if (!primary) expect(current?.id).not.toBe(account.id)
-          return new Response('rejected credential', { status: 401 })
-        }
-        return success()
-      },
-      { preconnect: originalFetch.preconnect },
-    )
-    const response = await __sendPiAnthropicRequestForTest({
-      model,
-      context,
-      storagePath: f.path,
-      oauthAccountId: account.id,
-      expectedAccountIdentity: before,
-    })
-    expect(response.status).toBe(changeOrganization ? 401 : 200)
-    await response.text()
-    expect(sent).toEqual(
-      changeOrganization
-        ? ['Bearer vault-test-access-1']
-        : ['Bearer vault-test-access-1', 'Bearer vault-test-access-2'],
-    )
-    expect(f.gets.map((get) => get.credentialId)).toEqual(
-      changeOrganization ? [credentialId] : [credentialId, credentialId],
-    )
-    expect(f.reports.map((report) => report.recordVersion)).toEqual([1])
-  })
-}
-
 registerTest.each([200, 401])(
   'Pi retries in-flight scoped 401 once and fences final status %i',
   wrapBody(async (finalStatus) => {
