@@ -33,6 +33,7 @@ import {
   NativeCustodyError,
   type NativeLockEvent,
   NativeTransientAccountError,
+  NativeVaultNoAccountError,
   type OAuthQuotaSnapshot,
   PrimeManager,
   type ProviderAccountUuid,
@@ -690,6 +691,9 @@ async function migrateServingFixture(
   // replace it with a different account under the same credential ID.
   let defaultIdentity = initialVaultIdentity
   let assertedDefaultIdentity: string | undefined
+  let defaultState = 'active'
+  let namedIdentity = fallbackIdentity
+  let assertedNamedIdentity: string | undefined
   const scopedClient: NativeCustodyClient = {
     async listScoped() {
       return {
@@ -699,7 +703,7 @@ async function migrateServingFixture(
             id: 'oauth:anthropic',
             accountId: defaultIdentity,
             credentialType: 'oauth',
-            state: 'active',
+            state: defaultState,
             categories: ['anthropic-native'],
             serves: ['anthropic'],
             providerIds: [],
@@ -712,7 +716,7 @@ async function migrateServingFixture(
             ? [
                 {
                   id: 'oauth:secondary',
-                  accountId: fallbackIdentity,
+                  accountId: namedIdentity,
                   credentialType: 'oauth',
                   state: 'active',
                   categories: ['anthropic-native'],
@@ -738,7 +742,7 @@ async function migrateServingFixture(
         accountId:
           credentialId === 'oauth:anthropic'
             ? (assertedDefaultIdentity ?? defaultIdentity)
-            : fallbackIdentity,
+            : (assertedNamedIdentity ?? namedIdentity),
         recordVersion: vaultVersion,
         expiresAtMs: Date.now() + 8 * 60 * 60_000,
       }
@@ -926,6 +930,15 @@ async function migrateServingFixture(
     },
     assertDefaultAccount: (identity: string) => {
       assertedDefaultIdentity = identity
+    },
+    markDefaultNeedsSignIn: () => {
+      defaultState = 'needs_reauth'
+    },
+    replaceNamedAccount: (identity: string) => {
+      namedIdentity = identity
+    },
+    assertNamedAccount: (identity: string) => {
+      assertedNamedIdentity = identity
     },
   }
 }
@@ -1334,13 +1347,15 @@ test('OC1 refuses a fresh vault assertion from another organization of the same 
   ).toHaveLength(0)
 })
 
-for (const [label, before, after, assertBare, status] of [
+const qualifiedFallback = `${fallbackIdentity}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
+for (const [label, before, after, assertBare, status, named] of [
   [
     'serves when roster and assertion become qualified on the same credential',
     mainIdentity,
     qualifiedMain,
     false,
     200,
+    false,
   ],
   [
     'refuses when only the roster changes to another organization of the same credential',
@@ -1348,15 +1363,70 @@ for (const [label, before, after, assertBare, status] of [
     `${mainIdentity}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`,
     true,
     401,
+    false,
+  ],
+  [
+    'named vault identity transition replays when the old route is replaced',
+    fallbackIdentity,
+    qualifiedFallback,
+    false,
+    200,
+    true,
+  ],
+  [
+    'named vault identity transition refuses another organization on the same handle',
+    qualifiedFallback,
+    `${fallbackIdentity}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`,
+    true,
+    401,
+    true,
   ],
 ] as const)
   test(`OC1 vault 401 ${label}`, async () => {
-    const fixture = await migrateServingFixture('claustrum', false, before)
-    if (assertBare) fixture.assertDefaultAccount(mainIdentity)
+    const fixture = await migrateServingFixture(
+      'claustrum',
+      named,
+      named ? mainIdentity : before,
+    )
+    if (named) {
+      fixture.replaceNamedAccount(before)
+      if (assertBare) fixture.assertNamedAccount(fallbackIdentity)
+    } else if (assertBare) fixture.assertDefaultAccount(mainIdentity)
     const plugin = await createPlugin({
       claustrumScopedConnect: async () => fixture.scopedClient,
     })
-    const vault = getPluginTestHandles(plugin).nativeAccounts.vault
+    const runtime = getPluginTestHandles(plugin).nativeAccounts
+    const vault = runtime.vault
+    const credentialId = named ? 'oauth:secondary' : 'oauth:anthropic'
+    let oldRoute: string | undefined
+    if (named) {
+      const roster = await vault.refresh(undefined, 'ready')
+      oldRoute = roster?.rows.find(
+        (row) => row.credentialId === credentialId,
+      )?.routeId
+      if (!oldRoute) throw new Error('Missing fixture named route')
+      await runtime.updateSettings((settings) => ({
+        ...settings,
+        routing: { mode: 'fallback-first' },
+      }))
+    }
+    if (named && status === 401) {
+      const report = fixture.scopedClient.reportAuthFailureScoped
+      fixture.scopedClient.reportAuthFailureScoped = async (rejected) => {
+        await report(rejected)
+        if (
+          rejected.credentialId !== credentialId ||
+          rejected.recordVersion !== 1
+        )
+          return
+        // Once the first 401 is final, remove the changed login from ordinary
+        // routing. Keep it eligible while the same-login retry is decided.
+        const route = (await vault.read())?.rows.find(
+          (row) => row.credentialId === credentialId,
+        )
+        if (route) await vault.setEnabled(route.routeId, false)
+      }
+    }
     const sent: string[] = []
     network.mockImplementation(async (input, init) => {
       const url = input instanceof Request ? input.url : input.toString()
@@ -1364,8 +1434,16 @@ for (const [label, before, after, assertBare, status] of [
         sent.push(new Headers(init?.headers).get('authorization') ?? '')
         if (sent.length === 1) {
           fixture.rotateVault()
-          fixture.replaceDefaultAccount(after)
-          await vault.refresh(undefined, 'ready')
+          if (named) {
+            fixture.replaceNamedAccount(after)
+            // A cross-login fallback must not mask refusal of this replay.
+            if (status === 401) fixture.markDefaultNeedsSignIn()
+          } else fixture.replaceDefaultAccount(after)
+          const current = await vault.refresh(undefined, 'ready')
+          if (named)
+            expect(current?.rows.some((row) => row.routeId === oldRoute)).toBe(
+              false,
+            )
           return Response.json(
             { error: { type: 'authentication_error' } },
             { status: 401 },
@@ -1374,23 +1452,24 @@ for (const [label, before, after, assertBare, status] of [
       }
       return fixture.fetchProvider(input, init)
     })
-    const response = await sendNative(plugin)
-    expect(response.status).toBe(status)
-    await response.text()
+    const response = sendNative(plugin)
+    if (named && status === 401) {
+      await expect(response).rejects.toBeInstanceOf(NativeVaultNoAccountError)
+    } else {
+      const received = await response
+      expect(received.status).toBe(status)
+      await received.text()
+    }
+    const bearer = `Bearer sk-ant-oat01-vault-${named ? 'fallback' : 'main'}`
     expect(sent).toEqual(
-      status === 200
-        ? [
-            'Bearer sk-ant-oat01-vault-main-v1',
-            'Bearer sk-ant-oat01-vault-main-v2',
-          ]
-        : ['Bearer sk-ant-oat01-vault-main-v1'],
+      status === 200 ? [`${bearer}-v1`, `${bearer}-v2`] : [`${bearer}-v1`],
     )
     expect(
       fixture.scopedReports.map(({ credentialId, recordVersion }) => [
         credentialId,
         recordVersion,
       ]),
-    ).toEqual(status === 200 ? [] : [['oauth:anthropic', 1]])
+    ).toEqual(status === 200 ? [] : [[credentialId, 1]])
   })
 
 test('OC1 saved refresh serves the successor across a pending quota publication', async () => {
