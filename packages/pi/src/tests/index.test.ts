@@ -7,9 +7,11 @@ import {
   spyOn,
   test,
 } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import {
   CacheKeepManager,
@@ -42,6 +44,7 @@ import {
 let tempDir: string | undefined
 let fixtureWork: Promise<void> | undefined
 const nativeEnv = [
+  'CORTEXKIT_MODEL_FACTS',
   'PI_ANTHROPIC_AUTH_FILE',
   'PI_CODING_AGENT_DIR',
   'OPENCODE_ANTHROPIC_AUTH_STATE_FILE',
@@ -74,6 +77,7 @@ function saveNativePiFixture(
 
 beforeEach(async () => {
   previousNativeEnv = nativeEnv.map((key) => process.env[key])
+  delete process.env.CORTEXKIT_MODEL_FACTS
   tempDir = await mkdtemp(join(tmpdir(), 'pi-native-index-'))
   const storagePath = join(tempDir, 'anthropic-auth.json')
   process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
@@ -396,6 +400,76 @@ test('a Pi API-key request ends a restored target inside the request path withou
 })
 
 describe('cortexKitPiAnthropicAuth provider registration', () => {
+  test('Pi serializes the standalone Anthropic model list byte for byte', async () => {
+    const { pi, providers } = mockPi()
+    await cortexKitPiAnthropicAuth(pi)
+    const bytes = JSON.stringify(providers.get('anthropic')?.models)
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe(
+      '369d211ad5a4a3b090ed8e63b78fcff438be993e7c5fff2d7e6e370d2dc07a55',
+    )
+  })
+
+  test('Pi applies hosted facts without changing the offered IDs, prices or missing models', async () => {
+    const standalone = mockPi()
+    await cortexKitPiAnthropicAuth(standalone.pi)
+    const before = standalone.providers.get('anthropic')!.models!
+
+    process.env.CORTEXKIT_MODEL_FACTS = fileURLToPath(
+      new URL(
+        '../../../core/src/tests/fixtures/model-facts.json',
+        import.meta.url,
+      ),
+    )
+    const { pi, providers } = mockPi()
+    const debug = spyOn(logger, 'debug')
+    try {
+      await cortexKitPiAnthropicAuth(pi)
+      const after = providers.get('anthropic')!.models!
+      const find = (id: string) => after.find((model) => model.id === id)
+      const levels = (id: string) =>
+        getSupportedThinkingLevels(
+          find(id) as unknown as Parameters<
+            typeof getSupportedThinkingLevels
+          >[0],
+        )
+      const unchanged = ({
+        id,
+        cost,
+        reasoning,
+        api,
+        baseUrl,
+      }: Record<string, unknown>) => ({ id, cost, reasoning, api, baseUrl })
+      expect(after.map(unchanged)).toEqual(before.map(unchanged))
+      expect(find('claude-fable-5-1')).toMatchObject({
+        name: 'Catalog Fable Existing',
+        contextWindow: 654_321,
+        maxTokens: 54_321,
+        input: ['text'],
+      })
+      expect(levels('claude-fable-5-1')).toEqual(['medium'])
+      expect(find('claude-fable-5-2')).toMatchObject({
+        name: 'Catalog Fable Added',
+        contextWindow: 1_000_000,
+        maxTokens: 42_000,
+        input: ['text', 'image'],
+      })
+      expect(levels('claude-fable-5-2')).toEqual(['low', 'max'])
+      expect(levels('claude-opus-4-8')).toEqual(['low', 'xhigh'])
+      expect(levels('claude-haiku-5-5')).toEqual([])
+      for (const id of ['claude-mythos-5-2', 'claude-opus-4-5']) {
+        expect(find(id)).toEqual(before.find((model) => model.id === id))
+      }
+      expect(
+        debug.mock.calls
+          .filter(([channel]) => channel === 'model-facts')
+          .map(([, , payload]) => payload?.effort)
+          .sort(),
+      ).toEqual(['infinite', 'max', 'minimal'])
+    } finally {
+      debug.mockRestore()
+    }
+  })
+
   test('exposes Claude Sonnet 5 in the Pi Anthropic catalog', async () => {
     const { pi, providers } = mockPi()
 

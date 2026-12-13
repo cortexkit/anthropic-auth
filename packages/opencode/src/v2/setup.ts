@@ -24,6 +24,7 @@ import {
   nativeAccountPolicy,
   nativeVaultRuntimeKey,
   openCodeHolderKind,
+  readModelFacts,
   readNativeEnrollmentMode,
   readPeerLegacySettingsProtection,
   registerNativePoolHolder,
@@ -462,6 +463,7 @@ export async function setupAnthropicAuth(
   let active = true
   const models = createNativeClaudeModelRules(
     () => runtime.resolveSettings?.(initialStorage) ?? initialStorage,
+    await readModelFacts(),
   )
   let lifecycle: ReturnType<typeof startNativeAnthropicLifecycle> | undefined
   let prime: ReturnType<typeof createNativePrime> | undefined
