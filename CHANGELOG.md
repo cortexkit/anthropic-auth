@@ -6,6 +6,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 - Under CortexKit, OpenCode 2 and Pi now show Claude model facts and thinking options from Thalamus. Standalone use is unchanged.
 - Requests using a named Claude login can retry a sign-in rejection when the vault adds or removes the organization from that login’s account ID (#994).
+- OpenCode 2 settings-menu tests keep their temporary settings and menus open until the test body finishes, even after a timeout.
 
 ## 2.23.0
 
