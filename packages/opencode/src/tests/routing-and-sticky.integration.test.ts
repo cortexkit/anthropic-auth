@@ -99,7 +99,10 @@ function expectUnknownQuotaAdmissionBlocked(storage: AccountStorage) {
 describe('auth.loader', () => {
   installLoaderSetup(testContext)
 
-  async function setupUnconfirmed429s(singleEligible = false) {
+  async function setupUnconfirmed429s(
+    singleEligible = false,
+    beforeReply?: (sends: number) => Promise<void>,
+  ) {
     const checkedAt = Date.now()
     let now = checkedAt
     let status = 429
@@ -141,7 +144,7 @@ describe('auth.loader', () => {
     const sent: string[] = []
     globalThis.fetch = mock(
       withNativeAdmission(
-        (input: string | URL | Request, init?: RequestInit) => {
+        async (input: string | URL | Request, init?: RequestInit) => {
           const url = extractUrl(input)
           const authorization =
             new Headers(init?.headers).get('authorization') ?? ''
@@ -161,6 +164,7 @@ describe('auth.loader', () => {
           if (!url.includes('/v1/messages'))
             return Promise.resolve(Response.json({}))
           sent.push(authorization)
+          await beforeReply?.(sent.length)
           if (status === 200)
             return Promise.resolve(
               new Response(
@@ -365,6 +369,32 @@ describe('auth.loader', () => {
       )
       expect(accounts).toEqual(['Bearer sk-ant-oat01-first-access'])
       expect(response.status).toBe(429)
+      expect(response.headers.get('retry-after')).toBe(seconds)
+      expect(response.headers.get('retry-after-ms')).toBe(ms)
+    }
+  })
+
+  test('recheck #1032: OpenCode 1 does not short-retain after the alternate is lost', async () => {
+    const { send } = await setupUnconfirmed429s(false, async (sends) => {
+      if (sends !== 3) return
+      await updatePoolSettings((settings) => ({
+        ...settings,
+        quota: {
+          ...(settings.quota as object),
+          minimumRemaining: { five_hour: 20 },
+        },
+      }))
+    })
+    for (const [seconds, ms] of [
+      ['60', '60000'],
+      ['60', '60000'],
+      ['900', null],
+    ]) {
+      const { accounts, response } = await send(
+        'budget-changing-pool',
+        'same-turn',
+      )
+      expect(accounts).toEqual(['Bearer sk-ant-oat01-first-access'])
       expect(response.headers.get('retry-after')).toBe(seconds)
       expect(response.headers.get('retry-after-ms')).toBe(ms)
     }

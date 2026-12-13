@@ -179,7 +179,12 @@ export type StickyQuotaRefusalScope = {
   modelId?: string
 }
 
+export type StickyQuotaRefusalObservation = StickyQuotaRefusalScope & {
+  generation: number | undefined
+}
+
 type StickyQuotaRefusalSelection = {
+  generation: number
   login?: string
   modelId?: string
   streak?: { count: number; at: number }
@@ -188,6 +193,7 @@ type StickyQuotaRefusalSelection = {
 /** Observed upstream refusals, bounded in memory and separate from turn retries. */
 export class StickyQuotaRefusals {
   private readonly sessions = new Map<string, StickyQuotaRefusalSelection>()
+  private nextGeneration = 0
 
   constructor(
     private readonly now: () => number = Date.now,
@@ -198,21 +204,34 @@ export class StickyQuotaRefusals {
     this.sessions.delete(sessionId)
   }
 
-  select(sessionId: string, modelId?: string, login?: string): void {
+  /** Retries on the same login and model keep the selection's generation. */
+  select(sessionId: string, modelId?: string, login?: string): number {
     const entry = this.sessions.get(sessionId)
     if (
       entry &&
       entry.modelId === modelId &&
       (login === undefined || entry.login === login)
     )
-      return
-    this.remember(sessionId, { login, modelId })
+      return entry.generation
+    const generation = ++this.nextGeneration
+    this.remember(sessionId, { login, modelId, generation })
+    return generation
   }
 
   private remember(sessionId: string, entry: StickyQuotaRefusalSelection) {
     this.clear(sessionId)
     if (this.sessions.size >= this.maxSessions) {
-      const oldest = this.sessions.keys().next().value
+      let oldest = this.sessions.keys().next().value
+      const now = this.now()
+      for (const [id, selection] of this.sessions) {
+        if (
+          !selection.streak ||
+          now - selection.streak.at >= UNCONFIRMED_REFUSAL_MAX_AGE_MS
+        ) {
+          oldest = id
+          break
+        }
+      }
       if (oldest !== undefined) this.clear(oldest)
     }
     this.sessions.set(sessionId, entry)
@@ -240,19 +259,30 @@ export class StickyQuotaRefusals {
     )
   }
 
+  isCurrentSelection(scope: StickyQuotaRefusalObservation): boolean {
+    const entry = this.sessions.get(scope.sessionId)
+    return (
+      entry !== undefined &&
+      entry.generation === scope.generation &&
+      entry.login === scope.login &&
+      entry.modelId === scope.modelId
+    )
+  }
+
   observe(
-    scope: StickyQuotaRefusalScope,
+    scope: StickyQuotaRefusalObservation,
     status: number,
     responseHeaders: Headers,
     quota?: OAuthQuotaSnapshot | QuotaState,
     responseModelId = scope.modelId,
     now = this.now(),
-  ): void {
+  ): boolean {
+    if (!this.isCurrentSelection(scope)) return false
     const current = this.current(scope, now)
-    if (!current) return
+    if (!current) return false
     if (status >= 200 && status < 300) {
       delete current.streak
-      return
+      return false
     }
     if (
       status !== 429 ||
@@ -263,7 +293,7 @@ export class StickyQuotaRefusals {
         now,
       }).action !== 'retain'
     )
-      return
+      return false
 
     current.streak = {
       count: Math.min(
@@ -273,6 +303,7 @@ export class StickyQuotaRefusals {
       at: Math.max(now, current.streak?.at ?? now),
     }
     this.remember(scope.sessionId, current)
+    return true
   }
 }
 
@@ -758,7 +789,7 @@ export function decideStickyQuotaFailure(input: {
   now?: number
   sessionId?: string
   holdUntil?: number
-  unconfirmedRetryLimit?: () => boolean | undefined
+  unconfirmedRetryLimit?: (turnLimit: boolean) => boolean | undefined
   unconfirmedRetry?: {
     counter: StickyQuotaRetryCounter
     sessionId: string
@@ -774,9 +805,9 @@ export function decideStickyQuotaFailure(input: {
     // Count the turn's unconfirmed refusals even when routing uses the
     // cross-turn count. Losing the last alternate restores the turn budget.
     const turnLimit =
-      scope &&
+      !!scope &&
       !scope.counter.retain(scope.sessionId, scope.turnId, scope.accountId)
-    return (input.unconfirmedRetryLimit?.() ?? turnLimit)
+    return (input.unconfirmedRetryLimit?.(turnLimit) ?? turnLimit)
       ? { action: 'migrate', reason: 'unconfirmed-retry-limit' }
       : { action: 'retain', reason }
   }

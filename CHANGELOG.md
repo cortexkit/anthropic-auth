@@ -5,6 +5,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 ## Unreleased
 
 - A session that Claude keeps refusing with an unexplained rate limit now moves to another eligible account after the third refusal in a row, even across turns (#1032).
+- OpenCode 2 no longer marks summaries and other background-agent requests as main steps for Thalamus spending checks.
 
 ## 2.22.0
 

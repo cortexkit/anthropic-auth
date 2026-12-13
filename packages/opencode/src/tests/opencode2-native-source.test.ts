@@ -811,6 +811,43 @@ describe('OC2 shared routing relay', () => {
     }
   })
 
+  test('recheck #1032: a primary-kind summary has no main routing step or HTTP refusal charge', async () => {
+    const f = await provedRetry()
+    const primaryLogin = f.first.headers.get('authorization')
+    await f.host.response(f.first, 429, f.input)
+    const summary = { ...f.input, agent: 'summary' }
+    const request = await f.host.send(summary)
+    const summaryStep = f.asks.at(-1)?.step
+    expect(request.headers.get('authorization')).toBe(primaryLogin)
+    await f.host.response(request, 429, summary)
+    await f.host.response(await f.send(), 429, f.input)
+    expect({
+      summaryStep,
+      nextLogin: (await f.send()).headers.get('authorization'),
+    }).toEqual({
+      summaryStep: undefined,
+      nextLogin: primaryLogin,
+    })
+  })
+
+  test('recheck #1032: OpenCode 2 keeps the turn retain when the offered alternate disappears', async () => {
+    const f = await provedRetry()
+    let request = f.first
+    for (const _ of [1, 2]) {
+      await f.host.response(request, 429, f.input)
+      expect(await f.retry()).toEqual({ retry: true, delay: 60_000 })
+      f.native.forgetTurn?.(f.input.sessionID)
+      request = await f.send()
+    }
+    await f.host.response(request, 429, f.input)
+    f.scriptRemovedLogin(workLogin)
+    expect(await f.retry()).toEqual({ retry: true, delay: 60_000 })
+    expectOffers(f.asks.at(-1), [workLogin])
+    expect((await f.send()).headers.get('authorization')).toBe(
+      f.first.headers.get('authorization'),
+    )
+  })
+
   const removalRows = [
     [
       'row B #3 sticky-balanced unconfirmed 429',
@@ -1585,6 +1622,50 @@ describe('OC2 shared routing relay', () => {
       return plan(input)
     })
   }
+
+  test.each(['overloaded_error', 'rate_limit_error'] as const)(
+    'recheck #1032: a requested-model resend with %s preserves the accepted HTTP rule',
+    async (errorType) => {
+      const rounds = new core.RefusalFallbackRoundEngine()
+      const f = await provedRetry({
+        modelID: 'claude-opus-5',
+        rounds,
+        fetch: Object.assign(
+          async () =>
+            new Response(
+              `event: error\ndata: {"type":"error","error":{"type":"${errorType}","message":"test error"}}\n\n`,
+              { headers: { 'content-type': 'text/event-stream' } },
+            ),
+          { preconnect: fetch.preconnect },
+        ),
+      })
+      await f.host.response(f.first, 429, f.input)
+      await f.host.response(await f.send(), 429, f.input)
+      startRoundBeforeNextPlan(rounds)
+      const target = await f.host.send(f.input, undefined, { stream: true })
+      expect(await target.clone().json()).toMatchObject({
+        model: 'claude-opus-4-8',
+      })
+      const recovery = f.host.response(
+        target,
+        400,
+        f.input,
+        { 'content-type': 'application/json' },
+        '{"type":"error","error":{"type":"invalid_request_error","message":"target rejected"}}',
+      )
+      if (errorType === 'overloaded_error')
+        await expect(recovery).rejects.toMatchObject({
+          providerErrorType: errorType,
+        })
+      else expect((await recovery).status).toBe(200)
+      await f.host.response(await f.send(), 429, f.input)
+      expect((await f.send()).headers.get('authorization')).toBe(
+        errorType === 'rate_limit_error'
+          ? 'Bearer sk-ant-oat01-oauth:anthropic:work'
+          : 'Bearer sk-ant-oat01-oauth:anthropic',
+      )
+    },
+  )
 
   test.each(['answered', 'lost before an answer'] as const)(
     "the requested-model resend after a fallback target's 400 goes out under the attempt's routing hold (%s)",
@@ -6735,6 +6816,21 @@ describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
     await host.response(await host.send(), 429)
     expect((await host.send()).headers.get('authorization')).toBe(
       'Bearer sk-ant-oat01-oauth:anthropic:work',
+    )
+  })
+
+  test('recheck #1032: an accepted SSE reply with overload clears HTTP refusals', async () => {
+    const fixture = await vaultWithFallback()
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    for (const _ of [1, 2]) await host.response(await host.send(), 429)
+    const request = await host.send()
+    await host.streamed(
+      request,
+      'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}\n\n',
+    )
+    await host.response(await host.send(), 429)
+    expect((await host.send()).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic',
     )
   })
   test('audit #1032: OpenCode 2 short-retains the only eligible local login', async () => {
