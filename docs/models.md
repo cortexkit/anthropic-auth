@@ -15,6 +15,10 @@ The Pi extension offers the following models in its Anthropic provider catalog. 
 
 Fable/Mythos 5 and 5.1, Opus 5/5.5, Sonnet 5/5.5 and Haiku 5.5 use a 1M-token context and 128K maximum output in the catalog. Optional quota priming still uses the minimal Haiku 4.5 request, not Haiku 5.5.
 
+### Model facts under CortexKit
+
+Under the CortexKit stack, Thalamus passes model facts to OpenCode 2 and Pi. Pi uses the supplied names, token limits, input types and thinking options for models it already offers. OpenCode 2 keeps its existing catalog entries, uses those facts for entries the plugin adds, and uses the supplied thinking options where available. Standalone use and OpenCode 1 keep their usual model definitions.
+
 ### Haiku 5.5 pricing
 
 Standard input/output rates are $0.10/$0.50 per million tokens. Above 100K total input tokens, including cached input, **all** request rates increase fivefold; the higher rate applies to the whole request, not just tokens above the threshold.

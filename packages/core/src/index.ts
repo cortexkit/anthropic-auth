@@ -91,6 +91,7 @@ export {
   resolveClaudeModelCapabilities,
   resolveClaudeModelTokenLimits,
 } from './model-capabilities.ts'
+export * from './model-facts.ts'
 export * from './model-remap.ts'
 export * from './models.ts'
 export * from './native-account-refusal.ts'

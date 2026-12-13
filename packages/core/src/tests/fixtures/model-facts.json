@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "catalog_version": 42,
+  "resolved_at_ms": 123,
+  "models": {
+    "anthropic/claude-fable-5-1": {
+      "name": "Catalog Fable Existing",
+      "limit": { "context": 654321, "output": 54321 },
+      "input_modalities": ["pdf"],
+      "reasoning_options": ["medium", "minimal", "infinite"]
+    },
+    "anthropic/claude-fable-5-2": {
+      "name": "Catalog Fable Added",
+      "limit": { "context": -8, "output": 42000 },
+      "input_modalities": ["image", "pdf"],
+      "reasoning_options": ["max", "infinite", "low"]
+    },
+    "anthropic/claude-opus-4-8": {
+      "reasoning_options": ["low", "xhigh", "max"]
+    },
+    "anthropic/claude-opus-4-5": {
+      "name": 17,
+      "limit": { "context": 1.5, "output": 0 },
+      "input_modalities": ["text", 3],
+      "reasoning_options": null
+    },
+    "anthropic/claude-haiku-5-5": {
+      "reasoning_options": []
+    },
+    "other/claude-mythos-5-2": { "name": "Not Anthropic" }
+  },
+  "sign_ins": {
+    "unused": {
+      "anthropic/claude-mythos-5-2": { "name": "Not an Anthropic login" }
+    }
+  }
+}

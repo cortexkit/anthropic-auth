@@ -17,6 +17,7 @@ import {
   type NativeAccountSnapshot,
   type NativeCustodyClient,
   nativeAccountCanServe,
+  readModelFacts,
   readNativeEnrollmentMode,
   resolveClaudeModelCapabilities,
   sessionCacheActivity,
@@ -42,6 +43,7 @@ import {
   isPiLaneStartMessage,
   stripPiLaneStartNonce,
 } from './lane-start.ts'
+import { applyPiModelFacts } from './model-facts.ts'
 import {
   closePiNativeRuntime,
   getPiNativeRuntime,
@@ -130,6 +132,7 @@ export default async function cortexKitPiAnthropicAuth(
     quotaWait?: PiQuotaWaitOptions
   } = {},
 ) {
+  const modelFacts = await readModelFacts()
   const storagePath = getPiAccountStoragePath()
   const quotaWait = options.quotaWait
   const native = getPiNativeRuntime(storagePath, {
@@ -468,6 +471,7 @@ export default async function cortexKitPiAnthropicAuth(
         (account) => account.type === 'oauth' && nativeAccountCanServe(account),
       )
     }
+    const models = applyPiModelFacts(configuration.models, modelFacts)
     const provider: Provider = {
       id: 'anthropic',
       name: 'Anthropic (CortexKit Native)',
@@ -489,7 +493,7 @@ export default async function cortexKitPiAnthropicAuth(
         },
       },
       getModels: () =>
-        (configuration.models ?? []).map((model) => ({
+        models.map((model) => ({
           ...model,
           provider: 'anthropic',
           api: configuration.api,
