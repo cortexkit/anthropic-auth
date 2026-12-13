@@ -190,6 +190,36 @@ describe('Pi request output limits', () => {
   })
 
   test.each([
+    ['lowers the initial allowance', 4097, 8192, undefined, 4097, 3073],
+    ['lowers the hook allowance', 4097, 1024, 8192, 4097, 3073],
+    ['is above the hook allowance', 4098, 8192, 4097, 4097, 4096],
+    ['sets the default allowance', 4097, undefined, undefined, 4097, 4096],
+  ] as const)(
+    'fits manual thinking when the hosted limit %s',
+    async (_, hostedOutputLimit, maxTokens, hookLimit, expectedLimit, budget) => {
+      const { bodyText } = await buildAnthropicRequest(
+        'claude-sonnet-4-5',
+        context,
+        { maxTokens, reasoning: 'low' },
+        defaultCache,
+        false,
+        undefined,
+        {
+          hostedOutputLimit,
+          onPayload:
+            hookLimit === undefined
+              ? undefined
+              : (body) => ({ ...body, max_tokens: hookLimit }),
+        },
+      )
+      expect(JSON.parse(bodyText)).toMatchObject({
+        max_tokens: expectedLimit,
+        thinking: { type: 'enabled', budget_tokens: budget },
+      })
+    },
+  )
+
+  test.each([
     { route: 'OAuth', apiKey: false },
     { route: 'paid API key', apiKey: true },
   ])(

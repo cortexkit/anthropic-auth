@@ -1190,12 +1190,20 @@ export async function buildAnthropicRequest(
       `Anthropic accepts at most 4 cache breakpoints; the onPayload hook left ${breakpoints}`,
     )
   // Apply output caps and fit thinking after any edits from the payload hook.
-  // Use the request's own session, not the head that supplied fork history.
+  // The hosted cap also binds if it lowered the initial allowance and the
+  // body still uses that limit after the hook.
+  const hostedCapBinds =
+    hostedOutputLimit !== undefined &&
+    (hostedOutputLimit < body.max_tokens ||
+      (hostedOutputLimit === body.max_tokens &&
+        outputLimit < requestedMaxTokens))
   if (hostedOutputLimit !== undefined)
     body.max_tokens = Math.min(body.max_tokens, hostedOutputLimit)
+  // Use the request's own session, not the head that supplied fork history.
   const runCap = readRunOutputCap(options?.sessionId)
-  if (runCap !== null && runCap < body.max_tokens) body.max_tokens = runCap
-  fitManualThinking(body)
+  const runCapBinds = runCap !== null && runCap < body.max_tokens
+  if (runCapBinds) body.max_tokens = runCap
+  fitManualThinking(body, hostedCapBinds || runCapBinds)
   if (
     controls.cacheDiagnosticsPreviousMessageId !== undefined &&
     selectClaudeCodeBetas(body).split(',').includes(CACHE_DIAGNOSTICS_BETA)
