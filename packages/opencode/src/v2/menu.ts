@@ -93,7 +93,8 @@ const formatAccountStatus = (
   account: NativeAccountSnapshot['accounts'][number],
 ) => {
   const role = account.id === 'main' ? 'main' : 'fallback'
-  const details = `${account.enabled ? 'enabled' : 'disabled'}, ${account.type}, ${account.source}${account.state ? `, ${formatNativeAccountState(account)}` : ''}`
+  const tier = formatOAuthAccountTier(account.profile)
+  const details = `${account.enabled ? 'enabled' : 'disabled'}, ${account.type}, ${account.source}${account.state ? `, ${formatNativeAccountState(account)}` : ''}${tier ? ` — ${tier}` : ''}`
   // A label is the user's name for the account, so the route id goes on its
   // own line. Without a label the role (and a fallback's route id) is the
   // name, printed once.
