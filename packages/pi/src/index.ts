@@ -57,6 +57,7 @@ import { CORTEXKIT_ANTHROPIC_MESSAGES_API } from './provider-api.ts'
 import type { PiQuotaWaitOptions } from './quota-wait.ts'
 import {
   beginPiPrimaryTurn,
+  clearPiStickyQuotaRefusals,
   clearPiStickyQuotaRetries,
   endPiPrimaryTurn,
   forgetPiMessageThread,
@@ -249,6 +250,7 @@ export default async function cortexKitPiAnthropicAuth(
     endPiPrimaryTurn(storagePath, sessionId, true)
     if (sessionId) {
       clearPiStickyQuotaRetries(storagePath, sessionId)
+      clearPiStickyQuotaRefusals(storagePath, sessionId)
       effortSessionManagers.delete(sessionId)
       piForkEffortSnapshots.forget(sessionId)
       forgetPiLaneStarts(sessionId)

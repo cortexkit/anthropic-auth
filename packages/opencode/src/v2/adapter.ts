@@ -118,7 +118,7 @@ import {
 } from '../effort-history'
 import { LANE_START_REQUEST_HEADER } from '../lane-start'
 import { requireOAuthDestination } from '../oauth-destination'
-import { isAuxiliaryAgent } from '../request-class'
+import { isAuxiliaryAgent, isMainAnthropicStep } from '../request-class'
 import {
   createStrippedStream,
   NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
@@ -569,6 +569,10 @@ export interface NativeAnthropicSource<Q, P> {
     input: NativeAnthropicAttemptContext<P>,
     outcome: NativeAnthropicAttemptOutcome,
   ) => Promise<void> | void
+  readonly onResendStreamEnd?: (
+    input: NativeAnthropicAttemptContext<P>,
+    rateLimited: boolean,
+  ) => void
   /**
    * Whether request dumps are enabled in the current custody mode's settings.
    * The adapter consults this before writing any dump, so a stale global flag
@@ -895,12 +899,16 @@ function observeUnjoinedReply(
   response: Response,
   settle: (() => void) | undefined,
   paidJson?: (completed: boolean) => void,
+  resendAccepted?: (rateLimited: boolean) => void,
 ): Response {
   if (
     !response.body ||
-    (paidJson ? !response.ok : !settle || response.status !== 200)
+    (paidJson || resendAccepted
+      ? !response.ok
+      : !settle || response.status !== 200)
   ) {
     paidJson?.(false)
+    resendAccepted?.(false)
     return response
   }
   const contentType = response.headers.get('content-type') ?? ''
@@ -916,11 +924,25 @@ function observeUnjoinedReply(
   let hasStopReason = false
   let observing = true
   let completed = false
+  let rateLimited = false
   const inspectFrame = (frame: Uint8Array) => {
     const { event, data } = parseSseFrame(
       decodeSseFrame(frame, { streamStart }),
     )
     streamStart = false
+    if (
+      resendAccepted &&
+      data &&
+      (event === 'error' || data.includes('rate_limit_error'))
+    ) {
+      const payload = parseJson(data)
+      if (
+        isRecord(payload) &&
+        isRecord(payload.error) &&
+        payload.error.type === 'rate_limit_error'
+      )
+        rateLimited = true
+    }
     if (event === 'error') observing = false
     if (!observing || !data || data === '[DONE]') return
     const payload = parseJson(data)
@@ -976,12 +998,21 @@ function observeUnjoinedReply(
       }
     },
   })
-  if (paidJson) {
+  if (paidJson || resendAccepted) {
     // Settle even if a body read fails or the host cancels before JSON EOF.
-    void response.body.pipeTo(observer.writable).then(
-      () => paidJson(completed),
-      () => paidJson(false),
-    )
+    void response.body
+      .pipeTo(observer.writable)
+      .then(
+        () => {
+          paidJson?.(completed)
+          resendAccepted?.(rateLimited)
+        },
+        () => {
+          paidJson?.(false)
+          resendAccepted?.(rateLimited)
+        },
+      )
+      .catch(() => {})
     return copyStreamResponseTiming(
       response,
       new Response(observer.readable, response),
@@ -1676,12 +1707,10 @@ export function createNativeAnthropicAdapter<Q, P>(
     let headers = new Headers(request.headers)
     if (data.route === 'api') applyCustomHeaders(headers)
     const correlation = takeInternalHeaders(headers)
-    const primary =
-      attempt.kind === 'primary' &&
-      !isAuxiliaryAgent(attempt.agent) &&
-      attempt.agent !== 'cachekeep' &&
-      attempt.agent !== 'compaction' &&
-      correlation[LANE_START_REQUEST_HEADER] !== '1'
+    const primary = isMainAnthropicStep(
+      attempt,
+      correlation[LANE_START_REQUEST_HEADER] === '1',
+    )
     const primaryMarker = {}
     const originalBody =
       request.body === null ? undefined : await readBodyText(request, signal)
@@ -3014,6 +3043,19 @@ export function createNativeAnthropicAdapter<Q, P>(
               ).catch(() => {})
             } catch {}
           }
+          if (
+            sourceResend &&
+            upstream &&
+            safe.ok &&
+            safe.headers.get('content-type')?.includes('text/event-stream') &&
+            source.onResendStreamEnd
+          )
+            return observeUnjoinedReply(
+              safe,
+              undefined,
+              undefined,
+              (rateLimited) => source.onResendStreamEnd?.(context, rateLimited),
+            )
           return safe
         },
       }

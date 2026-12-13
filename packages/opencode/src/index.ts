@@ -256,6 +256,7 @@ import {
   routingHasHeldAccount,
   STICKY_ROUTING_MAIN_ACCOUNT_ID,
   type StickyQuotaBlocker,
+  StickyQuotaRefusals,
   StickyQuotaRetryCounter,
   type StickyRouteCandidate,
   StickySessionRouter,
@@ -913,6 +914,13 @@ type StickyOAuthLogin = Pick<
   NativeAccountView,
   'accountIdentity' | 'credentialId' | 'binding'
 >
+
+const stickyOAuthLoginKey = (account: StickyOAuthLogin) =>
+  JSON.stringify([
+    account.accountIdentity,
+    account.credentialId ?? 'local',
+    nativeLocalQuotaLineage(account.binding),
+  ])
 
 type MainQuotaIdentityBinding = {
   quotaKey: string | undefined
@@ -2290,6 +2298,7 @@ const anthropicAuthPlugin = async (
   const effortPlanTracker = new OpenCodeEffortPlanTracker()
   const billingLineageTracker = new BillingLineageTracker()
   const stickyQuotaRetries = new StickyQuotaRetryCounter()
+  const stickyQuotaRefusals = new StickyQuotaRefusals(runtimeNow)
   const desktopNoticeMessageIds = new Map<string, Set<string>>()
   const pendingRoundDesktopNotices = new Map<string, string>()
   const desktopNoticeIdle = new Map<string, object>()
@@ -6521,6 +6530,7 @@ const anthropicAuthPlugin = async (
 
       if (value.type === 'session.deleted') {
         rounds.forgetSession(sessionId)
+        stickyQuotaRefusals.clear(sessionId)
         roundAccounts.delete(sessionId)
         roundNotices.forget(sessionId)
         pendingRoundDesktopNotices.delete(sessionId)
@@ -7494,9 +7504,34 @@ const anthropicAuthPlugin = async (
             laneStartRequest = false,
             mainQuotaIdentity?: MainQuotaIdentityBinding,
             scopedAttempt?: NativeCustodyReceipt,
-            onResponseLogin?: (login: StickyOAuthLogin) => void,
+            onUpstreamResponse?: (
+              login: StickyOAuthLogin,
+              status: number,
+              headers: Headers,
+              model: string | undefined,
+              attemptedOverage: boolean,
+            ) => void,
           ) {
             assertNotCustodyTombstone(accessToken, 'anthropic')
+            const observeStickyReply = (
+              payer: NativeOAuthAuthorization,
+              status: number,
+              headers: Headers,
+              model: string | undefined,
+            ) =>
+              onUpstreamResponse?.(
+                {
+                  accountIdentity: payer.scopedAttempt
+                    ? payer.scopedAttempt.assertedAccountIdentity
+                    : payer.localSubject?.binding.identity,
+                  credentialId: payer.scopedAttempt?.credentialId,
+                  binding: payer.localSubject?.binding,
+                },
+                status,
+                headers,
+                model,
+                !!payer.extraUsage,
+              )
             // The URL comes from the host's provider configuration, which a
             // project file in an opened repository can set. Refuse any
             // destination other than Anthropic before authorizing a token,
@@ -8500,6 +8535,12 @@ const anthropicAuthPlugin = async (
                       response.status,
                       response.headers,
                     )
+                    observeStickyReply(
+                      payer,
+                      response.status,
+                      response.headers,
+                      modelForIdentity,
+                    )
                   } catch (error) {
                     if (error === replan) throw error
                     const safe = scope.redactError(error)
@@ -8837,14 +8878,25 @@ const anthropicAuthPlugin = async (
                         },
                       }),
                     errorSecrets: [nextAuthorization.accessToken],
-                    ...(nextAuthorization.extraUsageEnabled && {
-                      onUpstreamResponse: (status: number, headers: Headers) =>
+                    ...((nextAuthorization.extraUsageEnabled ||
+                      onUpstreamResponse) && {
+                      onUpstreamResponse: (
+                        status: number,
+                        headers: Headers,
+                      ) => {
                         observeExtraUsageSend(
                           nextAuthorization,
                           modelForIdentity,
                           status,
                           headers,
-                        ),
+                        )
+                        observeStickyReply(
+                          nextAuthorization,
+                          status,
+                          headers,
+                          modelForIdentity,
+                        )
+                      },
                     }),
                     onUpstreamStatus: (status) => {
                       routingStatus = status
@@ -9045,6 +9097,13 @@ const anthropicAuthPlugin = async (
                         if (billing) reportAnthropicBillingFailure(billing)
                       },
                       observeResendResponse: (response, model, chain) => {
+                        if (response.ok)
+                          observeStickyReply(
+                            payer,
+                            response.status,
+                            response.headers,
+                            model,
+                          )
                         const billing = resendBilling(model, chain)
                         return billing
                           ? observeAnthropicBillingResponse(billing, response)
@@ -9220,11 +9279,6 @@ const anthropicAuthPlugin = async (
                     )
                 })
               }
-              onResponseLogin?.({
-                accountIdentity: nativeAuthorization.accountIdentity,
-                credentialId: nativeAuthorization.scopedAttempt?.credentialId,
-                binding: nativeAuthorization.localSubject?.binding,
-              })
               return response
             }).finally(() => roundTurn?.pause())
           }
@@ -10701,6 +10755,12 @@ const anthropicAuthPlugin = async (
                 )
               }
               const routingModelId = requestModelId
+              const mainStep =
+                !laneStartRequest &&
+                requestClass === 'main' &&
+                billingRequestKind === 'primary'
+              if (sessionId && mainStep)
+                stickyQuotaRefusals.select(sessionId, requestModel)
               let countedRequest = false
               function countSessionRequest() {
                 if (!replayableRequest || countedRequest) return
@@ -10723,12 +10783,19 @@ const anthropicAuthPlugin = async (
               async function askSharedRouting(
                 routingSessionId: string,
                 maxInRequestMs = 240_000,
+                omit?: (snapshot: NativeAccountSnapshot) => ReadonlySet<string>,
               ) {
+                const offers = (view: NativeAccountSnapshot) => {
+                  const omitted = omit?.(view)
+                  return routingCandidates(view.accounts).filter(
+                    (row) => !omitted?.has(row.id),
+                  )
+                }
                 const snapshot = await nativeAccounts.read(routingModelId)
                 const routing = await currentStickyRouting()
                 const assignment =
                   await routing.router.readAssignment(routingSessionId)
-                const candidates = routingCandidates(snapshot.accounts)
+                const candidates = offers(snapshot)
                 init?.signal?.throwIfAborted()
                 const probed = hasSharedRouting()
                 const advice = await routingRelay.accountFor(
@@ -10737,12 +10804,7 @@ const anthropicAuthPlugin = async (
                   candidates,
                   {
                     requestId: hostRequestId,
-                    step:
-                      !laneStartRequest &&
-                      requestClass === 'main' &&
-                      billingRequestKind === 'primary'
-                        ? 'main'
-                        : undefined,
+                    step: mainStep ? 'main' : undefined,
                     capacityWait: { maxInRequestMs },
                     waitsForSelection:
                       maxInRequestMs > 0 &&
@@ -10755,7 +10817,7 @@ const anthropicAuthPlugin = async (
                       ),
                     refreshSelectionOffer: async () => {
                       const fresh = await nativeAccounts.read(routingModelId)
-                      const candidates = routingCandidates(fresh.accounts)
+                      const candidates = offers(fresh)
                       return {
                         candidates,
                         warmCredentialId: routingWarmCredential(
@@ -10769,7 +10831,7 @@ const anthropicAuthPlugin = async (
                     },
                     signal: init?.signal ?? undefined,
                     warmCredentialId: routingWarmCredential(
-                      snapshot.accounts,
+                      omit ? candidates : snapshot.accounts,
                       assignment,
                       routingSessionId,
                     ),
@@ -10782,7 +10844,7 @@ const anthropicAuthPlugin = async (
                   : snapshot
                 const account =
                   advice &&
-                  routingCandidates(current.accounts).find((row) =>
+                  offers(current).find((row) =>
                     routingChoiceMatches(advice, row),
                   )
                 return { advice, account, snapshot: current, routing, probed }
@@ -11335,8 +11397,46 @@ const anthropicAuthPlugin = async (
                     mainQuotaIdentity: requestMainQuotaIdentity,
                   })
                   const startedWithSharedRouting = hasSharedRouting()
-                  const { snapshot, advice, account } =
-                    await askSharedRouting(sessionId)
+                  const refusalScope = (login: StickyOAuthLogin) => ({
+                    sessionId,
+                    login: stickyOAuthLoginKey(login),
+                    modelId: requestModel,
+                  })
+                  const hasStickyAlternative = (
+                    excluded: ReadonlySet<string>,
+                  ) =>
+                    stickyRoutes.candidates.some(
+                      (candidate) =>
+                        !excluded.has(candidate.accountId) &&
+                        stickyRouteCandidateWeight({
+                          candidate,
+                          family,
+                          modelId: routingModelId,
+                          storage: stickyRoutes.storage,
+                        }) > 0,
+                    )
+                  const omitSpentLogin = (view: NativeAccountSnapshot) => {
+                    if (!mainStep) return new Set<string>()
+                    const spent = new Set(
+                      view.accounts
+                        .filter(
+                          (account) =>
+                            stickyQuotaRefusals.shouldLeave(
+                              refusalScope(account),
+                            ) && !retryQuotaBlocked(account, view),
+                        )
+                        .map((account) => account.id),
+                    )
+                    return spent.size && hasStickyAlternative(spent)
+                      ? spent
+                      : new Set<string>()
+                  }
+                  const { snapshot, advice, account } = await askSharedRouting(
+                    sessionId,
+                    240_000,
+                    omitSpentLogin,
+                  )
+                  const omittedOnRequest = omitSpentLogin(snapshot)
                   const credentialCanServe = (account: NativeAccountView) =>
                     // Advice can override local quota policy, not a missing credential.
                     nativeAccountCanServe(account) &&
@@ -11354,7 +11454,7 @@ const anthropicAuthPlugin = async (
                     }
                   }
                   const resolveRoute = async (
-                    excludeAccountIds?: Set<string>,
+                    excludeAccountIds = omittedOnRequest,
                   ) => {
                     const routing = await currentStickyRouting()
                     const advised = advisedAccountId
@@ -11381,7 +11481,7 @@ const anthropicAuthPlugin = async (
                           ? Buffer.byteLength(init.body)
                           : 1,
                       preferredAccountId,
-                      preferWarmRetryAccount: !!excludeAccountIds,
+                      preferWarmRetryAccount: excludeAccountIds.size > 0,
                       excludeAccountIds,
                       ...(advised && {
                         preserveOnNoCandidate: true,
@@ -11520,10 +11620,45 @@ const anthropicAuthPlugin = async (
                   if (resolution && route) {
                     stickyRouteSelected = true
                     let servedLogin: StickyOAuthLogin | undefined
+                    let observedRefusal:
+                      | {
+                          headers: Headers
+                          model?: string
+                          at: number
+                          generation: number | undefined
+                        }
+                      | undefined
+                    const chargeRefusal = (quota?: OAuthQuotaSnapshot) => {
+                      if (!servedLogin || !observedRefusal) return false
+                      const scope = refusalScope(servedLogin)
+                      const charged = stickyQuotaRefusals.observe(
+                        { ...scope, generation: observedRefusal.generation },
+                        429,
+                        observedRefusal.headers,
+                        quota,
+                        observedRefusal.model,
+                        observedRefusal.at,
+                      )
+                      observedRefusal = undefined
+                      return charged && stickyQuotaRefusals.shouldLeave(scope)
+                    }
                     const sendRoute = async (
                       selected: StickyOAuthRoute,
                       retry: boolean,
                     ) => {
+                      servedLogin = undefined
+                      observedRefusal = undefined
+                      const chosen = snapshot.accounts.find(
+                        (row) => row.id === selected.id,
+                      )
+                      const generation =
+                        mainStep && chosen
+                          ? stickyQuotaRefusals.select(
+                              sessionId,
+                              requestModel,
+                              stickyOAuthLoginKey(chosen),
+                            )
+                          : undefined
                       let mainQuotaIdentity =
                         selected.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
                           ? requestMainQuotaIdentity
@@ -11595,8 +11730,30 @@ const anthropicAuthPlugin = async (
                         laneStartRequest,
                         mainQuotaIdentity,
                         scopedAttempt,
-                        (login) => {
+                        (login, status, headers, model, attemptedOverage) => {
                           servedLogin = login
+                          if (
+                            login.accountIdentity &&
+                            mainStep &&
+                            !init?.signal?.aborted &&
+                            !(status === 429 && attemptedOverage)
+                          ) {
+                            if (status === 429)
+                              observedRefusal = {
+                                headers,
+                                model,
+                                at: runtimeNow(),
+                                generation,
+                              }
+                            else if (status >= 200 && status < 300) {
+                              observedRefusal = undefined
+                              stickyQuotaRefusals.observe(
+                                { ...refusalScope(login), generation },
+                                status,
+                                headers,
+                              )
+                            }
+                          }
                         },
                       )
                     }
@@ -11757,6 +11914,23 @@ const anthropicAuthPlugin = async (
 
                     let migrate =
                       inspected.response.status === 403 || permanentAuthFailure
+                    let leaveUnconfirmed = false
+                    let turnBudgetSpent = false
+                    const shortRetain = async () =>
+                      completeRoute(
+                        sent.route,
+                        reportHostWait(
+                          await withStickyRetryAfter(
+                            inspected.response,
+                            sessionId,
+                            60,
+                            inspected.streamingRateLimit,
+                            cacheDiagnosticsResponses,
+                            true,
+                          ),
+                          'rate_limited',
+                        ),
+                      )
                     if (
                       inspected.response.status === 429 ||
                       inspected.streamingRateLimit
@@ -11798,6 +11972,25 @@ const anthropicAuthPlugin = async (
                           turnId: turnId ?? sessionId,
                           accountId: route.id,
                         },
+                        unconfirmedRetryLimit: (turnLimit) => {
+                          turnBudgetSpent = turnLimit
+                          if (!observedRefusal || !servedLogin) return undefined
+                          const login = stickyOAuthLoginKey(servedLogin)
+                          const excluded = new Set([
+                            sent.route.id,
+                            ...snapshot.accounts
+                              .filter(
+                                (account) =>
+                                  stickyOAuthLoginKey(account) === login,
+                              )
+                              .map((account) => account.id),
+                          ])
+                          const spent = chargeRefusal(quota)
+                          if (!hasStickyAlternative(excluded)) return undefined
+                          leaveUnconfirmed =
+                            spent && omitSpentLogin(snapshot).size > 0
+                          return leaveUnconfirmed
+                        },
                         holdUntil: sessionCacheActivity.holdUntil(
                           sessionId,
                           route.id,
@@ -11825,22 +12018,7 @@ const anthropicAuthPlugin = async (
                           ),
                         )
                       }
-                      if (decision.action === 'retain') {
-                        return completeRoute(
-                          route,
-                          reportHostWait(
-                            await withStickyRetryAfter(
-                              inspected.response,
-                              sessionId,
-                              60,
-                              inspected.streamingRateLimit,
-                              cacheDiagnosticsResponses,
-                              true,
-                            ),
-                            'rate_limited',
-                          ),
-                        )
-                      }
+                      if (decision.action === 'retain') return shortRetain()
                       migrate = decision.action === 'migrate'
                     }
 
@@ -11867,17 +12045,42 @@ const anthropicAuthPlugin = async (
                             nativeLocalQuotaLineage(failed.binding) ===
                               nativeLocalQuotaLineage(account.binding)
                           : routeId === failedRouteId
-                      stickyRoutes = await buildStickyOAuthRoutes({
-                        sessionId,
-                        storage: stickyRoutes.storage,
-                        mainAccessToken: auth.access,
-                        mainRefreshToken: auth.refresh,
-                        mainPolicyDenied:
-                          auth.modelDenied || auth.credentialUnavailable,
-                        mainCredentialUnavailable: auth.credentialUnavailable,
-                        requestedModelId: routingModelId,
-                        mainQuotaIdentity: requestMainQuotaIdentity,
-                      })
+                      const rebuildRetryRoutes = () =>
+                        buildStickyOAuthRoutes({
+                          sessionId,
+                          storage: stickyRoutes.storage,
+                          mainAccessToken: auth.access,
+                          mainRefreshToken: auth.refresh,
+                          mainPolicyDenied:
+                            auth.modelDenied || auth.credentialUnavailable,
+                          mainCredentialUnavailable: auth.credentialUnavailable,
+                          requestedModelId: routingModelId,
+                          mainQuotaIdentity: requestMainQuotaIdentity,
+                        })
+                      stickyRoutes = await rebuildRetryRoutes()
+                      const refreshedAccounts = leaveUnconfirmed
+                        ? (await nativeAccounts.read(routingModelId)).accounts
+                        : undefined
+                      if (
+                        refreshedAccounts &&
+                        !hasStickyAlternative(
+                          new Set(
+                            stickyRoutes.allRoutes.flatMap(({ id }) =>
+                              isFailedLogin(
+                                id,
+                                refreshedAccounts.find(
+                                  (account) => account.id === id,
+                                ),
+                              )
+                                ? [id]
+                                : [],
+                            ),
+                          ),
+                        )
+                      ) {
+                        if (!turnBudgetSpent) return shortRetain()
+                        leaveUnconfirmed = false
+                      }
                       // A skipped shared-routing retry is not permission to spend.
                       let allowPaidFallback = !startedWithSharedRouting
                       advisedAccountId = undefined
@@ -11888,13 +12091,21 @@ const anthropicAuthPlugin = async (
                           account,
                           snapshot,
                           probed,
-                        } = await askSharedRouting(sessionId, 0)
+                        } = await askSharedRouting(
+                          sessionId,
+                          0,
+                          leaveUnconfirmed ? omitSpentLogin : undefined,
+                        )
                         retrySnapshot = snapshot
                         allowPaidFallback = probed && !retryAdvice
                         if (retryAdvice) {
                           if (account && credentialCanServe(account)) {
                             const failed = isFailedLogin(account.id, account)
-                            if (retryAdvice.hold && failed) {
+                            if (
+                              retryAdvice.hold &&
+                              failed &&
+                              !leaveUnconfirmed
+                            ) {
                               return routingHoldResponse(
                                 retryAdvice.hold.retry_after_ms,
                               )
@@ -11912,11 +12123,17 @@ const anthropicAuthPlugin = async (
                               'unknown account, credential or retry policy',
                             )
                         }
+                        if (leaveUnconfirmed && !advisedAccountId) {
+                          // The offer may have changed while routing was answering.
+                          stickyRoutes = await rebuildRetryRoutes()
+                          retrySnapshot =
+                            await nativeAccounts.read(routingModelId)
+                        }
                       }
-                      const retryAccounts = (
-                        retrySnapshot ??
-                        (await nativeAccounts.read(routingModelId))
-                      ).accounts
+                      const retryAccounts =
+                        retrySnapshot?.accounts ??
+                        refreshedAccounts ??
+                        (await nativeAccounts.read(routingModelId)).accounts
                       const excludedRouteIds = new Set(
                         stickyRoutes.allRoutes.flatMap(({ id }) =>
                           isFailedLogin(
@@ -11927,6 +12144,14 @@ const anthropicAuthPlugin = async (
                             : [],
                         ),
                       )
+                      if (
+                        leaveUnconfirmed &&
+                        !advisedAccountId &&
+                        !hasStickyAlternative(excludedRouteIds)
+                      ) {
+                        if (!turnBudgetSpent) return shortRetain()
+                        leaveUnconfirmed = false
+                      }
                       const alternatives = stickyRoutes.candidates.filter(
                         (candidate) =>
                           !excludedRouteIds.has(candidate.accountId),
@@ -11951,6 +12176,7 @@ const anthropicAuthPlugin = async (
                             excludedRouteIds,
                           )
                           if (migrated) {
+                            chargeRefusal(migrated.route.quota)
                             return completeRoute(
                               migrated.route,
                               migrated.response,
@@ -11958,6 +12184,7 @@ const anthropicAuthPlugin = async (
                           }
                         }
                       } else if (
+                        !leaveUnconfirmed &&
                         allowPaidFallback &&
                         (inspected.response.status === 429 ||
                           inspected.streamingRateLimit) &&
@@ -12011,6 +12238,7 @@ const anthropicAuthPlugin = async (
                           )
                           if (result) {
                             stickyQuotaRetries.clear(sessionId)
+                            if (mainStep) stickyQuotaRefusals.clear(sessionId)
                             trace.done('return_sticky_migration_fallback', {
                               status: result.status,
                             })
@@ -12018,6 +12246,8 @@ const anthropicAuthPlugin = async (
                           }
                         }
                       }
+                      if (leaveUnconfirmed && !turnBudgetSpent)
+                        return shortRetain()
                     }
                     if (
                       inspected.response.status === 429 &&

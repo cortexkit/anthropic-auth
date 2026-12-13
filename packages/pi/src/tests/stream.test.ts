@@ -4446,7 +4446,25 @@ describe('Pi API fallback routing helpers', () => {
       | 'throw'
       | 'reject'
       | 'pending',
+    scenario?:
+      | 'acceptance'
+      | 'model change'
+      | 'one-hour expiry'
+      | 'auxiliary'
+      | 'single'
+      | 'single parity'
+      | 'changing pool'
+      | 'thalamus'
+      | 'thalamus removed on new turn'
+      | 'thalamus removed on same turn',
   ) => {
+    const singleEligible = scenario === 'single' || scenario === 'single parity'
+    const changingPool = scenario === 'changing pool'
+    const removedOnRetry =
+      scenario === 'thalamus removed on new turn' ||
+      scenario === 'thalamus removed on same turn'
+    const sameTurn = scenario === 'thalamus removed on same turn'
+    const shared = scenario === 'thalamus' || removedOnRetry
     tempDir = await mkdtemp(join(tmpdir(), 'pi-sticky-weekly-'))
     const storagePath = join(tempDir, 'anthropic-auth.json')
     process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
@@ -4475,10 +4493,13 @@ describe('Pi API fallback routing helpers', () => {
         main: { type: 'opencode', provider: 'anthropic' },
         quota: {
           enabled: true,
+          ...(singleEligible && { minimumRemaining: { five_hour: 20 } }),
           mainQuota: { ...quota(0), accountIdentity: 'main-account' },
           mainQuotaCheckedAt: checkedAt,
         },
-        routing: { mode: 'sticky-balanced' },
+        routing: {
+          mode: shared ? 'main-first' : 'sticky-balanced',
+        },
         accounts: [
           {
             id: 'full',
@@ -4513,11 +4534,19 @@ describe('Pi API fallback routing helpers', () => {
         ],
       },
       storagePath,
+      // Start the removal case with only the two logins offered to routing.
+      { primary: !removedOnRetry },
     )
     const authorizations: string[] = []
     const usageRequests: string[] = []
     const reports: Record<string, unknown>[] = []
+    const asks: Record<string, unknown>[] = []
     const sessions: string[] = []
+    let accept = false
+    let returnedRemovedLogin = false
+    type Offer = { account_id: string; credential_id: string }
+    const offered = (ask: Record<string, unknown> | undefined) =>
+      (ask?.candidates as { accounts: Offer[] } | undefined)?.accounts
     if (reporting) {
       delete globals[routingKey]
       if (reporting !== 'no-accessor')
@@ -4525,6 +4554,30 @@ describe('Pi API fallback routing helpers', () => {
           sessions.push(sessionId)
           if (reporting === 'throw') throw new Error('routing unavailable')
           return {
+            ...(shared && {
+              accountFor: async (ask: Record<string, unknown>) => {
+                asks.push(ask)
+                const snapshot = await getPiNativeRuntime(storagePath).view()
+                const identities = ['full', 'room'].map(
+                  (id) =>
+                    snapshot.accounts.find((account) => account.id === id)
+                      ?.accountIdentity,
+                )
+                const answer =
+                  offered(ask)?.find(
+                    (row) => row.account_id === identities[0],
+                  ) ??
+                  offered(ask)?.find((row) => row.account_id === identities[1])
+                if (removedOnRetry && asks.length === 4) {
+                  returnedRemovedLogin =
+                    !!answer && answer.account_id === identities[1]
+                  await (
+                    await getPiNativeRuntime(storagePath).service()
+                  ).remove('room')
+                }
+                return answer
+              },
+            }),
             report: (payload: Record<string, unknown>) => {
               if (reporting === 'reject')
                 return Promise.reject(new Error('routing unavailable'))
@@ -4547,17 +4600,32 @@ describe('Pi API fallback routing helpers', () => {
               // when the quota snapshot is refreshed between host retries.
               utilization:
                 retryBudget &&
-                reporting === 'unconfirmed' &&
+                (reporting === 'unconfirmed' ||
+                  singleEligible ||
+                  changingPool) &&
                 authorization === 'Bearer sk-ant-oat01-main-access'
                   ? 100
-                  : 0,
+                  : (singleEligible || changingPool) &&
+                      authorization.includes('room-access')
+                    ? 90
+                    : 0,
             },
             seven_day: { utilization: 10 },
           })
         }
         if (!url.includes('/v1/messages')) return Response.json({})
         authorizations.push(authorization)
-        if (retryBudget || authorization.includes('full-access'))
+        if (changingPool && authorizations.length === 3) {
+          const runtime = await getPiNativeRuntime(storagePath).service()
+          await runtime.updateSettings((settings) => ({
+            ...settings,
+            quota: {
+              ...(settings.quota as object),
+              minimumRemaining: { five_hour: 20 },
+            },
+          }))
+        }
+        if (!accept && (retryBudget || authorization.includes('full-access')))
           return Response.json(
             { error: { type: 'rate_limit_error' } },
             {
@@ -4610,6 +4678,7 @@ describe('Pi API fallback routing helpers', () => {
       },
     ) as unknown as typeof fetch
     let now = checkedAt
+    let refusalNow = checkedAt
     Date.now = mock(() => now)
     // Keep the quota rereads and their spacing without waiting on the wall clock.
     __setPiQuotaCallPauseForTest(async (ms) => {
@@ -4617,59 +4686,177 @@ describe('Pi API fallback routing helpers', () => {
     })
     if (retryBudget) {
       let pluginWaits = 0
-      const send = async (sessionId: string, timestamp: number) => {
+      const send = async (
+        sessionId: string,
+        timestamp: number,
+        model = anthropicModel,
+        summary = false,
+        expectedRetry = '60',
+      ) => {
         now += 10_000
         const start = authorizations.length
+        const context = {
+          ...anthropicContext,
+          messages: [{ role: 'user', content: 'hello', timestamp }],
+        }
+        const streamOptions = {
+          apiKey: 'sk-ant-oat01-main-access',
+          sessionId,
+          ...(summary && { cacheRetention: 'none' as const }),
+        }
+        if (singleEligible || changingPool || removedOnRetry) {
+          const response = await __executePiWithFallbackForTest({
+            model,
+            context,
+            streamOptions,
+            storagePath,
+            hostRequestId: `turn-${timestamp}`,
+            requestOrigin: 'agent-loop',
+            now: () => refusalNow,
+          })
+          expect(response.status).toBe(429)
+          expect(response.headers.get('retry-after')).toBe(expectedRetry)
+          expect(response.headers.get('retry-after-ms')).toBe(
+            expectedRetry === '60' ? '60000' : null,
+          )
+          await response.text()
+          return authorizations.slice(start)
+        }
         const stream = streamCortexKitAnthropic(
-          anthropicModel,
-          {
-            ...anthropicContext,
-            messages: [{ role: 'user', content: 'hello', timestamp }],
-          },
-          { apiKey: 'sk-ant-oat01-main-access', sessionId },
+          model,
+          context,
+          streamOptions,
           undefined,
           {
+            now: () => refusalNow,
             setTimeout: (() => {
               pluginWaits++
               throw new Error('Unconfirmed 429 must use the host retry')
             }) as unknown as typeof setTimeout,
           },
+          'agent-loop',
         )
         for await (const _event of stream) {
           /* Drain the failed host attempt. */
         }
-        expect((await stream.result()).stopReason).toBe('error')
+        expect((await stream.result()).stopReason).toBe(
+          accept ? 'stop' : 'error',
+        )
         return authorizations.slice(start)
       }
       const initial = (await send('pi-budget', 1))[0]
       if (!initial) throw new Error('Initial request did not reach an account')
-      expect(await send('pi-budget', 1)).toEqual([initial])
+      if (scenario === 'single parity' || changingPool) {
+        expect(await send('pi-budget', 1)).toEqual([initial])
+        expect(
+          await send('pi-budget', 1, anthropicModel, false, '900'),
+        ).toEqual([initial])
+        expect(await send('pi-budget', 2)).toEqual([initial])
+        return
+      }
+      if (scenario === 'auxiliary') {
+        expect(await send('pi-budget', 2, anthropicModel, true)).toEqual([
+          initial,
+        ])
+        expect(await send('pi-budget', 3)).toEqual([initial])
+        expect(await send('pi-budget', 4)).toEqual([
+          initial,
+          'Bearer sk-ant-oat01-room-access',
+        ])
+        return
+      }
+      expect(await send('pi-budget', sameTurn ? 1 : 2)).toEqual([initial])
+      if (scenario === 'single') {
+        expect(await send('pi-budget', 3)).toEqual([initial])
+        expect(await send('pi-budget', 4)).toEqual([initial])
+        const runtime = await getPiNativeRuntime(storagePath).service()
+        await runtime.updateSettings((settings) => ({
+          ...settings,
+          quota: {
+            ...(settings.quota as object),
+            minimumRemaining: { five_hour: 1 },
+          },
+        }))
+        expect(await send('pi-budget', 5)).toEqual([
+          'Bearer sk-ant-oat01-room-access',
+        ])
+        return
+      }
+      if (shared) {
+        expect(
+          await send(
+            'pi-budget',
+            sameTurn ? 1 : 3,
+            anthropicModel,
+            false,
+            sameTurn ? '900' : '60',
+          ),
+        ).toEqual([
+          initial,
+          ...(removedOnRetry ? [] : ['Bearer sk-ant-oat01-room-access']),
+        ])
+        expect(asks).toHaveLength(4)
+        const firstOffer = offered(asks[0])
+        const snapshot = await getPiNativeRuntime(storagePath).view()
+        const full = snapshot.accounts.find(
+          (account) => account.id === 'full',
+        )?.accountIdentity
+        if (removedOnRetry) {
+          expect(
+            snapshot.accounts.some((account) => account.id === 'room'),
+          ).toBe(false)
+          expect(returnedRemovedLogin).toBe(true)
+        }
+        expect(firstOffer?.map((row) => row.account_id)).toContain(full)
+        expect(
+          offered(asks.at(-1))?.map((row) => row.account_id),
+        ).not.toContain(full)
+        expect(asks.some((ask) => ask.mode === 'continue')).toBe(false)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(reports.some((report) => report.outcome === 'exhausted')).toBe(
+          false,
+        )
+        if (removedOnRetry && !sameTurn)
+          expect(await send('pi-budget', 3)).toEqual([initial])
+        return
+      }
+      if (scenario) {
+        if (scenario === 'acceptance') {
+          accept = true
+          expect(await send('pi-budget', 3)).toEqual([initial])
+          accept = false
+        } else if (scenario === 'model change') {
+          await send('pi-budget', 3, {
+            ...anthropicModel,
+            id: 'claude-sonnet-4-6',
+          })
+        } else {
+          refusalNow += 60 * 60_000
+        }
+        expect(await send('pi-budget', 4)).toEqual([initial])
+        expect(await send('pi-budget', 5)).toEqual([initial])
+        expect(await send('pi-budget', 6)).toEqual([
+          initial,
+          'Bearer sk-ant-oat01-room-access',
+        ])
+        return
+      }
       const other = (await send('pi-other-budget', 1))[0]
       if (!other)
         throw new Error('Independent session did not reach an account')
-      expect(await send('pi-budget', 2)).toEqual([initial])
-      expect(await send('pi-budget', 2)).toEqual([initial])
-      const moved = await send('pi-budget', 2)
+      const moved = await send('pi-budget', 3)
       expect(moved).toHaveLength(2)
       expect(moved[0]).toBe(initial)
       expect(moved[1]).not.toBe(initial)
       const replacement = moved[1]
       if (!replacement)
         throw new Error('Third refusal did not move to an account')
-      expect(await send('pi-budget', 2)).toEqual([replacement])
-      expect(await send('pi-budget', 2)).toEqual([replacement])
-      expect(await send('pi-budget', 2)).toEqual(
-        reporting === 'unconfirmed' ? [replacement] : [replacement, initial],
-      )
+      expect(await send('pi-budget', 4)).toEqual([replacement])
+      expect(await send('pi-budget', 5)).toEqual([replacement, initial])
       expect(await send('pi-other-budget', 1)).toEqual([other])
       expect(await send('pi-other-budget', 1)).toHaveLength(2)
       clearPiStickyQuotaRetries(storagePath, 'pi-budget')
-      if (reporting === 'unconfirmed') {
-        expect(await send('pi-budget', 2)).toEqual([])
-        expect(await send('pi-budget', 3)).toEqual([initial])
-      } else {
-        expect(await send('pi-budget', 2)).toEqual([initial])
-      }
+      expect(await send('pi-budget', 6)).toEqual([initial])
       expect(pluginWaits).toBe(0)
     } else {
       const stream = streamCortexKitAnthropic(
@@ -4905,9 +5092,48 @@ describe('Pi API fallback routing helpers', () => {
     await checkStickyQuotaReread(false)
   })
 
-  test('sticky-balanced Pi retries unconfirmed 429s twice per turn and account without a plugin wait', async () => {
+  test('issue #1032: sticky-balanced Pi moves on the third unconfirmed 429 across turns without a plugin wait', async () => {
     await checkStickyQuotaReread(false, true)
   })
+
+  test.each(['acceptance', 'model change', 'one-hour expiry'] as const)(
+    'Pi resets the unconfirmed 429 streak after %s',
+    async (scenario) => {
+      await checkStickyQuotaReread(false, true, undefined, scenario)
+    },
+  )
+
+  test('audit #1032: Pi short-retains the only eligible login before an alternate can serve', async () => {
+    await checkStickyQuotaReread(false, true, undefined, 'single')
+  })
+
+  test('2.22.0 single-login parity: Pi preserves both same-turn retry headers', async () => {
+    await checkStickyQuotaReread(false, true, undefined, 'single parity')
+  })
+
+  test('recheck #1032: Pi does not short-retain after the alternate is lost', async () => {
+    await checkStickyQuotaReread(false, true, undefined, 'changing pool')
+  })
+
+  test('audit #1032: Pi summaries do not charge the primary streak', async () => {
+    await checkStickyQuotaReread(false, true, undefined, 'auxiliary')
+  })
+
+  test('Pi main-first makes an ordinary Thalamus ask without the third unconfirmed refuser', async () => {
+    await checkStickyQuotaReread(false, true, 'unconfirmed', 'thalamus')
+  })
+
+  test.each(['new turn', 'same turn'] as const)(
+    'recheck2 #1032: Pi keeps the %s retry decision when Thalamus returns a removed login',
+    async (turn) => {
+      await checkStickyQuotaReread(
+        false,
+        true,
+        'unconfirmed',
+        `thalamus removed on ${turn}`,
+      )
+    },
+  )
 
   for (const maxSameAccountWait of ['15', 'max'] as const) {
     for (const window of ['5h', '7d', 'model-scoped'] as const) {

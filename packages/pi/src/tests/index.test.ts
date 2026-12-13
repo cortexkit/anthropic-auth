@@ -36,10 +36,17 @@ import {
 } from '../stream.ts'
 import {
   fixtureAccountIdentity,
-  saveNativePiFixture,
+  saveNativePiFixture as provisionNativePiFixture,
 } from './native-fixture.ts'
 
 let tempDir: string | undefined
+let fixtureWork: Promise<void> | undefined
+const nativeEnv = [
+  'PI_ANTHROPIC_AUTH_FILE',
+  'PI_CODING_AGENT_DIR',
+  'OPENCODE_ANTHROPIC_AUTH_STATE_FILE',
+] as const
+let previousNativeEnv: Array<string | undefined> = []
 const originalFetch = globalThis.fetch
 
 // Fable 5.1 is the family that carries mid-conversation effort markers, so it
@@ -58,18 +65,41 @@ const fableModel = {
 }
 const messagesUrl = `${fableModel.baseUrl}/v1/messages`
 
+function saveNativePiFixture(
+  ...args: Parameters<typeof provisionNativePiFixture>
+) {
+  fixtureWork = provisionNativePiFixture(...args)
+  return fixtureWork
+}
+
 beforeEach(async () => {
+  previousNativeEnv = nativeEnv.map((key) => process.env[key])
   tempDir = await mkdtemp(join(tmpdir(), 'pi-native-index-'))
   const storagePath = join(tempDir, 'anthropic-auth.json')
   process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
-  await saveNativePiFixture({ version: 1, accounts: [] }, storagePath)
+  process.env.PI_CODING_AGENT_DIR = tempDir
+  process.env.OPENCODE_ANTHROPIC_AUTH_STATE_FILE = join(
+    tempDir,
+    'anthropic-auth-state.json',
+  )
 })
 
 afterEach(async () => {
-  await closePiNativeRuntime(getPiAccountStoragePath())
+  const root = tempDir
+  const storagePath = getPiAccountStoragePath()
+  const pending = fixtureWork
+  fixtureWork = undefined
+  // A timed-out test may still be provisioning its disposable pool.
+  await pending?.catch(() => {})
+  await closePiNativeRuntime(storagePath)
+  if (root) await rm(root, { recursive: true, force: true })
+  if (tempDir !== root) return
   globalThis.fetch = originalFetch
-  delete process.env.PI_ANTHROPIC_AUTH_FILE
-  if (tempDir) await rm(tempDir, { recursive: true, force: true })
+  for (const [index, key] of nativeEnv.entries()) {
+    const previous = previousNativeEnv[index]
+    if (previous === undefined) delete process.env[key]
+    else process.env[key] = previous
+  }
   tempDir = undefined
 })
 
@@ -128,6 +158,7 @@ function mockPi() {
 test.each(['anthropic', 'other-provider'] as const)(
   'Pi turn start keeps the restored prefix until the %s request route is decided',
   async (route) => {
+    await saveNativePiFixture({ version: 1, accounts: [] })
     const key = Symbol.for('cortexkit.routing')
     const globals = globalThis as Record<symbol, unknown>
     const original = globals[key]
@@ -254,6 +285,8 @@ test('the keep-warm provider observer never transforms or refuses input', async 
 
 test('a Pi API-key request ends a restored target inside the request path without a turn hook', async () => {
   const storagePath = getPiAccountStoragePath()
+  // Initialize account storage before setting mainAccountId to the API account.
+  await saveNativePiFixture({ version: 1, accounts: [] }, storagePath)
   await saveNativePiFixture(
     {
       version: 1,
@@ -684,6 +717,7 @@ async function auditPiPrimaryHarness(
   suffix: string,
   { modelId = fableModel.id, getBranch = (): unknown[] => [] } = {},
 ) {
+  await saveNativePiFixture({ version: 1, accounts: [] })
   const runtime = await getPiNativeRuntime(getPiAccountStoragePath()).service()
   await runtime.updateSettings((settings) => ({
     ...settings,

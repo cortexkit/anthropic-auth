@@ -5,6 +5,7 @@ import { SessionCacheActivity } from '../session-cache-activity.ts'
 import {
   decideStickyQuotaFailure,
   MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES,
+  StickyQuotaRefusals,
   StickyQuotaRetryCounter,
   stickyRetainRetryHeaders,
   stickyRetryAfterWithJitter,
@@ -48,7 +49,131 @@ function decide(quota: OAuthQuotaSnapshot, modelId = MODEL) {
 
 const resetIn = (ms: number) => new Date(NOW + ms).toISOString()
 
+describe('observed unconfirmed quota refusals', () => {
+  const scope = {
+    sessionId: 'session',
+    login: 'verified-login',
+    modelId: MODEL,
+  }
+  const headers = new Headers({ 'retry-after': '5' })
+  const select = (streak: StickyQuotaRefusals, target = scope) => ({
+    ...target,
+    generation: streak.select(target.sessionId, target.modelId, target.login),
+  })
+
+  test('only observed unconfirmed HTTP 429s spend the budget, not choices or proved limits', () => {
+    const streak = new StickyQuotaRefusals(() => NOW)
+    const active = select(streak)
+    streak.observe(active, 429, headers)
+    streak.observe(
+      active,
+      429,
+      headers,
+      exhausted('five-hour', resetIn(60_000)),
+    )
+    streak.observe(active, 503, headers)
+    expect(streak.attempt(scope)).toBe(1)
+    expect(streak.shouldLeave(scope)).toBe(false)
+    expect(streak.shouldLeave(scope)).toBe(false)
+    streak.observe(active, 429, headers)
+    expect(streak.shouldLeave(scope)).toBe(false)
+    streak.observe(active, 429, headers)
+    expect(streak.shouldLeave(scope)).toBe(true)
+    expect(streak.attempt({ ...scope, sessionId: 'other' })).toBeUndefined()
+    expect(streak.attempt({ ...scope, login: 'other' })).toBeUndefined()
+    expect(streak.attempt({ ...scope, modelId: 'other' })).toBeUndefined()
+    expect(streak.shouldLeave(scope)).toBe(true)
+  })
+
+  test('acceptance, login moves and requested-model changes end the streak', () => {
+    const streak = new StickyQuotaRefusals(() => NOW)
+    const active = select(streak)
+    streak.observe(active, 429, headers)
+    streak.observe({ ...active, login: 'other' }, 200, headers)
+    expect(streak.attempt(scope)).toBe(1)
+    streak.observe(active, 200, headers)
+    expect(streak.attempt(scope)).toBeUndefined()
+    streak.observe(active, 429, headers)
+    streak.select(scope.sessionId, scope.modelId, 'other')
+    expect(streak.attempt(scope)).toBeUndefined()
+    streak.observe(select(streak), 429, headers)
+    streak.select(scope.sessionId, 'other-model')
+    expect(streak.attempt(scope)).toBeUndefined()
+  })
+
+  test('audit #1032: a refusal at exactly one hour starts a new streak', () => {
+    let now = NOW
+    const streak = new StickyQuotaRefusals(() => now)
+    const active = select(streak)
+    streak.observe(active, 429, headers)
+    now += 60 * 60_000 - 1
+    streak.observe(active, 429, headers)
+    expect(streak.attempt(scope)).toBe(2)
+    now += 60 * 60_000
+    streak.observe(active, 429, headers)
+    expect(streak.attempt(scope)).toBe(1)
+  })
+
+  test('audit #1032: late replies cannot replace the selected login and model', () => {
+    const streak = new StickyQuotaRefusals(() => NOW)
+    const previous = select(streak)
+    const next = select(streak, {
+      ...scope,
+      login: 'next-login',
+      modelId: 'next-model',
+    })
+    streak.observe(next, 429, headers)
+    streak.observe(next, 429, headers)
+    streak.observe(previous, 429, headers)
+    streak.observe(previous, 200, headers)
+    streak.observe(next, 429, headers)
+    expect(streak.shouldLeave(next)).toBe(true)
+    expect(streak.attempt(scope)).toBeUndefined()
+  })
+
+  test('recheck #1032: returning to a login and model cannot revive an earlier selection', () => {
+    const streak = new StickyQuotaRefusals(() => NOW)
+    const previous = select(streak)
+    streak.select(scope.sessionId, 'other-model', 'other-login')
+    const current = select(streak)
+    streak.observe(previous, 429, headers)
+    streak.observe(current, 429, headers)
+    streak.observe(current, 429, headers)
+    expect(streak.attempt(scope)).toBe(2)
+    streak.observe(previous, 200, headers)
+    expect(streak.attempt(scope)).toBe(2)
+  })
+
+  test('recheck #1032: a full map evicts a selection without refusals first', () => {
+    const streak = new StickyQuotaRefusals(() => NOW, 2)
+    const charged = select(streak)
+    streak.observe(charged, 429, headers)
+    streak.select('idle-session', scope.modelId, scope.login)
+    streak.select('new-session', scope.modelId, scope.login)
+    expect(streak.attempt(scope)).toBe(1)
+  })
+})
+
 describe('unconfirmed sticky retry budget', () => {
+  test('the original turn budget is ready if the alternative login becomes unavailable', () => {
+    const counter = new StickyQuotaRetryCounter()
+    const unconfirmedRetry = {
+      counter,
+      sessionId: 'session',
+      turnId: 'turn',
+      accountId: 'only-login',
+    }
+    const fail = (alternateAvailable: boolean) =>
+      decideStickyQuotaFailure({
+        quota: undefined,
+        unconfirmedRetry,
+        unconfirmedRetryLimit: () => (alternateAvailable ? false : undefined),
+      }).action
+    expect(fail(true)).toBe('retain')
+    expect(fail(true)).toBe('retain')
+    expect(fail(false)).toBe('migrate')
+  })
+
   test('retains twice then migrates per session, turn and account', () => {
     expect(MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES).toBe(2)
     const counter = new StickyQuotaRetryCounter()

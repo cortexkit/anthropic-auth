@@ -171,6 +171,142 @@ export class StickyQuotaRetryCounter {
   }
 }
 
+const UNCONFIRMED_REFUSAL_MAX_AGE_MS = 60 * 60 * 1000
+
+export type StickyQuotaRefusalScope = {
+  sessionId: string
+  login: string
+  modelId?: string
+}
+
+export type StickyQuotaRefusalObservation = StickyQuotaRefusalScope & {
+  generation: number | undefined
+}
+
+type StickyQuotaRefusalSelection = {
+  generation: number
+  login?: string
+  modelId?: string
+  streak?: { count: number; at: number }
+}
+
+/** Observed upstream refusals, bounded in memory and separate from turn retries. */
+export class StickyQuotaRefusals {
+  private readonly sessions = new Map<string, StickyQuotaRefusalSelection>()
+  private nextGeneration = 0
+
+  constructor(
+    private readonly now: () => number = Date.now,
+    private readonly maxSessions = STICKY_ROUTING_MAX_ASSIGNMENTS,
+  ) {}
+
+  clear(sessionId: string): void {
+    this.sessions.delete(sessionId)
+  }
+
+  /** Retries on the same login and model keep the selection's generation. */
+  select(sessionId: string, modelId?: string, login?: string): number {
+    const entry = this.sessions.get(sessionId)
+    if (
+      entry &&
+      entry.modelId === modelId &&
+      (login === undefined || entry.login === login)
+    )
+      return entry.generation
+    const generation = ++this.nextGeneration
+    this.remember(sessionId, { login, modelId, generation })
+    return generation
+  }
+
+  private remember(sessionId: string, entry: StickyQuotaRefusalSelection) {
+    this.clear(sessionId)
+    if (this.sessions.size >= this.maxSessions) {
+      let oldest = this.sessions.keys().next().value
+      const now = this.now()
+      for (const [id, selection] of this.sessions) {
+        if (
+          !selection.streak ||
+          now - selection.streak.at >= UNCONFIRMED_REFUSAL_MAX_AGE_MS
+        ) {
+          oldest = id
+          break
+        }
+      }
+      if (oldest !== undefined) this.clear(oldest)
+    }
+    this.sessions.set(sessionId, entry)
+  }
+
+  private current(scope: StickyQuotaRefusalScope, now: number) {
+    const entry = this.sessions.get(scope.sessionId)
+    if (entry?.login !== scope.login || entry.modelId !== scope.modelId)
+      return undefined
+    if (entry.streak && now - entry.streak.at >= UNCONFIRMED_REFUSAL_MAX_AGE_MS)
+      delete entry.streak
+    return entry
+  }
+
+  attempt(
+    scope: StickyQuotaRefusalScope,
+    now = this.now(),
+  ): number | undefined {
+    return this.current(scope, now)?.streak?.count
+  }
+
+  shouldLeave(scope: StickyQuotaRefusalScope, now = this.now()): boolean {
+    return (
+      (this.attempt(scope, now) ?? 0) > MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES
+    )
+  }
+
+  isCurrentSelection(scope: StickyQuotaRefusalObservation): boolean {
+    const entry = this.sessions.get(scope.sessionId)
+    return (
+      entry !== undefined &&
+      entry.generation === scope.generation &&
+      entry.login === scope.login &&
+      entry.modelId === scope.modelId
+    )
+  }
+
+  observe(
+    scope: StickyQuotaRefusalObservation,
+    status: number,
+    responseHeaders: Headers,
+    quota?: OAuthQuotaSnapshot | QuotaState,
+    responseModelId = scope.modelId,
+    now = this.now(),
+  ): boolean {
+    if (!this.isCurrentSelection(scope)) return false
+    const current = this.current(scope, now)
+    if (!current) return false
+    if (status >= 200 && status < 300) {
+      delete current.streak
+      return false
+    }
+    if (
+      status !== 429 ||
+      decideStickyQuotaFailure({
+        quota,
+        responseHeaders,
+        modelId: responseModelId,
+        now,
+      }).action !== 'retain'
+    )
+      return false
+
+    current.streak = {
+      count: Math.min(
+        (current.streak?.count ?? 0) + 1,
+        MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES + 1,
+      ),
+      at: Math.max(now, current.streak?.at ?? now),
+    }
+    this.remember(scope.sessionId, current)
+    return true
+  }
+}
+
 /** A terminal local OAuth refusal; account selection cannot always return HTTP. */
 export class NativeLocalReauthError extends Error {
   readonly kind = 'local-oauth-reauth'
@@ -653,6 +789,7 @@ export function decideStickyQuotaFailure(input: {
   now?: number
   sessionId?: string
   holdUntil?: number
+  unconfirmedRetryLimit?: (turnLimit: boolean) => boolean | undefined
   unconfirmedRetry?: {
     counter: StickyQuotaRetryCounter
     sessionId: string
@@ -665,8 +802,12 @@ export function decideStickyQuotaFailure(input: {
     reason: 'unknown' | 'not-exhausted',
   ): StickyQuotaFailureDecision => {
     const scope = input.unconfirmedRetry
-    return scope &&
+    // Count the turn's unconfirmed refusals even when routing uses the
+    // cross-turn count. Losing the last alternate restores the turn budget.
+    const turnLimit =
+      !!scope &&
       !scope.counter.retain(scope.sessionId, scope.turnId, scope.accountId)
+    return (input.unconfirmedRetryLimit?.(turnLimit) ?? turnLimit)
       ? { action: 'migrate', reason: 'unconfirmed-retry-limit' }
       : { action: 'retain', reason }
   }

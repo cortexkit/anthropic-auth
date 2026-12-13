@@ -1,6 +1,7 @@
 import { describe, expect, mock } from 'bun:test'
 import {
   type AccountStorage,
+  createNativeAccountRuntime,
   hashRefreshToken,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
@@ -99,10 +100,13 @@ function expectUnknownQuotaAdmissionBlocked(storage: AccountStorage) {
 describe('auth.loader', () => {
   installLoaderSetup(testContext)
 
-  async function setupUnconfirmed429s() {
+  async function setupUnconfirmed429s(
+    singleEligible = false,
+    beforeReply?: (sends: number) => Promise<void>,
+  ) {
     const checkedAt = Date.now()
     let now = checkedAt
-    Date.now = mock(() => now)
+    let status = 429
     const quota = (remaining: number) => ({
       checkedAt,
       five_hour: {
@@ -122,6 +126,7 @@ describe('auth.loader', () => {
           routing: { mode: 'sticky-balanced' },
           quota: {
             enabled: true,
+            ...(singleEligible && { minimumRemaining: { five_hour: 20 } }),
             mainQuota: quota(0),
             mainQuotaCheckedAt: checkedAt,
             mainQuotaToken: tokenFingerprint('sk-ant-oat01-main-access'),
@@ -140,18 +145,36 @@ describe('auth.loader', () => {
     const sent: string[] = []
     globalThis.fetch = mock(
       withNativeAdmission(
-        (input: string | URL | Request, init?: RequestInit) => {
+        async (input: string | URL | Request, init?: RequestInit) => {
           const url = extractUrl(input)
+          const authorization =
+            new Headers(init?.headers).get('authorization') ?? ''
           if (url.includes('/api/oauth/usage'))
             return Promise.resolve(
               Response.json({
-                five_hour: { utilization: 0 },
+                five_hour: {
+                  utilization: authorization.includes('main-access')
+                    ? 100
+                    : authorization.includes('second-access')
+                      ? 90
+                      : 0,
+                },
                 seven_day: { utilization: 0 },
               }),
             )
           if (!url.includes('/v1/messages'))
             return Promise.resolve(Response.json({}))
-          sent.push(new Headers(init?.headers).get('authorization') ?? '')
+          sent.push(authorization)
+          await beforeReply?.(sent.length)
+          if (status === 200)
+            return Promise.resolve(
+              new Response(
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+                {
+                  headers: { 'content-type': 'text/event-stream' },
+                },
+              ),
+            )
           return Promise.resolve(
             Response.json(
               { error: { type: 'rate_limit_error' } },
@@ -161,7 +184,7 @@ describe('auth.loader', () => {
         },
       ),
     ) as unknown as typeof fetch
-    const plugin = await getPlugin()
+    const plugin = await getPlugin(undefined, undefined, { now: () => now })
     const auth = await plugin.auth.loader(
       () =>
         Promise.resolve({
@@ -172,7 +195,12 @@ describe('auth.loader', () => {
         }),
       { models: {} },
     )
-    const send = async (sessionId: string, messageId: string) => {
+    const send = async (
+      sessionId: string,
+      messageId: string,
+      model = 'claude-fable-5',
+      auxiliary = false,
+    ) => {
       now += 10_000
       await plugin['experimental.chat.messages.transform'](
         {},
@@ -183,7 +211,7 @@ describe('auth.loader', () => {
                 id: messageId,
                 role: 'user',
                 sessionID: sessionId,
-                model: { providerID: 'anthropic', modelID: 'claude-fable-5' },
+                model: { providerID: 'anthropic', modelID: model },
               },
               parts: [{ type: 'text', text: 'hello' }],
             },
@@ -198,12 +226,13 @@ describe('auth.loader', () => {
         { headers },
       )
       expect(headers['x-cortexkit-billing-lineage']).toBeDefined()
+      if (auxiliary) headers['x-cortexkit-request-class'] = 'auxiliary'
       const start = sent.length
       const response = await auth.fetch(MESSAGES_URL, {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          model: 'claude-fable-5',
+          model,
           stream: true,
           messages: [{ role: 'user', content: 'hello' }],
         }),
@@ -211,7 +240,16 @@ describe('auth.loader', () => {
       await response.text()
       return { accounts: sent.slice(start), response }
     }
-    return { plugin, send }
+    return {
+      plugin,
+      send,
+      advance: (ms: number) => {
+        now += ms
+      },
+      respondWith: (nextStatus: number) => {
+        status = nextStatus
+      },
+    }
   }
 
   test('sticky-balanced OpenCode 1 retries unconfirmed 429s twice per turn and account', async () => {
@@ -228,11 +266,9 @@ describe('auth.loader', () => {
     const replacement = moved[1]
     if (!replacement)
       throw new Error('Third refusal did not move to an account')
-    for (let i = 0; i < 2; i++) {
-      expect((await send('budget-session', 'turn-one')).accounts).toEqual([
-        replacement,
-      ])
-    }
+    expect((await send('budget-session', 'turn-one')).accounts).toEqual([
+      replacement,
+    ])
     const movedAgain = (await send('budget-session', 'turn-one')).accounts
     expect(movedAgain).toEqual([replacement, initial])
   })
@@ -255,31 +291,213 @@ describe('auth.loader', () => {
     ).toHaveLength(2)
   })
 
-  test('sticky-balanced OpenCode 1 resets the unconfirmed 429 budget on a new turn or idle', async () => {
+  test('issue #1032: OpenCode 1 moves on the third unconfirmed 429 across turns and idle', async () => {
     const { plugin, send } = await setupUnconfirmed429s()
     const initial = (await send('budget-session', 'turn-one')).accounts[0]
     if (!initial) throw new Error('Initial request did not reach an account')
-    expect((await send('budget-session', 'turn-one')).accounts).toEqual([
-      initial,
-    ])
-    // A new user message resets a spent two-retry budget without an idle event.
-    for (let i = 0; i < 2; i++) {
-      const retained = await send('budget-session', 'turn-two')
-      expect(retained.accounts).toEqual([initial])
-      expect(
-        Number(retained.response.headers.get('retry-after')),
-      ).toBeLessThanOrEqual(60)
-    }
+    const retained = await send('budget-session', 'turn-two')
+    expect(retained.accounts).toEqual([initial])
+    expect(Number(retained.response.headers.get('retry-after'))).toBe(60)
     await plugin.event({
       event: {
         type: 'session.idle',
         properties: { sessionID: 'budget-session' },
       },
     })
-    expect((await send('budget-session', 'turn-two')).accounts).toEqual([
-      initial,
+    const third = await send('budget-session', 'turn-three')
+    expect(third.accounts).toHaveLength(2)
+    expect(third.accounts[0]).toBe(initial)
+    expect(third.accounts[1]).not.toBe(initial)
+  })
+
+  test.each(['acceptance', 'model change', 'one-hour expiry'] as const)(
+    'OpenCode 1 resets the unconfirmed 429 streak after %s',
+    async (reset) => {
+      const { send, advance, respondWith } = await setupUnconfirmed429s()
+      const session = 'budget-reset'
+      const first = await send(session, 'one')
+      expect(first.accounts).toHaveLength(1)
+      expect((await send(session, 'two')).accounts).toEqual(first.accounts)
+      if (reset === 'acceptance') {
+        respondWith(200)
+        const accepted = await send(session, 'accepted')
+        expect(accepted.accounts).toEqual(first.accounts)
+        expect(accepted.response.status).toBe(200)
+        respondWith(429)
+      } else if (reset === 'model change') {
+        await send(session, 'another-model', 'claude-sonnet-4-6')
+      } else {
+        // The helper advances ten seconds before it observes the next reply.
+        advance(60 * 60_000 - 10_000)
+      }
+      const next = await send(session, 'three')
+      expect(next.accounts).toEqual(first.accounts)
+      expect(Number(next.response.headers.get('retry-after'))).toBe(60)
+    },
+  )
+
+  test('audit #1032: OpenCode 1 short-retains the only eligible login before an alternate can serve', async () => {
+    const { send } = await setupUnconfirmed429s(true)
+    for (const turn of ['one', 'two', 'three', 'four']) {
+      const refusal = await send('budget-only-login', turn)
+      expect(refusal.response.status).toBe(429)
+      expect(refusal.response.headers.get('retry-after')).toBe('60')
+      expect(refusal.response.headers.get('retry-after-ms')).toBe('60000')
+      expect(refusal.accounts).toEqual(['Bearer sk-ant-oat01-first-access'])
+    }
+    await updatePoolSettings((settings) => ({
+      ...settings,
+      quota: {
+        ...(settings.quota as object),
+        minimumRemaining: { five_hour: 1 },
+      },
+    }))
+    expect((await send('budget-only-login', 'five')).accounts).toEqual([
+      'Bearer sk-ant-oat01-second-access',
     ])
   })
+
+  test('2.22.0 single-login parity: OpenCode 1 preserves both same-turn retry headers', async () => {
+    const { send } = await setupUnconfirmed429s(true)
+    for (const [seconds, ms] of [
+      ['60', '60000'],
+      ['60', '60000'],
+      ['900', null],
+    ]) {
+      const { accounts, response } = await send(
+        'budget-only-login',
+        'same-turn',
+      )
+      expect(accounts).toEqual(['Bearer sk-ant-oat01-first-access'])
+      expect(response.status).toBe(429)
+      expect(response.headers.get('retry-after')).toBe(seconds)
+      expect(response.headers.get('retry-after-ms')).toBe(ms)
+    }
+  })
+
+  test('recheck #1032: OpenCode 1 does not short-retain after the alternate is lost', async () => {
+    const { send } = await setupUnconfirmed429s(false, async (sends) => {
+      if (sends !== 3) return
+      await updatePoolSettings((settings) => ({
+        ...settings,
+        quota: {
+          ...(settings.quota as object),
+          minimumRemaining: { five_hour: 20 },
+        },
+      }))
+    })
+    for (const [seconds, ms] of [
+      ['60', '60000'],
+      ['60', '60000'],
+      ['900', null],
+    ]) {
+      const { accounts, response } = await send(
+        'budget-changing-pool',
+        'same-turn',
+      )
+      expect(accounts).toEqual(['Bearer sk-ant-oat01-first-access'])
+      expect(response.headers.get('retry-after')).toBe(seconds)
+      expect(response.headers.get('retry-after-ms')).toBe(ms)
+    }
+  })
+
+  test('audit #1032: OpenCode 1 auxiliary refusals do not count for the main step', async () => {
+    const { send } = await setupUnconfirmed429s()
+    const session = 'auxiliary-budget'
+    const primary = await send(session, 'one')
+    await send(session, 'title', undefined, true)
+    expect((await send(session, 'two')).accounts).toEqual(primary.accounts)
+    expect((await send(session, 'three')).accounts).toHaveLength(2)
+  })
+
+  async function checkUnconfirmedThalamus(
+    removedOnRetry?: 'new turn' | 'same turn',
+  ) {
+    const { send } = await setupUnconfirmed429s()
+    const key = Symbol.for('cortexkit.routing')
+    const before = Reflect.get(globalThis, key)
+    const asks: Record<string, unknown>[] = []
+    const reports: Record<string, unknown>[] = []
+    const login = (name: string) =>
+      testContext.poolLogins.find((row) =>
+        row.access.includes(`${name}-access`),
+      )?.identity
+    type Offer = { account_id: string; credential_id: string }
+    const offered = (ask: Record<string, unknown> | undefined) =>
+      (ask?.candidates as { accounts: Offer[] } | undefined)?.accounts
+    Reflect.set(globalThis, key, () => ({
+      accountFor: async (ask: Record<string, unknown>) => {
+        asks.push(ask)
+        const answer =
+          offered(ask)?.find((row) => row.account_id === login('first')) ??
+          offered(ask)?.find((row) => row.account_id === login('second'))
+        if (removedOnRetry && asks.length === 4) {
+          const pool = testContext.migratedPool
+          if (!pool) throw new Error('Missing native pool fixture')
+          const runtime = createNativeAccountRuntime({
+            paths: pool.paths,
+            host: 'opencode',
+          })
+          try {
+            await runtime.remove('second')
+          } finally {
+            runtime.close()
+          }
+        }
+        return answer
+      },
+      report: (report: Record<string, unknown>) => reports.push(report),
+    }))
+    try {
+      const session = 'thalamus-budget'
+      for (const turn of ['one', 'two'])
+        expect(
+          (await send(session, removedOnRetry === 'same turn' ? 'one' : turn))
+            .accounts,
+        ).toEqual(['Bearer sk-ant-oat01-first-access'])
+      const last = await send(
+        session,
+        removedOnRetry === 'same turn' ? 'one' : 'three',
+      )
+      expect(last.accounts).toEqual([
+        'Bearer sk-ant-oat01-first-access',
+        ...(removedOnRetry ? [] : ['Bearer sk-ant-oat01-second-access']),
+      ])
+      if (removedOnRetry) {
+        expect(last.response.status).toBe(429)
+        expect(last.response.headers.get('retry-after')).toBe(
+          removedOnRetry === 'same turn' ? '900' : '60',
+        )
+        expect(last.response.headers.get('retry-after-ms')).toBe(
+          removedOnRetry === 'same turn' ? null : '60000',
+        )
+        expect(offered(asks[3])?.map((row) => row.account_id)).toContain(
+          login('second'),
+        )
+      }
+      expect(asks).toHaveLength(4)
+      expect(offered(asks.at(-1))?.map((row) => row.account_id)).not.toContain(
+        login('first'),
+      )
+      expect(asks.some((ask) => ask.mode === 'continue')).toBe(false)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(reports.some((report) => report.outcome === 'exhausted')).toBe(
+        false,
+      )
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(globalThis, key)
+      else Reflect.set(globalThis, key, before)
+    }
+  }
+
+  test('OpenCode 1 makes an ordinary Thalamus ask without the third unconfirmed refuser', async () => {
+    await checkUnconfirmedThalamus()
+  })
+
+  test.each(['new turn', 'same turn'] as const)(
+    'recheck2 #1032: OpenCode 1 keeps the %s retry decision when Thalamus returns a removed login',
+    checkUnconfirmedThalamus,
+  )
 
   test('fetch wrapper adds beta=true to /v1/messages URL', async () => {
     await useTempAccountFile(createFallbackStorage({ accounts: [] }), {

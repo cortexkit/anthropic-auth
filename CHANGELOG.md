@@ -2,6 +2,11 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- A session that Claude keeps refusing with an unexplained rate limit now moves to another eligible account after the third refusal in a row, even across turns (#1032).
+- OpenCode 2 no longer marks summaries and other background-agent requests as main steps for Thalamus spending checks.
+
 ## 2.22.0
 
 - OpenCode and Pi can read Claude account IDs that include an organization as well as plain IDs, ahead of separate accounts per organization (#994). This release does not write the new form.

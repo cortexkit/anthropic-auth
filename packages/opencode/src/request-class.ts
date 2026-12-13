@@ -24,6 +24,19 @@ export function isAuxiliaryAgent(agent: unknown): boolean {
   return typeof agent === 'string' && AUXILIARY_AGENTS.has(agent)
 }
 
+/** Host request kinds alone cannot distinguish all background agents. */
+export function isMainAnthropicStep(
+  request: { kind: string; agent?: string },
+  laneStart: boolean,
+): boolean {
+  return (
+    request.kind === 'primary' &&
+    !isAuxiliaryAgent(request.agent) &&
+    request.agent !== 'cachekeep' &&
+    !laneStart
+  )
+}
+
 /** Read and remove the internal request-class header. */
 export function takeRequestClassHeader(
   headers: Headers,
