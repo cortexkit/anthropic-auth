@@ -285,7 +285,7 @@ test('the keep-warm provider observer never transforms or refuses input', async 
 
 test('a Pi API-key request ends a restored target inside the request path without a turn hook', async () => {
   const storagePath = getPiAccountStoragePath()
-  // The OAuth slot must exist before the test points mainAccountId at the API route.
+  // Initialize account storage before setting mainAccountId to the API account.
   await saveNativePiFixture({ version: 1, accounts: [] }, storagePath)
   await saveNativePiFixture(
     {

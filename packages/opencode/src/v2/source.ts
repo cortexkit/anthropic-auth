@@ -633,7 +633,7 @@ export function createNativeAnthropicSource(
   const stickyQuotaRefusals = new StickyQuotaRefusals(
     options.routingWaitClock?.now,
   )
-  // Carry the chooser's generation to authorization across the host hook gap.
+  // Carry the chooser's generation from chooseAccount to the later http.request authorization.
   const refusalChoices = new Map<string, StickyQuotaRefusalObservation>()
   const turnQuotaRetries = new StickyQuotaRetryCounter()
   const turnIds = new Map<string, string>()
