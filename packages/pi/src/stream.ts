@@ -145,6 +145,7 @@ import {
   SERVER_SIDE_FALLBACK_BETA,
   STICKY_ROUTING_MAIN_ACCOUNT_ID,
   type StickyQuotaBlocker,
+  type StickyQuotaRefusalScope,
   StickyQuotaRefusals,
   StickyQuotaRetryCounter,
   type StickyRouteCandidate,
@@ -512,6 +513,20 @@ const piRefusalScope = (
   modelId: string,
   account: PiRoutingLogin,
 ) => ({ sessionId: sessionKey, modelId, login: piTriedLoginKey(account) })
+
+const chargePiRefusal = (state: PiRoutingState, quota?: OAuthQuotaSnapshot) => {
+  const pending = state.pendingStickyRefusal
+  state.pendingStickyRefusal = undefined
+  if (pending)
+    stickyQuotaRefusals.observe(
+      pending.scope,
+      429,
+      pending.headers,
+      quota,
+      undefined,
+      pending.at,
+    )
+}
 
 function recordPiTriedLogin(
   state: PiRoutingState | undefined,
@@ -1755,6 +1770,7 @@ async function sendAnthropicRequestAttempt(
     sentModel = physicalModel,
     upstreamConfirmed = true,
     alreadyRecorded = false,
+    finalQuotaEvidence = false,
   ) => {
     // The logical route can be rebound after placement. Attribute the result
     // to the credential that actually got an upstream response.
@@ -1768,21 +1784,34 @@ async function sendAnthropicRequestAttempt(
         login.accountIdentity &&
         !options.streamOptions?.signal?.aborted &&
         !(status === 429 && attempt.extraUsage)
-      )
-        stickyQuotaRefusals.observe(
-          piRefusalScope(
-            piQuotaRetryKey(options.storagePath, sessionId),
-            options.model.id,
-            login,
-          ),
-          status,
-          responseHeaders,
-          selected?.accountIdentity === login.accountIdentity
-            ? selected.quota
-            : undefined,
-          sentModel,
-          options.now?.(),
+      ) {
+        const scope = piRefusalScope(
+          piQuotaRetryKey(options.storagePath, sessionId),
+          finalQuotaEvidence || targetPlan ? sentModel : options.model.id,
+          login,
         )
+        const at = options.now?.() ?? Date.now()
+        if (status === 429 && !finalQuotaEvidence) {
+          options.routingState.pendingStickyRefusal = {
+            scope,
+            headers: responseHeaders,
+            at,
+          }
+        } else {
+          if (status >= 200 && status < 300)
+            options.routingState.pendingStickyRefusal = undefined
+          stickyQuotaRefusals.observe(
+            scope,
+            status,
+            responseHeaders,
+            selected?.accountIdentity === login.accountIdentity
+              ? selected.quota
+              : undefined,
+            undefined,
+            at,
+          )
+        }
+      }
     }
     if (upstreamConfirmed && status === 429 && attempt.extraUsage)
       options.routingState?.overageRefused?.add(
@@ -2077,7 +2106,17 @@ async function sendAnthropicRequestAttempt(
       forkCredential = credential
     }
     lastVaultAssertion = assertion
+    selectRefusalModel(attempt, targetPlan ? physicalModel : options.model.id)
     return attempt
+  }
+  const selectRefusalModel = (attempt: PiNativeAttempt, model: string) => {
+    const sessionId = options.streamOptions?.sessionId
+    if (options.routingState?.trackStickyRefusals && sessionId)
+      stickyQuotaRefusals.select(
+        piQuotaRetryKey(options.storagePath, sessionId),
+        model,
+        piTriedLoginKey(piAttemptLogin(attempt)),
+      )
   }
   let relayConfig = options.apiAccount
     ? null
@@ -2486,6 +2525,7 @@ async function sendAnthropicRequestAttempt(
         )
           return { kind: 'defer', ...binding }
         candidate = attempt
+        selectRefusalModel(attempt, model)
         return {
           kind: 'authorized',
           ...binding,
@@ -2630,6 +2670,8 @@ async function sendAnthropicRequestAttempt(
           safe.status,
           model,
           direct || upstreamStatus === safe.status,
+          false,
+          true,
         )
         if (safe.ok) markServed(candidate)
         void report(
@@ -3613,6 +3655,11 @@ const ROUTING_NO_ANSWER_WAIT_MS = 240_000
 type PiRoutingState = {
   relay: ReturnType<typeof createRoutingRelay>
   trackStickyRefusals?: boolean
+  pendingStickyRefusal?: {
+    scope: StickyQuotaRefusalScope
+    headers: Headers
+    at: number
+  }
   advice?: Promise<RoutingChoice | undefined>
   // Keep the sign-in version for paid routing and the account-level routing
   // key for subscription-only retries.
@@ -3685,11 +3732,16 @@ async function executeWithFallback(
   const turnId = routingSessionId
     ? piQuotaTurnId(options.context, routingSessionId)
     : ''
-  if (routingSessionId && !forkHead)
+  if (
+    routingSessionId &&
+    step &&
+    (getRoutingMode(storage) === 'sticky-balanced' || piHasRoutingAccessor())
+  )
     stickyQuotaRefusals.select(retryKey, options.model.id)
   const refusalScope = (account: PiRoutingLogin) =>
     piRefusalScope(retryKey, options.model.id, account)
   const spentLogin = (account: PiRoutingLogin) =>
+    !!step &&
     stickyQuotaRefusals.shouldLeave(refusalScope(account), options.now?.())
   // The turn whose removals this request shares.
   const removalTurn = piRemovalTurn(options.context)
@@ -4380,6 +4432,26 @@ async function executeWithFallback(
     }
   }
   if (sharedRouting) clearPiRemovedLoginsBefore(retryKey, removalTurn)
+  const proactiveQuotaDecision = (
+    accountId: string,
+    quota?: OAuthQuotaSnapshot,
+  ) => {
+    const now = Date.now()
+    return stickyQuotaAdmissionIsFresh(quota, storage, now, options.model.id)
+      ? decideStickyQuotaFailure({
+          quota,
+          modelId: options.model.id,
+          sessionId: routingSessionId,
+          holdUntil: sessionCacheActivity.holdUntil(
+            routingSessionId,
+            accountId,
+            now,
+            getMaxSameAccountWait(storage),
+          ),
+          now,
+        })
+      : undefined
+  }
   const routingOffers = () => {
     const offers = routingCandidates(snapshot.accounts).filter(
       (account) => !wasRemoved(account),
@@ -4392,7 +4464,12 @@ async function executeWithFallback(
         !warmQuotaBlocked(account, account.quota) &&
         !native.foregroundQuota(account, snapshot, options.model.id)?.blocked,
     )
-      ? offers.filter((account) => !spentLogin(account))
+      ? offers.filter(
+          (account) =>
+            !spentLogin(account) ||
+            proactiveQuotaDecision(account.id, account.quota)?.action ===
+              'hold',
+        )
       : offers
   }
   if (routingSessionId && !routingState.advice) {
@@ -4504,7 +4581,7 @@ async function executeWithFallback(
     (routingMode === 'sticky-balanced' || advisedAccountId)
   ) {
     const sessionId = routingSessionId
-    routingState.trackStickyRefusals = !options.laneStart && !sdkWarm
+    routingState.trackStickyRefusals = !!step
     const router = stickyRouter
     let routes = stickyRoutes
     const initialInputBytes = Math.max(
@@ -4519,6 +4596,20 @@ async function executeWithFallback(
           !quotaObservationIsFresh(candidate.quota, options.model.id),
       )
     const family = stickyRouteFamilyForModel(options.model.id)
+    const canReplace = (failed: PiRoutingLogin) =>
+      routes.candidates.some((candidate) => {
+        const account = accountView(candidate.accountId)
+        return (
+          account &&
+          piTriedLoginKey(account) !== piTriedLoginKey(failed) &&
+          stickyRouteCandidateWeight({
+            candidate,
+            family,
+            modelId: options.model.id,
+            storage,
+          }) > 0
+        )
+      })
     const alternate =
       !incompleteQuotaPool &&
       routes.candidates.some((candidate) => {
@@ -4536,7 +4627,14 @@ async function executeWithFallback(
       })
     const excludeAccountIds = alternate
       ? new Set(
-          snapshot.accounts.filter(spentLogin).map((account) => account.id),
+          routes.allRoutes.flatMap((route) => {
+            const account = accountView(route.id)
+            return account &&
+              spentLogin(account) &&
+              proactiveQuotaDecision(route.id, route.quota)?.action !== 'hold'
+              ? [route.id]
+              : []
+          }),
         )
       : undefined
     let resolution = await router.resolve({
@@ -4568,7 +4666,6 @@ async function executeWithFallback(
     })
     if (resolution?.migrated) {
       clearPiStickyQuotaRetries(options.storagePath, sessionId)
-      stickyQuotaRefusals.clear(retryKey)
     }
     if (!resolution && incompleteQuotaPool) {
       const error = new Error(
@@ -4628,13 +4725,7 @@ async function executeWithFallback(
       let servedLogin: PiRoutingLogin | undefined
       const sendRoute = (selected: PiStickyRoute, choice?: RoutingChoice) => {
         servedLogin = undefined
-        const account = accountView(selected.id)
-        if (account)
-          stickyQuotaRefusals.select(
-            retryKey,
-            options.model.id,
-            piTriedLoginKey(account),
-          )
+        routingState.pendingStickyRefusal = undefined
         return sendAnthropicRequest({
           ...options,
           oauthAccountId: selected.id,
@@ -4681,16 +4772,14 @@ async function executeWithFallback(
             quota = undefined
           }
         }
+        const observed = routingState.pendingStickyRefusal
         const decision = decideStickyQuotaFailure({
           quota,
           modelId,
           responseHeaders,
           sessionId,
-          unconfirmedRetryLimit: !streaming && !!login && spentLogin(login),
           unconfirmedRetry:
-            streaming ||
-            !login?.accountIdentity ||
-            !routingState.trackStickyRefusals
+            streaming || !observed
               ? {
                   counter: stickyQuotaRetries,
                   sessionId: retryKey,
@@ -4705,7 +4794,16 @@ async function executeWithFallback(
             getMaxSameAccountWait(storage),
           ),
         })
-        return { decision, headerQuota, quota }
+        if (decision.action === 'retain' && !streaming)
+          chargePiRefusal(routingState, quota)
+        else routingState.pendingStickyRefusal = undefined
+        const streakMigration =
+          decision.action === 'retain' &&
+          !!observed &&
+          !!login &&
+          spentLogin(login) &&
+          canReplace(login)
+        return { decision, headerQuota, quota, streakMigration }
       }
       const exhaustedWindow = (
         headers: Headers,
@@ -4781,7 +4879,6 @@ async function executeWithFallback(
         routingState.advice = Promise.resolve(answer)
         void pending.body?.cancel().catch(() => {})
         clearPiStickyQuotaRetries(options.storagePath, sessionId)
-        stickyQuotaRefusals.clear(retryKey)
         const response = await sendRoute(selected, answer)
         // A routed replacement uses the same return path as a local migration.
         // Only record its failure for the host's next invocation.
@@ -4864,28 +4961,10 @@ async function executeWithFallback(
           advice,
         )
       }
-      const proactiveQuotaDecision =
-        !advisedAccountId &&
-        stickyQuotaAdmissionIsFresh(
-          route.quota,
-          storage,
-          Date.now(),
-          options.model.id,
-        )
-          ? decideStickyQuotaFailure({
-              quota: route.quota,
-              modelId: options.model.id,
-              sessionId,
-              holdUntil: sessionCacheActivity.holdUntil(
-                sessionId,
-                route.id,
-                Date.now(),
-                getMaxSameAccountWait(storage),
-              ),
-            })
-          : undefined
-      if (proactiveQuotaDecision?.action === 'hold')
-        return holdResponse(proactiveQuotaDecision.retryAfterSeconds)
+      const proactiveHold =
+        !advisedAccountId && proactiveQuotaDecision(route.id, route.quota)
+      if (proactiveHold && proactiveHold.action === 'hold')
+        return holdResponse(proactiveHold.retryAfterSeconds)
 
       const { response, preflight } = await firstStreamingError(
         await sendRoute(
@@ -4898,6 +4977,7 @@ async function executeWithFallback(
       }
 
       let retainedResponse: Response | undefined
+      let streakMigration = false
       let removalClass =
         sharedRouting &&
         preflight instanceof Response &&
@@ -4918,6 +4998,10 @@ async function executeWithFallback(
           !(preflight instanceof Response),
         )
         const { decision } = failure
+        if (failure.streakMigration && failed) {
+          routes = await buildStickyRoutes(options.model.id, true)
+          streakMigration = canReplace(failed)
+        }
         const exhausted =
           sharedRouting &&
           decision.action !== 'retain' &&
@@ -4925,7 +5009,9 @@ async function executeWithFallback(
             ? exhaustedWindow(responseHeaders, failure)
             : undefined
         removalClass =
-          sharedRouting && decision.action === 'migrate' && !exhausted
+          sharedRouting &&
+          (decision.action === 'migrate' || streakMigration) &&
+          !exhausted
         if (
           exhausted &&
           preflight instanceof Response &&
@@ -5019,7 +5105,7 @@ async function executeWithFallback(
           void response.body?.cancel().catch(() => {})
           return holdResponse(decision.retryAfterSeconds, responseHeaders)
         }
-        if (decision.action === 'retain') {
+        if (decision.action === 'retain' && !streakMigration) {
           const now = Date.now()
           const headers = stickyRetainRetryHeaders(responseHeaders, now)
           const delayMs = Number(headers.get('retry-after-ms'))
@@ -5034,7 +5120,9 @@ async function executeWithFallback(
             delayMs,
             nextMs: now + delayMs,
             attempt:
-              failed && preflight instanceof Response
+              routingState.trackStickyRefusals &&
+              failed &&
+              preflight instanceof Response
                 ? stickyQuotaRefusals.attempt(
                     refusalScope(failed),
                     options.now?.(),
@@ -5042,7 +5130,7 @@ async function executeWithFallback(
                 : stickyQuotaRetries.attempt(retryKey),
           })
         }
-        migrate = decision.action === 'migrate'
+        migrate = decision.action === 'migrate' || streakMigration
       }
 
       if (migrate) {
@@ -5101,7 +5189,8 @@ async function executeWithFallback(
           }
         }
         const failedRouteId = route.id
-        routes = await buildStickyRoutes(options.model.id, true)
+        if (!streakMigration)
+          routes = await buildStickyRoutes(options.model.id, true)
         // A route may now hold a different login. Exclude the current routes
         // that still hold the failed login, not the slot that held it before.
         const beforePaidFallback = hasPaidRoute()
@@ -5131,8 +5220,6 @@ async function executeWithFallback(
               (candidate) => !excludedRouteIds.has(candidate.accountId),
             )
           ) {
-            // A stalled cancellation must not hold back the migrated request.
-            void pending.body?.cancel().catch(() => {})
             resolution = await router.resolve({
               sessionId,
               family: stickyRouteFamilyForModel(options.model.id),
@@ -5149,15 +5236,26 @@ async function executeWithFallback(
               (candidate) => candidate.id === resolution?.accountId,
             )
             if (resolution && migrated) {
+              // A stalled cancellation must not hold back the migrated request.
+              void pending.body?.cancel().catch(() => {})
               clearPiStickyQuotaRetries(options.storagePath, sessionId)
-              stickyQuotaRefusals.clear(retryKey)
               route = migrated
-              return hostRetryResponse(await sendRoute(route))
+              const replacement = await sendRoute(route)
+              chargePiRefusal(routingState, route.quota)
+              return hostRetryResponse(replacement)
             }
           }
         }
         const replacement = await migrate()
         if (replacement) return replacement
+        if (streakMigration)
+          return hostRetryResponse(
+            new Response(response.body, {
+              status: response.status,
+              statusText: response.statusText,
+              headers: stickyRetainRetryHeaders(response.headers),
+            }),
+          )
         const shouldProvePaid =
           !(advice && !advisedAccountId) &&
           primaryResponseAllowsApiFallback(preflight)
@@ -5173,7 +5271,7 @@ async function executeWithFallback(
               // A stalled cancellation must not hold back the replacement reply.
               void pending.body?.cancel().catch(() => {})
               clearPiStickyQuotaRetries(options.storagePath, sessionId)
-              stickyQuotaRefusals.clear(retryKey)
+              if (step) stickyQuotaRefusals.clear(retryKey)
               return paid.response
             }
             if (!paid.opened) return hostRetryResponse(pending)

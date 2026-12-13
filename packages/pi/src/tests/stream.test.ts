@@ -4450,6 +4450,7 @@ describe('Pi API fallback routing helpers', () => {
       | 'acceptance'
       | 'model change'
       | 'one-hour expiry'
+      | 'auxiliary'
       | 'single'
       | 'thalamus',
   ) => {
@@ -4644,7 +4645,7 @@ describe('Pi API fallback routing helpers', () => {
       },
     ) as unknown as typeof fetch
     let now = checkedAt
-    let refusalClockOffset = 0
+    let refusalNow = checkedAt
     Date.now = mock(() => now)
     // Keep the quota rereads and their spacing without waiting on the wall clock.
     __setPiQuotaCallPauseForTest(async (ms) => {
@@ -4656,24 +4657,48 @@ describe('Pi API fallback routing helpers', () => {
         sessionId: string,
         timestamp: number,
         model = anthropicModel,
+        summary = false,
       ) => {
         now += 10_000
         const start = authorizations.length
+        const context = {
+          ...anthropicContext,
+          messages: [{ role: 'user', content: 'hello', timestamp }],
+        }
+        const streamOptions = {
+          apiKey: 'sk-ant-oat01-main-access',
+          sessionId,
+          ...(summary && { cacheRetention: 'none' as const }),
+        }
+        if (scenario === 'single') {
+          const response = await __executePiWithFallbackForTest({
+            model,
+            context,
+            streamOptions,
+            storagePath,
+            hostRequestId: `turn-${timestamp}`,
+            requestOrigin: 'agent-loop',
+            now: () => refusalNow,
+          })
+          expect(response.status).toBe(429)
+          expect(response.headers.get('retry-after')).toBe('60')
+          expect(response.headers.get('retry-after-ms')).toBe('60000')
+          await response.text()
+          return authorizations.slice(start)
+        }
         const stream = streamCortexKitAnthropic(
           model,
-          {
-            ...anthropicContext,
-            messages: [{ role: 'user', content: 'hello', timestamp }],
-          },
-          { apiKey: 'sk-ant-oat01-main-access', sessionId },
+          context,
+          streamOptions,
           undefined,
           {
-            now: () => now + refusalClockOffset,
+            now: () => refusalNow,
             setTimeout: (() => {
               pluginWaits++
               throw new Error('Unconfirmed 429 must use the host retry')
             }) as unknown as typeof setTimeout,
           },
+          'agent-loop',
         )
         for await (const _event of stream) {
           /* Drain the failed host attempt. */
@@ -4685,6 +4710,17 @@ describe('Pi API fallback routing helpers', () => {
       }
       const initial = (await send('pi-budget', 1))[0]
       if (!initial) throw new Error('Initial request did not reach an account')
+      if (scenario === 'auxiliary') {
+        expect(await send('pi-budget', 2, anthropicModel, true)).toEqual([
+          initial,
+        ])
+        expect(await send('pi-budget', 3)).toEqual([initial])
+        expect(await send('pi-budget', 4)).toEqual([
+          initial,
+          'Bearer sk-ant-oat01-room-access',
+        ])
+        return
+      }
       expect(await send('pi-budget', 2)).toEqual([initial])
       if (scenario === 'single') {
         expect(await send('pi-budget', 3)).toEqual([initial])
@@ -4735,7 +4771,7 @@ describe('Pi API fallback routing helpers', () => {
             id: 'claude-sonnet-4-6',
           })
         } else {
-          refusalClockOffset += 60 * 60_000 + 1
+          refusalNow += 60 * 60_000
         }
         expect(await send('pi-budget', 4)).toEqual([initial])
         expect(await send('pi-budget', 5)).toEqual([initial])
@@ -5007,8 +5043,12 @@ describe('Pi API fallback routing helpers', () => {
     },
   )
 
-  test('Pi keeps the only eligible login, then leaves it before sending when an alternate can serve', async () => {
+  test('audit #1032: Pi short-retains the only eligible login before an alternate can serve', async () => {
     await checkStickyQuotaReread(false, true, undefined, 'single')
+  })
+
+  test('audit #1032: Pi summaries do not charge the primary streak', async () => {
+    await checkStickyQuotaReread(false, true, undefined, 'auxiliary')
   })
 
   test('Pi main-first makes an ordinary Thalamus ask without the third unconfirmed refuser', async () => {

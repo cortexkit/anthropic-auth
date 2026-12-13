@@ -179,12 +179,15 @@ export type StickyQuotaRefusalScope = {
   modelId?: string
 }
 
+type StickyQuotaRefusalSelection = {
+  login?: string
+  modelId?: string
+  streak?: { count: number; at: number }
+}
+
 /** Observed upstream refusals, bounded in memory and separate from turn retries. */
 export class StickyQuotaRefusals {
-  private readonly sessions = new Map<
-    string,
-    StickyQuotaRefusalScope & { count: number; lastRefusalAt: number }
-  >()
+  private readonly sessions = new Map<string, StickyQuotaRefusalSelection>()
 
   constructor(
     private readonly now: () => number = Date.now,
@@ -199,28 +202,36 @@ export class StickyQuotaRefusals {
     const entry = this.sessions.get(sessionId)
     if (
       entry &&
-      (entry.modelId !== modelId ||
-        (login !== undefined && entry.login !== login))
+      entry.modelId === modelId &&
+      (login === undefined || entry.login === login)
     )
-      this.clear(sessionId)
+      return
+    this.remember(sessionId, { login, modelId })
+  }
+
+  private remember(sessionId: string, entry: StickyQuotaRefusalSelection) {
+    this.clear(sessionId)
+    if (this.sessions.size >= this.maxSessions) {
+      const oldest = this.sessions.keys().next().value
+      if (oldest !== undefined) this.clear(oldest)
+    }
+    this.sessions.set(sessionId, entry)
   }
 
   private current(scope: StickyQuotaRefusalScope, now: number) {
     const entry = this.sessions.get(scope.sessionId)
-    if (entry && now - entry.lastRefusalAt > UNCONFIRMED_REFUSAL_MAX_AGE_MS) {
-      this.clear(scope.sessionId)
+    if (entry?.login !== scope.login || entry.modelId !== scope.modelId)
       return undefined
-    }
-    if (entry?.login === scope.login && entry.modelId === scope.modelId)
-      return entry
-    return undefined
+    if (entry.streak && now - entry.streak.at >= UNCONFIRMED_REFUSAL_MAX_AGE_MS)
+      delete entry.streak
+    return entry
   }
 
   attempt(
     scope: StickyQuotaRefusalScope,
     now = this.now(),
   ): number | undefined {
-    return this.current(scope, now)?.count
+    return this.current(scope, now)?.streak?.count
   }
 
   shouldLeave(scope: StickyQuotaRefusalScope, now = this.now()): boolean {
@@ -238,8 +249,9 @@ export class StickyQuotaRefusals {
     now = this.now(),
   ): void {
     const current = this.current(scope, now)
+    if (!current) return
     if (status >= 200 && status < 300) {
-      if (current) this.clear(scope.sessionId)
+      delete current.streak
       return
     }
     if (
@@ -253,19 +265,14 @@ export class StickyQuotaRefusals {
     )
       return
 
-    this.clear(scope.sessionId)
-    if (this.sessions.size >= this.maxSessions) {
-      const oldest = this.sessions.keys().next().value
-      if (oldest !== undefined) this.clear(oldest)
-    }
-    this.sessions.set(scope.sessionId, {
-      ...scope,
+    current.streak = {
       count: Math.min(
-        (current?.count ?? 0) + 1,
+        (current.streak?.count ?? 0) + 1,
         MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES + 1,
       ),
-      lastRefusalAt: now,
-    })
+      at: Math.max(now, current.streak?.at ?? now),
+    }
+    this.remember(scope.sessionId, current)
   }
 }
 

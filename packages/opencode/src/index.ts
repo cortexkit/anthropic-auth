@@ -9097,6 +9097,13 @@ const anthropicAuthPlugin = async (
                         if (billing) reportAnthropicBillingFailure(billing)
                       },
                       observeResendResponse: (response, model, chain) => {
+                        if (response.ok)
+                          observeStickyReply(
+                            payer,
+                            response.status,
+                            response.headers,
+                            model,
+                          )
                         const billing = resendBilling(model, chain)
                         return billing
                           ? observeAnthropicBillingResponse(billing, response)
@@ -10748,7 +10755,12 @@ const anthropicAuthPlugin = async (
                 )
               }
               const routingModelId = requestModelId
-              if (sessionId) stickyQuotaRefusals.select(sessionId, requestModel)
+              const mainStep =
+                !laneStartRequest &&
+                requestClass === 'main' &&
+                billingRequestKind === 'primary'
+              if (sessionId && mainStep)
+                stickyQuotaRefusals.select(sessionId, requestModel)
               let countedRequest = false
               function countSessionRequest() {
                 if (!replayableRequest || countedRequest) return
@@ -10792,12 +10804,7 @@ const anthropicAuthPlugin = async (
                   candidates,
                   {
                     requestId: hostRequestId,
-                    step:
-                      !laneStartRequest &&
-                      requestClass === 'main' &&
-                      billingRequestKind === 'primary'
-                        ? 'main'
-                        : undefined,
+                    step: mainStep ? 'main' : undefined,
                     capacityWait: { maxInRequestMs },
                     waitsForSelection:
                       maxInRequestMs > 0 &&
@@ -11396,6 +11403,7 @@ const anthropicAuthPlugin = async (
                     modelId: requestModel,
                   })
                   const omitSpentLogin = (view: NativeAccountSnapshot) => {
+                    if (!mainStep) return new Set<string>()
                     const spent = new Set(
                       view.accounts
                         .filter(
@@ -11609,17 +11617,33 @@ const anthropicAuthPlugin = async (
                   if (resolution && route) {
                     stickyRouteSelected = true
                     let servedLogin: StickyOAuthLogin | undefined
-                    let observedUnconfirmedBudget = false
+                    let observedRefusal:
+                      | { headers: Headers; model?: string; at: number }
+                      | undefined
+                    const chargeRefusal = (quota?: OAuthQuotaSnapshot) => {
+                      if (!servedLogin || !observedRefusal) return false
+                      const scope = refusalScope(servedLogin)
+                      stickyQuotaRefusals.observe(
+                        scope,
+                        429,
+                        observedRefusal.headers,
+                        quota,
+                        observedRefusal.model,
+                        observedRefusal.at,
+                      )
+                      observedRefusal = undefined
+                      return stickyQuotaRefusals.shouldLeave(scope)
+                    }
                     const sendRoute = async (
                       selected: StickyOAuthRoute,
                       retry: boolean,
                     ) => {
                       servedLogin = undefined
-                      observedUnconfirmedBudget = false
+                      observedRefusal = undefined
                       const chosen = snapshot.accounts.find(
                         (row) => row.id === selected.id,
                       )
-                      if (chosen)
+                      if (mainStep && chosen)
                         stickyQuotaRefusals.select(
                           sessionId,
                           requestModel,
@@ -11700,18 +11724,24 @@ const anthropicAuthPlugin = async (
                           servedLogin = login
                           if (
                             login.accountIdentity &&
-                            !laneStartRequest &&
+                            mainStep &&
                             !init?.signal?.aborted &&
                             !(status === 429 && attemptedOverage)
                           ) {
-                            stickyQuotaRefusals.observe(
-                              refusalScope(login),
-                              status,
-                              headers,
-                              selected.quota,
-                              model,
-                            )
-                            observedUnconfirmedBudget = status === 429
+                            if (status === 429)
+                              observedRefusal = {
+                                headers,
+                                model,
+                                at: runtimeNow(),
+                              }
+                            else if (status >= 200 && status < 300) {
+                              observedRefusal = undefined
+                              stickyQuotaRefusals.observe(
+                                refusalScope(login),
+                                status,
+                                headers,
+                              )
+                            }
                           }
                         },
                       )
@@ -11874,6 +11904,21 @@ const anthropicAuthPlugin = async (
                     let migrate =
                       inspected.response.status === 403 || permanentAuthFailure
                     let leaveUnconfirmed = false
+                    const shortRetain = async () =>
+                      completeRoute(
+                        sent.route,
+                        reportHostWait(
+                          await withStickyRetryAfter(
+                            inspected.response,
+                            sessionId,
+                            60,
+                            inspected.streamingRateLimit,
+                            cacheDiagnosticsResponses,
+                            true,
+                          ),
+                          'rate_limited',
+                        ),
+                      )
                     if (
                       inspected.response.status === 429 ||
                       inspected.streamingRateLimit
@@ -11909,13 +11954,7 @@ const anthropicAuthPlugin = async (
                         modelId: routingModelId,
                         responseHeaders: inspected.response.headers,
                         sessionId,
-                        unconfirmedRetryLimit:
-                          observedUnconfirmedBudget &&
-                          !!servedLogin &&
-                          stickyQuotaRefusals.shouldLeave(
-                            refusalScope(servedLogin),
-                          ),
-                        unconfirmedRetry: !observedUnconfirmedBudget
+                        unconfirmedRetry: !observedRefusal
                           ? {
                               counter: stickyQuotaRetries,
                               sessionId,
@@ -11951,24 +11990,13 @@ const anthropicAuthPlugin = async (
                         )
                       }
                       if (decision.action === 'retain') {
-                        return completeRoute(
-                          route,
-                          reportHostWait(
-                            await withStickyRetryAfter(
-                              inspected.response,
-                              sessionId,
-                              60,
-                              inspected.streamingRateLimit,
-                              cacheDiagnosticsResponses,
-                              true,
-                            ),
-                            'rate_limited',
-                          ),
-                        )
+                        leaveUnconfirmed =
+                          chargeRefusal(quota) &&
+                          omitSpentLogin(snapshot).size > 0
+                        if (!leaveUnconfirmed) return shortRetain()
                       }
-                      migrate = decision.action === 'migrate'
-                      leaveUnconfirmed =
-                        migrate && decision.reason === 'unconfirmed-retry-limit'
+                      migrate =
+                        leaveUnconfirmed || decision.action === 'migrate'
                     }
 
                     if (migrate) {
@@ -12025,7 +12053,11 @@ const anthropicAuthPlugin = async (
                         if (retryAdvice) {
                           if (account && credentialCanServe(account)) {
                             const failed = isFailedLogin(account.id, account)
-                            if (retryAdvice.hold && failed) {
+                            if (
+                              retryAdvice.hold &&
+                              failed &&
+                              !leaveUnconfirmed
+                            ) {
                               return routingHoldResponse(
                                 retryAdvice.hold.retry_after_ms,
                               )
@@ -12077,12 +12109,12 @@ const anthropicAuthPlugin = async (
                         )
                         if (resolution && migratedRoute) {
                           stickyQuotaRetries.clear(sessionId)
-                          stickyQuotaRefusals.clear(sessionId)
                           const migrated = await sendSelectedRoute(
                             migratedRoute,
                             excludedRouteIds,
                           )
                           if (migrated) {
+                            chargeRefusal(migrated.route.quota)
                             return completeRoute(
                               migrated.route,
                               migrated.response,
@@ -12090,6 +12122,7 @@ const anthropicAuthPlugin = async (
                           }
                         }
                       } else if (
+                        !leaveUnconfirmed &&
                         allowPaidFallback &&
                         (inspected.response.status === 429 ||
                           inspected.streamingRateLimit) &&
@@ -12143,7 +12176,7 @@ const anthropicAuthPlugin = async (
                           )
                           if (result) {
                             stickyQuotaRetries.clear(sessionId)
-                            stickyQuotaRefusals.clear(sessionId)
+                            if (mainStep) stickyQuotaRefusals.clear(sessionId)
                             trace.done('return_sticky_migration_fallback', {
                               status: result.status,
                             })
@@ -12151,6 +12184,7 @@ const anthropicAuthPlugin = async (
                           }
                         }
                       }
+                      if (leaveUnconfirmed) return shortRetain()
                     }
                     if (
                       inspected.response.status === 429 &&

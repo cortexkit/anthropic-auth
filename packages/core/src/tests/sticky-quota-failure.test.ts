@@ -59,6 +59,7 @@ describe('observed unconfirmed quota refusals', () => {
 
   test('only observed unconfirmed HTTP 429s spend the budget, not choices or proved limits', () => {
     const streak = new StickyQuotaRefusals(() => NOW)
+    streak.select(scope.sessionId, scope.modelId, scope.login)
     streak.observe(scope, 429, headers)
     streak.observe(scope, 429, headers, exhausted('five-hour', resetIn(60_000)))
     streak.observe(scope, 503, headers)
@@ -77,6 +78,7 @@ describe('observed unconfirmed quota refusals', () => {
 
   test('acceptance, login moves and requested-model changes end the streak', () => {
     const streak = new StickyQuotaRefusals(() => NOW)
+    streak.select(scope.sessionId, scope.modelId, scope.login)
     streak.observe(scope, 429, headers)
     streak.observe({ ...scope, login: 'other' }, 200, headers)
     expect(streak.attempt(scope)).toBe(1)
@@ -85,21 +87,37 @@ describe('observed unconfirmed quota refusals', () => {
     streak.observe(scope, 429, headers)
     streak.select(scope.sessionId, scope.modelId, 'other')
     expect(streak.attempt(scope)).toBeUndefined()
+    streak.select(scope.sessionId, scope.modelId, scope.login)
     streak.observe(scope, 429, headers)
     streak.select(scope.sessionId, 'other-model')
     expect(streak.attempt(scope)).toBeUndefined()
   })
 
-  test('a new refusal after more than one hour starts a new streak', () => {
+  test('audit #1032: a refusal at exactly one hour starts a new streak', () => {
     let now = NOW
     const streak = new StickyQuotaRefusals(() => now)
+    streak.select(scope.sessionId, scope.modelId, scope.login)
     streak.observe(scope, 429, headers)
-    now += 60 * 60_000
+    now += 60 * 60_000 - 1
     streak.observe(scope, 429, headers)
     expect(streak.attempt(scope)).toBe(2)
-    now += 60 * 60_000 + 1
+    now += 60 * 60_000
     streak.observe(scope, 429, headers)
     expect(streak.attempt(scope)).toBe(1)
+  })
+
+  test('audit #1032: late replies cannot replace the selected login and model', () => {
+    const streak = new StickyQuotaRefusals(() => NOW)
+    const next = { ...scope, login: 'next-login', modelId: 'next-model' }
+    streak.select(scope.sessionId, scope.modelId, scope.login)
+    streak.select(next.sessionId, next.modelId, next.login)
+    streak.observe(next, 429, headers)
+    streak.observe(next, 429, headers)
+    streak.observe(scope, 429, headers)
+    streak.observe(scope, 200, headers)
+    streak.observe(next, 429, headers)
+    expect(streak.shouldLeave(next)).toBe(true)
+    expect(streak.attempt(scope)).toBeUndefined()
   })
 })
 

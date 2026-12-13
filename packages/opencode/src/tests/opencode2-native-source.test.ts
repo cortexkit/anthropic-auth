@@ -796,6 +796,20 @@ describe('OC2 shared routing relay', () => {
     )
   })
 
+  test('audit #1032: OpenCode 2 offers and holds the only eligible Thalamus login', async () => {
+    const f = await provedRetry({ single: true })
+    let request = f.first
+    for (const turn of [1, 2, 3]) {
+      const refusal = await f.host.response(request, 429, f.input, {
+        'retry-after': '432000',
+      })
+      expect(refusal.headers.get('retry-after')).toBe('900')
+      expect(await f.retry(turn)).toEqual({ retry: true, delay: 60_000 })
+      expectOffers(f.asks.at(-1), [defaultLogin])
+      request = await f.send()
+    }
+  })
+
   const removalRows = [
     [
       'row B #3 sticky-balanced unconfirmed 429',
@@ -832,14 +846,19 @@ describe('OC2 shared routing relay', () => {
 
   for (const [label, status, fallbackOn, mode] of removalRows) {
     for (const single of [false, true]) {
-      test(`${label} ${single ? 'uses the local refusal when no offer remains' : 'leaves the failed login out and sends the answer'}`, async () => {
+      const third = status === 429 && mode === 'sticky-balanced'
+      const description = single
+        ? third
+          ? 'keeps the only offered login'
+          : 'uses the local refusal when no offer remains'
+        : 'leaves the failed login out and sends the answer'
+      test(`${label} ${description}`, async () => {
         const f = await provedRetry({
           mode,
           single,
           spare: !single,
           fallbackOn: fallbackOn && [...fallbackOn],
         })
-        const third = status === 429 && mode === 'sticky-balanced'
         const request = third ? await thirdUnconfirmed(f) : f.first
         f.warm()
         const before = f.asks.length
@@ -850,11 +869,18 @@ describe('OC2 shared routing relay', () => {
           status,
         })
         if (single) {
-          expect(await f.retry(third ? 3 : 1)).toEqual({ retry: false })
+          if (third) {
+            expect(await f.retry(3)).toEqual({ retry: true, delay: 60_000 })
+            expect(f.asks).toHaveLength(before + 1)
+            expectOffers(f.asks.at(-1), [defaultLogin])
+            expect(f.overrides()).toEqual([])
+            return
+          }
+          expect(await f.retry(1)).toEqual({ retry: false })
           expect(f.asks).toHaveLength(before)
           expect(f.overrides()).toHaveLength(1)
           expect(f.relay.shouldReport(f.input.sessionID)).toBe(false)
-          expect(f.authorize).toHaveBeenCalledTimes(third ? 3 : 1)
+          expect(f.authorize).toHaveBeenCalledTimes(1)
           return
         }
 
@@ -6687,6 +6713,99 @@ describe('OC2 interrupted-read source admission', () => {
 })
 
 describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
+  test('audit #1032: OpenCode 2 has two same-turn retains for SSE rate limits', async () => {
+    const fixture = await vaultWithFallback()
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    for (const turn of [1, 2, 3]) {
+      const request = await host.send()
+      expect(request.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-oauth:anthropic',
+      )
+      await host.streamed(
+        request,
+        'event: error\ndata: {"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}\n\n',
+      )
+      expect(
+        await host.retry(false, scope, undefined, undefined, turn),
+      ).toEqual({ retry: true, delay: turn < 3 ? 60_000 : 0 })
+    }
+    expect((await host.send()).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic:work',
+    )
+  })
+
+  test('audit #1032: a rate-limited SSE reply does not clear HTTP refusals', async () => {
+    const fixture = await vaultWithFallback()
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    for (const _ of [1, 2]) await host.response(await host.send(), 429)
+    const request = await host.send()
+    await host.streamed(
+      request,
+      'event: error\ndata: {"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}\n\n',
+    )
+    await host.response(await host.send(), 429)
+    expect((await host.send()).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic:work',
+    )
+  })
+  test('audit #1032: OpenCode 2 short-retains the only eligible local login', async () => {
+    const fixture = await vaultWithFallback()
+    fixture.setState('oauth:anthropic:work', 'needs_reauth')
+    await fixture.runtime.vault.refresh()
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    for (const turn of [1, 2, 3]) {
+      const request = await host.send()
+      expect(request.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-oauth:anthropic',
+      )
+      const refusal = await host.response(request, 429, scope, {
+        'retry-after': '432000',
+      })
+      expect(refusal.headers.get('retry-after')).toBe('900')
+      expect(
+        await host.retry(false, scope, undefined, undefined, turn),
+      ).toEqual({ retry: true, delay: 60_000 })
+    }
+  })
+
+  test('audit #1032: OpenCode 2 auxiliary refusal does not charge the primary streak', async () => {
+    const fixture = await vaultWithFallback()
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    const title = {
+      ...scope,
+      kind: 'title',
+      agent: 'title',
+    } as unknown as typeof scope
+    for (const input of [scope, title, scope]) {
+      const request = await host.send(input)
+      await host.response(request, 429, input)
+    }
+    const primary = await host.send()
+    expect(primary.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic',
+    )
+    await host.response(primary, 429)
+    expect((await host.send()).headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-oauth:anthropic:work',
+    )
+  })
+
+  test.each(['main-first', 'fallback-first'] as const)(
+    'audit #1032: OpenCode 2 %s demotes the third refuser without a retry hook',
+    async (mode) => {
+      const fixture = await vaultWithFallback(false, { mode })
+      const host = await retryHost(source(fixture.runtime, fixture.paths))
+      const first = await host.send()
+      const login = first.headers.get('authorization')
+      await host.response(first, 429)
+      for (const _ of [2, 3]) {
+        const request = await host.send()
+        expect(request.headers.get('authorization')).toBe(login)
+        await host.response(request, 429)
+      }
+      expect((await host.send()).headers.get('authorization')).not.toBe(login)
+    },
+  )
   test.each(['acceptance', 'model change', 'one-hour expiry'] as const)(
     'OpenCode 2 resets the unconfirmed 429 streak after %s',
     async (reset) => {
@@ -6715,7 +6834,7 @@ describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
       } else if (reset === 'model change') {
         await fail({ ...scope, modelID: 'claude-sonnet-4-6' })
       } else {
-        now += 60 * 60_000 + 1
+        now += 60 * 60_000
       }
       expect(await fail()).toBe(initial)
     },
@@ -13974,13 +14093,13 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     })
   })
 
-  test('local: an unconfirmed 429 keeps its two same-account retries, then the host decides', async () => {
+  test('local: an unconfirmed 429 keeps its short retry when no other login can serve', async () => {
     const { host } = await localSticky()
     const held = { retry: true, delay: 60_000 }
     let request = await host.send()
-    for (const expected of [held, held, { retry: true, delay: 1234 }]) {
+    for (const _ of [1, 2, 3]) {
       await host.response(request, 429, scope, { 'retry-after': '432000' })
-      expect(await host.retry()).toEqual(expected)
+      expect(await host.retry()).toEqual(held)
       request = await host.send()
       expect(request.headers.get('authorization')).toBe(localBearer)
     }

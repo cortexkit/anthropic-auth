@@ -194,6 +194,7 @@ describe('auth.loader', () => {
       sessionId: string,
       messageId: string,
       model = 'claude-fable-5',
+      auxiliary = false,
     ) => {
       now += 10_000
       await plugin['experimental.chat.messages.transform'](
@@ -220,6 +221,7 @@ describe('auth.loader', () => {
         { headers },
       )
       expect(headers['x-cortexkit-billing-lineage']).toBeDefined()
+      if (auxiliary) headers['x-cortexkit-request-class'] = 'auxiliary'
       const start = sent.length
       const response = await auth.fetch(MESSAGES_URL, {
         method: 'POST',
@@ -320,7 +322,8 @@ describe('auth.loader', () => {
       } else if (reset === 'model change') {
         await send(session, 'another-model', 'claude-sonnet-4-6')
       } else {
-        advance(60 * 60_000 + 1)
+        // The helper advances ten seconds before it observes the next reply.
+        advance(60 * 60_000 - 10_000)
       }
       const next = await send(session, 'three')
       expect(next.accounts).toEqual(first.accounts)
@@ -328,11 +331,12 @@ describe('auth.loader', () => {
     },
   )
 
-  test('OpenCode 1 keeps the only eligible login, then leaves it before sending when an alternate can serve', async () => {
+  test('audit #1032: OpenCode 1 short-retains the only eligible login before an alternate can serve', async () => {
     const { send } = await setupUnconfirmed429s(true)
     for (const turn of ['one', 'two', 'three', 'four']) {
       const refusal = await send('budget-only-login', turn)
       expect(refusal.response.status).toBe(429)
+      expect(refusal.response.headers.get('retry-after')).toBe('60')
       expect(refusal.accounts).toEqual(['Bearer sk-ant-oat01-first-access'])
     }
     await updatePoolSettings((settings) => ({
@@ -345,6 +349,15 @@ describe('auth.loader', () => {
     expect((await send('budget-only-login', 'five')).accounts).toEqual([
       'Bearer sk-ant-oat01-second-access',
     ])
+  })
+
+  test('audit #1032: OpenCode 1 auxiliary refusals do not count for the main step', async () => {
+    const { send } = await setupUnconfirmed429s()
+    const session = 'auxiliary-budget'
+    const primary = await send(session, 'one')
+    await send(session, 'title', undefined, true)
+    expect((await send(session, 'two')).accounts).toEqual(primary.accounts)
+    expect((await send(session, 'three')).accounts).toHaveLength(2)
   })
 
   test('OpenCode 1 makes an ordinary Thalamus ask without the third unconfirmed refuser', async () => {

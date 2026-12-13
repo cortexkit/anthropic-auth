@@ -87,6 +87,7 @@ import {
   runWithChildRequestSignal,
   type StickyQuotaBlocker,
   StickyQuotaRefusals,
+  StickyQuotaRetryCounter,
   StickySessionRouter,
   sameAccount as sameClaudeAccount,
   sessionCacheActivity,
@@ -159,7 +160,8 @@ type OnAccountRefusal = (reason: NativeAccountRefusalReason) => void
 type State = {
   readonly scope: NativeAnthropicSendScope & RequestChain
   readonly requestedModelID?: string
-  readonly stickyBalanced?: boolean
+  readonly mainStep?: boolean
+  stickyStreamAccepted?: boolean
   /**
    * The model the send was authorized for, resolved as the account chooser
    * resolves it. Body rewriting can later name another serving model, but a
@@ -254,6 +256,9 @@ function quotaFailureDecision(
   modelID: string,
   responseHeaders?: Headers,
   unconfirmedRetryLimit = false,
+  unconfirmedRetry?: Parameters<
+    typeof decideStickyQuotaFailure
+  >[0]['unconfirmedRetry'],
 ) {
   const now = Date.now()
   const quota =
@@ -272,6 +277,7 @@ function quotaFailureDecision(
     responseHeaders,
     sessionId: input.sessionID,
     unconfirmedRetryLimit,
+    unconfirmedRetry,
     holdUntil: sessionCacheActivity.holdUntil(
       input.sessionID,
       account.id,
@@ -413,6 +419,11 @@ function stickyHold(
   servable: readonly NativeAccountView[],
   modelID: string,
   refusals: StickyQuotaRefusals,
+  mayLeave: (account: NativeAccountView) => boolean,
+  streamRetry: (
+    account: NativeAccountView,
+  ) => Parameters<typeof decideStickyQuotaFailure>[0]['unconfirmedRetry'],
+  onStreakMigration: () => void,
   grant: (accountId: string, untilMs: number) => void,
   refusalFor: (account: NativeAccountView) => Headers | undefined,
 ): RetryHold | undefined {
@@ -428,20 +439,30 @@ function stickyHold(
   if (!account) return undefined
   const responseHeaders = refusalFor(account)
   const scope = refusalScope(input, account)
+  const legacy = streamRetry(account)
   const { decision, holdMs } = quotaFailureDecision(
     input,
     snapshot,
     account,
     modelID,
     responseHeaders,
-    refusals.shouldLeave(scope),
+    !legacy && mayLeave(account) && refusals.shouldLeave(scope),
+    legacy,
   )
   if (decision.action === 'retain')
     return startRateLimitHold(
       input.sessionID,
       retainDelayMs(responseHeaders),
-      refusals.attempt(scope),
+      legacy
+        ? legacy.counter.attempt(input.sessionID)
+        : refusals.attempt(scope),
     )
+  if (
+    !legacy &&
+    decision.action === 'migrate' &&
+    decision.reason === 'unconfirmed-retry-limit'
+  )
+    onStreakMigration()
   if (holdMs === undefined) return undefined
   grant(account.id, Date.now() + holdMs)
   return startAccountLimitHold(input.sessionID, holdMs)
@@ -605,6 +626,23 @@ export function createNativeAnthropicSource(
   const stickyQuotaRefusals = new StickyQuotaRefusals(
     options.routingWaitClock?.now,
   )
+  const streamQuotaRetries = new StickyQuotaRetryCounter()
+  const turnIds = new Map<string, string>()
+  const isMainStep = (
+    input: Pick<NativeAnthropicSendScope, 'kind' | 'sessionID'>,
+  ) => input.kind === 'primary' && !options.isLaneStart?.(input.sessionID)
+  const streamRetryScope = (
+    input: ChooseAccountInput,
+    account: NativeAccountView,
+  ) =>
+    input.rerouteFrom?.limit.reason === 'provider-rate-limit'
+      ? {
+          counter: streamQuotaRetries,
+          sessionId: input.sessionID,
+          turnId: turnIds.get(input.sessionID) ?? input.kind,
+          accountId: account.id,
+        }
+      : undefined
   // Local waits target the provider reset.
   const grantedHolds = new Map<
     string,
@@ -1124,6 +1162,7 @@ export function createNativeAnthropicSource(
     snapshot: NativeAccountSnapshot,
     modelID: string,
     chooseUnconfirmedRetry = false,
+    mayLeave: (account: NativeAccountView) => boolean = () => false,
   ) => {
     if (input.phase !== 'retry' || input.rerouteFrom?.limit.status !== 429)
       return undefined
@@ -1148,6 +1187,9 @@ export function createNativeAnthropicSource(
       chooseUnconfirmedRetry &&
       getRoutingMode(snapshot.policyStorage) === 'sticky-balanced' &&
       eligible(account, snapshot, modelID, input)
+    const legacy = unconfirmedRetry
+      ? streamRetryScope(input, account)
+      : undefined
     const { decision, holdMs, quota, now } = quotaFailureDecision(
       input,
       snapshot,
@@ -1155,19 +1197,31 @@ export function createNativeAnthropicSource(
       modelID,
       responseHeaders,
       unconfirmedRetry &&
+        !legacy &&
+        mayLeave(account) &&
         stickyQuotaRefusals.shouldLeave(refusalScope(input, account)),
+      legacy,
     )
     if (decision.action === 'retain')
       return {
         kind: 'unconfirmed' as const,
         account,
         delayMs: unconfirmedRetry ? retainDelayMs(responseHeaders) : undefined,
+        attempt: legacy
+          ? streamQuotaRetries.attempt(input.sessionID)
+          : stickyQuotaRefusals.attempt(refusalScope(input, account)),
       }
     if (
       decision.action === 'migrate' &&
       decision.reason === 'unconfirmed-retry-limit'
     )
-      return { kind: 'unconfirmed' as const, account, delayMs: undefined }
+      return {
+        kind: 'unconfirmed' as const,
+        account,
+        delayMs: undefined,
+        attempt: undefined,
+        streakMigration: !legacy,
+      }
     const proof = provedLimitWindows(
       responseHeaders ?? new Headers(),
       quota,
@@ -2195,10 +2249,7 @@ export function createNativeAnthropicSource(
       // routing reservation.
       const input: ChooseAccountInput & RequestChain =
         hostRequestId === undefined ? choice : { ...choice, hostRequestId }
-      const step =
-        input.kind === 'primary' && !options.isLaneStart?.(input.sessionID)
-          ? ('main' as const)
-          : undefined
+      const step = isMainStep(input) ? ('main' as const) : undefined
       // Credential maintenance and quota readings may occur without selecting
       // an account. Returning undefined must not consume a pending retry,
       // queue an account choice, or create, move or delete a session pin.
@@ -2208,7 +2259,15 @@ export function createNativeAnthropicSource(
       signal.throwIfAborted()
       options.onOwnedRequest?.()
       const modelID = await resolveModel(input, signal)
-      stickyQuotaRefusals.select(input.sessionID, input.modelID)
+      if (step) stickyQuotaRefusals.select(input.sessionID, input.modelID)
+      const selectLogin = (account: NativeAccountView) => {
+        if (step)
+          stickyQuotaRefusals.select(
+            input.sessionID,
+            input.modelID,
+            routingLoginKey(account),
+          )
+      }
       let snapshot = await readSnapshot(signal, modelID)
       signal.throwIfAborted()
       syncDumpEnabled(snapshot)
@@ -2294,9 +2353,27 @@ export function createNativeAnthropicSource(
       // This request has moved on from its routing hold. Other requests in
       // the session keep theirs.
       dropReservation(input)
+      const eligibleSubscription = (
+        row: NativeAccountView,
+        view: NativeAccountSnapshot,
+      ) =>
+        row.type === 'oauth' &&
+        eligible(row, view, modelID, input) &&
+        !exhaustionInForce(input, row, view, modelID, true) &&
+        !overageBlocker(row, view, modelID)
+      const mayLeave = (refused: NativeAccountView) =>
+        !!step &&
+        snapshot.accounts.some(
+          (row) =>
+            row.accountIdentity &&
+            routingLoginKey(row) !== routingLoginKey(refused) &&
+            eligibleSubscription(row, snapshot),
+        )
       const failure = sharedRouting
-        ? sharedQuotaFailure(input, snapshot, modelID, true)
+        ? sharedQuotaFailure(input, snapshot, modelID, true, mayLeave)
         : undefined
+      let streakMigration =
+        failure?.kind === 'unconfirmed' && !!failure.streakMigration
       const proved = failure?.kind === 'proved' ? failure : undefined
       const retainDelay = (account: NativeAccountView) =>
         failure?.kind === 'unconfirmed' && sameAccount(account, failure.account)
@@ -2373,6 +2450,7 @@ export function createNativeAnthropicSource(
             (failure?.kind !== 'unconfirmed' || failure.delayMs === undefined)))
       if (removal) removeLogin(input, refusedLogin)
       const spentLogin = (account: NativeAccountView) =>
+        !!step &&
         account.type === 'oauth' &&
         !hasGrantedHold(input, account, Date.now()) &&
         stickyQuotaRefusals.shouldLeave(refusalScope(input, account))
@@ -2382,14 +2460,11 @@ export function createNativeAnthropicSource(
         )
         if (
           input.phase !== 'request' ||
-          getRoutingMode(view.policyStorage) !== 'sticky-balanced' ||
           !offers.some(
             (row) =>
               row.accountIdentity &&
               !spentLogin(row) &&
-              eligible(row, view, modelID, input) &&
-              !exhaustionInForce(input, row, view, modelID, false) &&
-              !overageBlocker(row, view, modelID),
+              eligibleSubscription(row, view),
           )
         )
           return offers
@@ -2648,11 +2723,9 @@ export function createNativeAnthropicSource(
             )
             active.signal.throwIfAborted()
             if (selected) {
-              stickyQuotaRefusals.select(
-                input.sessionID,
-                input.modelID,
-                routingLoginKey(account),
-              )
+              if (selected.migrated && retainMs === undefined)
+                streamQuotaRetries.clear(input.sessionID)
+              selectLogin(account)
               if (implicitHoldUntil !== undefined)
                 return localLimitHold(account, implicitHoldUntil)
               if (advice.hold) {
@@ -2679,7 +2752,7 @@ export function createNativeAnthropicSource(
                 return startRateLimitHold(
                   input.sessionID,
                   retainMs,
-                  stickyQuotaRefusals.attempt(refusalScope(input, account)),
+                  failure?.kind === 'unconfirmed' ? failure.attempt : undefined,
                 )
               return selected.accountId
             }
@@ -2732,7 +2805,7 @@ export function createNativeAnthropicSource(
           return startRateLimitHold(
             input.sessionID,
             retainMs,
-            stickyQuotaRefusals.attempt(refusalScope(input, refused)),
+            failure?.kind === 'unconfirmed' ? failure.attempt : undefined,
           )
         const holdForTerminalPool = (
           localTiming?: (now: number) => ReturnType<typeof quotaRefusalTiming>,
@@ -2781,6 +2854,34 @@ export function createNativeAnthropicSource(
               oauth,
               modelID,
               stickyQuotaRefusals,
+              (account) => {
+                const alternatives = oauth.filter(
+                  (row) =>
+                    routingLoginKey(row) !== routingLoginKey(account) &&
+                    !blockerFor(row),
+                )
+                const usable =
+                  alternatives.length > 0 &&
+                  (alternatives.every((row) => !row.quota) ||
+                    alternatives.some(
+                      (row, order) =>
+                        stickyRouteCandidateWeight({
+                          candidate: {
+                            accountId: row.id,
+                            order,
+                            quota: row.quota ?? { kind: 'unknown' },
+                          },
+                          family: stickyRouteFamilyForModel(modelID),
+                          modelId: modelID,
+                          storage: snapshot.policyStorage,
+                        }) > 0,
+                    ))
+                return !!step && usable
+              },
+              (account) => streamRetryScope(input, account),
+              () => {
+                streakMigration = true
+              },
               (accountId, untilMs) => {
                 const account = oauth.find((row) => row.id === accountId)
                 grantedHolds.set(input.sessionID, {
@@ -2809,8 +2910,7 @@ export function createNativeAnthropicSource(
           : usable
         const available = untried.length ? untried : usable
         const alternatives =
-          input.phase === 'request' &&
-          getRoutingMode(snapshot.policyStorage) === 'sticky-balanced'
+          input.phase === 'request' && step
             ? available.filter((account) => !spentLogin(account))
             : available
         let routes = alternatives.length ? alternatives : available
@@ -2942,13 +3042,14 @@ export function createNativeAnthropicSource(
           }
           active.signal.throwIfAborted()
           if (selected) {
+            if (
+              selected.migrated ||
+              (input.rerouteFrom &&
+                selected.accountId !== input.rerouteFrom.accountId)
+            )
+              streamQuotaRetries.clear(input.sessionID)
             const account = routes.find((row) => row.id === selected.accountId)
-            if (account)
-              stickyQuotaRefusals.select(
-                input.sessionID,
-                input.modelID,
-                routingLoginKey(account),
-              )
+            if (account) selectLogin(account)
             return selected.accountId
           }
         } else {
@@ -2977,6 +3078,7 @@ export function createNativeAnthropicSource(
               : undefined
           const selected = warm ?? tier[0]
           if (selected) {
+            selectLogin(selected)
             logLocalRetryChoice(selected.id)
             return selected.id
           }
@@ -3105,7 +3207,7 @@ export function createNativeAnthropicSource(
           if (reply) return reply
           throw await refusal(response)
         }
-        if (!advice && !input.localLimit) {
+        if (!advice && !input.localLimit && !streakMigration) {
           let savedZeroDisproved = false
           const api = await paidFallback(
             input,
@@ -3490,8 +3592,7 @@ export function createNativeAnthropicSource(
       const common = {
         scope: { ...scope, modelID },
         requestedModelID: scope.modelID,
-        stickyBalanced:
-          getRoutingMode(snapshot.policyStorage) === 'sticky-balanced',
+        mainStep: isMainStep(scope),
         reservationModelID: modelID,
         active,
         account,
@@ -3686,6 +3787,11 @@ export function createNativeAnthropicSource(
         )
       }
       const bodyOptions = options.requestOptions(input, snapshot)
+      const turnId = bodyOptions.billingLineage?.promptId
+      if (turnId && turnIds.get(input.sessionID) !== turnId) {
+        streamQuotaRetries.clear(input.sessionID)
+        turnIds.set(input.sessionID, turnId)
+      }
       const state = states.get(input.provenance)
       if (state)
         states.set(input.provenance, {
@@ -4041,22 +4147,35 @@ export function createNativeAnthropicSource(
         if (login) {
           const serving = servingRoutingLogin(state, input.provenance)
           if (
-            state.stickyBalanced &&
+            state.mainStep &&
             serving.accountIdentity &&
-            !state.scope.extraSend &&
+            (!state.scope.extraSend ||
+              (state.scope.extraSend.kind === 'source-resend' &&
+                input.status >= 200 &&
+                input.status < 300)) &&
             !state.active.signal.aborted &&
             !(input.status === 429 && state.extraUsage)
-          )
-            stickyQuotaRefusals.observe(
-              refusalScope(
-                { ...input, modelID: state.requestedModelID },
-                serving,
-              ),
-              input.status,
-              headers,
-              state.account.quota,
-              state.scope.modelID,
-            )
+          ) {
+            if (
+              input.status >= 200 &&
+              input.status < 300 &&
+              !state.scope.extraSend &&
+              headers.get('content-type')?.includes('text/event-stream')
+            ) {
+              // An SSE rate-limit event is not an accepted reply, despite its HTTP 200.
+              state.stickyStreamAccepted = true
+            } else
+              stickyQuotaRefusals.observe(
+                refusalScope(
+                  { ...input, modelID: state.requestedModelID },
+                  serving,
+                ),
+                input.status,
+                headers,
+                state.account.quota,
+                state.scope.modelID,
+              )
+          }
           confirmedRefusals.observeSend({
             login,
             model: state.scope.modelID,
@@ -4340,8 +4459,10 @@ export function createNativeAnthropicSource(
     },
     limitFromStreamError(input) {
       const state = states.get(input.provenance)
-      if (state && input.errorType === 'rate_limit_error')
+      if (state && input.errorType === 'rate_limit_error') {
+        state.stickyStreamAccepted = false
         reportRateLimit(input, state, false)
+      }
       return input.errorType === 'rate_limit_error'
         ? { reason: 'provider-rate-limit', status: 429 }
         : undefined
@@ -4384,6 +4505,22 @@ export function createNativeAnthropicSource(
         cacheAttempts.delete(input.attemptId)
       const state = states.get(input.provenance)
       states.delete(input.provenance)
+      if (
+        state?.stickyStreamAccepted &&
+        !outcome.limit &&
+        !outcome.error &&
+        !outcome.localRefusal
+      ) {
+        const account = servingRoutingLogin(state, input.provenance)
+        stickyQuotaRefusals.observe(
+          refusalScope(
+            { sessionID: input.sessionID, modelID: state.requestedModelID },
+            account,
+          ),
+          200,
+          new Headers(),
+        )
+      }
       if (state?.paidUse && outcome.replyCompleted)
         completePaidUse(state.paidUse)
       // The observer's synchronous work releases its attempt bookkeeping,
@@ -4419,6 +4556,8 @@ export function createNativeAnthropicSource(
       else if (reportFailure) await raceWithSignal(signal, reportFailure)
     },
     forgetTurn(sessionID) {
+      streamQuotaRetries.clear(sessionID)
+      turnIds.delete(sessionID)
       for (const [key, scope] of paidScopes)
         if (scope.sessionID === sessionID) paidScopes.delete(key)
     },
@@ -4467,6 +4606,8 @@ export function createNativeAnthropicSource(
       // Resetting the session's routing also returns the logins its requests
       // removed. It does not end the run or reopen failed paid keys.
       stickyQuotaRefusals.clear(sessionID)
+      streamQuotaRetries.clear(sessionID)
+      turnIds.delete(sessionID)
       removedLogins.delete(sessionID)
       await routerFor(await runtime.read()).clear(sessionID)
     },
