@@ -100,6 +100,8 @@ function useTempAccountFile(
     expires: number
   } = syntheticMainHostAuth(),
 ) {
+  if (testContext.migratedPool)
+    throw new Error('Each command and profile case migrates its own pool once')
   return useTempAccountFileWithCtx(testContext, storage, mainHostAuth)
 }
 function loginIssues(current: string, ...accesses: string[]) {
@@ -183,7 +185,8 @@ function waitForLogRecord(
 }
 
 describe('auth.loader', () => {
-  installLoaderSetup(testContext)
+  // Migrate only the account pool each case uses.
+  installLoaderSetup(testContext, { migrateEmptyPool: false })
 
   test('registers /claude and handles cache settings with ignored status replies', async () => {
     await useTempAccountFile(createFallbackStorage({ accounts: [] }))
