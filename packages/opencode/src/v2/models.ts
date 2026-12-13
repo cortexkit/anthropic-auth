@@ -194,9 +194,18 @@ export function createNativeClaudeModelRules(
         const catalogOptions = facts?.get(
           `anthropic/${candidate.modelID}`,
         )?.reasoningOptions
-        const efforts = catalogOptions
-          ? filterEfforts(catalogOptions)
-          : resolveClaudeModelCapabilities(candidate.modelID)?.efforts.variants
+        const tableEfforts = resolveClaudeModelCapabilities(candidate.modelID)
+          ?.efforts.variants
+        const catalogEfforts = catalogOptions
+          ? filterEfforts(
+              catalogOptions,
+              (effort) => tableEfforts?.includes(effort) ?? false,
+            )
+          : undefined
+        // The catalogue can narrow adaptive variants, but cannot enable
+        // adaptive thinking on models for which we do not already offer it.
+        const hostedEfforts = tableEfforts?.length ? catalogEfforts : undefined
+        const efforts = hostedEfforts ?? tableEfforts
         if (!efforts && !zeroing) continue
         editor.update('anthropic', String(candidate.id), (model) => {
           if (zeroing)
@@ -204,10 +213,10 @@ export function createNativeClaudeModelRules(
               modelCost({ input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0 }),
             ]
           if (!efforts) return
-          if (catalogOptions) {
+          if (hostedEfforts) {
             model.variants = [
               ...model.variants.filter((variant) => !isEffortVariant(variant)),
-              ...effortVariants(efforts),
+              ...effortVariants(hostedEfforts),
             ]
             return
           }

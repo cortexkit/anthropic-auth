@@ -5,12 +5,12 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { logger, readModelFacts } from '../index.ts'
 
+const fixture = fileURLToPath(
+  new URL('./fixtures/model-facts.json', import.meta.url),
+)
+
 test('model facts validate each field independently and ignore sign-in overrides', async () => {
-  const facts = await readModelFacts({
-    CORTEXKIT_MODEL_FACTS: fileURLToPath(
-      new URL('./fixtures/model-facts.json', import.meta.url),
-    ),
-  })
+  const facts = await readModelFacts({ CORTEXKIT_MODEL_FACTS: fixture })
   expect(facts?.get('anthropic/claude-fable-5-1')).toEqual({
     name: 'Catalog Fable Existing',
     context: 654_321,
@@ -26,6 +26,12 @@ test('model facts validate each field independently and ignore sign-in overrides
   })
   expect(facts?.get('anthropic/claude-opus-4-5')).toEqual({})
   expect(facts?.has('anthropic/claude-mythos-5-2')).toBe(false)
+})
+
+test('model facts skip entries from other providers', async () => {
+  const facts = await readModelFacts({ CORTEXKIT_MODEL_FACTS: fixture })
+  expect(facts?.has('anthropic/claude-fable-5-1')).toBe(true)
+  expect(facts?.has('other/claude-mythos-5-2')).toBe(false)
 })
 
 test('model facts do not warn when the marker is unset', async () => {

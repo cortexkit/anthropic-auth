@@ -45,7 +45,7 @@ export async function readModelFacts(
       if (isRecord(doc) && doc.schema === 1 && isRecord(doc.models)) {
         const facts = new Map<string, ModelFact>()
         for (const [id, entry] of Object.entries(doc.models)) {
-          if (!isRecord(entry)) continue
+          if (!id.startsWith('anthropic/') || !isRecord(entry)) continue
           const limits = isRecord(entry.limit) ? entry.limit : undefined
           facts.set(id, {
             name: typeof entry.name === 'string' ? entry.name : undefined,

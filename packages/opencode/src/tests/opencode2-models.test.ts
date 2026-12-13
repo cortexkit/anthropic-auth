@@ -1,8 +1,9 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import {
   CLAUDE_MODEL_CAPABILITIES,
+  logger,
   readModelFacts,
 } from '@cortexkit/anthropic-auth-core'
 import type { Model, Plugin } from '@opencode/plugin'
@@ -167,6 +168,45 @@ test('OC2 uses hosted facts only for added rows and replaces effort variants, no
   expect(
     catalogue.get('claude-mythos-5-2')?.variants.map(({ id }) => String(id)),
   ).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+})
+
+test('OC2 leaves host variants intact without a table-defined adaptive effort', () => {
+  const ids = [
+    'claude-fable-5',
+    'claude-opus-4-8',
+    'claude-opus-4-5',
+    'claude-sonnet-5',
+    'claude-sonnet-4-5',
+  ]
+  const variants = [
+    {
+      id: 'low',
+      settings: { thinking: { type: 'enabled', budget_tokens: 4096 } },
+    },
+    { id: 'fast', settings: { speed: 'fast' } },
+  ] as unknown as Model.Info['variants']
+  const rows = ids.map((id) => ({ ...hostModel(id), variants }))
+  const facts = new Map(
+    ids.map((id) => [
+      `anthropic/${id}`,
+      { reasoningOptions: ['low', 'xhigh'] },
+    ]),
+  )
+  const rules = createNativeClaudeModelRules(undefined, facts)
+  const debug = spyOn(logger, 'debug')
+  try {
+    transformModels(rules, rows)
+    transformModels(rules, rows)
+    for (const row of rows) expect(row.variants).toBe(variants)
+    expect(
+      debug.mock.calls.filter(([channel]) => channel === 'model-facts'),
+    ).toEqual([
+      ['model-facts', 'Ignoring unsupported model effort', { effort: 'low' }],
+      ['model-facts', 'Ignoring unsupported model effort', { effort: 'xhigh' }],
+    ])
+  } finally {
+    debug.mockRestore()
+  }
 })
 
 test('OC2 fills missing Anthropic catalogue rows with table limits, prices and effort variants', async () => {
