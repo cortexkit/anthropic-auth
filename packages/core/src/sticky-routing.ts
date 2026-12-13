@@ -758,7 +758,7 @@ export function decideStickyQuotaFailure(input: {
   now?: number
   sessionId?: string
   holdUntil?: number
-  unconfirmedRetryLimit?: boolean
+  unconfirmedRetryLimit?: () => boolean | undefined
   unconfirmedRetry?: {
     counter: StickyQuotaRetryCounter
     sessionId: string
@@ -771,9 +771,12 @@ export function decideStickyQuotaFailure(input: {
     reason: 'unknown' | 'not-exhausted',
   ): StickyQuotaFailureDecision => {
     const scope = input.unconfirmedRetry
-    return input.unconfirmedRetryLimit ||
-      (scope &&
-        !scope.counter.retain(scope.sessionId, scope.turnId, scope.accountId))
+    // Count the turn's unconfirmed refusals even when routing uses the
+    // cross-turn count. Losing the last alternate restores the turn budget.
+    const turnLimit =
+      scope &&
+      !scope.counter.retain(scope.sessionId, scope.turnId, scope.accountId)
+    return (input.unconfirmedRetryLimit?.() ?? turnLimit)
       ? { action: 'migrate', reason: 'unconfirmed-retry-limit' }
       : { action: 'retain', reason }
   }

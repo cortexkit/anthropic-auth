@@ -337,6 +337,7 @@ describe('auth.loader', () => {
       const refusal = await send('budget-only-login', turn)
       expect(refusal.response.status).toBe(429)
       expect(refusal.response.headers.get('retry-after')).toBe('60')
+      expect(refusal.response.headers.get('retry-after-ms')).toBe('60000')
       expect(refusal.accounts).toEqual(['Bearer sk-ant-oat01-first-access'])
     }
     await updatePoolSettings((settings) => ({
@@ -349,6 +350,24 @@ describe('auth.loader', () => {
     expect((await send('budget-only-login', 'five')).accounts).toEqual([
       'Bearer sk-ant-oat01-second-access',
     ])
+  })
+
+  test('2.22.0 single-login parity: OpenCode 1 preserves both same-turn retry headers', async () => {
+    const { send } = await setupUnconfirmed429s(true)
+    for (const [seconds, ms] of [
+      ['60', '60000'],
+      ['60', '60000'],
+      ['900', null],
+    ]) {
+      const { accounts, response } = await send(
+        'budget-only-login',
+        'same-turn',
+      )
+      expect(accounts).toEqual(['Bearer sk-ant-oat01-first-access'])
+      expect(response.status).toBe(429)
+      expect(response.headers.get('retry-after')).toBe(seconds)
+      expect(response.headers.get('retry-after-ms')).toBe(ms)
+    }
   })
 
   test('audit #1032: OpenCode 1 auxiliary refusals do not count for the main step', async () => {

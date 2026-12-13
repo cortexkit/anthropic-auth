@@ -4773,20 +4773,28 @@ async function executeWithFallback(
           }
         }
         const observed = routingState.pendingStickyRefusal
+        let useStreak = false
+        let streakMigration = false
         const decision = decideStickyQuotaFailure({
           quota,
           modelId,
           responseHeaders,
           sessionId,
-          unconfirmedRetry:
-            streaming || !observed
-              ? {
-                  counter: stickyQuotaRetries,
-                  sessionId: retryKey,
-                  turnId,
-                  accountId: selected.id,
-                }
-              : undefined,
+          unconfirmedRetry: {
+            counter: stickyQuotaRetries,
+            sessionId: retryKey,
+            turnId,
+            accountId: selected.id,
+          },
+          unconfirmedRetryLimit: () => {
+            if (streaming || !observed) return undefined
+            chargePiRefusal(routingState, quota)
+            if (!login || !canReplace(login)) return undefined
+            useStreak = true
+            streakMigration = spentLogin(login)
+            // Confirm another subscription can still serve before migrating.
+            return false
+          },
           holdUntil: sessionCacheActivity.holdUntil(
             sessionId,
             selected.id,
@@ -4794,16 +4802,8 @@ async function executeWithFallback(
             getMaxSameAccountWait(storage),
           ),
         })
-        if (decision.action === 'retain' && !streaming)
-          chargePiRefusal(routingState, quota)
-        else routingState.pendingStickyRefusal = undefined
-        const streakMigration =
-          decision.action === 'retain' &&
-          !!observed &&
-          !!login &&
-          spentLogin(login) &&
-          canReplace(login)
-        return { decision, headerQuota, quota, streakMigration }
+        routingState.pendingStickyRefusal = undefined
+        return { decision, headerQuota, quota, streakMigration, useStreak }
       }
       const exhaustedWindow = (
         headers: Headers,
@@ -5120,9 +5120,7 @@ async function executeWithFallback(
             delayMs,
             nextMs: now + delayMs,
             attempt:
-              routingState.trackStickyRefusals &&
-              failed &&
-              preflight instanceof Response
+              failure.useStreak && failed
                 ? stickyQuotaRefusals.attempt(
                     refusalScope(failed),
                     options.now?.(),

@@ -11402,6 +11402,19 @@ const anthropicAuthPlugin = async (
                     login: stickyOAuthLoginKey(login),
                     modelId: requestModel,
                   })
+                  const hasStickyAlternative = (
+                    excluded: ReadonlySet<string>,
+                  ) =>
+                    stickyRoutes.candidates.some(
+                      (candidate) =>
+                        !excluded.has(candidate.accountId) &&
+                        stickyRouteCandidateWeight({
+                          candidate,
+                          family,
+                          modelId: routingModelId,
+                          storage: stickyRoutes.storage,
+                        }) > 0,
+                    )
                   const omitSpentLogin = (view: NativeAccountSnapshot) => {
                     if (!mainStep) return new Set<string>()
                     const spent = new Set(
@@ -11414,17 +11427,7 @@ const anthropicAuthPlugin = async (
                         )
                         .map((account) => account.id),
                     )
-                    return spent.size &&
-                      stickyRoutes.candidates.some(
-                        (candidate) =>
-                          !spent.has(candidate.accountId) &&
-                          stickyRouteCandidateWeight({
-                            candidate,
-                            family,
-                            modelId: routingModelId,
-                            storage: stickyRoutes.storage,
-                          }) > 0,
-                      )
+                    return spent.size && hasStickyAlternative(spent)
                       ? spent
                       : new Set<string>()
                   }
@@ -11954,14 +11957,30 @@ const anthropicAuthPlugin = async (
                         modelId: routingModelId,
                         responseHeaders: inspected.response.headers,
                         sessionId,
-                        unconfirmedRetry: !observedRefusal
-                          ? {
-                              counter: stickyQuotaRetries,
-                              sessionId,
-                              turnId: turnId ?? sessionId,
-                              accountId: route.id,
-                            }
-                          : undefined,
+                        unconfirmedRetry: {
+                          counter: stickyQuotaRetries,
+                          sessionId,
+                          turnId: turnId ?? sessionId,
+                          accountId: route.id,
+                        },
+                        unconfirmedRetryLimit: () => {
+                          if (!observedRefusal || !servedLogin) return undefined
+                          const login = stickyOAuthLoginKey(servedLogin)
+                          const excluded = new Set([
+                            sent.route.id,
+                            ...snapshot.accounts
+                              .filter(
+                                (account) =>
+                                  stickyOAuthLoginKey(account) === login,
+                              )
+                              .map((account) => account.id),
+                          ])
+                          const spent = chargeRefusal(quota)
+                          if (!hasStickyAlternative(excluded)) return undefined
+                          leaveUnconfirmed =
+                            spent && omitSpentLogin(snapshot).size > 0
+                          return leaveUnconfirmed
+                        },
                         holdUntil: sessionCacheActivity.holdUntil(
                           sessionId,
                           route.id,
@@ -11989,14 +12008,8 @@ const anthropicAuthPlugin = async (
                           ),
                         )
                       }
-                      if (decision.action === 'retain') {
-                        leaveUnconfirmed =
-                          chargeRefusal(quota) &&
-                          omitSpentLogin(snapshot).size > 0
-                        if (!leaveUnconfirmed) return shortRetain()
-                      }
-                      migrate =
-                        leaveUnconfirmed || decision.action === 'migrate'
+                      if (decision.action === 'retain') return shortRetain()
+                      migrate = decision.action === 'migrate'
                     }
 
                     if (migrate) {

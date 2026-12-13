@@ -799,13 +799,14 @@ describe('OC2 shared routing relay', () => {
   test('audit #1032: OpenCode 2 offers and holds the only eligible Thalamus login', async () => {
     const f = await provedRetry({ single: true })
     let request = f.first
-    for (const turn of [1, 2, 3]) {
+    for (const _ of [1, 2, 3]) {
       const refusal = await f.host.response(request, 429, f.input, {
         'retry-after': '432000',
       })
       expect(refusal.headers.get('retry-after')).toBe('900')
-      expect(await f.retry(turn)).toEqual({ retry: true, delay: 60_000 })
+      expect(await f.retry()).toEqual({ retry: true, delay: 60_000 })
       expectOffers(f.asks.at(-1), [defaultLogin])
+      f.native.forgetTurn?.(f.input.sessionID)
       request = await f.send()
     }
   })
@@ -846,19 +847,14 @@ describe('OC2 shared routing relay', () => {
 
   for (const [label, status, fallbackOn, mode] of removalRows) {
     for (const single of [false, true]) {
-      const third = status === 429 && mode === 'sticky-balanced'
-      const description = single
-        ? third
-          ? 'keeps the only offered login'
-          : 'uses the local refusal when no offer remains'
-        : 'leaves the failed login out and sends the answer'
-      test(`${label} ${description}`, async () => {
+      test(`${label} ${single ? 'uses the local refusal when no offer remains' : 'leaves the failed login out and sends the answer'}`, async () => {
         const f = await provedRetry({
           mode,
           single,
           spare: !single,
           fallbackOn: fallbackOn && [...fallbackOn],
         })
+        const third = status === 429 && mode === 'sticky-balanced'
         const request = third ? await thirdUnconfirmed(f) : f.first
         f.warm()
         const before = f.asks.length
@@ -869,18 +865,11 @@ describe('OC2 shared routing relay', () => {
           status,
         })
         if (single) {
-          if (third) {
-            expect(await f.retry(3)).toEqual({ retry: true, delay: 60_000 })
-            expect(f.asks).toHaveLength(before + 1)
-            expectOffers(f.asks.at(-1), [defaultLogin])
-            expect(f.overrides()).toEqual([])
-            return
-          }
-          expect(await f.retry(1)).toEqual({ retry: false })
+          expect(await f.retry(third ? 3 : 1)).toEqual({ retry: false })
           expect(f.asks).toHaveLength(before)
           expect(f.overrides()).toHaveLength(1)
           expect(f.relay.shouldReport(f.input.sessionID)).toBe(false)
-          expect(f.authorize).toHaveBeenCalledTimes(1)
+          expect(f.authorize).toHaveBeenCalledTimes(third ? 3 : 1)
           return
         }
 
@@ -6752,8 +6741,9 @@ describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
     const fixture = await vaultWithFallback()
     fixture.setState('oauth:anthropic:work', 'needs_reauth')
     await fixture.runtime.vault.refresh()
-    const host = await retryHost(source(fixture.runtime, fixture.paths))
-    for (const turn of [1, 2, 3]) {
+    const native = source(fixture.runtime, fixture.paths)
+    const host = await retryHost(native)
+    for (const _ of [1, 2, 3]) {
       const request = await host.send()
       expect(request.headers.get('authorization')).toBe(
         'Bearer sk-ant-oat01-oauth:anthropic',
@@ -6762,9 +6752,8 @@ describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
         'retry-after': '432000',
       })
       expect(refusal.headers.get('retry-after')).toBe('900')
-      expect(
-        await host.retry(false, scope, undefined, undefined, turn),
-      ).toEqual({ retry: true, delay: 60_000 })
+      expect(await host.retry(false)).toEqual({ retry: true, delay: 60_000 })
+      native.forgetTurn?.(scope.sessionID)
     }
   })
 
@@ -14093,13 +14082,13 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     })
   })
 
-  test('local: an unconfirmed 429 keeps its short retry when no other login can serve', async () => {
+  test('local: an unconfirmed 429 keeps its two same-account retries, then the host decides', async () => {
     const { host } = await localSticky()
     const held = { retry: true, delay: 60_000 }
     let request = await host.send()
-    for (const _ of [1, 2, 3]) {
+    for (const expected of [held, held, { retry: true, delay: 1234 }]) {
       await host.response(request, 429, scope, { 'retry-after': '432000' })
-      expect(await host.retry()).toEqual(held)
+      expect(await host.retry()).toEqual(expected)
       request = await host.send()
       expect(request.headers.get('authorization')).toBe(localBearer)
     }

@@ -122,6 +122,25 @@ describe('observed unconfirmed quota refusals', () => {
 })
 
 describe('unconfirmed sticky retry budget', () => {
+  test('the original turn budget is ready if the alternative login becomes unavailable', () => {
+    const counter = new StickyQuotaRetryCounter()
+    const unconfirmedRetry = {
+      counter,
+      sessionId: 'session',
+      turnId: 'turn',
+      accountId: 'only-login',
+    }
+    const fail = (alternateAvailable: boolean) =>
+      decideStickyQuotaFailure({
+        quota: undefined,
+        unconfirmedRetry,
+        unconfirmedRetryLimit: () => (alternateAvailable ? false : undefined),
+      }).action
+    expect(fail(true)).toBe('retain')
+    expect(fail(true)).toBe('retain')
+    expect(fail(false)).toBe('migrate')
+  })
+
   test('retains twice then migrates per session, turn and account', () => {
     expect(MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES).toBe(2)
     const counter = new StickyQuotaRetryCounter()

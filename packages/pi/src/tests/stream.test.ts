@@ -4452,8 +4452,10 @@ describe('Pi API fallback routing helpers', () => {
       | 'one-hour expiry'
       | 'auxiliary'
       | 'single'
+      | 'single parity'
       | 'thalamus',
   ) => {
+    const singleEligible = scenario === 'single' || scenario === 'single parity'
     tempDir = await mkdtemp(join(tmpdir(), 'pi-sticky-weekly-'))
     const storagePath = join(tempDir, 'anthropic-auth.json')
     process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
@@ -4482,7 +4484,7 @@ describe('Pi API fallback routing helpers', () => {
         main: { type: 'opencode', provider: 'anthropic' },
         quota: {
           enabled: true,
-          ...(scenario === 'single' && { minimumRemaining: { five_hour: 20 } }),
+          ...(singleEligible && { minimumRemaining: { five_hour: 20 } }),
           mainQuota: { ...quota(0), accountIdentity: 'main-account' },
           mainQuotaCheckedAt: checkedAt,
         },
@@ -4579,11 +4581,10 @@ describe('Pi API fallback routing helpers', () => {
               // when the quota snapshot is refreshed between host retries.
               utilization:
                 retryBudget &&
-                (reporting === 'unconfirmed' || scenario === 'single') &&
+                (reporting === 'unconfirmed' || singleEligible) &&
                 authorization === 'Bearer sk-ant-oat01-main-access'
                   ? 100
-                  : scenario === 'single' &&
-                      authorization.includes('room-access')
+                  : singleEligible && authorization.includes('room-access')
                     ? 90
                     : 0,
             },
@@ -4658,6 +4659,7 @@ describe('Pi API fallback routing helpers', () => {
         timestamp: number,
         model = anthropicModel,
         summary = false,
+        expectedRetry = '60',
       ) => {
         now += 10_000
         const start = authorizations.length
@@ -4670,7 +4672,7 @@ describe('Pi API fallback routing helpers', () => {
           sessionId,
           ...(summary && { cacheRetention: 'none' as const }),
         }
-        if (scenario === 'single') {
+        if (singleEligible) {
           const response = await __executePiWithFallbackForTest({
             model,
             context,
@@ -4681,8 +4683,10 @@ describe('Pi API fallback routing helpers', () => {
             now: () => refusalNow,
           })
           expect(response.status).toBe(429)
-          expect(response.headers.get('retry-after')).toBe('60')
-          expect(response.headers.get('retry-after-ms')).toBe('60000')
+          expect(response.headers.get('retry-after')).toBe(expectedRetry)
+          expect(response.headers.get('retry-after-ms')).toBe(
+            expectedRetry === '60' ? '60000' : null,
+          )
           await response.text()
           return authorizations.slice(start)
         }
@@ -4710,6 +4714,14 @@ describe('Pi API fallback routing helpers', () => {
       }
       const initial = (await send('pi-budget', 1))[0]
       if (!initial) throw new Error('Initial request did not reach an account')
+      if (scenario === 'single parity') {
+        expect(await send('pi-budget', 1)).toEqual([initial])
+        expect(
+          await send('pi-budget', 1, anthropicModel, false, '900'),
+        ).toEqual([initial])
+        expect(await send('pi-budget', 2)).toEqual([initial])
+        return
+      }
       if (scenario === 'auxiliary') {
         expect(await send('pi-budget', 2, anthropicModel, true)).toEqual([
           initial,
@@ -5045,6 +5057,10 @@ describe('Pi API fallback routing helpers', () => {
 
   test('audit #1032: Pi short-retains the only eligible login before an alternate can serve', async () => {
     await checkStickyQuotaReread(false, true, undefined, 'single')
+  })
+
+  test('2.22.0 single-login parity: Pi preserves both same-turn retry headers', async () => {
+    await checkStickyQuotaReread(false, true, undefined, 'single parity')
   })
 
   test('audit #1032: Pi summaries do not charge the primary streak', async () => {
