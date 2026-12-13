@@ -188,6 +188,54 @@ describe('Pi request output limits', () => {
       thinking: { type: 'enabled', budget_tokens: 3072 },
     })
   })
+
+  test.each([
+    { route: 'OAuth', apiKey: false },
+    { route: 'paid API key', apiKey: true },
+  ])(
+    'keeps manual thinking when the $route payload hook raises max_tokens',
+    async ({ apiKey }) => {
+      const { bodyText } = await buildAnthropicRequest(
+        'claude-sonnet-4-5',
+        context,
+        { maxTokens: 1024, reasoning: 'low' },
+        defaultCache,
+        false,
+        apiKey
+          ? undefined
+          : {
+              deviceId: 'd'.repeat(64),
+              accountUuid:
+                '00000000-0000-4000-8000-000000000001' as ProviderAccountUuid,
+              sessionId: 'pi-output-limit',
+            },
+        { apiKey, onPayload: (body) => ({ ...body, max_tokens: 8192 }) },
+      )
+      expect(JSON.parse(bodyText)).toMatchObject({
+        max_tokens: 8192,
+        thinking: { type: 'enabled', budget_tokens: 4096 },
+      })
+    },
+  )
+
+  test('keeps the context clamp reply reserve when the payload hook raises max_tokens', async () => {
+    const { bodyText } = await buildAnthropicRequest(
+      'claude-sonnet-4-5',
+      { messages: [userMsg('Continue')] },
+      { maxTokens: 25_000, reasoning: 'low', thinkingBudgets: { low: 5000 } },
+      defaultCache,
+      false,
+      undefined,
+      {
+        modelLimits: { contextWindow: 10_000 },
+        onPayload: (body) => ({ ...body, max_tokens: 25_000 }),
+      },
+    )
+    expect(JSON.parse(bodyText)).toMatchObject({
+      max_tokens: 25_000,
+      thinking: { type: 'enabled', budget_tokens: 4877 },
+    })
+  })
 })
 
 // Mirrors the shape of Pi's real prompt: instruction paragraphs followed by the

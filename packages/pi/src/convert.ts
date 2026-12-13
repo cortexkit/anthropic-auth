@@ -1100,7 +1100,9 @@ export async function buildAnthropicRequest(
       }
     }
   }
-  fitManualThinking(body, maxTokens < outputLimit)
+  // Keep the context clamp's reply reserve before the hook. Otherwise, leave
+  // the budget intact so a hook that raises max_tokens can still use it.
+  if (maxTokens < outputLimit) fitManualThinking(body, true)
 
   const forkEffortApplied = apiKey
     ? undefined
@@ -1192,9 +1194,8 @@ export async function buildAnthropicRequest(
   if (hostedOutputLimit !== undefined)
     body.max_tokens = Math.min(body.max_tokens, hostedOutputLimit)
   const runCap = readRunOutputCap(options?.sessionId)
-  const runCapBinds = runCap !== null && runCap < body.max_tokens
-  if (runCapBinds) body.max_tokens = runCap
-  fitManualThinking(body, runCapBinds)
+  if (runCap !== null && runCap < body.max_tokens) body.max_tokens = runCap
+  fitManualThinking(body)
   if (
     controls.cacheDiagnosticsPreviousMessageId !== undefined &&
     selectClaudeCodeBetas(body).split(',').includes(CACHE_DIAGNOSTICS_BETA)

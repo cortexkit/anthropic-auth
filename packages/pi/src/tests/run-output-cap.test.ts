@@ -128,6 +128,18 @@ describe('Pi run output cap', () => {
     })
   })
 
+  test('keeps a valid manual thinking budget under a binding cap', async () => {
+    setCap(4_097)
+    const { bodyText } = await build({
+      sessionId: headSessionId,
+      reasoning: 'low',
+    })
+    expect(JSON.parse(bodyText)).toMatchObject({
+      max_tokens: 4_097,
+      thinking: { type: 'enabled', budget_tokens: 4_096 },
+    })
+  })
+
   test('reduces the answer reserve when the minimum thinking budget still fits', async () => {
     setCap(2_047)
     const { bodyText } = await build({
