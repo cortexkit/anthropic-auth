@@ -73,6 +73,7 @@ import {
 } from './prime.ts'
 import { formatPiQuotaTime } from './quota-wait.ts'
 import { openPiSettings, type PiSettingsOptions } from './settings.ts'
+import { fetchPiOAuth } from './transport.ts'
 
 export type PiNativeAttempt = (
   | {
@@ -302,6 +303,9 @@ export class PiNativeRuntime {
   private publishedRuntime?: NativeAccountRuntime
   private readonly confirmedRefusals = new ConfirmedRefusals()
   private readonly pendingReports = new Set<Promise<void>>()
+  private readonly profileShutdown = new AbortController()
+  private readonly attemptedProfiles = new Set<string>()
+  private readonly profileHydrations = new Set<Promise<void>>()
 
   /** Join started failure reports, never model sends waiting for headers. */
   async drainReports(): Promise<void> {
@@ -470,6 +474,52 @@ export class PiNativeRuntime {
     const runtime = await this.initialization
     if (this.closed) throw new Error('Pi native authentication is closed')
     return runtime
+  }
+
+  /** Accounts displays stored tiers while missing profiles load in the background. */
+  hydrateMissingAccountProfiles(
+    runtime: NativeAccountRuntime,
+    snapshot: NativeAccountSnapshot,
+  ): void {
+    const { signal } = this.profileShutdown
+    if (signal.aborted) return
+    const failed = () => {
+      if (!signal.aborted)
+        logger.debug('quota', 'failed to hydrate account profile')
+    }
+    for (const account of snapshot.accounts) {
+      if (
+        account.type !== 'oauth' ||
+        account.profile ||
+        !nativeAccountCanServe(account) ||
+        account.localAuthDecline ||
+        account.state === 'unsupported-access' ||
+        (account.localRefreshBackoffUntil ?? 0) > Date.now()
+      )
+        continue
+      const identity = account.accountIdentity
+      const binding = account.binding
+      if (account.source === 'local' ? !binding : identity === undefined)
+        continue
+      const keys =
+        identity === undefined
+          ? []
+          : [JSON.stringify(['account', account.id, identity])]
+      // The local credential binding prevents a second fetch after the first
+      // attempt learns the account identity.
+      if (account.source === 'local' && binding)
+        keys.push(localMessageThreadCredential(binding))
+      if (keys.some((key) => this.attemptedProfiles.has(key))) continue
+      for (const key of keys) this.attemptedProfiles.add(key)
+      const work = runtime
+        .fetchProfileForDisplay(account.id, fetchPiOAuth, signal)
+        .then(({ persisted }) => persisted)
+        .then((outcome) => {
+          if (outcome === 'failed') failed()
+        }, failed)
+      this.profileHydrations.add(work)
+      void work.then(() => this.profileHydrations.delete(work))
+    }
   }
 
   /** Inspect only a completed runtime read; initialization is never awaited. */
@@ -966,6 +1016,7 @@ export class PiNativeRuntime {
     this.prime?.stop()
     this.closed = true
     this.vaultWatch?.close()
+    this.profileShutdown.abort()
     void this.holderRegistration.then(
       (registration) => registration.close(),
       () => {},
@@ -973,6 +1024,7 @@ export class PiNativeRuntime {
     this.closing ??= (async () => {
       await Promise.all([
         this.usagePublications.close(),
+        ...this.profileHydrations,
         this.initialization.then(
           (runtime) => runtime.drainQuotaPublications(),
           () => {},

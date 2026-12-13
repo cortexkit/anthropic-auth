@@ -84,6 +84,28 @@ test('a labelled main account prints its label, role and route', async () => {
   expect(status).toBe('Work [main]: enabled, oauth, local\n  Route: main')
 })
 
+test('OpenCode 2 Accounts shows the stored Claude plan tier on the account line', async () => {
+  const status = await statusFor(
+    snapshotWith('local', [
+      {
+        id: 'main',
+        label: 'Work',
+        type: 'oauth',
+        source: 'local',
+        enabled: true,
+        profile: {
+          tier: 'default_claude_max_5x',
+          orgType: 'claude_max',
+          checkedAt: Date.now(),
+        },
+      },
+    ]),
+  )
+  expect(status).toBe(
+    'Work [main]: enabled, oauth, local — Max 5x\n  Route: main',
+  )
+})
+
 test('local account status shows the pool connection guidance only without a main account', async () => {
   const fallback = {
     id: 'synthetic-fallback',

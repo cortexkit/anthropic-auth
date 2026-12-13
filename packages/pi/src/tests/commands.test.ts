@@ -29,6 +29,11 @@ import { readNativePiFixture, saveNativePiFixture } from './native-fixture.ts'
 
 let directory: string
 let storagePath: string
+const accountProfile = {
+  tier: 'default_claude_max_5x',
+  orgType: 'claude_max',
+  checkedAt: 1,
+}
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'pi-native-commands-'))
   storagePath = join(directory, 'anthropic-auth.json')
@@ -45,6 +50,11 @@ beforeEach(async () => {
   await saveNativePiFixture(
     {
       version: 1,
+      main: {
+        type: 'opencode',
+        provider: 'anthropic',
+        profile: accountProfile,
+      },
       accounts: [
         {
           id: 'fallback',
@@ -52,6 +62,7 @@ beforeEach(async () => {
           refresh: 'fixture-fallback-refresh',
           access: 'sk-ant-oat01-fixture-fallback-access',
           expires: Date.now() + 3_600_000,
+          profile: accountProfile,
         },
       ],
     },
@@ -222,7 +233,7 @@ describe('native account command persistence', () => {
     expect(after.refresh?.mainLastRefreshError).toBeUndefined()
     expect(after.quota?.mainLastQuotaApiError).toBeUndefined()
   })
-  test('account status is display-only and contains no credential material', async () => {
+  test('account status reuses stored profiles without writing or showing credentials', async () => {
     const before = await bytes()
     const text = await controller().backend.readStatus('account', {})
     expect(text).toContain('fallback')
@@ -759,6 +770,7 @@ describe('vault custody controls through the Pi /claude menu', () => {
       const receipt = await runtime.authorizeVault('main')
       expect(
         await runtime.vault.publish(receipt, {
+          profile: accountProfile,
           lastQuotaRefreshError: {
             message: 'synthetic quota failure',
             checkedAt: Date.now(),

@@ -403,10 +403,12 @@ export function createPiNativeCommands(
       const runtime = await native.service()
       await runtime.prepareSettingsAction?.()
       let snapshot: NativeAccountSnapshot
+      let fresh = false
       try {
         snapshot = await runtime.read()
         lastStatusSnapshot = snapshot
         statusReadContended = false
+        fresh = true
       } catch (error) {
         if (!isNativeTransientAccountError(error) || !error.poolRead)
           throw error
@@ -473,6 +475,7 @@ export function createPiNativeCommands(
       }
       switch (command) {
         case 'account':
+          if (fresh) native.hydrateMissingAccountProfiles(runtime, snapshot)
           return [
             `Custody: ${snapshot.mode}`,
             ...(snapshot.mode === 'claustrum'
