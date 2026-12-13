@@ -1,6 +1,7 @@
 import {
   createModelFactsEffortFilter,
   type ModelFacts,
+  resolveClaudeModelCapabilities,
 } from '@cortexkit/anthropic-auth-core'
 import type { Api, Model, ThinkingLevelMap } from '@earendil-works/pi-ai'
 
@@ -8,14 +9,6 @@ type PiModelFactsFields = Pick<
   Model<Api>,
   'id' | 'name' | 'contextWindow' | 'maxTokens' | 'input' | 'thinkingLevelMap'
 >
-
-// Pi's manual budget path has no distinct budget for max; it falls back to
-// medium. Do not advertise a level that would send the wrong budget.
-const manualBudgetModels = new Set([
-  'claude-opus-4-8',
-  'claude-opus-4-5',
-  'claude-sonnet-4-5',
-])
 
 export function applyPiModelFacts<T extends PiModelFactsFields>(
   models: T[],
@@ -35,7 +28,9 @@ export function applyPiModelFacts<T extends PiModelFactsFields>(
         ? ['text', 'image']
         : ['text']
     }
-    if (fact.reasoningOptions !== undefined) {
+    const tableEfforts = resolveClaudeModelCapabilities(model.id)?.efforts
+      .variants
+    if (fact.reasoningOptions !== undefined && tableEfforts?.length) {
       const levels: ThinkingLevelMap = {
         off: null,
         minimal: null,
@@ -45,9 +40,8 @@ export function applyPiModelFacts<T extends PiModelFactsFields>(
         xhigh: null,
         max: null,
       }
-      for (const effort of filterEfforts(
-        fact.reasoningOptions,
-        (name) => name !== 'max' || !manualBudgetModels.has(model.id),
+      for (const effort of filterEfforts(fact.reasoningOptions, (effort) =>
+        tableEfforts.includes(effort),
       )) {
         levels[effort] = effort
       }

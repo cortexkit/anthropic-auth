@@ -8,7 +8,7 @@ import {
   test,
 } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -426,9 +426,9 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
       await cortexKitPiAnthropicAuth(pi)
       const after = providers.get('anthropic')!.models!
       const find = (id: string) => after.find((model) => model.id === id)
-      const levels = (id: string) =>
+      const levels = (id: string, models = after) =>
         getSupportedThinkingLevels(
-          find(id) as unknown as Parameters<
+          models.find((model) => model.id === id) as unknown as Parameters<
             typeof getSupportedThinkingLevels
           >[0],
         )
@@ -454,21 +454,172 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
         input: ['text', 'image'],
       })
       expect(levels('claude-fable-5-2')).toEqual(['low', 'max'])
-      expect(levels('claude-opus-4-8')).toEqual(['low', 'xhigh'])
+      expect(levels('claude-opus-4-8')).toEqual(
+        levels('claude-opus-4-8', before),
+      )
       expect(levels('claude-haiku-5-5')).toEqual([])
       for (const id of ['claude-mythos-5-2', 'claude-opus-4-5']) {
         expect(find(id)).toEqual(before.find((model) => model.id === id))
       }
       expect(
-        debug.mock.calls
-          .filter(([channel]) => channel === 'model-facts')
-          .map(([, , payload]) => payload?.effort)
-          .sort(),
-      ).toEqual(['infinite', 'max', 'minimal'])
+        debug.mock.calls.filter(([channel]) => channel === 'model-facts'),
+      ).toEqual([
+        ['model-facts', 'Ignoring unsupported model effort'],
+        ['model-facts', 'Ignoring unsupported model effort'],
+      ])
     } finally {
       debug.mockRestore()
     }
   })
+
+  test('Pi keeps its bundled thinking levels on rows without adaptive effort variants', async () => {
+    const ids = [
+      'claude-fable-5',
+      'claude-sonnet-5',
+      'claude-opus-4-8',
+      'claude-opus-4-5',
+      'claude-sonnet-4-5',
+    ]
+    const standalone = mockPi()
+    await cortexKitPiAnthropicAuth(standalone.pi)
+    const path = join(tempDir!, 'model-facts.json')
+    await writeFile(
+      path,
+      JSON.stringify({
+        schema: 1,
+        models: Object.fromEntries(
+          ids.map((id) => [
+            `anthropic/${id}`,
+            { reasoning_options: ['low', 'xhigh', 'max'] },
+          ]),
+        ),
+      }),
+    )
+    process.env.CORTEXKIT_MODEL_FACTS = path
+    const hosted = mockPi()
+    await cortexKitPiAnthropicAuth(hosted.pi)
+    const levels = ({ providers }: ReturnType<typeof mockPi>) =>
+      Object.fromEntries(
+        providers
+          .get('anthropic')!
+          .models!.filter((model) => ids.includes(String(model.id)))
+          .map((model) => [
+            model.id,
+            getSupportedThinkingLevels(
+              model as unknown as Parameters<
+                typeof getSupportedThinkingLevels
+              >[0],
+            ),
+          ]),
+      )
+    expect(Object.keys(levels(standalone))).toHaveLength(ids.length)
+    expect(levels(hosted)).toEqual(levels(standalone))
+  })
+
+  test.each([
+    [
+      'Haiku 5.5 default',
+      'claude-haiku-5-5',
+      {},
+      4096,
+      { type: 'adaptive', display: 'summarized' },
+    ],
+    [
+      'Haiku 5.5 above cap',
+      'claude-haiku-5-5',
+      { maxTokens: 8192 },
+      4096,
+      { type: 'adaptive', display: 'summarized' },
+    ],
+    [
+      'Haiku 5.5 below cap',
+      'claude-haiku-5-5',
+      { maxTokens: 2048 },
+      2048,
+      { type: 'adaptive', display: 'summarized' },
+    ],
+    [
+      'Sonnet 4.5 low',
+      'claude-sonnet-4-5',
+      { reasoning: 'low' },
+      4096,
+      { type: 'enabled', budget_tokens: 3072 },
+    ],
+    [
+      'Opus 4.8 low',
+      'claude-opus-4-8',
+      { reasoning: 'low' },
+      128_000,
+      { type: 'enabled', budget_tokens: 4096 },
+    ],
+  ] as const)(
+    'Pi sends the hosted output and thinking budget for %s',
+    async (_label, id, options, maxTokens, thinking) => {
+      await saveNativePiFixture({
+        version: 1,
+        main: { type: 'opencode', provider: 'anthropic' },
+        accounts: [],
+      })
+      const path = join(tempDir!, 'model-facts.json')
+      await writeFile(
+        path,
+        JSON.stringify({
+          schema: 1,
+          models: {
+            'anthropic/claude-haiku-5-5': { limit: { output: 4096 } },
+            'anthropic/claude-sonnet-4-5': {
+              limit: { output: 4096 },
+              reasoning_options: ['low'],
+            },
+            'anthropic/claude-opus-4-8': { reasoning_options: ['low'] },
+          },
+        }),
+      )
+      process.env.CORTEXKIT_MODEL_FACTS = path
+      const { pi, providers } = mockPi()
+      await cortexKitPiAnthropicAuth(pi)
+      let sent: AnthropicRequestBody | undefined
+      globalThis.fetch = mock(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = input.toString()
+          if (url.includes('/api/claude_cli/bootstrap')) {
+            return Response.json({
+              oauth_account: { account_uuid: 'pi-facts-account' },
+            })
+          }
+          if (init?.method !== 'POST' || !url.startsWith(messagesUrl))
+            throw new Error(`unexpected request: ${init?.method} ${url}`)
+          sent = JSON.parse(String(init.body))
+          return new Response(
+            [
+              'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}\n\n',
+              'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n',
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ].join(''),
+          )
+        },
+      ) as unknown as typeof fetch
+
+      const provider = providers.get('anthropic')!
+      const model = provider.models!.find((candidate) => candidate.id === id)!
+      const stream = provider.streamSimple!(
+        model,
+        { messages: [{ role: 'user', content: 'Test', timestamp: 0 }] },
+        { apiKey: 'sk-ant-oat-test', ...options },
+      ) as AsyncIterable<unknown>
+      for await (const _event of stream) {
+        // Drain the provider stream.
+      }
+      expect(sent).toBeDefined()
+      expect({
+        max_tokens: sent?.max_tokens,
+        thinking: sent?.thinking,
+      }).toEqual({
+        max_tokens: maxTokens,
+        thinking,
+      })
+    },
+  )
 
   test('exposes Claude Sonnet 5 in the Pi Anthropic catalog', async () => {
     const { pi, providers } = mockPi()

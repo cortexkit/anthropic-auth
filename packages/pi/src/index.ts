@@ -425,6 +425,7 @@ export default async function cortexKitPiAnthropicAuth(
         origin,
         (id): Model<Api>['cost'] | undefined =>
           configuration.models.find((candidate) => candidate.id === id)?.cost,
+        modelFacts?.get(`anthropic/${model.id}`)?.output,
       ),
   } satisfies ProviderConfig
 

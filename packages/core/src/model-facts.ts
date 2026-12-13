@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open, stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { parseJsonRedacted } from './json.ts'
 import { logger } from './logger.ts'
@@ -17,6 +18,9 @@ export type ModelFact = {
 
 export type ModelFacts = ReadonlyMap<string, ModelFact>
 
+const MAX_FILE_BYTES = 16 * 1024 * 1024
+const READ_TIMEOUT_MS = 1_000
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -33,6 +37,62 @@ function strings(value: unknown): string[] | undefined {
     : undefined
 }
 
+async function readFactsText(path: string): Promise<string | undefined> {
+  const deadline = new AbortController()
+  const read = async () => {
+    const info = await stat(path)
+    if (deadline.signal.aborted || !info.isFile() || info.size > MAX_FILE_BYTES)
+      return undefined
+
+    // The path can be replaced after stat. Open without waiting on a pipe and
+    // check the opened file before allocating or reading anything from it.
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
+    try {
+      if (deadline.signal.aborted) return undefined
+      const actual = await file.stat()
+      if (
+        deadline.signal.aborted ||
+        !actual.isFile() ||
+        actual.size > MAX_FILE_BYTES
+      )
+        return undefined
+      const bytes = Buffer.alloc(actual.size + 1)
+      let offset = 0
+      while (!deadline.signal.aborted && offset < bytes.length) {
+        const { bytesRead } = await file.read(
+          bytes,
+          offset,
+          bytes.length - offset,
+        )
+        if (bytesRead === 0) break
+        offset += bytesRead
+      }
+      // Ignore a file that grew during the read instead of reading past the cap.
+      if (!deadline.signal.aborted && offset <= actual.size)
+        return bytes.toString('utf8', 0, offset)
+    } finally {
+      await file.close()
+    }
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    // Some filesystems can stall even on a regular file. Do not hold up plugin
+    // startup while the pending filesystem operation finishes.
+    return await Promise.race([
+      read(),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => {
+          deadline.abort()
+          resolve(undefined)
+        }, READ_TIMEOUT_MS)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export async function readModelFacts(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ModelFacts | undefined> {
@@ -41,7 +101,8 @@ export async function readModelFacts(
 
   try {
     if (isAbsolute(path)) {
-      const doc = parseJsonRedacted(await readFile(path, 'utf8'))
+      const text = await readFactsText(path)
+      const doc = text === undefined ? undefined : parseJsonRedacted(text)
       if (isRecord(doc) && doc.schema === 1 && isRecord(doc.models)) {
         const facts = new Map<string, ModelFact>()
         for (const [id, entry] of Object.entries(doc.models)) {
@@ -80,9 +141,7 @@ export function createModelFactsEffortFilter() {
         efforts.push(effort)
       } else if (!logged.has(name)) {
         logged.add(name)
-        logger.debug('model-facts', 'Ignoring unsupported model effort', {
-          effort: name,
-        })
+        logger.debug('model-facts', 'Ignoring unsupported model effort')
       }
     }
     return efforts

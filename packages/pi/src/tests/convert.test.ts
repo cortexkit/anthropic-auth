@@ -152,6 +152,42 @@ describe('Pi request output limits', () => {
     expect(body.max_tokens).toBe(5_901)
     expect(body.thinking).toEqual({ type: 'enabled', budget_tokens: 4_877 })
   })
+
+  test.each([
+    [4097, { type: 'enabled', budget_tokens: 4096 }],
+    [4096, { type: 'enabled', budget_tokens: 3072 }],
+    [1025, { type: 'enabled', budget_tokens: 1024 }],
+    [1024, undefined],
+  ])(
+    'fits manual thinking with a standalone maxTokens of %i',
+    async (maxTokens, thinking) => {
+      const { bodyText } = await buildAnthropicRequest(
+        'claude-sonnet-4-5',
+        context,
+        { maxTokens, reasoning: 'low' },
+        defaultCache,
+      )
+      const sent = JSON.parse(bodyText)
+      expect(sent.max_tokens).toBe(maxTokens)
+      expect(sent.thinking).toEqual(thinking)
+    },
+  )
+
+  test('fits manual thinking against the final output allowance after a payload hook', async () => {
+    const { bodyText } = await buildAnthropicRequest(
+      'claude-sonnet-4-5',
+      context,
+      { reasoning: 'low' },
+      defaultCache,
+      false,
+      undefined,
+      { onPayload: (body) => ({ ...body, max_tokens: 4096 }) },
+    )
+    expect(JSON.parse(bodyText)).toMatchObject({
+      max_tokens: 4096,
+      thinking: { type: 'enabled', budget_tokens: 3072 },
+    })
+  })
 })
 
 // Mirrors the shape of Pi's real prompt: instruction paragraphs followed by the
@@ -1367,7 +1403,7 @@ describe('buildAnthropicRequest — Fable/Mythos thinking', () => {
     const { body } = await buildAnthropicRequest(
       'claude-opus-4-8',
       { messages: [userMsg('hello')], systemPrompt: 'test', tools: [] } as any,
-      { reasoning: 'high' } as any,
+      { reasoning: 'high', maxTokens: 25_000 },
       defaultCache,
     )
 
@@ -1513,7 +1549,7 @@ describe('buildAnthropicRequest — Opus 5 thinking', () => {
     const { body } = await buildAnthropicRequest(
       'claude-opus-4-8',
       { messages: [userMsg('hello')], systemPrompt: 'test', tools: [] } as any,
-      { reasoning: 'high' } as any,
+      { reasoning: 'high', maxTokens: 25_000 },
       defaultCache,
     )
 
