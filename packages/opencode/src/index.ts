@@ -12045,17 +12045,19 @@ const anthropicAuthPlugin = async (
                             nativeLocalQuotaLineage(failed.binding) ===
                               nativeLocalQuotaLineage(account.binding)
                           : routeId === failedRouteId
-                      stickyRoutes = await buildStickyOAuthRoutes({
-                        sessionId,
-                        storage: stickyRoutes.storage,
-                        mainAccessToken: auth.access,
-                        mainRefreshToken: auth.refresh,
-                        mainPolicyDenied:
-                          auth.modelDenied || auth.credentialUnavailable,
-                        mainCredentialUnavailable: auth.credentialUnavailable,
-                        requestedModelId: routingModelId,
-                        mainQuotaIdentity: requestMainQuotaIdentity,
-                      })
+                      const rebuildRetryRoutes = () =>
+                        buildStickyOAuthRoutes({
+                          sessionId,
+                          storage: stickyRoutes.storage,
+                          mainAccessToken: auth.access,
+                          mainRefreshToken: auth.refresh,
+                          mainPolicyDenied:
+                            auth.modelDenied || auth.credentialUnavailable,
+                          mainCredentialUnavailable: auth.credentialUnavailable,
+                          requestedModelId: routingModelId,
+                          mainQuotaIdentity: requestMainQuotaIdentity,
+                        })
+                      stickyRoutes = await rebuildRetryRoutes()
                       const refreshedAccounts = leaveUnconfirmed
                         ? (await nativeAccounts.read(routingModelId)).accounts
                         : undefined
@@ -12121,6 +12123,12 @@ const anthropicAuthPlugin = async (
                               'unknown account, credential or retry policy',
                             )
                         }
+                        if (leaveUnconfirmed && !advisedAccountId) {
+                          // The offer may have changed while routing was answering.
+                          stickyRoutes = await rebuildRetryRoutes()
+                          retrySnapshot =
+                            await nativeAccounts.read(routingModelId)
+                        }
                       }
                       const retryAccounts =
                         retrySnapshot?.accounts ??
@@ -12136,6 +12144,14 @@ const anthropicAuthPlugin = async (
                             : [],
                         ),
                       )
+                      if (
+                        leaveUnconfirmed &&
+                        !advisedAccountId &&
+                        !hasStickyAlternative(excludedRouteIds)
+                      ) {
+                        if (!turnBudgetSpent) return shortRetain()
+                        leaveUnconfirmed = false
+                      }
                       const alternatives = stickyRoutes.candidates.filter(
                         (candidate) =>
                           !excludedRouteIds.has(candidate.accountId),

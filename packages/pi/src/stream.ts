@@ -4893,6 +4893,7 @@ async function executeWithFallback(
         answer: RoutingChoice,
         selected: PiStickyRoute,
         pending: Response,
+        onPlaced?: () => void,
       ) => {
         const replacement = await router.resolve({
           sessionId,
@@ -4913,6 +4914,7 @@ async function executeWithFallback(
           inputBytes: initialInputBytes,
         })
         if (replacement?.accountId !== selected.id) return undefined
+        onPlaced?.()
         routingState.advice = Promise.resolve(answer)
         void pending.body?.cancel().catch(() => {})
         clearPiStickyQuotaRetries(options.storagePath, sessionId)
@@ -5025,6 +5027,26 @@ async function executeWithFallback(
         (preflight instanceof Response &&
           (preflight.status === 403 || preflight.status === 401))
       const failed = servedLogin
+      const retainUnconfirmed = (
+        responseHeaders: Headers,
+        attempt?: number,
+      ) => {
+        const now = Date.now()
+        const headers = stickyRetainRetryHeaders(responseHeaders, now)
+        const delayMs = Number(headers.get('retry-after-ms'))
+        startRoutingWait({
+          sessionId,
+          reason: 'rate_limited',
+          delayMs,
+          nextMs: now + delayMs,
+          attempt,
+        })
+        return new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        })
+      }
       if (primaryResponseAllowsApiFallback(preflight)) {
         const observedAtMs = Date.now()
         const responseHeaders =
@@ -5147,27 +5169,15 @@ async function executeWithFallback(
           return holdResponse(decision.retryAfterSeconds, responseHeaders)
         }
         if (decision.action === 'retain' && !streakMigration) {
-          const now = Date.now()
-          const headers = stickyRetainRetryHeaders(responseHeaders, now)
-          const delayMs = Number(headers.get('retry-after-ms'))
-          retainedResponse = new Response(response.body, {
-            status: response.status,
-            statusText: response.statusText,
-            headers,
-          })
-          startRoutingWait({
-            sessionId,
-            reason: 'rate_limited',
-            delayMs,
-            nextMs: now + delayMs,
-            attempt:
-              failure.useStreak && !failure.streakMigration && failed
-                ? stickyQuotaRefusals.attempt(
-                    refusalScope(failed),
-                    options.now?.(),
-                  )
-                : stickyQuotaRetries.attempt(retryKey),
-          })
+          retainedResponse = retainUnconfirmed(
+            responseHeaders,
+            failure.useStreak && !failure.streakMigration && failed
+              ? stickyQuotaRefusals.attempt(
+                  refusalScope(failed),
+                  options.now?.(),
+                )
+              : stickyQuotaRetries.attempt(retryKey),
+          )
         }
         migrate = decision.action === 'migrate' || streakMigration
       }
@@ -5177,11 +5187,21 @@ async function executeWithFallback(
         const pending = preflight instanceof Response ? preflight : response
         const signal = options.streamOptions?.signal
         await endIfCancelled(pending, signal)
+        // Keep the refused login available for a short retry until another login is placed.
+        const deferRemoval = removalClass && streakMigration && !turnBudgetSpent
+        const commitRemoval = deferRemoval
+          ? () => removeLogin(failed)
+          : undefined
         if (removalClass) {
-          removeLogin(failed)
+          if (!deferRemoval) removeLogin(failed)
           if (!routingState.askedInStream) {
             await refreshRoutingSnapshot()
-            const candidates = routingOffers()
+            const candidates = routingOffers().filter(
+              (account) =>
+                !deferRemoval ||
+                !failed ||
+                piRoutingLoginKey(account) !== piRoutingLoginKey(failed),
+            )
             if (candidates.some((account) => account.accountIdentity)) {
               routingState.askedInStream = true
               let answer: RoutingChoice | undefined
@@ -5215,6 +5235,7 @@ async function executeWithFallback(
                     answer,
                     admitted,
                     pending,
+                    commitRemoval,
                   )
                   if (replacement) return replacement
                 }
@@ -5228,7 +5249,7 @@ async function executeWithFallback(
           }
         }
         const failedRouteId = route.id
-        if (!streakMigration)
+        if (!streakMigration || removalClass)
           routes = await buildStickyRoutes(options.model.id, true)
         // A route may now hold a different login. Exclude the current routes
         // that still hold the failed login, not the slot that held it before.
@@ -5275,6 +5296,7 @@ async function executeWithFallback(
               (candidate) => candidate.id === resolution?.accountId,
             )
             if (resolution && migrated) {
+              commitRemoval?.()
               // A stalled cancellation must not hold back the migrated request.
               void pending.body?.cancel().catch(() => {})
               clearPiStickyQuotaRetries(options.storagePath, sessionId)
@@ -5285,15 +5307,17 @@ async function executeWithFallback(
             }
           }
         }
-        const replacement = await migrate()
+        const replacement =
+          !streakMigration || (failed && canReplace(failed))
+            ? await migrate()
+            : undefined
         if (replacement) return replacement
         if (streakMigration && !turnBudgetSpent)
           return hostRetryResponse(
-            new Response(response.body, {
-              status: response.status,
-              statusText: response.statusText,
-              headers: stickyRetainRetryHeaders(response.headers),
-            }),
+            retainUnconfirmed(
+              pending.headers,
+              stickyQuotaRetries.attempt(retryKey),
+            ),
           )
         const shouldProvePaid =
           !(advice && !advisedAccountId) &&

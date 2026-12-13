@@ -1,6 +1,7 @@
 import { describe, expect, mock } from 'bun:test'
 import {
   type AccountStorage,
+  createNativeAccountRuntime,
   hashRefreshToken,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
@@ -409,7 +410,9 @@ describe('auth.loader', () => {
     expect((await send(session, 'three')).accounts).toHaveLength(2)
   })
 
-  test('OpenCode 1 makes an ordinary Thalamus ask without the third unconfirmed refuser', async () => {
+  async function checkUnconfirmedThalamus(
+    removedOnRetry?: 'new turn' | 'same turn',
+  ) {
     const { send } = await setupUnconfirmed429s()
     const key = Symbol.for('cortexkit.routing')
     const before = Reflect.get(globalThis, key)
@@ -425,23 +428,53 @@ describe('auth.loader', () => {
     Reflect.set(globalThis, key, () => ({
       accountFor: async (ask: Record<string, unknown>) => {
         asks.push(ask)
-        return (
+        const answer =
           offered(ask)?.find((row) => row.account_id === login('first')) ??
           offered(ask)?.find((row) => row.account_id === login('second'))
-        )
+        if (removedOnRetry && asks.length === 4) {
+          const pool = testContext.migratedPool
+          if (!pool) throw new Error('Missing native pool fixture')
+          const runtime = createNativeAccountRuntime({
+            paths: pool.paths,
+            host: 'opencode',
+          })
+          try {
+            await runtime.remove('second')
+          } finally {
+            runtime.close()
+          }
+        }
+        return answer
       },
       report: (report: Record<string, unknown>) => reports.push(report),
     }))
     try {
       const session = 'thalamus-budget'
       for (const turn of ['one', 'two'])
-        expect((await send(session, turn)).accounts).toEqual([
-          'Bearer sk-ant-oat01-first-access',
-        ])
-      expect((await send(session, 'three')).accounts).toEqual([
+        expect(
+          (await send(session, removedOnRetry === 'same turn' ? 'one' : turn))
+            .accounts,
+        ).toEqual(['Bearer sk-ant-oat01-first-access'])
+      const last = await send(
+        session,
+        removedOnRetry === 'same turn' ? 'one' : 'three',
+      )
+      expect(last.accounts).toEqual([
         'Bearer sk-ant-oat01-first-access',
-        'Bearer sk-ant-oat01-second-access',
+        ...(removedOnRetry ? [] : ['Bearer sk-ant-oat01-second-access']),
       ])
+      if (removedOnRetry) {
+        expect(last.response.status).toBe(429)
+        expect(last.response.headers.get('retry-after')).toBe(
+          removedOnRetry === 'same turn' ? '900' : '60',
+        )
+        expect(last.response.headers.get('retry-after-ms')).toBe(
+          removedOnRetry === 'same turn' ? null : '60000',
+        )
+        expect(offered(asks[3])?.map((row) => row.account_id)).toContain(
+          login('second'),
+        )
+      }
       expect(asks).toHaveLength(4)
       expect(offered(asks.at(-1))?.map((row) => row.account_id)).not.toContain(
         login('first'),
@@ -455,7 +488,16 @@ describe('auth.loader', () => {
       if (before === undefined) Reflect.deleteProperty(globalThis, key)
       else Reflect.set(globalThis, key, before)
     }
+  }
+
+  test('OpenCode 1 makes an ordinary Thalamus ask without the third unconfirmed refuser', async () => {
+    await checkUnconfirmedThalamus()
   })
+
+  test.each(['new turn', 'same turn'] as const)(
+    'recheck2 #1032: OpenCode 1 keeps the %s retry decision when Thalamus returns a removed login',
+    checkUnconfirmedThalamus,
+  )
 
   test('fetch wrapper adds beta=true to /v1/messages URL', async () => {
     await useTempAccountFile(createFallbackStorage({ accounts: [] }), {

@@ -4454,10 +4454,17 @@ describe('Pi API fallback routing helpers', () => {
       | 'single'
       | 'single parity'
       | 'changing pool'
-      | 'thalamus',
+      | 'thalamus'
+      | 'thalamus removed on new turn'
+      | 'thalamus removed on same turn',
   ) => {
     const singleEligible = scenario === 'single' || scenario === 'single parity'
     const changingPool = scenario === 'changing pool'
+    const removedOnRetry =
+      scenario === 'thalamus removed on new turn' ||
+      scenario === 'thalamus removed on same turn'
+    const sameTurn = scenario === 'thalamus removed on same turn'
+    const shared = scenario === 'thalamus' || removedOnRetry
     tempDir = await mkdtemp(join(tmpdir(), 'pi-sticky-weekly-'))
     const storagePath = join(tempDir, 'anthropic-auth.json')
     process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
@@ -4491,7 +4498,7 @@ describe('Pi API fallback routing helpers', () => {
           mainQuotaCheckedAt: checkedAt,
         },
         routing: {
-          mode: scenario === 'thalamus' ? 'main-first' : 'sticky-balanced',
+          mode: shared ? 'main-first' : 'sticky-balanced',
         },
         accounts: [
           {
@@ -4527,6 +4534,8 @@ describe('Pi API fallback routing helpers', () => {
         ],
       },
       storagePath,
+      // Start the removal case with only the two logins offered to routing.
+      { primary: !removedOnRetry },
     )
     const authorizations: string[] = []
     const usageRequests: string[] = []
@@ -4534,6 +4543,7 @@ describe('Pi API fallback routing helpers', () => {
     const asks: Record<string, unknown>[] = []
     const sessions: string[] = []
     let accept = false
+    let returnedRemovedLogin = false
     type Offer = { account_id: string; credential_id: string }
     const offered = (ask: Record<string, unknown> | undefined) =>
       (ask?.candidates as { accounts: Offer[] } | undefined)?.accounts
@@ -4544,7 +4554,7 @@ describe('Pi API fallback routing helpers', () => {
           sessions.push(sessionId)
           if (reporting === 'throw') throw new Error('routing unavailable')
           return {
-            ...(scenario === 'thalamus' && {
+            ...(shared && {
               accountFor: async (ask: Record<string, unknown>) => {
                 asks.push(ask)
                 const snapshot = await getPiNativeRuntime(storagePath).view()
@@ -4553,12 +4563,19 @@ describe('Pi API fallback routing helpers', () => {
                     snapshot.accounts.find((account) => account.id === id)
                       ?.accountIdentity,
                 )
-                return (
+                const answer =
                   offered(ask)?.find(
                     (row) => row.account_id === identities[0],
                   ) ??
                   offered(ask)?.find((row) => row.account_id === identities[1])
-                )
+                if (removedOnRetry && asks.length === 4) {
+                  returnedRemovedLogin =
+                    !!answer && answer.account_id === identities[1]
+                  await (
+                    await getPiNativeRuntime(storagePath).service()
+                  ).remove('room')
+                }
+                return answer
               },
             }),
             report: (payload: Record<string, unknown>) => {
@@ -4687,7 +4704,7 @@ describe('Pi API fallback routing helpers', () => {
           sessionId,
           ...(summary && { cacheRetention: 'none' as const }),
         }
-        if (singleEligible || changingPool) {
+        if (singleEligible || changingPool || removedOnRetry) {
           const response = await __executePiWithFallbackForTest({
             model,
             context,
@@ -4748,7 +4765,7 @@ describe('Pi API fallback routing helpers', () => {
         ])
         return
       }
-      expect(await send('pi-budget', 2)).toEqual([initial])
+      expect(await send('pi-budget', sameTurn ? 1 : 2)).toEqual([initial])
       if (scenario === 'single') {
         expect(await send('pi-budget', 3)).toEqual([initial])
         expect(await send('pi-budget', 4)).toEqual([initial])
@@ -4765,10 +4782,18 @@ describe('Pi API fallback routing helpers', () => {
         ])
         return
       }
-      if (scenario === 'thalamus') {
-        expect(await send('pi-budget', 3)).toEqual([
+      if (shared) {
+        expect(
+          await send(
+            'pi-budget',
+            sameTurn ? 1 : 3,
+            anthropicModel,
+            false,
+            sameTurn ? '900' : '60',
+          ),
+        ).toEqual([
           initial,
-          'Bearer sk-ant-oat01-room-access',
+          ...(removedOnRetry ? [] : ['Bearer sk-ant-oat01-room-access']),
         ])
         expect(asks).toHaveLength(4)
         const firstOffer = offered(asks[0])
@@ -4776,6 +4801,12 @@ describe('Pi API fallback routing helpers', () => {
         const full = snapshot.accounts.find(
           (account) => account.id === 'full',
         )?.accountIdentity
+        if (removedOnRetry) {
+          expect(
+            snapshot.accounts.some((account) => account.id === 'room'),
+          ).toBe(false)
+          expect(returnedRemovedLogin).toBe(true)
+        }
         expect(firstOffer?.map((row) => row.account_id)).toContain(full)
         expect(
           offered(asks.at(-1))?.map((row) => row.account_id),
@@ -4785,6 +4816,8 @@ describe('Pi API fallback routing helpers', () => {
         expect(reports.some((report) => report.outcome === 'exhausted')).toBe(
           false,
         )
+        if (removedOnRetry && !sameTurn)
+          expect(await send('pi-budget', 3)).toEqual([initial])
         return
       }
       if (scenario) {
@@ -5089,6 +5122,18 @@ describe('Pi API fallback routing helpers', () => {
   test('Pi main-first makes an ordinary Thalamus ask without the third unconfirmed refuser', async () => {
     await checkStickyQuotaReread(false, true, 'unconfirmed', 'thalamus')
   })
+
+  test.each(['new turn', 'same turn'] as const)(
+    'recheck2 #1032: Pi keeps the %s retry decision when Thalamus returns a removed login',
+    async (turn) => {
+      await checkStickyQuotaReread(
+        false,
+        true,
+        'unconfirmed',
+        `thalamus removed on ${turn}`,
+      )
+    },
+  )
 
   for (const maxSameAccountWait of ['15', 'max'] as const) {
     for (const window of ['5h', '7d', 'model-scoped'] as const) {
