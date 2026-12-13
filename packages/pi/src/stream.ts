@@ -1482,6 +1482,7 @@ async function sendAnthropicRequest(
 async function sendAnthropicRequestAttempt(
   options: {
     model: Model<Api>
+    hostedOutputLimit?: number
     context: Context
     hostRequestId: string
     streamOptions?: SimpleStreamOptions
@@ -1696,6 +1697,7 @@ async function sendAnthropicRequestAttempt(
         identity,
         {
           modelLimits: options.model,
+          hostedOutputLimit: options.hostedOutputLimit,
           apiKey: !!options.apiAccount,
           apiKeyModelCompat: options.model
             .compat as Model<'anthropic-messages'>['compat'],
@@ -3692,6 +3694,7 @@ function newPiRoutingState(): PiRoutingState {
 
 type PiFallbackOptions = {
   model: Model<Api>
+  hostedOutputLimit?: number
   context: Context
   hostRequestId?: string
   streamOptions?: SimpleStreamOptions
@@ -5623,6 +5626,7 @@ export function streamCortexKitAnthropic(
   wait?: PiQuotaWaitOptions,
   requestOrigin: 'agent-loop' | 'direct' = 'direct',
   lookupServingModelCost?: (id: string) => Model<Api>['cost'] | undefined,
+  hostedOutputLimit?: number,
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream()
   let turn: CacheKeepRealTurn | undefined
@@ -5673,6 +5677,7 @@ export function streamCortexKitAnthropic(
       const setWorkingMessage = wait?.setWorkingMessage
       const request = {
         model,
+        hostedOutputLimit,
         context,
         hostRequestId: randomUUID(),
         streamOptions: options,

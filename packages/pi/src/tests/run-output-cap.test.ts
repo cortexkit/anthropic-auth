@@ -128,8 +128,32 @@ describe('Pi run output cap', () => {
     })
   })
 
-  test('omits manual thinking when the remaining budget is below 1,024', async () => {
+  test('reserves reply tokens under a binding cap even when the thinking budget fits', async () => {
+    setCap(4_097)
+    const { bodyText } = await build({
+      sessionId: headSessionId,
+      reasoning: 'low',
+    })
+    expect(JSON.parse(bodyText)).toMatchObject({
+      max_tokens: 4_097,
+      thinking: { type: 'enabled', budget_tokens: 3_073 },
+    })
+  })
+
+  test('reduces the answer reserve when the minimum thinking budget still fits', async () => {
     setCap(2_047)
+    const { bodyText } = await build({
+      sessionId: headSessionId,
+      reasoning: 'low',
+    })
+    expect(JSON.parse(bodyText)).toMatchObject({
+      max_tokens: 2_047,
+      thinking: { type: 'enabled', budget_tokens: 1_024 },
+    })
+  })
+
+  test('omits manual thinking when its minimum budget would consume the reply allowance', async () => {
+    setCap(1_024)
     const { bodyText } = await build({
       sessionId: headSessionId,
       reasoning: 'low',

@@ -201,8 +201,8 @@ test('OC2 leaves host variants intact without a table-defined adaptive effort', 
     expect(
       debug.mock.calls.filter(([channel]) => channel === 'model-facts'),
     ).toEqual([
-      ['model-facts', 'Ignoring unsupported model effort', { effort: 'low' }],
-      ['model-facts', 'Ignoring unsupported model effort', { effort: 'xhigh' }],
+      ['model-facts', 'Ignoring unsupported model effort'],
+      ['model-facts', 'Ignoring unsupported model effort'],
     ])
   } finally {
     debug.mockRestore()

@@ -5,6 +5,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 ## Unreleased
 
 - Under CortexKit, OpenCode 2 and Pi now show Claude model facts and thinking options from Thalamus. Standalone use is unchanged.
+- Pi no longer sends an invalid thinking budget when the reply limit is small. It shortens manual thinking to fit, or leaves it off if there is no room.
 
 ## 2.23.0
 

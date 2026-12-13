@@ -812,12 +812,21 @@ export function piThreadCacheSlot(
     : undefined
 }
 
-function fitManualThinking(body: AnthropicRequestBody): void {
+function fitManualThinking(
+  body: AnthropicRequestBody,
+  reserveReply = false,
+): void {
   if (body.thinking?.type !== 'enabled') return
-  // As in Pi's Anthropic provider, reserve 1,024 tokens for the reply.
-  // Omit manual thinking if its remaining budget is below Anthropic's minimum.
-  const budget = Math.min(body.thinking.budget_tokens, body.max_tokens - 1_024)
-  if (budget < 1_024) delete body.thinking
+  const current = body.thinking.budget_tokens
+  if (!reserveReply && current >= 1_024 && current < body.max_tokens) return
+  // Leave 1,024 tokens for the reply when possible, but preserve the minimum
+  // thinking budget if there is still room for at least one reply token.
+  const maxBudget = Math.min(
+    body.max_tokens - 1,
+    Math.max(1_024, body.max_tokens - 1_024),
+  )
+  const budget = Math.min(current, maxBudget)
+  if (!(budget >= 1_024)) delete body.thinking
   else body.thinking = { ...body.thinking, budget_tokens: budget }
 }
 
@@ -832,6 +841,7 @@ export async function buildAnthropicRequest(
     modelLimits?: Partial<
       Pick<Model<'anthropic-messages'>, 'maxTokens' | 'contextWindow'>
     >
+    hostedOutputLimit?: number
     /** Convert Pi's typed context without adding Claude Code wire shaping. */
     apiKey?: boolean
     apiKeyModelCompat?: Model<'anthropic-messages'>['compat']
@@ -881,11 +891,17 @@ export async function buildAnthropicRequest(
   // them through the local replay port; raw host prompts (including ordered OMP
   // blocks) still enter through normalization.
   const catalogue = resolveClaudeModelCapabilities(modelId)?.catalogue
+  const hostedOutputLimit = controls.hostedOutputLimit
   const requestedMaxTokens =
     options?.maxTokens ??
+    hostedOutputLimit ??
     catalogue?.maxOutputTokens ??
     controls.modelLimits?.maxTokens ??
     16_384
+  const outputLimit =
+    hostedOutputLimit === undefined
+      ? requestedMaxTokens
+      : Math.min(requestedMaxTokens, hostedOutputLimit)
   const normalized = normalizeContext({
     ...context,
     systemPrompt: systemPromptText(context.systemPrompt),
@@ -893,7 +909,7 @@ export async function buildAnthropicRequest(
   const maxTokens = clampPiMaxTokensToContext(
     normalized.messages,
     controls.modelLimits?.contextWindow ?? catalogue?.contextWindow,
-    requestedMaxTokens,
+    outputLimit,
   )
   const transcript = collapseSystemMessages(normalized)
   context = {
@@ -1084,7 +1100,9 @@ export async function buildAnthropicRequest(
       }
     }
   }
-  if (maxTokens < requestedMaxTokens) fitManualThinking(body)
+  // Keep the context clamp's reply reserve before the hook. Otherwise, leave
+  // the budget intact so a hook that raises max_tokens can still use it.
+  if (maxTokens < outputLimit) fitManualThinking(body, true)
 
   const forkEffortApplied = apiKey
     ? undefined
@@ -1171,13 +1189,21 @@ export async function buildAnthropicRequest(
     throw new Error(
       `Anthropic accepts at most 4 cache breakpoints; the onPayload hook left ${breakpoints}`,
     )
-  // Apply the cap after the payload hook and lane-start override so neither can
-  // bypass it. Use the request's own session, not the head that supplied fork history.
-  const cap = readRunOutputCap(options?.sessionId)
-  if (cap !== null && cap < body.max_tokens) {
-    body.max_tokens = cap
-    fitManualThinking(body)
-  }
+  // Apply output caps and fit thinking after any edits from the payload hook.
+  // The hosted cap also binds if it lowered the initial allowance and the
+  // body still uses that limit after the hook.
+  const hostedCapBinds =
+    hostedOutputLimit !== undefined &&
+    (hostedOutputLimit < body.max_tokens ||
+      (hostedOutputLimit === body.max_tokens &&
+        outputLimit < requestedMaxTokens))
+  if (hostedOutputLimit !== undefined)
+    body.max_tokens = Math.min(body.max_tokens, hostedOutputLimit)
+  // Use the request's own session, not the head that supplied fork history.
+  const runCap = readRunOutputCap(options?.sessionId)
+  const runCapBinds = runCap !== null && runCap < body.max_tokens
+  if (runCapBinds) body.max_tokens = runCap
+  fitManualThinking(body, hostedCapBinds || runCapBinds)
   if (
     controls.cacheDiagnosticsPreviousMessageId !== undefined &&
     selectClaudeCodeBetas(body).split(',').includes(CACHE_DIAGNOSTICS_BETA)

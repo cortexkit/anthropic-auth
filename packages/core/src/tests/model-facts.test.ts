@@ -1,9 +1,14 @@
 import { expect, spyOn, test } from 'bun:test'
+import * as fs from 'node:fs/promises'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { logger, readModelFacts } from '../index.ts'
+import {
+  createModelFactsEffortFilter,
+  logger,
+  readModelFacts,
+} from '../index.ts'
 
 const fixture = fileURLToPath(
   new URL('./fixtures/model-facts.json', import.meta.url),
@@ -64,5 +69,106 @@ test.each([
   } finally {
     warn.mockRestore()
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('model facts reject oversized files before reading', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'model-facts-'))
+  const path = join(dir, 'oversized.json')
+  const warn = spyOn(logger, 'warn')
+  const open = spyOn(fs, 'open')
+  const readFile = spyOn(fs, 'readFile')
+  try {
+    const bytes = Buffer.alloc(16 * 1024 * 1024 + 1, ' ')
+    bytes.write('{"schema":1,"models":{}}')
+    await writeFile(path, bytes)
+    expect(
+      await readModelFacts({ CORTEXKIT_MODEL_FACTS: path }),
+    ).toBeUndefined()
+    expect(open).not.toHaveBeenCalled()
+    expect(readFile).not.toHaveBeenCalled()
+    expect(warn.mock.calls).toEqual([
+      ['model-facts', 'Could not load CortexKit model facts'],
+    ])
+  } finally {
+    open.mockRestore()
+    readFile.mockRestore()
+    warn.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test.skipIf(process.platform === 'win32')(
+  'model facts reject a FIFO before opening it',
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'model-facts-'))
+    const path = join(dir, 'pipe')
+    const warn = spyOn(logger, 'warn')
+    const open = spyOn(fs, 'open')
+    // A regression must fail without leaving a reader stuck waiting for a writer.
+    const readFile = spyOn(fs, 'readFile').mockResolvedValue(
+      '{"schema":1,"models":{}}',
+    )
+    try {
+      expect(Bun.spawnSync(['mkfifo', path]).exitCode).toBe(0)
+      expect(
+        await readModelFacts({ CORTEXKIT_MODEL_FACTS: path }),
+      ).toBeUndefined()
+      expect(open).not.toHaveBeenCalled()
+      expect(readFile).not.toHaveBeenCalled()
+      expect(warn.mock.calls).toEqual([
+        ['model-facts', 'Could not load CortexKit model facts'],
+      ])
+    } finally {
+      open.mockRestore()
+      readFile.mockRestore()
+      warn.mockRestore()
+      await rm(dir, { recursive: true, force: true })
+    }
+  },
+)
+
+test('model facts fall back even if reading a regular file stalls', async () => {
+  const handle = await fs.open(fixture)
+  const stalled = Promise.withResolvers<never>()
+  const read = spyOn(handle, 'read').mockImplementation(() => stalled.promise)
+  const open = spyOn(fs, 'open').mockResolvedValue(handle)
+  const warn = spyOn(logger, 'warn')
+  const deadline = Promise.withResolvers<string>()
+  const watchdog = setTimeout(() => deadline.resolve('Read stalled'), 3_000)
+  try {
+    expect(
+      await Promise.race([
+        readModelFacts({ CORTEXKIT_MODEL_FACTS: fixture }),
+        deadline.promise,
+      ]),
+    ).toBeUndefined()
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(warn.mock.calls).toEqual([
+      ['model-facts', 'Could not load CortexKit model facts'],
+    ])
+  } finally {
+    clearTimeout(watchdog)
+    read.mockRestore()
+    open.mockRestore()
+    warn.mockRestore()
+    // Release the fake read after restoring the real file operations.
+    stalled.promise.catch(() => {})
+    stalled.reject(new Error('Test finished'))
+    await handle.close()
+  }
+})
+
+test('model facts log ignored efforts without logging the rejected string', () => {
+  const debug = spyOn(logger, 'debug')
+  try {
+    const filter = createModelFactsEffortFilter()
+    expect(filter(['low', 'private-catalog-sentinel'])).toEqual(['low'])
+    expect(filter(['private-catalog-sentinel'])).toEqual([])
+    expect(debug.mock.calls).toEqual([
+      ['model-facts', 'Ignoring unsupported model effort'],
+    ])
+  } finally {
+    debug.mockRestore()
   }
 })
