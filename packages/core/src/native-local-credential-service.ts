@@ -89,6 +89,7 @@ export interface NativeLocalCredentialServiceOptions {
   readonly refreshToken?: NativeRefreshCoordinatorOptions['refreshToken']
   /** Account lookup for new access; defaults to the Claude Code identity lookup. */
   readonly resolveIdentity?: NativeRefreshCoordinatorOptions['resolveIdentity']
+  readonly onRotated?: NativeRefreshCoordinatorOptions['onRotated']
   readonly onLockEvent?: (event: NativeLockEvent) => void
 }
 
@@ -109,6 +110,7 @@ const optionKeys = [
   'now',
   'refreshToken',
   'resolveIdentity',
+  'onRotated',
   'onLockEvent',
 ] as const
 const pathKeys = [
@@ -261,6 +263,9 @@ export function createNativeLocalCredentialService(
   const resolveIdentity = optionalFunction<
     NativeLocalCredentialServiceOptions['resolveIdentity']
   >(descriptors, 'resolveIdentity')
+  const onRotated = optionalFunction<
+    NativeLocalCredentialServiceOptions['onRotated']
+  >(descriptors, 'onRotated')
 
   async function publish(
     event: NativeRefreshObservation,
@@ -335,6 +340,7 @@ export function createNativeLocalCredentialService(
     ...(now ? { now } : {}),
     ...(refreshToken ? { refreshToken } : {}),
     ...(resolveIdentity ? { resolveIdentity } : {}),
+    ...(onRotated ? { onRotated } : {}),
     ...createNativeLocalRuntimeReaders({
       paths,
       externalPolicy,

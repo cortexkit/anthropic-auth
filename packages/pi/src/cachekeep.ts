@@ -7,6 +7,7 @@ import {
   CacheKeepStore,
   type CacheKeepStoreOptions,
   type CacheKeepTarget,
+  cacheKeepAccountKeyMatches,
   currentCacheKeepRealTurn,
   type HolderLiveness,
   isCacheKeepSubagentsEnabled,
@@ -149,8 +150,8 @@ export class PiCacheKeep {
         // One-off prewarmNow probes are not restart targets and have no claim.
         if (session && typeof identity === 'string') {
           const snapshot = await this.options.read(session.storagePath)
-          const account = snapshot.accounts.find(
-            (row) => accountKey(row) === identity,
+          const account = snapshot.accounts.find((row) =>
+            cacheKeepAccountKeyMatches(identity, accountKey(row)),
           )
           if (!account)
             throw new NativeAccountRefusal(
@@ -370,8 +371,11 @@ export class PiCacheKeep {
           if (entry.cacheExpiresAt <= now) return 'expired'
           if (!session || entry.id !== sessionId) return undefined
           if (!snapshot) return 'invalid'
-          const account = snapshot.accounts.find(
-            (row) => accountKey(row) === entry.oauthAccountIdentity,
+          const account = snapshot.accounts.find((row) =>
+            cacheKeepAccountKeyMatches(
+              entry.oauthAccountIdentity,
+              accountKey(row),
+            ),
           )
           if (!account) return 'foreign-identity'
           if (account.type !== 'oauth' || !nativeAccountCanServe(account))

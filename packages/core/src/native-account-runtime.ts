@@ -10,6 +10,11 @@ import {
   readPoolSettingsAt,
 } from '@cortexkit/common-auth/store'
 import {
+  normalizedClaudeUuid,
+  personUuidOf,
+  sameAccount,
+} from './account-identity.ts'
+import {
   type AccountStorage,
   buildRefreshOperationError,
   fetchOAuthQuotaSnapshot,
@@ -20,6 +25,10 @@ import {
   quotaSnapshotPassesModelScope,
   quotaSnapshotPassesPolicy,
 } from './accounts.ts'
+import {
+  type ClaudeOAuthLoginCredential,
+  verifiedClaudeOAuthAccountIdentity,
+} from './auth.ts'
 import {
   clearClaudeCodeBootstrapFailure,
   resolveClaudeCodeIdentity,
@@ -60,7 +69,10 @@ import {
   type NativeLocalCredentialServiceOptions,
 } from './native-local-credential-service.ts'
 import { acquireNativeLocalPublisher } from './native-local-publication.ts'
-import type { NativeLocalExternalPolicy } from './native-local-runtime-readers.ts'
+import {
+  type NativeLocalExternalPolicy,
+  nativeLocalRefreshRestriction,
+} from './native-local-runtime-readers.ts'
 import {
   type NativeLockEvent,
   nativeLockObserver,
@@ -77,11 +89,16 @@ import type {
   NativeRefreshResult,
   NativeRefreshSubject,
 } from './native-refresh-coordinator.ts'
-import { NATIVE_REFRESH_MAX_ATTEMPTS } from './native-refresh-coordinator.ts'
 import {
+  NATIVE_REFRESH_MAX_ATTEMPTS,
+  nativeAccountProviderLock,
+} from './native-refresh-coordinator.ts'
+import {
+  isLocalOrganizationRestamp,
   type NativeRuntimeEntry,
   NativeRuntimeError,
   type NativeRuntimeState,
+  publishNativeLocalOrganizationIdentity,
   readNativeRuntime,
   updateNativeRuntime,
   updateNativeRuntimeMetadata,
@@ -125,7 +142,10 @@ import {
   nativeVaultRuntimeKey,
 } from './native-vault-runtime.ts'
 import type { NativeVaultRoutingSeed } from './native-vault-seed.ts'
-import { fetchOAuthAccountProfile } from './oauth-profile.ts'
+import {
+  fetchDetachedOAuthProfile,
+  fetchOAuthProfile,
+} from './oauth-profile.ts'
 import { requireNativePoolAuthority } from './pool-authority.ts'
 import {
   captureNativeLocalPoolBinding,
@@ -180,6 +200,8 @@ export interface NativeAccountRuntimeOptions
   settingsFile?: string
   /** The opencode-anthropic-auth setup command rechecks that hosts are stopped before credential-file writes, so migration cannot change credentials used by a running host. */
   beforePoolWrite?: () => Promise<void>
+  /** The host's transport for detached Claude profile checks. */
+  profileFetch?: typeof fetch
   local?: Partial<
     Pick<
       NativeLocalCredentialServiceOptions,
@@ -196,6 +218,8 @@ export interface NativeLocalAuthorizeOptions {
   intent?: 'serve' | 'refresh'
   rejectedAccessToken?: string
   signal?: AbortSignal
+  /** The profile request will read the refreshed access token itself. */
+  profileRequest?: boolean
   policy?: (
     account: NativeAccountView,
     snapshot: NativeAccountSnapshot,
@@ -299,7 +323,7 @@ export interface NativeAccountRuntime {
   ): Promise<NativeCustodyReceipt>
   loginOAuth(input: {
     routeId: string
-    credential: { access: string; refresh: string; expires: number }
+    credential: ClaudeOAuthLoginCredential
     accountIdentity?: string
     label?: string
     replace?: boolean
@@ -416,7 +440,10 @@ export function acquireNativeAccountRuntime(
     ].map(nativeRuntimeOptionIdentity),
   ])
   const { use, close } = sharedAccounts.acquire(key, () =>
-    createNativeAccountRuntime(options),
+    createNativeAccountRuntime({
+      ...options,
+      checkIdentitiesOnStart: options.host === 'pi',
+    }),
   )
   const vault = leaseNativeVaultRuntime(() => use().vault, close)
   const quotaObservations = use().quotaObservations
@@ -532,7 +559,7 @@ export function nativeAccountPolicy(
 
 /** The local migration journal records completed transfer from host credentials and sidecars to the credential pool. Local use refuses without that record. Host vault enrollment instead selects independent settings and metadata, leaving local credentials, journal and metadata untouched. */
 export function createNativeAccountRuntime(
-  options: NativeAccountRuntimeOptions,
+  options: NativeAccountRuntimeOptions & { checkIdentitiesOnStart?: boolean },
 ): NativeAccountRuntime {
   const env = { ...(options.vault?.env ?? process.env) }
   const runtimeSettings = createNativeRuntimeSettings({ ...options, env })
@@ -548,7 +575,7 @@ export function createNativeAccountRuntime(
 }
 
 function buildNativeAccountRuntime(
-  options: NativeAccountRuntimeOptions,
+  options: NativeAccountRuntimeOptions & { checkIdentitiesOnStart?: boolean },
   env: NodeJS.ProcessEnv,
   runtimeSettings: ReturnType<typeof createNativeRuntimeSettings>,
 ): NativeAccountRuntime {
@@ -597,6 +624,7 @@ function buildNativeAccountRuntime(
     },
   })
   const shutdown = new AbortController()
+  const identityChecks = new AbortController()
   let closing: Promise<void> | undefined
   const quotaPublications = createNativeUsagePublisher('quota')
   const pendingLocalQuotaErrors = new Map<
@@ -956,6 +984,27 @@ function buildNativeAccountRuntime(
       'binding',
     )
     if (!kept) throw new NativeRuntimeError('publication-refused')
+  }
+
+  function repairOrganizationIdentity(
+    from: NativeLocalPoolBinding,
+    subject: NativeRefreshSubject,
+    signal?: AbortSignal,
+  ) {
+    return publishNativeLocalOrganizationIdentity(
+      paths,
+      from,
+      subject.binding,
+      {
+        signal,
+        onLockEvent,
+        beforeRename: async () => {
+          if (!(await localMetadataMatches(subject)))
+            throw new NativeRuntimeError('publication-refused')
+        },
+        beforePublish: () => localAuthority(signal),
+      },
+    )
   }
   /**
    * One read of the selected pool: the account projection, plus the rows and
@@ -1414,6 +1463,25 @@ function buildNativeAccountRuntime(
           : undefined
       if (
         previous?.kind === 'local' &&
+        isLocalOrganizationRestamp(previous, account.binding)
+      ) {
+        // Another process may save the account's new identity and exit before
+        // updating runtime metadata. Repair it locally without a profile call.
+        try {
+          const subject = await runtime.captureLocalSubject(routeId)
+          if (!isLocalOrganizationRestamp(previous, subject.binding))
+            throw new NativeRuntimeError('publication-refused')
+          await repairOrganizationIdentity(previous, subject, request.signal)
+        } catch {
+          return {
+            status: 'refused',
+            reason: 'binding-changed',
+            persisted: false,
+          }
+        }
+      }
+      if (
+        previous?.kind === 'local' &&
         previous.credentialEpoch < account.binding.credentialEpoch
       ) {
         // If runtime metadata has an older credentialEpoch, login stopped after
@@ -1461,6 +1529,9 @@ function buildNativeAccountRuntime(
         paths,
         ...options.local,
         now,
+        onRotated: request.profileRequest
+          ? undefined
+          : checkLocalProfileIdentity,
         publicationGuard: async (event) => {
           // An exchange has already consumed the predecessor. Keep its committed
           // successor recoverable even if enrollment or host authority changes
@@ -1607,15 +1678,17 @@ function buildNativeAccountRuntime(
       try {
         if (!input.credential.access.startsWith('sk-ant-oat'))
           throw new Error('Unsupported OAuth credential')
-        accountIdentity = (
+        const accountUuid = (
           await (options.local?.resolveIdentity ?? resolveClaudeCodeIdentity)(
             input.credential.access,
             undefined,
             undefined,
           )
         ).accountUuid
-        if (!accountIdentity?.trim())
-          throw new Error('Missing account identity')
+        accountIdentity = verifiedClaudeOAuthAccountIdentity(
+          accountUuid,
+          input.credential,
+        )
       } catch {
         throw new Error(
           'Claude account identity could not be verified; retry sign-in. No account changes were saved.',
@@ -2312,9 +2385,18 @@ function buildNativeAccountRuntime(
       if ((await runtime.read()).mode === 'claustrum')
         return vault.fetchProfile(routeId, fetchImpl, signal)
       const result = await readLocalProfile(routeId, fetchImpl, signal)
-      await runtime.publishLocal(result.attempt.subject, {
-        profile: result.value,
-      })
+      await runtime
+        .publishLocal(result.attempt.subject, {
+          profile: result.value,
+        })
+        .finally(() => {
+          observeProfileIdentity(
+            result.attempt.subject,
+            result.identity,
+            result.value,
+            true,
+          )
+        })
       return result.value
     },
     async fetchProfileForDisplay(routeId, fetchImpl = fetch, signal) {
@@ -2325,7 +2407,10 @@ function buildNativeAccountRuntime(
       const profile = result.value
       return nativeDisplayProfile(
         profile,
-        () => runtime.publishLocal(subject, { profile }),
+        () =>
+          runtime.publishLocal(subject, { profile }).finally(() => {
+            observeProfileIdentity(subject, result.identity, profile, true)
+          }),
         async () => {
           if (
             (await runtime.read()).mode !== 'local' ||
@@ -2349,6 +2434,7 @@ function buildNativeAccountRuntime(
     },
     close() {
       if (closing) return closing
+      identityChecks.abort()
       const draining = Promise.all([
         runtimeSettings.close(),
         quotaPublications.close(),
@@ -2367,20 +2453,175 @@ function buildNativeAccountRuntime(
       return closing
     },
   }
-  function readLocalProfile(
+  function checkLocalProfileIdentity(
+    subject: NativeRefreshSubject,
+    access: string,
+  ) {
+    if (!subject.binding.identity || !access.startsWith('sk-ant-oat')) return
+    const signal = identityChecks.signal
+    void (async () => {
+      await localAuthority(signal)
+      if (!(await localMetadataMatches(subject))) return
+      await localAuthority(signal)
+      const { identity, profile } = await fetchDetachedOAuthProfile({
+        accessToken: access,
+        fetchImpl: options.profileFetch ?? fetch,
+        now,
+        signal,
+      })
+      observeProfileIdentity(subject, identity, profile)
+    })().catch(() => {
+      // Failed profile reads do not need a retry outside the usual profile lifecycle.
+    })
+  }
+
+  function observeProfileIdentity(
+    subject: NativeRefreshSubject,
+    identity: Awaited<ReturnType<typeof fetchOAuthProfile>>['identity'],
+    profile: OAuthAccountProfile | undefined,
+    profileAlreadyPublished = false,
+  ) {
+    const binding = subject.binding
+    const from = binding.identity
+    const person = from && normalizedClaudeUuid(personUuidOf(from))
+    if (!identity || !person || !from) return
+    const signal = identityChecks.signal
+    void (async () => {
+      await localAuthority(signal)
+      if (!(await localMetadataMatches(subject))) return
+      await localAuthority(signal)
+      const { to, conflicts } = profileIdentityChange(from, identity)
+      if (conflicts) {
+        logger.warn(
+          'native-auth',
+          'Claude profile identity differs from the stored account',
+        )
+        return
+      }
+      if (to !== undefined && to !== from) {
+        await store.restampIdentity(binding.rowId, { from, to }, binding, {
+          providerLock: nativeAccountProviderLock(paths, from),
+        })
+        await repairOrganizationIdentity(
+          binding,
+          { ...subject, binding: { ...binding, identity: to } },
+          signal,
+        )
+      }
+      if (
+        profile &&
+        (!profileAlreadyPublished || (to !== undefined && to !== from))
+      ) {
+        const stamped = to ?? from
+        await localMetadataWrite(
+          { ...subject, binding: { ...binding, identity: stamped } },
+          (entry) =>
+            applyNativeMetadataPatch(entry, {
+              profile: { ...profile, accountIdentity: stamped },
+            }),
+          signal,
+        )
+      }
+    })().catch(() => {
+      // Stale credentials, custody changes, and failed profile reads need no retry.
+    })
+  }
+
+  function profileIdentityChange(
+    from: string,
+    identity: NonNullable<
+      Awaited<ReturnType<typeof fetchOAuthProfile>>['identity']
+    >,
+  ) {
+    const to = identity.organizationUuid
+      ? `${identity.accountUuid}:${identity.organizationUuid}`
+      : undefined
+    const person = normalizedClaudeUuid(personUuidOf(from))
+    const conflicts =
+      person !== undefined &&
+      (person !== identity.accountUuid ||
+        (to !== undefined && !sameAccount(from, to)))
+    return { to, conflicts }
+  }
+
+  async function checkStartupIdentities() {
+    await localAuthority(identityChecks.signal)
+    const [pool, metadata] = await Promise.all([
+      readNativePool(store.read()),
+      readNativeRuntime(paths.runtime, paths.storageId),
+    ])
+    if (pool.status !== 'ready') return
+    for (const row of pool.rows) {
+      if (
+        row.credential?.type !== 'oauth' ||
+        !row.identity ||
+        row.identity.includes(':') ||
+        row.stamp !== 'bound' ||
+        !row.candidate ||
+        !nativeAccountCanServe(row) ||
+        !row.credential.access
+      )
+        continue
+      const subject = {
+        binding: captureNativeLocalPoolBinding(paths, row),
+        credentialFingerprint: fingerprintOf(row.credential),
+        version: {
+          accessFingerprint: tokenFingerprint(row.credential.access),
+          expires: row.credential.expires,
+          ...(Object.hasOwn(row.credential, 'lastRefreshedAt') && {
+            lastRefreshedAt: row.credential.lastRefreshedAt,
+          }),
+        },
+      }
+      if (
+        metadata.status === 'ready' &&
+        nativeLocalRefreshRestriction(
+          metadata.state.accounts[row.id],
+          subject,
+          now(),
+        ).status === 'blocked'
+      )
+        continue
+      checkLocalProfileIdentity(subject, row.credential.access)
+    }
+  }
+
+  async function readLocalProfile(
     id: string,
     fetchImpl: typeof fetch,
     signal: AbortSignal | undefined,
   ) {
-    return fetchReading(id, fetchImpl, signal, (attempt, transport) =>
-      fetchOAuthAccountProfile({
-        accessToken: attempt.access,
-        accountIdentity: attempt.binding.identity,
-        fetchImpl: transport,
-        now,
-        signal,
-      }),
+    const result = await fetchReading(
+      id,
+      fetchImpl,
+      signal,
+      (attempt, transport) =>
+        fetchOAuthProfile({
+          accessToken: attempt.access,
+          accountIdentity: attempt.binding.identity,
+          fetchImpl: transport,
+          now,
+          signal,
+        }),
+      undefined,
+      undefined,
+      true,
     )
+    const { identity, profile } = result.value
+    const from = result.attempt.binding.identity
+    if (identity && from && profileIdentityChange(from, identity).conflicts) {
+      observeProfileIdentity(result.attempt.subject, identity, undefined)
+      throw nativeAccountReadError(
+        new Error('Claude profile identity differs from the stored account'),
+      )
+    }
+    if (!profile) {
+      observeProfileIdentity(result.attempt.subject, identity, undefined)
+      throw nativeAccountReadError(
+        new Error('Claude profile response is missing account metadata'),
+      )
+    }
+    return { attempt: result.attempt, value: profile, identity }
   }
   async function fetchReading<T>(
     id: string,
@@ -2395,12 +2636,16 @@ function buildNativeAccountRuntime(
       attempt: Extract<NativeRefreshResult, { status: 'usable' }>,
     ) => void,
     dispatch?: QuotaRequestDispatch,
+    profileRequest?: boolean,
   ) {
     const combined = AbortSignal.any([
       shutdown.signal,
       ...(signal ? [signal] : []),
     ])
-    const first = await runtime.authorizeLocal(id, { signal: combined })
+    const first = await runtime.authorizeLocal(id, {
+      signal: combined,
+      profileRequest,
+    })
     if (first.status !== 'usable')
       throw new NativeCustodyError('route-unavailable')
     let served = first
@@ -2451,6 +2696,7 @@ function buildNativeAccountRuntime(
           const next = await runtime.authorizeLocal(id, {
             rejectedAccessToken: served.access,
             signal: combined,
+            profileRequest,
           })
           if (
             next.status === 'usable' &&
@@ -2491,6 +2737,8 @@ function buildNativeAccountRuntime(
     check(combined)
     return { value, attempt: served }
   }
+  if (options.checkIdentitiesOnStart)
+    void checkStartupIdentities().catch(() => {})
   return runtime
 }
 

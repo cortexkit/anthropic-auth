@@ -458,11 +458,7 @@ export async function login(labelArg?: string, deps: LoginDeps = {}) {
       routeId,
       replace,
       label: label || undefined,
-      credential: {
-        access: result.access,
-        refresh: result.refresh,
-        expires: result.expires,
-      },
+      credential: result,
     })
     console.log(`\nSaved native fallback account${label ? ` "${label}"` : ''}.`)
   })

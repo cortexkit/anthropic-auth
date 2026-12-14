@@ -1,3 +1,4 @@
+import { readClaudeOAuthIdentity } from './account-identity.ts'
 import type { OAuthAccountProfile, ProviderAccountUuid } from './accounts.ts'
 import { assertNotCustodyTombstone } from './claustrum.ts'
 import { auxiliaryRequestSignal, raceWithSignal } from './request-abort.ts'
@@ -6,14 +7,25 @@ const PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile'
 
 export const PROFILE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
-export async function fetchOAuthAccountProfile(input: {
+type ProfileRequest = {
   accessToken: string
   accountIdentity?: string
   providerAccountUuid?: ProviderAccountUuid
   fetchImpl?: typeof fetch
   now?: () => number
   signal?: AbortSignal
-}): Promise<OAuthAccountProfile> {
+}
+
+export async function fetchOAuthAccountProfile(
+  input: ProfileRequest,
+): Promise<OAuthAccountProfile> {
+  const { profile } = await fetchOAuthProfile(input)
+  if (!profile)
+    throw new Error('Claude profile response is missing account metadata')
+  return profile
+}
+
+export async function fetchOAuthProfile(input: ProfileRequest) {
   // The bearer value is guarded where it becomes a header, like every other builder.
   assertNotCustodyTombstone(input.accessToken, 'anthropic')
   const signal = auxiliaryRequestSignal(input.signal)
@@ -34,22 +46,25 @@ export async function fetchOAuthAccountProfile(input: {
     throw new Error(`Claude profile check failed: ${response.status}`)
   }
   const value = (await raceWithSignal(signal, () => response.json())) as {
+    account?: { uuid?: unknown }
     organization?: {
+      uuid?: unknown
       organization_type?: unknown
       rate_limit_tier?: unknown
     }
   }
   const tier = value.organization?.rate_limit_tier
   const orgType = value.organization?.organization_type
+  const identity = readClaudeOAuthIdentity(value)
   if (
     typeof tier !== 'string' ||
     tier.trim() === '' ||
     typeof orgType !== 'string' ||
     orgType.trim() === ''
   ) {
-    throw new Error('Claude profile response is missing account metadata')
+    return { identity, profile: undefined }
   }
-  return {
+  const profile: OAuthAccountProfile = {
     tier,
     orgType,
     checkedAt: input.now?.() ?? Date.now(),
@@ -60,7 +75,11 @@ export async function fetchOAuthAccountProfile(input: {
       providerAccountUuid: input.providerAccountUuid,
     }),
   }
+  return { identity, profile }
 }
+
+/** Identity checks after a refresh or at Pi startup do not own a display request. */
+export const fetchDetachedOAuthProfile = fetchOAuthProfile
 
 export function oauthProfileMatchesIdentity(
   profile: OAuthAccountProfile | undefined,

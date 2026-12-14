@@ -228,11 +228,7 @@ export function createPiNativeCommands(
           routeId: snapshot.accounts.some((account) => account.id === 'main')
             ? randomUUID()
             : 'main',
-          credential: {
-            access: result.access,
-            refresh: result.refresh,
-            expires: result.expires,
-          },
+          credential: result,
           ...(request.values.label && { label: request.values.label }),
         })
         const admission = await runtime.authorizeLocal(account.id, {

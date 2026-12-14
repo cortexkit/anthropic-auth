@@ -782,6 +782,28 @@ interface FirstIdentityPublication extends LocalValidationPublication {
   readonly predecessor: NativeLocalPoolBinding
 }
 
+interface LocalIdentityTransition {
+  readonly predecessor: NativeLocalPoolBinding
+  readonly target: NativeLocalPoolBinding
+  readonly required: boolean
+}
+
+export function isLocalOrganizationRestamp(
+  from: NativeLocalPoolBinding,
+  to: NativeLocalPoolBinding,
+): to is NativeLocalPoolBinding & { readonly identity: string } {
+  return (
+    from.storageId === to.storageId &&
+    from.rowId === to.rowId &&
+    from.credentialEpoch === to.credentialEpoch &&
+    !!from.identity &&
+    !from.identity.includes(':') &&
+    !!to.identity &&
+    to.identity.includes(':') &&
+    sameAccount(from.identity, to.identity)
+  )
+}
+
 function sameLocalBinding(
   a: NativeLocalPoolBinding,
   b: NativeLocalPoolBinding,
@@ -797,7 +819,7 @@ function sameLocalBinding(
 function assertTransitions(
   previous: NativeRuntimeState,
   next: NativeRuntimeState,
-  firstIdentity?: FirstIdentityPublication,
+  transition?: LocalIdentityTransition,
 ): void {
   let authorized = false
   for (const [id, incoming] of Object.entries(next.accounts)) {
@@ -811,16 +833,16 @@ function assertTransitions(
         continue
       if (old.binding.identity !== incoming.binding.identity) {
         if (
-          !firstIdentity ||
+          !transition ||
           authorized ||
-          id !== firstIdentity.predecessor.rowId ||
-          old.binding.identity !== undefined ||
-          !sameLocalBinding(old.binding, firstIdentity.predecessor) ||
-          !sameLocalBinding(incoming.binding, firstIdentity.proof.binding)
+          id !== transition.predecessor.rowId ||
+          (transition.required && old.binding.identity !== undefined) ||
+          !sameLocalBinding(old.binding, transition.predecessor) ||
+          !sameLocalBinding(incoming.binding, transition.target)
         )
           throw new NativeRuntimeError('runtime-conflict')
         authorized = true
-        // Adding the first account UUID still runs the checks below that preserve
+        // Updating the account identity still runs the checks below that preserve
         // error-reset timestamps and reject errors older than a concurrent reset.
       }
     } else if (
@@ -882,8 +904,70 @@ function assertTransitions(
         throw new NativeRuntimeError('runtime-conflict')
     }
   }
-  if (firstIdentity && !authorized)
+  if (transition?.required && !authorized)
     throw new NativeRuntimeError('publication-refused')
+}
+
+/** Recover metadata after the pool has saved a more specific identity for the same login. */
+export async function publishNativeLocalOrganizationIdentity(
+  paths: NativePoolPaths,
+  from: NativeLocalPoolBinding,
+  to: NativeLocalPoolBinding,
+  hooks: Pick<
+    NativeRuntimeWriteHooks,
+    'onLockEvent' | 'signal' | 'beforeRename' | 'beforePublish'
+  >,
+) {
+  if (!isLocalOrganizationRestamp(from, to))
+    throw new NativeRuntimeError('publication-refused')
+  await writeNativeRuntime(
+    paths.runtime,
+    paths.storageId,
+    (current) => {
+      const old = current.accounts[to.rowId]
+      if (
+        !old ||
+        (old.binding.kind === 'local' && sameLocalBinding(old.binding, to))
+      )
+        return current
+      if (old.binding.kind !== 'local' || !sameLocalBinding(old.binding, from))
+        throw new NativeRuntimeError('publication-refused')
+      const { credentialValidation, validationRetry, lastRefreshError } = old
+      const quotaErrorClearedAt = Math.max(
+        old.quotaErrorClearedAt ?? 0,
+        old.lastQuotaRefreshError?.checkedAt ?? 0,
+      )
+      current.accounts[to.rowId] = {
+        binding: to,
+        ...(credentialValidation && {
+          credentialValidation: { ...credentialValidation, binding: to },
+        }),
+        ...(validationRetry && {
+          validationRetry: {
+            ...validationRetry,
+            subject: { ...validationRetry.subject, binding: to },
+          },
+        }),
+        ...(lastRefreshError && {
+          lastRefreshError: {
+            ...lastRefreshError,
+            accountIdentity: to.identity,
+          },
+        }),
+        ...(old.refreshErrorClearedAt !== undefined && {
+          refreshErrorClearedAt: old.refreshErrorClearedAt,
+        }),
+        ...(old.quotaErrorGeneration !== undefined && {
+          quotaErrorGeneration: old.quotaErrorGeneration,
+        }),
+        ...((old.quotaErrorClearedAt !== undefined ||
+          old.lastQuotaRefreshError) && { quotaErrorClearedAt }),
+      }
+      return current
+    },
+    hooks,
+    { predecessor: from, target: to, required: false },
+  )
 }
 
 /**
@@ -1086,8 +1170,8 @@ export async function updateNativeRuntimeOptional(
 }
 
 // All runtime writes use the same lock, validation and atomic file replacement.
-// Only the first-identity path can attach an account UUID to an unidentified
-// entry. Known-account validation and generic writes cannot change that UUID.
+// First-identity publication and organization repair are the only writers
+// allowed to change a local identity within one credential epoch.
 async function writeNativeRuntime(
   path: string,
   storageId: string,
@@ -1095,7 +1179,7 @@ async function writeNativeRuntime(
     current: NativeRuntimeState,
   ) => NativeRuntimeState | Promise<NativeRuntimeState>,
   hooks: NativeRuntimeWriteHooks,
-  firstIdentity?: FirstIdentityPublication,
+  transition?: LocalIdentityTransition,
 ): Promise<NativeRuntimeState> {
   const outcome = await writeNativeRuntimeOutcome(
     path,
@@ -1115,7 +1199,7 @@ async function writeNativeRuntime(
       onLockEvent: hooks.onLockEvent,
       signal: hooks.signal,
     },
-    firstIdentity,
+    transition,
   )
   // Unreachable with the check above; kept so a strict caller can never
   // receive a withdrawn write as if it had been published.
@@ -1132,7 +1216,7 @@ async function writeNativeRuntimeOutcome(
   ) => NativeRuntimeState | Promise<NativeRuntimeState>,
   hooks: Omit<NativeRuntimeWriteHooks, 'beforeRename'> &
     NativeRuntimeOptionalWriteHooks,
-  firstIdentity?: FirstIdentityPublication,
+  transition?: LocalIdentityTransition,
 ): Promise<NativeRuntimeOptionalPublication> {
   checkPath(path)
   const publication = capturePublicationOptions(hooks.publication)
@@ -1167,7 +1251,7 @@ async function writeNativeRuntimeOutcome(
           await change(structuredClone(current)),
           storageId,
         )
-        assertTransitions(current, next, firstIdentity)
+        assertTransitions(current, next, transition)
         const bytes = `${JSON.stringify(next, null, 2)}\n`
         const dir = dirname(path)
         // Reap copies left by interrupted writes while holding the same lease
@@ -2078,7 +2162,11 @@ async function publishLocalEntry(
                 beforePublish: hooks.beforePublish,
                 onLockEvent: hooks.onLockEvent,
               },
-              firstIdentity,
+              firstIdentity && {
+                predecessor: firstIdentity.predecessor,
+                target: firstIdentity.proof.binding,
+                required: true,
+              },
             )
           },
         ),

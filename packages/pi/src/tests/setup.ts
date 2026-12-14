@@ -1,4 +1,4 @@
-import { afterEach, beforeEach } from 'bun:test'
+import { afterEach, beforeEach, spyOn } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,6 +21,7 @@ beforeEach(() => {
 let testDir: string | undefined
 let originalXdgStateHome: string | undefined
 let originalHomePaths: [string, string | undefined][] = []
+let restoreDetachedProfile: (() => void) | undefined
 const activeBodies = new Set<Promise<unknown>>()
 
 /** Bun deadlines do not cancel async bodies; keep their fixture alive until they settle. */
@@ -47,6 +48,16 @@ const HOST_PATH_ENV_VARS = [
 
 beforeEach(async () => {
   delete process.env.CORTEXKIT_VAULT_HOST
+  // Keep the new startup/refresh profile reads out of mocks that count model,
+  // quota, or menu traffic. Core tests cover the detached profile protocol.
+  const transport = await import('../transport.ts')
+  const detachedProfile = spyOn(transport, 'fetchPiDetachedProfile')
+  detachedProfile.mockImplementation(
+    Object.assign(async () => new Response(null, { status: 404 }), {
+      preconnect: fetch.preconnect,
+    }),
+  )
+  restoreDetachedProfile = () => detachedProfile.mockRestore()
   const core = await import('@cortexkit/anthropic-auth-core')
   core.resetVaultHostAuthorityForTests?.()
   const source = await import('../../../core/src/native-vault-host.ts')
@@ -81,6 +92,8 @@ afterEach(async () => {
   const retiredBodies = [...activeBodies]
   testDir = undefined
   await Promise.allSettled(retiredBodies)
+  restoreDetachedProfile?.()
+  restoreDetachedProfile = undefined
   for (const [key, value] of originalHomePaths) {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value

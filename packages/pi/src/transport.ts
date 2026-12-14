@@ -47,6 +47,9 @@ export function buildPiOAuthMessagesUrl(baseUrl: string): URL {
 export const fetchPiOAuth: typeof fetch =
   createAnthropicOAuthFetch(PI_OAUTH_ORIGIN)
 
+// Detached identity checks are separate from the profile reads the Accounts menu owns.
+export const fetchPiDetachedProfile: typeof fetch = fetchPiOAuth
+
 export async function fetchPiStreamResponse(
   input: Parameters<typeof fetch>[0],
   init: Parameters<typeof fetch>[1],
