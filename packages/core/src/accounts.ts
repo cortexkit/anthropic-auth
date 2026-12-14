@@ -284,6 +284,8 @@ export type AccountStorage = {
     waitForReset?: boolean
     useExtraUsage?: boolean
   }
+  /** Per-account model allow-list from `account_model_allowlist`; an account with no entry serves every model. */
+  modelAllowlist?: Record<string, string[]>
   fallbackOn?: number[]
   refresh?: {
     enabled?: boolean

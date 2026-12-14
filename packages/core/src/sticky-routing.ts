@@ -32,6 +32,7 @@ import {
   quotaWindowHasReset,
 } from './accounts.ts'
 import { logger, shouldEmit } from './logger.ts'
+import { accountServesModel } from './model-allowlist.ts'
 import { isClaudeFableOrMythos5Model } from './models.ts'
 import type { NativeQuotaPolicyLimit } from './native-account-runtime.ts'
 import {
@@ -401,12 +402,14 @@ export function createStickyNoRouteResponse(input: {
   const limitNames = input.vaultPolicyLimits?.map((limit) =>
     limit === 'model-scoped'
       ? `${modelName ?? 'Model'} scoped limit`
-      : limit === 'killswitch'
-        ? 'killswitch limit'
-        : 'quota floor',
+      : limit === 'model-allowlist'
+        ? `account_model_allowlist excludes ${modelId ?? 'this model'}`
+        : limit === 'killswitch'
+          ? 'killswitch limit'
+          : 'quota floor',
   )
   const reason = limitNames
-    ? `${input.providerLimitNames?.length ? 'Quota policy blocks some vault accounts' : 'No vault account currently satisfies quota policy'}: ${limitNames.join(', ')}. Open /claude → Killswitch / Quota to change these limits.`
+    ? `${input.providerLimitNames?.length ? 'Quota policy blocks some vault accounts' : 'No vault account currently satisfies quota policy'}: ${limitNames.join(', ')}. ${input.vaultPolicyLimits?.includes('model-allowlist') ? 'Edit account_model_allowlist in the settings file to serve this model from another account.' : 'Open /claude → Killswitch / Quota to change these limits.'}`
     : scopedBlocked && modelName
       ? `${modelName} weekly limit reached, no routable OAuth accounts.`
       : `No OAuth account currently satisfies ${input.routingMode ?? 'sticky-balanced'} quota policy.`
@@ -700,6 +703,10 @@ export function stickyRouteCandidateWeight(input: {
 }) {
   const now = input.now ?? Date.now()
   const { candidate, storage } = input
+  if (!accountServesModel(storage, candidate.accountId, input.modelId)) {
+    input.onPolicyBlock?.('model-allowlist')
+    return 0
+  }
   const quota = knownQuota(candidate.quota)
   if (!quota) return 0
   const scoped = getScopedQuotaWindowForModel(quota, input.modelId)

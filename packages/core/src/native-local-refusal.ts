@@ -69,9 +69,11 @@ export function createNativeLocalNoRouteError(input: {
   const limitNames = [...limits].map((limit) =>
     limit === 'model-scoped'
       ? `${modelName ?? 'Model'} scoped limit`
-      : limit === 'killswitch'
-        ? 'killswitch limit'
-        : 'quota floor',
+      : limit === 'model-allowlist'
+        ? `account_model_allowlist excludes ${modelId ?? 'this model'}`
+        : limit === 'killswitch'
+          ? 'killswitch limit'
+          : 'quota floor',
   )
   return createOAuthReauthError({
     mainRequiresReauth: confirmed.some((account) => account.id === 'main'),

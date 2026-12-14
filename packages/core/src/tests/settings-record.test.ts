@@ -134,6 +134,7 @@ const defaults = {
     waitForReset: false,
     useExtraUsage: false,
   },
+  modelAllowlist: {},
   fallbackOn: [401, 403, 429],
   refresh: {
     enabled: true,
@@ -172,6 +173,7 @@ const explicit = {
     waitForReset: true,
     useExtraUsage: true,
   },
+  modelAllowlist: { main: ['claude-opus-*'] },
   fallbackOn: [502],
   refresh: {
     enabled: false,
@@ -213,6 +215,7 @@ const fileValues = {
   max_same_account_wait: 'cache',
   wait_for_reset: true,
   use_extra_usage: true,
+  account_model_allowlist: { main: ['claude-opus-*'] },
   refusal_fallback: 'off',
   fallback_on: [502],
   refresh_enabled: false,
@@ -288,6 +291,7 @@ test('host levels apply only to settings that declare host overrides', async () 
       // These settings have one value for both hosts.
       key === 'killswitch_account_floors' ||
       key === 'refusal_fallback' ||
+      key === 'account_model_allowlist' ||
       key === 'gateway_headers' ||
       key === 'gateway_url'
         ? value
@@ -304,6 +308,7 @@ test('host levels apply only to settings that declare host overrides', async () 
   )
   expect(resolveSettingsRecord({}, service.snapshot(), 'pi')).toEqual({
     ...defaults,
+    modelAllowlist: explicit.modelAllowlist,
     killswitch: {
       ...defaults.killswitch,
       accounts: explicit.killswitch.accounts,

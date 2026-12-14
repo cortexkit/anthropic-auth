@@ -26,6 +26,7 @@ import {
 } from './claude-code.ts'
 import type { ClaudeGateway } from './gateway.ts'
 import { type LogLevel, logger } from './logger.ts'
+import { accountServesModel } from './model-allowlist.ts'
 import {
   applyNativeMetadataPatch,
   captureNativeMetadataPatch,
@@ -489,6 +490,7 @@ export type NativeQuotaPolicyLimit =
   | 'quota-floor'
   | 'killswitch'
   | 'model-scoped'
+  | 'model-allowlist'
 
 export type NativeAccountPolicy = NativeLocalExternalPolicy & {
   quotaPolicyLimits?: readonly NativeQuotaPolicyLimit[]
@@ -504,6 +506,8 @@ export function nativeAccountPolicy(
     return { status: 'blocked', reason: 'account-disabled' }
   const now = Date.now()
   const quotaPolicyLimits: NativeQuotaPolicyLimit[] = []
+  if (!accountServesModel(snapshot.policyStorage, account.id, modelId))
+    quotaPolicyLimits.push('model-allowlist')
   if (!quotaSnapshotPassesPolicy(account.quota, snapshot.policyStorage))
     quotaPolicyLimits.push('quota-floor')
   if (
