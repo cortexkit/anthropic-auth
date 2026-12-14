@@ -269,9 +269,11 @@ for (const host of Object.keys(launch) as Host[]) {
         fence = await writeNetworkFence(root)
         installed = await installHost(host, root)
       }, 200_000)
+      // The root holds a whole installed host tree, so removing it can take
+      // longer than bun's 5 s default hook limit on a busy runner.
       afterAll(async () => {
         if (root) await rm(root, { recursive: true, force: true })
-      })
+      }, 60_000)
 
       function scenario(
         name: string,
