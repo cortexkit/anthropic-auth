@@ -1,12 +1,16 @@
 import { expect, test } from 'bun:test'
-import { accountServesModel } from '../model-allowlist.ts'
+import { accountServesModel, modelAllowlistLimits } from '../model-allowlist.ts'
 import { nativeAccountPolicy } from '../native-account-runtime.ts'
 import type {
   NativeAccountSnapshot,
   NativeAccountView,
 } from '../native-account-view.ts'
 import { createNativeVaultNoRouteResponse } from '../native-vault-refusal.ts'
-import { stickyRouteCandidateWeight } from '../sticky-routing.ts'
+import { quotaRefusalDetails } from '../quota-refusal.ts'
+import {
+  createStickyNoRouteResponse,
+  stickyRouteCandidateWeight,
+} from '../sticky-routing.ts'
 
 function account(id: string): NativeAccountView {
   const checkedAt = Date.now()
@@ -133,4 +137,66 @@ test('sticky weight is 0 for a disallowed account and reports the limit', () => 
   expect(limits).toEqual(['model-allowlist'])
   expect(weight('fb-1', opus)).toBeGreaterThan(0)
   expect(weight('main', sonnet)).toBeGreaterThan(0)
+})
+
+function exhaustedAccount(id: string, resetsAt: string): NativeAccountView {
+  const base = account(id)
+  const checkedAt = Date.now()
+  return {
+    ...base,
+    quota: {
+      ...base.quota!,
+      five_hour: { remainingPercent: 0, usedPercent: 100, checkedAt, resetsAt },
+    },
+  }
+}
+
+test('a reset wait is never scheduled when the allow-list excludes every account', async () => {
+  const resetsAt = new Date(Date.now() + 3_600_000).toISOString()
+  const routeQuotas = [exhaustedAccount('main', resetsAt).quota!]
+  const call = (modelAllowlist: Record<string, string[]>) =>
+    createStickyNoRouteResponse({
+      routeQuotas,
+      routeIdentities: ['main'],
+      routeAccountIds: ['main'],
+      storage: {
+        version: 1,
+        accounts: [],
+        quota: { enabled: true },
+        routing: { waitForReset: true },
+        modelAllowlist,
+      },
+      modelId: sonnet,
+      waitForReset: true,
+      localPolicyLimits: ['model-allowlist'],
+    })
+  const excluded = call({ main: ['claude-opus-*'] })
+  expect(quotaRefusalDetails(excluded)?.timing.resetWaitMs).toBeUndefined()
+  expect(quotaRefusalDetails(excluded)?.timing.resetAt).toBeUndefined()
+  // The same quota still earns a wait when the account may serve the model.
+  const allowed = call({ main: ['claude-sonnet-*'] })
+  expect(quotaRefusalDetails(allowed)?.timing.resetWaitMs).toBeGreaterThan(0)
+})
+
+test('a local all-excluded pool names account_model_allowlist', async () => {
+  const response = createStickyNoRouteResponse({
+    routeQuotas: [account('main').quota!, account('fb-1').quota!],
+    routeIdentities: ['main', 'fb-1'],
+    routeAccountIds: ['main', 'fb-1'],
+    storage: snapshot({ main: ['claude-opus-*'], 'fb-1': ['claude-opus-*'] })
+      .policyStorage,
+    modelId: sonnet,
+    localPolicyLimits: modelAllowlistLimits(
+      snapshot({ main: ['claude-opus-*'] }).policyStorage,
+      ['main', 'fb-1'],
+      sonnet,
+    ),
+  })
+  const body = (await response.json()) as { error: { message: string } }
+  expect(body.error.message).toContain('account_model_allowlist')
+  expect(body.error.message).toContain(sonnet)
+  expect(body.error.message).not.toContain('vault')
+  expect(
+    modelAllowlistLimits(snapshot().policyStorage, ['main', 'fb-1'], sonnet),
+  ).toEqual([])
 })

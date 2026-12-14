@@ -4,6 +4,7 @@ import {
   type AnthropicBillingRequest,
   type ApiKeyAccount,
   AUXILIARY_REQUEST_TIMEOUT_MS,
+  accountServesModel,
   applyAnthropicApiBaseUrl,
   applyClaudeCodeHeaders,
   applyClaudeCodeMetadata,
@@ -91,6 +92,7 @@ import {
   MessageThreadTracker,
   mergeAnthropicBetas,
   messageThreadCacheChain,
+  modelAllowlistLimits,
   NativeAccountRefusal,
   type NativeAccountSnapshot,
   type NativeAccountView,
@@ -3819,6 +3821,17 @@ async function executeWithFallback(
     return account && !wasRemoved(account) && nativeReady(account)
   }
   const primaryAvailable = () => routeReady(STICKY_ROUTING_MAIN_ACCOUNT_ID)
+  /** Names `account_model_allowlist` in a local refusal when it excludes a usable account. */
+  const allowlistLimits = () =>
+    modelAllowlistLimits(
+      storage,
+      snapshot.accounts.flatMap((account) =>
+        account.type === 'oauth' && nativeAccountCanServe(account)
+          ? [account.id]
+          : [],
+      ),
+      options.model.id,
+    )
   const warmQuotaBlocked = (
     account: NativeAccountView,
     quota?: OAuthQuotaSnapshot,
@@ -3830,6 +3843,10 @@ async function executeWithFallback(
     quota?: OAuthQuotaSnapshot,
     modelId = options.model.id,
   ) => {
+    // An account the allow-list excludes never serves this model, whatever its
+    // quota, extra-usage or sticky state says.
+    if (routeReady(id) && !accountServesModel(storage, id, modelId))
+      return { blocked: true, extra: undefined }
     if (options.laneStart || !routeReady(id)) return undefined
     const account = accountView(id)
     if (!account) return undefined
@@ -4580,6 +4597,7 @@ async function executeWithFallback(
         return (
           account &&
           routeReady(id) &&
+          accountServesModel(storage, id, options.model.id) &&
           (!sharedRouting ||
             routingOffers().some((offer) => offer.id === id)) &&
           routingChoiceMatches(advice, account) &&
@@ -4735,6 +4753,7 @@ async function executeWithFallback(
         storage,
         sessionId,
         modelId: options.model.id,
+        localPolicyLimits: allowlistLimits(),
         waitForReset: getWaitForReset(storage) && !advice,
       })
     }
@@ -5481,6 +5500,7 @@ async function executeWithFallback(
       routingMode: primaryUsage?.blocked ? routingMode : undefined,
       sessionId: options.streamOptions?.sessionId,
       modelId: options.model.id,
+      localPolicyLimits: allowlistLimits(),
       providerLimitNames: Array.from(
         providerBlockers.values(),
         (blocker) => blocker.limitName,
@@ -5526,7 +5546,13 @@ async function executeWithFallback(
           readings: current.accounts
             .filter(
               (account) =>
-                account.type === 'oauth' && nativeAccountCanServe(account),
+                account.type === 'oauth' &&
+                nativeAccountCanServe(account) &&
+                accountServesModel(
+                  current.policyStorage,
+                  account.id,
+                  options.model.id,
+                ),
             )
             .map((account) => ({
               quota: account.quota,

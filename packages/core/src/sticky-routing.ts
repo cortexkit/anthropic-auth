@@ -362,6 +362,8 @@ export function createStickyNoRouteResponse(input: {
   storage?: AccountStorage | null
   sessionId?: string | null
   vaultPolicyLimits?: readonly NativeQuotaPolicyLimit[]
+  /** Limits found on local accounts, such as an allow-list exclusion. */
+  localPolicyLimits?: readonly NativeQuotaPolicyLimit[]
   providerLimitNames?: readonly string[]
   routingMode?: 'main-first' | 'fallback-first' | 'sticky-balanced'
   waitForReset?: boolean
@@ -387,11 +389,19 @@ export function createStickyNoRouteResponse(input: {
       ),
   )
   const timing = quotaRefusalTiming({
-    readings: input.routeQuotas.map((quota, index) => ({
-      quota,
-      accountIdentity: input.routeIdentities?.[index],
-      accountId: input.routeAccountIds?.[index],
-    })),
+    // An account the allow-list excludes cannot serve this model after a
+    // quota reset, so its reset must not justify a wait.
+    readings: input.routeQuotas
+      .map((quota, index) => ({
+        quota,
+        accountIdentity: input.routeIdentities?.[index],
+        accountId: input.routeAccountIds?.[index],
+      }))
+      .filter(
+        ({ accountId }) =>
+          accountId === undefined ||
+          accountServesModel(input.storage, accountId, modelId),
+      ),
     storage: input.storage,
     modelId,
     now,
@@ -399,7 +409,10 @@ export function createStickyNoRouteResponse(input: {
     waitForReset: input.waitForReset,
     sessionId: input.sessionId,
   })
-  const limitNames = input.vaultPolicyLimits?.map((limit) =>
+  const policyLimits =
+    input.vaultPolicyLimits ??
+    (input.localPolicyLimits?.length ? input.localPolicyLimits : undefined)
+  const limitNames = policyLimits?.map((limit) =>
     limit === 'model-scoped'
       ? `${modelName ?? 'Model'} scoped limit`
       : limit === 'model-allowlist'
@@ -409,7 +422,7 @@ export function createStickyNoRouteResponse(input: {
           : 'quota floor',
   )
   const reason = limitNames
-    ? `${input.providerLimitNames?.length ? 'Quota policy blocks some vault accounts' : 'No vault account currently satisfies quota policy'}: ${limitNames.join(', ')}. ${input.vaultPolicyLimits?.includes('model-allowlist') ? 'Edit account_model_allowlist in the settings file to serve this model from another account.' : 'Open /claude → Killswitch / Quota to change these limits.'}`
+    ? `${input.providerLimitNames?.length ? 'Quota policy blocks some vault accounts' : input.vaultPolicyLimits ? 'No vault account currently satisfies quota policy' : 'No OAuth account currently satisfies quota policy'}: ${limitNames.join(', ')}. ${policyLimits?.includes('model-allowlist') ? 'Edit account_model_allowlist in the settings file to serve this model from another account.' : 'Open /claude → Killswitch / Quota to change these limits.'}`
     : scopedBlocked && modelName
       ? `${modelName} weekly limit reached, no routable OAuth accounts.`
       : `No OAuth account currently satisfies ${input.routingMode ?? 'sticky-balanced'} quota policy.`

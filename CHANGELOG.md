@@ -4,7 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
-- New `account_model_allowlist` setting limits which models each account may serve, for example account A for Sonnet, Haiku and Opus and account B for Opus and Fable only. Accounts without an entry serve every model.
+- New `account_model_allowlist` setting limits which models each account may serve, for example account A for Sonnet, Haiku and Opus and account B for Opus and Fable only. Accounts without an entry serve every model. Pi enforces it for every route, sticky pins included, and a refusal or reset wait never counts an excluded account.
 - On newer Pi versions, tool arguments such as file contents appear as Claude sends them instead of all at once. Addresses #1044.
 
 ## 2.24.0

@@ -1,4 +1,5 @@
 import type { AccountSettingsReaderInput } from './accounts.ts'
+import type { NativeQuotaPolicyLimit } from './native-account-runtime.ts'
 
 /**
  * Per-account model allow-list (`account_model_allowlist`). An account with no
@@ -40,4 +41,15 @@ export function accountServesModel(
   if (!patterns || modelId === undefined) return true
   const id = normalizedModelId(modelId)
   return patterns.some((pattern) => patternMatches(pattern, id))
+}
+
+/** The `model-allowlist` limit when any listed account cannot serve this model, so a refusal can name the setting. */
+export function modelAllowlistLimits(
+  storage: AccountSettingsReaderInput | null | undefined,
+  accountIds: readonly string[],
+  modelId: string | undefined,
+): NativeQuotaPolicyLimit[] {
+  return accountIds.some((id) => !accountServesModel(storage, id, modelId))
+    ? ['model-allowlist']
+    : []
 }
