@@ -432,7 +432,6 @@ export function acquireNativeAccountRuntime(
     }),
     ...[
       options.beforePoolWrite,
-      options.profileFetch,
       options.local?.refreshToken,
       options.local?.resolveIdentity,
       options.local?.failurePolicy,

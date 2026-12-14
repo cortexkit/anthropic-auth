@@ -639,6 +639,18 @@ describe('killswitch fetch gate', () => {
 describe('main account quota and identity', () => {
   const originalFetch = globalThis.fetch
 
+  function isolateModelAdmission() {
+    // These checks count requests made by the model's admission gate, not
+    // the profile hydration that starts separately when a login activates.
+    const key = 'OPENCODE_ANTHROPIC_AUTH_DISABLE_PROFILE_HYDRATION'
+    const previous = process.env[key]
+    process.env[key] = '1'
+    bodyLifetime().deferCleanup(() => {
+      if (previous === undefined) delete process.env[key]
+      else process.env[key] = previous
+    })
+  }
+
   afterEach(() => {
     globalThis.fetch = originalFetch
   })
@@ -788,6 +800,7 @@ describe('main account quota and identity', () => {
   })
 
   test('sustained unknown account identity retains the fail-closed spend gate', async () => {
+    isolateModelAdmission()
     const now = Date.now()
     const access = 'sk-ant-oat01-unknown'
     await useTempAccountFile(
@@ -874,6 +887,7 @@ describe('main account quota and identity', () => {
   })
 
   test('fresh account-wide exhaustion blocks primary credential acquisition', async () => {
+    isolateModelAdmission()
     const now = Date.now()
     const access = 'sk-ant-oat01-fresh-exhaustion'
     const refresh = 'refresh-fresh-exhaustion'
