@@ -9,6 +9,8 @@ import {
 } from './check-pi-dist-imports.ts'
 
 const ALLOWED = `import { calculateCost, createAssistantMessageEventStream } from '@earendil-works/pi-ai'`
+const STREAMING_JSON = '@earendil-works/pi-ai/utils/streaming-json'
+const OPTIONAL_STREAMING_JSON = `import('${STREAMING_JSON}').catch(() => undefined)`
 
 function violations(source: string) {
   return findHostImportViolations(source, 'stream.js')
@@ -81,6 +83,29 @@ describe('Pi dist host-import guard', () => {
     ).toContain(
       'stream.js: runtime dynamic import cannot be verified against the host SDK allowlist',
     )
+  })
+
+  test('allows the streaming JSON helper only as a directly caught optional import in Pi', () => {
+    expect(violations(`const helper = ${OPTIONAL_STREAMING_JSON}`)).toEqual([])
+
+    for (const source of [
+      `import { ToolCallArgumentsStream } from '${STREAMING_JSON}'`,
+      `import('${STREAMING_JSON}')`,
+      `import('${STREAMING_JSON}').catch(() => { throw new Error() })`,
+      `const name = '${STREAMING_JSON}'; import(name).catch(() => undefined)`,
+      `import('@earendil-works/pi-ai/utils/json-parse').catch(() => undefined)`,
+    ]) {
+      expect(violations(source)).toHaveLength(1)
+    }
+    expect(
+      findHostImportViolations(
+        OPTIONAL_STREAMING_JSON,
+        'cli.js',
+        'standalone-cli',
+      ),
+    ).toEqual([
+      `cli.js: standalone CLI must not import host Pi SDK '${STREAMING_JSON}'`,
+    ])
   })
 
   test('rejects relative dynamic imports that bypass the Pi extension loader', () => {

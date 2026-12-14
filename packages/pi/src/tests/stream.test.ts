@@ -6395,6 +6395,193 @@ describe('Pi API fallback routing helpers', () => {
 })
 
 describe('Pi Anthropic stream content blocks', () => {
+  async function mockWriteArguments(fragments: string[]) {
+    tempDir = await mkdtemp(join(tmpdir(), 'pi-stream-write-'))
+    const storagePath = join(tempDir, 'anthropic-auth.json')
+    process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
+    await saveNativePiFixture(
+      { version: 1, accounts: [], quota: { enabled: false } },
+      storagePath,
+    )
+
+    const frames = [
+      { type: 'message_start', message: { usage: { input_tokens: 1 } } },
+      {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_write', name: 'Write' },
+      },
+      ...fragments.map((partial_json) => ({
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'input_json_delta', partial_json },
+      })),
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' } },
+      { type: 'message_stop' },
+    ]
+      .map(
+        (frame) => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`,
+      )
+      .join('')
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      if (String(input).includes('/api/claude_cli/bootstrap')) {
+        return Response.json({ oauth_account: { account_uuid: 'pi-write' } })
+      }
+      return new Response(frames, {
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    }) as unknown as typeof fetch
+
+    return streamCortexKitAnthropic(
+      anthropicModel,
+      {
+        ...anthropicContext,
+        tools: [
+          {
+            name: 'write',
+            description: 'Write a file',
+            parameters: { type: 'object', properties: {} },
+          },
+        ],
+      },
+      { apiKey: 'sk-ant-oat-pi-write', sessionId: 'ses_pi_stream_write' },
+    )
+  }
+
+  test('streams partial write content before the complete arguments arrive', async () => {
+    const stream = await mockWriteArguments(['{"content":"hello ', 'world"}'])
+    const previews = []
+    const ended = []
+    for await (const event of stream) {
+      if (event.type === 'toolcall_delta')
+        previews.push(
+          structuredClone(event.partial.content[event.contentIndex]),
+        )
+      if (event.type === 'toolcall_end') ended.push(event.toolCall)
+    }
+
+    expect(
+      previews.map((block) => block?.type === 'toolCall' && block.arguments),
+    ).toEqual([{ content: 'hello ' }, { content: 'hello world' }])
+    for (const block of previews)
+      expect(block).not.toHaveProperty('partialJson')
+    expect(ended).toEqual([
+      {
+        type: 'toolCall',
+        id: 'toolu_write',
+        name: 'write',
+        arguments: { content: 'hello world' },
+      },
+    ])
+  })
+
+  test('reports unrepairable final tool arguments for Pi validation', async () => {
+    const stream = await mockWriteArguments(['{"content":"unfinished'])
+    const ended = []
+    for await (const event of stream) {
+      if (event.type === 'toolcall_end') ended.push(event.toolCall)
+    }
+
+    expect(ended).toEqual([
+      {
+        type: 'toolCall',
+        id: 'toolu_write',
+        name: 'write',
+        arguments: {},
+        argumentsError: expect.stringMatching(
+          /\n\nReceived arguments:\n\{"content":"unfinished$/,
+        ),
+      },
+    ])
+    const result = await stream.result()
+    expect(result.stopReason).toBe('toolUse')
+    expect(result.content).toEqual(ended)
+  })
+
+  test('repairs malformed strings in final tool arguments like Pi does', async () => {
+    const stream = await mockWriteArguments(['{"content":"hello\tworld"}'])
+    const result = await stream.result()
+    expect(result.stopReason).toBe('toolUse')
+    expect(result.content).toEqual([
+      {
+        type: 'toolCall',
+        id: 'toolu_write',
+        name: 'write',
+        arguments: { content: 'hello\tworld' },
+      },
+    ])
+  })
+
+  const missingHelperTest =
+    'keeps whole-JSON parsing when the Pi streaming helper fails to import'
+  test(missingHelperTest, async () => {
+    if (process.env.PI_TEST_NO_STREAMING_JSON === '1') {
+      const { default: extension } = await import('../index.ts')
+      expect(typeof extension).toBe('function')
+      const stream = await mockWriteArguments(['{"content":"hello ', 'world"}'])
+      const previews = []
+      const ended = []
+      for await (const event of stream) {
+        if (event.type === 'toolcall_delta') {
+          const block = event.partial.content[event.contentIndex]
+          if (block?.type === 'toolCall') previews.push(block.arguments)
+        }
+        if (event.type === 'toolcall_end') ended.push(event.toolCall)
+      }
+      expect(previews).toEqual([{}, { content: 'hello world' }])
+      expect(ended).toEqual([
+        {
+          type: 'toolCall',
+          id: 'toolu_write',
+          name: 'write',
+          arguments: { content: 'hello world' },
+        },
+      ])
+      return
+    }
+
+    // Install the failing import before the extension loads, in a fresh module
+    // cache so the other stream tests still use the real host helper.
+    tempDir = await mkdtemp(join(tmpdir(), 'pi-no-streaming-json-'))
+    const preload = join(tempDir, 'no-streaming-json.ts')
+    const failure = 'Simulated missing Pi streaming JSON subpath'
+    await writeFile(
+      preload,
+      `import { mock } from 'bun:test'
+mock.module('@earendil-works/pi-ai/utils/streaming-json', () => {
+  console.log(${JSON.stringify(failure)})
+  throw new Error(${JSON.stringify(failure)})
+})`,
+    )
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        'test',
+        '--preload',
+        preload,
+        '--test-name-pattern',
+        missingHelperTest,
+        import.meta.path,
+      ],
+      {
+        cwd: join(import.meta.dir, '../..'),
+        env: { ...process.env, PI_TEST_NO_STREAMING_JSON: '1' },
+        stdout: 'pipe',
+        stderr: 'pipe',
+        timeout: 5000,
+      },
+    )
+    const [exit, stdout, stderr] = await Promise.all([
+      child.exited,
+      child.stdout.text(),
+      child.stderr.text(),
+    ])
+    if (exit !== 0)
+      throw new Error(`Legacy Pi test failed (${exit})\n${stdout}\n${stderr}`)
+    expect(stdout).toContain(failure)
+  }, 7500)
+
   test('preserves redacted thinking for same-model replay', async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'pi-redacted-thinking-'))
     process.env.PI_ANTHROPIC_AUTH_FILE = join(tempDir, 'anthropic-auth.json')
@@ -6538,7 +6725,7 @@ test.each([false, true])(
       parameters: { type: 'object', properties: {} },
     })
     // `write` is removed by a later system entry, so the request snapshot holds
-    // read, bash and the mixed-case custom tool only.
+    // read, bash and the two custom tools only.
     const context = normalizeContext({
       messages: [
         { role: 'user', content: 'inspect', timestamp: 0 },
@@ -6550,13 +6737,19 @@ test.each([false, true])(
           timestamp: 1,
         },
       ],
-      tools: [tool('read'), tool('bash'), tool('write')],
+      tools: [
+        tool('read'),
+        tool('bash'),
+        tool('write'),
+        tool('mcp_custom_write'),
+      ],
     } as any)
     let requestBody: any
     const wireCalls = [
       ['Read', 'call_read'],
       ['Bash', 'call_bash'],
       ['myCustomHTTPTool', 'call_custom'],
+      ['mcp_custom_write', 'call_mcp'],
       // Not in the snapshot: neither may be case-folded onto a host tool.
       ['Write', 'call_removed'],
       ['MYCUSTOMHTTPTOOL', 'call_casefold'],
@@ -6604,6 +6797,7 @@ test.each([false, true])(
     expect(requestBody.tools.map((tool: any) => tool.name)).toEqual([
       'Read',
       ...(!removeBash ? ['Bash'] : []),
+      'mcp_custom_write',
       'myCustomHTTPTool',
     ])
     expect(
@@ -6614,6 +6808,7 @@ test.each([false, true])(
       ['read', 'call_read'],
       [removeBash ? 'Bash' : 'bash', 'call_bash'],
       ['myCustomHTTPTool', 'call_custom'],
+      ['mcp_custom_write', 'call_mcp'],
       ['Write', 'call_removed'],
       ['MYCUSTOMHTTPTOOL', 'call_casefold'],
     ])

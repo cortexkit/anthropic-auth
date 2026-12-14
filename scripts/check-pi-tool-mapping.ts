@@ -242,16 +242,36 @@ async function main(): Promise<void> {
   const agent = join(root, 'agent')
   const temp = join(root, 'tmp')
   const report = join(root, 'requests.jsonl')
+  const previewReport = join(root, 'argument-previews.jsonl')
   const proof = join(root, 'tool-proof.txt')
   const mockExtension = join(root, 'mock-upstream.mjs')
+  const settings = join(root, 'anthropic-auth-settings.jsonc')
   await mkdir(agent, { recursive: true })
   await mkdir(temp, { recursive: true })
+  // Client refusal fallback holds tool blocks to completion. Exercise the live
+  // preview independently of that intentional buffering.
+  await writeFile(settings, JSON.stringify({ refusal_fallback: 'off' }))
 
-  const toolCommand = `printf pi-tool-proof > ${JSON.stringify(proof)}`
+  const commandPreview = 'printf pi-tool-'
+  const toolCommand = `${commandPreview}proof > ${JSON.stringify(proof)}`
+  const toolArguments = JSON.stringify({ command: toolCommand })
+  const splitAt = toolArguments.indexOf(commandPreview) + commandPreview.length
   const source = `import { appendFileSync } from 'node:fs'
-export default function () {
+export default function (pi) {
   let turn = 0
+  let sendRemainingToolArguments
   const frame = (type, data) => 'event: ' + type + '\\ndata: ' + JSON.stringify(data) + '\\n\\n'
+  // Pi's JSON CLI output omits partial messages; the host's extension event retains them.
+  pi.on('message_update', ({ assistantMessageEvent: event }) => {
+    if (event.type !== 'toolcall_delta') return
+    const tool = event.partial.content[event.contentIndex]
+    if (tool?.type === 'toolCall' && tool.name === 'bash') {
+      appendFileSync(${JSON.stringify(previewReport)}, JSON.stringify(tool.arguments.command ?? null) + '\\n')
+      const send = sendRemainingToolArguments
+      sendRemainingToolArguments = undefined
+      send?.()
+    }
+  })
   globalThis.fetch = async (input, init) => {
     const url = input instanceof Request ? input.url : String(input)
     if (!url.includes('/v1/messages')) {
@@ -271,13 +291,29 @@ export default function () {
     if (turn === 2 && !hasToolResult) throw new Error('Pi did not execute and return the tool result')
     if (turn > 2) throw new Error('Unexpected third provider turn')
     const start = frame('message_start', { type:'message_start', message:{id:'msg_pi_probe_' + turn, type:'message',role:'assistant',model:body.model,content:[],stop_reason:null,usage:{input_tokens:10,output_tokens:0}} })
-    const block = turn === 1
-      ? frame('content_block_start',{type:'content_block_start',index:0,content_block:{type:'tool_use',id:'toolu_pi_probe',name:'Bash',input:{}}}) + frame('content_block_delta',{type:'content_block_delta',index:0,delta:{type:'input_json_delta',partial_json:JSON.stringify({command:${JSON.stringify(toolCommand)}})}})
-      : frame('content_block_start',{type:'content_block_start',index:0,content_block:{type:'text',text:''}}) + frame('content_block_delta',{type:'content_block_delta',index:0,delta:{type:'text_delta',text:'pi-tool-proof'}})
-    const data = start + block + frame('content_block_stop',{type:'content_block_stop',index:0})
+    const toolDelta = (partial_json) => frame('content_block_delta',{type:'content_block_delta',index:0,delta:{type:'input_json_delta',partial_json}})
+    const tail = frame('content_block_stop',{type:'content_block_stop',index:0})
       + frame('message_delta',{type:'message_delta',delta:{stop_reason:turn === 1?'tool_use':'end_turn'},usage:{output_tokens:3}})
       + frame('message_stop',{type:'message_stop'})
-    return new Response(data,{status:200,headers:{'content-type':'text/event-stream','request-id':'req_mock_pi_'+turn}})
+    const responseHeaders = {'content-type':'text/event-stream','request-id':'req_mock_pi_'+turn}
+    if (turn === 1) {
+      const block = frame('content_block_start',{type:'content_block_start',index:0,content_block:{type:'tool_use',id:'toolu_pi_probe',name:'Bash',input:{}}})
+      const encoder = new TextEncoder()
+      return new Response(new ReadableStream({
+        start(controller) {
+          // Partial messages share a mutable object. Don't give the provider
+          // the second fragment until Pi has observed the first delta.
+          controller.enqueue(encoder.encode(start + block + toolDelta(${JSON.stringify(toolArguments.slice(0, splitAt))})))
+          sendRemainingToolArguments = () => {
+            controller.enqueue(encoder.encode(toolDelta(${JSON.stringify(toolArguments.slice(splitAt))}) + tail))
+            controller.close()
+          }
+        },
+        cancel() { sendRemainingToolArguments = undefined },
+      }), { headers: responseHeaders })
+    }
+    const block = frame('content_block_start',{type:'content_block_start',index:0,content_block:{type:'text',text:''}}) + frame('content_block_delta',{type:'content_block_delta',index:0,delta:{type:'text_delta',text:'pi-tool-proof'}})
+    return new Response(start + block + tail, { headers: responseHeaders })
   }
 }
 `
@@ -297,6 +333,7 @@ export default function () {
     XDG_STATE_HOME: join(root, 'state'),
     PI_CODING_AGENT_DIR: agent,
     PI_ANTHROPIC_AUTH_FILE: join(agent, 'anthropic-auth.json'),
+    ANTHROPIC_AUTH_SETTINGS_FILE: settings,
     PI_OFFLINE: '1',
     PI_SKIP_VERSION_CHECK: '1',
     PI_TELEMETRY: '0',
@@ -365,6 +402,12 @@ export default function () {
   )
   const requests = lines.filter((line) => line.unmocked === undefined)
   const marker = await readFile(proof, 'utf8').catch(() => null)
+  const argumentPreviews = (
+    await readFile(previewReport, 'utf8').catch(() => '')
+  )
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as string | null)
   const events = (host?.stdout ?? '')
     .split('\n')
     .filter(Boolean)
@@ -397,6 +440,7 @@ export default function () {
     requests[0]?.model === 'claude-opus-5-5' &&
     requests[0]?.hasPrompt === true &&
     requests[0]?.advertised.includes('Bash') === true &&
+    argumentPreviews[0] === commandPreview &&
     requests[1]?.hasToolResult === true &&
     marker === 'pi-tool-proof' &&
     executions.some(
@@ -407,7 +451,7 @@ export default function () {
     // nothing still writes into the directory being removed.
     await rm(root, { recursive: true, force: true })
     console.log(
-      'Pi tool round-trip: migrated a synthetic account offline, mapped Bash → bash, executed the tool, and replayed its result',
+      'Pi tool round-trip: migrated a synthetic account offline, mapped Bash → bash, streamed partial arguments, executed the tool, and replayed its result',
     )
   } else {
     console.error(
@@ -433,6 +477,7 @@ export default function () {
           },
           unmocked,
           requests,
+          argumentPreviews,
           marker,
           executions: executions.map((event) => ({
             toolName: event.toolName,
