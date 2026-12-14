@@ -1545,16 +1545,30 @@ describe('auth.loader', () => {
     )
     const profile = heldResponse()
     const profileStarted = lifetimeSignal()
-    let profileCalls = 0
+    const profileCalls: Array<string | null> = []
     globalThis.fetch = mock(
-      withNativeAdmission((input: string | URL | Request) => {
-        if (extractUrl(input).includes('/api/oauth/profile')) {
-          profileCalls++
-          profileStarted.raise()
-          return profile.response
-        }
-        return Promise.resolve(new Response('ok'))
-      }),
+      withNativeAdmission(
+        (input: string | URL | Request, init?: RequestInit) => {
+          if (extractUrl(input).includes('/api/oauth/profile')) {
+            const bearer = new Headers(init?.headers).get('authorization')
+            profileCalls.push(bearer)
+            if (bearer === 'Bearer sk-ant-oat01-main-access') {
+              // Startup checks the main account's organization even when its tier is fresh.
+              return Promise.resolve(
+                Response.json({
+                  organization: {
+                    organization_type: 'claude_max',
+                    rate_limit_tier: 'default_claude_max_20x',
+                  },
+                }),
+              )
+            }
+            profileStarted.raise()
+            return profile.response
+          }
+          return Promise.resolve(new Response('ok'))
+        },
+      ),
     ) as unknown as typeof fetch
     const plugin = await getPlugin()
     await plugin.auth.loader(
@@ -1635,7 +1649,10 @@ describe('auth.loader', () => {
         access: 'sk-ant-oat01-new-access',
         refresh: 'new-refresh',
       })
-      expect(profileCalls).toBe(1)
+      expect(profileCalls.toSorted()).toEqual([
+        'Bearer sk-ant-oat01-main-access',
+        'Bearer sk-ant-oat01-old-access',
+      ])
     } finally {
       profile.release(new Response('cancelled', { status: 499 }))
       reader.close()
