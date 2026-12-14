@@ -185,6 +185,7 @@ import {
   type ThinkingContent,
   type ToolCall,
 } from '@earendil-works/pi-ai'
+import type { ToolCallArgumentsStream } from '@earendil-works/pi-ai/utils/streaming-json'
 import { PiCacheKeep } from './cachekeep.ts'
 import {
   buildAnthropicRequest,
@@ -229,6 +230,11 @@ import {
   fetchPiStreamResponse,
   requirePiOAuthOrigin,
 } from './transport.ts'
+
+// Older Pi and compatible hosts can load the extension without this helper.
+const streamingJson = import(
+  '@earendil-works/pi-ai/utils/streaming-json'
+).catch(() => undefined)
 
 const messageThreads = MessageThreadTracker.withTailPersistence('pi')
 const replanPiRound = Symbol('replan Pi refusal round')
@@ -5862,6 +5868,8 @@ export function streamCortexKitAnthropic(
       }
 
       const blocks = output.content as Block[]
+      const ArgumentsStream = (await streamingJson)?.ToolCallArgumentsStream
+      const toolArguments = new Map<ToolCall, ToolCallArgumentsStream>()
       const completion = createAnthropicStreamCompletion(response)
       for await (const event of parseSse(response, completion)) {
         if (event.type === 'message_start') {
@@ -5911,14 +5919,16 @@ export function streamCortexKitAnthropic(
               partial: output,
             })
           } else if (block?.type === 'tool_use') {
-            output.content.push({
+            const tool: Block = {
               type: 'toolCall',
               id: String(block.id),
               name: fromClaudeCodeToolName(String(block.name), toolNames),
               arguments: {},
-              partialJson: '',
               index: event.index,
-            } as Block)
+            }
+            if (ArgumentsStream) toolArguments.set(tool, new ArgumentsStream())
+            else tool.partialJson = ''
+            output.content.push(tool)
             stream.push({
               type: 'toolcall_start',
               contentIndex: output.content.length - 1,
@@ -5962,10 +5972,14 @@ export function streamCortexKitAnthropic(
             block.type === 'toolCall'
           ) {
             const delta = String(event.delta.partial_json ?? '')
-            block.partialJson = `${block.partialJson ?? ''}${delta}`
-            try {
-              block.arguments = JSON.parse(block.partialJson)
-            } catch {}
+            const args = toolArguments.get(block)
+            if (args) block.arguments = args.append(delta)
+            else {
+              block.partialJson = `${block.partialJson ?? ''}${delta}`
+              try {
+                block.arguments = JSON.parse(block.partialJson)
+              } catch {}
+            }
             stream.push({
               type: 'toolcall_delta',
               contentIndex,
@@ -5995,10 +6009,16 @@ export function streamCortexKitAnthropic(
               partial: output,
             })
           } else if (block.type === 'toolCall') {
-            try {
-              block.arguments = JSON.parse(block.partialJson ?? '{}')
-            } catch {}
-            delete block.partialJson
+            const args = toolArguments.get(block)
+            if (args) {
+              toolArguments.delete(block)
+              Object.assign(block, args.finish())
+            } else {
+              try {
+                block.arguments = JSON.parse(block.partialJson ?? '{}')
+              } catch {}
+              delete block.partialJson
+            }
             stream.push({
               type: 'toolcall_end',
               contentIndex,
