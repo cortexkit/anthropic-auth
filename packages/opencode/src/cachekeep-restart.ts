@@ -6,6 +6,7 @@ import {
   CacheKeepStore,
   type CacheKeepTarget,
   CacheKeepWarmRefusal,
+  cacheKeepAccountKeyMatches,
   isCacheKeepSubagentsEnabled,
   localMessageThreadCredential,
   logger,
@@ -70,26 +71,23 @@ function restore(shared: Shared): Promise<void> {
     const stat = await lstat(shared.store.directory).catch(() => undefined)
     if (!stat?.isDirectory()) return
     const snapshot = await lease.read()
-    const accounts = new Map(
-      snapshot.accounts
-        .filter(
-          (account) =>
-            account.type === 'oauth' && nativeAccountCanServe(account),
-        )
-        .map(
-          (account) =>
-            [
-              cacheKeepRestartCredential(
-                account.source,
-                account.accountIdentity,
-                account.binding
-                  ? localMessageThreadCredential(account.binding)
-                  : account.credentialId,
-              ),
-              account,
-            ] as const,
-        ),
-    )
+    const accounts = snapshot.accounts
+      .filter(
+        (account) => account.type === 'oauth' && nativeAccountCanServe(account),
+      )
+      .map(
+        (account) =>
+          [
+            cacheKeepRestartCredential(
+              account.source,
+              account.accountIdentity,
+              account.binding
+                ? localMessageThreadCredential(account.binding)
+                : account.credentialId,
+            ),
+            account,
+          ] as const,
+      )
     const now = lease.now()
     let overdue = 0
     const mayRestore = (hash: string) =>
@@ -104,7 +102,9 @@ function restore(shared: Shared): Promise<void> {
         if (!mayRestore(hash)) return undefined
         if (entry.cacheExpiresAt <= lease.now()) return 'expired'
         if (!lease.allowUrl(entry.url)) return 'invalid'
-        const account = accounts.get(entry.oauthAccountIdentity)
+        const account = accounts.find(([key]) =>
+          cacheKeepAccountKeyMatches(entry.oauthAccountIdentity, key),
+        )?.[1]
         if (!account) return 'account-gone'
         // Older round records contain only the serving model's prefix.
         if (

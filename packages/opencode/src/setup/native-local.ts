@@ -3,6 +3,7 @@ import { lstat, mkdir, readFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import {
   assertHostsStopped,
+  type ClaudeOAuthLoginCredential,
   canonicalPath,
   createNativeAccountRuntime,
   custodyTombstoneOAuth,
@@ -34,12 +35,7 @@ import {
 } from './types'
 
 export interface NativeOfflineLogin {
-  credential: {
-    type: 'oauth'
-    access: string
-    refresh: string
-    expires: number
-  }
+  credential: ClaudeOAuthLoginCredential & { type: 'oauth' }
   accountIdentity: string
 }
 

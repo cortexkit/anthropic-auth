@@ -10,6 +10,7 @@ import {
   CacheKeepSessionRegistry,
   type CacheKeepTarget,
   CacheKeepWarmRefusal,
+  cacheKeepAccountKeyMatches,
   currentCacheKeepRealTurn,
   getCacheKeepRegistryDirectories,
   isCacheKeepActiveNow,
@@ -505,8 +506,11 @@ function createSharedCacheKeep(
               )?.keep_warm === undefined
             )
               return 'invalid'
-            const account = snapshot.accounts.find(
-              (row) => accountKey(row) === entry.oauthAccountIdentity,
+            const account = snapshot.accounts.find((row) =>
+              cacheKeepAccountKeyMatches(
+                entry.oauthAccountIdentity,
+                accountKey(row),
+              ),
             )
             if (!account)
               return missingAccountReason(
@@ -732,7 +736,10 @@ export function createNativeCacheKeep(
     let dispatchStorage: CacheKeepPolicyStorage | undefined
     const body = JSON.parse(warmBodyText) as { model: string }
     const boundAccount = (account: NativeAccountView) =>
-      accountKey(account) === target.oauthAccountIdentity
+      cacheKeepAccountKeyMatches(
+        target.oauthAccountIdentity,
+        accountKey(account),
+      )
     const scope: RequestScope = {
       providerID: 'anthropic',
       modelID: body.model,

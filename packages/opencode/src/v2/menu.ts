@@ -265,11 +265,7 @@ export function createNativeMenuCapabilities(options: {
           return { ok: false, text: 'OAuth sign-in did not complete.' }
         await runtime.loginOAuth({
           routeId: crypto.randomUUID(),
-          credential: {
-            access: result.access,
-            refresh: result.refresh,
-            expires: result.expires,
-          },
+          credential: result,
           label: request.values.label,
         })
         login.active.signal.throwIfAborted()

@@ -73,7 +73,7 @@ import {
 } from './prime.ts'
 import { formatPiQuotaTime } from './quota-wait.ts'
 import { openPiSettings, type PiSettingsOptions } from './settings.ts'
-import { fetchPiOAuth } from './transport.ts'
+import { fetchPiDetachedProfile, fetchPiOAuth } from './transport.ts'
 
 export type PiNativeAttempt = (
   | {
@@ -412,6 +412,7 @@ export class PiNativeRuntime {
       this.settings = settings.service
       const runtime = acquireNativeAccountRuntime({
         ...runtimeOptions,
+        profileFetch: fetchPiDetachedProfile,
         settingsFile: settings.file,
         settingsService: settings.service,
         settingsFallback: settings.fallback,

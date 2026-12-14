@@ -1,4 +1,4 @@
-import { afterEach, beforeEach } from 'bun:test'
+import { afterEach, beforeEach, spyOn } from 'bun:test'
 import {
   assertLoopback,
   assertPreconnectUrl,
@@ -220,13 +220,29 @@ afterEach(() => {
 // the captured guarded implementation afterward.
 globalThis.fetch = guardedFetch
 
+let restoreDetachedProfile: (() => void) | undefined
 beforeEach(async () => {
   delete process.env.CORTEXKIT_VAULT_HOST
   restoreTestSafetyPaths()
   const core = await import('@cortexkit/anthropic-auth-core')
   core.resetVaultHostAuthorityForTests?.()
+  // Model and quota mocks do not handle the detached post-refresh profile check.
+  // The Core refresh tests exercise that check; display requests still use fetch.
+  restoreDetachedProfile?.()
+  const detachedProfile = spyOn(
+    core,
+    'fetchDetachedOAuthProfile',
+  ).mockResolvedValue({
+    identity: undefined,
+    profile: undefined,
+  })
+  restoreDetachedProfile = () => detachedProfile.mockRestore()
   const source = await import('../../../core/src/native-vault-host.ts')
   source.resetVaultHostAuthorityForTests?.()
+})
+afterEach(() => {
+  restoreDetachedProfile?.()
+  restoreDetachedProfile = undefined
 })
 afterEach(restoreTestSafetyPaths)
 // User-level Anthropic overrides are valid runtime configuration, but they make

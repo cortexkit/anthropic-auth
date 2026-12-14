@@ -145,6 +145,42 @@ async function fixture() {
   }
 }
 
+test.each(['restamp', 'replacement', 'different-person'] as const)(
+  'Pi keep-warm checks login continuity after a %s',
+  async (change) => {
+    const f = await fixture()
+    const active = f.create()
+    const person = '11111111-2222-4333-8444-555555555555'
+    const organization = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    const account = f.snapshot.accounts[0]!
+    account.accountIdentity = person
+    await active.process.startSession('pi-storage', 'session-S')
+    expect(
+      await active.process.trackAccepted(
+        {
+          ...f.input('session-S'),
+          oauthAccountIdentity: person,
+        },
+        f.snapshot,
+      ),
+    ).toMatchObject({ tracked: true })
+    const identity =
+      change === 'different-person' ? organization : `${person}:${organization}`
+    f.snapshot.accounts[0] = {
+      ...account,
+      accountIdentity: identity,
+      binding: {
+        ...account.binding!,
+        identity,
+        credentialEpoch: change === 'replacement' ? 2 : 1,
+      },
+    }
+    f.advance(CACHE_KEEP_TTL_MS - CACHE_KEEP_PREWARM_LEAD_MS + 1)
+    await active.tick()
+    expect(f.sends).toHaveLength(change === 'restamp' ? 1 : 0)
+  },
+)
+
 async function restoredPlannedFixture(adopt = true) {
   const key = Symbol.for('cortexkit.routing')
   const globals = globalThis as Record<symbol, unknown>

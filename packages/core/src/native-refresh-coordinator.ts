@@ -319,6 +319,7 @@ export interface NativeRefreshCoordinatorOptions
   paths: NativePoolPaths
   refreshToken?: typeof refreshClaudeOAuthToken
   resolveIdentity?: typeof resolveClaudeCodeIdentity
+  onRotated?: (subject: NativeRefreshSubject, access: string) => void
 }
 
 export interface NativeRefreshRequest {
@@ -1200,7 +1201,23 @@ export function createNativeRefreshCoordinator(
             },
           )
           switch (outcome.status) {
-            case 'rotated':
+            case 'rotated': {
+              if (
+                outcome.credential.type === 'oauth' &&
+                outcome.credential.access
+              ) {
+                try {
+                  options.onRotated?.(
+                    {
+                      ...committedOf(outcome.credential),
+                      binding: { ...binding, identity: outcome.identity },
+                    },
+                    outcome.credential.access,
+                  )
+                } catch {
+                  // Profile checks are advisory; the refresh is already durable.
+                }
+              }
               // The replacement access token is unsupported. Report that sign-in
               // is required, rather than treating it as a pending account check.
               if (lookupRejectedCredential())
@@ -1215,6 +1232,7 @@ export function createNativeRefreshCoordinator(
                 identity: outcome.identity,
                 persisted: true,
               }
+            }
             case 'refused':
               await reconcile({
                 ...observation(),

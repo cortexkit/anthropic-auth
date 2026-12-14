@@ -3,6 +3,7 @@ import {
   authorize,
   exchange,
   resolveClaudeCodeIdentity,
+  verifiedClaudeOAuthAccountIdentity,
 } from '@cortexkit/anthropic-auth-core'
 import type { NativeOfflineLogin } from './native-local'
 import type { HarnessKind } from './types'
@@ -48,13 +49,13 @@ export async function loginNativeOffline(
   )
   if (!identity.accountUuid)
     throw new Error('Claude sign-in did not establish an account UUID')
+  // Verify before setup can migrate files. The pool verifies again when it saves.
+  verifiedClaudeOAuthAccountIdentity(identity.accountUuid, result)
   return {
     accountIdentity: identity.accountUuid,
     credential: {
+      ...result,
       type: 'oauth',
-      access: result.access,
-      refresh: result.refresh,
-      expires: result.expires,
     },
   }
 }

@@ -22,6 +22,7 @@ export function startNativeAnthropicLifecycle(
   const abort = new AbortController()
   let inFlight: Promise<void> | undefined
   let stopped = false
+  let starting = true
   const run = async () => {
     const snapshot = await runtime.read()
     abort.signal.throwIfAborted()
@@ -34,6 +35,8 @@ export function startNativeAnthropicLifecycle(
     )
       return
     const current = snapshot
+    const checkBareIdentities = starting
+    starting = false
     const interval = getQuotaCheckIntervalMs(current.policyStorage)
     for (const account of current.accounts) {
       if (abort.signal.aborted) return
@@ -73,7 +76,15 @@ export function startNativeAnthropicLifecycle(
             )
             .catch(() => {})
       }
-      if (!oauthProfileIsFresh(account.profile) && !abort.signal.aborted)
+      const bareIdentity =
+        checkBareIdentities &&
+        account.source === 'local' &&
+        account.accountIdentity !== undefined &&
+        !account.accountIdentity.includes(':')
+      if (
+        (bareIdentity || !oauthProfileIsFresh(account.profile)) &&
+        !abort.signal.aborted
+      )
         await runtime
           .fetchProfile(account.id, fetchImpl, abort.signal)
           .catch(() => {})

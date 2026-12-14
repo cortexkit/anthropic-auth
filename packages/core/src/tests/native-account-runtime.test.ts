@@ -15,7 +15,7 @@ import {
 import { basename, dirname, join } from 'node:path'
 import { disconnectClaustrumEnrollment } from '@cortexkit/common-auth/claustrum'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
-import { ClaudeOAuthRefreshError } from '../auth.ts'
+import { ClaudeOAuthRefreshError, exchange } from '../auth.ts'
 import {
   type ProviderAccountUuid,
   resetClaudeCodeIdentityCachesForTest,
@@ -71,6 +71,7 @@ const { test, deferCleanup, gate, trackDetached } = createTestLifetimeSuite()
 const uuid = '11111111-2222-4333-8444-555555555555' as ProviderAccountUuid
 const fallbackUuid =
   'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' as ProviderAccountUuid
+const orgUuid = 'aaaa0000-bbbb-4ccc-8ddd-eeeeeeeeeeee'
 const now = 1_000_000
 async function localSubject(f: Awaited<ReturnType<typeof fixture>>) {
   const admission = await f.runtime.authorizeLocal('main')
@@ -3541,6 +3542,384 @@ test('OAuth login stores only the token fields under the oauth type', async () =
   expect(files.join('\n')).not.toContain('exchange-result-extra-field')
 })
 
+for (const organization of [orgUuid.toUpperCase(), undefined]) {
+  test(`local organization login stores ${organization ? 'the combined' : 'the bare'} identity from the token exchange`, async () => {
+    const f = await fixture()
+    const transport = spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({
+        access_token: 'sk-ant-oat01-exchange-identity',
+        refresh_token: 'synthetic-exchange-refresh',
+        expires_in: 3600,
+        account: { uuid },
+        ...(organization && { organization: { uuid: organization } }),
+      }),
+    )
+    deferCleanup(() => transport.mockRestore())
+    const result = await exchange('synthetic#state', '', '', 'state')
+    if (result.type !== 'success') throw new Error('Exchange failed')
+    const saved = await f.runtime.loginOAuth({
+      routeId: 'main',
+      credential: result,
+    })
+    expect(saved.binding?.identity).toBe(
+      organization ? `${uuid}:${orgUuid}` : uuid,
+    )
+    expect(await f.store.read()).toMatchObject({
+      status: 'ready',
+      rows: [
+        {
+          identity: organization ? `${uuid}:${orgUuid}` : uuid,
+          stamp: 'bound',
+        },
+      ],
+    })
+    // To allow rollback to 2.22.0, keep the same accountId and credential stamp
+    // fields. Their identities must agree at the saved credential epoch.
+    const identity = organization ? `${uuid}:${orgUuid}` : uuid
+    const config = JSON.parse(await readFile(f.paths.config, 'utf8'))
+    const state = JSON.parse(await readFile(f.paths.state, 'utf8'))
+    expect(config.accounts).toMatchObject([
+      { id: 'imported-main', type: 'oauth', accountId: identity },
+    ])
+    expect(state.accounts['imported-main']).toMatchObject({
+      access: 'sk-ant-oat01-exchange-identity',
+      refresh: 'synthetic-exchange-refresh',
+      commonAuthPool: {
+        credentialEpoch: saved.binding?.credentialEpoch,
+        binding: { identity },
+      },
+    })
+    expect(state.accounts['imported-main']).not.toHaveProperty(
+      'exchangeIdentity',
+    )
+  })
+}
+
+test('local organization login refuses an exchange for a different person', async () => {
+  const f = await fixture()
+  const transport = spyOn(globalThis, 'fetch').mockResolvedValue(
+    Response.json({
+      access_token: 'sk-ant-oat01-exchange-identity',
+      refresh_token: 'synthetic-exchange-refresh',
+      expires_in: 3600,
+      account: { uuid: fallbackUuid },
+      organization: { uuid: orgUuid },
+    }),
+  )
+  deferCleanup(() => transport.mockRestore())
+  const result = await exchange('synthetic#state', '', '', 'state')
+  if (result.type !== 'success') throw new Error('Exchange failed')
+  const before = await loginStoredBytes(f.paths)
+  await expect(
+    f.runtime.loginOAuth({ routeId: 'main', credential: result }),
+  ).rejects.toThrow('Claude account identity could not be verified')
+  expect(await loginStoredBytes(f.paths)).toEqual(before)
+})
+
+function organizationProfile(person: string, organization = orgUuid) {
+  return Response.json({
+    account: { uuid: person },
+    organization: {
+      uuid: organization,
+      organization_type: 'claude_max',
+      rate_limit_tier: 'default_claude_max_5x',
+    },
+  })
+}
+
+test('local organization startup checks a bare identity once per shared runtime', async () => {
+  const f = await fixture()
+  const transport = spyOn(globalThis, 'fetch').mockImplementation(
+    Object.assign(
+      async (
+        url: Parameters<typeof fetch>[0],
+        init?: Parameters<typeof fetch>[1],
+      ) => {
+        expect(String(url)).toBe('https://api.anthropic.com/api/oauth/profile')
+        expect(new Headers(init?.headers).get('authorization')).toBe(
+          'Bearer sk-ant-oat01-synthetic-access',
+        )
+        return organizationProfile(uuid)
+      },
+      { preconnect: fetch.preconnect },
+    ),
+  )
+  deferCleanup(() => transport.mockRestore())
+  const options = {
+    paths: f.paths,
+    host: 'pi',
+    vault: {
+      env: {
+        PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE: `${f.paths.config}.enrollment`,
+      },
+    },
+  } as const
+  const first = acquireNativeAccountRuntime(options)
+  const second = acquireNativeAccountRuntime(options)
+  deferCleanup(async () => {
+    await Promise.all([first.close(), second.close()])
+  })
+  for (let i = 0; i < 100; i++) {
+    if (
+      (await first.read()).accounts[0]?.profile?.accountIdentity ===
+      `${uuid}:${orgUuid}`
+    )
+      break
+    await Bun.sleep(10)
+  }
+  expect((await second.read()).accounts[0]).toMatchObject({
+    accountIdentity: `${uuid}:${orgUuid}`,
+    profile: {
+      accountIdentity: `${uuid}:${orgUuid}`,
+      tier: 'default_claude_max_5x',
+    },
+  })
+  expect(transport).toHaveBeenCalledTimes(1)
+})
+
+for (const reopen of [false, true]) {
+  test(`local organization admission repairs a saved stamp with bare runtime metadata (${reopen ? 'after restart' : 'while running'})`, async () => {
+    const f = await fixture()
+    const subject = await localSubject(f)
+    expect(f.counts.lookups).toBe(1)
+    const combined = `${uuid}:${orgUuid}`
+    await f.store.restampIdentity(
+      'imported-main',
+      { from: uuid, to: combined },
+      subject.binding,
+    )
+    const before = await readNativeRuntime(f.paths.runtime, f.paths.storageId)
+    expect(before).toMatchObject({
+      status: 'ready',
+      state: { accounts: { 'imported-main': { binding: { identity: uuid } } } },
+    })
+    let active = f.runtime
+    if (reopen) {
+      await active.close()
+      active = createNativeAccountRuntime({
+        paths: f.paths,
+        host: 'opencode',
+        local: {
+          now: () => now,
+          resolveIdentity: async () => {
+            throw new Error('proof should be reused')
+          },
+        },
+        vault: { env: f.env },
+      })
+      deferCleanup(() => active.close())
+    }
+    expect(await active.authorizeLocal('main')).toMatchObject({
+      status: 'usable',
+      source: 'current',
+      access: 'sk-ant-oat01-synthetic-access',
+      binding: { ...subject.binding, identity: combined },
+    })
+    expect(f.counts.lookups).toBe(1)
+    expect(
+      await readNativeRuntime(f.paths.runtime, f.paths.storageId),
+    ).toMatchObject({
+      status: 'ready',
+      state: {
+        accounts: {
+          'imported-main': {
+            binding: { ...subject.binding, identity: combined },
+            credentialValidation: {
+              ...subject,
+              binding: { ...subject.binding, identity: combined },
+            },
+          },
+        },
+      },
+    })
+  })
+}
+
+for (const newRow of [false, true]) {
+  test(`local organization admission does not reuse proof for ${newRow ? 'a different row' : 'a new credential epoch'}`, async () => {
+    const f = await fixture({
+      resolveIdentity: async (access) => ({
+        deviceId: 'device',
+        sessionId: 'session',
+        accountUuid: access.endsWith('replacement') ? fallbackUuid : uuid,
+      }),
+    })
+    const previous = await localSubject(f)
+    const identity = `${uuid}:${orgUuid}`
+    const credential = {
+      type: 'oauth' as const,
+      access: 'sk-ant-oat01-organization-replacement',
+      refresh: 'organization-replacement-refresh',
+      expires: now + 3_600_000,
+    }
+    if (newRow) {
+      await f.store.remove('imported-main')
+      await f.store.add({ id: 'replacement-main', identity, credential })
+      await f.store.updateSettings((settings) => {
+        settings.mainAccountId = 'replacement-main'
+      })
+    } else await f.store.replace('imported-main', credential, { identity })
+    const current = (await f.runtime.read()).accounts.find(
+      (row) => row.id === 'main',
+    )
+    if (newRow) {
+      expect(current?.binding?.rowId).toBe('replacement-main')
+      expect(current?.binding?.credentialEpoch).toBe(
+        previous.binding.credentialEpoch,
+      )
+    } else
+      expect(current?.binding?.credentialEpoch).toBeGreaterThan(
+        previous.binding.credentialEpoch,
+      )
+    expect(await f.runtime.authorizeLocal('main')).toMatchObject({
+      status: 'refused',
+      reason: 'validation-contradicted',
+    })
+  })
+}
+
+test('local organization admission preserves a permanent refusal during repair', async () => {
+  const f = await fixture()
+  const subject = await localSubject(f)
+  await runtimeWriter.updateNativeRuntime(
+    f.paths.runtime,
+    f.paths.storageId,
+    (current) => {
+      current.accounts['imported-main']!.lastRefreshError = {
+        accountIdentity: uuid,
+        credentialFingerprint: subject.credentialFingerprint,
+        checkedAt: now,
+        permanent: true,
+        message: 'Local refresh failed',
+      }
+      return current
+    },
+  )
+  const combined = `${uuid}:${orgUuid}`
+  await f.store.restampIdentity(
+    'imported-main',
+    { from: uuid, to: combined },
+    subject.binding,
+  )
+  expect(await f.runtime.authorizeLocal('main')).toMatchObject({
+    status: 'refused',
+    reason: 'invalid-grant',
+  })
+  expect(f.counts.lookups).toBe(1)
+  expect(
+    await readNativeRuntime(f.paths.runtime, f.paths.storageId),
+  ).toMatchObject({
+    status: 'ready',
+    state: {
+      accounts: {
+        'imported-main': {
+          lastRefreshError: { accountIdentity: combined, permanent: true },
+        },
+      },
+    },
+  })
+})
+
+for (const kind of [
+  'matches',
+  'other-person',
+  'other-organization',
+  'enrolled',
+] as const) {
+  test(`local organization refresh checks the profile after committing (${kind})`, async () => {
+    const f = await fixture()
+    const from =
+      kind === 'other-organization' ? `${uuid}:${fallbackUuid}` : uuid
+    if (from !== uuid) {
+      await f.store.restampIdentity(
+        'imported-main',
+        { from: uuid, to: from },
+        {
+          credentialEpoch: 1,
+        },
+      )
+    }
+    const profileStarted = gate()
+    const release = gate()
+    const transport = spyOn(globalThis, 'fetch').mockImplementation(
+      Object.assign(
+        async (
+          url: Parameters<typeof fetch>[0],
+          init?: Parameters<typeof fetch>[1],
+        ) => {
+          expect(String(url)).toBe(
+            'https://api.anthropic.com/api/oauth/profile',
+          )
+          expect(new Headers(init?.headers).get('authorization')).toBe(
+            'Bearer sk-ant-oat01-synthetic-successor',
+          )
+          profileStarted.open()
+          await release.wait
+          return organizationProfile(
+            kind === 'other-person' ? fallbackUuid : uuid,
+          )
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    )
+    deferCleanup(() => transport.mockRestore())
+    const lines: LogTestRecord[] = []
+    __setLogTestSink((line) => lines.push(line))
+    deferCleanup(() => __setLogTestSink(null))
+    const savedIdentity = async () => {
+      const read = await f.store.read()
+      return read.status === 'ready' ? read.rows[0]?.identity : undefined
+    }
+    try {
+      const refresh = await f.runtime.authorizeLocal('main', {
+        intent: 'refresh',
+      })
+      expect(refresh).toMatchObject({ status: 'usable', source: 'rotated' })
+      expect(await savedIdentity()).toBe(from)
+      await Promise.race([profileStarted.wait, Bun.sleep(1000)])
+      expect(transport).toHaveBeenCalledTimes(1)
+      if (kind === 'enrolled') {
+        const enrollment = getHostClaustrumEnrollmentPaths('opencode', f.env)
+        await writeFile(
+          enrollment.tokenPath,
+          JSON.stringify({
+            token: '01'.repeat(32),
+            token_generation: 1,
+          }),
+          { mode: 0o600 },
+        )
+        expect((await f.runtime.read()).mode).toBe('claustrum')
+      }
+    } finally {
+      release.open()
+    }
+    const warning = () =>
+      lines.filter((line) =>
+        JSON.stringify(line).includes(
+          'Claude profile identity differs from the stored account',
+        ),
+      )
+    for (let i = 0; i < 100; i++) {
+      if (
+        kind === 'matches'
+          ? (await savedIdentity()) === `${uuid}:${orgUuid}`
+          : warning().length
+      )
+        break
+      await Bun.sleep(10)
+    }
+    expect(await savedIdentity()).toBe(
+      kind === 'matches' ? `${uuid}:${orgUuid}` : from,
+    )
+    if (kind === 'other-person' || kind === 'other-organization') {
+      expect(warning()).toHaveLength(1)
+      for (const id of [uuid, fallbackUuid, orgUuid])
+        expect(JSON.stringify(warning())).not.toContain(id)
+    }
+    expect(transport).toHaveBeenCalledTimes(1)
+  })
+}
+
 async function loginStoredBytes(
   paths: Awaited<ReturnType<typeof fixture>>['paths'],
 ) {
@@ -3946,9 +4325,11 @@ test('reset clears only the target credential’s negative bootstrap cache', asy
   let healthy = false
   const lookups: (string | null)[] = []
   const http = spyOn(globalThis, 'fetch').mockImplementation((async (
-    _input: Parameters<typeof fetch>[0],
+    input: Parameters<typeof fetch>[0],
     init?: RequestInit,
   ) => {
+    if (new URL(String(input)).pathname === '/api/oauth/profile')
+      return Response.json({})
     lookups.push(new Headers(init?.headers).get('authorization'))
     return healthy
       ? Response.json({ oauth_account: { account_uuid: uuid } })

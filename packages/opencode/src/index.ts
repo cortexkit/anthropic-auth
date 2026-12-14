@@ -51,6 +51,7 @@ import {
   ConfirmedRefusals,
   type CustodyStatusState,
   cacheDiagnosticsMessageId,
+  cacheKeepAccountKeyMatches,
   clampHostRetryMs,
   claudeGatewayHeaderValues,
   claudeGatewayModelUrl,
@@ -1425,6 +1426,7 @@ const anthropicAuthPlugin = async (
   })
   const nativeAccounts = acquireNativeAccountRuntime({
     ...runtimeOptions,
+    profileFetch,
     settingsService: settingsStartup.service,
     settingsFile: settingsStartup.file,
     settingsMode: () => settingsStartup.mode,
@@ -2902,6 +2904,7 @@ const anthropicAuthPlugin = async (
    */
   async function readNativeSnapshotForDisplay(
     signal?: AbortSignal,
+    checkBareIdentities = false,
   ): Promise<NativeAccountSnapshot> {
     const snapshot = await nativeAccounts.read()
     if (process.env.OPENCODE_ANTHROPIC_AUTH_DISABLE_PROFILE_HYDRATION === '1')
@@ -2911,10 +2914,15 @@ const anthropicAuthPlugin = async (
     // Attempts made for routes whose account identity was not yet known.
     const unidentified = new Map<string, ProfileHydration>()
     for (const account of snapshot.accounts) {
+      const bareIdentity =
+        checkBareIdentities &&
+        account.source === 'local' &&
+        account.accountIdentity !== undefined &&
+        !account.accountIdentity.includes(':')
       if (
         account.type !== 'oauth' ||
         !nativeAccountCanServe(account) ||
-        storedProfileIsFresh(account, now)
+        (!bareIdentity && storedProfileIsFresh(account, now))
       )
         continue
       const key = profileHydrationKey(account.id, account.accountIdentity)
@@ -4037,10 +4045,15 @@ const anthropicAuthPlugin = async (
         'cachekeep',
       )
       if (
-        current.accountIdentity !== served.accountIdentity ||
+        !cacheKeepAccountKeyMatches(
+          cacheKeepCredential(served),
+          cacheKeepCredential(current),
+        ) ||
         (target.hostMetadata?.restartCredential !== undefined &&
-          cacheKeepCredential(current) !==
-            target.hostMetadata.restartCredential) ||
+          !cacheKeepAccountKeyMatches(
+            target.hostMetadata.restartCredential,
+            cacheKeepCredential(current),
+          )) ||
         Boolean(current.scopedAttempt) !== Boolean(served.scopedAttempt)
       )
         return undefined
@@ -4083,10 +4096,16 @@ const anthropicAuthPlugin = async (
       )
       if (
         (target.oauthAccountIdentity &&
-          credential.accountIdentity !== target.oauthAccountIdentity) ||
+          (!credential.accountIdentity ||
+            !sameAccount(
+              target.oauthAccountIdentity,
+              credential.accountIdentity,
+            ))) ||
         (target.hostMetadata?.restartCredential !== undefined &&
-          cacheKeepCredential(credential) !==
-            target.hostMetadata.restartCredential)
+          !cacheKeepAccountKeyMatches(
+            target.hostMetadata.restartCredential,
+            cacheKeepCredential(credential),
+          ))
       )
         throw new NativeAccountRefusal('credential-changed')
       const accessToken = credential.accessToken
@@ -4129,10 +4148,15 @@ const anthropicAuthPlugin = async (
         'cachekeep',
       )
       if (
-        finalCredential.accountIdentity !== credential.accountIdentity ||
+        !cacheKeepAccountKeyMatches(
+          cacheKeepCredential(credential),
+          cacheKeepCredential(finalCredential),
+        ) ||
         (target.hostMetadata?.restartCredential !== undefined &&
-          cacheKeepCredential(finalCredential) !==
-            target.hostMetadata.restartCredential) ||
+          !cacheKeepAccountKeyMatches(
+            target.hostMetadata.restartCredential,
+            cacheKeepCredential(finalCredential),
+          )) ||
         Boolean(finalCredential.scopedAttempt) !==
           Boolean(credential.scopedAttempt)
       )
@@ -5598,11 +5622,7 @@ const anthropicAuthPlugin = async (
         await nativeAccounts.loginOAuth({
           routeId: account.id,
           label: account.label,
-          credential: {
-            access: result.access,
-            refresh: result.refresh,
-            expires: result.expires,
-          },
+          credential: result,
         })
         // loginOAuth logs the saved account addition. This command adapter
         // must not emit a duplicate event.
@@ -6685,6 +6705,7 @@ const anthropicAuthPlugin = async (
           bootProfileHydrationStarted = true
           const hydration = readNativeSnapshotForDisplay(
             profileHydrationShutdown.signal,
+            true,
           )
             .then((snapshot) => {
               if (!profileHydrationShutdown.signal.aborted)
@@ -13236,11 +13257,7 @@ const anthropicAuthPlugin = async (
                   await nativeAccounts.loginOAuth({
                     routeId: 'main',
                     replace: true,
-                    credential: {
-                      access: exchanged.access,
-                      refresh: exchanged.refresh,
-                      expires: exchanged.expires,
-                    },
+                    credential: exchanged,
                   })
                   forgetRoundAccount('main')
                   const activation = custodyTombstoneOAuth('anthropic')

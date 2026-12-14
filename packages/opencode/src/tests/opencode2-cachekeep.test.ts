@@ -1598,6 +1598,20 @@ test('OpenCode 2 only keeps child sessions warm when subagent tracking is enable
   expect(await f.registry.list()).toHaveLength(1)
 })
 
+test('OpenCode 2 keeps warming a tracked login after its organization is stamped', async () => {
+  const f = await fixture()
+  await f.live()
+  const person = '11111111-2222-4333-8444-555555555555'
+  await f.store.restampIdentity(
+    'first',
+    { from: person, to: `${person}:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee` },
+    { credentialEpoch: 1 },
+  )
+  f.due()
+  await f.timers.fire()
+  expect(f.sent).toHaveLength(1)
+})
+
 test('OpenCode 2 never prewarms a replacement login in the same account row', async () => {
   const lines = captureStartupLogs()
   const f = await fixture()

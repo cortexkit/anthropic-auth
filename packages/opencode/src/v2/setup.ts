@@ -2,6 +2,7 @@ import {
   acquireNativeAccountRuntime,
   assertUnmanagedInjectedPaths,
   authorize,
+  type ClaudeOAuthLoginCredential,
   connectVaultHost,
   createEmptyStorage,
   createNativeAccountRuntime,
@@ -90,11 +91,7 @@ export interface AnthropicAuthV2Options {
 }
 
 /** The OAuth result a completed Claude Pro / Max sign-in hands to the pool. */
-export interface ClaudeOAuthLogin {
-  readonly access: string
-  readonly refresh: string
-  readonly expires: number
-}
+export type ClaudeOAuthLogin = Readonly<ClaudeOAuthLoginCredential>
 
 export const LOCAL_LOGIN_REFUSED_IN_VAULT =
   'This OpenCode is enrolled in the Claude vault and uses only vault accounts. Choose "Claude vault accounts" instead; no local account was changed.'
@@ -174,13 +171,14 @@ export function claudeLoginMethods(
             )
             if (!input.isActive() || result.type !== 'success')
               throw new Error('Claude sign-in did not complete')
-            // Hand on only the token fields. The exchange result's own `type`
-            // field ('success') would replace the stored credential's
-            // `type: 'oauth'` when the pool copies these fields into it.
+            // Return the credential and its identity evidence, not the exchange status.
             return {
               access: result.access,
               refresh: result.refresh,
               expires: result.expires,
+              ...(result.exchangeIdentity && {
+                exchangeIdentity: result.exchangeIdentity,
+              }),
             }
           },
         }
@@ -428,6 +426,7 @@ export async function setupAnthropicAuth(
   const settingsService = settingsStartup.service
   const runtime = acquireNativeAccountRuntime({
     ...runtimeOptions,
+    profileFetch: options.fetch,
     settingsService,
     settingsFile: settingsStartup.file,
     settingsMode: () => settingsStartup.mode,

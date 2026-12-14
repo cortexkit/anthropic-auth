@@ -631,6 +631,42 @@ test('a stale saved profile is refreshed once and a fresh one is reused per boot
   })
 })
 
+test('authenticated startup uses the existing profile read to add the organization', async () => {
+  const s = await start({
+    legacyConfig: localLegacyConfig(),
+    hostAuth: localHostAuth(),
+  })
+  const org = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  s.network.respond = async (person) =>
+    Response.json({
+      account: { uuid: person },
+      organization: {
+        uuid: org,
+        rate_limit_tier: accountTier[person],
+        organization_type: 'claude_max',
+      },
+    })
+  expect(s.network.profileAccounts).toEqual([])
+  await startStartupProfileDisplay(s)
+  const runtime = createNativeAccountRuntime({
+    paths: s.paths,
+    host: 'opencode',
+  })
+  deferCleanup(() => runtime.close())
+  for (let i = 0; i < 100; i++) {
+    const snapshot = await runtime.read()
+    if (snapshot.accounts.every((row) => row.accountIdentity?.endsWith(org)))
+      break
+    await Bun.sleep(10)
+  }
+  expect(
+    (await runtime.read()).accounts.map((row) => row.accountIdentity).sort(),
+  ).toEqual([`${mainIdentity}:${org}`, `${fallbackIdentity}:${org}`].sort())
+  expect(s.network.profileAccounts.sort()).toEqual(
+    [mainIdentity, fallbackIdentity].sort(),
+  )
+})
+
 test('a fresh saved profile survives access rotation without a new profile request', async () => {
   const s = await start(
     { legacyConfig: localLegacyConfig(), hostAuth: localHostAuth() },
@@ -937,8 +973,7 @@ test('a menu opened while startup fetches an unidentified route joins that reque
     { legacyConfig: localLegacyConfig(), hostAuth: localHostAuth() },
     {
       beforePlugin: async (paths) => {
-        // Main already has a fresh saved profile, so only the fallback route
-        // needs a profile request.
+        // Main can display its fresh saved tier while startup checks for an organization.
         await seedProfile(
           paths,
           'main',
@@ -1012,7 +1047,7 @@ test('a menu opened while startup fetches an unidentified route joins that reque
   // One request per account: the menu joined the startup fallback request
   // that was still in flight instead of repeating it.
   expect(s.network.profileAccounts.sort()).toEqual(
-    [fallbackIdentity, otherIdentity].sort(),
+    [mainIdentity, fallbackIdentity, otherIdentity].sort(),
   )
   expect(s.network.unexpected).toEqual([])
 })
@@ -1102,7 +1137,9 @@ test('a menu opened while startup is still fetching bounds both profile waits', 
     expect(firstReadSawLateProfile).toBe(false)
     expect(lateProfileSettled).toBe(false)
     expect(startupSignal?.aborted).toBe(false)
-    expect(s.network.profileAccounts).toEqual([fallbackIdentity])
+    expect(s.network.profileAccounts.sort()).toEqual(
+      [mainIdentity, fallbackIdentity].sort(),
+    )
   } finally {
     release.open()
     arrived.open()

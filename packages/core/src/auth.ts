@@ -1,3 +1,7 @@
+import {
+  type ClaudeOAuthIdentity,
+  readClaudeOAuthIdentity,
+} from './account-identity.ts'
 import { assertNotCustodyTombstone } from './claustrum.ts'
 import {
   AUTHORIZE_URLS,
@@ -288,13 +292,17 @@ async function exchangeCode(
       refresh_token: string
       access_token: string
       expires_in: number
+      account?: { uuid?: unknown }
+      organization?: { uuid?: unknown }
     }
 
+    const exchangeIdentity = readClaudeOAuthIdentity(json)
     return {
       type: 'success',
       refresh: json.refresh_token,
       access: json.access_token,
       expires: Date.now() + json.expires_in * 1000,
+      ...(exchangeIdentity && { exchangeIdentity }),
     }
   } catch (error) {
     if (signal.aborted) return { type: 'failed' }
@@ -326,8 +334,31 @@ export async function authorize(
   }
 }
 
+export type ClaudeOAuthLoginCredential = {
+  refresh: string
+  access: string
+  expires: number
+  exchangeIdentity?: ClaudeOAuthIdentity
+}
+
+export function verifiedClaudeOAuthAccountIdentity(
+  bootstrap: string | undefined,
+  credential: ClaudeOAuthLoginCredential,
+): string {
+  if (!bootstrap?.trim()) throw new Error('Missing account identity')
+  const { exchangeIdentity } = credential
+  if (
+    exchangeIdentity &&
+    bootstrap.toLowerCase() !== exchangeIdentity.accountUuid
+  )
+    throw new Error('Exchanged account identity does not match bootstrap')
+  return exchangeIdentity?.organizationUuid
+    ? `${exchangeIdentity.accountUuid}:${exchangeIdentity.organizationUuid}`
+    : bootstrap
+}
+
 export type ExchangeResult =
-  | { type: 'success'; refresh: string; access: string; expires: number }
+  | ({ type: 'success' } & ClaudeOAuthLoginCredential)
   | { type: 'failed' }
 
 function refusePaste(reason: PasteFailureReason): ExchangeResult {
