@@ -816,6 +816,13 @@ export function projectNativeAccountViews(input: {
     if (userRouting?.[key] === true)
       policyStorage.routing = { ...policyStorage.routing, [key]: true }
   }
+  const userAllowlist = input.settings.modelAllowlist
+  if (
+    userAllowlist &&
+    typeof userAllowlist === 'object' &&
+    !Array.isArray(userAllowlist)
+  )
+    policyStorage.modelAllowlist = userAllowlist as Record<string, string[]>
   // The relay token is private credential state and never enters this
   // projection. Record only whether one is stored, so a status display can
   // tell a relay that requests use from one they skip for lack of a token.

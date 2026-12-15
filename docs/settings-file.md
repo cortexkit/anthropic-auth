@@ -51,6 +51,7 @@ file are flat, lower-case snake_case, not the legacy nested camelCase names.
 | Logging | `log_level` |
 | Thinking binding | `thinking_binding_prefix_mismatch_behavior` |
 | Turn-end notes | `turn_end_note_tools` |
+| Model allow-list | `account_model_allowlist` (see [Per-account model allow-list](#per-account-model-allow-list)) |
 | Custom gateway | `gateway_url`, `gateway_headers` (see [Custom gateway](#custom-gateway)) |
 
 `max_same_account_wait` takes `"off"`, `"15m"` (the default) or `"cache"`;
@@ -121,7 +122,7 @@ drop the `[1m]` qualifier and use the table's longest matching model id/suffix.
 Unknown models use the no-model values. Unrecognized model override keys are
 ignored, logged and named in Status.
 
-`killswitch_account_floors`, `refusal_fallback`, `gateway_url` and `gateway_headers`
+`killswitch_account_floors`, `refusal_fallback`, `account_model_allowlist`, `gateway_url` and `gateway_headers`
 are exceptions: they take **no overrides**. The floors setting is a list of
 complete `{account, host, five_hour, seven_day, scoped}` entries. `host` is
 `opencode`, `pi` or `both`; each host applies its own and `both` entries. `account` is the local row id or vault roster route id, never an email
@@ -181,6 +182,27 @@ This is a pool-exhaustion option, not a per-model setting or a change to the
 same-account migration budget. It accepts `default`, `opencode` and `pi`
 host overrides, but no model overrides. `/claude` Settings Status lists its
 current value on every host. There is no menu toggle; edit the file to opt in.
+
+## Per-account model allow-list
+
+`account_model_allowlist` limits which models an account may serve. It maps an
+account id (`main`, or a fallback row id as shown in `/claude` → **Accounts**)
+to a list of model id patterns:
+
+```jsonc
+{
+  "account_model_allowlist": {
+    // main serves only Opus and Fable; fallback accounts serve every model.
+    "main": ["claude-opus-*", "claude-fable-*"]
+  }
+}
+```
+
+- An account with **no entry** serves every model, so the default `{}` changes nothing.
+- An account **with an entry** serves only models that match one of its patterns. An empty list serves no model.
+- A pattern is an exact model id or ends in `*` to match a prefix. Matching ignores case and the `[1m]` context-window qualifier, so `claude-opus-4-6` also matches `claude-opus-4-6[1m]`.
+- Routing skips a disallowed account for that model in every mode, and `sticky-balanced` never assigns it. If every account is excluded, the request fails with a message naming `account_model_allowlist`.
+- The setting takes **no host or model overrides** and is only read from the user settings file.
 
 ## Custom gateway
 

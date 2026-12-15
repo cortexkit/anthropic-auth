@@ -2,6 +2,7 @@ import { homedir } from 'node:os'
 import { resolve } from 'node:path'
 import {
   type AccountStorage,
+  accountServesModel,
   acquireNativeAccountRuntime,
   backgroundExtraUsageBlocked,
   type ClaudeGateway,
@@ -170,6 +171,9 @@ function requestPolicy(
       return { status: 'blocked', reason: 'account-disabled' }
     if (account.source === 'local' && current.mode !== 'local')
       return { status: 'blocked', reason: 'local-mode-unavailable' }
+    // The allow-list outranks every routing hold, retained pin and extra-usage grant.
+    if (!accountServesModel(current.policyStorage, account.id, modelId))
+      return { status: 'blocked', reason: 'quota-ineligible' }
     if (heldChoice && !routingChoiceMatches(heldChoice, account))
       return { status: 'blocked', reason: 'quota-ineligible' }
     if (

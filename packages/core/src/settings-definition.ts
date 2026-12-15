@@ -91,6 +91,13 @@ export const settingsDefinition = defineSettings({
       ),
       default: [],
     },
+    // Account id ('main' or a fallback row id) -> model id patterns. An
+    // account with no entry serves every model.
+    account_model_allowlist: {
+      ...user,
+      value: record(list(string())),
+      default: {},
+    },
     claude_cache_enabled: {
       ...model,
       value: oneOf(['default', 'on', 'off']),
@@ -149,6 +156,7 @@ export const SETTINGS_FILE_ONLY_KEYS = [
   'wait_for_reset',
   'use_extra_usage',
   'refusal_fallback',
+  'account_model_allowlist',
   'gateway_url',
   'gateway_headers',
 ] as const satisfies readonly SettingsKey[]
@@ -195,6 +203,8 @@ export const SETTINGS_DEFAULT_READERS = {
     'packages/core/src/accounts.ts:getKillswitchThresholdsForAccount',
   killswitch_account_floors:
     'packages/core/src/accounts.ts:getKillswitchConfig',
+  account_model_allowlist:
+    'packages/core/src/model-allowlist.ts:accountServesModel',
   claude_cache_enabled:
     'packages/core/src/accounts.ts:isCache1hPersistentlyEnabled',
   claude_cache_mode: 'packages/core/src/accounts.ts:getCache1hPersistentMode',

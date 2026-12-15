@@ -153,6 +153,7 @@ export function resolveSettingsRecord(
       waitForReset: values.wait_for_reset,
       useExtraUsage: values.use_extra_usage,
     },
+    modelAllowlist: values.account_model_allowlist,
     fallbackOn: values.fallback_on,
     refresh: {
       ...section(stored, 'refresh'),

@@ -633,6 +633,15 @@
         ]
       }
     },
+    "account_model_allowlist": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
     "claude_cache_enabled": {
       "anyOf": [
         {
