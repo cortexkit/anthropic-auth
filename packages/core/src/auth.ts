@@ -198,10 +198,7 @@ function generateState() {
 }
 
 type PasteFailureReason =
-  | 'missing-state'
-  | 'empty-part'
-  | 'invalid-format'
-  | 'state-mismatch'
+  'missing-state' | 'empty-part' | 'invalid-format' | 'state-mismatch'
 
 function parseCallbackInput(
   input: string,

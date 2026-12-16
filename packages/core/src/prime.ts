@@ -348,15 +348,10 @@ export function executePrimeCommand(input: {
  * disabled), per the spec's Logging table.
  */
 export type PrimeEligibilityReason =
-  | 'not-oauth'
-  | 'disabled'
-  | 'needs-reauth'
-  | 'killswitch'
-  | 'quota-floor'
+  'not-oauth' | 'disabled' | 'needs-reauth' | 'killswitch' | 'quota-floor'
 
 export type PrimeEligibilityResult =
-  | { eligible: true }
-  | { eligible: false; reason: PrimeEligibilityReason }
+  { eligible: true } | { eligible: false; reason: PrimeEligibilityReason }
 
 const ELIGIBILITY_REASON_LABEL: Record<PrimeEligibilityReason, string> = {
   'not-oauth': 'API-key account',

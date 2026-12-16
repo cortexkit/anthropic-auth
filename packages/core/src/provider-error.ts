@@ -2127,11 +2127,7 @@ export type ProviderResponseMode = 'event-stream' | 'http'
 
 /** How a response scope retired its credentials. */
 export type ProviderResponseSettlement =
-  | 'eof'
-  | 'cancel'
-  | 'error'
-  | 'untouched'
-  | 'disposed'
+  'eof' | 'cancel' | 'error' | 'untouched' | 'disposed'
 
 /**
  * Lifetime of one direct provider response. The credentials are retired at

@@ -485,9 +485,7 @@ export interface SettingsRecreationInput {
 }
 
 export type SettingsRecreationRefusalReason =
-  | 'own-unknown'
-  | 'peer-unknown'
-  | 'refusal-fallback-conflict'
+  'own-unknown' | 'peer-unknown' | 'refusal-fallback-conflict'
 
 /**
  * What a menu write or setup that finds the file missing does, as a pure
@@ -515,8 +513,7 @@ export function planSettingsFileRecreation(
 
 /** The state of the user file a menu write found, as common-auth's planned update reports it. */
 export type SettingsWriteState =
-  | { status: 'missing' }
-  | { status: 'ready'; document: unknown }
+  { status: 'missing' } | { status: 'ready'; document: unknown }
 
 /** Menu edits run under the writer lock; a missing file also supplies its protection carry. */
 export type SettingsUpdatePlan = (
@@ -692,8 +689,7 @@ function fileStatus(candidate: Candidate): SettingsFileStatus {
 }
 
 type FileBytes =
-  | { status: 'ready'; bytes: Buffer }
-  | { status: 'missing' | 'unreadable' }
+  { status: 'ready'; bytes: Buffer } | { status: 'missing' | 'unreadable' }
 function sameBytes(a: FileBytes, b: FileBytes) {
   return a.status === 'ready' && b.status === 'ready'
     ? a.bytes.equals(b.bytes)

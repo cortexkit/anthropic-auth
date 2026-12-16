@@ -171,10 +171,7 @@ export function openCodeHolderKind(
 }
 
 export type HolderRegistrationErrorCode =
-  | 'lock-timeout'
-  | 'managed-folder'
-  | 'malformed'
-  | 'unavailable'
+  'lock-timeout' | 'managed-folder' | 'malformed' | 'unavailable'
 
 const HOLDER_REGISTRATION_MESSAGES: Record<
   HolderRegistrationErrorCode,

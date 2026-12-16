@@ -66,12 +66,10 @@ const MIN_WEIGHT = 0.000_001
 export type StickyRouteFamily = 'fable' | 'opus' | 'general'
 
 export type IdentityState =
-  | { kind: 'known'; accountId: string }
-  | { kind: 'unknown' }
+  { kind: 'known'; accountId: string } | { kind: 'unknown' }
 
 export type QuotaState =
-  | { kind: 'known'; quota: OAuthQuotaSnapshot }
-  | { kind: 'unknown' }
+  { kind: 'known'; quota: OAuthQuotaSnapshot } | { kind: 'unknown' }
 
 export type StickyRouteCandidate = {
   accountId: string

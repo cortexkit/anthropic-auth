@@ -105,9 +105,7 @@ interface TerminalEnrollmentState {
 }
 
 type EnrollmentState =
-  | PendingEnrollmentState
-  | ApprovedEnrollmentState
-  | TerminalEnrollmentState
+  PendingEnrollmentState | ApprovedEnrollmentState | TerminalEnrollmentState
 
 export type ClaustrumEnrollmentStatus =
   | { state: 'idle' }
@@ -735,11 +733,7 @@ export class ClaustrumEnrollmentManager {
 }
 
 export type ClaustrumEnrollmentResetResult =
-  | 'reset'
-  | 'idle'
-  | 'refused-pending'
-  | 'refused-approved'
-  | 'busy'
+  'reset' | 'idle' | 'refused-pending' | 'refused-approved' | 'busy'
 
 /** Reset local terminal metadata without connecting to the credential daemon. */
 export async function resetClaustrumEnrollmentState(

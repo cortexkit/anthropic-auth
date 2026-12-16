@@ -154,11 +154,7 @@ export type ClaudeModelCatalogue = ClaudeModelTokenLimits & {
 
 /** Source-model keys for content-filter recovery to Opus 4.8 in OpenCode. */
 export type ClaudeRefusalRecoveryFamily =
-  | 'fable-5'
-  | 'fable-5-1'
-  | 'fable-5-2'
-  | 'opus-5'
-  | 'opus-5-5'
+  'fable-5' | 'fable-5-1' | 'fable-5-2' | 'opus-5' | 'opus-5-5'
 
 export type ClaudeRefusalFallbackRoute = {
   readonly category: 'bio' | 'cyber'

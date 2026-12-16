@@ -1694,8 +1694,7 @@ function startForwardingRelay(
 }
 
 type Settled<T> =
-  | { state: 'fulfilled'; value: T }
-  | { state: 'rejected'; message: string }
+  { state: 'fulfilled'; value: T } | { state: 'rejected'; message: string }
 
 /** `work` settled only after test teardown cancelled it through `close`. */
 type CancelledThenSettled<T> = { state: 'cancelled'; after: Settled<T> }

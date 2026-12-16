@@ -314,8 +314,7 @@ export function warnClaudeGatewayProxyRefused(gateway: ClaudeGateway): void {
 
 /** Why a gateway named in the settings file is not used. */
 export type ClaudeGatewayIgnored =
-  | 'not-default-location'
-  | 'account-home-unknown'
+  'not-default-location' | 'account-home-unknown'
 
 /** The Status line for an ignored gateway; it names no value. */
 export function claudeGatewayIgnoredNote(reason: ClaudeGatewayIgnored): string {

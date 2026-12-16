@@ -195,11 +195,7 @@ export interface NativeVaultWatch {
 
 /** Send classes that may replay once after a vault credential's 401, named in diagnostics. */
 export type NativeScoped401Site =
-  | 'model'
-  | 'model-relay'
-  | 'cachekeep'
-  | 'prime'
-  | 'quota-profile'
+  'model' | 'model-relay' | 'cachekeep' | 'prime' | 'quota-profile'
 
 export type NativeProfilePersistence = 'saved' | 'refused' | 'failed'
 

@@ -220,8 +220,7 @@ async function* readFrames(
 }
 
 type Block =
-  | { kind: 'visible'; hostIndex: number }
-  | { kind: 'tool_use' | 'refusal' }
+  { kind: 'visible'; hostIndex: number } | { kind: 'tool_use' | 'refusal' }
 
 function createAttempt(maxBytes: number, holdChanged: () => void) {
   const hold = createFallbackResponseHold<Uint8Array>(maxBytes)

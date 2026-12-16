@@ -19,9 +19,7 @@ const LOGGING_USAGE =
   'Usage: `/claude-logging`, `/claude-logging error|warn|info|debug|trace`.'
 
 export type LoggingCommandAction =
-  | { type: 'status' }
-  | { type: 'level'; level: LogLevel }
-  | { type: 'usage' }
+  { type: 'status' } | { type: 'level'; level: LogLevel } | { type: 'usage' }
 
 export function parseLoggingCommandAction(
   argumentsText: string,

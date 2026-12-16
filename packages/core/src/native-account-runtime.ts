@@ -486,9 +486,7 @@ export function acquireNativeAccountRuntime(
 }
 
 export type NativeQuotaPolicyLimit =
-  | 'quota-floor'
-  | 'killswitch'
-  | 'model-scoped'
+  'quota-floor' | 'killswitch' | 'model-scoped'
 
 export type NativeAccountPolicy = NativeLocalExternalPolicy & {
   quotaPolicyLimits?: readonly NativeQuotaPolicyLimit[]
