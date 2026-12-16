@@ -78,7 +78,7 @@
   "dependencies": {
     "@clack/prompts": "^1.9.0",
     "@cortexkit/anthropic-auth-core": "2.24.1",
-    "@cortexkit/claustrum-client": "0.24.0",
+    "@cortexkit/claustrum-client": "0.26.0",
     "@cortexkit/private-files": "0.2.2",
     "@cortexkit/subc-client": "^0.28.0",
     "@opentui/core": "0.9.17",

@@ -27,7 +27,7 @@
       "name": "@cortexkit/anthropic-auth-core",
       "version": "2.24.1",
       "dependencies": {
-        "@cortexkit/claustrum-client": "0.24.0",
+        "@cortexkit/claustrum-client": "0.26.0",
         "@cortexkit/private-files": "0.2.2",
         "@cortexkit/subc-client": "^0.28.0",
         "jsonc-parser": "^3.3.1",
@@ -53,7 +53,7 @@
       "dependencies": {
         "@clack/prompts": "^1.9.0",
         "@cortexkit/anthropic-auth-core": "2.24.1",
-        "@cortexkit/claustrum-client": "0.24.0",
+        "@cortexkit/claustrum-client": "0.26.0",
         "@cortexkit/private-files": "0.2.2",
         "@cortexkit/subc-client": "^0.28.0",
         "@opentui/core": "0.9.17",
@@ -251,7 +251,7 @@
 
     "@cortexkit/anthropic-auth-e2e": ["@cortexkit/anthropic-auth-e2e@workspace:packages/e2e-tests"],
 
-    "@cortexkit/claustrum-client": ["@cortexkit/claustrum-client@0.24.0", "", { "dependencies": { "@cortexkit/store": "^0.2.3", "@cortexkit/subc-client": ">=0.26.11 <0.29.0" } }, "sha512-Ve6I9S5UEXGNwwjcQzSNcJuMXI5vNpB9/6rSqgGTC6gphRUUelG1ze5YfhgGD+BO9sEKxkws2E6dO2B8XEs65A=="],
+    "@cortexkit/claustrum-client": ["@cortexkit/claustrum-client@0.26.0", "", { "dependencies": { "@cortexkit/store": "^0.2.3", "@cortexkit/subc-client": ">=0.26.11 <0.29.0" } }, "sha512-/EyJekblmKJJGs/KEx20SZ26HWkx+LgVgR1PlkZNkAUcBW3yaciuRG3i4FTDdNrWG6h6PyH514Z4o1cAWHyz+Q=="],
 
     "@cortexkit/common-auth": ["@cortexkit/common-auth@0.69.0", "", { "dependencies": { "@cortexkit/private-files": "^0.2.2", "jsonc-parser": "^3.3.1" }, "peerDependencies": { "@cortexkit/claustrum-client": ">=0.6.2", "@cortexkit/opencode-sidebar": ">=0.1.0 <0.4.0", "@cortexkit/subc-client": "^0.16.0 || ^0.22.0 || ^0.24.0 || ^0.26.8 || ^0.28.0", "@opencode/plugin": ">=2.0.21", "@opentui/core": ">=0.4.5", "@opentui/solid": ">=0.4.5", "solid-js": ">=1.9.12 <2" }, "optionalPeers": ["@cortexkit/claustrum-client", "@cortexkit/opencode-sidebar", "@cortexkit/subc-client", "@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"] }, "sha512-j5cJ9lRYjWYKgw2b1zT6ElNO2AGYh+I6wL60ch+1G+/ZvqmUO0A6/xp2BT/ozPpm6Bq1/Bbps039fB78qn9Uhg=="],
 
@@ -476,8 +476,6 @@
     "@opencode/schema": ["@opencode/schema@2.5.1", "", { "dependencies": { "@standard-schema/spec": "1.1.0", "effect": "4.1.0" } }, "sha512-kiyhL+hGlK6gH1Tq7hSgGo+CYibDKUPVEHAr6tsQOAuzWppLC5BNVlxbr2RsXO8lXD2EykgGrcWtAOCcz5HSfA=="],
 
     "@opencode/util": ["@opencode/util@2.5.1", "", { "dependencies": { "@effect/platform-node": "4.1.0", "@effect/platform-node-shared": "4.1.0", "@npmcli/arborist": "9.4.0", "@npmcli/config": "10.8.1", "cross-spawn": "7.1.2", "effect": "4.1.0", "glob": "13.0.5", "mime-types": "3.0.2", "minimatch": "10.2.5", "npm-package-arg": "13.0.2", "open": "11.0.4", "pacote": "21.5.1" } }, "sha512-r05IRg3Dkjxis/SQ6lVMat5uQhPNQiXOWtqPfI3sLf88VcweOV9NwcUMZ9etOpyCPKRd5cWMZC8f1F47zqG6sA=="],
-
-    "@opentelemetry/api": ["@opentelemetry/api@1.9.0", "", {}, "sha512-3giAOQvZiH5F9bMlMiv8+GSPMeqg0dbaeo58/0SlA9sxSqZhnUtxzX9/2FzyhS9sWQf5S0GJE0AKBrFqjpeYcg=="],
 
     "@opentui/core": ["@opentui/core@0.9.17", "", { "dependencies": { "bun-ffi-structs": "0.3.1", "diff": "9.0.0", "string-width": "7.2.0" }, "optionalDependencies": { "@opentui/core-darwin-arm64": "0.9.17", "@opentui/core-darwin-x64": "0.9.17", "@opentui/core-linux-arm64": "0.9.17", "@opentui/core-linux-arm64-musl": "0.9.17", "@opentui/core-linux-x64": "0.9.17", "@opentui/core-linux-x64-musl": "0.9.17", "@opentui/core-win32-arm64": "0.9.17", "@opentui/core-win32-x64": "0.9.17" }, "peerDependencies": { "web-tree-sitter": "0.25.10" } }, "sha512-utniPS7Qs+ObLycIvEltkGzCulV7JOcHOAVEEcRPdxt2qVVqZe5JlIi58lfKPf1hPF3NIPrmpQ1VUKv2o0wCoA=="],
 
