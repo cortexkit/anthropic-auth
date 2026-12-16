@@ -46,6 +46,7 @@ import {
 } from './native-account-view.ts'
 import {
   createNativeCustody,
+  isTransientNativeCustodyRefusal,
   type NativeCustody,
   type NativeCustodyClient,
   NativeCustodyError,
@@ -417,6 +418,7 @@ export async function publishNativeVaultRuntimeSeed(
 
 const NATIVE_VAULT_CONNECT_TIMEOUT_MS = 2_000
 export const NATIVE_VAULT_REQUEST_DEADLINE_MS = 2_000
+const CUSTODY_AUTHORIZATION_BUDGET_MS = 60_000
 const ROSTER_SHUTDOWN_GRACE_MS = 1_000
 
 /**
@@ -482,6 +484,9 @@ export function createNativeVaultRuntime(
   const connectionFile = nativeRuntimeConnectionFile(options.host, env)
   const identity = options.identity ? { ...options.identity } : undefined
   const shutdown = new AbortController()
+  const authorizationNow = options.now ?? (() => performance.now())
+  const setTimer = options.setTimeout ?? setTimeout
+  const clearTimer = options.clearTimeout ?? clearTimeout
   let closing: Promise<void> | undefined
   const store = createNativePoolStore({
     paths,
@@ -1126,6 +1131,53 @@ export function createNativeVaultRuntime(
     if (!(await active())) throw new NativeCustodyError('route-unavailable')
     check(signal)
   }
+  async function authorizeWithCustodyRetry(
+    authorize: (signal: AbortSignal) => Promise<NativeCustodyReceipt>,
+    signal: AbortSignal,
+    deadline: number,
+  ): Promise<NativeCustodyReceipt> {
+    let firstUnavailable: NativeCustodyError | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let attemptSignal = signal
+    try {
+      for (let delay = 250; ; delay = Math.min(delay * 2, 5_000)) {
+        try {
+          const receipt = firstUnavailable
+            ? await waitFor(authorize(attemptSignal), attemptSignal)
+            : await authorize(attemptSignal)
+          if (firstUnavailable && authorizationNow() >= deadline)
+            throw firstUnavailable
+          return receipt
+        } catch (error) {
+          attemptSignal.throwIfAborted()
+          if (!isTransientNativeCustodyRefusal(error)) throw error
+          const remaining = deadline - authorizationNow()
+          firstUnavailable ??= error
+          if (remaining <= 0) throw firstUnavailable
+          if (timer === undefined) {
+            // Do not extend the receipt wait in common-auth. Its next attempt
+            // can use only the time left in this provider authorization.
+            const budget = new AbortController()
+            attemptSignal = AbortSignal.any([signal, budget.signal])
+            timer = setTimer(() => budget.abort(error), remaining)
+            timer.unref?.()
+          }
+          const backoff = Promise.withResolvers<void>()
+          const wake = setTimer(backoff.resolve, Math.min(delay, remaining))
+          wake.unref?.()
+          try {
+            await waitFor(backoff.promise, attemptSignal)
+          } finally {
+            clearTimer(wake)
+          }
+          attemptSignal.throwIfAborted()
+          if (authorizationNow() >= deadline) throw firstUnavailable
+        }
+      }
+    } finally {
+      if (timer !== undefined) clearTimer(timer)
+    }
+  }
   async function publishPrimaryPin(signal?: AbortSignal, absentOnly = false) {
     await requireActive(signal)
     const owner = custody
@@ -1252,7 +1304,13 @@ export function createNativeVaultRuntime(
     track: (work) => quotaObservations.trackPublication(work),
     dropped: (count) => quotaObservations.countDroppedPublications(count),
   })
-  const runtime: NativeVaultRuntime = {
+  const runtime: NativeVaultRuntime & {
+    authorize(
+      logicalId: string,
+      signal?: AbortSignal,
+      policy?: 'single-attempt',
+    ): Promise<NativeCustodyReceipt>
+  } = {
     quotaObservations,
     drainQuotaPublications: () =>
       waitForNativeUsageDrain(quotaObservations.drain()),
@@ -1333,7 +1391,13 @@ export function createNativeVaultRuntime(
         (await refreshDiscovery(admission ?? 'explicit', signal)) ?? undefined
       )
     },
-    async authorize(logicalId, signal) {
+    async authorize(
+      logicalId,
+      signal?: AbortSignal,
+      policy?: 'single-attempt',
+    ) {
+      const authorizationDeadline =
+        authorizationNow() + CUSTODY_AUTHORIZATION_BUDGET_MS
       const combined = signalFor(signal)
       await requireActive(combined)
       let roster: NativeVaultRosterDocument | undefined =
@@ -1355,40 +1419,50 @@ export function createNativeVaultRuntime(
       }
       retainRoster(roster)
       const row = await rowFor(roster, logicalId)
-      if (row?.credentialType !== 'oauth' || !row.accountIdentity)
+      const accountIdentity = row?.accountIdentity
+      if (row?.credentialType !== 'oauth' || !accountIdentity)
         throw new NativeCustodyError('route-unavailable')
       if (!row.enabled) throw new NativeCustodyError('route-declined')
       if (!nativeAccountCanServe(row))
         throw new NativeCustodyError('not-active')
       const owner = custody
       const generation = owner.generation ?? 0
-      const receipt = await owner.authorize(
-        {
-          credentialId: row.credentialId,
-          accountIdentity: row.accountIdentity,
-        },
-        combined,
-      )
-      await requireActive(combined)
-      const currentRoster = await readVaultRoster(paths.roster)
-      retainRoster(currentRoster)
-      const current = await rowFor(currentRoster, logicalId)
-      if (
-        !current?.enabled ||
-        current.routeId !== row.routeId ||
-        current.accountIdentity !== row.accountIdentity ||
-        (current.credentialId !== receipt.credentialId &&
-          !current.aliases?.includes(receipt.credentialId))
-      )
-        throw new NativeCustodyError('identity-changed')
-      // A fresh GET does not override a roster revocation observed while it was
-      // pending. The selected row must still be active before its receipt exits.
-      if (!nativeAccountCanServe(current))
-        throw new NativeCustodyError('not-active')
-      // No receipt leaves once the dataset has moved. A credential issued
-      // just before the move is harmless: the vault keeps the token and
-      // reissues it per send, and nothing is written here.
-      await relocation.assertNotRelocated()
+      const authorize = async (attemptSignal: AbortSignal) => {
+        const receipt = await owner.authorize(
+          { credentialId: row.credentialId, accountIdentity },
+          attemptSignal,
+        )
+        await requireActive(attemptSignal)
+        const currentRoster = await readVaultRoster(paths.roster)
+        check(attemptSignal)
+        retainRoster(currentRoster)
+        const current = await rowFor(currentRoster, logicalId)
+        if (
+          !current?.enabled ||
+          current.routeId !== row.routeId ||
+          current.accountIdentity !== accountIdentity ||
+          (current.credentialId !== receipt.credentialId &&
+            !current.aliases?.includes(receipt.credentialId))
+        )
+          throw new NativeCustodyError('identity-changed')
+        // A fresh GET does not override a roster revocation observed while it was
+        // pending. The selected row must still be active before its receipt exits.
+        if (!nativeAccountCanServe(current))
+          throw new NativeCustodyError('not-active')
+        // No receipt leaves once the dataset has moved. A credential issued
+        // just before the move is harmless: the vault keeps the token and
+        // reissues it per send, and nothing is written here.
+        await relocation.assertNotRelocated()
+        return receipt
+      }
+      const receipt =
+        policy === 'single-attempt'
+          ? await authorize(combined)
+          : await authorizeWithCustodyRetry(
+              authorize,
+              combined,
+              authorizationDeadline,
+            )
       check(combined)
       assertCustodyOwner(owner, generation)
       issued.set(receipt, {
@@ -1427,7 +1501,11 @@ export function createNativeVaultRuntime(
         retryUsed.add(served)
         let next: NativeCustodyReceipt
         try {
-          next = await runtime.authorize(route.logicalId, signal)
+          next = await runtime.authorize(
+            route.logicalId,
+            signal,
+            'single-attempt',
+          )
         } catch (error) {
           check(signal)
           const code =
@@ -2024,7 +2102,7 @@ export function createNativeVaultRuntime(
     dispatch?: QuotaRequestDispatch,
   ) {
     const combined = signalFor(signal)
-    let served = await runtime.authorize(routeId, combined)
+    let served = await runtime.authorize(routeId, combined, 'single-attempt')
     const isSuperseded = (servedRouteId: string) => {
       const key = JSON.stringify([
         servedRouteId,

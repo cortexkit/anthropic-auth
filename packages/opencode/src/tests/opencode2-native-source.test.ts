@@ -57,7 +57,10 @@ import {
   TEST_RELAY_ACCOUNT_HOME_KEY,
   TOKEN_URL,
 } from '@cortexkit/anthropic-auth-core'
-import { ClaustrumUnreachableError } from '@cortexkit/common-auth/claustrum'
+import {
+  ClaustrumCredentialError,
+  ClaustrumUnreachableError,
+} from '@cortexkit/common-auth/claustrum'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import {
   type AccountHeadersResult,
@@ -11748,6 +11751,42 @@ describe('OC2 vault enrollment callbacks for the claude menu', () => {
       snapshot.accounts.find((account) => account.id === 'main')?.source,
     ).toBe('local')
   })
+})
+
+test('OpenCode 2 prepares its first account headers after custody becomes available', async () => {
+  const start = Date.now()
+  const clock = vaultOutageClock(start)
+  const f = await vault(undefined, undefined, undefined, undefined, {
+    ...clock,
+    install() {},
+  })
+  const get = f.client.getScoped
+  let fresh = false
+  f.client.getScoped = async (input) => {
+    if (clock.now() - start < 30_000)
+      throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+    fresh = true
+    return get(input)
+  }
+  const native = source(f.runtime, f.paths)
+  const managed = createNativeAnthropicAdapter({ source: native })
+  cleanups.push(() => managed.dispose())
+  expect(await native.chooseAccount(scope)).toBe('main')
+
+  const result = await clock.finish(
+    Promise.resolve(
+      managed.adapter.accountHeaders({ ...scope, accountId: 'main' }),
+    ),
+    () => !fresh,
+  )
+
+  expect(result.attempt).toMatchObject({
+    route: 'oauth',
+    provenance: { kind: 'vault', recordVersion: 7 },
+  })
+  expect(f.gets).toHaveLength(1)
+  expect(clock.now() - start).toBeGreaterThanOrEqual(30_000)
+  expect(clock.now() - start).toBeLessThan(60_000)
 })
 
 test('OpenCode 2 serves through a vault outage with the original receipt', async () => {

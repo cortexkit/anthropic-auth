@@ -27,7 +27,7 @@ export function vaultOutageClock(initial: number) {
       now = next[1].at
       next[1].run()
     },
-    async finish<T>(pending: Promise<T>): Promise<T> {
+    async finish<T>(pending: Promise<T>, advance = () => true): Promise<T> {
       let done = false
       // Attach rejection handling before advancing timers, including for unavailable results.
       const result = pending
@@ -42,6 +42,7 @@ export function vaultOutageClock(initial: number) {
         // File-backed roster checks must settle before the next virtual timer fires.
         await new Promise<void>((resolve) => setImmediate(resolve))
         if (done) break
+        if (!advance()) continue
         const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0]
         if (!next) continue
         const [handle, timer] = next

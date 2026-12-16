@@ -3003,22 +3003,128 @@ test('first vault authorization succeeds after 30 seconds of transient refresh r
   await runtime.vault.refresh()
   const get = f.client.getScoped
   const attempts: number[] = []
+  let fresh = false
   f.client.getScoped = async (input) => {
     const elapsed = f.options.now() - now
     attempts.push(elapsed)
     if (elapsed < 30_000)
       throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+    fresh = true
     return get(input)
   }
 
   const result = await f.finish(
     authorizationResult(runtime.authorizeVault('main')),
+    () => !fresh,
   )
 
   expect(result).toMatchObject({ receipt: { recordVersion: 7 } })
   expect(attempts[0]).toBe(0)
   expect(attempts.at(-1)).toBeGreaterThanOrEqual(30_000)
   expect(attempts.at(-1)).toBeLessThan(60_000)
+})
+
+for (const [kind, refusal] of [
+  [
+    'a permanent refresh refusal',
+    new ClaustrumCredentialError('refresh_failed', 'permanent', 'gone'),
+  ],
+  ['an unclassified error', new Error('synthetic vault failure')],
+  [
+    'a named terminal code',
+    new ClaustrumCredentialError('invalid-token', 'transient', 'retry'),
+  ],
+] as const) {
+  test(`first vault authorization does not wait on ${kind}`, async () => {
+    const f = await fixture(true)
+    await f.runtime.refresh()
+    f.failure(refusal)
+
+    const result = await f.finish(
+      authorizationResult(f.runtime.authorize('main')),
+    )
+
+    expect(result).toEqual({ code: 'unavailable' })
+    expect(f.counts.gets).toBe(1)
+    expect(f.options.now()).toBe(now)
+  })
+}
+
+test('first vault authorization cuts off an in-flight retry at 60 seconds', async () => {
+  const f = await fixture(true)
+  await f.runtime.refresh()
+  const entered = gate()
+  const release = gate()
+  const attempts: number[] = []
+  f.client.getScoped = async () => {
+    const elapsed = f.options.now() - now
+    attempts.push(elapsed)
+    if (attempts.length === 1) f.clock(now + 2_000)
+    if (elapsed >= 55_000) {
+      entered.open()
+      await release.wait
+    }
+    throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+  }
+
+  const pending = f.runtime.authorize('main').catch((error: unknown) => error)
+  const retrying = await f.finish(
+    Promise.race([entered.wait.then(() => true), pending.then(() => false)]),
+  )
+  if (retrying) f.runTimer(now + 60_000 - f.options.now())
+  release.open()
+  const result = await pending
+
+  expect(retrying).toBe(true)
+  expect(result).toBeInstanceOf(NativeCustodyError)
+  expect(result).toMatchObject({ code: 'unavailable' })
+  expect(f.options.now() - now).toBe(60_000)
+  expect(attempts.at(-1)).toBeLessThan(60_000)
+})
+
+test('first vault authorization propagates the abort reason during custody backoff', async () => {
+  const f = await fixture(true)
+  const waiting = gate()
+  const runtime = outageAccountRuntime(f, waiting.open)
+  await runtime.vault.refresh()
+  f.failure(
+    new ClaustrumCredentialError('refresh_failed', 'transient', 'retry'),
+  )
+  const abort = new AbortController()
+  const reason = new Error('cancel authorization')
+
+  const pending = runtime
+    .authorizeVault('main', abort.signal)
+    .catch((error: unknown) => error)
+  const entered = await Promise.race([
+    waiting.wait.then(() => true),
+    pending.then(() => false),
+  ])
+  abort.abort(reason)
+
+  expect(await pending).toBe(reason)
+  expect(entered).toBe(true)
+  expect(f.counts.gets).toBe(1)
+  expect(f.options.now()).toBe(now)
+})
+
+test('vault reauthorization after a 401 does not wait on a transient refusal', async () => {
+  const f = await fixture(true)
+  await f.runtime.refresh()
+  const receipt = await f.runtime.authorize('main')
+  f.failure(
+    new ClaustrumCredentialError('refresh_failed', 'transient', 'retry'),
+  )
+
+  const result = await f.finish(f.runtime.prepareRetry(receipt))
+
+  expect(result).toEqual({
+    retry: false,
+    reason: 'reauthorize-failed',
+    code: 'unavailable',
+  })
+  expect(f.counts.gets).toBe(2)
+  expect(f.options.now()).toBe(now)
 })
 
 for (const snapshot of ['absent', 'v1'] as const) {

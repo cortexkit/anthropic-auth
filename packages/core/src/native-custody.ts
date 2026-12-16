@@ -311,6 +311,16 @@ export class NativeCustodyError extends Error {
   }
 }
 
+const transientCustodyRefusals = new WeakSet<NativeCustodyError>()
+
+export function isTransientNativeCustodyRefusal(
+  error: unknown,
+): error is NativeCustodyError {
+  return (
+    error instanceof NativeCustodyError && transientCustodyRefusals.has(error)
+  )
+}
+
 export type NativeCustodyRetry =
   | { retry: true; receipt: NativeCustodyReceipt }
   | {
@@ -750,13 +760,20 @@ export function createNativeCustody(
         vaultRecovered('accessor')
       // Copy no vault error details into public errors. Map only common-auth's
       // closed error kind; discard code, message, cause and data.
-      throw new NativeCustodyError(
+      const refusal = new NativeCustodyError(
         error instanceof ClaustrumConsumerError
           ? nativeCode(error.kind)
           : error instanceof NativeCustodyError
             ? nativeCode(error.code)
             : 'unavailable',
       )
+      if (
+        error instanceof ClaustrumCredentialError &&
+        error.class === 'transient' &&
+        nativeCode(error.code) === 'unavailable'
+      )
+        transientCustodyRefusals.add(refusal)
+      throw refusal
     } finally {
       onClose.delete(stop)
       signal?.removeEventListener('abort', abort)
