@@ -40,7 +40,7 @@
     "dedent": "^1.7.2",
     "jsonc-parser": "^3.3.1",
     "lefthook": "2.3.2",
-    "miniflare": "^4.20260730.0",
+    "miniflare": "^5.20261208.1",
     "opencode-ai": "1.19.6",
     "pi-coding-agent-1": "npm:@earendil-works/pi-coding-agent@1.0.4",
     "typescript": "7.0.2"

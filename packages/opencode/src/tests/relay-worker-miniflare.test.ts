@@ -4,7 +4,12 @@ import {
   sendViaRelay,
   WORKER_SCRIPT,
 } from '@cortexkit/anthropic-auth-core'
-import { Miniflare, NoOpLog } from 'miniflare'
+import {
+  Miniflare,
+  type Request as MiniflareRequest,
+  Response as MiniflareResponse,
+  NoOpLog,
+} from 'miniflare'
 
 const RELAY_TOKEN = 'relay-token'
 const WORKER_STARTUP_TIMEOUT_MS = 90_000
@@ -33,9 +38,9 @@ type WorkerSocket = {
 
 function createUpstream() {
   const bodies: string[] = []
-  const fetch = async (request: Request) => {
+  const fetch = async (request: MiniflareRequest) => {
     bodies.push(await request.text())
-    return new Response('upstream-ok', {
+    return new MiniflareResponse('upstream-ok', {
       status: 200,
       headers: {
         'content-type': 'text/plain',
@@ -71,12 +76,26 @@ async function waitForWorkerReady(
 
 async function startWorker(upstream: ReturnType<typeof createUpstream>) {
   const mf = new Miniflare({
-    script: WORKER_SCRIPT,
-    modules: true,
-    compatibilityDate: '2026-04-28',
-    kvNamespaces: ['RELAY_STATE'],
-    bindings: { RELAY_TOKEN },
-    outboundService: upstream.fetch,
+    workers: [
+      {
+        config: {
+          name: 'relay-test',
+          compatibilityDate: '2026-04-28',
+          manifest: {
+            mainModule: 'relay.mjs',
+            modules: { 'relay.mjs': { type: 'esm', contents: WORKER_SCRIPT } },
+          },
+          env: {
+            RELAY_STATE: { type: 'kv', id: 'RELAY_STATE' },
+            RELAY_TOKEN: { type: 'text', value: RELAY_TOKEN },
+          },
+        },
+        dev: {
+          outboundService: { type: 'fetcher', handler: upstream.fetch },
+        },
+      },
+    ],
+    enableDevRegistry: false,
     port: 0,
     log: new NoOpLog(),
   })
