@@ -14,9 +14,7 @@ export function formatNativeValidationBackoffMessage(time: string): string {
 }
 
 export type NativeAccountRefusalReason =
-  | 'account-policy'
-  | 'account-unavailable'
-  | 'credential-changed'
+  'account-policy' | 'account-unavailable' | 'credential-changed'
 
 /** A closed, credential-free refusal that retrying a background send cannot fix. */
 export class NativeAccountRefusal extends Error {

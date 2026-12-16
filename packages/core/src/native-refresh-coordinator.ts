@@ -113,10 +113,7 @@ export type NativeRefreshRestriction =
  * and no retry can succeed until the account is signed in again.
  */
 export type NativeIdentityBootstrap =
-  | 'resolved'
-  | 'unavailable'
-  | 'failed'
-  | 'unsupported-credential'
+  'resolved' | 'unavailable' | 'failed' | 'unsupported-credential'
 
 // Errors that reject the access value itself rather than report a failed
 // lookup. Retrying cannot help, so they must not start a refresh backoff.

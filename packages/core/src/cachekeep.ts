@@ -621,8 +621,7 @@ export type CacheKeepPrewarmResult =
     }
 
 export type CacheKeepPrewarmValidation =
-  | { ok: true }
-  | { ok: false; reason: string }
+  { ok: true } | { ok: false; reason: string }
 
 // common-auth/cachekeep's default maxIdleWarmMs and maxSubagentIdleMs.
 const PLANNED_UNPRICED_MAIN_IDLE_MS = 60 * 60_000
@@ -638,9 +637,7 @@ export class CacheKeepWarmRefusal extends Error {
 
 /** False means the warm count could not be stored, not that a peer owns it. */
 export type CacheKeepWarmReservation =
-  | boolean
-  | 'not-owner'
-  | 'ownership-unverified'
+  boolean | 'not-owner' | 'ownership-unverified'
 
 const CACHE_KEEP_WARM_WAIT = Symbol.for(
   'cortexkit.anthropic-auth.cachekeep.wait',

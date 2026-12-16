@@ -86,7 +86,7 @@ function manager(input: {
   now: () => number
   loadStorage: () => Promise<AccountStorage>
   refreshQuota: () => Promise<OAuthQuotaSnapshot>
-  sendPrime: () => Promise<void | PrimeSendResult>
+  sendPrime: () => Promise<undefined | PrimeSendResult>
   accountLineage?: () => Promise<string>
   accountIdentity?: () => Promise<string | undefined>
 }): PrimeManager {

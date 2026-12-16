@@ -79,8 +79,7 @@ export interface NativeCustodyRuntimeBinding {
 }
 
 export type NativeRuntimeBinding =
-  | NativeLocalPoolBinding
-  | NativeCustodyRuntimeBinding
+  NativeLocalPoolBinding | NativeCustodyRuntimeBinding
 
 /**
  * A failed account check is recorded against the exact credentials it used.
@@ -184,8 +183,7 @@ export interface NativeRuntimeState {
 }
 
 export type NativeRuntimeRead =
-  | { status: 'missing' }
-  | { status: 'ready'; state: NativeRuntimeState }
+  { status: 'missing' } | { status: 'ready'; state: NativeRuntimeState }
 
 export class NativeRuntimeError extends Error {
   readonly status?: 400
@@ -1046,8 +1044,7 @@ export async function updateNativeRuntimeMetadata(
  * staged file was discarded and the runtime file was left as it was.
  */
 export type NativeRuntimeOptionalPublication =
-  | { status: 'published'; state: NativeRuntimeState }
-  | { status: 'skipped' }
+  { status: 'published'; state: NativeRuntimeState } | { status: 'skipped' }
 
 export interface NativeRuntimeOptionalWriteHooks {
   signal?: AbortSignal
@@ -1540,10 +1537,7 @@ export interface NativeLocalFailurePolicy {
 }
 
 export type NativeLocalFailureSkipReason =
-  | 'not-a-failure'
-  | 'no-context'
-  | 'not-attributable'
-  | 'missing-committed'
+  'not-a-failure' | 'no-context' | 'not-attributable' | 'missing-committed'
 
 export type NativeLocalFailureAttribution =
   | { readonly kind: 'none'; readonly reason: NativeLocalFailureSkipReason }

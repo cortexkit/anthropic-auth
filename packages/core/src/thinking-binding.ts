@@ -5,9 +5,7 @@ export const THINKING_BINDING_CONTROLS_BETA =
   'thinking-binding-controls-2026-08-01'
 
 export type ThinkingPrefixMismatchBehavior =
-  | 'account-default'
-  | 'error'
-  | 'drop_block'
+  'account-default' | 'error' | 'drop_block'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)

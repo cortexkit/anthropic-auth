@@ -121,10 +121,7 @@ export type NativeMenuRequest = {
  * OAuth start/finish pair keeps its pending sign-in state per session.
  */
 export type NativeMenuSessionActionId =
-  | 'routing-reset'
-  | 'start-fire'
-  | 'add-oauth-start'
-  | 'add-oauth-finish'
+  'routing-reset' | 'start-fire' | 'add-oauth-start' | 'add-oauth-finish'
 
 /**
  * Custody changes are offline setup steps, and vault disconnect goes through

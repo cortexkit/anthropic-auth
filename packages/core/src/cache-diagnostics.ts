@@ -7,10 +7,7 @@ export const CACHE_DIAGNOSTICS_SESSION_LIMIT = 1_000
 export const CACHE_DIAGNOSTICS_SHORT_GAP_MS = 5 * 60_000
 
 export type CacheDiagnosticsState =
-  | 'absent'
-  | 'server_null'
-  | 'pending'
-  | 'populated'
+  'absent' | 'server_null' | 'pending' | 'populated'
 
 export type CacheDiagnosticsSource = string
 

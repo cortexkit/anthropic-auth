@@ -2,7 +2,7 @@ import { expect, spyOn } from 'bun:test'
 import * as fsPromises from 'node:fs/promises'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, basename } from 'node:path'
+import { basename, join } from 'node:path'
 import * as Core from '@cortexkit/anthropic-auth-core'
 import {
   type NativeAccountSnapshot,

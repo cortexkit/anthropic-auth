@@ -2,6 +2,10 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- Updated OpenTUI to 0.9.17 and the OpenCode plugin SDK to 2.5.1.
+
 ## 2.24.1
 
 - On newer Pi versions, tool arguments such as file contents appear as Claude sends them instead of all at once. Addresses #1044.

@@ -27,9 +27,7 @@ export type NativeMenuCommandId =
 export type NativeMenuRefusalCode = 'interactive-required' | 'offline-required'
 export type NativeMenuCustodyMode = 'local' | 'claustrum'
 export type NativeMenuRoutingMode =
-  | 'main-first'
-  | 'fallback-first'
-  | 'sticky-balanced'
+  'main-first' | 'fallback-first' | 'sticky-balanced'
 export type NativeMenuCacheMode = 'explicit' | 'automatic' | 'hybrid'
 export type NativeMenuMaxSameAccountWait = '0' | '15' | 'max'
 export type NativeMenuLogLevel = 'error' | 'warn' | 'info' | 'debug' | 'trace'

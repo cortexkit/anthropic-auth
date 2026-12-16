@@ -82,11 +82,7 @@ type DropReason =
   | 'invalid'
 
 type Acceptance =
-  | boolean
-  | 'foreign-identity'
-  | 'account-gone'
-  | 'invalid'
-  | undefined
+  boolean | 'foreign-identity' | 'account-gone' | 'invalid' | undefined
 
 function record(target: Readonly<CacheKeepTarget>): SavedCacheKeepTarget {
   // Deliberately whitelist fields: transport headers and account credentials

@@ -186,8 +186,11 @@ async function bundleSharedSidebar(outputFile: string, hostRuntime: boolean) {
     )
   if (sharedSidebarBuild.outputs.length !== 1)
     throw new Error('Expected one bundled shared sidebar module')
+  const bundledOutput = sharedSidebarBuild.outputs[0]
+  if (!bundledOutput)
+    throw new Error('Expected one bundled shared sidebar module')
   await mkdir(dirname(outputFile), { recursive: true })
-  await writeFile(outputFile, await sharedSidebarBuild.outputs[0]!.text())
+  await writeFile(outputFile, await bundledOutput.text())
 }
 await bundleSharedSidebar(sharedSidebarOutput, true)
 await bundleSharedSidebar(rawSharedSidebarOutput, false)
