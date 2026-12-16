@@ -441,7 +441,22 @@ function toolNameEdits(
   return edits
 }
 
+const TOOL_NAME_FREE_DELTA_MAX_CHARS = 4096
+
+// Match the complete envelope, not just its type. Extra fields and invalid JSON
+// must reach the tree parser, which can refuse unsafe tool-name passthrough.
+const TOOL_NAME_FREE_DELTA =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: JSON strings exclude unescaped controls.
+  /^event: content_block_delta\r?\ndata: \{"type":"content_block_delta","index":(?:0|[1-9][0-9]{0,8}),"delta":\{"type":"(?:text_delta","text|thinking_delta","thinking|signature_delta","signature)":"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"\}\}\r?\n\r?\n$/
+
 function rewriteToolNameFrame(frame: string, toolNameMap: ToolNameMap): string {
+  if (
+    frame === 'event: ping\ndata: {"type":"ping"}\n\n' ||
+    frame === 'event: ping\r\ndata: {"type":"ping"}\r\n\r\n' ||
+    (frame.length <= TOOL_NAME_FREE_DELTA_MAX_CHARS &&
+      TOOL_NAME_FREE_DELTA.test(frame))
+  )
+    return frame
   const bom = frame.charCodeAt(0) === 0xfeff ? 1 : 0
   const event = parseSseFrame(frame.slice(bom))
   if (event.data === undefined) return frame
