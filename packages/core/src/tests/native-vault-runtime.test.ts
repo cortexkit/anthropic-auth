@@ -2997,6 +2997,30 @@ const authorizationResult = <T>(pending: Promise<T>) =>
     }),
   )
 
+test('first vault authorization succeeds after 30 seconds of transient refresh refusals', async () => {
+  const f = await fixture(true)
+  const runtime = outageAccountRuntime(f, () => {})
+  await runtime.vault.refresh()
+  const get = f.client.getScoped
+  const attempts: number[] = []
+  f.client.getScoped = async (input) => {
+    const elapsed = f.options.now() - now
+    attempts.push(elapsed)
+    if (elapsed < 30_000)
+      throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+    return get(input)
+  }
+
+  const result = await f.finish(
+    authorizationResult(runtime.authorizeVault('main')),
+  )
+
+  expect(result).toMatchObject({ receipt: { recordVersion: 7 } })
+  expect(attempts[0]).toBe(0)
+  expect(attempts.at(-1)).toBeGreaterThanOrEqual(30_000)
+  expect(attempts.at(-1)).toBeLessThan(60_000)
+})
+
 for (const snapshot of ['absent', 'v1'] as const) {
   test(`a timed-out ${snapshot} custody snapshot cannot forget v2`, async () => {
     const f = await fixture(true)
