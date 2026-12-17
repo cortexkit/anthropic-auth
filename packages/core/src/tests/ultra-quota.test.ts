@@ -210,6 +210,72 @@ test('absent, header-only and missing-weekly readings remain unknown', async () 
   ).toBe(false)
 })
 
+test('a no-limits poll passes quota policy without treating an empty header reading as a poll', async () => {
+  const now = Date.now()
+  const quota = await fetchOAuthQuotaSnapshot({
+    accessToken: 'synthetic-enterprise-access',
+    now: () => now,
+    fetchImpl: Object.assign(
+      async () =>
+        Response.json({
+          five_hour: null,
+          seven_day: null,
+          limits: [],
+          extra_usage: null,
+        }),
+      { preconnect: fetch.preconnect },
+    ),
+  })
+  const policy = storage()
+  expect(quotaSnapshotPassesPolicy(quota, policy)).toBe(true)
+  for (const unknown of [
+    undefined,
+    { ...quota, source: 'headers' as const },
+    { ...quota, checkedAt: 0 },
+    { ...quota, checkedAt: Number.POSITIVE_INFINITY },
+    { ...quota, scoped: (await poll()).scoped },
+    {
+      ...quota,
+      extraUsage: {
+        used: { amountMinor: 10, currency: 'USD', exponent: 2 },
+        limit: { amountMinor: 100, currency: 'USD', exponent: 2 },
+        exhausted: false,
+      },
+    },
+  ]) {
+    expect(quotaSnapshotPassesPolicy(unknown, policy)).toBe(false)
+  }
+  for (const source of ['poll', 'headers'] as const) {
+    const later = joinQuota(
+      quota,
+      { source, checkedAt: now + 1, seven_day: window(now + 1, 0) },
+      now + 1,
+    )
+    expect(quotaSnapshotPassesPolicy(later, policy)).toBe(false)
+  }
+})
+
+test('a no-limits poll skips both standard killswitch floors but not unknown scoped quota', () => {
+  const policy = storage()
+  policy.killswitch = {
+    enabled: true,
+    main: { five_hour: 5, seven_day: 10, scoped: 10 },
+  }
+  const quota = { source: 'poll' as const, checkedAt: Date.now(), scoped: [] }
+  const passes = (reading?: OAuthQuotaSnapshot) =>
+    killswitchPassesPolicy(reading, policy, undefined, model)
+  expect(passes(quota)).toBe(true)
+  expect(passes({ ...quota, source: 'headers' })).toBe(false)
+  expect(passes()).toBe(false)
+  expect(passes({ ...quota, scoped: undefined })).toBe(false)
+  expect(passes({ ...quota, seven_day: window(quota.checkedAt, 9) })).toBe(
+    false,
+  )
+  expect(passes({ ...quota, seven_day: window(quota.checkedAt, 10) })).toBe(
+    true,
+  )
+})
+
 test('Ultra sticky weight is nonzero, while weekly and scoped exhaustion have no weight', async () => {
   const quota = await poll()
   const weight = (reading: OAuthQuotaSnapshot) =>

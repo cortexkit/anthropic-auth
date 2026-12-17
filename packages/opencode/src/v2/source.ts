@@ -67,6 +67,7 @@ import {
   quotaRefusalRetryAfterSeconds,
   quotaRefusalTiming,
   quotaSnapshotCheckedAt,
+  quotaSnapshotHasNoLimits,
   quotaSnapshotHasStandardWindows,
   quotaWindowHasReset,
   RELAY_PROXY_REFUSAL,
@@ -576,6 +577,14 @@ export interface NativeSource
     provenance: NativeSourceProvenance,
     usage: { inputTokens?: number; outputTokens?: number },
   ) => Promise<boolean>
+}
+
+function stickyPlacementQuota(quota: OAuthQuotaSnapshot | undefined) {
+  // With no windows there is no percentage to weight; use roster order when
+  // no candidate has a weighted reading.
+  return quota && !quotaSnapshotHasNoLimits(quota)
+    ? quota
+    : { kind: 'unknown' as const }
 }
 
 /** The native account service supplies fresh credentials; existing quota and routing rules choose each OpenCode 2 request's route. */
@@ -2750,7 +2759,7 @@ export function createNativeAnthropicSource(
                 candidate: {
                   accountId: id,
                   order,
-                  quota: account.quota ?? { kind: 'unknown' },
+                  quota: stickyPlacementQuota(account.quota),
                 },
                 hostBlocker: blocker,
                 policyLimits: limits,
@@ -2767,7 +2776,7 @@ export function createNativeAnthropicSource(
           const routes = oauth.map((row, order) => ({
             accountId: row.id,
             order,
-            quota: row.quota ?? { kind: 'unknown' as const },
+            quota: stickyPlacementQuota(row.quota),
           }))
           const supportedHold =
             !advice.hold ||
@@ -2976,14 +2985,16 @@ export function createNativeAnthropicSource(
                 )
                 const usable =
                   alternatives.length > 0 &&
-                  (alternatives.every((row) => !row.quota) ||
+                  (alternatives.every(
+                    (row) => !row.quota || quotaSnapshotHasNoLimits(row.quota),
+                  ) ||
                     alternatives.some(
                       (row, order) =>
                         stickyRouteCandidateWeight({
                           candidate: {
                             accountId: row.id,
                             order,
-                            quota: row.quota ?? { kind: 'unknown' },
+                            quota: stickyPlacementQuota(row.quota),
                           },
                           family: stickyRouteFamilyForModel(modelID),
                           modelId: modelID,
@@ -3112,7 +3123,7 @@ export function createNativeAnthropicSource(
                 candidates: routes.map((account, order) => ({
                   accountId: account.id,
                   order,
-                  quota: account.quota ?? { kind: 'unknown' as const },
+                  quota: stickyPlacementQuota(account.quota),
                   extraUsage: !!extraUsageFor(
                     input,
                     account,
@@ -3211,7 +3222,7 @@ export function createNativeAnthropicSource(
             candidate: {
               accountId: account.id,
               order,
-              quota: account.quota ?? { kind: 'unknown' },
+              quota: stickyPlacementQuota(account.quota),
             },
             family: stickyRouteFamilyForModel(modelID),
             modelId: modelID,

@@ -4,7 +4,10 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { readVaultRoster } from '@cortexkit/common-auth/claustrum'
 import type { QuotaCodec } from '@cortexkit/common-auth/quota'
-import type { OAuthQuotaSnapshot } from '../src/accounts.ts'
+import {
+  fetchOAuthQuotaSnapshot,
+  type OAuthQuotaSnapshot,
+} from '../src/accounts.ts'
 import { normalizeInsulaClaudeQuota } from '../src/insula-quota.ts'
 import {
   fromNativeQuotaMap,
@@ -130,6 +133,13 @@ async function checkPublishedQuotaCodec(version: string) {
     }
     const weeklyOnly = { ...poll, five_hour: undefined }
     const weeklyHeaders = { ...headers, five_hour: undefined }
+    const noLimits = await fetchOAuthQuotaSnapshot({
+      accessToken: 'synthetic-enterprise-access',
+      now: () => 1000,
+      fetchImpl: Object.assign(async () => Response.json({}), {
+        preconnect: fetch.preconnect,
+      }),
+    })
     const insula = normalizeInsulaClaudeQuota(
       {
         provider: 'claude',
@@ -186,15 +196,8 @@ async function checkPublishedQuotaCodec(version: string) {
         ],
       },
       {
-        name: 'empty scoped',
-        readings: [
-          {
-            accountIdentity: identity,
-            source: 'poll',
-            checkedAt: 1000,
-            scoped: [],
-          },
-        ],
+        name: 'no-limits poll',
+        readings: [{ ...noLimits, accountIdentity: identity }],
       },
       {
         name: 'extra usage only',
@@ -265,7 +268,7 @@ async function checkPublishedQuotaCodec(version: string) {
 }
 
 /** Network integration guard against making a shared pool unreadable after rollback. */
-test.each(['2.2.7', '2.16.4'])(
+test.each(['2.2.7', '2.16.4', '2.17.1', '2.25.0'])(
   'quota maps written by the shared store remain accepted by the published Core %s codec',
   checkPublishedQuotaCodec,
   60_000,

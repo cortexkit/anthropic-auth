@@ -115,6 +115,7 @@ import {
   quotaExhaustionFromHeaders,
   quotaPollProvesGeneralExhaustion,
   quotaRefusalTiming,
+  quotaSnapshotHasNoLimits,
   quotaSnapshotHasStandardWindows,
   quotaSnapshotModelScopeIsExhausted,
   quotaSnapshotPassesModelScope,
@@ -4048,14 +4049,12 @@ async function executeWithFallback(
         const quotaState: QuotaState = quota
           ? { kind: 'known', quota }
           : { kind: 'unknown' }
+        const policyQuota =
+          quota ??
+          (quotaSnapshotHasNoLimits(route.quota) ? route.quota : undefined)
         const passesKillswitch =
           !isKillswitchEnabled(storage) ||
-          killswitchPassesPolicy(
-            quotaState.kind === 'known' ? quotaState.quota : undefined,
-            storage,
-            accountId,
-            modelId,
-          )
+          killswitchPassesPolicy(policyQuota, storage, accountId, modelId)
         const passes =
           passesKillswitch &&
           (quotaState.kind === 'unknown' ||

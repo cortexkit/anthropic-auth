@@ -4319,6 +4319,76 @@ describe('Pi API fallback routing helpers', () => {
     ])
   })
 
+  test.each(['fallback-first', 'sticky-balanced'] as const)(
+    'Pi admits a no-limits OAuth fallback in %s with killswitch floors',
+    async (mode) => {
+      tempDir = await mkdtemp(join(tmpdir(), 'pi-fallback-no-limits-'))
+      const storagePath = join(tempDir, 'anthropic-auth.json')
+      process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
+      process.env.PI_ANTHROPIC_AUTH_ROUTING_STATE_FILE = join(
+        tempDir,
+        'sticky-routes.json',
+      )
+      await saveNativePiFixture(
+        {
+          version: 1,
+          mainAccountId: 'main-account',
+          main: { type: 'opencode', provider: 'anthropic' },
+          quota: { minimumRemaining: { five_hour: 1, seven_day: 1 } },
+          killswitch: { enabled: true, main: { five_hour: 5, seven_day: 10 } },
+          routing: { mode },
+          accounts: [
+            {
+              id: 'enterprise-fallback',
+              type: 'oauth',
+              access: 'sk-ant-oat01-enterprise-fallback-access',
+              refresh: 'enterprise-fallback-refresh',
+              expires: Date.now() + 5 * 60 * 60_000,
+            },
+          ],
+        },
+        storagePath,
+      )
+      const authorizations: string[] = []
+      globalThis.fetch = mock(
+        (input: string | URL | Request, init?: RequestInit) => {
+          const path = new URL(input instanceof Request ? input.url : input)
+            .pathname
+          const auth = new Headers(init?.headers).get('authorization') ?? ''
+          if (path === '/api/oauth/usage') {
+            return Promise.resolve(
+              Response.json(
+                auth === 'Bearer sk-ant-oat01-main-access'
+                  ? {
+                      five_hour: { utilization: 100 },
+                      seven_day: { utilization: 100 },
+                    }
+                  : {},
+              ),
+            )
+          }
+          if (path === '/v1/messages') authorizations.push(auth)
+          return Promise.resolve(Response.json({}))
+        },
+      ) as unknown as typeof fetch
+
+      const stream = streamCortexKitAnthropic(
+        anthropicModel,
+        anthropicContext,
+        {
+          apiKey: 'sk-ant-oat01-main-access',
+          sessionId: 'ses_pi_no_limits_fallback',
+        },
+      )
+      for await (const _event of stream) {
+        // Drain the provider stream.
+      }
+      expect(authorizations).toEqual([
+        'Bearer sk-ant-oat01-enterprise-fallback-access',
+      ])
+    },
+  )
+
   test('main-first blocks an unknown main quota when the killswitch is fail-closed', async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'pi-killswitch-unknown-quota-'))
     const storagePath = join(tempDir, 'anthropic-auth.json')
