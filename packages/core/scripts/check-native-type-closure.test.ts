@@ -387,7 +387,7 @@ test('packed Core types and Node runtime work in a fresh consumer without common
       'utf8',
     ),
   )
-  expect(claustrumManifest.version).toBe('0.24.0')
+  expect(claustrumManifest.version).toBe('0.27.0')
   const subcManifests = allInstalled.filter((path) =>
     /(?:^|\/)@cortexkit\/subc-client\/package\.json$/.test(path),
   )
