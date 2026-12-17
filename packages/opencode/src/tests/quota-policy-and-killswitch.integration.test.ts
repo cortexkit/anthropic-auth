@@ -181,6 +181,57 @@ describe('killswitch fetch gate', () => {
     expect(messages).toBe(1)
   })
 
+  test.each(['fallback-first', 'sticky-balanced'] as const)(
+    'OpenCode 1 admits a no-limits OAuth fallback in %s',
+    async (mode) => {
+      await useTempAccountFile(
+        createFallbackStorage({
+          routing: { mode },
+          killswitch: { enabled: true, main: { five_hour: 5, seven_day: 10 } },
+          accounts: [
+            {
+              id: 'fallback-1',
+              type: 'oauth',
+              access: 'sk-ant-oat01-fallback-access',
+              refresh: 'fallback-refresh',
+              expires: Date.now() + 5 * 60 * 60_000,
+            },
+          ],
+        }),
+      )
+      const authorizations: string[] = []
+      globalThis.fetch = mock(
+        withNativeAdmission(
+          (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const path = new URL(extractUrl(input)).pathname
+            const auth = new Headers(init?.headers).get('authorization') ?? ''
+            if (path === '/api/oauth/usage') {
+              return Promise.resolve(
+                Response.json(
+                  auth === 'Bearer sk-ant-oat01-main-access'
+                    ? {
+                        five_hour: { utilization: 100 },
+                        seven_day: { utilization: 100 },
+                      }
+                    : {},
+                ),
+              )
+            }
+            if (path === '/v1/messages') authorizations.push(auth)
+            return Promise.resolve(new Response('fallback-ok'))
+          },
+        ),
+      ) as unknown as typeof fetch
+
+      const plugin = await getPlugin()
+      const result = await plugin.auth.loader(oauthLoader, { models: {} })
+      const response = await result.fetch(MESSAGES_URL, EMPTY_POST)
+      expect(response.status).toBe(200)
+      expect(await response.text()).toBe('fallback-ok')
+      expect(authorizations).toEqual(['Bearer sk-ant-oat01-fallback-access'])
+    },
+  )
+
   // Main below the soft routing threshold but ABOVE the killswitch threshold,
   // with no fallbacks: the killswitch must not hard-block — the request falls
   // through to main as it would with the killswitch disabled.

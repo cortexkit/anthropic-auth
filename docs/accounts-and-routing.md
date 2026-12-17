@@ -44,9 +44,9 @@ Quota shows five-hour, seven-day and model-scoped windows when available. OpenCo
 
 Quota figures use the shared wording, such as `5h 40% left, resets 2h29m` and `7d 70% left, resets 3d23h`. Readings older than fifteen minutes include their age, such as `checked 1d6h ago`. Extra usage is shown as `credits 40% left` or `credits spent`, followed by the amount spent and the monthly limit in your account's currency: `credits 75% left · $25.00/$100.00`, `credits spent · $100.35/$100.00`. Without a limit (or without amounts), only the credit figure is shown. In a narrow OpenCode sidebar, amounts that would make the line too wide are shown without cents (`$1,250/$5,000`), and the collapsed sidebar's one-line form is unchanged.
 
-`quota_minimum_remaining_five_hour` and `quota_minimum_remaining_seven_day` are minimum **remaining** percentages, not usage percentages (`5h` and `1w` are menu aliases). `quota_fail_closed_on_unknown_quota` controls unknown readings where no positive killswitch floor applies. Killswitch thresholds are separate hard blocks:
+`quota_minimum_remaining_five_hour` and `quota_minimum_remaining_seven_day` are minimum **remaining** percentages, not usage percentages (`5h` and `1w` are menu aliases). `quota_fail_closed_on_unknown_quota` controls unknown readings where no positive killswitch floor applies. A successful usage check with no five-hour, seven-day or model-scoped windows and no extra usage counts as **no plan limits**, not unknown quota. Limits reported in later checks or response headers apply as usual. Killswitch thresholds are separate hard blocks:
 
-- A positive five-hour or seven-day floor blocks missing readings for that window regardless of `failClosedOnUnknownQuota`.
+- A positive five-hour or seven-day floor blocks unknown readings for that window regardless of `failClosedOnUnknownQuota`. It does not require a window that the usage check shows does not apply.
 - A positive `scoped` minimum-remaining percentage blocks missing model-specific quota information. An explicitly empty scoped-window list means no separate window applies.
 - OpenCode and Pi can edit killswitch thresholds in **Limits**.
 

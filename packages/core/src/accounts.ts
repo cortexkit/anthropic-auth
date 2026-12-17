@@ -1305,7 +1305,7 @@ export function quotaSnapshotPassesPolicy(
   const thresholds = getQuotaMinimumRemainingThresholds(storage)
   let sawUnknownWindow = false
   for (const key of ['five_hour', 'seven_day'] as const) {
-    if (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota)) continue
+    if (quotaPollOmitsWindow(quota, key)) continue
     const window = quota?.[key]
     if (includeWindow && !includeWindow(window)) continue
     if (!window || !Number.isFinite(window.remainingPercent)) {
@@ -1317,7 +1317,17 @@ export function quotaSnapshotPassesPolicy(
   return !sawUnknownWindow || !failClosedOnUnknownQuota(storage)
 }
 
-/** A poll's omitted session window is evidence, unlike a partial header harvest. */
+function quotaSnapshotHasPollClock(
+  quota: OAuthQuotaSnapshot | undefined,
+): quota is OAuthQuotaSnapshot & { checkedAt: number } {
+  return Boolean(
+    (quota?.source === 'poll' || quota?.fieldSources?.five_hour === 'poll') &&
+      Number.isFinite(quota.checkedAt) &&
+      (quota.checkedAt ?? 0) > 0,
+  )
+}
+
+/** A weekly-only poll proves there's no separate session window. */
 export function quotaSnapshotOmitsFiveHour(
   quota: OAuthQuotaSnapshot | undefined,
 ): quota is OAuthQuotaSnapshot & {
@@ -1326,12 +1336,30 @@ export function quotaSnapshotOmitsFiveHour(
   seven_day: AccountQuotaWindow
 } {
   return Boolean(
-    (quota?.source === 'poll' || quota?.fieldSources?.five_hour === 'poll') &&
-      quota &&
-      !quota.five_hour &&
-      quota.seven_day &&
-      Number.isFinite(quota.checkedAt) &&
-      (quota.checkedAt ?? 0) > 0,
+    quotaSnapshotHasPollClock(quota) && !quota.five_hour && quota.seven_day,
+  )
+}
+
+/** Only a successful poll can show that the plan has no quota windows. */
+export function quotaSnapshotHasNoLimits(
+  quota: OAuthQuotaSnapshot | undefined,
+) {
+  return (
+    quotaSnapshotHasPollClock(quota) &&
+    !quota.five_hour &&
+    !quota.seven_day &&
+    !quota.scoped?.length &&
+    !quota.extraUsage
+  )
+}
+
+function quotaPollOmitsWindow(
+  quota: OAuthQuotaSnapshot | undefined,
+  key: QuotaWindowName,
+) {
+  return (
+    quotaSnapshotHasNoLimits(quota) ||
+    (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota))
   )
 }
 
@@ -1416,7 +1444,7 @@ export function killswitchPassesPolicy(
   const thresholds = getKillswitchThresholdsForAccount(storage, accountId)
   let sawUnknownWindow = false
   for (const key of ['five_hour', 'seven_day'] as const) {
-    if (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota)) continue
+    if (quotaPollOmitsWindow(quota, key)) continue
     const window = quota?.[key]
     if (includeWindow && !includeWindow(window)) continue
     // Each configured floor needs its own reading. A present window below

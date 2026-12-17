@@ -335,6 +335,68 @@ test('Ultra unknown local quota still refuses OpenCode 2 under fail-closed', asy
   }
 })
 
+test.each(['main-first', 'sticky-balanced'] as const)(
+  'OpenCode 2 admits a no-limits poll with default quota policy in %s',
+  async (mode) => {
+    const fixture = await local()
+    await fixture.store.updateSettings((settings) => ({
+      ...settings,
+      quota: {},
+      routing: { mode },
+    }))
+    const reply = mock(() => ({
+      five_hour: null,
+      seven_day: null,
+      limits: [],
+      extra_usage: null,
+    }))
+    const native = sourceWithQuotaReply(fixture, reply)
+    expect(await native.chooseAccount(scope)).toBe('main')
+    expect(reply).toHaveBeenCalledTimes(1)
+  },
+)
+
+test('OpenCode 2 reuses a vault no-limits poll across requests when Insula has no weekly window', async () => {
+  const getUsage = mock(async () => ({
+    result: [
+      {
+        provider: 'claude',
+        account: identity,
+        fetchedAt: new Date().toISOString(),
+        source: 'vault',
+        usage: {},
+      },
+    ],
+    completeProviders: ['claude'],
+  }))
+  const fixture = await vault([7], identity, undefined, undefined, {
+    install(client) {
+      client.insula = {
+        connectionFile: `no-limits-${crypto.randomUUID()}.json`,
+        getUsage,
+      }
+    },
+    setTimeout,
+    clearTimeout,
+  })
+  await fixture.store.updateSettings((settings) => ({ ...settings, quota: {} }))
+  const watch = fixture.runtime.vault.watch({ intervalMs: 300_000 })
+  try {
+    await watch.ready
+    expect(getUsage).toHaveBeenCalledTimes(1)
+    const reply = mock(() => ({}))
+    const native = sourceWithQuotaReply(fixture, reply)
+    const first = await native.chooseAccount(scope)
+    expect(reply).toHaveBeenCalledTimes(1)
+    const next = await native.chooseAccount({ ...scope, sessionID: 'other' })
+    expect(reply).toHaveBeenCalledTimes(1)
+    expect(first).toBe('main')
+    expect(next).toBe('main')
+  } finally {
+    watch.close()
+  }
+})
+
 test('Ultra paid API authorization still requires a fresh weekly reading', async () => {
   const fixture = await local()
   await fixture.runtime.addApi({
@@ -4816,7 +4878,10 @@ const paidRetry = {
 const paidScope = { ...scope, hostRequestId: 'paid-owner' }
 const futureQuotaReset = () => new Date(Date.now() + 3600_000).toISOString()
 function sourceWithQuotaReply(
-  { runtime, paths }: Awaited<ReturnType<typeof local>>,
+  {
+    runtime,
+    paths,
+  }: Pick<Awaited<ReturnType<typeof local>>, 'runtime' | 'paths'>,
   reply: () =>
     | Record<string, unknown>
     | Promise<Record<string, unknown>> = () => ({
@@ -9254,6 +9319,30 @@ describe('OC2 source over actual native services', () => {
     if (api?.route !== 'api')
       throw new Error('Confirmed exhaustion did not admit API route')
     expect(api.headers['x-api-key']).toBe('synthetic-api-key')
+  })
+
+  test('a no-limits poll admits the subscription but does not open a paid API key', async () => {
+    const fixture = await local()
+    await fixture.store.updateSettings((settings) => ({
+      ...settings,
+      quota: {},
+    }))
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const reply = mock(() => ({}))
+    const native = sourceWithQuotaReply(fixture, reply)
+    const subscribed = await native.chooseAccount(scope)
+    reply.mockClear()
+    expect(
+      await native.chooseAccount(paidRetry, paidScope.hostRequestId),
+    ).not.toBe('paid')
+    expect(reply).toHaveBeenCalled()
+    expect(await native.authorizeAccount(paidScope, 'paid')).toBeUndefined()
+    expect(subscribed).toBe('main')
   })
 
   test.each(['past reset', 'future reset', 'room and a failed save'] as const)(
