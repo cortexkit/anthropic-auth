@@ -5874,8 +5874,9 @@ export function streamCortexKitAnthropic(
         if (event.type === 'message_start') {
           // Keep the requested model in the transcript so Pi replays signed
           // thinking on the next turn, even when Anthropic serves a fallback model.
-          // The joiner only forwards the original message_start. If the retry
-          // has already committed, keep the answering response's ID instead.
+          // A refusal-fallback retry reaches Pi as one joined stream that keeps
+          // the refused attempt's message_start. If the retry has already
+          // committed, keep the answering response's ID instead.
           output.responseId = retryResponseId ?? event.message?.id
           recordCacheUsage?.(event.message?.usage)
           updateUsage(model, output, event.message?.usage)
