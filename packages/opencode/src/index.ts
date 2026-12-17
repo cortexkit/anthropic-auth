@@ -223,6 +223,7 @@ import {
   quotaPollProvesGeneralExhaustion,
   quotaRefusalTiming,
   quotaSnapshotCheckedAt,
+  quotaSnapshotHasNoLimits,
   quotaSnapshotHasStandardWindows,
   quotaSnapshotModelScopeIsExhausted,
   quotaSnapshotPassesModelScope,
@@ -9941,20 +9942,22 @@ const anthropicAuthPlugin = async (
                 const quotaState: QuotaState = quota
                   ? { kind: 'known', quota }
                   : { kind: 'unknown' }
+                const policyQuota =
+                  quota ??
+                  (quotaSnapshotHasNoLimits(route.quota)
+                    ? route.quota
+                    : undefined)
                 const passesKillswitch =
                   !isKillswitchEnabled(latestStorage) ||
                   killswitchPassesPolicy(
-                    quotaState.kind === 'known' ? quotaState.quota : undefined,
+                    policyQuota,
                     latestStorage,
                     accountId,
                     input.requestedModelId,
                   )
                 const passes =
                   passesKillswitch &&
-                  quotaSnapshotPassesPolicy(
-                    quotaState.kind === 'known' ? quotaState.quota : undefined,
-                    latestStorage,
-                  ) &&
+                  quotaSnapshotPassesPolicy(policyQuota, latestStorage) &&
                   (quotaState.kind === 'unknown' ||
                     (quotaSnapshotPassesModelScope(
                       quotaState.quota,

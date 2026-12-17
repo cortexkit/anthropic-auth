@@ -11,6 +11,7 @@ import {
   type AccountSettingsReaderInput,
   killswitchPassesPolicy,
   type OAuthQuotaSnapshot,
+  quotaSnapshotOmitsFiveHour,
   quotaSnapshotPassesPolicy,
 } from '../accounts.ts'
 import {
@@ -268,9 +269,8 @@ describe('quota policy on joined rows, against 2.17.1 and the newest evidence', 
     expect(pass(newestEvidence(history))).toBe(true)
   })
 
-  // Accepted relaxation F2(c): a poll that read no standard
-  // window proves nothing about the five-hour limit, so an older weekly-only
-  // poll's proof of absence stands. 2.17.1 refused that older poll.
+  // The join keeps the older weekly window and its proof of five-hour
+  // absence. The 2.17.1 merge discarded the older reading altogether.
   test('F2(c): an older weekly-only poll proves five-hour absence under a newer windowless poll', () => {
     const history = [
       pollReading(400, { scoped: [] }),
@@ -279,8 +279,14 @@ describe('quota policy on joined rows, against 2.17.1 and the newest evidence', 
     const storage = killswitch({ five_hour: 50 }, true)
     const pass = (row: OAuthQuotaSnapshot) =>
       killswitchPassesPolicy(row, storage, undefined, undefined, NOW)
-    expect(pass(storeWithReleased(history))).toBe(false)
-    expect(pass(storeWithJoin(history))).toBe(true)
+    const releasedRow = storeWithReleased(history)
+    expect(releasedRow.seven_day).toBeUndefined()
+    // Both rows now pass, but the released merge only kept the empty poll.
+    expect(pass(releasedRow)).toBe(true)
+    const joined = storeWithJoin(history)
+    expect(joined.seven_day).toEqual(quotaWindow(10, 100))
+    expect(quotaSnapshotOmitsFiveHour(joined)).toBe(true)
+    expect(pass(joined)).toBe(true)
     expect(pass(newestEvidence(history))).toBe(true)
   })
 })

@@ -5,6 +5,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 ## Unreleased
 
 - OpenCode 1 no longer adds the plugin's internal headers to requests for other providers.
+- Claude accounts whose usage check reports no limits (such as Enterprise plans with only a spend limit) are now used instead of refused. Addresses #1067.
 
 ## 2.25.0
 
