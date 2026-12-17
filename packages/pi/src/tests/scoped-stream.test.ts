@@ -7933,6 +7933,37 @@ test('first Pi request after a 1.x vault upgrade uses legacy fallback-first befo
   expect(await readFile(f.path, 'utf8')).toBe(legacy)
 })
 
+test('refresh_failed: Pi sends with a kept receipt but SDK warm refuses it', async () => {
+  const f = await fixture()
+  const sent: string[] = []
+  globalThis.fetch = Object.assign(
+    async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      sent.push(new Headers(init?.headers).get('authorization') ?? '')
+      return success()
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const turn = (maxTokens?: number) =>
+    streamCortexKitAnthropic(model, context, {
+      sessionId: 'pi-vault-refresh',
+      maxTokens,
+    }).result()
+  expect((await turn()).stopReason).toBe('stop')
+  let reads = 0
+  f.client.getScoped = async () => {
+    reads++
+    throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+  }
+  expect((await turn()).stopReason).toBe('stop')
+  expect(reads).toBe(1)
+  expect((await turn(1)).stopReason).toBe('error')
+  expect(reads).toBe(2)
+  expect(sent).toEqual([
+    'Bearer vault-test-access-1',
+    'Bearer vault-test-access-1',
+  ])
+})
+
 test('Pi serves through a vault outage without local token rescue', async () => {
   const f = await fixture()
   const sent: string[] = []

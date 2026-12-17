@@ -28,6 +28,7 @@ import {
   type NativeAccountRuntimeOptions,
   type NativeAccountSnapshot,
   type NativeAccountView,
+  type NativeCustodyAuthorizeOptions,
   type NativeCustodyClient,
   type NativeCustodyReceipt,
   type NativeCustodyReporterSource,
@@ -620,6 +621,7 @@ export class PiNativeRuntime {
     intent: 'serve' | 'foreground' | 'cachekeep' | 'background' = 'serve',
     routingChoice?: RoutingChoice,
     resumeRoutingHold = false,
+    vaultOptions?: NativeCustodyAuthorizeOptions,
   ): Promise<PiNativeAttempt> {
     const background = intent === 'cachekeep'
     const heldChoice =
@@ -681,7 +683,13 @@ export class PiNativeRuntime {
         : new Error('Pi native quota policy refused the OAuth route')
     if (snapshot.mode === 'claustrum') {
       const receipt = await runtime
-        .authorizeVault(routeId, signal)
+        .authorizeVault(
+          routeId,
+          signal,
+          background || intent === 'background'
+            ? { refreshRetry: false }
+            : vaultOptions,
+        )
         .catch((error) => {
           const refusal = background && nativeAccountRefusal(error)
           throw refusal || error

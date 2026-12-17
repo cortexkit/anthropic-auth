@@ -163,6 +163,7 @@ import {
   type NativeAccountRuntimeOptions,
   type NativeAccountSnapshot,
   type NativeAccountView,
+  type NativeCustodyAuthorizeOptions,
   type NativeCustodyClient,
   NativeCustodyError,
   type NativeCustodyReceipt,
@@ -2011,6 +2012,7 @@ const anthropicAuthPlugin = async (
     accountSnapshot?: NativeAccountSnapshot,
     routingSessionId?: string,
     foreground?: boolean,
+    vaultOptions?: NativeCustodyAuthorizeOptions,
   ): Promise<NativeOAuthAuthorization> {
     assertNativeEnvironment()
     signal?.throwIfAborted()
@@ -2106,7 +2108,13 @@ const anthropicAuthPlugin = async (
     let result: NativeOAuthAuthorization
     if (account.source === 'vault') {
       const receipt = await nativeAccounts
-        .authorizeVault(routeId, signal)
+        .authorizeVault(
+          routeId,
+          signal,
+          foreground === false || intent === 'cachekeep' || intent === 'prime'
+            ? { refreshRetry: false }
+            : vaultOptions,
+        )
         .catch((error) => {
           signal?.throwIfAborted()
           if (intent === 'cachekeep') {
@@ -2258,7 +2266,9 @@ const anthropicAuthPlugin = async (
       throw new Error('Native OAuth account is unavailable')
     const fence =
       account.source === 'vault'
-        ? await nativeAccounts.authorizeVault(routeId, signal)
+        ? await nativeAccounts.authorizeVault(routeId, signal, {
+            refreshRetry: false,
+          })
         : await nativeAccounts.captureLocalSubject(routeId)
     if (!(await nativeAccounts.resetBackoff(routeId, fence)))
       throw new Error('Native reset fence changed')
@@ -4188,7 +4198,17 @@ const anthropicAuthPlugin = async (
   }> {
     if (!latestGetActivation || !(await latestGetActivation()).active)
       throw new Error('Native main OAuth activation is not available')
-    const credential = await authorizeOAuth('main', signal)
+    const credential = await authorizeOAuth(
+      'main',
+      signal,
+      undefined,
+      undefined,
+      'serve',
+      undefined,
+      undefined,
+      undefined,
+      { refreshRetry: false },
+    )
     return { ...credential, credentialAccountId: credential.accountIdentity }
   }
 
@@ -4539,7 +4559,20 @@ const anthropicAuthPlugin = async (
         (!latestGetActivation || !(await latestGetActivation()).active)
       )
         return undefined
-      return evidenceForPrime(accountId, await authorizeOAuth(accountId))
+      return evidenceForPrime(
+        accountId,
+        await authorizeOAuth(
+          accountId,
+          undefined,
+          undefined,
+          undefined,
+          'serve',
+          undefined,
+          undefined,
+          undefined,
+          { refreshRetry: false },
+        ),
+      )
     },
     refreshQuota: async (accountId) => {
       if (accountId === 'main') return refreshPrimeMainQuota()
@@ -6731,6 +6764,7 @@ const anthropicAuthPlugin = async (
           modelId?: string,
           signal?: AbortSignal,
           deferCredential = false,
+          laneStartRequest = false,
         ) => {
           const currentActivation = await hostGetAuth()
           if (currentActivation.type !== 'oauth')
@@ -6895,6 +6929,9 @@ const anthropicAuthPlugin = async (
               modelId,
               'serve',
               primarySnapshot,
+              undefined,
+              undefined,
+              laneStartRequest ? { refreshRetry: false } : undefined,
             )
           } catch (error) {
             if (error instanceof NativeUnsupportedCredentialError) throw error
@@ -6939,6 +6976,11 @@ const anthropicAuthPlugin = async (
                     signal,
                     undefined,
                     modelId,
+                    'serve',
+                    undefined,
+                    undefined,
+                    undefined,
+                    laneStartRequest ? { refreshRetry: false } : undefined,
                   )
                   denied = undefined
                 } catch (retryError) {
@@ -7944,6 +7986,7 @@ const anthropicAuthPlugin = async (
                 undefined,
                 relayAffinity ?? undefined,
                 !laneStartRequest,
+                retryFromVault ? { refreshRetry: false } : undefined,
               )
               await requireCurrentNativeActivation(separateLocalLogin)
               init?.signal?.throwIfAborted()
@@ -8291,6 +8334,12 @@ const anthropicAuthPlugin = async (
                     undefined,
                     model,
                     'serve',
+                    undefined,
+                    undefined,
+                    undefined,
+                    laneStartRequest || retryFromVault
+                      ? { refreshRetry: false }
+                      : undefined,
                   )
                   await requireCurrentNativeActivation(separateLocalLogin)
                   const currentRelay =
@@ -9356,7 +9405,17 @@ const anthropicAuthPlugin = async (
               if (!accessToken || !accountIdentity) {
                 // Bind a deferred or newly selected main login without
                 // granting admission for the refused model on that login.
-                const primary = await authorizeOAuth('main', signal)
+                const primary = await authorizeOAuth(
+                  'main',
+                  signal,
+                  undefined,
+                  undefined,
+                  'serve',
+                  undefined,
+                  undefined,
+                  undefined,
+                  { refreshRetry: false },
+                )
                 if (
                   accountIdentity &&
                   (!primary.accountIdentity ||
@@ -10591,6 +10650,7 @@ const anthropicAuthPlugin = async (
                 credentialModelId,
                 init?.signal ?? undefined,
                 true,
+                laneStartRequest,
               )
               trace.mark('get_auth', {
                 ms: roundMs(nowMs() - authStart),
@@ -12498,7 +12558,12 @@ const anthropicAuthPlugin = async (
               if (auth.deferred) {
                 Object.assign(
                   auth,
-                  await getAuth(credentialModelId, init?.signal ?? undefined),
+                  await getAuth(
+                    credentialModelId,
+                    init?.signal ?? undefined,
+                    false,
+                    laneStartRequest,
+                  ),
                 )
                 if (auth.access) {
                   const resolution = await resolveMainQuotaAccountIdentity(
@@ -12530,6 +12595,11 @@ const anthropicAuthPlugin = async (
                       init?.signal ?? undefined,
                       undefined,
                       credentialModelId,
+                      'serve',
+                      undefined,
+                      undefined,
+                      undefined,
+                      laneStartRequest ? { refreshRetry: false } : undefined,
                     )
                     const scopedAttempt = credential.scopedAttempt
                     if (!scopedAttempt)

@@ -73,7 +73,9 @@ class PiPrime {
         if (account?.type !== 'oauth') return undefined
         const fence =
           account.source === 'vault'
-            ? await runtime.authorizeVault(accountId, signal)
+            ? await runtime.authorizeVault(accountId, signal, {
+                refreshRetry: false,
+              })
             : await runtime
                 .authorizeLocal(accountId, { signal })
                 .then((credential) =>

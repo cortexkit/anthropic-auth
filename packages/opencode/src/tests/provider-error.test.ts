@@ -32,6 +32,7 @@ import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
 import type { TestGate } from '../../../core/src/tests/test-lifetime.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
+import { LANE_START_REQUEST_HEADER } from '../lane-start.ts'
 import {
   createStrippedStream,
   NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
@@ -548,6 +549,7 @@ async function sendNative(
   sessionId: string,
   toolNames?: string[],
   streaming = true,
+  laneStart = false,
 ) {
   const loader = plugin.auth?.loader
   if (!loader) throw new Error('Plugin did not install its auth loader')
@@ -565,6 +567,7 @@ async function sendNative(
       headers: {
         'content-type': 'application/json',
         'x-session-affinity': sessionId,
+        ...(laneStart && { [LANE_START_REQUEST_HEADER]: '1' }),
       },
       body: JSON.stringify({
         model: 'claude-sonnet-4-6',
@@ -879,6 +882,78 @@ test('OC1 vault direct HTTP error omits the send credential and keeps status and
   expect(seen.status, seen.text).toBe(400)
   expectScrubbed(seen.text, [vaultAccess(1)])
   expect(seen.text).toContain('invalid_request_error')
+})
+
+test('refresh_failed: OC1 sends with a kept receipt', async () => {
+  const { owner, client } = await vaultFixture()
+  const plugin = await createPlugin(owner, client)
+  const sent: string[] = []
+  owner.network.current = async (_url, init) => {
+    sent.push(authorizationOf(init))
+    return Response.json({ content: [], usage: {} })
+  }
+  const turn = () =>
+    visible(sendNative(owner, plugin, 'oc1-refresh', undefined, false))
+  expect((await turn()).status).toBe(200)
+  let reads = 0
+  client.getScoped = async () => {
+    reads++
+    throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+  }
+  const result = await turn()
+  expect(result.status, result.text).toBe(200)
+  expect(sent).toEqual([`Bearer ${vaultAccess(1)}`, `Bearer ${vaultAccess(1)}`])
+  expect(reads).toBeGreaterThan(0)
+})
+
+test('refresh_failed: OC1 lane start refuses instead of sending with a kept receipt', async () => {
+  const { owner, client } = await vaultFixture()
+  const plugin = await createPlugin(owner, client)
+  let sends = 0
+  owner.network.current = async () => {
+    sends++
+    return Response.json({ content: [], usage: {} })
+  }
+  expect(
+    (await visible(sendNative(owner, plugin, 'oc1-lane', undefined, false)))
+      .status,
+  ).toBe(200)
+  const get = client.getScoped
+  let reads = 0
+  client.getScoped = async (input) => {
+    // Both main-account admissions may ask the vault; neither should wait.
+    if (++reads <= 2)
+      throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+    return get(input)
+  }
+  const result = await visible(
+    sendNative(owner, plugin, 'oc1-lane', undefined, false, true),
+  )
+  expect(result.text).toContain('Native custody refused: unavailable')
+  expect(reads).toBe(2)
+  expect(sends).toBe(1)
+})
+
+test('refresh_failed: OC1 Prime evidence refuses a usable kept receipt', async () => {
+  const { owner, client } = await vaultFixture()
+  const plugin = await createPlugin(owner, client)
+  const loader = plugin.auth?.loader
+  if (!loader) throw new Error('Plugin did not install its auth loader')
+  await loader(async () => custodyTombstoneOAuth('anthropic'), provider)
+  const { primeManager } = getPluginTestHandles(plugin)
+  if (!(primeManager instanceof PrimeManager))
+    throw new Error('Missing Prime manager')
+  const { getAccountEvidence } = primeManager.options
+  expect(await getAccountEvidence('main')).toBeDefined()
+  let reads = 0
+  client.getScoped = async () => {
+    reads++
+    throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+  }
+  await expect(getAccountEvidence('main')).rejects.toMatchObject({
+    code: 'unavailable',
+  })
+  expect(reads).toBe(1)
 })
 
 test('OC1 vault streamed error omits the send credential', async () => {

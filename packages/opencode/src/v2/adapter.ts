@@ -243,6 +243,8 @@ export type NativeAnthropicAuthorization<P> =
       readonly identity?: ClaudeCodeIdentity
       /** The raw assertion, separate from the roster identity, for a vault send. */
       readonly assertedAccountIdentity?: string
+      /** Repeating a warm-up or a post-401 send must not wait on vault refresh failures. */
+      readonly skipVaultRefreshRetry?: boolean
       /** Additional OAuth request headers; authorization and x-api-key edits are ignored so they cannot replace the authorized bearer. */
       readonly headers?: HeaderEdits
       readonly provenance: P
@@ -295,6 +297,7 @@ export interface NativeAnthropicSendScope extends RequestScope, HookSignal {
   readonly extraSend?: {
     readonly kind: 'refusal' | 'thread' | 'source-resend'
     readonly credentialId: string
+    readonly skipVaultRefreshRetry?: boolean
     /**
      * The host attempt making the extra send. A routing hold that attempt
      * claimed admits its requested-model resend after a fallback target's 400.
@@ -811,6 +814,7 @@ interface PendingSend {
   readonly dispatch?: NativeAnthropicDispatch
   readonly apiHeaders?: HeaderEdits
   readonly oauthHeaders?: HeaderEdits
+  readonly skipVaultRefreshRetry?: boolean
   readonly gateway?: ClaudeGateway
 }
 
@@ -1591,6 +1595,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         },
         dispatch: auth.dispatch,
         oauthHeaders: auth.headers,
+        skipVaultRefreshRetry: auth.skipVaultRefreshRetry,
         ...(auth.gateway ? { gateway: auth.gateway } : {}),
       })
       const extra = lowerCaseEdits(auth.headers)
@@ -2503,6 +2508,9 @@ export function createNativeAnthropicAdapter<Q, P>(
         kind,
         credentialId: send.oauth.credentialId,
         attemptId: attempt.attemptId,
+        skipVaultRefreshRetry:
+          send.skipVaultRefreshRetry ||
+          correlation[LANE_START_REQUEST_HEADER] === '1',
       }
       // The resend belongs to the request that made the refused send, so it
       // answers to that request's removed logins and no other request's.

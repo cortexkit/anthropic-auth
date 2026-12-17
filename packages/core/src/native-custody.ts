@@ -321,6 +321,11 @@ export type NativeCustodyRetry =
       code?: NativeCustodyErrorCode
     }
 
+export interface NativeCustodyAuthorizeOptions {
+  /** Set false for auxiliary reads that should refuse on a vault refresh failure. */
+  refreshRetry?: boolean
+}
+
 export interface NativeCustody {
   /** Authority lifetime only; replacing a relay does not retire issued tokens. */
   readonly generation?: number
@@ -329,6 +334,7 @@ export interface NativeCustody {
   authorize: (
     identity: NativeCustodyIdentity,
     signal?: AbortSignal,
+    options?: NativeCustodyAuthorizeOptions,
   ) => Promise<NativeCustodyReceipt>
   reportFailure: (
     receipt: NativeCustodyReceipt,
@@ -787,7 +793,7 @@ export function createNativeCustody(
         check(signal)
         return inventory
       }, signal),
-    authorize: (identity, signal) =>
+    authorize: (identity, signal, authorizeOptions) =>
       run(async () => {
         // Capture only route fields before awaiting common-auth authorization.
         // Caller extras cannot override OAuth, and later mutation cannot move the route.
@@ -812,6 +818,8 @@ export function createNativeCustody(
             credentialType: 'oauth',
           },
           signal,
+          undefined,
+          authorizeOptions,
         )
         check(signal)
         receipts.set(receipt, generation)
@@ -855,6 +863,7 @@ export function createNativeCustody(
               served.expectedAccountIdentity ?? served.assertedAccountIdentity,
           },
           signal,
+          { refreshRetry: false },
         )
       } catch (error) {
         check(signal)

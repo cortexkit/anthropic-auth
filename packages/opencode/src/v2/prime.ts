@@ -293,7 +293,9 @@ export function createNativePrime(options: {
       )
         return undefined
       if (account.source === 'vault') {
-        const receipt = await runtime.authorizeVault(accountId, abort.signal)
+        const receipt = await runtime.authorizeVault(accountId, abort.signal, {
+          refreshRetry: false,
+        })
         return primeAccountEvidence(runtime, accountId, receipt)
       }
       const credential = await runtime.authorizeLocal(accountId, {

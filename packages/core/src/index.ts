@@ -123,6 +123,7 @@ export {
 export * from './native-credential-validation.ts'
 export type {
   NativeCustody,
+  NativeCustodyAuthorizeOptions,
   NativeCustodyClient,
   NativeCustodyErrorCode,
   NativeCustodyIdentity,

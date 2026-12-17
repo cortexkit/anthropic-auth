@@ -244,6 +244,76 @@ describe('historical custody controls (12 B1 + 1 migration)', () => {
     ])
   })
 
+  test('refresh_failed: aborting one waiter leaves the shared vault retry running', async () => {
+    const clock = vaultOutageClock(1_000)
+    const f = fixture({
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+    })
+    const read = f.client.getScoped
+    const release = deferred<void>()
+    const controller = new AbortController()
+    const reason = new Error('request ended')
+    let recover = false
+    let recoveryReads = 0
+    f.client.getScoped = async (input) => {
+      if (!recover)
+        throw new ClaustrumCredentialError(
+          'refresh_failed',
+          'transient',
+          'retry',
+        )
+      recoveryReads++
+      await release.promise
+      return read(input)
+    }
+
+    const cancelled = f.custody.authorize(identity, controller.signal)
+    const survivor = f.custody.authorize(identity)
+    const both = Promise.allSettled([cancelled, survivor])
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      recover = true
+      clock.run(250)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(recoveryReads).toBe(1)
+      controller.abort(reason)
+      await expect(cancelled).rejects.toBe(reason)
+      release.resolve()
+      expect((await survivor).accessToken).toBe(bearer)
+      expect(recoveryReads).toBe(1)
+    } finally {
+      release.resolve()
+      f.custody.close()
+      await both
+    }
+  })
+
+  test('refresh_failed: custody 401 re-authorization refuses a usable kept receipt', async () => {
+    const f = fixture()
+    try {
+      const served = await f.custody.authorize(identity)
+      let reads = 0
+      f.client.getScoped = async () => {
+        reads++
+        throw new ClaustrumCredentialError(
+          'refresh_failed',
+          'transient',
+          'retry',
+        )
+      }
+      expect(await f.custody.prepareRetry(served)).toEqual({
+        retry: false,
+        reason: 'reauthorize-failed',
+        code: 'unavailable',
+      })
+      expect(reads).toBe(1)
+    } finally {
+      f.custody.close()
+    }
+  })
+
   test('bearer hidden from receipt JSON and spread', async () => {
     const f = fixture()
     const receipt = await f.custody.authorize(identity)

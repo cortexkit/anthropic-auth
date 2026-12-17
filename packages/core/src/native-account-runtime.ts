@@ -51,6 +51,7 @@ import {
 } from './native-command-effects.ts'
 import { nativeLocalCredentialValidationMatches } from './native-credential-validation.ts'
 import {
+  type NativeCustodyAuthorizeOptions,
   NativeCustodyError,
   type NativeCustodyReceipt,
 } from './native-custody.ts'
@@ -296,6 +297,7 @@ export interface NativeAccountRuntime {
   authorizeVault(
     routeId: string,
     signal?: AbortSignal,
+    options?: NativeCustodyAuthorizeOptions,
   ): Promise<NativeCustodyReceipt>
   loginOAuth(input: {
     routeId: string
@@ -453,7 +455,8 @@ export function acquireNativeAccountRuntime(
     peek: () => use().peek?.(),
     authorizeLocal: (id, request) => use().authorizeLocal(id, request),
     authorizeApi: (id, signal) => use().authorizeApi(id, signal),
-    authorizeVault: (id, signal) => use().authorizeVault(id, signal),
+    authorizeVault: (id, signal, options) =>
+      use().authorizeVault(id, signal, options),
     loginOAuth: (input) => use().loginOAuth(input),
     putAccount: (input) => use().putAccount(input),
     addApi: (input) => use().addApi(input),
@@ -1593,9 +1596,9 @@ function buildNativeAccountRuntime(
         },
       }
     },
-    authorizeVault: (id, signal) => {
+    authorizeVault: (id, signal, options) => {
       check(signal)
-      return vault.authorize(id, signal)
+      return vault.authorize(id, signal, options)
     },
     async loginOAuth(input) {
       const snapshot = await runtime.read()
