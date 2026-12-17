@@ -394,17 +394,17 @@ export function createNativeCustody(
   let generation = 0
   const warnedInventories = new Set<string>()
 
-  function observeInventory<T extends { undecodableRows?: readonly string[] }>(
-    inventory: T,
-  ): T {
+  function observeInventory(inventory: {
+    undecodableRows?: readonly string[]
+  }) {
     const rows = inventory.undecodableRows
-    if (!logger || !rows?.length) return inventory
+    if (!logger || !rows?.length) return
     const entries = [...new Set(rows)].sort()
     // Keep only a fingerprint for deduplication: the entries contain credential ids.
     const fingerprint = createHash('sha256')
       .update(JSON.stringify(entries))
       .digest('hex')
-    if (warnedInventories.has(fingerprint)) return inventory
+    if (warnedInventories.has(fingerprint)) return
     warnedInventories.add(fingerprint)
     const codes = new Set(
       entries.map((entry) => {
@@ -419,15 +419,21 @@ export function createNativeCustody(
       count: rows.length,
       codes: [...codes].sort(),
     })
-    return inventory
+  }
+
+  function observeListing<T extends { undecodableRows?: readonly string[] }>(
+    listing: Promise<T>,
+  ): Promise<T> {
+    if (logger) void listing.then(observeInventory).catch(() => {})
+    return listing
   }
 
   function connectHosted() {
     const owned = connectVaultHost('anthropic-auth')
     const listScoped = owned.listScoped.bind(owned)
-    // Observe the reply without replacing the object that proves host authority.
-    owned.listScoped = async (...args) =>
-      observeInventory(await listScoped(...args))
+    // Keep the host-branded client and the original promise so logging doesn't
+    // delay the switch to a relay that has answered its inventory probe.
+    owned.listScoped = (...args) => observeListing(listScoped(...args))
     return owned
   }
 
@@ -675,8 +681,8 @@ export function createNativeCustody(
     const ScopedCustody = hosted ? HostedCustody : ClaustrumScopedCustody
     return new ScopedCustody({
       client: hostClient ?? {
-        listScoped: async (token) =>
-          observeInventory(await scoped((owned) => owned.listScoped(token))),
+        listScoped: (token) =>
+          observeListing(scoped((owned) => owned.listScoped(token))),
         getScoped: (input) => scoped((owned) => owned.getScoped(input)),
         reportAuthFailureScoped: (input) =>
           scoped((owned) => owned.reportAuthFailureScoped(input)),

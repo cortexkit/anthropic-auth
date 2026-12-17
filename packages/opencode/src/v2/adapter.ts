@@ -2508,9 +2508,10 @@ export function createNativeAnthropicAdapter<Q, P>(
         kind,
         credentialId: send.oauth.credentialId,
         attemptId: attempt.attemptId,
-        skipVaultRefreshRetry:
-          send.skipVaultRefreshRetry ||
-          correlation[LANE_START_REQUEST_HEADER] === '1',
+        ...((send.skipVaultRefreshRetry ||
+          correlation[LANE_START_REQUEST_HEADER] === '1') && {
+          skipVaultRefreshRetry: true,
+        }),
       }
       // The resend belongs to the request that made the refused send, so it
       // answers to that request's removed logins and no other request's.

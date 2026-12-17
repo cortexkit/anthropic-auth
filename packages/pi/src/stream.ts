@@ -2495,17 +2495,17 @@ async function sendAnthropicRequestAttempt(
         const heldResend = !refusalRetry && underHeldAdmission()
         const routingChoice =
           refusalRetry || heldResend ? options.routingChoice : undefined
-        const attempt = await native.authorize(
-          routeId,
-          signal,
-          model,
-          'serve',
-          routingChoice,
-          heldResend,
+        const admission = [routeId, signal, model, 'serve'] as const
+        const attempt =
           oauthIntent === 'background' || retried401
-            ? { refreshRetry: false }
-            : undefined,
-        )
+            ? await native.authorize(...admission, routingChoice, heldResend, {
+                refreshRetry: false,
+              })
+            : heldResend
+              ? await native.authorize(...admission, routingChoice, true)
+              : routingChoice
+                ? await native.authorize(...admission, routingChoice)
+                : await native.authorize(...admission)
         const currentRelay =
           refusalRetry && !gateway
             ? await servingRuntime.getRelayConfig()
