@@ -41,6 +41,8 @@ export interface NativeCustodyClient {
       readonly credentialType: string
       readonly serves: readonly string[]
       readonly providerIds: readonly string[]
+      readonly chargeBasis: 'metered_api' | 'subscription_included' | 'unknown'
+      readonly chargeBasisSource: 'override' | 'plan' | 'method' | 'unknown'
       readonly authMethod?: string
       readonly refreshAdapter?: string
       readonly state: string

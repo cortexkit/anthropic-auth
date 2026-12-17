@@ -77,6 +77,8 @@ const row: Row = {
   refreshAdapter: 'anthropic',
   serves: ['anthropic'],
   providerIds: [],
+  chargeBasis: 'unknown',
+  chargeBasisSource: 'unknown',
   operations: ['read'],
   state: 'active',
   recordVersion: 7,

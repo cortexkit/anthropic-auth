@@ -290,6 +290,8 @@ test('published Claustrum client decodes scoped and enrollment replies', async (
         credentialType: 'oauth',
         serves: ['anthropic'],
         providerIds: [],
+        chargeBasis: 'unknown',
+        chargeBasisSource: 'unknown',
         authMethod: undefined,
         refreshAdapter: 'anthropic',
         state: 'active',

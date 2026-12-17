@@ -80,6 +80,8 @@ function client(connectionFile = 'host-relay'): NativeCustodyClient {
           refreshAdapter: 'anthropic',
           serves: ['anthropic'],
           providerIds: [],
+          chargeBasis: 'unknown' as const,
+          chargeBasisSource: 'unknown' as const,
           state: 'active',
           operations: ['read'],
           recordVersion: 7,
