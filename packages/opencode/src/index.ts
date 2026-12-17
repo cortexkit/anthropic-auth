@@ -6495,13 +6495,16 @@ const anthropicAuthPlugin = async (
         sessionID,
         agent,
         message,
+        model,
       }: {
         sessionID: string
         agent?: string
         message: { id: string }
+        model: { providerID: string }
       },
       output: { headers: Record<string, string> },
     ) => {
+      if (model.providerID !== 'anthropic') return
       if (isAuxiliaryAgent(agent))
         output.headers[REQUEST_CLASS_REQUEST_HEADER] = 'auxiliary'
       if (agent === 'title' || agent === 'compaction' || agent === 'summary')

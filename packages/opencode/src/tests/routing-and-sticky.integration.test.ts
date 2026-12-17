@@ -222,7 +222,11 @@ describe('auth.loader', () => {
         'x-session-affinity': sessionId,
       }
       await plugin['chat.headers'](
-        { sessionID: sessionId, message: { id: messageId } },
+        {
+          sessionID: sessionId,
+          message: { id: messageId },
+          model: { providerID: 'anthropic' },
+        },
         { headers },
       )
       expect(headers['x-cortexkit-billing-lineage']).toBeDefined()
