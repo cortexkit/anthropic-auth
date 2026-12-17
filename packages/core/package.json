@@ -31,12 +31,12 @@
     "prepublishOnly": "bun run build"
   },
   "devDependencies": {
-    "@cortexkit/common-auth": "0.71.0"
+    "@cortexkit/common-auth": "0.71.1"
   },
   "dependencies": {
-    "@cortexkit/claustrum-client": "0.27.0",
+    "@cortexkit/claustrum-client": "0.27.1",
     "@cortexkit/private-files": "0.2.2",
-    "@cortexkit/subc-client": "^0.28.0",
+    "@cortexkit/subc-client": "^0.29.0",
     "jsonc-parser": "^3.3.1",
     "xxhash-wasm": "^1.1.0"
   }
