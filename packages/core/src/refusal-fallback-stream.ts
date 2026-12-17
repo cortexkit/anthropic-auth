@@ -44,7 +44,7 @@ export type RefusalFallbackStreamRetry =
   | {
       kind: 'retry'
       response: Response
-      onCommitted?: () => void
+      onCommitted?: (responseId: string | undefined) => void
       onCompleted?: (completion: RefusalFallbackCompletion) => void
       onThinkingDigest?: (digest: string) => void
       onFinished?: () => void
@@ -226,6 +226,7 @@ function createAttempt(maxBytes: number, holdChanged: () => void) {
   const hold = createFallbackResponseHold<Uint8Array>(maxBytes)
   const blocks = new Map<number, Block>()
   let startUsage: Payload | undefined
+  let responseId: string | undefined
   let releasedTool = false
   let started = false
   let refusalBlock = false
@@ -237,9 +238,14 @@ function createAttempt(maxBytes: number, holdChanged: () => void) {
     get startUsage() {
       return startUsage
     },
+    get responseId() {
+      return responseId
+    },
     rememberStart(frame: Frame) {
       started = true
-      startUsage = record(record(frame.payload?.message)?.usage)
+      const message = record(frame.payload?.message)
+      startUsage = record(message?.usage)
+      responseId = typeof message?.id === 'string' ? message.id : undefined
     },
     rememberRefusalBlock() {
       refusalBlock = true
@@ -655,30 +661,13 @@ export function joinRefusalFallbackStream(
     const retrySignal = AbortSignal.any([abort.signal, retryAbort.signal])
     let committed = false
     let pendingTerminal: Frame | undefined
-    let onCommitted: (() => void) | undefined
     let onFinished: (() => void) | undefined
     const stale = new Error('Stale fallback response')
-    const beforeContent = () => {
-      const output: Uint8Array[] = []
-      if (!committed) {
-        if (!isFresh()) throw stale
-        committed = true
-        try {
-          onCommitted?.()
-        } catch {
-          // A host observer cannot interrupt a committed answer.
-        }
-        closeOpen(output)
-        source.clear()
-      }
-      return output
-    }
     try {
       const result = await retry(refusal, retrySignal)
       if (result.kind === 'none') return false
       if (result.kind === 'defer') return 'defer'
       const { response: target } = result
-      onCommitted = result.onCommitted
       onFinished = result.onFinished
       if (!target.ok || retrySignal.aborted || !target.body) {
         void target.body?.cancel().catch(() => {})
@@ -688,6 +677,17 @@ export function joinRefusalFallbackStream(
         provenance = observeThinking(result.onThinkingDigest)
       const attempt = createAttempt(maxBytes, updateHeartbeat)
       retryAttempt = attempt
+      const beforeContent = () => {
+        const output: Uint8Array[] = []
+        if (!committed) {
+          if (!isFresh()) throw stale
+          committed = true
+          notify(result.onCommitted, attempt.responseId)
+          closeOpen(output)
+          source.clear()
+        }
+        return output
+      }
       for await (const frame of readFrames(
         target.body,
         retrySignal,

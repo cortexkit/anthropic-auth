@@ -16,6 +16,7 @@ import {
   setLogLevel,
 } from '../logger.ts'
 import {
+  createServerFallbackBilling,
   createServerSideFallbackStreamRewriter,
   logServedServerFallback,
 } from '../server-fallback.ts'
@@ -133,7 +134,9 @@ test('provider fallback billing reads the raw handoff and iterations', async () 
     serverSideFallbackSent: true,
   })
   const host = rewrite.push(await billed.text()) + rewrite.flush()
-  await published.promise
+  expect((await published.promise).fallback).toMatchObject({
+    answerModel: serverAnswer,
+  })
   expect(host).toContain('fallback answer')
   expect(host).toContain(SERVER_FALLBACK_SIGNATURE_PREFIX)
   expect(host).not.toContain('"type":"fallback"')
@@ -144,7 +147,7 @@ test('provider fallback billing reads the raw handoff and iterations', async () 
     outcome: 'completed',
     provider_response_id: 'msg_handoff',
   })
-  expect(reports[0]?.fallback).toEqual({
+  expect(reports[0]?.fallback).toMatchObject({
     host_request_id: 'host-handoff',
     requested_model: serverRequested,
     role: 'answer',
@@ -201,15 +204,87 @@ test('provider fallback billing keeps facts on their own host request', async ()
     cause: 'refused_here',
   }
   expect(byResponse('msg_ordinary')).toMatchObject({ outcome: 'completed' })
-  expect(
-    ['msg_first', 'msg_ordinary', 'msg_last'].map(
-      (id) => byResponse(id)?.fallback,
-    ),
-  ).toEqual([
-    { ...handoff, host_request_id: 'host-first', category: 'cyber' },
+  expect(byResponse('msg_first')?.fallback).toMatchObject({
+    ...handoff,
+    host_request_id: 'host-first',
+    category: 'cyber',
+  })
+  expect(byResponse('msg_ordinary')?.fallback).toBeUndefined()
+  expect(byResponse('msg_last')?.fallback).toMatchObject({
+    ...handoff,
+    host_request_id: 'host-last',
+    category: 'bio',
+  })
+})
+
+test.each([
+  ['prefers the handoff', 'claude-haiku-4-5', 'claude-haiku-4-5'],
+  [
+    'uses the last valid fallback iteration without a handoff',
     undefined,
-    { ...handoff, host_request_id: 'host-last', category: 'bio' },
-  ])
+    serverAnswer,
+  ],
+] as const)('server fallback billing %s', (_name, handoff, answerModel) => {
+  const billing = createServerFallbackBilling({
+    hostRequestId: 'host',
+    requestedModel: serverRequested,
+  })
+  billing.observe({
+    type: 'message_start',
+    message: { model: 'claude-sonnet-4-6' },
+  })
+  if (handoff)
+    billing.observe({
+      type: 'content_block_start',
+      content_block: {
+        type: 'fallback',
+        from: { model: serverRequested },
+        to: { model: handoff },
+      },
+    })
+  billing.observe({
+    type: 'message_delta',
+    usage: {
+      iterations: [
+        { type: 'fallback_message', model: 'claude-opus-4-8' },
+        { type: 'fallback_message', model: serverAnswer },
+        { type: 'fallback_message', model: 'invalid' },
+        { type: 'message', model: serverRequested },
+      ],
+    },
+  })
+  expect(billing.facts()).toMatchObject({ role: 'answer', answerModel })
+})
+
+test('server fallback billing uses a different served model without a handoff or iteration', () => {
+  const billing = createServerFallbackBilling({
+    hostRequestId: 'host',
+    requestedModel: serverRequested,
+  })
+  billing.observe({ type: 'message_start', message: { model: serverAnswer } })
+  billing.observe({ type: 'message_delta', model: serverRequested })
+  expect(billing.facts()).toMatchObject({
+    role: 'answer',
+    cause: 'round',
+    answerModel: serverAnswer,
+  })
+})
+
+test('server fallback billing omits fallback facts when the final model is unknown', () => {
+  const billing = createServerFallbackBilling({
+    hostRequestId: 'host',
+    requestedModel: `${serverRequested}[1m]`,
+    sentModel: serverRequested,
+  })
+  billing.observe({
+    type: 'message_start',
+    message: { model: serverRequested },
+  })
+  billing.observe({
+    type: 'message_delta',
+    usage: { iterations: [{ type: 'fallback_message', model: 'invalid' }] },
+  })
+  expect(billing.facts()).toBeUndefined()
 })
 
 test('redacted responses keep reply text out of server events, logs, and billing reports', async () => {

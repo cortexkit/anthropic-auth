@@ -154,6 +154,34 @@ function joinedRetry(stream: Response): RefusalFallbackStreamRetry {
   return { kind: 'retry', response: stream }
 }
 
+test('reports the committed retry response ID without forwarding its message start', async () => {
+  const onCommitted = mock(() => {})
+  const output = joinRefusalFallbackStream(
+    response(start(sourceModel), refused(), stop),
+    {
+      ...baseOptions,
+      retry: () => ({
+        kind: 'retry',
+        response: response(
+          start(targetModel),
+          text(0),
+          textDelta(0, 'Answer'),
+          blockStop(0),
+          endTurn,
+          stop,
+        ),
+        onCommitted,
+      }),
+    },
+  )
+
+  expect(
+    (await events(output)).filter((e) => e.type === 'message_start'),
+  ).toEqual([start(sourceModel)])
+  expect(onCommitted).toHaveBeenCalledTimes(1)
+  expect(onCommitted).toHaveBeenCalledWith(`msg_${targetModel}`)
+})
+
 test('forwards thinking and text as they arrive but releases a completed tool in one chunk', async () => {
   const upstream = feed()
   const reader = joinRefusalFallbackStream(

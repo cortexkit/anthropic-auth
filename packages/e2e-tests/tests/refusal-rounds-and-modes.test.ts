@@ -353,7 +353,10 @@ for (const host of Object.keys(launch) as Host[]) {
             }),
           )
           // The routing fixture never settles signal or billing reports, but the host still receives both replies.
-          expect(assistantSteps(host, (await session.prompt('Try fallback.')).stored).at(-1)?.finish).toBe(finishSuccess[host])
+          const retry = await session.prompt('Try fallback.')
+          expect(assistantSteps(host, retry.stored).at(-1)?.finish).toBe(
+            finishSuccess[host],
+          )
           expect(assistantSteps(host, (await session.prompt('Continue the round.')).stored).at(-1)?.finish).toBe(finishSuccess[host])
           const entries = await waitForBilling(file, refused, answer, round)
           const refusedRow = billingRow(entries, refused)
@@ -361,11 +364,28 @@ for (const host of Object.keys(launch) as Host[]) {
           const facts = { host_request_id: requestId, requested_model: source, category: 'cyber' }
           expect(refusedRow?.report?.fallback).toEqual({ ...facts, role: 'refused', by: 'client' })
           const answerRow = billingRow(entries, answer)?.report
-          expect(answerRow?.fallback).toEqual({ ...facts, role: 'answer', by: 'client', cause: 'refused_here', credited })
+          expect(answerRow?.fallback).toEqual({ ...facts, answer_model: target, role: 'answer', by: 'client', cause: 'refused_here', credited })
+          if (host === 'pi') {
+            const stored = retry.stored as {
+              type: string
+              message?: { role: string; responseId?: string }
+            }[]
+            const storedAnswer = stored.findLast(
+              ({ type, message }) =>
+                type === 'message' && message?.role === 'assistant',
+            )
+            expect(answerRow?.provider_response_id).toEqual(expect.any(String))
+            expect(answerRow?.provider_response_id).not.toBe(
+              refusedRow?.report?.provider_response_id,
+            )
+            expect(answerRow?.provider_response_id).toBe(
+              storedAnswer?.message?.responseId,
+            )
+          }
           const roundRow = billingRow(entries, round)
           const roundId = fallbackRequestId(roundRow, entries)
           expect(roundId).not.toBe(requestId)
-          expect(roundRow?.report?.fallback).toEqual({ ...facts, host_request_id: roundId, role: 'answer', by: 'client', cause: 'round', round: { steps: 10, steps_left: 8 } })
+          expect(roundRow?.report?.fallback).toEqual({ ...facts, host_request_id: roundId, answer_model: target, role: 'answer', by: 'client', cause: 'round', round: { steps: 10, steps_left: 8 } })
           const retrySignal = { kind: 'fallback_attempt', request_id: requestId, by: 'client', cause: 'refused_here' }
           expect(signalAtRetry).toEqual([retrySignal])
           expect(signalAtRound).toEqual([retrySignal, { kind: 'fallback_attempt', request_id: roundId, by: 'client', cause: 'round' }])
@@ -473,22 +493,28 @@ for (const host of Object.keys(launch) as Host[]) {
 
       scenario('billing reports the server handoff and sticky serving with no client signal', async (session, mock, directory) => {
         const file = join(directory, 'routing.jsonl')
+        const plain = 'req_bill_provider_plain'
         const cases = [
           ['req_bill_provider', 'refused_here', 'bio'],
           ['req_bill_provider_sticky', 'round', undefined],
           ['req_bill_provider_uncategorized', 'refused_here', undefined],
         ] as const
-        mock.queue.push(...cases.map(([id, cause, category]) => serverFallbackStep(id, cause, category)))
+        mock.queue.push(
+          ...cases.map(([id, cause, category]) => serverFallbackStep(id, cause, category)),
+          billingStep(plain, reply([block('Ordinary server-mode answer.')])),
+        )
         for (const [id] of cases) {
           expect(assistantSteps(host, (await session.prompt(`Server fallback: ${id}`)).stored).at(-1)?.finish).toBe(finishSuccess[host])
         }
-        const entries = await waitForBilling(file, ...cases.map(([id]) => id))
+        expect(assistantSteps(host, (await session.prompt('Server mode without fallback.')).stored).at(-1)?.finish).toBe(finishSuccess[host])
+        const entries = await waitForBilling(file, ...cases.map(([id]) => id), plain)
+        expect(billingRow(entries, plain)?.report).not.toHaveProperty('fallback')
         const ids = new Set()
         for (const [key, cause, category] of cases) {
           const row = billingRow(entries, key)
           const id = fallbackRequestId(row, entries)
           ids.add(id)
-          expect(row?.report?.fallback).toEqual({ host_request_id: id, requested_model: source, role: 'answer', by: 'provider', cause, ...(category && { category }) })
+          expect(row?.report?.fallback).toEqual({ host_request_id: id, requested_model: source, answer_model: target, role: 'answer', by: 'provider', cause, ...(category && { category }) })
           expect(row?.report?.usage_by_model).toEqual([
             ...(cause === 'refused_here' ? [{ model_used: source, usage: { input: 67, output: 0 } }] : []),
             { model_used: target, usage: { input: 67, output: 19 } },
@@ -1187,7 +1213,7 @@ for (const host of Object.keys(launch) as Host[]) {
           const nextId = fallbackRequestId(answer, entries)
           const pair = { requested_model: source, category: 'cyber', by: 'client' }
           expect(origin?.report?.fallback).toEqual({ ...pair, host_request_id: id, role: 'refused' })
-          expect(answer?.report?.fallback).toEqual({ ...pair, host_request_id: nextId, role: 'answer', cause: 'round', round: { steps: 10, steps_left: 9 } })
+          expect(answer?.report?.fallback).toEqual({ ...pair, host_request_id: nextId, answer_model: target, role: 'answer', cause: 'round', round: { steps: 10, steps_left: 9 } })
           expect(entries.filter(({ report }) => report?.kind === 'fallback_attempt').map(({ report }) => report)).toEqual([
             { kind: 'fallback_attempt', request_id: nextId, by: 'client', cause: 'round' },
           ])

@@ -1516,7 +1516,7 @@ async function sendAnthropicRequestAttempt(
     onCacheUsageRecorder?: (
       record: (usage?: Record<string, number>) => void,
     ) => void
-    onServingModel?: (model: string | undefined) => void
+    onServingModel?: (model: string | undefined, responseId?: string) => void
     prime?: Pick<
       PiPrimeSendOptions,
       'checkAccount' | 'beforeSend' | 'onServed' | 'onDispatched'
@@ -2735,7 +2735,8 @@ async function sendAnthropicRequestAttempt(
       authorize: extra.authorize,
       send: extra.send,
       wasSent: isPiSendFailure,
-      onRetryCommitted: ({ model }) => options.onServingModel?.(model),
+      onRetryCommitted: ({ model, responseId }) =>
+        options.onServingModel?.(model, responseId),
       observePhysicalResponse: (guarded, physical) => {
         if (!physical.refusalRetry) {
           const safe = sourceScope?.redactResponse(guarded) ?? guarded
@@ -5673,6 +5674,7 @@ export function streamCortexKitAnthropic(
         | ((usage?: Record<string, number>) => void)
         | undefined
       let servingModel: string | undefined
+      let retryResponseId: string | undefined
       const setWorkingMessage = wait?.setWorkingMessage
       const request = {
         model,
@@ -5705,8 +5707,12 @@ export function streamCortexKitAnthropic(
         ) => {
           recordCacheUsage = record
         },
-        onServingModel: (model: string | undefined) => {
+        onServingModel: (model: string | undefined, responseId?: string) => {
           servingModel = model
+          if (responseId !== undefined) {
+            retryResponseId = responseId
+            output.responseId = responseId
+          }
         },
         now: wait?.now,
         effortTransitions,
@@ -5868,7 +5874,10 @@ export function streamCortexKitAnthropic(
         if (event.type === 'message_start') {
           // Keep the requested model in the transcript so Pi replays signed
           // thinking on the next turn, even when Anthropic serves a fallback model.
-          output.responseId = event.message?.id
+          // A refusal-fallback retry reaches Pi as one joined stream that keeps
+          // the refused attempt's message_start. If the retry has already
+          // committed, keep the answering response's ID instead.
+          output.responseId = retryResponseId ?? event.message?.id
           recordCacheUsage?.(event.message?.usage)
           updateUsage(model, output, event.message?.usage)
         } else if (event.type === 'content_block_start') {

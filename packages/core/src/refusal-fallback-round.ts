@@ -2,6 +2,7 @@ import { applyEdits, modify } from 'jsonc-parser'
 import type { CacheKeepManager } from './cachekeep.ts'
 import {
   type ClaudeRefusalRecoveryFamily,
+  normalizeAnthropicModelId,
   resolveClaudeModelCapabilities,
   resolveClaudeModelTokenLimits,
 } from './model-capabilities.ts'
@@ -668,6 +669,7 @@ export class RefusalFallbackRoundEngine {
     return {
       hostRequestId: billing.hostRequestId,
       requestedModel: billing.requestedModel,
+      answerModel: normalizeAnthropicModelId(round.servingModel),
       category: round.category,
       role: 'answer' as const,
       by: 'client' as const,

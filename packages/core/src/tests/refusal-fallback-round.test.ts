@@ -410,15 +410,17 @@ test('a routed JSON answer reports the live round without spending a step', asyn
     }),
   )
   await response.text()
-  expect((await report.promise).fallback).toEqual({
+  const expected = {
     hostRequestId: 'title-request',
     requestedModel: fable,
+    answerModel: opus,
     role: 'answer',
     by: 'client',
     category: 'cyber',
     cause: 'round',
     round: { steps: 10, steps_left: 9 },
-  })
+  } as const
+  expect((await report.promise).fallback).toEqual(expected)
   expect(events.map(({ stepsLeft }) => stepsLeft)).toEqual([9, 9])
 })
 

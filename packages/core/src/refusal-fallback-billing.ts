@@ -4,6 +4,7 @@ import type {
   AnthropicBillingRequest,
 } from './billing.ts'
 import type { CacheChain } from './cache-chain.ts'
+import { normalizeAnthropicModelId } from './model-capabilities.ts'
 
 type Fallback = NonNullable<AnthropicBillingReport['fallback']>
 type ReportContext = { hostRequestId: string; requestedModel: string }
@@ -55,15 +56,17 @@ export function clientRefusalBilling(
 
 export function clientRetryBilling(
   context: ReportContext,
+  sentModel: string,
   category: string | undefined,
   credited: boolean,
-): Fallback {
+) {
   return {
     ...context,
-    role: 'answer',
-    by: 'client',
+    answerModel: normalizeAnthropicModelId(sentModel),
+    role: 'answer' as const,
+    by: 'client' as const,
     ...(category && { category }),
-    cause: 'refused_here',
+    cause: 'refused_here' as const,
     credited,
   }
 }
