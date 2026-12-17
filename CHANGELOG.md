@@ -2,7 +2,7 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
-## Unreleased
+## 2.26.0
 
 - Billing reports name the model that answered after a safety fallback when known, in both client and server fallback modes.
 - On Pi, a reply recovered by a fallback retry now stores the answering response's ID.
