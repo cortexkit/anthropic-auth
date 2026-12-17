@@ -2,7 +2,7 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
-## Unreleased
+## 2.25.0
 
 - A brief vault refresh failure no longer ends a Claude turn when the vault login is still usable. Background cache warm-ups still stop immediately on a refresh failure.
 - Updated OpenTUI to 0.9.17 and the OpenCode plugin SDK to 2.5.1.
