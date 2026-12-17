@@ -501,6 +501,53 @@ for (const hosted of [false, true]) {
   })
 }
 
+for (const hosted of [false, true]) {
+  test(`custody logs distinct undecodable row sets without secrets (hosted=${hosted})`, async () => {
+    const owned = client()
+    const list = owned.listScoped
+    const first = [
+      'oauth:synthetic-secret: invalid_response',
+      'oauth:another-secret: invalid_record_version',
+      'oauth:malformed-secret: raw-vault-secret',
+    ]
+    const second = [
+      'oauth:different-secret: invalid_response',
+      ...first.slice(1),
+    ]
+    let undecodableRows = first
+    owned.listScoped = async (token) => ({
+      ...(await list(token)),
+      undecodableRows,
+    })
+    if (hosted) host(owned)
+    const warn = mock<NonNullable<NativeCustodyOptions['logger']>['warn']>(
+      () => {},
+    )
+    const custody = createNativeCustody({
+      host: 'opencode',
+      connect: async () => owned,
+      readToken: async () => ({ token: '01'.repeat(32), token_generation: 1 }),
+      logger: { warn, debug: () => {} },
+    })
+    cleanup.push(() => custody.close())
+    for (const rows of [first, first.toReversed(), second, [], first]) {
+      undecodableRows = rows
+      expect((await custody.discover()).credentials).toEqual([
+        expect.objectContaining({ credentialId }),
+      ])
+    }
+    expect(warn.mock.calls).toEqual(
+      Array.from({ length: 2 }, () => [
+        'Vault inventory rows could not be decoded',
+        {
+          count: 3,
+          codes: ['invalid_record_version', 'invalid_response', 'unknown'],
+        },
+      ]),
+    )
+  })
+}
+
 test('host custody accepts only the real branded connection and shares its Insula transport', async () => {
   const owned = client()
   const accessor = host(owned)

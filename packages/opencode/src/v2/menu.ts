@@ -291,7 +291,9 @@ export function createNativeMenuCapabilities(options: {
           if (account.type !== 'oauth') continue
           const fence =
             account.source === 'vault'
-              ? await runtime.authorizeVault(account.id, options.signal)
+              ? await runtime.authorizeVault(account.id, options.signal, {
+                  refreshRetry: false,
+                })
               : await runtime.captureLocalSubject(account.id)
           await runtime.resetBackoff(account.id, fence)
         }

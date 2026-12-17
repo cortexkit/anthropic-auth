@@ -183,6 +183,7 @@ type State = {
   readonly receipt?: NativeCustodyReceipt
   readonly access?: string
   readonly retry: boolean
+  readonly skipVaultRefreshRetry?: boolean
   readonly relayFallback: boolean
   readonly paidUse?: PaidKeyUse
   readonly extraUsage?: StickyQuotaBlocker
@@ -200,6 +201,7 @@ type Retry = {
   readonly assertedAccountIdentity?: string
   readonly auth?: Authorization
   readonly retry: boolean
+  readonly skipVaultRefreshRetry?: boolean
   readonly paidUse?: PaidKeyUse
 }
 
@@ -2188,6 +2190,10 @@ export function createNativeAnthropicSource(
         direct: true,
         assertedAccountIdentity: state.receipt?.assertedAccountIdentity,
         retry: false,
+        skipVaultRefreshRetry:
+          state.skipVaultRefreshRetry ||
+          isBackground(state.scope) ||
+          (!!state.receipt && state.retry),
         ...(state.paidUse && { paidUse: state.paidUse }),
       })
       boundRetries()
@@ -3701,6 +3707,11 @@ export function createNativeAnthropicSource(
         const { gateway: _earlier, ...auth } = choice.auth
         return { ...auth, dispatch, ...gatewayField }
       }
+      const skipVaultRefreshRetry =
+        !!choice?.skipVaultRefreshRetry ||
+        !!extraSend?.skipVaultRefreshRetry ||
+        !!isBackground(scope) ||
+        !!options.isLaneStart?.(scope.sessionID)
       const common = {
         scope: { ...scope, modelID },
         requestedModelID: scope.modelID,
@@ -3710,6 +3721,7 @@ export function createNativeAnthropicSource(
         active,
         account,
         retry: choice?.retry ?? false,
+        skipVaultRefreshRetry,
         relayFallback,
         quota: account.quota,
         extraUsageEnabled: getUseExtraUsage(snapshot.policyStorage),
@@ -3763,7 +3775,11 @@ export function createNativeAnthropicSource(
       }
       if (account.source === 'vault') {
         const receipt = await raceWithSignal(signal, () =>
-          runtime.authorizeVault(accountId, signal),
+          runtime.authorizeVault(
+            accountId,
+            signal,
+            skipVaultRefreshRetry ? { refreshRetry: false } : undefined,
+          ),
         )
         active.signal.throwIfAborted()
         const identity = receipt.accountIdentity
@@ -3810,6 +3826,7 @@ export function createNativeAnthropicSource(
           assertedAccountIdentity: assertion,
           provenance,
           dispatch,
+          ...(skipVaultRefreshRetry && { skipVaultRefreshRetry: true }),
           ...gatewayField,
           identity: getClaudeCodeIdentityForVerifiedAccount(
             identity,
@@ -4477,6 +4494,7 @@ export function createNativeAnthropicSource(
             credentialId: receipt.credentialId,
             assertedAccountIdentity: receipt.assertedAccountIdentity,
             provenance,
+            skipVaultRefreshRetry: true,
             identity: getClaudeCodeIdentityForVerifiedAccount(
               identity,
               personUuidOf(identity) as ProviderAccountUuid,

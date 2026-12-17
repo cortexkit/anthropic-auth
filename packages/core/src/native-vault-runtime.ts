@@ -47,6 +47,7 @@ import {
 import {
   createNativeCustody,
   type NativeCustody,
+  type NativeCustodyAuthorizeOptions,
   type NativeCustodyClient,
   NativeCustodyError,
   type NativeCustodyInventory,
@@ -290,6 +291,7 @@ export interface NativeVaultRuntime {
   authorize(
     routeId: string,
     signal?: AbortSignal,
+    options?: NativeCustodyAuthorizeOptions,
   ): Promise<NativeCustodyReceipt>
   reportFailure(
     receipt: NativeCustodyReceipt,
@@ -458,6 +460,10 @@ export async function discoverNativeVaultInventory(
     readToken: options.readToken,
     now: options.now,
     env,
+    logger: {
+      warn: (message, data) => logger.warn('claustrum', message, data),
+      debug: () => {},
+    },
     connect:
       options.connect ??
       (() => connectNativeVaultScopedClient(connectionFile, options.identity)),
@@ -1329,7 +1335,7 @@ export function createNativeVaultRuntime(
         (await refreshDiscovery(admission ?? 'explicit', signal)) ?? undefined
       )
     },
-    async authorize(logicalId, signal) {
+    async authorize(logicalId, signal, authorizeOptions) {
       const combined = signalFor(signal)
       await requireActive(combined)
       let roster: NativeVaultRosterDocument | undefined =
@@ -1364,6 +1370,7 @@ export function createNativeVaultRuntime(
           accountIdentity: row.accountIdentity,
         },
         combined,
+        authorizeOptions,
       )
       await requireActive(combined)
       const currentRoster = await readVaultRoster(paths.roster)
@@ -1423,7 +1430,9 @@ export function createNativeVaultRuntime(
         retryUsed.add(served)
         let next: NativeCustodyReceipt
         try {
-          next = await runtime.authorize(route.logicalId, signal)
+          next = await runtime.authorize(route.logicalId, signal, {
+            refreshRetry: false,
+          })
         } catch (error) {
           check(signal)
           const code =
@@ -2020,7 +2029,9 @@ export function createNativeVaultRuntime(
     dispatch?: QuotaRequestDispatch,
   ) {
     const combined = signalFor(signal)
-    let served = await runtime.authorize(routeId, combined)
+    let served = await runtime.authorize(routeId, combined, {
+      refreshRetry: false,
+    })
     const isSuperseded = (servedRouteId: string) => {
       const key = JSON.stringify([
         servedRouteId,
@@ -2259,7 +2270,7 @@ export function leaseNativeVaultRuntime(
     initializeSettings: () => use().initializeSettings(),
     read: () => use().read(),
     refresh: (signal, admission) => use().refresh(signal, admission),
-    authorize: (id, signal) => use().authorize(id, signal),
+    authorize: (id, signal, options) => use().authorize(id, signal, options),
     reportFailure: (receipt, status, source) =>
       use().reportFailure(receipt, status, source),
     prepareRetry: (receipt, signal, site) =>

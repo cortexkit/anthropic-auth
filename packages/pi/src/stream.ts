@@ -2081,6 +2081,7 @@ async function sendAnthropicRequestAttempt(
         oauthIntent,
         options.routingChoice,
         underHeldAdmission(),
+        retried401 ? { refreshRetry: false } : undefined,
       )
     await options.prime?.checkAccount(attempt)
     checkRemovedLogin(attempt)
@@ -2494,24 +2495,17 @@ async function sendAnthropicRequestAttempt(
         const heldResend = !refusalRetry && underHeldAdmission()
         const routingChoice =
           refusalRetry || heldResend ? options.routingChoice : undefined
-        const attempt = heldResend
-          ? await native.authorize(
-              routeId,
-              signal,
-              model,
-              'serve',
-              routingChoice,
-              true,
-            )
-          : routingChoice
-            ? await native.authorize(
-                routeId,
-                signal,
-                model,
-                'serve',
-                routingChoice,
-              )
-            : await native.authorize(routeId, signal, model, 'serve')
+        const admission = [routeId, signal, model, 'serve'] as const
+        const attempt =
+          oauthIntent === 'background' || retried401
+            ? await native.authorize(...admission, routingChoice, heldResend, {
+                refreshRetry: false,
+              })
+            : heldResend
+              ? await native.authorize(...admission, routingChoice, true)
+              : routingChoice
+                ? await native.authorize(...admission, routingChoice)
+                : await native.authorize(...admission)
         const currentRelay =
           refusalRetry && !gateway
             ? await servingRuntime.getRelayConfig()

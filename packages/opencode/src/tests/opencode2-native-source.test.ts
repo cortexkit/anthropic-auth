@@ -57,6 +57,7 @@ import {
   TEST_RELAY_ACCOUNT_HOME_KEY,
   TOKEN_URL,
 } from '@cortexkit/anthropic-auth-core'
+import { ClaustrumCredentialError } from '@cortexkit/claustrum-client'
 import { ClaustrumUnreachableError } from '@cortexkit/common-auth/claustrum'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import {
@@ -5751,6 +5752,54 @@ async function retryHost(
     },
   }
 }
+
+test('refresh_failed: OC2 sends with a kept receipt but lane start refuses it', async () => {
+  const f = await vault([7])
+  const wire = createNativeWirePolicy()
+  const native = createNativeAnthropicSource({
+    runtime: f.runtime,
+    paths: f.paths,
+    isLaneStart: wire.isLaneStart,
+    requestOptions: wire.requestOptions,
+  })
+  cleanups.push(() => native.close())
+  const host = await retryHost(native, { wire })
+  const first = await host.send()
+  await host.response(first, 200)
+  let reads = 0
+  f.client.getScoped = async () => {
+    reads++
+    throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+  }
+  const sent = await host.send()
+  expect(sent.headers.get('authorization')).toBe('Bearer sk-ant-oat01-vault-7')
+  await host.response(sent, 200)
+  expect(reads).toBe(1)
+
+  await host.observe([contextText('user', LANE_START_TEXT, 'msg_lane')])
+  await expect(host.send()).rejects.toThrow()
+  expect(reads).toBe(2)
+})
+
+test.each(['cachekeep', 'prime'])(
+  'refresh_failed: OC2 %s authorization refuses a usable kept receipt',
+  async (agent) => {
+    const f = await vault([7])
+    const native = source(f.runtime, f.paths)
+    await f.runtime.authorizeVault('main')
+    let reads = 0
+    f.client.getScoped = async () => {
+      reads++
+      throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+    }
+    await expect(
+      native.authorizeAccount({ ...scope, agent }, 'main'),
+    ).rejects.toMatchObject({
+      code: 'unavailable',
+    })
+    expect(reads).toBe(1)
+  },
+)
 
 test('OC2 serves, refreshes and resends a qualified local row with identical wire metadata', async () => {
   const qualified = `${identity}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`

@@ -215,6 +215,54 @@ async function fixture(outageWait = false) {
   }
 }
 
+test('refresh_failed: first vault authorization recovers on a fresh read', async () => {
+  const f = await fixture(true)
+  const get = f.client.getScoped
+  let reads = 0
+  f.client.getScoped = async (input) => {
+    if (++reads === 1)
+      throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+    return get(input)
+  }
+  const receipt = await f.finish(f.runtime.authorize('main'))
+  expect(receipt.accessToken).toBe('synthetic-bearer-7')
+  expect(receipt.fromKeptReceipt).toBeUndefined()
+  expect(reads).toBe(2)
+})
+
+for (const purpose of ['quota', 'profile', '401'] as const) {
+  test(`refresh_failed: vault ${purpose} authorization refuses a usable kept receipt`, async () => {
+    const f = await fixture()
+    const served = await f.runtime.authorize('main')
+    const reads = f.counts.gets
+    f.failure(
+      new ClaustrumCredentialError('refresh_failed', 'transient', 'retry'),
+    )
+    const transport: typeof fetch = Object.assign(
+      async () => {
+        throw new Error(
+          'A refused vault authorization must not reach Anthropic',
+        )
+      },
+      { preconnect: fetch.preconnect },
+    )
+    if (purpose === '401')
+      expect(await f.runtime.prepareRetry(served)).toEqual({
+        retry: false,
+        reason: 'reauthorize-failed',
+        code: 'unavailable',
+      })
+    else {
+      const fetchReading =
+        purpose === 'quota' ? f.runtime.fetchQuota : f.runtime.fetchProfile
+      await expect(fetchReading('main', transport)).rejects.toMatchObject({
+        code: 'unavailable',
+      })
+    }
+    expect(f.counts.gets - reads).toBe(1)
+  })
+}
+
 test('vault quota lineage looks up only the current primary binding', async () => {
   const f = await fixture()
   const departed: Array<{ routeId: string; identity: string }> = []

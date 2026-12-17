@@ -164,7 +164,9 @@ export function createPiNativeCommands(
           }
         const fence =
           main.source === 'vault'
-            ? await runtime.authorizeVault('main', options.signal)
+            ? await runtime.authorizeVault('main', options.signal, {
+                refreshRetry: false,
+              })
             : await runtime.captureLocalSubject('main')
         const reset = await runtime.resetBackoff('main', fence, 'all')
         return {
