@@ -353,7 +353,10 @@ for (const host of Object.keys(launch) as Host[]) {
             }),
           )
           // The routing fixture never settles signal or billing reports, but the host still receives both replies.
-          expect(assistantSteps(host, (await session.prompt('Try fallback.')).stored).at(-1)?.finish).toBe(finishSuccess[host])
+          const retry = await session.prompt('Try fallback.')
+          expect(assistantSteps(host, retry.stored).at(-1)?.finish).toBe(
+            finishSuccess[host],
+          )
           expect(assistantSteps(host, (await session.prompt('Continue the round.')).stored).at(-1)?.finish).toBe(finishSuccess[host])
           const entries = await waitForBilling(file, refused, answer, round)
           const refusedRow = billingRow(entries, refused)
@@ -362,6 +365,23 @@ for (const host of Object.keys(launch) as Host[]) {
           expect(refusedRow?.report?.fallback).toEqual({ ...facts, role: 'refused', by: 'client' })
           const answerRow = billingRow(entries, answer)?.report
           expect(answerRow?.fallback).toEqual({ ...facts, answer_model: target, role: 'answer', by: 'client', cause: 'refused_here', credited })
+          if (host === 'pi') {
+            const stored = retry.stored as {
+              type: string
+              message?: { role: string; responseId?: string }
+            }[]
+            const storedAnswer = stored.findLast(
+              ({ type, message }) =>
+                type === 'message' && message?.role === 'assistant',
+            )
+            expect(answerRow?.provider_response_id).toEqual(expect.any(String))
+            expect(answerRow?.provider_response_id).not.toBe(
+              refusedRow?.report?.provider_response_id,
+            )
+            expect(answerRow?.provider_response_id).toBe(
+              storedAnswer?.message?.responseId,
+            )
+          }
           const roundRow = billingRow(entries, round)
           const roundId = fallbackRequestId(roundRow, entries)
           expect(roundId).not.toBe(requestId)

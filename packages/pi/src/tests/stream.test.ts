@@ -91,6 +91,7 @@ describe('Pi client refusal fallback', () => {
     'client payload replacement',
     'client send error',
     'client send vetoed',
+    'client retry refuses',
     'off',
     'target exhausted',
     'relay denied',
@@ -143,6 +144,7 @@ describe('Pi client refusal fallback', () => {
       const reports: Record<string, unknown>[] = []
       const billed = Promise.withResolvers<void>()
       const vetoed = scenario === 'client send vetoed'
+      const retryRefuses = scenario === 'client retry refuses'
       if (scenario === 'client send error' || vetoed)
         globals[routingKey] = () => ({
           report: (row: Record<string, unknown>) => {
@@ -305,6 +307,7 @@ describe('Pi client refusal fallback', () => {
             headers: new Headers(envelope?.upstream.headers ?? init?.headers),
           })
           const retry = body.model === target
+          const answers = retry && !retryRefuses
           if (retry && scenario === 'client send error')
             throw new Error(`gateway echoed ${token}`)
           if (scenario === 'late mandatory relay' && sent.length === 1) {
@@ -324,13 +327,14 @@ describe('Pi client refusal fallback', () => {
               {
                 type: 'message_start',
                 message: {
+                  id: retry ? 'msg_pi_retry' : 'msg_pi_source',
                   model: body.model,
                   usage: retry
                     ? targetUsage
                     : { input_tokens: 17, cache_creation_input_tokens: 9 },
                 },
               },
-              ...(retry
+              ...(answers
                 ? [
                     {
                       type: 'content_block_start',
@@ -347,7 +351,7 @@ describe('Pi client refusal fallback', () => {
                 : []),
               {
                 type: 'message_delta',
-                delta: retry
+                delta: answers
                   ? { stop_reason: 'end_turn' }
                   : {
                       stop_reason: 'refusal',
@@ -412,6 +416,14 @@ describe('Pi client refusal fallback', () => {
           expect(await core.hasValidRequestBodySignature(text)).toBe(true)
         }
         expect(JSON.stringify(result)).not.toContain(token)
+        expect(result.responseId).toBe(
+          retries &&
+            !vetoed &&
+            scenario !== 'client send error' &&
+            !retryRefuses
+            ? 'msg_pi_retry'
+            : 'msg_pi_source',
+        )
         const targetAuth = authSpy.mock.calls.filter(
           (call) => call[2] === target,
         )
@@ -468,6 +480,11 @@ describe('Pi client refusal fallback', () => {
           expect(failed).toMatchObject({ outcome: 'failed' })
           expect(failed).not.toHaveProperty('fallback')
           expect(JSON.stringify(reports)).not.toContain(token)
+          return
+        }
+        if (retryRefuses) {
+          expect(result.stopReason).toBe('error')
+          expect(result.errorMessage).toContain('stop_reason: refusal')
           return
         }
         expect(result.stopReason).toBe('stop')

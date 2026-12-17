@@ -6,6 +6,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 - OpenCode 1 no longer adds the plugin's internal headers to requests for other providers.
 - Billing reports name the model that answered after a safety fallback when known, in both client and server fallback modes.
+- On Pi, a reply recovered by a fallback retry now stores the answering response's ID.
 
 ## 2.25.0
 

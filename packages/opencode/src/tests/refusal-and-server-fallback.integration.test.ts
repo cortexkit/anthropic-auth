@@ -544,7 +544,19 @@ describe('auth.loader', () => {
         messages: [{ role: 'user', content: 'Hello' }],
       }),
     })
-    expect(await joined.text()).toContain(TARGET_SIGNATURE)
+    expect(await joined.text()).toBe(
+      [
+        `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_${SOURCE_MODEL}","model":"${SOURCE_MODEL}","usage":{"input_tokens":12}}}\n\n`,
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"synthetic","signature":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"synthetic-source-signature"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"synthetic","signature":""}}\n\n',
+        `event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"${TARGET_SIGNATURE}"}}\n\n`,
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":12,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ].join(''),
+    )
     await plugin.dispose()
     testContext.livePlugins.delete(plugin)
 

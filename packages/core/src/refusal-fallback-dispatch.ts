@@ -125,6 +125,7 @@ export type RefusalFallbackDispatchOptions = {
   onRetryCommitted?: (info: {
     model: string
     attempt: RefusalFallbackPhysicalAttempt
+    responseId: string | undefined
   }) => void
   lifecycle?: RefusalFallbackDispatchLifecycle
   /** The relay already guarded and billed the origin; this takes the token that credits the retry for the refused work. */
@@ -418,8 +419,12 @@ export function dispatchRefusalFallback(
         return {
           kind: 'retry',
           response: billed,
-          onCommitted: () =>
-            options.onRetryCommitted?.({ model: attempt.model, attempt }),
+          onCommitted: (responseId) =>
+            options.onRetryCommitted?.({
+              model: attempt.model,
+              attempt,
+              responseId,
+            }),
           onThinkingDigest: options.lifecycle?.onRetryThinkingDigest,
           onFinished: () => {
             retryFacts.resolve(undefined)
