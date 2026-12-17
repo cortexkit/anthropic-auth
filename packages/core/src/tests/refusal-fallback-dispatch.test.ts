@@ -655,6 +655,7 @@ test('wrong-model credit error moves to the next target under fresh authority', 
       category: 'cyber',
     },
   })
+  expect(refused?.fallback).not.toHaveProperty('answerModel')
   expect(rejected).toMatchObject({
     attemptId: expect.any(String),
     model: opus48,
@@ -668,6 +669,7 @@ test('wrong-model credit error moves to the next target under fresh authority', 
     fallback: {
       hostRequestId: 'host-request',
       requestedModel: fable,
+      answerModel: opus5,
       role: 'answer',
       by: 'client',
       cause: 'refused_here',
@@ -843,6 +845,7 @@ test('retry billing: a complete terminal-only target without a credit reports an
     fallback: {
       hostRequestId: 'host-request',
       requestedModel: fable,
+      answerModel: opus48,
       role: 'answer',
       by: 'client',
       cause: 'refused_here',

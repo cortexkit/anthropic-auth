@@ -429,7 +429,12 @@ export function dispatchRefusalFallback(
             onCompleted: (completion: RefusalFallbackCompletion) => {
               if (billingContext)
                 retryFacts.resolve(
-                  clientRetryBilling(billingContext, refusal.category, !!token),
+                  clientRetryBilling(
+                    billingContext,
+                    attempt.model,
+                    refusal.category,
+                    !!token,
+                  ),
                 )
               options.lifecycle?.onRetryCompleted?.(completion, {
                 model: attempt.model,

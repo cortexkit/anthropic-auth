@@ -380,6 +380,19 @@ function stickyFallbackModel(requestedModel: string, servedModel: unknown) {
     : undefined
 }
 
+function finalFallbackModel(
+  requestedModel: string,
+  servedModel: string | undefined,
+  handoff: ServerSideFallbackMarker | undefined,
+  iterationModel: string | undefined,
+) {
+  return (
+    handoff?.toModel ??
+    iterationModel ??
+    stickyFallbackModel(requestedModel, servedModel)
+  )
+}
+
 /** Read the original provider frames, before handoffs are hidden from the host. */
 export function createServerFallbackBilling({
   hostRequestId,
@@ -391,12 +404,14 @@ export function createServerFallbackBilling({
   sentModel?: string
 }) {
   let servedModel: string | undefined
-  let handoff = false
-  let target: string | undefined
+  let handoff: ServerSideFallbackMarker | undefined
+  let iterationModel: string | undefined
   let category: string | undefined
   const observeBlock = (block: Record<string, unknown> | undefined) => {
-    if (!block || !markerFromFallbackBlock(block)) return
-    handoff = true
+    if (!block) return
+    const marker = markerFromFallbackBlock(block)
+    if (!marker) return
+    handoff = marker
     const from = asRecord(block.from)
     category =
       stringField(block, 'category') ??
@@ -406,8 +421,12 @@ export function createServerFallbackBilling({
   return {
     observe(event: Record<string, unknown>) {
       const message = asRecord(event.message) ?? event
-      servedModel = stringField(message, 'model') ?? servedModel
-      target = fallbackIterationModel(asRecord(message.usage)) ?? target
+      if (event.type === 'message_start' || event.type === 'message') {
+        const model = stringField(message, 'model')
+        if (safeModelId(model)) servedModel = model
+      }
+      iterationModel =
+        fallbackIterationModel(asRecord(message.usage)) ?? iterationModel
       if (Array.isArray(message.content)) {
         for (const block of message.content) observeBlock(asRecord(block))
       }
@@ -419,11 +438,19 @@ export function createServerFallbackBilling({
       category ??= stringField(details, 'category')
     },
     facts() {
-      if (!handoff && !target && !stickyFallbackModel(sentModel, servedModel))
-        return
+      const answerModel = finalFallbackModel(
+        sentModel,
+        servedModel,
+        handoff,
+        iterationModel,
+      )
+      if (!handoff && !answerModel) return
       return {
         hostRequestId,
         requestedModel,
+        ...(answerModel && {
+          answerModel: normalizeAnthropicModelId(answerModel),
+        }),
         role: 'answer' as const,
         by: 'provider' as const,
         cause: handoff ? ('refused_here' as const) : ('round' as const),
@@ -466,10 +493,12 @@ export function createServerSideFallbackStreamRewriter(options: {
   ) => {
     if (completed) return
     completed = true
-    const targetModel =
-      handoff?.toModel ??
-      iterationModel ??
-      stickyFallbackModel(options.requestedModel, servedModel)
+    const targetModel = finalFallbackModel(
+      options.requestedModel,
+      servedModel,
+      handoff,
+      iterationModel,
+    )
     options.onOutcome?.({
       requestedModel: options.requestedModel,
       servedModel,
