@@ -460,6 +460,10 @@ export async function discoverNativeVaultInventory(
     readToken: options.readToken,
     now: options.now,
     env,
+    logger: {
+      warn: (message, data) => logger.warn('claustrum', message, data),
+      debug: () => {},
+    },
     connect:
       options.connect ??
       (() => connectNativeVaultScopedClient(connectionFile, options.identity)),

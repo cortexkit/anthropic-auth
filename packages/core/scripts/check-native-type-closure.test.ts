@@ -326,7 +326,7 @@ test('packed Core types and Node runtime work in a fresh consumer without common
     await readFile(join(core, 'package.json'), 'utf8'),
   )
   expect(manifest.devDependencies['@cortexkit/common-auth']).toBe('0.71.0')
-  expect(manifest.dependencies['@cortexkit/claustrum-client']).toBe('0.24.0')
+  expect(manifest.dependencies['@cortexkit/claustrum-client']).toBe('0.27.0')
   expect(manifest.dependencies['@cortexkit/subc-client']).toBe('^0.28.0')
   expect(manifest.dependencies['jsonc-parser']).toBe('^3.3.1')
   expect(manifest.dependencies['@cortexkit/private-files']).toBe('0.2.2')

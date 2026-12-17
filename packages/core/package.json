@@ -34,7 +34,7 @@
     "@cortexkit/common-auth": "0.71.0"
   },
   "dependencies": {
-    "@cortexkit/claustrum-client": "0.24.0",
+    "@cortexkit/claustrum-client": "0.27.0",
     "@cortexkit/private-files": "0.2.2",
     "@cortexkit/subc-client": "^0.28.0",
     "jsonc-parser": "^3.3.1",

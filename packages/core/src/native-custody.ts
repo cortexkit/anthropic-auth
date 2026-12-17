@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import {
   ClaustrumConsumerError,
   ClaustrumCredentialError,
@@ -33,6 +34,7 @@ export interface NativeInsulaUsageTransport {
 export interface NativeCustodyClient {
   listScoped: (enrollmentToken?: string) => Promise<{
     readonly view: string
+    readonly undecodableRows?: readonly string[]
     readonly rows: readonly {
       readonly id: string
       readonly categories: readonly string[]
@@ -167,7 +169,10 @@ export type NativeCustodyReporterSource =
   'direct' | 'relay_status_field' | 'relay_message_parse'
 
 export interface NativeCustodyLogger {
-  warn: (message: string, data?: { class: 'vault-unreachable' }) => void
+  warn: (
+    message: string,
+    data?: { class: 'vault-unreachable' } | { count: number; codes: string[] },
+  ) => void
   info?: (message: string, data: { downMs: number }) => void
   debug: (message: string, data?: unknown) => void
 }
@@ -387,6 +392,44 @@ export function createNativeCustody(
   const receipts = new WeakMap<object, number>()
   const retryUsed = new WeakSet<object>()
   let generation = 0
+  const warnedInventories = new Set<string>()
+
+  function observeInventory<T extends { undecodableRows?: readonly string[] }>(
+    inventory: T,
+  ): T {
+    const rows = inventory.undecodableRows
+    if (!logger || !rows?.length) return inventory
+    const entries = [...new Set(rows)].sort()
+    // Keep only a fingerprint for deduplication: the entries contain credential ids.
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify(entries))
+      .digest('hex')
+    if (warnedInventories.has(fingerprint)) return inventory
+    warnedInventories.add(fingerprint)
+    const codes = new Set(
+      entries.map((entry) => {
+        const delimiter = entry.lastIndexOf(': ')
+        const code = delimiter < 0 ? undefined : entry.slice(delimiter + 2)
+        return code === 'invalid_response' || code === 'invalid_record_version'
+          ? code
+          : 'unknown'
+      }),
+    )
+    logger.warn('Vault inventory rows could not be decoded', {
+      count: rows.length,
+      codes: [...codes].sort(),
+    })
+    return inventory
+  }
+
+  function connectHosted() {
+    const owned = connectVaultHost('anthropic-auth')
+    const listScoped = owned.listScoped.bind(owned)
+    // Observe the reply without replacing the object that proves host authority.
+    owned.listScoped = async (...args) =>
+      observeInventory(await listScoped(...args))
+    return owned
+  }
 
   function check(signal?: AbortSignal): void {
     if (authorityChanged) throw new NativeCustodyError('route-unavailable')
@@ -399,7 +442,7 @@ export function createNativeCustody(
   function connection(): Promise<NativeCustodyClient> {
     check()
     connecting ??= Promise.resolve()
-      .then(() => (hosted ? connectVaultHost('anthropic-auth') : connect()))
+      .then(() => (hosted ? connectHosted() : connect()))
       .then((owned) => {
         if (closed) {
           owned.close()
@@ -568,7 +611,7 @@ export function createNativeCustody(
     let retry = false
     try {
       check()
-      held.client = connectVaultHost('anthropic-auth')
+      held.client = connectHosted()
       if (held.closed) {
         held.client.close()
         held.client = undefined
@@ -632,7 +675,8 @@ export function createNativeCustody(
     const ScopedCustody = hosted ? HostedCustody : ClaustrumScopedCustody
     return new ScopedCustody({
       client: hostClient ?? {
-        listScoped: (token) => scoped((owned) => owned.listScoped(token)),
+        listScoped: async (token) =>
+          observeInventory(await scoped((owned) => owned.listScoped(token))),
         getScoped: (input) => scoped((owned) => owned.getScoped(input)),
         reportAuthFailureScoped: (input) =>
           scoped((owned) => owned.reportAuthFailureScoped(input)),

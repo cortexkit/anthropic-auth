@@ -441,6 +441,8 @@ test('published Claustrum client keeps valid provider mappings and identifies ma
     operations: ['read'],
     state: 'active',
     record_version: 7,
+    resource: 'synthetic-resource',
+    token_ends_at_ms: 123_456,
   }
   const malformedId = 'oauth:anthropic:malformed'
   const secret = 'synthetic-vault-secret'
@@ -473,6 +475,8 @@ test('published Claustrum client keeps valid provider mappings and identifies ma
       'operator-catalog-secondary',
     ])
     expect(inventory.rows[0]?.authMethod).toBe('oauth')
+    expect(inventory.rows[0]?.resource).toBe('synthetic-resource')
+    expect(inventory.rows[0]?.tokenEndsAtMs).toBe(123_456)
     expect(inventory.undecodableRows).toBeUndefined()
     // A malformed selection field must not turn a credential into an unmapped row.
     for (const invalid of [
@@ -480,6 +484,9 @@ test('published Claustrum client keeps valid provider mappings and identifies ma
       { provider_ids: 'operator-catalog-primary' },
       { provider_ids: ['operator-catalog-primary', 42] },
       { auth_method: secret },
+      { resource: 42 },
+      { token_ends_at_ms: null },
+      { token_ends_at_ms: 123.5 },
     ]) {
       rows = [
         wireRow,
@@ -494,7 +501,7 @@ test('published Claustrum client keeps valid provider mappings and identifies ma
       expect(JSON.stringify(partial)).not.toContain(secret)
     }
     expect(logs.join('\n')).not.toContain(secret)
-    expect(calls).toBe(5)
+    expect(calls).toBe(8)
   } finally {
     client.close()
   }
