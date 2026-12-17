@@ -1213,7 +1213,7 @@ for (const host of Object.keys(launch) as Host[]) {
           const nextId = fallbackRequestId(answer, entries)
           const pair = { requested_model: source, category: 'cyber', by: 'client' }
           expect(origin?.report?.fallback).toEqual({ ...pair, host_request_id: id, role: 'refused' })
-          expect(answer?.report?.fallback).toEqual({ ...pair, host_request_id: nextId, role: 'answer', cause: 'round', round: { steps: 10, steps_left: 9 } })
+          expect(answer?.report?.fallback).toEqual({ ...pair, host_request_id: nextId, answer_model: target, role: 'answer', cause: 'round', round: { steps: 10, steps_left: 9 } })
           expect(entries.filter(({ report }) => report?.kind === 'fallback_attempt').map(({ report }) => report)).toEqual([
             { kind: 'fallback_attempt', request_id: nextId, by: 'client', cause: 'round' },
           ])
