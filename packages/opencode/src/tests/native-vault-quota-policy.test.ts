@@ -52,6 +52,8 @@ async function vaultFixture() {
             refreshAdapter: 'anthropic',
             serves: ['anthropic'],
             providerIds: [],
+            chargeBasis: 'unknown' as const,
+            chargeBasisSource: 'unknown' as const,
             operations: ['read'],
             state: 'active',
             recordVersion: 7,

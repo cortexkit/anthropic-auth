@@ -355,6 +355,8 @@ async function vaultFixture(
             categories: ['anthropic-native'],
             serves: ['anthropic'],
             providerIds: [],
+            chargeBasis: 'unknown',
+            chargeBasisSource: 'unknown',
             refreshAdapter: 'anthropic',
             recordVersion: state.version,
             operations: ['read', 'invalidate'],

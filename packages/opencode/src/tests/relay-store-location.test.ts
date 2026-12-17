@@ -85,6 +85,8 @@ const mainRow: ScopedInventoryRow = {
   categories: ['anthropic-native'],
   serves: ['anthropic'],
   providerIds: [],
+  chargeBasis: 'unknown',
+  chargeBasisSource: 'unknown',
   credentialType: 'oauth',
   refreshAdapter: 'anthropic',
   operations: ['read'],

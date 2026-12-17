@@ -224,6 +224,8 @@ const row = (id: string, accountId: string): ScopedInventoryRow => ({
   categories: ['anthropic-native'],
   serves: ['anthropic'],
   providerIds: [],
+  chargeBasis: 'unknown',
+  chargeBasisSource: 'unknown',
   refreshAdapter: 'anthropic',
   operations: ['read', 'invalidate'],
   state: 'active',

@@ -690,6 +690,8 @@ const listedVaultRow = {
   refreshAdapter: 'anthropic',
   serves: ['anthropic'],
   providerIds: [],
+  chargeBasis: 'unknown',
+  chargeBasisSource: 'unknown',
   state: 'active',
   operations: ['read'],
   recordVersion: 7,
