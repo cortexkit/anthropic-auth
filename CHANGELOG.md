@@ -4,7 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
-- Updated common-auth to 0.73.0 and claustrum-client to 0.27.2.
+- Updated common-auth to 0.73.1 and claustrum-client to 0.27.2.
 
 ## 2.26.0
 
