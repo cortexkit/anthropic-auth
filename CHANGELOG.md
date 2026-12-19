@@ -2,6 +2,10 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- Updated common-auth to 0.73.0 and claustrum-client to 0.27.2.
+
 ## 2.26.0
 
 - Billing reports name the model that answered after a safety fallback when known, in both client and server fallback modes.
