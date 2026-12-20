@@ -2,7 +2,7 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
-## Unreleased
+## 2.26.1
 
 - Updated common-auth to 0.73.1 and claustrum-client to 0.27.2.
 - Pi now tries the next Claude login when Anthropic has already confirmed a usage limit on the first login, instead of ending the turn with "Pi native quota policy refused the OAuth route" (#1074).
