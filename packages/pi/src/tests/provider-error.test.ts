@@ -688,6 +688,40 @@ test('Pi main-first sends main when the extra-usage budget is stale', async () =
   expect(sends).toEqual([`Bearer ${MAIN_ACCESS}`])
 })
 
+test('Pi ordered chooser keeps a login that can use extra usage after a confirmed included refusal', async () => {
+  const { native, run, reset } = await orderedExtraFixture({ remaining: 100 })
+  const admitted = await native.authorize(
+    'main',
+    undefined,
+    model.id,
+    'foreground',
+  )
+  native.observeConfirmedResponse(
+    admitted,
+    model.id,
+    429,
+    stickyPaidRefusal(reset).headers,
+  )
+  const reopened = await native.authorize(
+    'main',
+    undefined,
+    model.id,
+    'foreground',
+  )
+  expect(reopened.extraUsage?.reason).toBe('five-hour')
+
+  const sends: string[] = []
+  useFetch(async (url, init) => {
+    if (!url.includes('/messages')) throw new Error(`Unexpected URL: ${url}`)
+    sends.push(authorizationOf(init))
+    return eventStream(healthy('main answered'))
+  })
+  const response = await run()
+  await response.body?.cancel()
+  expect(response.status).toBe(200)
+  expect(sends).toEqual([`Bearer ${MAIN_ACCESS}`])
+})
+
 test('Pi records an overage-only 429 from a lane start', async () => {
   const { native } = await orderedExtraFixture({ remaining: 100 })
   const lane = await native.authorize('main', undefined, model.id, 'background')

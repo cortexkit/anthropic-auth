@@ -95,6 +95,12 @@ export type PiNativeAttempt = (
   assertBackgroundHandoff?: () => void
 }
 
+export class PiNativeQuotaPolicyRefusal extends Error {
+  constructor(message = 'Pi native quota policy refused the OAuth route') {
+    super(message)
+  }
+}
+
 export function piCredentialId(account: NativeAccountView | undefined) {
   return account?.source === 'vault'
     ? account.credentialId
@@ -154,6 +160,18 @@ function backgroundQuotaBlocked(
   })
 }
 
+function confirmedQuotaBlocked(
+  confirmed: ConfirmedRefusals | undefined,
+  account: NativeAccountView,
+  modelId?: string,
+  usage?: ReturnType<typeof foregroundQuota>,
+) {
+  return (
+    !usage?.extra &&
+    !!confirmed?.blocker(confirmedRefusalLogin(account), modelId, account.quota)
+  )
+}
+
 function requestPolicy(
   routeId: string,
   modelId?: string,
@@ -191,11 +209,7 @@ function requestPolicy(
     if (usage?.extra) return { status: 'allowed' }
     if (
       !heldChoice &&
-      confirmedRefusals?.blocker(
-        confirmedRefusalLogin(account),
-        modelId,
-        account.quota,
-      )
+      confirmedQuotaBlocked(confirmedRefusals, account, modelId, usage)
     )
       return { status: 'blocked', reason: 'quota-ineligible' }
     if (routingChoice && routingChoiceMatches(routingChoice, account))
@@ -677,10 +691,13 @@ export class PiNativeRuntime {
         }),
       }
     }
-    if (policy(account, snapshot).status === 'blocked')
+    const admissionPolicy = policy(account, snapshot)
+    if (admissionPolicy.status === 'blocked')
       throw background
         ? new NativeAccountRefusal('account-policy')
-        : new Error('Pi native quota policy refused the OAuth route')
+        : admissionPolicy.reason === 'quota-ineligible'
+          ? new PiNativeQuotaPolicyRefusal()
+          : new Error('Pi native quota policy refused the OAuth route')
     if (snapshot.mode === 'claustrum') {
       const receipt = await runtime
         .authorizeVault(
@@ -714,25 +731,11 @@ export class PiNativeRuntime {
         !admitted ||
         current.mode !== 'claustrum' ||
         !sameLogin ||
-        (heldChoice
-          ? !routingChoiceMatches(heldChoice, {
-              accountIdentity,
-              credentialId: receipt.credentialId,
-            })
-          : !(
-              intent === 'foreground' &&
-              admitted.credentialId === receipt.credentialId &&
-              this.foregroundQuota(admitted, current, modelId, routingChoice)
-                ?.extra
-            ) &&
-            this.confirmedRefusals.blocker(
-              receipt.credentialId,
-              modelId,
-              admitted.credentialId === receipt.credentialId
-                ? admitted.quota
-                : undefined,
-            )) ||
-        policy(admitted, current).status === 'blocked'
+        (heldChoice &&
+          !routingChoiceMatches(heldChoice, {
+            accountIdentity,
+            credentialId: receipt.credentialId,
+          }))
       )
         throw background
           ? new NativeAccountRefusal(
@@ -743,6 +746,13 @@ export class PiNativeRuntime {
                   : 'account-policy',
             )
           : new Error('Pi native quota policy refused the OAuth route')
+      const currentPolicy = policy(admitted, current)
+      if (currentPolicy.status === 'blocked')
+        throw background
+          ? new NativeAccountRefusal('account-policy')
+          : currentPolicy.reason === 'quota-ineligible'
+            ? new PiNativeQuotaPolicyRefusal()
+            : new Error('Pi native quota policy refused the OAuth route')
       return {
         source: 'vault',
         accountIdentity,
@@ -751,10 +761,26 @@ export class PiNativeRuntime {
         ...((background || intent === 'background') && { background: true }),
       }
     }
-    const admission = await runtime.authorizeLocal(routeId, { signal, policy })
+    let quotaRefused = false
+    const admission = await runtime.authorizeLocal(routeId, {
+      signal,
+      policy(row, current) {
+        const decision = policy(row, current)
+        // Local custody can refuse a row without consulting the request's
+        // policy. Only a veto from the quota policy lets the walk skip it.
+        quotaRefused =
+          decision.status === 'blocked' &&
+          decision.reason === 'quota-ineligible'
+        return decision
+      },
+    })
     if (admission.status !== 'usable') {
       const refusal = background && nativeLocalAccountRefusal(admission)
       if (refusal) throw refusal
+      if (admission.status === 'refused' && quotaRefused)
+        throw new PiNativeQuotaPolicyRefusal(
+          'Pi native OAuth admission refused',
+        )
       const retryAt = nativeValidationRetryAt(admission)
       if (retryAt !== undefined)
         throw new Error(
@@ -976,6 +1002,20 @@ export class PiNativeRuntime {
       modelId,
       routingChoice,
       quota,
+    )
+  }
+
+  confirmedQuotaBlocked(
+    account: NativeAccountView,
+    snapshot: NativeAccountSnapshot,
+    modelId: string,
+    foreground: boolean,
+  ) {
+    return confirmedQuotaBlocked(
+      this.confirmedRefusals,
+      account,
+      modelId,
+      foreground ? this.foregroundQuota(account, snapshot, modelId) : undefined,
     )
   }
 

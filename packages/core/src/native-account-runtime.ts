@@ -1553,12 +1553,14 @@ function buildNativeAccountRuntime(
       if (result.status === 'usable') {
         const current = await runtime.read()
         const row = current.accounts.find((row) => row.id === routeId)
+        // Check the binding first so a replaced row isn't passed to the
+        // request's quota policy as though it were the credential we read.
         if (
-          requestGate(row, current).status === 'blocked' ||
           !row?.binding ||
           row.binding.rowId !== result.binding.rowId ||
           row.binding.credentialEpoch !== result.binding.credentialEpoch ||
-          row.binding.identity !== result.binding.identity
+          row.binding.identity !== result.binding.identity ||
+          requestGate(row, current).status === 'blocked'
         )
           return {
             status: 'refused',
