@@ -157,6 +157,7 @@ import {
   sendWithRequestGzip,
   sessionCacheActivity,
   setDumpEnabled,
+  shouldEmit,
   shouldFallbackStatus,
   signRequestBody,
   startRoutingWait,
@@ -1633,6 +1634,10 @@ async function sendAnthropicRequestAttempt(
   // The SDK's one-token cache warm is background work, just like Prime.
   const oauthIntent =
     options.prime || options.laneStart || sdkWarm ? 'background' : 'foreground'
+  const timingRequestId =
+    !options.apiAccount && oauthIntent === 'foreground' && shouldEmit('debug')
+      ? (options.hostRequestId ?? randomUUID())
+      : undefined
   const routeId = options.oauthAccountId ?? STICKY_ROUTING_MAIN_ACCOUNT_ID
   const selected = snapshot.accounts.find((account) => account.id === routeId)
   if (!options.apiAccount && selected && removedLogin(selected))
@@ -1668,6 +1673,8 @@ async function sendAnthropicRequestAttempt(
   }
   let nextAttempt: PiNativeAttempt | undefined
   let physicalModel = options.model.id
+  const streamTiming = (model = physicalModel) =>
+    timingRequestId ? { requestId: timingRequestId, model } : undefined
   const identity = verifiedUuid
     ? getClaudeCodeIdentityForVerifiedAccount(
         verifiedUuid,
@@ -2725,6 +2732,7 @@ async function sendAnthropicRequestAttempt(
     const originalThread = threadRequest
     return dispatchRefusalFallback(response, {
       hostRequestId: options.hostRequestId,
+      streamTiming: streamTiming(),
       sourceModel: requestedModel,
       origin,
       billing,
@@ -2965,9 +2973,12 @@ async function sendAnthropicRequestAttempt(
           framing: 'event-stream',
         }),
       )
-      const response = billing
-        ? observeAnthropicBillingResponse(billing, guarded)
-        : guarded
+      const response = observeAnthropicBillingResponse(
+        billing,
+        guarded,
+        undefined,
+        streamTiming(),
+      )
       if (attempt)
         observeResponseHeaders(attempt, response.headers, response.status)
       return response
@@ -3210,6 +3221,7 @@ async function sendAnthropicRequestAttempt(
         return {
           headers: authorizedHeaders,
           billing,
+          streamTiming: streamTiming(),
           beforeDispatch: attempt.assertBackgroundHandoff,
           ...(clientRelay && {
             onRefusalCredit: (value: string) => {
@@ -3339,12 +3351,12 @@ async function sendAnthropicRequestAttempt(
       },
       observeResendResponse: (guarded, model, chain) => {
         const observed = extra.observe(guarded, model)
-        return sourceBilling
-          ? observeAnthropicBillingResponse(
-              { ...sourceBilling, cacheChain: chain },
-              observed,
-            )
-          : observed
+        return observeAnthropicBillingResponse(
+          sourceBilling && { ...sourceBilling, cacheChain: chain },
+          observed,
+          undefined,
+          streamTiming(model),
+        )
       },
     })
     terminalResend = resent !== response

@@ -270,6 +270,7 @@ import {
   setDumpEnabled,
   setFastModeEnabled,
   setLogLevel,
+  shouldEmit,
   shouldFallbackStatus,
   signRequestBody,
   snapshotHasServableLocalOAuth,
@@ -8090,6 +8091,21 @@ const anthropicAuthPlugin = async (
 
             const dispatchResponses = new WeakSet<Response>()
             const method = fetchMethod(input, init)
+            const streamTiming = (model?: string, sentBody = body) => {
+              if (
+                !streaming ||
+                laneStartRequest ||
+                requestClass !== 'main' ||
+                !shouldEmit('debug') ||
+                new URL(requestUrl).pathname !== '/v1/messages'
+              )
+                return undefined
+              const servedModel =
+                model ?? parseRequestModel(sentBody) ?? modelForIdentity
+              return servedModel
+                ? { requestId: hostRequestId, model: servedModel }
+                : undefined
+            }
             const finalUrl = (target: typeof gateway) =>
               (target &&
                 claudeGatewayModelUrl(requestUrl, target)?.toString()) ||
@@ -8310,6 +8326,7 @@ const anthropicAuthPlugin = async (
               let retryAuthorization: NativeOAuthAuthorization | undefined
               const options: RefusalFallbackDispatchOptions = {
                 hostRequestId,
+                streamTiming: streamTiming(model),
                 sourceModel: model,
                 origin: {
                   accountId,
@@ -8621,9 +8638,12 @@ const anthropicAuthPlugin = async (
                     framing: streaming ? 'event-stream' : 'http',
                   })
                   const observed = observeCompletedReply(guarded, payer)
-                  return billing
-                    ? observeAnthropicBillingResponse(billing, observed)
-                    : observed
+                  return observeAnthropicBillingResponse(
+                    billing,
+                    observed,
+                    undefined,
+                    streamTiming(billing?.model),
+                  )
                 }
                 // Claude Code gzips large bodies on the wire. `body` stays the
                 // signed uncompressed wire text for dumps and relay fallback.
@@ -8919,6 +8939,7 @@ const anthropicAuthPlugin = async (
                   return {
                     headers: relayHeaders,
                     billing,
+                    streamTiming: streamTiming(billing?.model, acceptedBody),
                     beforeDispatch: nextAuthorization.assertBackgroundHandoff,
                     ...(keepCompletedReply && {
                       observePhysicalResponse: (response: Response) =>
@@ -9158,9 +9179,12 @@ const anthropicAuthPlugin = async (
                             model,
                           )
                         const billing = resendBilling(model, chain)
-                        return billing
-                          ? observeAnthropicBillingResponse(billing, response)
-                          : response
+                        return observeAnthropicBillingResponse(
+                          billing,
+                          response,
+                          undefined,
+                          streamTiming(model),
+                        )
                       },
                     },
                   )
