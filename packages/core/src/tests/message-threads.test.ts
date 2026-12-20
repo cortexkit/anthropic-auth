@@ -3787,7 +3787,7 @@ test.each(['SSE error', 'aborted stream error'] as const)(
   },
 )
 
-describe('cache chain after a failed full send', () => {
+describe('cache chain after a failed send', () => {
   function send(tracker: MessageThreadTracker, request: MessageThreadInput) {
     return prepareMessageThreadRequest(tracker, {
       ...request,
@@ -3817,6 +3817,48 @@ describe('cache chain after a failed full send', () => {
     }
     return edited
   }
+
+  test.each([
+    ['account change', { account: 'retry-account' }, 0, 'account_changed'],
+    [
+      'credential change',
+      { credential: 'replacement-row' },
+      0,
+      'account_changed',
+    ],
+    ['expiry', {}, 300_000, 'expired'],
+  ] as const)(
+    'a retry after a refused continuation reports %s against the accepted anchor',
+    async (_change, retryIdentity, elapsed, expectedReason) => {
+      let now = 1_000
+      const tracker = new MessageThreadTracker(10, () => now)
+      const original = { ...input(), betas: ['base', MESSAGE_THREADS_BETA] }
+      const first = await send(tracker, original)
+      expect(messageThreadCacheChain(first)).toEqual({
+        continued: false,
+        reason: 'first',
+      })
+      await first.observe(acceptedReply('msg_first')).text()
+
+      const following = advance(original)
+      const refused = await send(tracker, following)
+      expect(JSON.parse(refused.bodyText).thread).toEqual({
+        type: 'continue',
+        previous_message_id: 'msg_first',
+      })
+      await refused.observe(new Response(null, { status: 429 })).text()
+
+      now += elapsed
+      const request = { ...following, ...retryIdentity }
+      const retry = await send(tracker, request)
+      expect(retry.createReason).toBe('no_anchor')
+      expect(retry.bodyText).toBe(await unremembered(request))
+      expect(messageThreadCacheChain(retry)).toEqual({
+        continued: false,
+        reason: expectedReason,
+      })
+    },
+  )
 
   test('a retry reports the failed send account change until a reply is accepted', async () => {
     const tracker = new MessageThreadTracker()
@@ -4003,8 +4045,8 @@ describe('cache chain after a failed full send', () => {
       tracker.prepare(edited).fail('stream_error')
     }
     expect(
-      (tracker as unknown as { failedSendReasons: Map<string, unknown> })
-        .failedSendReasons.size,
+      (tracker as unknown as { consumedAnchors: Map<string, unknown> })
+        .consumedAnchors.size,
     ).toBe(2)
     const chains = sessions.map((session) =>
       messageThreadCacheChain(

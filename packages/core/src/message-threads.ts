@@ -62,6 +62,10 @@ export interface MessageThreadAnchor extends MessageThreadSnapshot {
   replySummary?: ReplySummary
   fixedCacheLayout?: FixedCacheLayout
 }
+type AnchorMetadata = Pick<MessageThreadAnchor, 'identity' | 'completedAt'>
+type ConsumedAnchor = AnchorMetadata & {
+  reason: MessageThreadCreateReason | undefined
+}
 export type MessageThreadDecision =
   | { type: 'create' }
   | { type: 'continue'; previousMessageId: string; deltaMessages: unknown[] }
@@ -846,6 +850,16 @@ export function messageThreadSnapshot(
   }
 }
 
+function anchorMetadataBlocker(
+  anchor: AnchorMetadata,
+  identity: string | undefined,
+  now: number,
+): MessageThreadCreateReason | undefined {
+  if (now < anchor.completedAt) return 'clock_rollback'
+  if (now - anchor.completedAt >= MAX_AGE_MS) return 'expired'
+  if (!identity || anchor.identity !== identity) return 'identity_changed'
+}
+
 function continuationBlocker(
   anchor: MessageThreadAnchor | undefined,
   input: MessageThreadInput,
@@ -853,9 +867,8 @@ function continuationBlocker(
   now: number,
 ): MessageThreadCreateReason | undefined {
   if (!anchor) return 'no_anchor'
-  if (now < anchor.completedAt) return 'clock_rollback'
-  if (now - anchor.completedAt >= MAX_AGE_MS) return 'expired'
-  if (!identity || anchor.identity !== identity) return 'identity_changed'
+  const blocker = anchorMetadataBlocker(anchor, identity, now)
+  if (blocker) return blocker
   const messages = Array.isArray(input.body.messages) ? input.body.messages : []
   if (messages.length < anchor.messages.length + 2) return 'too_few_messages'
   if (messages[anchor.messages.length]?.role !== 'assistant')
@@ -1142,13 +1155,9 @@ export class MessageThreadTracker {
   readonly #tailStore?: MessageThreadTailStore
   // One hash-only full-render boundary per session, independent of continue age.
   private readonly fullTails = new Map<string, FullTailHistory>()
-  // Why the last consumed anchor could not continue, kept until a reply is
-  // accepted, so a retry after a failed send reports that reason rather than
-  // `no_anchor`. Memory only: a restart reports the retry as `no_anchor`.
-  private readonly failedSendReasons = new Map<
-    string,
-    MessageThreadCreateReason
-  >()
+  // Keep only enough of a consumed anchor to report why a retry did not chain.
+  // This state lives in memory until a reply is accepted or the session ends.
+  private readonly consumedAnchors = new Map<string, ConsumedAnchor>()
 
   constructor(
     private readonly capacity = MAX_SESSIONS,
@@ -1201,16 +1210,16 @@ export class MessageThreadTracker {
     }
   }
 
-  private rememberFailedSendReason(
+  private rememberConsumedAnchor(
     session: string,
-    reason: MessageThreadCreateReason,
+    anchor: ConsumedAnchor,
   ): void {
-    this.failedSendReasons.delete(session)
-    this.failedSendReasons.set(session, reason)
-    while (this.failedSendReasons.size > this.capacity) {
-      const oldest = this.failedSendReasons.keys().next().value
+    this.consumedAnchors.delete(session)
+    this.consumedAnchors.set(session, anchor)
+    while (this.consumedAnchors.size > this.capacity) {
+      const oldest = this.consumedAnchors.keys().next().value
       if (oldest === undefined) break
-      this.failedSendReasons.delete(oldest)
+      this.consumedAnchors.delete(oldest)
     }
   }
 
@@ -1220,14 +1229,13 @@ export class MessageThreadTracker {
   ): void {
     if (disposition === 'session_deleted' || disposition === 'evicted')
       this.fullTails.delete(session)
-    // Send failures and supersession keep the reason for the retry; only the
-    // end of the session discards it.
+    // Send failures and supersession leave consumed anchors available for retries.
     if (
       disposition === 'session_deleted' ||
       disposition === 'session_closed' ||
       disposition === 'evicted'
     )
-      this.failedSendReasons.delete(session)
+      this.consumedAnchors.delete(session)
     if (disposition === 'session_deleted')
       this.#tailStore?.changed(session, undefined, false)
     this.messageHashes -=
@@ -1304,14 +1312,18 @@ export class MessageThreadTracker {
     fail: (disposition?: MessageThreadDisposition) => void
   } {
     const normalizeToolName = replyToolNameResolver(input)
-    const previous = this.sessions.get(input.session)
-    const anchor = previous?.anchor
+    const anchor = this.sessions.get(input.session)?.anchor
+    const consumed =
+      !anchor && !input.stateless
+        ? this.consumedAnchors.get(input.session)
+        : undefined
+    const chainAnchor = anchor ?? consumed
     const now = this.now()
     // Check session metadata and history shape before hashing request content.
     const identity =
-      anchor &&
-      now >= anchor.completedAt &&
-      now - anchor.completedAt < MAX_AGE_MS
+      chainAnchor &&
+      now >= chainAnchor.completedAt &&
+      now - chainAnchor.completedAt < MAX_AGE_MS
         ? hash([input.account, input.credential])
         : undefined
     let snapshot: MessageThreadSnapshot | undefined
@@ -1367,11 +1379,13 @@ export class MessageThreadTracker {
     }
     const createReason =
       decision.type === 'create' ? (reason ?? 'prefix_changed') : undefined
-    // A failed send may have consumed the anchor this request would have been
-    // compared with; report why that send could not continue instead.
+    // Recheck age and identity on a retry. History and request blockers from
+    // the failed send are remembered without keeping the consumed thread.
     const chainReason =
-      createReason === 'no_anchor'
-        ? (this.failedSendReasons.get(input.session) ?? createReason)
+      createReason === 'no_anchor' && consumed
+        ? (anchorMetadataBlocker(consumed, identity, now) ??
+          consumed.reason ??
+          createReason)
         : createReason
     if (createReason)
       this.logCreate(input.session, createReason, anchor, input, now)
@@ -1403,8 +1417,15 @@ export class MessageThreadTracker {
       })
     const token = {}
     this.forget(input.session, 'superseded')
-    if (anchor && createReason && chainReasonOutlivesFailedSend(createReason))
-      this.rememberFailedSendReason(input.session, createReason)
+    if (anchor && !input.stateless)
+      this.rememberConsumedAnchor(input.session, {
+        identity: anchor.identity,
+        completedAt: anchor.completedAt,
+        reason:
+          createReason && chainReasonOutlivesFailedSend(createReason)
+            ? createReason
+            : undefined,
+      })
     this.sessions.set(input.session, { token })
     this.prune()
     const fail = this.failureFor(input.session, token)
@@ -1471,7 +1492,7 @@ export class MessageThreadTracker {
         }
         const completedAt = this.now()
         accepted = true
-        this.failedSendReasons.delete(input.session)
+        this.consumedAnchors.delete(input.session)
         const sentInput = { ...input, body: tailResult?.body ?? input.body }
         if (
           decision.type === 'continue' ||
