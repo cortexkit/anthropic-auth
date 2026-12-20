@@ -7600,6 +7600,75 @@ describe('OC2 installed quota reroutes', () => {
     }
   }
 
+  test('vault: a weekly 429 on a continuation bills the retry as an account change', async () => {
+    const fixture = await vaultRetryPool('main-first')
+    const session = { ...scope, sessionID: 'ses_thread_weekly_reroute' }
+    const globals = globalThis as Record<symbol, unknown>
+    const key = Symbol.for('cortexkit.routing')
+    const previous = globals[key]
+    const billed = Promise.withResolvers<Record<string, unknown>>()
+    globals[key] = (sessionId: string) => ({
+      report: (payload: Record<string, unknown>) => {
+        if (
+          sessionId === session.sessionID &&
+          payload.kind === 'billing' &&
+          payload.credential_id === work &&
+          payload.outcome === 'completed'
+        )
+          billed.resolve(payload)
+      },
+    })
+    cleanups.push(() => {
+      if (previous === undefined) delete globals[key]
+      else globals[key] = previous
+    })
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    const answer = (id: string) =>
+      [
+        `event: message_start\ndata: {"type":"message_start","message":{"id":"${id}","content":[{"type":"text","text":"answer"}],"usage":{"input_tokens":12,"output_tokens":1}}}\n\n`,
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ].join('')
+    const messages = [{ role: 'user', content: 'First prompt' }]
+    const first = await host.send(session, undefined, {
+      stream: true,
+      messages,
+    })
+    expect(first.headers.get('authorization')).toBe(vaultBearer(main))
+    expect(await first.clone().json()).toHaveProperty('thread', {
+      type: 'create',
+    })
+    await host.streamed(first, answer('msg_before_limit'), session)
+
+    const next = {
+      stream: true,
+      messages: [
+        ...messages,
+        { role: 'assistant', content: 'answer' },
+        { role: 'user', content: 'Next prompt' },
+      ],
+    }
+    const refused = await host.send(session, undefined, next)
+    expect(refused.headers.get('authorization')).toBe(vaultBearer(main))
+    expect(await refused.clone().json()).toHaveProperty('thread', {
+      type: 'continue',
+      previous_message_id: 'msg_before_limit',
+    })
+    await host.response(refused, 429, session, rejectWindow('7d', 3))
+    expect(await host.retry(false, session)).toEqual({ retry: true, delay: 0 })
+
+    const replacement = await host.send(session, undefined, next)
+    expect(replacement.headers.get('authorization')).toBe(vaultBearer(work))
+    expect(await replacement.clone().json()).toHaveProperty('thread', {
+      type: 'create',
+    })
+    await host.streamed(replacement, answer('msg_after_limit'), session)
+    expect(await billed.promise).toMatchObject({
+      account_id: fallbackIdentity,
+      cache: { chain: { continued: false, reason: 'account_changed' } },
+    })
+  })
+
   test.each(['cached', 'failed'] as const)(
     'expired Fable admission refreshes and treats a %s vault reading as unknown',
     async (refresh) => {

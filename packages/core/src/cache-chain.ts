@@ -49,15 +49,14 @@ function createChainReason(
 }
 
 /**
- * A failed send whose reason says the history, request or account moved
- * must keep saying so on its retry. Reasons that read as `first` or
- * `not_chained` already describe a retry that finds no anchor.
+ * Carry forward history and request blockers from a failed send. Age and
+ * identity are checked again against the accepted anchor on every retry.
  */
 export function chainReasonOutlivesFailedSend(
   reason: MessageThreadCreateReason,
 ): boolean {
   const chain = createChainReason(reason)
-  return chain !== 'first' && chain !== 'not_chained'
+  return chain === 'history_changed' || chain === 'request_changed'
 }
 
 /**
