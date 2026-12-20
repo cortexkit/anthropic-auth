@@ -712,6 +712,7 @@ describe('OC2 shared routing relay', () => {
       order,
       native,
       host,
+      debug,
       authorize,
       choose,
       classify,
@@ -2297,6 +2298,132 @@ describe('OC2 shared routing relay', () => {
     ])
   })
 
+  test.each(['older 200 first', 'late 200', 'late 418'] as const)(
+    'overlapping weekly 429 continues with the failed login: %s',
+    async (order) => {
+      const f = await provedRetry({ modelID: 'claude-opus-5-5' })
+      f.warm()
+      const newer = await f.send()
+      expect(newer.headers.get('authorization')).toBe(
+        f.first.headers.get('authorization'),
+      )
+      if (order === 'older 200 first')
+        await f.host.response(f.first, 200, f.input)
+
+      const reset = f.now + 3_600_000
+      await f.host.response(newer, 429, f.input, {
+        'anthropic-ratelimit-unified-7d-status': 'rejected',
+        'anthropic-ratelimit-unified-7d-reset': String(reset / 1000),
+      })
+      f.advance(1_000)
+      if (order !== 'older 200 first')
+        await f.host.response(
+          f.first,
+          order === 'late 200' ? 200 : 418,
+          f.input,
+        )
+
+      await f.retry()
+      expect(f.choose.mock.calls.at(-1)?.[0]).toMatchObject({
+        phase: 'retry',
+        rerouteFrom: { accountId: 'main', limit: { status: 429 } },
+      })
+      expect(f.asks.at(-1)).toMatchObject({
+        mode: 'continue',
+        exhausted: {
+          account: defaultLogin.account_id,
+          credential_id: defaultLogin.credential_id,
+          limit_window: 'seven_day',
+          observed_at_ms: f.now,
+          resets_at_ms: reset,
+        },
+      })
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+    },
+  )
+
+  test('a copied 429 limit still continues using the shared refusal reading', async () => {
+    const f = await provedRetry()
+    f.choose.mockRestore()
+    const choose = f.native.chooseAccount.bind(f.native)
+    const copyLimit = spyOn(f.native, 'chooseAccount').mockImplementation(
+      (input, ...args) =>
+        choose(
+          input.rerouteFrom
+            ? {
+                ...input,
+                rerouteFrom: {
+                  ...input.rerouteFrom,
+                  limit: { ...input.rerouteFrom.limit },
+                },
+              }
+            : input,
+          ...args,
+        ),
+    )
+    cleanups.push(() => copyLimit.mockRestore())
+    const reset = f.now + 3_600_000
+    await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+
+    await f.retry()
+    expectContinue(f, { limit_window: 'five_hour', resets_at_ms: reset })
+  })
+
+  test('a known attempt without 429 proof does not borrow another refusal reading', async () => {
+    const f = await provedRetry()
+    const newer = await f.send()
+    await f.host.response(
+      f.first,
+      429,
+      f.input,
+      fiveHourRefusal(f.now + 3_600_000),
+    )
+    const olderLimit = await f.classify.mock.results.at(-1)?.value
+    const skipQuota = spyOn(f.native, 'quotaFromHeaders').mockReturnValue(
+      undefined,
+    )
+    cleanups.push(() => skipQuota.mockRestore())
+    await f.host.response(newer, 429, f.input)
+    const newerLimit = await f.classify.mock.results.at(-1)?.value
+    expect(newerLimit).toMatchObject({ reason: 'provider-429', status: 429 })
+    expect(newerLimit).not.toBe(olderLimit)
+
+    const askCount = f.asks.length
+    await f.retry()
+    expect(newerLimit).toBe(f.choose.mock.calls.at(-1)?.[0].rerouteFrom?.limit)
+    expect(f.asks).toHaveLength(askCount + 1)
+    expect(f.asks.at(-1)?.mode).not.toBe('continue')
+    expect(f.asks.at(-1)?.exhausted).toBeUndefined()
+    expect(f.debug.mock.calls).toContainEqual([
+      'routing',
+      'Skipping continue after HTTP 429',
+      {
+        code: 'no_proof',
+        sessionID: f.input.sessionID,
+        hostRequestId: f.choose.mock.calls.at(-1)?.[1],
+      },
+    ])
+  })
+
+  test('a fresh host request after a weekly 429 asks for ordinary admission', async () => {
+    const f = await provedRetry({ modelID: 'claude-opus-5-5' })
+    f.warm()
+    await f.host.response(f.first, 429, f.input, {
+      'anthropic-ratelimit-unified-7d-status': 'rejected',
+      'anthropic-ratelimit-unified-7d-reset': String(
+        (f.now + 3_600_000) / 1000,
+      ),
+    })
+
+    await f.send()
+    expect(f.asks).toHaveLength(2)
+    expect(f.asks[1]?.mode).not.toBe('continue')
+    expect(f.asks[1]?.exhausted).toBeUndefined()
+    expect(f.choose.mock.calls.at(-1)?.[0].phase).toBe('request')
+  })
+
   test('a continue ignores a stored weekly window that has already reset', async () => {
     const f = await provedRetry({
       quotaFor: (id, now) =>
@@ -2542,6 +2669,23 @@ describe('OC2 shared routing relay', () => {
         expect(f.asks[1]?.mode).not.toBe('continue')
         expect(f.asks[1]?.candidates).toMatchObject({ accounts: [workLogin] })
         expect(f.asks[1]?.warm_credential).toBeUndefined()
+        const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
+        expect(hostRequestId).toEqual(expect.any(String))
+        expect(
+          f.debug.mock.calls.filter(
+            ([, message]) => message === 'Skipping continue after HTTP 429',
+          ),
+        ).toEqual([
+          [
+            'routing',
+            'Skipping continue after HTTP 429',
+            {
+              code: 'window_unnamed',
+              sessionID: f.input.sessionID,
+              hostRequestId,
+            },
+          ],
+        ])
         expect((await f.send()).headers.get('authorization')).toBe(
           'Bearer sk-ant-oat01-oauth:anthropic:work',
         )
