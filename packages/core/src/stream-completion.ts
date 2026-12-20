@@ -37,6 +37,10 @@ const timings = new WeakMap<
   }
 >()
 
+export function streamResponseTiming(response: Response) {
+  return timings.get(response)
+}
+
 /** Preserve physical-send timing across wrappers without reading or cloning the body. */
 export function copyStreamResponseTiming(
   source: Response,

@@ -67,6 +67,116 @@ const start = {
   message: { id: 'msg_test', usage: { input_tokens: 12, output_tokens: 0 } },
 }
 
+test('stream timing measures each read and logs only metadata at EOF', async () => {
+  delete globals[key]
+  const records: LogTestRecord[] = []
+  const level = getLogLevel()
+  setLogLevel('debug')
+  __setLogTestSink((record) => records.push(record))
+  const textDelta = frame({
+    type: 'content_block_delta',
+    delta: { type: 'text_delta', text: 'private reply' },
+  })
+  const chunks = [
+    frame({
+      ...start,
+      message: { ...start.message, model: 'claude-opus-5' },
+    }) + textDelta.slice(0, 20),
+    textDelta.slice(20) +
+      frame({
+        type: 'content_block_delta',
+        delta: { type: 'thinking_delta', thinking: 'private thought' },
+      }),
+    textDelta + frame({ type: 'message_stop' }),
+    frame({ type: 'ping' }),
+  ].map((text) => new TextEncoder().encode(text))
+  let now = 120
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  const reader = observeAnthropicBillingResponse(
+    undefined,
+    new Response(
+      new ReadableStream({ start: (value) => (controller = value) }),
+      {
+        headers: {
+          'content-type': 'text/event-stream',
+          'content-encoding': 'gzip',
+        },
+      },
+    ),
+    undefined,
+    {
+      requestId: 'host-timing',
+      model: request.model,
+      sentAt: 100,
+      now: () => now,
+    },
+  ).body!.getReader()
+  try {
+    for (const [i, at] of [130, 135, 160, 165].entries()) {
+      now = at
+      controller.enqueue(chunks[i]!)
+      expect(await reader.read()).toEqual({ value: chunks[i], done: false })
+    }
+    expect(records).toEqual([])
+    now = 200
+    controller.close()
+    expect((await reader.read()).done).toBe(true)
+    const bytes = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0)
+    expect(records).toEqual([
+      {
+        channel: 'stream-timing',
+        level: 'debug',
+        message: `request=host-timing model=claude-opus-5 status=200 encoding=gzip send_to_headers_ms=20 headers_to_first_byte_ms=10 reads=4 bytes=${bytes} max_read_gap_ms=25 max_gap_at_ms=30 first_text_delta_ms=5 last_text_delta_ms=30 text_deltas=2 thinking_deltas=1 stream_ms=35 outcome=complete`,
+      },
+    ])
+  } finally {
+    __setLogTestSink(null)
+    setLogLevel(level)
+  }
+})
+
+test.each(['aborted', 'error'] as const)(
+  'stream timing logs %s once when body consumption fails to finish',
+  async (outcome) => {
+    const records: LogTestRecord[] = []
+    const level = getLogLevel()
+    setLogLevel('debug')
+    __setLogTestSink((record) => records.push(record))
+    const chunk = new TextEncoder().encode(frame(start))
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    const reader = observeAnthropicBillingResponse(
+      undefined,
+      new Response(
+        new ReadableStream({
+          start(value) {
+            controller = value
+            controller.enqueue(chunk)
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      ),
+      undefined,
+      { requestId: 'interrupted', model: request.model, now: () => 0 },
+    ).body!.getReader()
+    try {
+      await reader.read()
+      const error = new Error('private error')
+      if (outcome === 'aborted') await reader.cancel(error)
+      else {
+        controller.error(error)
+        await expect(reader.read()).rejects.toBe(error)
+      }
+      expect(records).toHaveLength(1)
+      expect(records[0]?.message).toBe(
+        `request=interrupted model=claude-opus-4-8 status=200 encoding=none send_to_headers_ms=0 headers_to_first_byte_ms=0 reads=1 bytes=${chunk.byteLength} max_read_gap_ms=0 max_gap_at_ms=0 first_text_delta_ms=none last_text_delta_ms=none text_deltas=0 thinking_deltas=0 stream_ms=0 outcome=${outcome}`,
+      )
+    } finally {
+      __setLogTestSink(null)
+      setLogLevel(level)
+    }
+  },
+)
+
 const serverRequested = 'claude-fable-5-2'
 const serverAnswer = 'claude-opus-5'
 
