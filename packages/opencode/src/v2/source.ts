@@ -1248,10 +1248,14 @@ export function createNativeAnthropicSource(
     if (isRemoved(input, account)) return skipped('removed')
     const attempt =
       attemptId === undefined ? undefined : refusalAttempts.get(attemptId)
-    const refusal =
-      input.hostRequestId !== undefined &&
-      attempt?.chain.hostRequestId === input.hostRequestId &&
-      attempt.scopeKey === key({ ...input, modelID }, account.id)
+    const scopeKey = key({ ...input, modelID }, account.id)
+    // Unmapped or evicted attempts can still use the shared reading. For a
+    // known attempt, the shared slot may describe a different response.
+    const refusal = !attempt
+      ? refusalHeaders.get(scopeKey)
+      : input.hostRequestId !== undefined &&
+          attempt.chain.hostRequestId === input.hostRequestId &&
+          attempt.scopeKey === scopeKey
         ? attempt.refusal
         : undefined
     // The default route can be reassigned without changing its local id.
@@ -1317,7 +1321,8 @@ export function createNativeAnthropicSource(
       now,
     )
     // An expired reading is not an exhausted window with an unknown reset.
-    const exhausted = responseHeaders
+    const canProveWindow = responseHeaders !== undefined || !attempt
+    const exhausted = canProveWindow
       ? chooseExhaustedWindow(
           {
             ...proof,
@@ -1330,7 +1335,7 @@ export function createNativeAnthropicSource(
       : undefined
     const holdUntilMs = holdMs === undefined ? undefined : now + holdMs
     const code: ContinueSkipCode =
-      responseHeaders && proof.windows.length ? 'window_expired' : noWindow
+      canProveWindow && proof.windows.length ? 'window_expired' : noWindow
     return {
       kind: 'proved' as const,
       account,

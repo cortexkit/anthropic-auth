@@ -2344,6 +2344,69 @@ describe('OC2 shared routing relay', () => {
     },
   )
 
+  test('a copied 429 limit still continues using the shared refusal reading', async () => {
+    const f = await provedRetry()
+    f.choose.mockRestore()
+    const choose = f.native.chooseAccount.bind(f.native)
+    const copyLimit = spyOn(f.native, 'chooseAccount').mockImplementation(
+      (input, ...args) =>
+        choose(
+          input.rerouteFrom
+            ? {
+                ...input,
+                rerouteFrom: {
+                  ...input.rerouteFrom,
+                  limit: { ...input.rerouteFrom.limit },
+                },
+              }
+            : input,
+          ...args,
+        ),
+    )
+    cleanups.push(() => copyLimit.mockRestore())
+    const reset = f.now + 3_600_000
+    await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+
+    await f.retry()
+    expectContinue(f, { limit_window: 'five_hour', resets_at_ms: reset })
+  })
+
+  test('a known attempt without 429 proof does not borrow another refusal reading', async () => {
+    const f = await provedRetry()
+    const newer = await f.send()
+    await f.host.response(
+      f.first,
+      429,
+      f.input,
+      fiveHourRefusal(f.now + 3_600_000),
+    )
+    const olderLimit = await f.classify.mock.results.at(-1)?.value
+    const skipQuota = spyOn(f.native, 'quotaFromHeaders').mockReturnValue(
+      undefined,
+    )
+    cleanups.push(() => skipQuota.mockRestore())
+    await f.host.response(newer, 429, f.input)
+    const newerLimit = await f.classify.mock.results.at(-1)?.value
+    expect(newerLimit).toMatchObject({ reason: 'provider-429', status: 429 })
+    expect(newerLimit).not.toBe(olderLimit)
+
+    const askCount = f.asks.length
+    await f.retry()
+    expect(newerLimit).toBe(f.choose.mock.calls.at(-1)?.[0].rerouteFrom?.limit)
+    expect(f.asks).toHaveLength(askCount + 1)
+    expect(f.asks.at(-1)?.mode).not.toBe('continue')
+    expect(f.asks.at(-1)?.exhausted).toBeUndefined()
+    expect(f.debug.mock.calls).toContainEqual([
+      'routing',
+      'Skipping continue after HTTP 429',
+      {
+        code: 'no_proof',
+        sessionID: f.input.sessionID,
+        hostRequestId: f.choose.mock.calls.at(-1)?.[1],
+      },
+    ])
+  })
+
   test('a fresh host request after a weekly 429 asks for ordinary admission', async () => {
     const f = await provedRetry({ modelID: 'claude-opus-5-5' })
     f.warm()
