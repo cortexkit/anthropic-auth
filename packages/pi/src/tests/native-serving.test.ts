@@ -29,6 +29,7 @@ import { TestLifetime } from '../../../core/src/tests/test-lifetime.ts'
 import {
   closePiNativeRuntime,
   getPiNativeRuntime,
+  PiNativeQuotaPolicyRefusal,
   PiNativeRuntime,
 } from '../native.ts'
 import { createPiNativeCommands } from '../native-commands.ts'
@@ -1270,6 +1271,299 @@ test('Pi ordered fallback uses raw quota refusal headers on a revisit', async ()
     'Bearer sk-ant-oat01-main-access',
     'Bearer ordered-paid',
   ])
+})
+
+async function confirmedOrderedRefusalFixture(
+  refusedRoute: 'main' | 'fallback',
+  onlyLogin = false,
+) {
+  const fallbackAccess = 'sk-ant-oat01-ordered-fallback'
+  const mainAccess = 'sk-ant-oat01-main-access'
+  const now = Date.now()
+  await saveNativePiFixture(
+    {
+      version: 1,
+      routing: {
+        mode: refusedRoute === 'main' ? 'main-first' : 'fallback-first',
+      },
+      quota: {
+        enabled: true,
+        mainQuota: localAuthFixtureQuota(77),
+      },
+      accounts: onlyLogin
+        ? []
+        : [
+            {
+              id: 'fallback',
+              type: 'oauth',
+              access: fallbackAccess,
+              refresh: 'ordered-fallback-refresh',
+              expires: now + 3600_000,
+              quota: localAuthFixtureQuota(77),
+            },
+          ],
+    },
+    storagePath,
+  )
+  const headers = new Headers({
+    'anthropic-ratelimit-unified-5h-status': 'rejected',
+    'anthropic-ratelimit-unified-5h-reset': String(
+      Math.ceil(now / 1000) + 3600,
+    ),
+  })
+  const refusedAccess = refusedRoute === 'main' ? mainAccess : fallbackAccess
+  const healthyAccess = refusedRoute === 'main' ? fallbackAccess : mainAccess
+  const sends: string[] = []
+  globalThis.fetch = Object.assign(
+    async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (!String(url).includes('/v1/messages'))
+        return new Response(null, { status: 503 })
+      const auth = new Headers(init?.headers).get('authorization')
+      sends.push(auth ?? '')
+      return auth === `Bearer ${refusedAccess}`
+        ? new Response('upstream limit', { status: 429, headers })
+        : success()
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  return {
+    headers,
+    sends,
+    refused: `Bearer ${refusedAccess}`,
+    healthy: `Bearer ${healthyAccess}`,
+    native: getPiNativeRuntime(storagePath),
+    send: (timestamp: number) =>
+      streamCortexKitAnthropic(
+        model,
+        {
+          ...context,
+          messages: [{ role: 'user', content: 'hello', timestamp }],
+        },
+        { sessionId: 'ordered-confirmed-refusal' },
+        undefined,
+        undefined,
+        'agent-loop',
+      ).result(),
+  }
+}
+
+for (const refusedRoute of ['main', 'fallback'] as const) {
+  test.each(['status and reset only', 'rounded header quota'] as const)(
+    `Pi ordered chooser skips a confirmed ${refusedRoute} refusal on the next turn (%s)`,
+    async (evidence) => {
+      const f = await confirmedOrderedRefusalFixture(refusedRoute)
+      const rounded = evidence === 'rounded header quota'
+      if (rounded)
+        f.headers.set('anthropic-ratelimit-unified-5h-utilization', '.999')
+      expect((await f.send(1000)).stopReason).toBe('stop')
+      expect(f.sends).toEqual([f.refused, f.healthy])
+      await f.native.usagePublications.drain()
+      const snapshot = await f.native.view()
+      const quota = snapshot.accounts.find(
+        ({ id }) => id === refusedRoute,
+      )?.quota
+      expect(quota?.five_hour?.usedPercent).toBe(rounded ? 100 : 23)
+      expect(quota?.fieldSources?.five_hour ?? quota?.source).toBe(
+        rounded ? 'headers' : 'poll',
+      )
+      await expect(
+        f.native.authorize(refusedRoute, undefined, model.id, 'foreground'),
+      ).rejects.toThrow('Pi native quota policy refused the OAuth route')
+
+      f.sends.length = 0
+      const authorize = spyOn(f.native, 'authorize')
+      try {
+        expect((await f.send(2000)).stopReason).toBe('stop')
+        expect(f.sends).toEqual([f.healthy])
+        expect(authorize.mock.calls.map(([id]) => id)).toEqual([
+          refusedRoute === 'main' ? 'fallback' : 'main',
+        ])
+      } finally {
+        authorize.mockRestore()
+      }
+    },
+  )
+
+  test(`Pi ordered walk skips a ${refusedRoute} quota refusal recorded during authorization`, async () => {
+    const f = await confirmedOrderedRefusalFixture(refusedRoute)
+    const attempt = await f.native.authorize(refusedRoute, undefined, model.id)
+    const authorize = f.native.authorize.bind(f.native)
+    const spy = spyOn(f.native, 'authorize').mockImplementation((...args) => {
+      if (args[0] === refusedRoute)
+        f.native.observeConfirmedResponse(attempt, model.id, 429, f.headers)
+      return authorize(...args)
+    })
+    try {
+      expect((await f.send(1000)).stopReason).toBe('stop')
+      expect(f.sends).toEqual([f.healthy])
+      expect(spy.mock.calls.map(([id]) => id)).toEqual([
+        refusedRoute,
+        refusedRoute === 'main' ? 'fallback' : 'main',
+      ])
+    } finally {
+      spy.mockRestore()
+    }
+  })
+}
+
+test('Pi ordered walk keeps the quota policy error when its only login is refused', async () => {
+  const f = await confirmedOrderedRefusalFixture('main', true)
+  expect((await f.send(1000)).errorMessage).toContain('HTTP 429')
+  expect(f.sends).toEqual([f.refused])
+  f.sends.length = 0
+  expect((await f.send(2000)).errorMessage).toBe(
+    'Pi native quota policy refused the OAuth route',
+  )
+  expect(f.sends).toEqual([])
+})
+
+test('Pi ordered walk moves on when local admission rechecks quota after authorizing', async () => {
+  const f = await confirmedOrderedRefusalFixture('fallback')
+  const attempt = await f.native.authorize('fallback', undefined, model.id)
+  const runtime = await f.native.service()
+  const authorizeLocal = runtime.authorizeLocal.bind(runtime)
+  const spy = spyOn(runtime, 'authorizeLocal').mockImplementation(
+    (id, options) => {
+      const policy = options?.policy
+      if (id !== 'fallback' || !policy) return authorizeLocal(id, options)
+      return authorizeLocal(id, {
+        ...options,
+        policy(account, snapshot) {
+          const decision = policy(account, snapshot)
+          if (decision.status === 'allowed')
+            f.native.observeConfirmedResponse(attempt, model.id, 429, f.headers)
+          return decision
+        },
+      })
+    },
+  )
+  try {
+    expect((await f.send(1000)).stopReason).toBe('stop')
+    expect(f.sends).toEqual([f.healthy])
+  } finally {
+    spy.mockRestore()
+  }
+})
+
+test('Pi ordered walk keeps a custody refusal that did not call quota policy', async () => {
+  const f = await confirmedOrderedRefusalFixture('fallback')
+  const runtime = await f.native.service()
+  const authorizeLocal = runtime.authorizeLocal.bind(runtime)
+  const spy = spyOn(runtime, 'authorizeLocal').mockImplementation(
+    (id, options) => {
+      // Local custody also uses this reason when a row was disabled.
+      if (id === 'fallback')
+        return Promise.resolve({
+          status: 'refused',
+          reason: 'quota-ineligible',
+          persisted: false,
+        })
+      return authorizeLocal(id, options)
+    },
+  )
+  try {
+    expect((await f.send(1000)).errorMessage).toBe(
+      'Pi native OAuth admission refused',
+    )
+    expect(f.sends).toEqual([])
+    expect(spy.mock.calls.map(([id]) => id)).toEqual(['fallback'])
+  } finally {
+    spy.mockRestore()
+  }
+})
+
+test('Pi ordered walk skips two quota refusals published to the pool after choosing routes', async () => {
+  const fallbacks = ['first', 'second']
+  await saveNativePiFixture(
+    {
+      version: 1,
+      routing: { mode: 'fallback-first' },
+      quota: {
+        enabled: true,
+        mainQuota: localAuthFixtureQuota(77),
+      },
+      killswitch: {
+        enabled: true,
+        accounts: { first: { five_hour: 20 }, second: { five_hour: 20 } },
+      },
+      accounts: fallbacks.map((id) => ({
+        id,
+        type: 'oauth',
+        access: `sk-ant-oat01-${id}-pool-race`,
+        refresh: `${id}-pool-race-refresh`,
+        expires: Date.now() + 3600_000,
+        quota: localAuthFixtureQuota(77),
+      })),
+    },
+    storagePath,
+  )
+  const sends: Array<string | null> = []
+  globalThis.fetch = Object.assign(
+    async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (!String(url).includes('/v1/messages'))
+        return new Response(null, { status: 503 })
+      sends.push(new Headers(init?.headers).get('authorization'))
+      return success()
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const writer = createNativeAccountRuntime({
+    paths: await resolveNativePoolPaths(storagePath),
+    host: 'pi',
+  })
+  const native = getPiNativeRuntime(storagePath)
+  const authorize = native.authorize.bind(native)
+  const refused: string[] = []
+  let published = false
+  const spy = spyOn(native, 'authorize').mockImplementation(async (...args) => {
+    if (args[0] === fallbacks[0] && !published) {
+      // Another Pi process can publish quota after the chooser reads the pool.
+      // Use a separate runtime so the serving process sees only the disk write.
+      for (const id of fallbacks) {
+        const admission = await writer.authorizeLocal(id)
+        if (admission.status !== 'usable')
+          throw new Error(`Could not read the quota writer's login: ${id}`)
+        const quota = localAuthFixtureQuota(0)
+        expect(
+          await writer.publishLocal(admission.subject, {
+            quota: {
+              ...quota,
+              five_hour: {
+                ...quota.five_hour,
+                resetsAt: new Date(Date.now() + 3600_000).toISOString(),
+              },
+              accountIdentity: fixtureAccountIdentity(id),
+            },
+          }),
+        ).toBe(true)
+      }
+      // Closing the writer commits its coalesced quota updates to disk.
+      await writer.close()
+      const current = await native.view()
+      for (const id of fallbacks)
+        expect(
+          current.accounts.find((account) => account.id === id)?.quota
+            ?.five_hour?.remainingPercent,
+        ).toBe(0)
+      published = true
+    }
+    try {
+      return await authorize(...args)
+    } catch (error) {
+      if (error instanceof PiNativeQuotaPolicyRefusal) refused.push(args[0])
+      throw error
+    }
+  })
+  try {
+    const result = await streamCortexKitAnthropic(model, context).result()
+    expect(result.stopReason, result.errorMessage).toBe('stop')
+    expect(refused).toEqual(fallbacks)
+    expect(spy.mock.calls.map(([id]) => id)).toEqual([...fallbacks, 'main'])
+    expect(sends).toEqual(['Bearer sk-ant-oat01-main-access'])
+  } finally {
+    spy.mockRestore()
+    await writer.close()
+  }
 })
 
 test('offline controller imports synthetic Pi host OAuth with consent before native serving', () =>

@@ -208,6 +208,7 @@ import { takePiLaneStart } from './lane-start.ts'
 import {
   getPiNativeRuntime,
   type PiNativeAttempt,
+  PiNativeQuotaPolicyRefusal,
   type PiNativeRuntime,
   peekPiNativeSnapshot,
   piAttemptAccessToken,
@@ -4151,6 +4152,43 @@ async function executeWithFallback(
   >()
   const providerBlockers = new Map<string, StickyQuotaBlocker>()
   const routingMode = getRoutingMode(storage)
+  let orderedQuotaRefusal: PiNativeQuotaPolicyRefusal | undefined
+  const quotaRefusedRoutes = new Set<string>()
+
+  function skipConfirmedQuota(id: string) {
+    const account = accountView(id)
+    if (
+      !account ||
+      !native.confirmedQuotaBlocked(
+        account,
+        snapshot,
+        options.model.id,
+        !sdkWarm && !options.laneStart,
+      )
+    )
+      return false
+    orderedQuotaRefusal ??= new PiNativeQuotaPolicyRefusal()
+    return true
+  }
+
+  async function sendOrderedOAuth(
+    id: string,
+    onResponseLogin?: (login: PiRoutingLogin) => void,
+  ) {
+    try {
+      return await sendAnthropicRequest({
+        ...options,
+        oauthAccountId: id,
+        onResponseLogin,
+      })
+    } catch (error) {
+      if (!(error instanceof PiNativeQuotaPolicyRefusal)) throw error
+      orderedQuotaRefusal ??= error
+      quotaRefusedRoutes.add(id)
+      return error
+    }
+  }
+
   const fallbackQuota = (account: OAuthAccount) =>
     quotaManager.getFallback(account.id, account)?.quota ?? account.quota
   function fallbackProviderBlocked(
@@ -4206,7 +4244,8 @@ async function executeWithFallback(
       usableOAuth.map((account) => [account.id, account]),
     )
     const oauthRoute = (configured: OAuthAccount) => {
-      if (!routeReady(configured.id)) return undefined
+      if (!routeReady(configured.id) || quotaRefusedRoutes.has(configured.id))
+        return undefined
       const view = accountView(configured.id)
       if (useExtraUsage && view && refusedLogins.has(piTriedLoginKey(view)))
         return undefined
@@ -4215,17 +4254,19 @@ async function executeWithFallback(
       const quota = fallbackQuota(account)
       const usage = usageFor(account.id, quota)
       if (usage?.blocked) return undefined
-      if (usage?.extra) return tier === 'included' ? undefined : account
-      if (tier === 'extra') return undefined
-      if (
+      if (usage?.extra) {
+        if (tier === 'included') return undefined
+      } else if (
+        tier === 'extra' ||
         fallbackProviderBlocked(account, quota) ||
         (!usableOAuthById.has(account.id) &&
           quotaSnapshotHasStandardWindows(quota)) ||
         (isKillswitchEnabled(storage) &&
           !killswitchPassesPolicy(quota, storage, account.id, options.model.id))
-      )
+      ) {
         return undefined
-      return account
+      }
+      return skipConfirmedQuota(account.id) ? undefined : account
     }
     const remainingOAuth = storage.accounts.flatMap((account) => {
       if (!nativeAccountCanServe(account) || !isOAuthAccount(account)) return []
@@ -4265,15 +4306,15 @@ async function executeWithFallback(
       let login: PiRoutingLogin | undefined = useExtraUsage
         ? accountView(account.id)
         : undefined
-      const response = await sendAnthropicRequest({
-        ...options,
-        oauthAccountId: account.id,
-        ...(useExtraUsage && {
-          onResponseLogin: (served) => {
-            login = served
-          },
-        }),
-      })
+      const response = await sendOrderedOAuth(
+        account.id,
+        useExtraUsage
+          ? (served) => {
+              login = served
+            }
+          : undefined,
+      )
+      if (response instanceof PiNativeQuotaPolicyRefusal) continue
       const inspected = await firstStreamingError(response)
       const preflight = inspected.preflight
       if (preflight instanceof Response && preflight.ok) return preflight
@@ -5404,7 +5445,14 @@ async function executeWithFallback(
     STICKY_ROUTING_MAIN_ACCOUNT_ID,
     quotaManager.getMain(mainAccountId)?.quota,
   )
-  if (primaryUsage?.extra || (!sdkWarm && primaryUsage?.blocked)) {
+  const primaryConfirmedBlocked =
+    primaryAvailable() &&
+    !primaryUsage?.blocked &&
+    skipConfirmedQuota(STICKY_ROUTING_MAIN_ACCOUNT_ID)
+  if (
+    !primaryConfirmedBlocked &&
+    (primaryUsage?.extra || (!sdkWarm && primaryUsage?.blocked))
+  ) {
     // The ordered modes still decide within a tier, but an included-quota
     // fallback can serve without charging extra usage on the main login.
     const fallback = await tryFallbackAccounts(
@@ -5415,6 +5463,7 @@ async function executeWithFallback(
   }
   if (
     !fallbackFirst &&
+    !primaryConfirmedBlocked &&
     !primaryUsage?.extra &&
     !primaryUsage?.blocked &&
     (primaryFreshModelScopeExhausted() ||
@@ -5426,7 +5475,7 @@ async function executeWithFallback(
     if (fallback) return fallback
   }
 
-  if (!primaryAvailable() || primaryUsage?.blocked) {
+  if (!primaryAvailable() || primaryUsage?.blocked || primaryConfirmedBlocked) {
     if (!fallbackFirst || (!sdkWarm && getUseExtraUsage(storage))) {
       const fallback = await tryFallbackAccounts(
         undefined,
@@ -5439,12 +5488,12 @@ async function executeWithFallback(
       // The paid walk still requires a fresh general-exhaustion poll per key.
       const paid = await tryPaidFallbackAccounts()
       if (paid.response) return paid.response
-      if (paid.recoveredMain)
-        return sendAnthropicRequest({
-          ...options,
-          oauthAccountId: STICKY_ROUTING_MAIN_ACCOUNT_ID,
-        })
+      if (paid.recoveredMain) {
+        const main = await sendOrderedOAuth(STICKY_ROUTING_MAIN_ACCOUNT_ID)
+        if (!(main instanceof PiNativeQuotaPolicyRefusal)) return main
+      }
     }
+    if (orderedQuotaRefusal) throw orderedQuotaRefusal
     if (snapshot.mode === 'claustrum')
       return createNativeVaultNoRouteResponse({
         snapshot: await vaultRefusalSnapshot(),
@@ -5505,6 +5554,7 @@ async function executeWithFallback(
         const fallback = await tryFallbackAccounts()
         if (fallback) return fallback
       }
+      if (orderedQuotaRefusal) throw orderedQuotaRefusal
       const current = await native.view(
         options.streamOptions?.signal,
         options.model.id,
@@ -5546,13 +5596,16 @@ async function executeWithFallback(
     }
   }
 
-  const { response: primary, preflight: primaryPreflight } =
-    await firstStreamingError(
-      await sendAnthropicRequest({
-        ...options,
-        oauthAccountId: STICKY_ROUTING_MAIN_ACCOUNT_ID,
-      }),
+  const primaryResponse = await sendOrderedOAuth(STICKY_ROUTING_MAIN_ACCOUNT_ID)
+  if (primaryResponse instanceof PiNativeQuotaPolicyRefusal) {
+    const fallback = await tryFallbackAccounts(
+      (login) => !attemptedOAuth.has(piTriedLoginKey(login)),
     )
+    if (fallback) return fallback
+    throw primaryResponse
+  }
+  const { response: primary, preflight: primaryPreflight } =
+    await firstStreamingError(primaryResponse)
   if (primaryPreflight instanceof Response) {
     if (!shouldFallbackStatus(primaryPreflight.status, storage))
       return primaryPreflight
@@ -5575,11 +5628,10 @@ async function executeWithFallback(
       if (!replacement) {
         const paid = await tryPaidFallbackAccounts()
         replacement = paid.response
-        if (paid.recoveredMain)
-          replacement = await sendAnthropicRequest({
-            ...options,
-            oauthAccountId: STICKY_ROUTING_MAIN_ACCOUNT_ID,
-          })
+        if (paid.recoveredMain) {
+          const main = await sendOrderedOAuth(STICKY_ROUTING_MAIN_ACCOUNT_ID)
+          if (!(main instanceof PiNativeQuotaPolicyRefusal)) replacement = main
+        }
         if (
           !replacement?.ok &&
           !paid.opened &&
