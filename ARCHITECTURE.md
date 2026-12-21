@@ -227,5 +227,5 @@ OpenCode 2 watches its config folder, so OpenCode's machine-written state moves 
 
 - `scripts/gate.sh fast` runs CI's fast checks (lockfile, layout, format, lint, types, wire vectors, build). It is required before every push and worker delivery.
 - CI runs the Core, Pi and four OpenCode unit groups, the Miniflare relay tests, end-to-end tests against real OpenCode hosts, and a packed-install check on three Windows machines.
-- Releases are tag-driven, publish with npm provenance, and need the user's approval.
+- Releases are tag-driven, publish with npm provenance, and need the user's approval. The release commit goes onto main and is tagged after CI passes there. The release workflow doesn't repeat the suites: it requires that CI run for the tagged commit, builds the packages and repeats the packed-install check on them.
 - Test preloads point every account, sidebar, cache, RPC, dump and vault path at a disposable sandbox. Tests never touch live state.

@@ -178,25 +178,20 @@ describe('Pi dist host-import guard', () => {
     ).toEqual([])
   })
 
-  test('CI and release verify the built Pi import surface before publication', async () => {
-    const root = join(import.meta.dir, '..')
-    for (const workflow of [
-      '.github/workflows/ci.yml',
-      '.github/workflows/release.yaml',
-    ]) {
-      const source = await readFile(join(root, workflow), 'utf8')
-      const build = source.indexOf('bun run build')
-      const test = source.indexOf(
-        'bun test scripts/check-pi-dist-imports.test.ts',
-      )
-      const guard = source.indexOf('bun run check:pi-dist-imports')
-      expect(build).toBeGreaterThan(-1)
-      expect(test).toBeGreaterThan(build)
-      expect(guard).toBeGreaterThan(test)
-      if (workflow.endsWith('release.yaml')) {
-        expect(guard).toBeLessThan(source.indexOf('publish-npm:'))
-      }
-    }
+  // Release publishes only commits whose CI run passed, so CI holds the guard.
+  test('CI verifies the built Pi import surface', async () => {
+    const source = await readFile(
+      join(import.meta.dir, '..', '.github/workflows/ci.yml'),
+      'utf8',
+    )
+    const build = source.indexOf('bun run build')
+    const test = source.indexOf(
+      'bun test scripts/check-pi-dist-imports.test.ts',
+    )
+    const guard = source.indexOf('bun run check:pi-dist-imports')
+    expect(build).toBeGreaterThan(-1)
+    expect(test).toBeGreaterThan(build)
+    expect(guard).toBeGreaterThan(test)
   })
 
   test('fails when the dist directory holds no JavaScript', async () => {
