@@ -297,8 +297,7 @@ export async function runSetupCommand(
       phase = context.mode === 'claustrum' ? 'setup-activation' : 'cli-setup'
       if (!classified) {
         requireNoSupervisedAuthContentSnapshot(env)
-        const enrollOnly =
-          'enrollOnly' in context && context.enrollOnly === true
+        const enrollOnly = context.enrollOnly
         let openCodeLayout: StateLayout | undefined
         if (context.hosts.includes('opencode')) {
           if (enrollOnly) {

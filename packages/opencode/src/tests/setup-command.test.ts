@@ -3388,20 +3388,6 @@ for (const layout of [
           throw new Error('Enroll-only must not activate vault custody')
         },
       })
-      const commonAuth = (await Bun.file(
-        new URL(
-          '../../package.json',
-          import.meta.resolve('@cortexkit/common-auth/setup'),
-        ),
-      ).json()) as { version: string }
-      // common-auth 0.73.1 refuses a running host before invoking beforeSignIn.
-      if (commonAuth.version === '0.73.1') {
-        expect(code).toBe(1)
-        expect(f.screen()).toContain(`PID ${process.pid}: ${host}`)
-        expect(seenRuntimes).toEqual([])
-        expect(await setupTree(root)).toEqual(before)
-        return
-      }
       if (layout === 'interrupted') {
         expect(code).toBe(1)
         expect(f.screen()).toContain('Start OpenCode once')
