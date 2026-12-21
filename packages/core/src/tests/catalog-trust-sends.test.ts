@@ -1,16 +1,17 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MockRelayServer } from '../../../e2e-tests/src/mock-relay.ts'
 import type { AccountStorage } from '../accounts.ts'
 import { CacheKeepManager } from '../cachekeep.ts'
-import { startCatalogTrust } from '../catalog-trust.ts'
 import {
   CatalogTrustRefusal,
   requireCatalogTrust,
+  startCatalogTrust,
   withCatalogTrustRefusal,
 } from '../catalog-trust-guard.ts'
+import { logger } from '../logger.ts'
 import { createClaudeModelFetch } from '../oauth-origin.ts'
 import { type RelayConfig, sendViaRelay } from '../relay.ts'
 import { RequestGzipLatch } from '../request-gzip.ts'
@@ -212,4 +213,40 @@ test('a refusal inside a request survives code that hides or relabels it', async
     return new Response('limited', { status: 429 })
   })
   await expect(answeredEarlier).rejects.toThrow(WITHDRAWN)
+})
+
+test('one line is logged per change, without the path or ids', async () => {
+  const lines: unknown[][] = []
+  const spies = (['info', 'warn'] as const).map((level) =>
+    spyOn(logger, level).mockImplementation((...args) => {
+      lines.push([level, ...args])
+    }),
+  )
+  let state = 'verified'
+  let now = 0
+  startCatalogTrust({
+    env: { CORTEXKIT_MODEL_FACTS_TRUST: '/private/trust.json' },
+    now: () => now,
+    readFile: async () =>
+      JSON.stringify({ format: 'cortexkit-catalog-trust/v1', state, id: 'x' }),
+  })
+  try {
+    for (state of ['verified', 'verified', 'withdrawn', 'withdrawn']) {
+      await requireCatalogTrust().catch(() => {})
+      now += 1_000
+    }
+  } finally {
+    for (const spy of spies) spy.mockRestore()
+  }
+  const message = ['catalog-trust', 'model catalog trust changed']
+  expect(lines).toEqual([
+    ['info', ...message, { sends: 'allowed' }],
+    ['warn', ...message, { sends: 'refused', reason: 'withdrawn' }],
+  ])
+})
+
+test('a plugin starting again keeps the check the process already has', async () => {
+  await trust.publish('withdrawn')
+  startCatalogTrust()
+  await expect(requireCatalogTrust()).rejects.toThrow(WITHDRAWN)
 })

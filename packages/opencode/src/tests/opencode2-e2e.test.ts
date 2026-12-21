@@ -25,6 +25,7 @@ import {
 import { placeholderSecret } from '@cortexkit/common-auth/opencode2'
 import { fingerprintOf } from '@cortexkit/common-auth/store'
 import { nativeQuotaCodec } from '../../../core/src/native-quota-codec'
+import { WITHDRAWN } from '../../../core/src/tests/catalog-trust-fixture.ts'
 import {
   createTestLifetimeSuite,
   type TestGate,
@@ -604,12 +605,14 @@ type ScenarioArgs = [
   entry?: 'package' | 'main',
   mode?: 'tool' | 'structured' | 'billing' | 'billing-recovery',
   auth?: 'legacy-tombstone',
+  /** Withdraw the launch's model catalog before the turn, or during its first send. */
+  catalog?: 'withdrawn' | 'withdrawn-while-sending',
 ]
 async function scenario(
   args: ScenarioArgs,
   clock: ReturnType<typeof phaseClock>,
 ) {
-  const [transport, host = 'oc2', entry = 'package', mode, auth] = args
+  const [transport, host = 'oc2', entry = 'package', mode, auth, catalog] = args
   const billing = mode === 'billing' || mode === 'billing-recovery'
   clock.mark('fixture.start')
   const root = await mkdtemp(join(scratch, 'scenario-'))
@@ -631,6 +634,20 @@ async function scenario(
     NO_PROXY: '127.0.0.1,localhost',
     no_proxy: '127.0.0.1,localhost',
   })
+  const catalogId = 'a'.repeat(32)
+  const catalogFile = join(root, 'catalog-trust.json')
+  const publishCatalog = (state: 'verified' | 'withdrawn', id: string) =>
+    writeFile(
+      catalogFile,
+      JSON.stringify({ format: 'cortexkit-catalog-trust/v1', state, id }),
+    )
+  if (catalog) {
+    env.CORTEXKIT_MODEL_FACTS_TRUST = catalogFile
+    env.CORTEXKIT_MODEL_FACTS_TRUST_ID = catalogId
+    if (catalog === 'withdrawn')
+      await publishCatalog('withdrawn', 'b'.repeat(32))
+    else await publishCatalog('verified', catalogId)
+  }
   const wire: Wire[] = []
   const envelopes: Record<string, unknown>[] = []
   let usedTool = false
@@ -648,6 +665,17 @@ async function scenario(
           url: request.url,
         })
         const payload = JSON.parse(body)
+        if (catalog && payload.model === 'claude-sonnet-5') {
+          await publishCatalog('withdrawn', 'b'.repeat(32))
+          // OpenCode 2 retries an overloaded provider after a wait.
+          return Response.json(
+            {
+              type: 'error',
+              error: { type: 'overloaded_error', message: 'Overloaded' },
+            },
+            { status: 529, headers: { 'request-id': 'req_oc2_overloaded' } },
+          )
+        }
         if (mode === 'billing-recovery' && payload.thread?.type === 'continue')
           return Response.json(
             {
@@ -788,8 +816,8 @@ export default {id:'cortexkit-anthropic-auth',async setup(ctx){${routingSetup}ap
     )
     await writeFile(
       join(loopbackDirectory, 'server.js'),
-      `${loopbackSetup}
-export default {id:'cortexkit-test-oauth-loopback',async setup(){return async()=>{}}};`,
+      `import {appendFileSync} from 'node:fs';${loopbackSetup}
+export default {id:'cortexkit-test-oauth-loopback',async setup(ctx){${catalog ? `const hook=await ctx.session.hook('http.request',draft=>{appendFileSync(${JSON.stringify(join(root, 'attempts.jsonl'))},JSON.stringify({kind:draft.kind})+'\\n')},{providerID:'anthropic'});return async()=>{await hook.dispose()}` : 'return async()=>{}'}}};`,
     )
     loopbackPlugin = pathToFileURL(loopbackDirectory).href
   } else {
@@ -1012,6 +1040,40 @@ console.log(JSON.stringify({ server: entry.server ?? null, setup: typeof mod?.de
       },
     )
   }, 60_000)
+  for (const catalog of ['withdrawn', 'withdrawn-while-sending'] as const) {
+    test(`real OC2 ends the turn without a retry when the model catalog is ${catalog}`, async () => {
+      await withScenario(
+        ['direct', 'oc2', 'package', undefined, undefined, catalog],
+        async (run) => {
+          expect(run.result.timedOut).toBe(false)
+          const error = run.result.stdout
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line))
+            .find((event) => event.type === 'error')
+          expect(JSON.stringify(error)).toContain(WITHDRAWN)
+          const primary = run.wire.filter(
+            (send) => JSON.parse(send.body).model === 'claude-sonnet-5',
+          )
+          const attempts = (
+            await readFile(join(run.root, 'attempts.jsonl'), 'utf8')
+          )
+            .trim()
+            .split('\n')
+            .filter((line) => JSON.parse(line).kind === 'primary')
+          if (catalog === 'withdrawn') {
+            // The title request is refused too.
+            expect(run.wire).toHaveLength(0)
+            expect(attempts).toHaveLength(1)
+          } else {
+            // The retry hook refuses the overloaded send's replay.
+            expect(primary).toHaveLength(1)
+            expect(attempts.length).toBeLessThanOrEqual(2)
+          }
+        },
+      )
+    }, 60_000)
+  }
   for (const recovery of [false, true]) {
     test(`real OC2 reports each physical send after host stream consumption (recovery: ${recovery})`, async () => {
       await withScenario(

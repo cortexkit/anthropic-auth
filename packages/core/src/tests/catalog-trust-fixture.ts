@@ -1,15 +1,15 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { startCatalogTrust } from '../catalog-trust.ts'
+import type { startCatalogTrust } from '../catalog-trust-guard.ts'
 
 const PATH = 'CORTEXKIT_MODEL_FACTS_TRUST'
 const ID = 'CORTEXKIT_MODEL_FACTS_TRUST_ID'
 
 export const WITHDRAWN =
-  'This model list is no longer trusted. Start a new turn after CortexKit restarts the program.'
+  'The model list this agent was started with is no longer trusted, so nothing was sent. Start the agent again to use the current list.'
 export const UNCHECKED =
-  "The model list can't be checked right now, so no request was sent."
+  "The model list for this agent can't be checked, so nothing was sent."
 
 /**
  * Launches the test process as CortexKit would, with a trust file and id.

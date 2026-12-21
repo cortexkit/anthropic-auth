@@ -15,11 +15,17 @@ import {
   resolveNativePoolPaths,
   runNativeMigration,
   setLogLevel,
+  startCatalogTrust,
   TOKEN_URL,
 } from '@cortexkit/anthropic-auth-core'
 import type { Api, Context, Model } from '@earendil-works/pi-ai'
 import { isRetryableAssistantError } from '@earendil-works/pi-ai/compat'
 import { nativeQuotaCodec } from '../../../core/src/native-quota-codec.ts'
+import {
+  catalogTrustFixture,
+  UNCHECKED,
+  WITHDRAWN,
+} from '../../../core/src/tests/catalog-trust-fixture.ts'
 import {
   localAuthFixtureQuota,
   localAuthRefusalScenarios,
@@ -36,6 +42,7 @@ import { createPiNativeCommands } from '../native-commands.ts'
 import {
   __executePiWithFallbackForTest,
   __getPiRoutingServicesForTest,
+  __prewarmPiCacheKeepForTest,
   streamCortexKitAnthropic,
 } from '../stream.ts'
 import {
@@ -1746,3 +1753,124 @@ test('a local 401 retry held at response cancellation refuses a newly hosted mar
       }
     })(),
   ))
+
+/** Answers Claude model requests with `reply` and token refreshes with a new token. */
+function serveModels(reply: () => Response | Promise<Response>) {
+  const sent: string[] = []
+  globalThis.fetch = Object.assign(
+    async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.href === TOKEN_URL)
+        return Response.json({
+          access_token: 'sk-ant-oat01-catalog-successor',
+          refresh_token: 'catalog-successor-refresh',
+          expires_in: 3600,
+        })
+      if (url.pathname === '/api/claude_cli/bootstrap')
+        return Response.json({
+          oauth_account: { account_uuid: fixtureAccountIdentity('main') },
+        })
+      if (url.pathname !== '/v1/messages')
+        throw new Error(`Unexpected provider request: ${url.pathname}`)
+      sent.push(String(init?.body))
+      return reply()
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  return sent
+}
+
+test('Pi refuses every kind of request finally once the model catalog is withdrawn', async () => {
+  const trust = await catalogTrustFixture(startCatalogTrust)
+  try {
+    const sent = serveModels(success)
+    const turn = (sessionId?: string) =>
+      streamCortexKitAnthropic(model, context, { sessionId }).result()
+    trust.launchWithout()
+    expect(await turn('catalog-unset')).toMatchObject({ stopReason: 'stop' })
+    await trust.publish('verified')
+    expect(await turn('catalog-unset')).toMatchObject({ stopReason: 'stop' })
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toBe(sent[0]!)
+
+    const refused = async (message: string, sessionId?: string) => {
+      const result = await turn(sessionId)
+      expect(result).toMatchObject({
+        stopReason: 'error',
+        errorMessage: message,
+      })
+      expect(isRetryableAssistantError(result)).toBe(false)
+    }
+    await trust.publish('withdrawn')
+    await refused(WITHDRAWN, 'catalog-unset')
+    // A side request, such as a summary, can come without a session.
+    await refused(WITHDRAWN)
+    await trust.publish('verified', 'b'.repeat(32))
+    await refused(WITHDRAWN, 'catalog-unset')
+    await trust.publish('missing')
+    await refused(UNCHECKED, 'catalog-unset')
+    expect(sent).toHaveLength(2)
+  } finally {
+    await trust.dispose()
+  }
+})
+
+test('Pi does not resend after a 401 when the catalog was withdrawn meanwhile', async () => {
+  const trust = await catalogTrustFixture(startCatalogTrust)
+  try {
+    const sent = serveModels(async () => {
+      await trust.publish('withdrawn')
+      return Response.json(
+        { type: 'error', error: { type: 'authentication_error' } },
+        { status: 401, headers: { 'request-id': 'req_catalog' } },
+      )
+    })
+    await trust.publish('verified')
+    expect(
+      await streamCortexKitAnthropic(model, context, {
+        sessionId: 'catalog-401',
+      }).result(),
+    ).toMatchObject({ stopReason: 'error', errorMessage: WITHDRAWN })
+    expect(sent).toHaveLength(1)
+  } finally {
+    await trust.dispose()
+  }
+})
+
+test('Pi keep-warm sends nothing while the catalog is withdrawn', async () => {
+  const trust = await catalogTrustFixture(startCatalogTrust)
+  try {
+    const sent = serveModels(() => Response.json({}))
+    const prewarm = () =>
+      __prewarmPiCacheKeepForTest({
+        sessionId: 'catalog-warm',
+        url: 'https://api.anthropic.com/v1/messages',
+        headers: new Headers(),
+        bodyText: JSON.stringify({
+          model: model.id,
+          system: [
+            {
+              type: 'text',
+              text: 'stable',
+              cache_control: { type: 'ephemeral' },
+            },
+          ],
+        }),
+        oauthAccountId: 'main',
+        oauthAccountIdentity: fixtureAccountIdentity('main'),
+        accountStoragePath: storagePath,
+      })
+    await trust.publish('withdrawn')
+    expect(await prewarm()).toEqual({
+      ok: false,
+      refused: true,
+      reason: 'catalog-withdrawn',
+    })
+    expect(sent).toHaveLength(0)
+    await trust.publish('verified')
+    await prewarm()
+    expect(sent).toHaveLength(1)
+  } finally {
+    await trust.dispose()
+  }
+})

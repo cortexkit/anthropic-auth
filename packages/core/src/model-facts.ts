@@ -37,10 +37,7 @@ function strings(value: unknown): string[] | undefined {
     : undefined
 }
 
-/** Reads a regular file of at most 16 MiB, or gives up after a second. */
-export async function readBoundedText(
-  path: string,
-): Promise<string | undefined> {
+async function readFactsText(path: string): Promise<string | undefined> {
   const deadline = new AbortController()
   const read = async () => {
     const info = await stat(path)
@@ -104,7 +101,7 @@ export async function readModelFacts(
 
   try {
     if (isAbsolute(path)) {
-      const text = await readBoundedText(path)
+      const text = await readFactsText(path)
       const doc = text === undefined ? undefined : parseJsonRedacted(text)
       if (isRecord(doc) && doc.schema === 1 && isRecord(doc.models)) {
         const facts = new Map<string, ModelFact>()

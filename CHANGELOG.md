@@ -4,6 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- When CortexKit withdraws the model list a program was started with, OpenCode and Pi send no further Claude requests, including retries and background cache warm-ups, and say why.
 - The cache report now names an account change instead of a first request when a session moves to another Claude account after a refused continuation.
 - After a usage-limit refusal, OpenCode 2 tells routing which login hit its limit even if another response from the same chat arrives before the retry.
 - Supports Claude Opus 5.6 and Claude Sonnet 5.6, including their new refusal fallbacks.

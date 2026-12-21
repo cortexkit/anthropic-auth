@@ -1,15 +1,14 @@
-import { afterEach, expect, spyOn, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  CATALOG_UNCHECKED_MESSAGE,
-  CATALOG_WITHDRAWN_MESSAGE,
-  createCatalogTrustReader,
+  CATALOG_TRUST_REFUSED_MESSAGE,
+  CATALOG_TRUST_UNCHECKED_MESSAGE,
+  createCatalogTrustCheck,
 } from '../catalog-trust.ts'
-import { logger } from '../logger.ts'
 
 const samples = join(import.meta.dir, 'fixtures/catalog-trust-v1')
 const sample = (name: string) => fs.readFileSync(join(samples, name), 'utf8')
@@ -20,12 +19,13 @@ const ok = { ok: true } as const
 const withdrawn = {
   ok: false,
   reason: 'withdrawn',
-  message: CATALOG_WITHDRAWN_MESSAGE,
+  message: CATALOG_TRUST_REFUSED_MESSAGE,
 } as const
+const changed = { ...withdrawn, reason: 'changed' } as const
 const unchecked = {
   ok: false,
   reason: 'unchecked',
-  message: CATALOG_UNCHECKED_MESSAGE,
+  message: CATALOG_TRUST_UNCHECKED_MESSAGE,
 } as const
 
 const folders: string[] = []
@@ -41,7 +41,7 @@ async function trustFile(text?: string, launchId?: string) {
   const path = join(folder, 'catalog-trust.json')
   if (text !== undefined) await writeFile(path, text)
   const clock = { now: 0 }
-  const reader = createCatalogTrustReader({
+  const reader = createCatalogTrustCheck({
     env: {
       CORTEXKIT_MODEL_FACTS_TRUST: path,
       ...(launchId !== undefined && {
@@ -71,12 +71,12 @@ test('the catalog trust samples match their published checksums', () => {
 
 // Columns: this launch's own id, another launch's id, a launch without an id.
 test.each([
-  ['verified-file.json', ok, withdrawn, ok],
-  ['recovered-file.json', ok, withdrawn, ok],
-  ['restored-file-before.json', ok, withdrawn, ok],
-  ['restored-file-after.json', ok, withdrawn, ok],
-  ['upgraded-file.json', ok, withdrawn, ok],
-  ['first-release-pending-file.json', ok, withdrawn, ok],
+  ['verified-file.json', ok, changed, ok],
+  ['recovered-file.json', ok, changed, ok],
+  ['restored-file-before.json', ok, changed, ok],
+  ['restored-file-after.json', ok, changed, ok],
+  ['upgraded-file.json', ok, changed, ok],
+  ['first-release-pending-file.json', ok, changed, ok],
   ['withdrawn-file.json', withdrawn, withdrawn, withdrawn],
 ])('%s decides each kind of launch', async (name, own, other, none) => {
   const text = sample(name)
@@ -129,10 +129,13 @@ test('a program launched before a withdrawal stays refused after recovery', asyn
     idOf('verified-file.json'),
   )
   expect(await file.check()).toEqual(ok)
-  for (const name of ['withdrawn-file.json', 'recovered-file.json']) {
+  for (const [name, expected] of [
+    ['withdrawn-file.json', withdrawn],
+    ['recovered-file.json', changed],
+  ] as const) {
     await writeFile(file.path, sample(name))
-    file.clock.now += 1_001
-    expect(await file.check()).toEqual(withdrawn)
+    file.clock.now += 1_000
+    expect(await file.check()).toEqual(expected)
   }
 })
 
@@ -161,110 +164,87 @@ test('a missing, damaged or unreadable file refuses after about 100 ms', async (
   await mkdir(unreadable.path)
   expect(await unreadable.check()).toEqual(unchecked)
   expect(unreadable.clock.now).toBe(100)
-
-  expect(await (await trustFile()).check()).toEqual(ok)
 })
 
-test('a file that is readable again within 100 ms is used', async () => {
+test.each([
+  ['missing', undefined],
+  ['damaged', '{"format":'],
+  [
+    'unknown state',
+    JSON.stringify({ ...parsed('verified-file.json'), state: 'suspended' }),
+  ],
+])(
+  'a launch without an id sends at once with a %s file',
+  async (_label, text) => {
+    const file = await trustFile(text)
+    expect(await file.check()).toEqual(ok)
+    expect(file.clock.now).toBe(0)
+    // A withdrawal still stops it as soon as the file can be read.
+    await writeFile(file.path, sample('withdrawn-file.json'))
+    expect(await file.check()).toEqual(withdrawn)
+  },
+)
+
+test('a file that is readable again after 100 ms is used', async () => {
   let reads = 0
-  const reader = createCatalogTrustReader({
+  const slept: number[] = []
+  const reader = createCatalogTrustCheck({
     env: {
       CORTEXKIT_MODEL_FACTS_TRUST: join(tmpdir(), 'trust.json'),
       CORTEXKIT_MODEL_FACTS_TRUST_ID: idOf('verified-file.json'),
     },
-    readText: async () => {
-      if (++reads < 3) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    readFile: async () => {
+      if (++reads < 2) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
       return sample('verified-file.json')
     },
-    now: () => 0,
-    sleep: async () => {},
+    sleep: async (ms) => {
+      slept.push(ms)
+    },
   })
   expect(await reader.check()).toEqual(ok)
-  expect(reads).toBe(3)
+  expect({ reads, slept }).toEqual({ reads: 2, slept: [100] })
 })
 
-test('a launch id without a usable path cannot be checked', async () => {
-  for (const path of [undefined, 'relative/trust.json']) {
-    const reader = createCatalogTrustReader({
-      env: {
-        CORTEXKIT_MODEL_FACTS_TRUST: path,
-        CORTEXKIT_MODEL_FACTS_TRUST_ID: 'a'.repeat(32),
-      },
-    })
-    expect(await reader.check()).toEqual(unchecked)
-  }
+test('a failed read is not remembered', async () => {
+  const launch = idOf('verified-file.json')
+  const file = await trustFile(undefined, launch)
+  expect(await file.check()).toEqual(unchecked)
+  await writeFile(file.path, sample('verified-file.json'))
+  expect(await file.check()).toEqual(ok)
 })
 
 test('one read serves every send for a second, then the file is read again', async () => {
   let reads = 0
   let now = 0
-  const reader = createCatalogTrustReader({
+  const reader = createCatalogTrustCheck({
     env: { CORTEXKIT_MODEL_FACTS_TRUST: join(tmpdir(), 'trust.json') },
-    readText: async () => {
+    readFile: async () => {
       reads++
       return sample(reads === 1 ? 'verified-file.json' : 'withdrawn-file.json')
     },
     now: () => now,
   })
   expect(await Promise.all([reader.check(), reader.check()])).toEqual([ok, ok])
-  now = 1_000
+  now = 999
   expect(await reader.check()).toEqual(ok)
   expect(reads).toBe(1)
-  now = 1_001
+  now = 1_000
   expect(await reader.check()).toEqual(withdrawn)
   expect(reads).toBe(2)
 })
 
-test('nothing is read when neither variable is set', async () => {
+test('nothing is read without a path', async () => {
   let reads = 0
-  const reader = createCatalogTrustReader({
-    env: {},
-    readText: async () => {
-      reads++
-      return undefined
-    },
-  })
-  expect(await reader.check()).toEqual(ok)
-  expect(reads).toBe(0)
-})
-
-test('one line is logged per change, without the path, ids or reason', async () => {
-  const lines: unknown[][] = []
-  const spies = (['info', 'warn'] as const).map((level) =>
-    spyOn(logger, level).mockImplementation((...args) => {
-      lines.push([level, ...args])
-    }),
-  )
-  try {
-    const file = await trustFile(
-      sample('verified-file.json'),
-      idOf('verified-file.json'),
-    )
-    for (const name of [
-      'verified-file.json',
-      'verified-file.json',
-      'withdrawn-file.json',
-      'withdrawn-file.json',
-    ]) {
-      await writeFile(file.path, sample(name))
-      await file.check()
-      file.clock.now += 1_001
-    }
-  } finally {
-    for (const spy of spies) spy.mockRestore()
+  for (const env of [{}, { CORTEXKIT_MODEL_FACTS_TRUST_ID: 'a'.repeat(32) }]) {
+    const reader = createCatalogTrustCheck({
+      env,
+      readFile: async () => {
+        reads++
+        return ''
+      },
+    })
+    expect(reader.enabled).toBe(false)
+    expect(await reader.check()).toEqual(ok)
   }
-  expect(lines).toEqual([
-    [
-      'info',
-      'catalog-trust',
-      'model catalog trust changed',
-      { state: 'verified', sends: 'allowed' },
-    ],
-    [
-      'warn',
-      'catalog-trust',
-      'model catalog trust changed',
-      { state: 'withdrawn', sends: 'refused' },
-    ],
-  ])
+  expect(reads).toBe(0)
 })

@@ -1,21 +1,26 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { checkCatalogTrust } from './catalog-trust.ts'
+import {
+  CatalogTrustRefusal,
+  createCatalogTrustCheck,
+} from './catalog-trust.ts'
+import { logger } from './logger.ts'
+
+export { CatalogTrustRefusal } from './catalog-trust.ts'
+
+let trust: ReturnType<typeof createCatalogTrustCheck> | undefined
+let logged: string | undefined
 
 /**
- * A model send was refused locally because the model catalog this program was
- * launched with was withdrawn, or can't be checked. Nothing was sent, and
- * neither a retry nor another account can help. The message is fixed text.
+ * Creates the process's one catalog check from the launch environment. Every
+ * host calls this as its plugin starts; later calls keep the first check, and
+ * all send paths share it. Tests pass options to replace it.
  */
-export class CatalogTrustRefusal extends Error {
-  readonly kind = 'catalog-trust'
-
-  constructor(
-    readonly reason: 'withdrawn' | 'unchecked',
-    message: string,
-  ) {
-    super(message)
-    this.name = 'CatalogTrustRefusal'
-  }
+export function startCatalogTrust(
+  options?: Parameters<typeof createCatalogTrustCheck>[0],
+): void {
+  if (trust && !options) return
+  trust = createCatalogTrustCheck(options)
+  logged = undefined
 }
 
 const requests = new AsyncLocalStorage<{ refusal?: CatalogTrustRefusal }>()
@@ -25,9 +30,22 @@ const requests = new AsyncLocalStorage<{ refusal?: CatalogTrustRefusal }>()
  * plugin-owned model send awaits this as its last wait before the wire.
  */
 export async function requireCatalogTrust(): Promise<void> {
-  const trust = await checkCatalogTrust()
-  if (trust.ok) return
-  const refusal = new CatalogTrustRefusal(trust.reason, trust.message)
+  trust ??= createCatalogTrustCheck()
+  if (!trust.enabled) return
+  const result = await trust.check()
+  const observed = result.ok ? 'allowed' : result.reason
+  if (observed !== logged) {
+    logged = observed
+    logger[result.ok ? 'info' : 'warn'](
+      'catalog-trust',
+      'model catalog trust changed',
+      result.ok
+        ? { sends: 'allowed' }
+        : { sends: 'refused', reason: result.reason },
+    )
+  }
+  if (result.ok) return
+  const refusal = new CatalogTrustRefusal(result.reason)
   const request = requests.getStore()
   if (request) request.refusal = refusal
   throw refusal

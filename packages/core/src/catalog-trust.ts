@@ -1,160 +1,118 @@
-import { isAbsolute } from 'node:path'
+import { readFile as readText } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
-import { logger } from './logger.ts'
-import { readBoundedText } from './model-facts.ts'
 
 /**
- * Answers one question before a model send: may this program still use the
- * model catalog it was launched with? CortexKit's Model Catalog publishes the
- * answer in a small file; its launcher passes the file's path and the trust
- * id the launch's model facts were read under.
+ * Tells whether a program may still use the model catalog it was launched
+ * with. CortexKit's Model Catalog publishes that in a small file; the
+ * launcher passes the file's path and the trust id its model facts had.
  *
- * Send paths don't call this directly. They use requireCatalogTrust in
- * catalog-trust-guard.ts, so this reader can be replaced on its own.
+ * This is the same API and behaviour as `@cortexkit/common-auth/catalog-trust`,
+ * which replaces this file once Core depends on a release that has it. Only
+ * catalog-trust-guard.ts imports it, so nothing else changes then.
  */
+type CatalogTrustReason = 'withdrawn' | 'changed' | 'unchecked'
+
 export type CatalogTrustResult =
-  | { readonly ok: true }
-  | {
-      readonly ok: false
-      readonly reason: 'withdrawn' | 'unchecked'
-      readonly message: string
-    }
+  { ok: true } | { ok: false; reason: CatalogTrustReason; message: string }
 
-export const CATALOG_WITHDRAWN_MESSAGE =
-  'This model list is no longer trusted. Start a new turn after CortexKit restarts the program.'
-export const CATALOG_UNCHECKED_MESSAGE =
-  "The model list can't be checked right now, so no request was sent."
+export const CATALOG_TRUST_REFUSED_MESSAGE =
+  'The model list this agent was started with is no longer trusted, so nothing was sent. Start the agent again to use the current list.'
+export const CATALOG_TRUST_UNCHECKED_MESSAGE =
+  "The model list for this agent can't be checked, so nothing was sent."
 
-const FORMAT = 'cortexkit-catalog-trust/v1'
-const REUSE_MS = 1_000
-/** Windows can refuse a read while the file is being replaced. */
-const RETRY_MS = 100
-const RETRY_STEP_MS = 20
-
-const OK: CatalogTrustResult = { ok: true }
-const WITHDRAWN: CatalogTrustResult = {
-  ok: false,
-  reason: 'withdrawn',
-  message: CATALOG_WITHDRAWN_MESSAGE,
-}
-const UNCHECKED: CatalogTrustResult = {
-  ok: false,
-  reason: 'unchecked',
-  message: CATALOG_UNCHECKED_MESSAGE,
+function refusalMessage(reason: CatalogTrustReason) {
+  return reason === 'unchecked'
+    ? CATALOG_TRUST_UNCHECKED_MESSAGE
+    : CATALOG_TRUST_REFUSED_MESSAGE
 }
 
-type TrustState = 'verified' | 'withdrawn' | 'first_release_pending'
-type TrustFile = { state: TrustState | 'unchecked'; id?: string }
+/** A model send refused before anything was sent. Its message is fixed text. */
+export class CatalogTrustRefusal extends Error {
+  override readonly name = 'CatalogTrustRefusal'
 
-export type CatalogTrustOptions = {
-  env?: NodeJS.ProcessEnv
-  /** Milliseconds from a clock that never goes back. */
-  now?: () => number
-  readText?: (path: string) => Promise<string | undefined>
-  sleep?: (ms: number) => Promise<unknown>
+  constructor(readonly reason: CatalogTrustReason) {
+    super(refusalMessage(reason))
+  }
 }
 
-function parseTrustFile(text: string): TrustFile {
-  const value: unknown = JSON.parse(text)
-  const file = (
-    value !== null && typeof value === 'object' ? value : {}
-  ) as Record<string, unknown>
-  if (file.format !== FORMAT) return { state: 'unchecked' }
-  // A withdrawal stops every program, so it needs no usable id.
-  if (file.state === 'withdrawn') return { state: 'withdrawn' }
+type TrustFile = {
+  state: 'verified' | 'first_release_pending' | 'withdrawn'
+  id: string
+}
+
+function parseTrustFile(text: string): TrustFile | undefined {
+  const file = JSON.parse(text) as Record<string, unknown> | null
   if (
-    (file.state === 'verified' || file.state === 'first_release_pending') &&
-    typeof file.id === 'string' &&
-    file.id
+    file?.format !== 'cortexkit-catalog-trust/v1' ||
+    (file.state !== 'verified' &&
+      file.state !== 'first_release_pending' &&
+      file.state !== 'withdrawn') ||
+    typeof file.id !== 'string' ||
+    !file.id
   )
-    return { state: file.state, id: file.id }
-  return { state: 'unchecked' }
+    return undefined
+  return { state: file.state, id: file.id }
 }
 
-function decide(file: TrustFile, launchId: string | undefined) {
-  if (file.state === 'withdrawn') return WITHDRAWN
-  // A program launched without an id uses no catalog facts, so only a
-  // withdrawal stops it.
-  if (launchId === undefined) return OK
-  if (file.state === 'unchecked') return UNCHECKED
-  return file.id === launchId ? OK : WITHDRAWN
-}
+/** The environment is read once, here. Without a path there is no check. */
+export function createCatalogTrustCheck(options?: {
+  env?: Record<string, string | undefined>
+  readFile?: (path: string) => Promise<string>
+  now?: () => number
+  sleep?: (ms: number) => Promise<void>
+}): { enabled: boolean; check(): Promise<CatalogTrustResult> } {
+  const env = options?.env ?? process.env
+  const path = env.CORTEXKIT_MODEL_FACTS_TRUST
+  const launchId = env.CORTEXKIT_MODEL_FACTS_TRUST_ID
+  if (!path?.trim())
+    return { enabled: false, check: async () => ({ ok: true }) }
 
-export function createCatalogTrustReader(options: CatalogTrustOptions = {}) {
-  const env = options.env ?? process.env
-  const path = env.CORTEXKIT_MODEL_FACTS_TRUST || undefined
-  const launchId = env.CORTEXKIT_MODEL_FACTS_TRUST_ID || undefined
-  const now = options.now ?? (() => performance.now())
-  const readText = options.readText ?? readBoundedText
-  const sleep = options.sleep ?? ((ms: number) => delay(ms))
+  const readFile =
+    options?.readFile ?? ((path: string) => readText(path, 'utf8'))
+  const now = options?.now ?? (() => performance.now())
+  const sleep = options?.sleep ?? ((ms: number) => delay(ms))
+  let cached: { trust: TrustFile; readAt: number } | undefined
+  let inFlight: Promise<TrustFile | undefined> | undefined
 
-  async function readFile(): Promise<TrustFile> {
-    if (!path || !isAbsolute(path)) return { state: 'unchecked' }
-    const deadline = now() + RETRY_MS
-    for (;;) {
-      try {
-        const text = await readText(path)
-        if (text !== undefined) return parseTrustFile(text)
-      } catch {
-        // The path, read error and parse error can all contain private data.
-      }
-      if (now() >= deadline) return { state: 'unchecked' }
-      await sleep(RETRY_STEP_MS)
+  async function readOnce(path: string) {
+    try {
+      return parseTrustFile(await readFile(path))
+    } catch {
+      return undefined
     }
   }
 
-  let last: { at: number; result: CatalogTrustResult } | undefined
-  let reading: Promise<CatalogTrustResult> | undefined
-  let logged: string | undefined
-
-  async function refresh() {
-    const at = now()
-    const file = await readFile()
-    const result = decide(file, launchId)
-    last = { at, result }
-    const observed = `${file.state} ${result.ok}`
-    if (observed !== logged) {
-      logged = observed
-      logger[result.ok ? 'info' : 'warn'](
-        'catalog-trust',
-        'model catalog trust changed',
-        { state: file.state, sends: result.ok ? 'allowed' : 'refused' },
-      )
+  async function refresh(path: string) {
+    let trust = await readOnce(path)
+    if (!trust && launchId) {
+      // Windows can refuse a read while the file is being replaced.
+      await sleep(100)
+      trust = await readOnce(path)
     }
-    return result
+    cached = trust && { trust, readAt: now() }
+    return trust
   }
 
   return {
-    path,
-    launchId,
-    async check(): Promise<CatalogTrustResult> {
-      if (path === undefined && launchId === undefined) return OK
-      if (last && now() - last.at <= REUSE_MS) return last.result
-      reading ??= refresh().finally(() => {
-        reading = undefined
-      })
-      return reading
+    enabled: true,
+    async check() {
+      let trust =
+        cached && now() - cached.readAt < 1_000 ? cached.trust : undefined
+      if (!trust) {
+        inFlight ??= refresh(path).finally(() => {
+          inFlight = undefined
+        })
+        trust = await inFlight
+      }
+      let reason: CatalogTrustReason | undefined
+      // A launch without an id uses no catalog data, so only a withdrawal
+      // that can be read stops it.
+      if (!trust) reason = launchId ? 'unchecked' : undefined
+      else if (trust.state === 'withdrawn') reason = 'withdrawn'
+      else if (launchId && launchId !== trust.id) reason = 'changed'
+      return reason
+        ? { ok: false, reason, message: refusalMessage(reason) }
+        : { ok: true }
     },
   }
-}
-
-let reader: ReturnType<typeof createCatalogTrustReader> | undefined
-
-/** Reads the launch's variables. Each host calls this once as its plugin starts. */
-export function startCatalogTrust(options?: CatalogTrustOptions): void {
-  const next = createCatalogTrustReader(options)
-  // OpenCode starts the plugin once per project. The starts share one reader,
-  // so they also share its last read and its log line.
-  if (
-    !options &&
-    reader?.path === next.path &&
-    reader?.launchId === next.launchId
-  )
-    return
-  reader = next
-}
-
-export function checkCatalogTrust(): Promise<CatalogTrustResult> {
-  reader ??= createCatalogTrustReader()
-  return reader.check()
 }
