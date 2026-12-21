@@ -127,12 +127,39 @@ test('use_extra_usage is off by default and can be set for a host but not for a 
   ).toHaveProperty('useExtraUsage', false)
 })
 
+test('fallback_to_api_on_killswitch is off by default and can be set for a host but not for a model', async () => {
+  const empty = await fixture()
+  expect(empty.service.snapshot().contexts.opencode.noModel).toHaveProperty(
+    'fallback_to_api_on_killswitch',
+    false,
+  )
+  const configured = await fixture(
+    JSON.stringify({
+      schema_version: 1,
+      fallback_to_api_on_killswitch: {
+        default: false,
+        opencode: true,
+        'claude-opus-5-5': true,
+      },
+    }),
+  )
+  const generation = configured.service.snapshot()
+  const storage = createEmptyStorage()
+  expect(
+    resolveSettingsRecord(storage, generation, 'opencode').routing,
+  ).toHaveProperty('fallbackToApiOnKillswitch', true)
+  expect(
+    resolveSettingsRecord(storage, generation, 'pi', 'claude-opus-5-5').routing,
+  ).toHaveProperty('fallbackToApiOnKillswitch', false)
+})
+
 const defaults = {
   routing: {
     mode: 'main-first',
     maxSameAccountWait: '15',
     waitForReset: false,
     useExtraUsage: false,
+    fallbackToApiOnKillswitch: false,
   },
   fallbackOn: [401, 403, 429],
   refresh: {
@@ -171,6 +198,7 @@ const explicit = {
     maxSameAccountWait: 'max',
     waitForReset: true,
     useExtraUsage: true,
+    fallbackToApiOnKillswitch: true,
   },
   fallbackOn: [502],
   refresh: {
@@ -213,6 +241,7 @@ const fileValues = {
   max_same_account_wait: 'cache',
   wait_for_reset: true,
   use_extra_usage: true,
+  fallback_to_api_on_killswitch: true,
   refusal_fallback: 'off',
   fallback_on: [502],
   refresh_enabled: false,

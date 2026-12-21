@@ -19,6 +19,7 @@ import {
   foregroundExtraUsagePolicy,
   formatNativeValidationBackoffMessage,
   getClaudeCodeIdentityForVerifiedAccount,
+  getFallbackToApiOnKillswitch,
   getKillswitchThresholdsForAccount,
   getMaxSameAccountWait,
   getQuotaCheckIntervalMs,
@@ -31,6 +32,7 @@ import {
   isKillswitchEnabled,
   isQuotaBearingHeaderFrame,
   joinQuota,
+  killswitchPassesPolicy,
   localMessageThreadCredential,
   logger,
   logRetryAccountChoice,
@@ -63,6 +65,7 @@ import {
   primeAccountEvidence,
   provedLimitWindows,
   quotaPollProvesGeneralExhaustion,
+  quotaPollProvesKillswitchFloorBlock,
   quotaRefusalDetails,
   quotaRefusalRetryAfterSeconds,
   quotaRefusalTiming,
@@ -1036,19 +1039,18 @@ export function createNativeAnthropicSource(
         }
       : current
   }
-  // When the usage check made before opening a paid key shows that main still
-  // has room, keep that reading through reselection and authorization, even if
-  // its background save failed. It only adds to the same login's fresh quota;
-  // no other slot or replacement login inherits it.
-  let mainDisproof: PaidReading | undefined
-  const withMainDisproof = (
+  // When the usage check made before opening a paid key shows that a login
+  // still has room, keep that reading through reselection and authorization,
+  // even if its background save failed. It only adds to the same login's fresh
+  // quota; no other slot or replacement login inherits it.
+  const disproofs = new Map<string, PaidReading>()
+  const withDisproof = (
     account: NativeAccountView,
     view: NativeAccountSnapshot,
   ) => {
-    const reading = mainDisproof
+    const reading = disproofs.get(account.id)
     if (
       view.mode !== 'local' ||
-      account.id !== 'main' ||
       !reading ||
       account.accountIdentity !== reading.reply.accountIdentity ||
       nativeLocalQuotaLineage(account.binding) !== reading.lineage
@@ -1069,11 +1071,11 @@ export function createNativeAnthropicSource(
   const readSnapshot = (signal: AbortSignal, modelID?: string) =>
     raceWithSignal(signal, async () => {
       const snapshot = await runtime.read(modelID)
-      return mainDisproof
+      return disproofs.size
         ? {
             ...snapshot,
             accounts: snapshot.accounts.map((account) =>
-              withMainDisproof(account, snapshot),
+              withDisproof(account, snapshot),
             ),
           }
         : snapshot
@@ -1657,12 +1659,7 @@ export function createNativeAnthropicSource(
           runtime.authorizeLocal(account.id, {
             signal: active.signal,
             policy: (row, view) =>
-              foregroundPolicy(
-                input,
-                withMainDisproof(row, view),
-                view,
-                modelID,
-              ),
+              foregroundPolicy(input, withDisproof(row, view), view, modelID),
           }),
         )
         active.signal.throwIfAborted()
@@ -1684,25 +1681,32 @@ export function createNativeAnthropicSource(
   const primaryOAuth = (snapshot: NativeAccountSnapshot) =>
     snapshot.accounts.find((row) => row.id === 'main' && row.type === 'oauth')
   const paidProbe = (active: { signal: AbortSignal }) => {
-    let latest:
-      | { accountId: string; reading: Promise<PaidReading | undefined> }
-      | undefined
-    return (main: NativeAccountView, accountId: string) => {
-      if (latest?.accountId === accountId) return latest.reading
+    let latestAccountId: string | undefined
+    const cache = new Map<string, Promise<PaidReading | undefined>>()
+    return (target: NativeAccountView, accountId: string) => {
+      if (latestAccountId !== accountId) {
+        // Evict superseded readings from earlier candidate keys so a key freed
+        // mid-pass always polls fresh rather than reusing an older decision.
+        cache.clear()
+        latestAccountId = accountId
+      }
+      const key = `${target.id}\0${accountId}`
+      const existing = cache.get(key)
+      if (existing) return existing
       const reading = (async () => {
         let raw: PaidReading | undefined
-        const lineage = nativeLocalQuotaLineage(main.binding)
+        const lineage = nativeLocalQuotaLineage(target.binding)
         if (!lineage) return undefined
         try {
           await raceWithSignal(active.signal, () =>
             runtime.fetchQuota(
-              'main',
+              target.id,
               options.fetch,
               active.signal,
               undefined,
               undefined,
               (reply) => {
-                if (reply.accountIdentity !== main.accountIdentity) return
+                if (reply.accountIdentity !== target.accountIdentity) return
                 raw = { lineage, reply }
               },
             ),
@@ -1714,10 +1718,9 @@ export function createNativeAnthropicSource(
         active.signal.throwIfAborted()
         return raw
       })()
-      // Every poll reads the main subscription's quota, whichever key asked.
-      // Keep only the newest reading, so a key never opens on an older reading
-      // that a later poll has replaced.
-      latest = { accountId, reading }
+      // Key by polled login and candidate paid key while the same candidate is
+      // active; changing candidate keys clears older readings above.
+      cache.set(key, reading)
       return reading
     }
   }
@@ -1741,6 +1744,7 @@ export function createNativeAnthropicSource(
     input: ChooseAccountInput & RequestChain,
     snapshot: NativeAccountSnapshot,
     poll: ReturnType<typeof paidProbe>,
+    quotaModelID: string,
     onSavedZeroDisproved?: () => void,
     acceptChoice?: (choice: PaidChoice) => boolean,
   ): Promise<
@@ -1748,63 +1752,179 @@ export function createNativeAnthropicSource(
     | { choice?: never; exhausted: OAuthQuotaSnapshot }
     | undefined
   > => {
+    const recordDisproof = (accountId: string, reading: PaidReading) => {
+      if (onSavedZeroDisproved) disproofs.set(accountId, reading)
+      onSavedZeroDisproved?.()
+    }
+    const evaluateAccounts = async (
+      targets: readonly NativeAccountView[],
+      allowKillswitch: boolean,
+      apiAccountId: string,
+    ): Promise<
+      | { status: 'blocked'; exhausted?: OAuthQuotaSnapshot }
+      | { status: 'disproved' }
+      | { status: 'unproved' }
+    > => {
+      if (!targets.length) return { status: 'unproved' }
+      const polled = await Promise.all(
+        targets.map(async (account) => {
+          const lineage = nativeLocalQuotaLineage(account.binding)
+          if (!account.accountIdentity || !lineage)
+            return { account, lineage, reading: undefined }
+          const reading = await poll(account, apiAccountId)
+          return { account, lineage, reading }
+        }),
+      )
+      const readings: Array<{
+        account: NativeAccountView
+        reading: PaidReading
+        killswitchAccountId: string | undefined
+      }> = []
+      let exhausted: OAuthQuotaSnapshot | undefined
+      let hasUnproved = false
+      for (const { account, lineage, reading } of polled) {
+        if (
+          !account.accountIdentity ||
+          !lineage ||
+          !reading ||
+          reading.lineage !== lineage ||
+          reading.reply.accountIdentity !== account.accountIdentity
+        ) {
+          hasUnproved = true
+          continue
+        }
+        const { reply } = reading
+        const killswitchAccountId =
+          account.id === 'main' ? undefined : account.id
+        const now = Date.now()
+        const generallyExhausted = quotaPollProvesGeneralExhaustion(reply, now)
+        const killswitchBlocked =
+          allowKillswitch &&
+          quotaPollProvesKillswitchFloorBlock(
+            reply,
+            snapshot.policyStorage,
+            killswitchAccountId,
+            now,
+          )
+        if (
+          generallyExhausted &&
+          !killswitchBlocked &&
+          !isRemoved(input, account) &&
+          input.rerouteFrom?.accountId !== account.id &&
+          !(input.phase === 'retry' && input.excluded?.includes(account.id)) &&
+          extraUsageFor(
+            input,
+            { ...account, quota: reply },
+            snapshot,
+            quotaModelID,
+          )
+        ) {
+          recordDisproof(account.id, reading)
+          return { status: 'disproved' }
+        }
+        if (generallyExhausted || killswitchBlocked) {
+          if (generallyExhausted) exhausted = reply
+          readings.push({ account, reading, killswitchAccountId })
+          continue
+        }
+        // A saved zero or killswitch block can keep a login out of the pool.
+        // Record the live reply so reselection sees that it now has room.
+        const wasZero = GENERAL_QUOTA_WINDOWS.some(
+          (key) =>
+            (account.quota?.[key]?.remainingPercent ?? 1) <= 0 &&
+            (reply[key]?.remainingPercent ?? 0) > 0,
+        )
+        const wasKillswitchBlocked =
+          allowKillswitch &&
+          !killswitchPassesPolicy(
+            account.quota,
+            snapshot.policyStorage,
+            killswitchAccountId,
+            quotaModelID,
+            now,
+          ) &&
+          killswitchPassesPolicy(
+            reply,
+            snapshot.policyStorage,
+            killswitchAccountId,
+            quotaModelID,
+            now,
+          )
+        if (wasZero || wasKillswitchBlocked) recordDisproof(account.id, reading)
+        return { status: 'disproved' }
+      }
+      // Re-validate every qualifying poll against one decision-time timestamp
+      // so an earlier login's window resetting during a slower poll cannot open
+      // paid billing after included capacity returned.
+      const decisionNow = Date.now()
+      for (const { account, reading, killswitchAccountId } of readings) {
+        const stillExhausted = quotaPollProvesGeneralExhaustion(
+          reading.reply,
+          decisionNow,
+        )
+        const stillKillswitchBlocked =
+          allowKillswitch &&
+          quotaPollProvesKillswitchFloorBlock(
+            reading.reply,
+            snapshot.policyStorage,
+            killswitchAccountId,
+            decisionNow,
+          )
+        if (!stillExhausted && !stillKillswitchBlocked) {
+          recordDisproof(account.id, reading)
+          return { status: 'disproved' }
+        }
+      }
+      return hasUnproved
+        ? { status: 'unproved' }
+        : { status: 'blocked', exhausted }
+    }
+    const useKillswitchFallback =
+      getFallbackToApiOnKillswitch(snapshot.policyStorage) &&
+      isKillswitchEnabled(snapshot.policyStorage)
     const main = primaryOAuth(snapshot)
-    const lineage = nativeLocalQuotaLineage(main?.binding)
-    if (!main?.accountIdentity || !lineage) return undefined
+    const servableOAuth = useKillswitchFallback
+      ? snapshot.accounts.filter(
+          (row) =>
+            row.type === 'oauth' &&
+            row.source === 'local' &&
+            nativeAccountCanServe(row) &&
+            row.state !== 'needs_reauth' &&
+            row.state !== 'unsupported-access' &&
+            row.localAuthDecline !== 'invalid-grant',
+        )
+      : []
     const skipped = new Set<string>()
     let exhausted: OAuthQuotaSnapshot | undefined
     for (;;) {
       const accountId = paidCandidate(input, snapshot, skipped)?.id
       if (accountId === undefined) return exhausted && { exhausted }
-      const reading = await poll(main, accountId)
+      let outcome: Awaited<ReturnType<typeof evaluateAccounts>>
+      if (useKillswitchFallback) {
+        outcome = servableOAuth.length
+          ? await evaluateAccounts(servableOAuth, true, accountId)
+          : { status: 'unproved' }
+        // Only fall through to the legacy main-only exhaustion check when the
+        // multi-login check could not prove every servable login (e.g. a
+        // secondary login's usage check failed), never when one proved healthy.
+        if (outcome.status === 'unproved' && main)
+          outcome = await evaluateAccounts([main], false, accountId)
+      } else {
+        outcome = main
+          ? await evaluateAccounts([main], false, accountId)
+          : { status: 'unproved' }
+      }
+      if (outcome.status !== 'blocked') return undefined
+      const choice = { accountId }
       if (
-        !reading ||
-        reading.lineage !== lineage ||
-        reading.reply.accountIdentity !== main.accountIdentity
+        !paidKeyInUse(input, accountId) &&
+        (!acceptChoice || acceptChoice(choice))
       )
-        return undefined
-      const { reply } = reading
-      if (quotaPollProvesGeneralExhaustion(reply)) {
-        if (
-          !isRemoved(input, main) &&
-          input.rerouteFrom?.accountId !== main.id &&
-          !(input.phase === 'retry' && input.excluded?.includes(main.id)) &&
-          extraUsageFor(
-            input,
-            { ...main, quota: reply },
-            snapshot,
-            input.modelID,
-          )
-        ) {
-          if (onSavedZeroDisproved) mainDisproof = reading
-          onSavedZeroDisproved?.()
-          return undefined
-        }
-        const choice = { accountId }
-        if (
-          !paidKeyInUse(input, accountId) &&
-          (!acceptChoice || acceptChoice(choice))
-        )
-          return { choice }
-        // A peer can take this key while the poll is running. Its replacement
-        // needs its own reading rather than inheriting this key's proof.
-        skipped.add(accountId)
-        exhausted = reply
-        continue
-      }
-      // A saved zero can keep main out of the subscription pool or set the
-      // timing for a hold. A positive reply warrants rebuilding that choice.
-      if (
-        GENERAL_QUOTA_WINDOWS.some(
-          (key) =>
-            (main.quota?.[key]?.remainingPercent ?? 1) <= 0 &&
-            (reply[key]?.remainingPercent ?? 0) > 0,
-        )
-      ) {
-        if (onSavedZeroDisproved) mainDisproof = reading
-        onSavedZeroDisproved?.()
-      }
-      return undefined
+        return { choice }
+      // A peer can take this key while the poll is running. Its replacement
+      // needs its own reading rather than inheriting this key's proof.
+      skipped.add(accountId)
+      exhausted = outcome.exhausted ?? exhausted
     }
   }
   const quotaPool = (
@@ -3443,15 +3563,16 @@ export function createNativeAnthropicSource(
             input,
             snapshot,
             paidProbe(active),
+            modelID,
             () => {
               savedZeroDisproved = true
             },
             (choice) => rememberPaidChoice(input, choice),
           )
           if (savedZeroDisproved && !rechecked) {
-            // The poll showed main has room that the saved reading missed. Choose
-            // again from a re-read snapshot, with a fresh paid poll per key
-            // (paidProbe is created anew for each pass).
+            // The poll showed an enabled login has room that its saved reading
+            // missed. Choose again from a re-read snapshot with the disproof
+            // overlay retained in memory if its detached save fails.
             rechecked = true
             snapshot = await readSnapshot(signal, modelID)
             active.signal.throwIfAborted()
@@ -3959,12 +4080,7 @@ export function createNativeAnthropicSource(
                   scope.sessionID,
                   extraRules.kind,
                 )
-              : foregroundPolicy(
-                  scope,
-                  withMainDisproof(row, view),
-                  view,
-                  modelID,
-                ),
+              : foregroundPolicy(scope, withDisproof(row, view), view, modelID),
         }),
       )
       active.signal.throwIfAborted()
@@ -4301,7 +4417,7 @@ export function createNativeAnthropicSource(
       if (
         terminal &&
         (
-          await paidFallback(paidRetry, snapshot, pollPaid, () => {
+          await paidFallback(paidRetry, snapshot, pollPaid, modelID, () => {
             terminalZeroDisproved = true
           })
         )?.choice
@@ -4329,7 +4445,7 @@ export function createNativeAnthropicSource(
       const { oauth } = await oauthPool(input, snapshot, modelID, active)
       const decision = poolDecision(retry, snapshot, oauth, modelID, advice)
       if (!decision || decision.delayMs !== undefined) return undefined
-      if ((await paidFallback(paidRetry, snapshot, pollPaid))?.choice)
+      if ((await paidFallback(paidRetry, snapshot, pollPaid, modelID))?.choice)
         return undefined
       const refusal = createExhaustedNoRouteResponse({
         exhausted: decision.exhausted,
@@ -4673,7 +4789,7 @@ export function createNativeAnthropicSource(
               state.extraUsage
                 ? foregroundPolicy(
                     state.scope,
-                    withMainDisproof(account, snapshot),
+                    withDisproof(account, snapshot),
                     snapshot,
                     state.scope.modelID,
                   )

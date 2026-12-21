@@ -812,7 +812,11 @@ export function projectNativeAccountViews(input: {
   // User-file-only preferences belong in request policy, not in the
   // legacy settings whitelist used by account-store writes and migration.
   const userRouting = input.settings.routing as AccountStorage['routing']
-  for (const key of ['waitForReset', 'useExtraUsage'] as const) {
+  for (const key of [
+    'waitForReset',
+    'useExtraUsage',
+    'fallbackToApiOnKillswitch',
+  ] as const) {
     if (userRouting?.[key] === true)
       policyStorage.routing = { ...policyStorage.routing, [key]: true }
   }

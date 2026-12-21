@@ -4,6 +4,7 @@ import { getPersistedMainQuota } from '../accounts.ts'
 import {
   QuotaManager,
   quotaPollProvesGeneralExhaustion,
+  quotaPollProvesKillswitchFloorBlock,
 } from '../quota-manager.ts'
 
 function deferred<T = void>() {
@@ -61,6 +62,109 @@ test('paid poll proof accepts weekly exhaustion with five-hour quota remaining',
       now,
     ),
   ).toBe(true)
+})
+
+test('killswitch poll proof requires enabled killswitch, poll source, strict floor breach, and future reset', () => {
+  const now = Date.parse('2026-12-06T12:00:00Z')
+  const storage = {
+    version: 1 as const,
+    accounts: [],
+    killswitch: { enabled: true, main: { five_hour: 0, seven_day: 4 } },
+  }
+  const snapshot = {
+    source: 'poll' as const,
+    checkedAt: now,
+    five_hour: { usedPercent: 10, remainingPercent: 90, checkedAt: now },
+    seven_day: {
+      usedPercent: 97,
+      remainingPercent: 3,
+      checkedAt: now,
+      resetsAt: '2026-12-09T12:00:00Z',
+    },
+  }
+  expect(
+    quotaPollProvesKillswitchFloorBlock(snapshot, storage, undefined, now),
+  ).toBe(true)
+  // At exact floor (remaining === floor) killswitchPassesPolicy allows sending.
+  expect(
+    quotaPollProvesKillswitchFloorBlock(
+      {
+        ...snapshot,
+        seven_day: {
+          ...snapshot.seven_day,
+          remainingPercent: 4,
+          usedPercent: 96,
+        },
+      },
+      storage,
+      undefined,
+      now,
+    ),
+  ).toBe(false)
+  // Disabled killswitch never proves a killswitch floor block.
+  expect(
+    quotaPollProvesKillswitchFloorBlock(
+      snapshot,
+      { ...storage, killswitch: { ...storage.killswitch, enabled: false } },
+      undefined,
+      now,
+    ),
+  ).toBe(false)
+  // Header-owned reading carried inside a poll snapshot does not qualify.
+  expect(
+    quotaPollProvesKillswitchFloorBlock(
+      {
+        ...snapshot,
+        fieldSources: { five_hour: 'poll', seven_day: 'headers' },
+      },
+      storage,
+      undefined,
+      now,
+    ),
+  ).toBe(false)
+  // Past reset time does not qualify.
+  expect(
+    quotaPollProvesKillswitchFloorBlock(
+      {
+        ...snapshot,
+        seven_day: { ...snapshot.seven_day, resetsAt: '2026-12-06T11:00:00Z' },
+      },
+      storage,
+      undefined,
+      now,
+    ),
+  ).toBe(false)
+  // Per-account override applies when provided.
+  expect(
+    quotaPollProvesKillswitchFloorBlock(
+      snapshot,
+      {
+        ...storage,
+        killswitch: {
+          enabled: true,
+          main: { five_hour: 0, seven_day: 0 },
+          accounts: { 'acct-2': { five_hour: 0, seven_day: 10 } },
+        },
+      },
+      'acct-2',
+      now,
+    ),
+  ).toBe(true)
+  expect(
+    quotaPollProvesKillswitchFloorBlock(
+      snapshot,
+      {
+        ...storage,
+        killswitch: {
+          enabled: true,
+          main: { five_hour: 0, seven_day: 0 },
+          accounts: { 'acct-2': { five_hour: 0, seven_day: 10 } },
+        },
+      },
+      'acct-1',
+      now,
+    ),
+  ).toBe(false)
 })
 
 test('a completed older main request does not clear a newer in-flight refresh', async () => {

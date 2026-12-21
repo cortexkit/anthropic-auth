@@ -27,6 +27,12 @@ export function getUseExtraUsage(
   return storage?.routing?.useExtraUsage === true
 }
 
+export function getFallbackToApiOnKillswitch(
+  storage: AccountSettingsReaderInput | null,
+): boolean {
+  return storage?.routing?.fallbackToApiOnKillswitch === true
+}
+
 export function getMaxSameAccountWait(
   storage: AccountSettingsReaderInput | null,
 ): MaxSameAccountWait {

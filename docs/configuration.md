@@ -13,6 +13,7 @@ The flat keys below describe user choices, not a complete default configuration.
 | `routing_mode`, `max_same_account_wait` | Routing order (`main-first`, `fallback-first`, `sticky-balanced`) and longest same-account wait (`off`, `15m`, `cache`) |
 | `wait_for_reset` | Opt-in wait until an exhausted pool's earliest usable reset on OpenCode and Pi; false by default |
 | `use_extra_usage` | Opt in to spending [Claude extra usage](settings-file.md#use-claude-extra-usage) after an included limit is used up; false by default |
+| `fallback_to_api_on_killswitch` | Opt in to API-key fallback when every enabled local OAuth account is confirmed blocked by an enabled killswitch floor on `five_hour` or `seven_day` (OpenCode 2); false by default |
 | `fallback_on` | Retryable OAuth fallback statuses; default `[401, 403, 429]` |
 | `refresh_enabled`, `refresh_interval_minutes`, `refresh_refresh_before_expiry_minutes` | Token refresh policy |
 | `quota_enabled`, `quota_check_interval_minutes`, `quota_refresh_every_n_requests`, `quota_minimum_remaining_five_hour`, `quota_minimum_remaining_seven_day`, `quota_minimum_remaining_scoped`, `quota_fail_closed_on_unknown_quota`, `quota_show_toasts` | Quota policy, floors and notifications |
@@ -67,7 +68,7 @@ host overrides, not model overrides.
 
 ### API-key fallback
 
-API-key routes are not part of balanced first assignment. They require confirmed **general** OAuth exhaustion, not just model-specific exhaustion, stale readings, low-but-nonzero quota, unconfirmed 429s, 401 or 403. A live quota check can confirm the exhaustion after a model response reports a rate limit. Requests must be safely replayable for a retry; an already-consumed/non-replayable body returns the original response unchanged.
+API-key routes are not part of balanced first assignment. By default they require confirmed **general** OAuth exhaustion on the main account, not just model-specific exhaustion, stale readings, low-but-nonzero quota, unconfirmed 429s, 401 or 403. On OpenCode 2, opting in to `fallback_to_api_on_killswitch: true` alongside `killswitch_enabled: true` also allows fallback when a live quota poll confirms every servable local OAuth account is either generally exhausted (`<= 0%`) or strictly below its killswitch floor on `five_hour` or `seven_day` with a future reset. A live quota check can confirm exhaustion or a killswitch block after a model response reports a rate limit. Requests must be safely replayable for a retry; an already-consumed/non-replayable body returns the original response unchanged.
 
 Routes use `Authorization: Bearer <key>` by default, or `x-api-key` when selected. An Anthropic-compatible base such as `https://api.kie.ai/claude` gains `/v1/messages` without duplicating a versioned path. Keys remain in private pool state. OpenCode CLI `login`, `api add` and `list` manage only OpenCode's local pool; add Pi accounts through Pi's menu. OpenCode's account-writing CLI commands and Pi's account-addition actions refuse local changes while the corresponding host is enrolled in the Claustrum vault. See [CLI commands](commands.md#opencode-cli).
 

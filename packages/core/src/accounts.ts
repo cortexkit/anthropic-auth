@@ -283,6 +283,7 @@ export type AccountStorage = {
     maxSameAccountWait?: import('./routing.ts').MaxSameAccountWait
     waitForReset?: boolean
     useExtraUsage?: boolean
+    fallbackToApiOnKillswitch?: boolean
   }
   fallbackOn?: number[]
   refresh?: {

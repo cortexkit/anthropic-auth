@@ -16,11 +16,13 @@ import {
   acquireRefreshFileLock,
   buildQuotaOperationError,
   fetchOAuthQuotaSnapshot,
+  getKillswitchThresholdsForAccount,
   getPersistedMainQuota,
   getQuotaCheckIntervalMs,
   getQuotaNextRefreshAt,
   getQuotaRefreshEveryNRequests,
   getScopedQuotaWindowForModel,
+  isKillswitchEnabled,
   isQuotaPolicyAuthError,
   mergeMainQuotaErrorClearedAt,
   quotaBackoffActive,
@@ -80,19 +82,54 @@ export type QuotaReadingPurpose = 'background' | 'admission'
 
 type QuotaPollReply = (quota: OAuthQuotaSnapshot) => void
 
+function pollProvesGeneralWindow(
+  quota: OAuthQuotaSnapshot,
+  matches: (remainingPercent: number) => boolean,
+  now: number,
+  windowKey?: 'five_hour' | 'seven_day',
+): boolean {
+  const keys = windowKey
+    ? ([windowKey] as const)
+    : (['five_hour', 'seven_day'] as const)
+  return keys.some((key) => {
+    const window = quota[key]
+    return (
+      quotaFieldSource(quota, key) === 'poll' &&
+      window !== undefined &&
+      Number.isFinite(window.remainingPercent) &&
+      matches(window.remainingPercent) &&
+      typeof window.resetsAt === 'string' &&
+      parseQuotaResetTime(window.resetsAt) > now
+    )
+  })
+}
+
 /** Use the raw reply: merging with older quota can retain an omitted zero. */
 export function quotaPollProvesGeneralExhaustion(
   quota: OAuthQuotaSnapshot,
   now = Date.now(),
 ): boolean {
+  return pollProvesGeneralWindow(quota, (remaining) => remaining <= 0, now)
+}
+
+/**
+ * Use the raw reply to prove a general window (five_hour or seven_day) is
+ * below an enabled killswitch floor with a future reset. Model-scoped windows,
+ * stale snapshots, header-only readings, and disabled killswitches never count.
+ */
+export function quotaPollProvesKillswitchFloorBlock(
+  quota: OAuthQuotaSnapshot,
+  storage: AccountStorage | null,
+  accountId?: string,
+  now = Date.now(),
+): boolean {
+  if (!isKillswitchEnabled(storage)) return false
+  const thresholds = getKillswitchThresholdsForAccount(storage, accountId)
   return (['five_hour', 'seven_day'] as const).some((key) => {
-    const window = quota[key]
+    const floor = thresholds[key]
     return (
-      quotaFieldSource(quota, key) === 'poll' &&
-      window !== undefined &&
-      window.remainingPercent <= 0 &&
-      typeof window.resetsAt === 'string' &&
-      parseQuotaResetTime(window.resetsAt) > now
+      floor > 0 &&
+      pollProvesGeneralWindow(quota, (remaining) => remaining < floor, now, key)
     )
   })
 }

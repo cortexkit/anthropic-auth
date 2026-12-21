@@ -9534,6 +9534,523 @@ describe('OC2 source over actual native services', () => {
     expect(api.headers['x-api-key']).toBe('synthetic-api-key')
   })
 
+  test('fallback_to_api_on_killswitch stays off by default', async () => {
+    const fixture = await local(undefined, cleanups, false, {
+      killswitch_enabled: true,
+      killswitch_default_five_hour: 0,
+      killswitch_default_seven_day: 4,
+    })
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const authorized = await fixture.runtime.authorizeLocal('main')
+    if (authorized.status !== 'usable')
+      throw new Error('Native proof was not admitted')
+    const checkedAt = Date.now()
+    await fixture.runtime.publishLocal(authorized.subject, {
+      quota: {
+        accountIdentity: identity,
+        source: 'poll',
+        checkedAt,
+        five_hour: { usedPercent: 10, remainingPercent: 90, checkedAt },
+        seven_day: {
+          usedPercent: 97,
+          remainingPercent: 3,
+          checkedAt,
+          resetsAt: futureQuotaReset(),
+        },
+      },
+    })
+    const native = sourceWithQuotaReply(fixture, () => ({
+      five_hour: { utilization: 10, resets_at: futureQuotaReset() },
+      seven_day: { utilization: 97, resets_at: futureQuotaReset() },
+    }))
+    expect(
+      await native.chooseAccount(paidRetry, paidScope.hostRequestId),
+    ).not.toBe('paid')
+    expect(await native.authorizeAccount(paidScope, 'paid')).toBeUndefined()
+  })
+
+  test('fallback_to_api_on_killswitch opens paid key when every enabled OAuth login is killswitch-blocked or exhausted, skipping disabled duplicate main', async () => {
+    const secondIdentity = '00000000-0000-0000-0000-000000000002'
+    const thirdIdentity = '00000000-0000-0000-0000-000000000003'
+    const fixture = await local(undefined, cleanups, false, {
+      killswitch_enabled: true,
+      killswitch_default_five_hour: 0,
+      killswitch_default_seven_day: 4,
+      fallback_to_api_on_killswitch: true,
+    })
+    // Disable main (simulating a disabled duplicate-identity main row).
+    await fixture.runtime.setEnabled('main', false)
+    const addOAuth = async (
+      routeId: string,
+      accountIdentity: string,
+      token: string,
+    ) => {
+      await fixture.store.add({
+        id: routeId,
+        identity: accountIdentity,
+        credential: {
+          type: 'oauth',
+          access: token,
+          refresh: `refresh-${routeId}`,
+          expires: Date.now() + 3600_000,
+        },
+      })
+      await seedLocalAuthRefusal(fixture.paths, 'proven', routeId)
+      const admitted = await fixture.runtime.authorizeLocal(routeId)
+      if (admitted.status !== 'usable')
+        throw new Error(`Native proof missing for ${routeId}`)
+      return admitted.subject
+    }
+    const subA = await addOAuth('oauth-a', secondIdentity, 'sk-ant-oat01-a')
+    const subB = await addOAuth('oauth-b', thirdIdentity, 'sk-ant-oat01-b')
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const checkedAt = Date.now()
+    const blockedQuota = (accountIdentity: string, utilization: number) => ({
+      accountIdentity,
+      source: 'poll' as const,
+      checkedAt,
+      five_hour: { usedPercent: 10, remainingPercent: 90, checkedAt },
+      seven_day: {
+        usedPercent: utilization,
+        remainingPercent: 100 - utilization,
+        checkedAt,
+        resetsAt: futureQuotaReset(),
+      },
+    })
+    await fixture.runtime.publishLocal(subA, {
+      quota: blockedQuota(secondIdentity, 97),
+    })
+    await fixture.runtime.publishLocal(subB, {
+      quota: blockedQuota(thirdIdentity, 98),
+    })
+    const utilizations = new Map<string, number>([
+      ['sk-ant-oat01-a', 97],
+      ['sk-ant-oat01-b', 98],
+    ])
+    const seen: Array<{ token: string; utilization: number }> = []
+    const native = createNativeAnthropicSource({
+      runtime: fixture.runtime,
+      paths: fixture.paths,
+      requestOptions: () => ({}),
+      fetch: Object.assign(
+        async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const auth = new Headers(init?.headers).get('authorization') ?? ''
+          const token = auth.replace(/^Bearer\s+/, '')
+          const utilization = utilizations.get(token) ?? 0
+          seen.push({ token, utilization })
+          return Response.json({
+            five_hour: { utilization: 10, resets_at: futureQuotaReset() },
+            seven_day: { utilization, resets_at: futureQuotaReset() },
+          })
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    cleanups.push(() => native.close())
+    // Both enabled OAuth accounts blocked by killswitch floor (97% and 98% >= 96% cap).
+    const firstChoice = await native.chooseAccount(
+      paidRetry,
+      paidScope.hostRequestId,
+    )
+    expect(firstChoice).toBe('paid')
+    expect(seen).toHaveLength(2)
+    const api = await native.authorizeAccount(paidScope, 'paid')
+    expect(api?.route).toBe('api')
+    if (api?.route !== 'api')
+      throw new Error('Killswitch fallback did not admit API route')
+    expect(api.headers['x-api-key']).toBe('synthetic-api-key')
+  })
+
+  test('fallback_to_api_on_killswitch handles mixed exhaustion and killswitch blocks and refuses while any enabled OAuth account has room', async () => {
+    const secondIdentity = '00000000-0000-0000-0000-000000000002'
+    const runCase = async (utilB: number, fiveHourUtilB = 10) => {
+      const fixture = await local(undefined, cleanups, false, {
+        killswitch_enabled: true,
+        killswitch_default_five_hour: 0,
+        killswitch_default_seven_day: 4,
+        fallback_to_api_on_killswitch: true,
+      })
+      await fixture.store.add({
+        id: 'oauth-b',
+        identity: secondIdentity,
+        credential: {
+          type: 'oauth',
+          access: 'sk-ant-oat01-b',
+          refresh: 'refresh-oauth-b',
+          expires: Date.now() + 3600_000,
+        },
+      })
+      await seedLocalAuthRefusal(fixture.paths, 'proven', 'oauth-b')
+      await fixture.runtime.addApi({
+        routeId: 'paid',
+        apiKey: 'synthetic-api-key',
+        baseURL: 'https://api-route.invalid',
+        authHeader: 'x-api-key',
+      })
+      const native = createNativeAnthropicSource({
+        runtime: fixture.runtime,
+        paths: fixture.paths,
+        requestOptions: () => ({}),
+        fetch: Object.assign(
+          async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const auth = new Headers(init?.headers).get('authorization') ?? ''
+            const isB = auth.includes('sk-ant-oat01-b')
+            return Response.json({
+              five_hour: {
+                utilization: isB ? fiveHourUtilB : 10,
+                resets_at: futureQuotaReset(),
+              },
+              seven_day: {
+                utilization: isB ? utilB : 97,
+                resets_at: futureQuotaReset(),
+              },
+            })
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      })
+      cleanups.push(() => native.close())
+      return {
+        choice: await native.chooseAccount(paidRetry, paidScope.hostRequestId),
+        auth: await native.authorizeAccount(paidScope, 'paid'),
+      }
+    }
+    // Account B hits 0% on its zero-floor five_hour window while seven_day stays
+    // above the 4% killswitch floor, proving exhaustion and killswitch independently.
+    const mixed = await runCase(50, 100)
+    expect(mixed.choice).toBe('paid')
+    expect(mixed.auth?.route).toBe('api')
+
+    const healthy = await runCase(50)
+    expect(healthy.choice).not.toBe('paid')
+    expect(healthy.auth).toBeUndefined()
+  })
+
+  test('fallback_to_api_on_killswitch falls through to main exhaustion when a secondary login poll fails', async () => {
+    const secondIdentity = '00000000-0000-0000-0000-000000000002'
+    const fixture = await local(undefined, cleanups, false, {
+      killswitch_enabled: true,
+      killswitch_default_five_hour: 0,
+      killswitch_default_seven_day: 4,
+      fallback_to_api_on_killswitch: true,
+    })
+    await fixture.store.add({
+      id: 'oauth-b',
+      identity: secondIdentity,
+      credential: {
+        type: 'oauth',
+        access: 'sk-ant-oat01-broken',
+        refresh: 'refresh-oauth-b',
+        expires: Date.now() + 3600_000,
+      },
+    })
+    await seedLocalAuthRefusal(fixture.paths, 'proven', 'oauth-b')
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const native = createNativeAnthropicSource({
+      runtime: fixture.runtime,
+      paths: fixture.paths,
+      requestOptions: () => ({}),
+      fetch: Object.assign(
+        async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const auth = new Headers(init?.headers).get('authorization') ?? ''
+          if (auth.includes('sk-ant-oat01-broken'))
+            return new Response('unauthorized', { status: 401 })
+          return Response.json({
+            five_hour: { utilization: 100, resets_at: futureQuotaReset() },
+            seven_day: { utilization: 50, resets_at: futureQuotaReset() },
+          })
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    cleanups.push(() => native.close())
+    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
+      'paid',
+    )
+    expect((await native.authorizeAccount(paidScope, 'paid'))?.route).toBe(
+      'api',
+    )
+  })
+
+  test('fallback_to_api_on_killswitch checks all successful replies before allowing main-only fallback when an earlier secondary poll fails', async () => {
+    const secondIdentity = '00000000-0000-0000-0000-000000000002'
+    const thirdIdentity = '00000000-0000-0000-0000-000000000003'
+    const fixture = await local(undefined, cleanups, false, {
+      killswitch_enabled: true,
+      killswitch_default_five_hour: 0,
+      killswitch_default_seven_day: 4,
+      fallback_to_api_on_killswitch: true,
+    })
+    await fixture.store.add({
+      id: 'oauth-broken',
+      identity: secondIdentity,
+      credential: {
+        type: 'oauth',
+        access: 'sk-ant-oat01-broken',
+        refresh: 'refresh-oauth-broken',
+        expires: Date.now() + 3600_000,
+      },
+    })
+    await seedLocalAuthRefusal(fixture.paths, 'proven', 'oauth-broken')
+    await fixture.store.add({
+      id: 'oauth-healthy',
+      identity: thirdIdentity,
+      credential: {
+        type: 'oauth',
+        access: 'sk-ant-oat01-healthy',
+        refresh: 'refresh-oauth-healthy',
+        expires: Date.now() + 3600_000,
+      },
+    })
+    await seedLocalAuthRefusal(fixture.paths, 'proven', 'oauth-healthy')
+    const admittedHealthy =
+      await fixture.runtime.authorizeLocal('oauth-healthy')
+    if (admittedHealthy.status !== 'usable')
+      throw new Error('Native proof missing for oauth-healthy')
+    const checkedAt = Date.now()
+    await fixture.runtime.publishLocal(admittedHealthy.subject, {
+      quota: {
+        accountIdentity: thirdIdentity,
+        source: 'poll',
+        checkedAt,
+        five_hour: { usedPercent: 10, remainingPercent: 90, checkedAt },
+        seven_day: {
+          usedPercent: 98,
+          remainingPercent: 2,
+          checkedAt,
+          resetsAt: futureQuotaReset(),
+        },
+      },
+    })
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const native = createNativeAnthropicSource({
+      runtime: fixture.runtime,
+      paths: fixture.paths,
+      requestOptions: () => ({}),
+      fetch: Object.assign(
+        async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const auth = new Headers(init?.headers).get('authorization') ?? ''
+          if (auth.includes('sk-ant-oat01-broken'))
+            return new Response('unauthorized', { status: 401 })
+          if (auth.includes('sk-ant-oat01-healthy'))
+            return Response.json({
+              five_hour: { utilization: 10, resets_at: futureQuotaReset() },
+              seven_day: { utilization: 20, resets_at: futureQuotaReset() },
+            })
+          return Response.json({
+            five_hour: { utilization: 100, resets_at: futureQuotaReset() },
+            seven_day: { utilization: 50, resets_at: futureQuotaReset() },
+          })
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    cleanups.push(() => native.close())
+    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
+      'oauth-healthy',
+    )
+    expect(await native.authorizeAccount(paidScope, 'paid')).toBeUndefined()
+  })
+
+  test('fallback_to_api_on_killswitch rejects paid choice if an earlier login window resets before decision time', async () => {
+    const secondIdentity = '00000000-0000-0000-0000-000000000002'
+    const fixture = await local(undefined, cleanups, false, {
+      killswitch_enabled: true,
+      killswitch_default_five_hour: 0,
+      killswitch_default_seven_day: 4,
+      fallback_to_api_on_killswitch: true,
+    })
+    await fixture.store.add({
+      id: 'oauth-b',
+      identity: secondIdentity,
+      credential: {
+        type: 'oauth',
+        access: 'sk-ant-oat01-b',
+        refresh: 'refresh-oauth-b',
+        expires: Date.now() + 3600_000,
+      },
+    })
+    await seedLocalAuthRefusal(fixture.paths, 'proven', 'oauth-b')
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const shortReset = new Date(Date.now() + 80).toISOString()
+    const native = createNativeAnthropicSource({
+      runtime: fixture.runtime,
+      paths: fixture.paths,
+      requestOptions: () => ({}),
+      fetch: Object.assign(
+        async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const auth = new Headers(init?.headers).get('authorization') ?? ''
+          if (auth.includes('sk-ant-oat01-b')) {
+            await new Promise((resolve) => setTimeout(resolve, 140))
+            return Response.json({
+              five_hour: { utilization: 10, resets_at: futureQuotaReset() },
+              seven_day: { utilization: 97, resets_at: futureQuotaReset() },
+            })
+          }
+          return Response.json({
+            five_hour: { utilization: 10, resets_at: futureQuotaReset() },
+            seven_day: { utilization: 97, resets_at: shortReset },
+          })
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    cleanups.push(() => native.close())
+    expect(
+      await native.chooseAccount(paidRetry, paidScope.hostRequestId),
+    ).not.toBe('paid')
+    expect(await native.authorizeAccount(paidScope, 'paid')).toBeUndefined()
+  })
+
+  test('fallback_to_api_on_killswitch retains a non-main disproof when publishLocal fails', async () => {
+    const secondIdentity = '00000000-0000-0000-0000-000000000002'
+    const fixture = await local(undefined, cleanups, false, {
+      killswitch_enabled: true,
+      killswitch_default_five_hour: 0,
+      killswitch_default_seven_day: 4,
+      fallback_to_api_on_killswitch: true,
+    })
+    await fixture.runtime.setEnabled('main', false)
+    await fixture.store.add({
+      id: 'oauth-b',
+      identity: secondIdentity,
+      credential: {
+        type: 'oauth',
+        access: 'sk-ant-oat01-b',
+        refresh: 'refresh-oauth-b',
+        expires: Date.now() + 3600_000,
+      },
+    })
+    await seedLocalAuthRefusal(fixture.paths, 'proven', 'oauth-b')
+    const admittedB = await fixture.runtime.authorizeLocal('oauth-b')
+    if (admittedB.status !== 'usable')
+      throw new Error('Native proof missing for oauth-b')
+    const checkedAt = Date.now()
+    await fixture.runtime.publishLocal(admittedB.subject, {
+      quota: {
+        accountIdentity: secondIdentity,
+        source: 'poll',
+        checkedAt,
+        five_hour: { usedPercent: 10, remainingPercent: 90, checkedAt },
+        seven_day: {
+          usedPercent: 98,
+          remainingPercent: 2,
+          checkedAt,
+          resetsAt: futureQuotaReset(),
+        },
+      },
+    })
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const save = spyOn(fixture.runtime, 'publishLocal').mockResolvedValue(false)
+    cleanups.push(() => save.mockRestore())
+    const native = sourceWithQuotaReply(fixture, () => ({
+      five_hour: { utilization: 10, resets_at: futureQuotaReset() },
+      seven_day: { utilization: 20, resets_at: futureQuotaReset() },
+    }))
+    expect(await native.chooseAccount(scope, 'disproof-owner')).toBe('oauth-b')
+    expect(await native.authorizeAccount(scope, 'paid')).toBeUndefined()
+  })
+
+  test('fallback_to_api_on_killswitch does not open paid key for model-scoped killswitch alone', async () => {
+    const fixture = await local(undefined, cleanups, false, {
+      killswitch_enabled: true,
+      killswitch_default_five_hour: 0,
+      killswitch_default_seven_day: 4,
+      killswitch_default_scoped: 5,
+      fallback_to_api_on_killswitch: true,
+    })
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const authorized = await fixture.runtime.authorizeLocal('main')
+    if (authorized.status !== 'usable')
+      throw new Error('Native proof was not admitted')
+    const checkedAt = Date.now()
+    await fixture.runtime.publishLocal(authorized.subject, {
+      quota: {
+        accountIdentity: identity,
+        source: 'poll',
+        checkedAt,
+        five_hour: { usedPercent: 10, remainingPercent: 90, checkedAt },
+        seven_day: { usedPercent: 20, remainingPercent: 80, checkedAt },
+        scoped: [
+          {
+            id: 'seven_day_fable',
+            title: 'Fable weekly',
+            modelId: 'claude-fable-5-1',
+            modelName: 'Fable 5.1',
+            usedPercent: 99,
+            remainingPercent: 1,
+            checkedAt,
+          },
+        ],
+      },
+    })
+    const native = sourceWithQuotaReply(fixture, () => ({
+      five_hour: { utilization: 10, resets_at: futureQuotaReset() },
+      seven_day: { utilization: 20, resets_at: futureQuotaReset() },
+      limits: [
+        {
+          kind: 'weekly_scoped',
+          group: 'weekly',
+          percent: 99,
+          resets_at: futureQuotaReset(),
+          scope: {
+            model: {
+              id: 'claude-fable-5-1',
+              display_name: 'Fable',
+            },
+          },
+        },
+      ],
+    }))
+    expect(
+      await native.chooseAccount(
+        { ...paidRetry, modelID: 'claude-fable-5-1' },
+        paidScope.hostRequestId,
+      ),
+    ).not.toBe('paid')
+    expect(
+      await native.authorizeAccount(
+        { ...paidScope, modelID: 'claude-fable-5-1' },
+        'paid',
+      ),
+    ).toBeUndefined()
+  })
+
   test('a no-limits poll admits the subscription but does not open a paid API key', async () => {
     const fixture = await local()
     await fixture.store.updateSettings((settings) => ({
