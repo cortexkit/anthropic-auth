@@ -82,21 +82,34 @@ export type QuotaReadingPurpose = 'background' | 'admission'
 
 type QuotaPollReply = (quota: OAuthQuotaSnapshot) => void
 
+function pollProvesGeneralWindow(
+  quota: OAuthQuotaSnapshot,
+  matches: (remainingPercent: number) => boolean,
+  now: number,
+  windowKey?: 'five_hour' | 'seven_day',
+): boolean {
+  const keys = windowKey
+    ? ([windowKey] as const)
+    : (['five_hour', 'seven_day'] as const)
+  return keys.some((key) => {
+    const window = quota[key]
+    return (
+      quotaFieldSource(quota, key) === 'poll' &&
+      window !== undefined &&
+      Number.isFinite(window.remainingPercent) &&
+      matches(window.remainingPercent) &&
+      typeof window.resetsAt === 'string' &&
+      parseQuotaResetTime(window.resetsAt) > now
+    )
+  })
+}
+
 /** Use the raw reply: merging with older quota can retain an omitted zero. */
 export function quotaPollProvesGeneralExhaustion(
   quota: OAuthQuotaSnapshot,
   now = Date.now(),
 ): boolean {
-  return (['five_hour', 'seven_day'] as const).some((key) => {
-    const window = quota[key]
-    return (
-      quotaFieldSource(quota, key) === 'poll' &&
-      window !== undefined &&
-      window.remainingPercent <= 0 &&
-      typeof window.resetsAt === 'string' &&
-      parseQuotaResetTime(window.resetsAt) > now
-    )
-  })
+  return pollProvesGeneralWindow(quota, (remaining) => remaining <= 0, now)
 }
 
 /**
@@ -114,15 +127,9 @@ export function quotaPollProvesKillswitchFloorBlock(
   const thresholds = getKillswitchThresholdsForAccount(storage, accountId)
   return (['five_hour', 'seven_day'] as const).some((key) => {
     const floor = thresholds[key]
-    const window = quota[key]
     return (
       floor > 0 &&
-      quotaFieldSource(quota, key) === 'poll' &&
-      window !== undefined &&
-      Number.isFinite(window.remainingPercent) &&
-      window.remainingPercent < floor &&
-      typeof window.resetsAt === 'string' &&
-      parseQuotaResetTime(window.resetsAt) > now
+      pollProvesGeneralWindow(quota, (remaining) => remaining < floor, now, key)
     )
   })
 }

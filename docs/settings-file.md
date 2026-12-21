@@ -158,7 +158,7 @@ does not clear the refusal. Restarting the plugin clears it.
 
 `fallback_to_api_on_killswitch` is a boolean, **false by default**. It accepts
 `opencode` and `pi` overrides, but not model overrides. Currently enforced by
-OpenCode 2.
+OpenCode 2 only; OpenCode 1 and Pi accept the key for compatibility and ignore it.
 
 ```jsonc
 {
@@ -169,16 +169,22 @@ OpenCode 2.
 }
 ```
 
+Killswitch comparisons are strict (`remainingPercent < floor`), so a floor of
+`4` stops at 3% remaining (97% used).
+
 When disabled (the default), paid API-key fallback requires a live quota poll
 proving general exhaustion (`remainingPercent <= 0`) on the main account. When
 enabled alongside `killswitch_enabled: true`, OpenCode 2 can also fall back to
-an eligible local API-key route when a live quota poll for **every** enabled
+an eligible local API-key route when a live quota poll for **every** servable
 local OAuth account proves a general window (`five_hour` or `seven_day`) with a
 future reset is either exhausted (`<= 0%`) or strictly below its configured
-killswitch floor. Disabled duplicate rows are skipped rather than blocking the
-check. Model-scoped killswitch limits, stale or failed quota polls, unknown
-quota, 401/403 responses, and unconfirmed 429s still never trigger paid API-key
-fallback.
+killswitch floor. Disabled duplicate rows and logins that cannot serve
+(`needs_reauth`, `unsupported-access`, `invalid-grant`) are skipped rather than
+blocking the check. If a secondary login's poll fails, OpenCode 2 falls back to
+the legacy main-only exhaustion check so opting in never closes a key that the
+default path would open. Model-scoped killswitch limits, stale or failed quota
+polls, unknown quota, 401/403 responses, and unconfirmed 429s still never trigger
+paid API-key fallback.
 
 ## Wait for a quota reset
 
