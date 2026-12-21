@@ -172,3 +172,21 @@ test('OC2 stops the host retry of a failed send once the catalog is withdrawn', 
   expect(retry.decision.retry).toBe(false)
   await expect(host.send()).rejects.toThrow(WITHDRAWN)
 })
+
+test('OC2 sends the same bytes with a trusted catalog as without the variables', async () => {
+  const wire = async () => {
+    const host = await install()
+    const request = await host.send()
+    const headers = Object.fromEntries(request.headers)
+    // A random id per request.
+    delete headers['x-client-request-id']
+    const sent = { url: request.url, headers, body: await request.text() }
+    await cleanup?.()
+    cleanup = undefined
+    return sent
+  }
+  trust.launchWithout()
+  const without = await wire()
+  await trust.publish('verified')
+  expect(await wire()).toEqual(without)
+})
