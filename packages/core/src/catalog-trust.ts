@@ -73,6 +73,9 @@ export function createCatalogTrustCheck(options?: {
   const sleep = options?.sleep ?? ((ms: number) => delay(ms))
   let cached: { trust: TrustFile; readAt: number } | undefined
   let inFlight: Promise<TrustFile | undefined> | undefined
+  // A withdrawal holds until a readable file says otherwise, so deleting or
+  // damaging the file can't undo it.
+  let withdrawn = false
 
   async function readOnce(path: string) {
     try {
@@ -89,6 +92,7 @@ export function createCatalogTrustCheck(options?: {
       await sleep(100)
       trust = await readOnce(path)
     }
+    if (trust) withdrawn = trust.state === 'withdrawn'
     cached = trust && { trust, readAt: now() }
     return trust
   }
@@ -105,10 +109,10 @@ export function createCatalogTrustCheck(options?: {
         trust = await inFlight
       }
       let reason: CatalogTrustReason | undefined
-      // A launch without an id uses no catalog data, so only a withdrawal
-      // that can be read stops it.
-      if (!trust) reason = launchId ? 'unchecked' : undefined
-      else if (trust.state === 'withdrawn') reason = 'withdrawn'
+      if (withdrawn) reason = 'withdrawn'
+      // A launch without an id uses no catalog data, so an unreadable file
+      // doesn't stop it.
+      else if (!trust) reason = launchId ? 'unchecked' : undefined
       else if (launchId && launchId !== trust.id) reason = 'changed'
       return reason
         ? { ok: false, reason, message: refusalMessage(reason) }

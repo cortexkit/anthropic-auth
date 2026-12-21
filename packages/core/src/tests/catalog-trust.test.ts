@@ -185,6 +185,35 @@ test.each([
   },
 )
 
+test.each([
+  ['with', idOf('verified-file.json')],
+  ['without', undefined],
+])(
+  'a withdrawal read by a launch %s an id holds until a readable file releases it',
+  async (_label, launch) => {
+    const file = await trustFile(sample('withdrawn-file.json'), launch)
+    expect(await file.check()).toEqual(withdrawn)
+    const unknown = { ...parsed('verified-file.json'), state: 'suspended' }
+    for (const text of [undefined, '{"format":', JSON.stringify(unknown)]) {
+      if (text === undefined) await rm(file.path)
+      else await writeFile(file.path, text)
+      file.clock.now += 1_000
+      expect(await file.check()).toEqual(withdrawn)
+    }
+    for (const state of ['verified', 'first_release_pending']) {
+      await writeFile(file.path, sample('withdrawn-file.json'))
+      file.clock.now += 1_000
+      expect(await file.check()).toEqual(withdrawn)
+      await writeFile(
+        file.path,
+        JSON.stringify({ ...parsed('verified-file.json'), state }),
+      )
+      file.clock.now += 1_000
+      expect(await file.check()).toEqual(ok)
+    }
+  },
+)
+
 test('a file that is readable again after 100 ms is used', async () => {
   let reads = 0
   const slept: number[] = []

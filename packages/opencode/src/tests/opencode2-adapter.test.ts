@@ -6823,7 +6823,15 @@ test('OC2 answers a refused thread resend with a final 400 and sends nothing', a
       oauth(
         'synthetic-thread-vault',
         { custody: 'vault', receipt: 'thread', version: 7 },
-        { dispatch: { kind: 'direct' } },
+        {
+          dispatch: { kind: 'direct' },
+          // The rejection turns threads off for this account in the whole
+          // process, so it needs an account no other test uses.
+          identity: {
+            ...IDENTITY,
+            accountIdentity: '7f3c2a10-5b1e-4d0c-9a51-3f5f3c1d2e4b',
+          },
+        },
       ),
     billingRequest: (input) => ({
       sessionId: input.sessionID,
