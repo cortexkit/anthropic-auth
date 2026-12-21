@@ -889,6 +889,38 @@ describe('provider.models', () => {
     })
   })
 
+  test('adds Opus 5.6 and Sonnet 5.6 with adaptive efforts to the OC1 catalogue', async () => {
+    const plugin = await getPlugin()
+    const result = await plugin.provider?.models?.(
+      { models: { 'claude-opus-5': { id: 'claude-opus-5' } } } as never,
+      { auth: { type: 'api' } } as never,
+    )
+
+    for (const [family, name] of [
+      ['opus', 'Claude Opus 5.6'],
+      ['sonnet', 'Claude Sonnet 5.6'],
+    ]) {
+      const id = `claude-${family}-5-6`
+      const model = result?.[id]
+      expect(model).toMatchObject({
+        id,
+        name,
+        release_date: '2026-12-21',
+        limit: { context: 1_000_000, output: 128_000 },
+      })
+      expect(model?.variants).toEqual(
+        result?.[`claude-${family}-5-5`]?.variants,
+      )
+      expect(Object.keys(model?.variants ?? {})).toEqual([
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+        'max',
+      ])
+    }
+  })
+
   test('replaces stale Opus 5 manual-thinking variants with adaptive efforts', async () => {
     const plugin = await getPlugin()
     const models = {

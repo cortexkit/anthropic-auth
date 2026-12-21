@@ -93,13 +93,44 @@ function transformModels(
   } as never)
 }
 
+test('OC2 adds Opus 5.6 and Sonnet 5.6 to the standalone catalogue', async () => {
+  const { models } = await providerCatalogue({ anthropic: [] })
+  const catalogue = models.get('anthropic')!
+  for (const [family, name] of [
+    ['opus', 'Claude Opus 5.6'],
+    ['sonnet', 'Claude Sonnet 5.6'],
+  ]) {
+    const id = `claude-${family}-5-6`
+    const row = catalogue.get(id)
+    expect(row).toMatchObject({
+      id,
+      modelID: id,
+      name,
+      family: `claude-${family}`,
+      time: { released: Date.parse('2026-12-21') },
+      limit: { context: 1_000_000, output: 128_000 },
+    })
+    expect(row?.cost).toEqual(catalogue.get(`claude-${family}-5-5`)?.cost)
+    expect(row?.variants.map(({ id }) => String(id))).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
+  }
+})
+
 test('OC2 serializes the standalone Anthropic catalogue and variants byte for byte', async () => {
   const marker = process.env.CORTEXKIT_MODEL_FACTS
   delete process.env.CORTEXKIT_MODEL_FACTS
   try {
     const host = hostModel('claude-opus-5')
     const { models } = await providerCatalogue({ anthropic: [host] })
-    const rows = [...models.get('anthropic')!.values()]
+    // Keep the original byte comparison for the catalogue that predates 5.6.
+    const rows = [...models.get('anthropic')!.values()].filter(
+      ({ id }) => id !== 'claude-opus-5-6' && id !== 'claude-sonnet-5-6',
+    )
     const catalogue = JSON.stringify(rows)
     transformModels(createNativeClaudeModelRules(), rows)
     const variants = JSON.stringify(

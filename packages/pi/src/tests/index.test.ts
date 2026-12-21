@@ -403,7 +403,13 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
   test('Pi serializes the standalone Anthropic model list byte for byte', async () => {
     const { pi, providers } = mockPi()
     await cortexKitPiAnthropicAuth(pi)
-    const bytes = JSON.stringify(providers.get('anthropic')?.models)
+    const bytes = JSON.stringify(
+      providers
+        .get('anthropic')
+        ?.models?.filter(
+          ({ id }) => id !== 'claude-opus-5-6' && id !== 'claude-sonnet-5-6',
+        ),
+    )
     expect(createHash('sha256').update(bytes).digest('hex')).toBe(
       '369d211ad5a4a3b090ed8e63b78fcff438be993e7c5fff2d7e6e370d2dc07a55',
     )
@@ -748,6 +754,41 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
       ]),
     )
   })
+
+  test.each([
+    [
+      'claude-opus-5-6',
+      'Claude Opus 5.6',
+      { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 8 },
+    ],
+    [
+      'claude-sonnet-5-6',
+      'Claude Sonnet 5.6',
+      { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
+    ],
+  ])(
+    'exposes %s with adaptive-only thinking levels in Pi',
+    async (id, name, cost) => {
+      const { pi, providers } = mockPi()
+      await cortexKitPiAnthropicAuth(pi)
+      const model = providers
+        .get('anthropic')
+        ?.models?.find((row) => row.id === id)
+      expect(model).toMatchObject({
+        id,
+        name,
+        cost,
+        reasoning: true,
+        contextWindow: 1_000_000,
+        maxTokens: 128_000,
+      })
+      expect(
+        getSupportedThinkingLevels(
+          model as unknown as Parameters<typeof getSupportedThinkingLevels>[0],
+        ),
+      ).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+    },
+  )
 
   test('exposes Claude Opus 5.5 in the Pi Anthropic catalog', async () => {
     const { pi, providers } = mockPi()

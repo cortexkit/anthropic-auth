@@ -15,6 +15,8 @@ import {
 const opus48 = 'claude-opus-4-8'
 const opus5 = 'claude-opus-5'
 const opus55 = 'claude-opus-5-5'
+const opus56 = 'claude-opus-5-6'
+const sonnet56 = 'claude-sonnet-5-6'
 const fable52 = 'claude-fable-5-2'
 const fable = ['claude-fable-5', 'claude-fable-5-1', fable52]
 
@@ -25,7 +27,22 @@ const expectedRoutes = {
     ),
   ),
   [opus5]: { bio: [opus48], cyber: [opus48] },
-  [opus55]: { bio: [opus48, opus5], cyber: [opus48, opus5] },
+  [opus55]: {
+    bio: [opus48, opus5],
+    cyber: [opus48, opus5],
+    cryptanalysis: [opus5],
+    frontier_llm: [opus5],
+  },
+  [opus56]: {
+    bio: [opus5, opus48],
+    cyber: [opus48, opus5],
+    cryptanalysis: [opus55],
+    frontier_llm: [opus55],
+  },
+  [sonnet56]: {
+    bio: ['claude-sonnet-5-5'],
+    cryptanalysis: ['claude-sonnet-5-5'],
+  },
 }
 
 test('only the seeded source models and exact categories have cited routes', () => {
@@ -50,8 +67,23 @@ test('only the seeded source models and exact categories have cited routes', () 
     for (const [category, targets] of Object.entries(categories)) {
       const route = getRefusalFallbackRoute(id, category)
       expect(route?.targets).toEqual(targets)
-      expect(route?.source).toContain('head capture 24 Nov 2026')
-      expect(route?.source).toContain('allowed_fallback_models (23 Nov 2026)')
+      if (id === opus56 || id === sonnet56) {
+        expect(route?.source).toContain(
+          'https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/fallback-models',
+        )
+      }
+      if (
+        id === opus56 ||
+        (id === opus55 &&
+          (category === 'cryptanalysis' || category === 'frontier_llm'))
+      ) {
+        expect(route?.source).toContain(
+          'https://code.claude.com/docs/en/model-config#automatic-model-fallback',
+        )
+      } else if (id !== sonnet56) {
+        expect(route?.source).toContain('head capture 24 Nov 2026')
+        expect(route?.source).toContain('allowed_fallback_models (23 Nov 2026)')
+      }
     }
   }
   expect(getRefusalFallbackRoute(fable52, 'bio')?.source).toContain(
@@ -232,6 +264,41 @@ describe('fallback target selection', () => {
       maxTokens: 128_000,
     })
   })
+
+  test.each([
+    ['claude-opus-5-5', 'cryptanalysis', ['claude-opus-5']],
+    ['claude-opus-5-5', 'frontier_llm', ['claude-opus-5']],
+    ['claude-opus-5-6', 'bio', ['claude-opus-5', 'claude-opus-4-8']],
+    ['claude-opus-5-6', 'cyber', ['claude-opus-4-8', 'claude-opus-5']],
+    ['claude-opus-5-6', 'cryptanalysis', ['claude-opus-5-5']],
+    ['claude-opus-5-6', 'frontier_llm', ['claude-opus-5-5']],
+    ['claude-sonnet-5-6', 'bio', ['claude-sonnet-5-5']],
+    ['claude-sonnet-5-6', 'cyber', []],
+    ['claude-sonnet-5-6', 'cryptanalysis', ['claude-sonnet-5-5']],
+    ['claude-sonnet-5-6', 'frontier_llm', []],
+  ] as const)(
+    'selects only the ordered client targets for %s / %s',
+    (sourceModel, category, targets) => {
+      const request = { ...base, sourceModel, category }
+      const triedTargets = new Set<string>()
+      for (const model of targets) {
+        expect(
+          selectRefusalFallbackTarget({ ...request, triedTargets }),
+        ).toEqual({
+          kind: 'target',
+          model,
+          maxTokens: 128_000,
+        })
+        triedTargets.add(model)
+      }
+      expect(selectRefusalFallbackTarget({ ...request, triedTargets })).toEqual(
+        {
+          kind: 'none',
+          reason: targets.length ? 'no-fitting-target' : 'no-row',
+        },
+      )
+    },
+  )
 
   test('skips the first target when it cannot accept adaptive effort markers', () => {
     expect(

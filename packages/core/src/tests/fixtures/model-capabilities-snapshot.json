@@ -139,11 +139,16 @@
       "cacheWrite1h": 8
     },
     "CLAUDE_OPUS_5_5_RELEASE_DATE": "2026-09-18",
+    "CLAUDE_OPUS_5_6_MODEL_ID": "claude-opus-5-6",
     "CLAUDE_OPUS_5_ADAPTIVE_THINKING": {
       "type": "adaptive",
       "display": "summarized"
     },
     "CLAUDE_OPUS_5_MODEL_ID": "claude-opus-5",
+    "CLAUDE_OPUS_SONNET_5_6_MODEL_IDS": [
+      "claude-opus-5-6",
+      "claude-sonnet-5-6"
+    ],
     "CLAUDE_SONNET_5_5_ADAPTIVE_THINKING": {
       "type": "adaptive",
       "display": "summarized"
@@ -159,6 +164,7 @@
       "cacheWrite1h": 4
     },
     "CLAUDE_SONNET_5_5_RELEASE_DATE": "2026-09-28",
+    "CLAUDE_SONNET_5_6_MODEL_ID": "claude-sonnet-5-6",
     "CLAUDE_SONNET_5_ADAPTIVE_THINKING": {
       "type": "adaptive",
       "display": "summarized"
@@ -2974,6 +2980,282 @@
         "withoutReplayableThinking": false
       }
     },
+    "claude-opus-5-6": {
+      "normalized": "claude-opus-5-6",
+      "predicates": {
+        "isClaudeFable51Model": false,
+        "isClaudeFableOrMythos51Model": false,
+        "isClaudeFableOrMythos5Model": false,
+        "isClaudeHaiku55Model": false,
+        "isClaudeOpus55Model": false,
+        "isClaudeOpus5FamilyModel": true,
+        "isClaudeOpus5Model": false,
+        "isClaudeSonnet55Model": false,
+        "isClaudeSonnet5Model": false,
+        "isOpenAIReasoningSignature": false
+      },
+      "fableMythosReleaseDate": "2026-06-09",
+      "fastMode": true,
+      "stickyRouteFamily": "opus",
+      "nativeQuotaScope": "model:claudeopus56",
+      "betas": {
+        "main": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07",
+        "mainWithNoteStructuredFastAndExtra": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,structured-outputs-2025-12-15,cache-diagnosis-2026-04-07,fast-mode-2026-02-01,extra-beta-2026-01-01",
+        "title": "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,cache-diagnosis-2026-04-07",
+        "titleStructured": "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,structured-outputs-2025-12-15,cache-diagnosis-2026-04-07",
+        "quota": "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01",
+        "quotaWithNote": "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-system-clear-at-2026-08-21"
+      },
+      "effort": {
+        "sendsPerTurnControlBeta": true,
+        "usesPerTurnControl": true,
+        "defaultAdaptiveEffort": "medium",
+        "supportsPerMessageEffort": {
+          "adaptive": true,
+          "disabled": false,
+          "between_tools": false,
+          "absent": false
+        },
+        "midConversation": {
+          "adaptive/none/noConfig": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": null,
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "adaptive/none/xhigh": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": {
+              "effort": "xhigh"
+            },
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "adaptive/single/noConfig": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": null,
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "adaptive/single/xhigh": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": {
+              "effort": "xhigh"
+            },
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "adaptive/change/noConfig": {
+            "result": {
+              "applied": true,
+              "inserted": 1
+            },
+            "output_config": {
+              "effort": "low"
+            },
+            "messages": [
+              "user",
+              "assistant",
+              "user",
+              "assistant",
+              {
+                "role": "system",
+                "clear_at": null,
+                "output_config": {
+                  "effort": "max"
+                },
+                "text": false
+              },
+              "user"
+            ]
+          },
+          "adaptive/change/xhigh": {
+            "result": {
+              "applied": true,
+              "inserted": 1
+            },
+            "output_config": {
+              "effort": "low"
+            },
+            "messages": [
+              "user",
+              "assistant",
+              "user",
+              "assistant",
+              {
+                "role": "system",
+                "clear_at": null,
+                "output_config": {
+                  "effort": "max"
+                },
+                "text": false
+              },
+              "user"
+            ]
+          },
+          "absent/none/noConfig": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": null,
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "absent/none/xhigh": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": {
+              "effort": "xhigh"
+            },
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "absent/single/noConfig": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": null,
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "absent/single/xhigh": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": {
+              "effort": "xhigh"
+            },
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "absent/change/noConfig": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": null,
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "absent/change/xhigh": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": {
+              "effort": "xhigh"
+            },
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          }
+        }
+      },
+      "turnEndNote": {
+        "supportsTurnEndNote": true,
+        "inserted": 1,
+        "messages": [
+          "user",
+          "assistant",
+          "user",
+          {
+            "role": "system",
+            "clear_at": "next_user_message",
+            "output_config": null,
+            "text": true
+          },
+          "assistant",
+          "user"
+        ]
+      },
+      "thinkingBinding": {
+        "account-default/adaptive": {
+          "applied": true,
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          }
+        },
+        "account-default/disabled": {
+          "applied": false,
+          "thinking": {
+            "type": "disabled"
+          }
+        },
+        "account-default/between_tools": {
+          "applied": false,
+          "thinking": {
+            "type": "between_tools"
+          }
+        },
+        "account-default/absent": {
+          "applied": false,
+          "thinking": null
+        },
+        "error/adaptive": {
+          "applied": true,
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "error"
+            }
+          }
+        },
+        "error/disabled": {
+          "applied": false,
+          "thinking": {
+            "type": "disabled"
+          }
+        },
+        "error/between_tools": {
+          "applied": false,
+          "thinking": {
+            "type": "between_tools"
+          }
+        },
+        "error/absent": {
+          "applied": false,
+          "thinking": null
+        },
+        "drop_block/adaptive": {
+          "applied": true,
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          }
+        },
+        "drop_block/disabled": {
+          "applied": false,
+          "thinking": {
+            "type": "disabled"
+          }
+        },
+        "drop_block/between_tools": {
+          "applied": false,
+          "thinking": {
+            "type": "between_tools"
+          }
+        },
+        "drop_block/absent": {
+          "applied": false,
+          "thinking": null
+        },
+        "withoutReplayableThinking": false
+      }
+    },
     "claude-sonnet-5": {
       "normalized": "claude-sonnet-5",
       "predicates": {
@@ -3399,6 +3681,282 @@
           "thinking": {
             "type": "adaptive",
             "display": "summarized"
+          }
+        },
+        "account-default/disabled": {
+          "applied": false,
+          "thinking": {
+            "type": "disabled"
+          }
+        },
+        "account-default/between_tools": {
+          "applied": false,
+          "thinking": {
+            "type": "between_tools"
+          }
+        },
+        "account-default/absent": {
+          "applied": false,
+          "thinking": null
+        },
+        "error/adaptive": {
+          "applied": true,
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "error"
+            }
+          }
+        },
+        "error/disabled": {
+          "applied": false,
+          "thinking": {
+            "type": "disabled"
+          }
+        },
+        "error/between_tools": {
+          "applied": false,
+          "thinking": {
+            "type": "between_tools"
+          }
+        },
+        "error/absent": {
+          "applied": false,
+          "thinking": null
+        },
+        "drop_block/adaptive": {
+          "applied": true,
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          }
+        },
+        "drop_block/disabled": {
+          "applied": false,
+          "thinking": {
+            "type": "disabled"
+          }
+        },
+        "drop_block/between_tools": {
+          "applied": false,
+          "thinking": {
+            "type": "between_tools"
+          }
+        },
+        "drop_block/absent": {
+          "applied": false,
+          "thinking": null
+        },
+        "withoutReplayableThinking": false
+      }
+    },
+    "claude-sonnet-5-6": {
+      "normalized": "claude-sonnet-5-6",
+      "predicates": {
+        "isClaudeFable51Model": false,
+        "isClaudeFableOrMythos51Model": false,
+        "isClaudeFableOrMythos5Model": false,
+        "isClaudeHaiku55Model": false,
+        "isClaudeOpus55Model": false,
+        "isClaudeOpus5FamilyModel": false,
+        "isClaudeOpus5Model": false,
+        "isClaudeSonnet55Model": false,
+        "isClaudeSonnet5Model": false,
+        "isOpenAIReasoningSignature": false
+      },
+      "fableMythosReleaseDate": "2026-06-09",
+      "fastMode": false,
+      "stickyRouteFamily": "general",
+      "nativeQuotaScope": "model:claudesonnet56",
+      "betas": {
+        "main": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07",
+        "mainWithNoteStructuredFastAndExtra": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,structured-outputs-2025-12-15,cache-diagnosis-2026-04-07,fast-mode-2026-02-01,extra-beta-2026-01-01",
+        "title": "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,cache-diagnosis-2026-04-07",
+        "titleStructured": "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,structured-outputs-2025-12-15,cache-diagnosis-2026-04-07",
+        "quota": "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01",
+        "quotaWithNote": "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-system-clear-at-2026-08-21"
+      },
+      "effort": {
+        "sendsPerTurnControlBeta": true,
+        "usesPerTurnControl": true,
+        "defaultAdaptiveEffort": "medium",
+        "supportsPerMessageEffort": {
+          "adaptive": true,
+          "disabled": false,
+          "between_tools": false,
+          "absent": false
+        },
+        "midConversation": {
+          "adaptive/none/noConfig": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": null,
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "adaptive/none/xhigh": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": {
+              "effort": "xhigh"
+            },
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "adaptive/single/noConfig": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": null,
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "adaptive/single/xhigh": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": {
+              "effort": "xhigh"
+            },
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "adaptive/change/noConfig": {
+            "result": {
+              "applied": true,
+              "inserted": 1
+            },
+            "output_config": {
+              "effort": "low"
+            },
+            "messages": [
+              "user",
+              "assistant",
+              "user",
+              "assistant",
+              {
+                "role": "system",
+                "clear_at": null,
+                "output_config": {
+                  "effort": "max"
+                },
+                "text": false
+              },
+              "user"
+            ]
+          },
+          "adaptive/change/xhigh": {
+            "result": {
+              "applied": true,
+              "inserted": 1
+            },
+            "output_config": {
+              "effort": "low"
+            },
+            "messages": [
+              "user",
+              "assistant",
+              "user",
+              "assistant",
+              {
+                "role": "system",
+                "clear_at": null,
+                "output_config": {
+                  "effort": "max"
+                },
+                "text": false
+              },
+              "user"
+            ]
+          },
+          "absent/none/noConfig": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": null,
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "absent/none/xhigh": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": {
+              "effort": "xhigh"
+            },
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "absent/single/noConfig": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": null,
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "absent/single/xhigh": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": {
+              "effort": "xhigh"
+            },
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "absent/change/noConfig": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": null,
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          },
+          "absent/change/xhigh": {
+            "result": {
+              "applied": false,
+              "inserted": 0
+            },
+            "output_config": {
+              "effort": "xhigh"
+            },
+            "messages": ["user", "assistant", "user", "assistant", "user"]
+          }
+        }
+      },
+      "turnEndNote": {
+        "supportsTurnEndNote": true,
+        "inserted": 1,
+        "messages": [
+          "user",
+          "assistant",
+          "user",
+          {
+            "role": "system",
+            "clear_at": "next_user_message",
+            "output_config": null,
+            "text": true
+          },
+          "assistant",
+          "user"
+        ]
+      },
+      "thinkingBinding": {
+        "account-default/adaptive": {
+          "applied": true,
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
           }
         },
         "account-default/disabled": {
@@ -7749,7 +8307,7 @@
       "predicates": {
         "isClaudeFable51Model": false,
         "isClaudeFableOrMythos51Model": false,
-        "isClaudeFableOrMythos5Model": true,
+        "isClaudeFableOrMythos5Model": false,
         "isClaudeHaiku55Model": false,
         "isClaudeOpus55Model": false,
         "isClaudeOpus5FamilyModel": false,
@@ -7760,7 +8318,7 @@
       },
       "fableMythosReleaseDate": "2026-06-09",
       "fastMode": false,
-      "stickyRouteFamily": "fable",
+      "stickyRouteFamily": "general",
       "nativeQuotaScope": "fable",
       "betas": {
         "main": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07",
@@ -7974,7 +8532,7 @@
       "predicates": {
         "isClaudeFable51Model": false,
         "isClaudeFableOrMythos51Model": false,
-        "isClaudeFableOrMythos5Model": true,
+        "isClaudeFableOrMythos5Model": false,
         "isClaudeHaiku55Model": false,
         "isClaudeOpus55Model": false,
         "isClaudeOpus5FamilyModel": false,
@@ -7985,7 +8543,7 @@
       },
       "fableMythosReleaseDate": "2026-06-09",
       "fastMode": false,
-      "stickyRouteFamily": "fable",
+      "stickyRouteFamily": "general",
       "nativeQuotaScope": "fable",
       "betas": {
         "main": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07",
@@ -8424,7 +8982,7 @@
       "predicates": {
         "isClaudeFable51Model": false,
         "isClaudeFableOrMythos51Model": false,
-        "isClaudeFableOrMythos5Model": true,
+        "isClaudeFableOrMythos5Model": false,
         "isClaudeHaiku55Model": false,
         "isClaudeOpus55Model": false,
         "isClaudeOpus5FamilyModel": false,
@@ -8435,7 +8993,7 @@
       },
       "fableMythosReleaseDate": "2026-06-09",
       "fastMode": false,
-      "stickyRouteFamily": "fable",
+      "stickyRouteFamily": "general",
       "nativeQuotaScope": "mythos",
       "betas": {
         "main": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07",

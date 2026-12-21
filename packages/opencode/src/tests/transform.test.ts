@@ -5314,6 +5314,40 @@ describe('sanitizeSystemText – realistic prompt', () => {
   })
 })
 
+test.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
+  'normalizes %s to always-on summarized thinking',
+  async (model) => {
+    for (const thinking of [
+      { type: 'disabled' },
+      { type: 'between_tools' },
+      { type: 'enabled', budget_tokens: 4096 },
+    ]) {
+      const body = JSON.parse(
+        await rewriteRequestBody(
+          JSON.stringify({
+            model,
+            thinking,
+            tool_choice: { type: 'any' },
+            temperature: 0.3,
+            top_p: 0.8,
+            top_k: 25,
+            output_config: { effort: 'max' },
+            messages: [{ role: 'user', content: 'hello' }],
+          }),
+          { serverSideFallbackEnabled: true },
+        ),
+      )
+      expect(body.thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+      expect(body.tool_choice).toBeUndefined()
+      expect(body.temperature).toBeUndefined()
+      expect(body.top_p).toBeUndefined()
+      expect(body.top_k).toBeUndefined()
+      expect(body.output_config).toEqual({ effort: 'max' })
+      expect(body.fallbacks).toBe('default')
+    }
+  },
+)
+
 describe('Claude Opus 5.5 request transform', () => {
   test.each([
     ['claude-opus-5-5', { type: 'any' }],

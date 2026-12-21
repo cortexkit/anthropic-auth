@@ -16,8 +16,11 @@ import {
   CLAUDE_FABLE_MYTHOS_5_SUMMARIZED_THINKING,
   CLAUDE_HAIKU_5_5_ADAPTIVE_THINKING,
   CLAUDE_OPUS_5_5_ADAPTIVE_THINKING,
+  CLAUDE_OPUS_5_5_MODEL_ID,
+  CLAUDE_OPUS_5_6_MODEL_ID,
   CLAUDE_OPUS_5_ADAPTIVE_THINKING,
   CLAUDE_SONNET_5_5_ADAPTIVE_THINKING,
+  CLAUDE_SONNET_5_6_MODEL_ID,
   CLAUDE_SONNET_5_ADAPTIVE_THINKING,
   ClaudeCodeFirstUserTextTracker,
   type ClaudeCodeIdentity,
@@ -25,7 +28,6 @@ import {
   isClaudeFableOrMythos5Model,
   isClaudeHaiku55Model,
   isClaudeOpus5Model,
-  isClaudeOpus55Model,
   isClaudeSonnet5Model,
   isClaudeSonnet55Model,
   isFastModeSupportedModel,
@@ -39,6 +41,7 @@ import {
   selectClaudeCodeBetas,
   signRequestBody,
   stripEmptyTrailingAssistantMessages,
+  stripUnsupportedClaude56Options,
   type ThinkingPrefixMismatchBehavior,
 } from '@cortexkit/anthropic-auth-core'
 import type {
@@ -890,7 +893,8 @@ export async function buildAnthropicRequest(
   // messages can change the prompt, its named sections and the tool set. Resolve
   // them through the local replay port; raw host prompts (including ordered OMP
   // blocks) still enter through normalization.
-  const catalogue = resolveClaudeModelCapabilities(modelId)?.catalogue
+  const capabilities = resolveClaudeModelCapabilities(modelId)
+  const catalogue = capabilities?.catalogue
   const hostedOutputLimit = controls.hostedOutputLimit
   const requestedMaxTokens =
     options?.maxTokens ??
@@ -1045,7 +1049,11 @@ export async function buildAnthropicRequest(
   const isSonnet55 = isClaudeSonnet55Model(modelId)
   const isHaiku55 = isClaudeHaiku55Model(modelId)
   const isOpus5 = isClaudeOpus5Model(modelId)
-  const isOpus55 = isClaudeOpus55Model(modelId)
+  const isClaude56 =
+    capabilities?.id === CLAUDE_OPUS_5_6_MODEL_ID ||
+    capabilities?.id === CLAUDE_SONNET_5_6_MODEL_ID
+  const hasAlwaysOnThinking =
+    capabilities?.id === CLAUDE_OPUS_5_5_MODEL_ID || isClaude56
   // Request summaries so the host can display adaptive reasoning.
   // Pi's typed options cannot express the disabled-thinking setting;
   // OpenCode handles it by transforming the raw request body. Separate model
@@ -1058,7 +1066,7 @@ export async function buildAnthropicRequest(
     body.thinking = { ...CLAUDE_SONNET_5_5_ADAPTIVE_THINKING }
   } else if (isSonnet5) {
     body.thinking = { ...CLAUDE_SONNET_5_ADAPTIVE_THINKING }
-  } else if (isOpus55) {
+  } else if (hasAlwaysOnThinking) {
     body.thinking = { ...CLAUDE_OPUS_5_5_ADAPTIVE_THINKING }
   } else if (isOpus5) {
     body.thinking = { ...CLAUDE_OPUS_5_ADAPTIVE_THINKING }
@@ -1076,7 +1084,7 @@ export async function buildAnthropicRequest(
       isSonnet55 ||
       isHaiku55 ||
       isOpus5 ||
-      isOpus55
+      hasAlwaysOnThinking
     ) {
       body.output_config = { effort: options.reasoning }
     } else {
@@ -1171,6 +1179,20 @@ export async function buildAnthropicRequest(
     : undefined
   if (replaced !== undefined)
     body = { ...(replaced as AnthropicRequestBody), stream: true }
+  if (!apiKey && isClaude56) {
+    // Payload hooks can supply raw settings that Pi's typed options cannot.
+    stripUnsupportedClaude56Options(body)
+    body.thinking = {
+      ...(body.thinking?.type === 'adaptive' && body.thinking),
+      ...CLAUDE_OPUS_5_5_ADAPTIVE_THINKING,
+    }
+    if (identity) {
+      applyThinkingBindingControls(
+        body,
+        controls.thinkingPrefixMismatchBehavior,
+      )
+    }
+  }
   if (controls.laneStart) {
     body.max_tokens = 1
     delete body.thinking

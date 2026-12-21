@@ -1609,6 +1609,205 @@
         }
       }
     },
+    "claude-opus-5-6": {
+      "recoverableRefusalFamily": "opus-5-6",
+      "isRecoverableRefusalModel": true,
+      "serverSideFallback": {
+        "enabled": true,
+        "fallbacks": "default",
+        "notRequestedFallbacks": null
+      },
+      "nativeVariants": ["custom", "low", "medium", "high", "xhigh", "max"],
+      "rewrite": {
+        "plain": {
+          "model": "claude-opus-5-6",
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          },
+          "tool_choice": null,
+          "output_config": null,
+          "fallbacks": "default",
+          "temperature": null,
+          "messages": [
+            "user",
+            "assistant",
+            "user",
+            {
+              "role": "system",
+              "clear_at": "next_user_message",
+              "output_config": null
+            },
+            "assistant",
+            "user"
+          ]
+        },
+        "adaptiveForcedTool": {
+          "model": "claude-opus-5-6",
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          },
+          "tool_choice": null,
+          "output_config": {
+            "effort": "max"
+          },
+          "fallbacks": "default",
+          "temperature": null,
+          "messages": [
+            "user",
+            "assistant",
+            "user",
+            {
+              "role": "system",
+              "clear_at": "next_user_message",
+              "output_config": null
+            },
+            "assistant",
+            "user"
+          ]
+        },
+        "disabledXhigh": {
+          "model": "claude-opus-5-6",
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          },
+          "tool_choice": null,
+          "output_config": {
+            "effort": "xhigh"
+          },
+          "fallbacks": "default",
+          "temperature": null,
+          "messages": [
+            "user",
+            "assistant",
+            "user",
+            {
+              "role": "system",
+              "clear_at": "next_user_message",
+              "output_config": null
+            },
+            "assistant",
+            "user"
+          ]
+        },
+        "betweenToolsMax": {
+          "model": "claude-opus-5-6",
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          },
+          "tool_choice": null,
+          "output_config": {
+            "effort": "max"
+          },
+          "fallbacks": "default",
+          "temperature": null,
+          "messages": [
+            "user",
+            "assistant",
+            "user",
+            {
+              "role": "system",
+              "clear_at": "next_user_message",
+              "output_config": null
+            },
+            "assistant",
+            "user"
+          ]
+        },
+        "budget": {
+          "model": "claude-opus-5-6",
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          },
+          "tool_choice": null,
+          "output_config": null,
+          "fallbacks": "default",
+          "temperature": null,
+          "messages": [
+            "user",
+            "assistant",
+            "user",
+            {
+              "role": "system",
+              "clear_at": "next_user_message",
+              "output_config": null
+            },
+            "assistant",
+            "user"
+          ]
+        }
+      },
+      "effortMarkers": {
+        "single": {
+          "plan": {
+            "baseline": "low",
+            "markerCount": 0
+          },
+          "result": {
+            "found": 0,
+            "inserted": 0
+          },
+          "output_config": null,
+          "messages": ["user"]
+        },
+        "single_default": {
+          "plan": {
+            "baseline": "medium",
+            "markerCount": 0
+          },
+          "result": {
+            "found": 0,
+            "inserted": 0
+          },
+          "output_config": null,
+          "messages": ["user"]
+        },
+        "change": {
+          "plan": {
+            "baseline": "low",
+            "markerCount": 1
+          },
+          "result": {
+            "found": 1,
+            "inserted": 1
+          },
+          "output_config": {
+            "effort": "low"
+          },
+          "messages": [
+            "user",
+            "assistant",
+            {
+              "role": "system",
+              "clear_at": null,
+              "output_config": {
+                "effort": "max"
+              }
+            },
+            "user"
+          ]
+        }
+      }
+    },
     "claude-sonnet-5": {
       "recoverableRefusalFamily": null,
       "isRecoverableRefusalModel": false,
@@ -1875,6 +2074,205 @@
         "single_default": {
           "plan": {
             "baseline": "high",
+            "markerCount": 0
+          },
+          "result": {
+            "found": 0,
+            "inserted": 0
+          },
+          "output_config": null,
+          "messages": ["user"]
+        },
+        "change": {
+          "plan": {
+            "baseline": "low",
+            "markerCount": 1
+          },
+          "result": {
+            "found": 1,
+            "inserted": 1
+          },
+          "output_config": {
+            "effort": "low"
+          },
+          "messages": [
+            "user",
+            "assistant",
+            {
+              "role": "system",
+              "clear_at": null,
+              "output_config": {
+                "effort": "max"
+              }
+            },
+            "user"
+          ]
+        }
+      }
+    },
+    "claude-sonnet-5-6": {
+      "recoverableRefusalFamily": "sonnet-5-6",
+      "isRecoverableRefusalModel": true,
+      "serverSideFallback": {
+        "enabled": true,
+        "fallbacks": "default",
+        "notRequestedFallbacks": null
+      },
+      "nativeVariants": ["custom", "low", "medium", "high", "xhigh", "max"],
+      "rewrite": {
+        "plain": {
+          "model": "claude-sonnet-5-6",
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          },
+          "tool_choice": null,
+          "output_config": null,
+          "fallbacks": "default",
+          "temperature": null,
+          "messages": [
+            "user",
+            "assistant",
+            "user",
+            {
+              "role": "system",
+              "clear_at": "next_user_message",
+              "output_config": null
+            },
+            "assistant",
+            "user"
+          ]
+        },
+        "adaptiveForcedTool": {
+          "model": "claude-sonnet-5-6",
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          },
+          "tool_choice": null,
+          "output_config": {
+            "effort": "max"
+          },
+          "fallbacks": "default",
+          "temperature": null,
+          "messages": [
+            "user",
+            "assistant",
+            "user",
+            {
+              "role": "system",
+              "clear_at": "next_user_message",
+              "output_config": null
+            },
+            "assistant",
+            "user"
+          ]
+        },
+        "disabledXhigh": {
+          "model": "claude-sonnet-5-6",
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          },
+          "tool_choice": null,
+          "output_config": {
+            "effort": "xhigh"
+          },
+          "fallbacks": "default",
+          "temperature": null,
+          "messages": [
+            "user",
+            "assistant",
+            "user",
+            {
+              "role": "system",
+              "clear_at": "next_user_message",
+              "output_config": null
+            },
+            "assistant",
+            "user"
+          ]
+        },
+        "betweenToolsMax": {
+          "model": "claude-sonnet-5-6",
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          },
+          "tool_choice": null,
+          "output_config": {
+            "effort": "max"
+          },
+          "fallbacks": "default",
+          "temperature": null,
+          "messages": [
+            "user",
+            "assistant",
+            "user",
+            {
+              "role": "system",
+              "clear_at": "next_user_message",
+              "output_config": null
+            },
+            "assistant",
+            "user"
+          ]
+        },
+        "budget": {
+          "model": "claude-sonnet-5-6",
+          "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          },
+          "tool_choice": null,
+          "output_config": null,
+          "fallbacks": "default",
+          "temperature": null,
+          "messages": [
+            "user",
+            "assistant",
+            "user",
+            {
+              "role": "system",
+              "clear_at": "next_user_message",
+              "output_config": null
+            },
+            "assistant",
+            "user"
+          ]
+        }
+      },
+      "effortMarkers": {
+        "single": {
+          "plan": {
+            "baseline": "low",
+            "markerCount": 0
+          },
+          "result": {
+            "found": 0,
+            "inserted": 0
+          },
+          "output_config": null,
+          "messages": ["user"]
+        },
+        "single_default": {
+          "plan": {
+            "baseline": "medium",
             "markerCount": 0
           },
           "result": {
@@ -3460,24 +3858,21 @@
       }
     },
     "claude-fable-5-5": {
-      "recoverableRefusalFamily": "fable-5",
-      "isRecoverableRefusalModel": true,
+      "recoverableRefusalFamily": null,
+      "isRecoverableRefusalModel": false,
       "serverSideFallback": {
-        "enabled": true,
-        "fallbacks": "default",
+        "enabled": false,
+        "fallbacks": null,
         "notRequestedFallbacks": null
       },
       "nativeVariants": ["custom"],
       "rewrite": {
         "plain": {
           "model": "claude-fable-5-5",
-          "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
-          },
+          "thinking": null,
           "tool_choice": null,
           "output_config": null,
-          "fallbacks": "default",
+          "fallbacks": null,
           "temperature": null,
           "messages": ["user", "assistant", "user", "assistant", "user"]
         },
@@ -3493,15 +3888,14 @@
           "output_config": {
             "effort": "max"
           },
-          "fallbacks": "default",
+          "fallbacks": null,
           "temperature": null,
           "messages": ["user", "assistant", "user", "assistant", "user"]
         },
         "disabledXhigh": {
           "model": "claude-fable-5-5",
           "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
+            "type": "disabled"
           },
           "tool_choice": {
             "type": "tool",
@@ -3510,33 +3904,32 @@
           "output_config": {
             "effort": "xhigh"
           },
-          "fallbacks": "default",
+          "fallbacks": null,
           "temperature": 0.5,
           "messages": ["user", "assistant", "user", "assistant", "user"]
         },
         "betweenToolsMax": {
           "model": "claude-fable-5-5",
           "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
+            "type": "between_tools"
           },
           "tool_choice": null,
           "output_config": {
             "effort": "max"
           },
-          "fallbacks": "default",
+          "fallbacks": null,
           "temperature": null,
           "messages": ["user", "assistant", "user", "assistant", "user"]
         },
         "budget": {
           "model": "claude-fable-5-5",
           "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
+            "type": "enabled",
+            "budget_tokens": 4096
           },
           "tool_choice": null,
           "output_config": null,
-          "fallbacks": "default",
+          "fallbacks": null,
           "temperature": null,
           "messages": ["user", "assistant", "user", "assistant", "user"]
         }
@@ -3572,24 +3965,21 @@
       }
     },
     "claude-fable-5-5[1m]": {
-      "recoverableRefusalFamily": "fable-5",
-      "isRecoverableRefusalModel": true,
+      "recoverableRefusalFamily": null,
+      "isRecoverableRefusalModel": false,
       "serverSideFallback": {
-        "enabled": true,
-        "fallbacks": "default",
+        "enabled": false,
+        "fallbacks": null,
         "notRequestedFallbacks": null
       },
       "nativeVariants": ["custom"],
       "rewrite": {
         "plain": {
           "model": "claude-fable-5-5[1m]",
-          "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
-          },
+          "thinking": null,
           "tool_choice": null,
           "output_config": null,
-          "fallbacks": "default",
+          "fallbacks": null,
           "temperature": null,
           "messages": ["user", "assistant", "user", "assistant", "user"]
         },
@@ -3605,15 +3995,14 @@
           "output_config": {
             "effort": "max"
           },
-          "fallbacks": "default",
+          "fallbacks": null,
           "temperature": null,
           "messages": ["user", "assistant", "user", "assistant", "user"]
         },
         "disabledXhigh": {
           "model": "claude-fable-5-5[1m]",
           "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
+            "type": "disabled"
           },
           "tool_choice": {
             "type": "tool",
@@ -3622,33 +4011,32 @@
           "output_config": {
             "effort": "xhigh"
           },
-          "fallbacks": "default",
+          "fallbacks": null,
           "temperature": 0.5,
           "messages": ["user", "assistant", "user", "assistant", "user"]
         },
         "betweenToolsMax": {
           "model": "claude-fable-5-5[1m]",
           "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
+            "type": "between_tools"
           },
           "tool_choice": null,
           "output_config": {
             "effort": "max"
           },
-          "fallbacks": "default",
+          "fallbacks": null,
           "temperature": null,
           "messages": ["user", "assistant", "user", "assistant", "user"]
         },
         "budget": {
           "model": "claude-fable-5-5[1m]",
           "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
+            "type": "enabled",
+            "budget_tokens": 4096
           },
           "tool_choice": null,
           "output_config": null,
-          "fallbacks": "default",
+          "fallbacks": null,
           "temperature": null,
           "messages": ["user", "assistant", "user", "assistant", "user"]
         }
@@ -3695,10 +4083,7 @@
       "rewrite": {
         "plain": {
           "model": "claude-mythos-5-5",
-          "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
-          },
+          "thinking": null,
           "tool_choice": null,
           "output_config": null,
           "fallbacks": null,
@@ -3724,8 +4109,7 @@
         "disabledXhigh": {
           "model": "claude-mythos-5-5",
           "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
+            "type": "disabled"
           },
           "tool_choice": {
             "type": "tool",
@@ -3741,8 +4125,7 @@
         "betweenToolsMax": {
           "model": "claude-mythos-5-5",
           "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
+            "type": "between_tools"
           },
           "tool_choice": null,
           "output_config": {
@@ -3755,8 +4138,8 @@
         "budget": {
           "model": "claude-mythos-5-5",
           "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
+            "type": "enabled",
+            "budget_tokens": 4096
           },
           "tool_choice": null,
           "output_config": null,
