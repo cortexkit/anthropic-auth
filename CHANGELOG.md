@@ -2,7 +2,7 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
-## Unreleased
+## 2.27.0
 
 - The cache report now names an account change instead of a first request when a session moves to another Claude account after a refused continuation.
 - After a usage-limit refusal, OpenCode 2 tells routing which login hit its limit even if another response from the same chat arrives before the retry.
