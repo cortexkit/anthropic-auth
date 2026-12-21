@@ -4,7 +4,9 @@ import {
   createProcessFence,
   decideOpenCodeStateLayoutOnce,
   decidePiStateLayout,
+  inspectOpenCodeStateLayout,
   isVaultHosted,
+  LEGACY_STATE_LAYOUT,
   type NativeHolderRegistration,
   NativeSetupSettingsWriteError,
   openNativePiAuthSlot,
@@ -17,6 +19,7 @@ import {
   type SetupCallbackContext,
   type SetupIO,
   type SetupPlugin,
+  type StateLayout,
   StateLayoutRefusalError,
   setupUsage,
   VAULT_HOST_CONNECT_REFUSAL,
@@ -294,23 +297,44 @@ export async function runSetupCommand(
       phase = context.mode === 'claustrum' ? 'setup-activation' : 'cli-setup'
       if (!classified) {
         requireNoSupervisedAuthContentSnapshot(env)
-        // Decide where OpenCode's account state is before resolving any of
-        // its paths; every later resolution in this process uses the same
-        // answer. The decision also records that setup uses those files, so a
-        // later version never moves them while setup runs.
+        const enrollOnly =
+          'enrollOnly' in context && context.enrollOnly === true
+        let openCodeLayout: StateLayout | undefined
         if (context.hosts.includes('opencode')) {
-          const decision = await decideOpenCodeStateLayoutOnce({
-            role: 'setup',
-            env,
-          })
-          if (decision.kind !== 'state-home' && decision.registration)
-            holderRegistrations.push(decision.registration)
+          if (enrollOnly) {
+            // Hosts may be open during enrollment. Inspect the layout without
+            // marking the files in use, moving them, or recovering a transition.
+            const layout = await inspectOpenCodeStateLayout({ env })
+            if (layout === 'unfinished')
+              throw new SetupRefusal(
+                'OpenCode’s state layout change did not finish. Start OpenCode once so it can finish moving its files, or run full setup with OpenCode and Pi closed.',
+              )
+            openCodeLayout = layout
+          } else {
+            // Full setup decides the layout before resolving paths and holds
+            // the selected dataset so no other process can move it mid-setup.
+            const decision = await decideOpenCodeStateLayoutOnce({
+              role: 'setup',
+              env,
+            })
+            if (decision.kind !== 'state-home' && decision.registration)
+              holderRegistrations.push(decision.registration)
+          }
         }
         for (const selected of context.hosts)
-          paths.set(selected, await resolveNativeSetupPaths(selected, env))
+          paths.set(
+            selected,
+            await resolveNativeSetupPaths(
+              selected,
+              env,
+              enrollOnly && selected === 'pi'
+                ? LEGACY_STATE_LAYOUT
+                : openCodeLayout,
+            ),
+          )
         await requireDisjointNativeSetupPaths([...paths.values()])
         // Pi's files never move; setup still records its use of them.
-        if (context.hosts.includes('pi'))
+        if (!enrollOnly && context.hosts.includes('pi'))
           holderRegistrations.push(
             (
               await decidePiStateLayout({
@@ -458,6 +482,8 @@ export async function runSetupCommand(
       error instanceof NativeSetupSettingsWriteError
         ? new NativeSetupSettingsWriteError().message
         : knownFailureMessage(error))
+    // Unexpected enrollment failures may still write a private CLI diagnostic;
+    // neither OpenCode nor Pi reads these files as host state.
     const text = message ?? (await reportThrownFailure(phase, error, env))
     if (text) print(text)
     // When it fails after vault enrollment began, runSetup has already printed

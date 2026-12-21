@@ -6,6 +6,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 - The cache report now names an account change instead of a first request when a session moves to another Claude account after a refused continuation.
 - After a usage-limit refusal, OpenCode 2 tells routing which login hit its limit even if another response from the same chat arrives before the retry.
+- Enrolling in the vault with `setup --enroll-only` leaves OpenCode and Pi's account files in place, even if an earlier state move stopped partway through.
 
 ## 2.26.1
 
