@@ -19,6 +19,7 @@ import {
   foregroundExtraUsagePolicy,
   formatNativeValidationBackoffMessage,
   getClaudeCodeIdentityForVerifiedAccount,
+  getFallbackToApiOnKillswitch,
   getKillswitchThresholdsForAccount,
   getMaxSameAccountWait,
   getQuotaCheckIntervalMs,
@@ -31,6 +32,7 @@ import {
   isKillswitchEnabled,
   isQuotaBearingHeaderFrame,
   joinQuota,
+  killswitchPassesPolicy,
   localMessageThreadCredential,
   logger,
   logRetryAccountChoice,
@@ -63,6 +65,7 @@ import {
   primeAccountEvidence,
   provedLimitWindows,
   quotaPollProvesGeneralExhaustion,
+  quotaPollProvesKillswitchFloorBlock,
   quotaRefusalDetails,
   quotaRefusalRetryAfterSeconds,
   quotaRefusalTiming,
@@ -1684,25 +1687,25 @@ export function createNativeAnthropicSource(
   const primaryOAuth = (snapshot: NativeAccountSnapshot) =>
     snapshot.accounts.find((row) => row.id === 'main' && row.type === 'oauth')
   const paidProbe = (active: { signal: AbortSignal }) => {
-    let latest:
-      | { accountId: string; reading: Promise<PaidReading | undefined> }
-      | undefined
-    return (main: NativeAccountView, accountId: string) => {
-      if (latest?.accountId === accountId) return latest.reading
+    const cache = new Map<string, Promise<PaidReading | undefined>>()
+    return (target: NativeAccountView, accountId: string) => {
+      const key = `${target.id}\0${accountId}`
+      const existing = cache.get(key)
+      if (existing) return existing
       const reading = (async () => {
         let raw: PaidReading | undefined
-        const lineage = nativeLocalQuotaLineage(main.binding)
+        const lineage = nativeLocalQuotaLineage(target.binding)
         if (!lineage) return undefined
         try {
           await raceWithSignal(active.signal, () =>
             runtime.fetchQuota(
-              'main',
+              target.id,
               options.fetch,
               active.signal,
               undefined,
               undefined,
               (reply) => {
-                if (reply.accountIdentity !== main.accountIdentity) return
+                if (reply.accountIdentity !== target.accountIdentity) return
                 raw = { lineage, reply }
               },
             ),
@@ -1714,10 +1717,9 @@ export function createNativeAnthropicSource(
         active.signal.throwIfAborted()
         return raw
       })()
-      // Every poll reads the main subscription's quota, whichever key asked.
-      // Keep only the newest reading, so a key never opens on an older reading
-      // that a later poll has replaced.
-      latest = { accountId, reading }
+      // Key by polled login and candidate paid key so a replacement key always
+      // obtains its own fresh reading rather than reusing an earlier key's proof.
+      cache.set(key, reading)
       return reading
     }
   }
@@ -1748,6 +1750,99 @@ export function createNativeAnthropicSource(
     | { choice?: never; exhausted: OAuthQuotaSnapshot }
     | undefined
   > => {
+    if (
+      getFallbackToApiOnKillswitch(snapshot.policyStorage) &&
+      isKillswitchEnabled(snapshot.policyStorage)
+    ) {
+      const enabledOAuth = snapshot.accounts.filter(
+        (row) =>
+          row.type === 'oauth' &&
+          row.source === 'local' &&
+          nativeAccountCanServe(row),
+      )
+      if (!enabledOAuth.length) return undefined
+      const skipped = new Set<string>()
+      let exhausted: OAuthQuotaSnapshot | undefined
+      for (;;) {
+        const accountId = paidCandidate(input, snapshot, skipped)?.id
+        if (accountId === undefined) return exhausted && { exhausted }
+        for (const account of enabledOAuth) {
+          const lineage = nativeLocalQuotaLineage(account.binding)
+          if (!account.accountIdentity || !lineage) return undefined
+          const reading = await poll(account, accountId)
+          if (
+            !reading ||
+            reading.lineage !== lineage ||
+            reading.reply.accountIdentity !== account.accountIdentity
+          )
+            return undefined
+          const { reply } = reading
+          const killswitchAccountId =
+            account.id === 'main' ? undefined : account.id
+          const generallyExhausted = quotaPollProvesGeneralExhaustion(reply)
+          const killswitchBlocked = quotaPollProvesKillswitchFloorBlock(
+            reply,
+            snapshot.policyStorage,
+            killswitchAccountId,
+          )
+          if (generallyExhausted && !killswitchBlocked) {
+            if (
+              !isRemoved(input, account) &&
+              input.rerouteFrom?.accountId !== account.id &&
+              !(
+                input.phase === 'retry' && input.excluded?.includes(account.id)
+              ) &&
+              extraUsageFor(
+                input,
+                { ...account, quota: reply },
+                snapshot,
+                input.modelID,
+              )
+            ) {
+              if (account.id === 'main' && onSavedZeroDisproved)
+                mainDisproof = reading
+              onSavedZeroDisproved?.()
+              return undefined
+            }
+          }
+          if (generallyExhausted || killswitchBlocked) {
+            if (generallyExhausted) exhausted ??= reply
+            continue
+          }
+          const wasZero = GENERAL_QUOTA_WINDOWS.some(
+            (key) =>
+              (account.quota?.[key]?.remainingPercent ?? 1) <= 0 &&
+              (reply[key]?.remainingPercent ?? 0) > 0,
+          )
+          const wasKillswitchBlocked =
+            !killswitchPassesPolicy(
+              account.quota,
+              snapshot.policyStorage,
+              killswitchAccountId,
+              input.modelID,
+            ) &&
+            killswitchPassesPolicy(
+              reply,
+              snapshot.policyStorage,
+              killswitchAccountId,
+              input.modelID,
+            )
+          if (wasZero || wasKillswitchBlocked) {
+            if (account.id === 'main' && onSavedZeroDisproved)
+              mainDisproof = reading
+            onSavedZeroDisproved?.()
+          }
+          return undefined
+        }
+        const choice = { accountId }
+        if (
+          !paidKeyInUse(input, accountId) &&
+          (!acceptChoice || acceptChoice(choice))
+        )
+          return { choice }
+        skipped.add(accountId)
+      }
+    }
     const main = primaryOAuth(snapshot)
     const lineage = nativeLocalQuotaLineage(main?.binding)
     if (!main?.accountIdentity || !lineage) return undefined

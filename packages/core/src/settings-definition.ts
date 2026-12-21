@@ -45,6 +45,11 @@ export const settingsDefinition = defineSettings({
     },
     wait_for_reset: { ...host, value: boolean(), default: false },
     use_extra_usage: { ...host, value: boolean(), default: false },
+    fallback_to_api_on_killswitch: {
+      ...host,
+      value: boolean(),
+      default: false,
+    },
     refusal_fallback: {
       ...user,
       value: oneOf(refusalFallbackModes),
@@ -148,6 +153,7 @@ export type SettingsKey = keyof typeof settingsDefinition.settings
 export const SETTINGS_FILE_ONLY_KEYS = [
   'wait_for_reset',
   'use_extra_usage',
+  'fallback_to_api_on_killswitch',
   'refusal_fallback',
   'gateway_url',
   'gateway_headers',
@@ -163,6 +169,8 @@ export const SETTINGS_DEFAULT_READERS = {
   max_same_account_wait: 'packages/core/src/routing.ts:getMaxSameAccountWait',
   wait_for_reset: 'packages/core/src/routing.ts:getWaitForReset',
   use_extra_usage: 'packages/core/src/routing.ts:getUseExtraUsage',
+  fallback_to_api_on_killswitch:
+    'packages/core/src/routing.ts:getFallbackToApiOnKillswitch',
   refusal_fallback:
     'packages/core/src/native-runtime-settings.ts:refusalFallbackMode',
   fallback_on: 'packages/core/src/accounts.ts:shouldFallbackStatus',

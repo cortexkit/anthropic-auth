@@ -16,11 +16,13 @@ import {
   acquireRefreshFileLock,
   buildQuotaOperationError,
   fetchOAuthQuotaSnapshot,
+  getKillswitchThresholdsForAccount,
   getPersistedMainQuota,
   getQuotaCheckIntervalMs,
   getQuotaNextRefreshAt,
   getQuotaRefreshEveryNRequests,
   getScopedQuotaWindowForModel,
+  isKillswitchEnabled,
   isQuotaPolicyAuthError,
   mergeMainQuotaErrorClearedAt,
   quotaBackoffActive,
@@ -91,6 +93,34 @@ export function quotaPollProvesGeneralExhaustion(
       quotaFieldSource(quota, key) === 'poll' &&
       window !== undefined &&
       window.remainingPercent <= 0 &&
+      typeof window.resetsAt === 'string' &&
+      parseQuotaResetTime(window.resetsAt) > now
+    )
+  })
+}
+
+/**
+ * Use the raw reply to prove a general window (five_hour or seven_day) is
+ * below an enabled killswitch floor with a future reset. Model-scoped windows,
+ * stale snapshots, header-only readings, and disabled killswitches never count.
+ */
+export function quotaPollProvesKillswitchFloorBlock(
+  quota: OAuthQuotaSnapshot,
+  storage: AccountStorage | null,
+  accountId?: string,
+  now = Date.now(),
+): boolean {
+  if (!isKillswitchEnabled(storage)) return false
+  const thresholds = getKillswitchThresholdsForAccount(storage, accountId)
+  return (['five_hour', 'seven_day'] as const).some((key) => {
+    const floor = thresholds[key]
+    const window = quota[key]
+    return (
+      floor > 0 &&
+      quotaFieldSource(quota, key) === 'poll' &&
+      window !== undefined &&
+      Number.isFinite(window.remainingPercent) &&
+      window.remainingPercent < floor &&
       typeof window.resetsAt === 'string' &&
       parseQuotaResetTime(window.resetsAt) > now
     )

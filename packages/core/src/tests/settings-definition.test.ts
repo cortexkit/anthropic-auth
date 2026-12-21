@@ -37,6 +37,7 @@ import {
   isCacheKeepPersistentlyEnabled,
 } from '../cachekeep.ts'
 import {
+  getFallbackToApiOnKillswitch,
   getMaxSameAccountWait,
   getRoutingMode,
   getUseExtraUsage,
@@ -80,6 +81,7 @@ test('all shared settings are flat, user-only and have exactly the allowed overr
       'max_same_account_wait',
       'wait_for_reset',
       'use_extra_usage',
+      'fallback_to_api_on_killswitch',
       'refusal_fallback',
       'fallback_on',
       'refresh_enabled',
@@ -325,6 +327,7 @@ const defaultReaders = {
   routing_mode: getRoutingMode,
   wait_for_reset: getWaitForReset,
   use_extra_usage: getUseExtraUsage,
+  fallback_to_api_on_killswitch: getFallbackToApiOnKillswitch,
   max_same_account_wait: (s: AccountStorage) =>
     ({ '0': 'off', '15': '15m', max: 'cache' })[getMaxSameAccountWait(s)],
   fallback_on: (s: AccountStorage) =>

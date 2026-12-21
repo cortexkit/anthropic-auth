@@ -13,6 +13,7 @@ The flat keys below describe user choices, not a complete default configuration.
 | `routing_mode`, `max_same_account_wait` | Routing order (`main-first`, `fallback-first`, `sticky-balanced`) and longest same-account wait (`off`, `15m`, `cache`) |
 | `wait_for_reset` | Opt-in wait until an exhausted pool's earliest usable reset on OpenCode and Pi; false by default |
 | `use_extra_usage` | Opt in to spending [Claude extra usage](settings-file.md#use-claude-extra-usage) after an included limit is used up; false by default |
+| `fallback_to_api_on_killswitch` | Opt in to API-key fallback when every enabled local OAuth account is confirmed blocked by an enabled killswitch floor on `five_hour` or `seven_day` (OpenCode 2); false by default |
 | `fallback_on` | Retryable OAuth fallback statuses; default `[401, 403, 429]` |
 | `refresh_enabled`, `refresh_interval_minutes`, `refresh_refresh_before_expiry_minutes` | Token refresh policy |
 | `quota_enabled`, `quota_check_interval_minutes`, `quota_refresh_every_n_requests`, `quota_minimum_remaining_five_hour`, `quota_minimum_remaining_seven_day`, `quota_minimum_remaining_scoped`, `quota_fail_closed_on_unknown_quota`, `quota_show_toasts` | Quota policy, floors and notifications |

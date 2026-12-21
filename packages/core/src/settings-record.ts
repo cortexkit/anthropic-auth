@@ -152,6 +152,7 @@ export function resolveSettingsRecord(
       maxSameAccountWait: legacyWait(values.max_same_account_wait),
       waitForReset: values.wait_for_reset,
       useExtraUsage: values.use_extra_usage,
+      fallbackToApiOnKillswitch: values.fallback_to_api_on_killswitch,
     },
     fallbackOn: values.fallback_on,
     refresh: {
