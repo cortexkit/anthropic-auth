@@ -17,6 +17,7 @@ import {
   sessionCacheActivity,
   setLogLevel,
   signRequestBody,
+  startCatalogTrust,
   stickyRouteFamilyForModel,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
@@ -26,6 +27,7 @@ import {
   type ExtensionCommandContext,
   SessionManager,
 } from '@earendil-works/pi-coding-agent'
+import { catalogTrustFixture } from '../../../core/src/tests/catalog-trust-fixture.ts'
 import cortexKitPiAnthropicAuth from '../index.ts'
 import { closePiNativeRuntime, getPiNativeRuntime } from '../native.ts'
 import { createPiNativeCommands } from '../native-commands.ts'
@@ -269,6 +271,23 @@ test('Pi Prime enabled with a due account fires once through the signed model tr
     (await native.view()).accounts.find((row) => row.id === 'main')?.prime,
   ).toMatchObject({ count: 1, inputTokens: 17, outputTokens: 1 })
   expect([...timeouts.values()].map((timer) => timer.ms)).toEqual([90_000])
+})
+
+test('Pi Prime waits until the model catalog is trusted again', async () => {
+  const trust = await catalogTrustFixture(startCatalogTrust)
+  try {
+    const native = await fixture()
+    await trust.publish('withdrawn')
+    await native.prime?.manager.tick()
+    expect(sends).toHaveLength(0)
+    // Prime checks quota at most every five minutes.
+    now += 5 * 60_000
+    await trust.publish('verified')
+    await native.prime?.manager.tick()
+    expect(sends).toHaveLength(1)
+  } finally {
+    await trust.dispose()
+  }
 })
 
 test('stopping Pi Prime aborts a stalled success body without resending', async () => {

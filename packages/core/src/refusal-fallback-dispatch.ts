@@ -8,6 +8,7 @@ import {
   reportAnthropicBillingFailure,
 } from './billing.ts'
 import type { CacheChain } from './cache-chain.ts'
+import { CatalogTrustRefusal } from './catalog-trust-guard.ts'
 import { signRequestBody } from './cch.ts'
 import { protectFallbackCreditResponse } from './fallback-credit.ts'
 import {
@@ -399,7 +400,10 @@ export function dispatchRefusalFallback(
           signal,
         })
       } catch (error) {
-        if (options.wasSent?.(error) ?? true)
+        if (
+          !(error instanceof CatalogTrustRefusal) &&
+          (options.wasSent?.(error) ?? true)
+        )
           reportAnthropicBillingFailure(billing)
         return { kind: 'none', reason: 'send-failed' }
       }
@@ -573,7 +577,10 @@ export async function resendRefusalFallbackSource(
   try {
     resent = await options.send({ url, headers, ...prepared, signal })
   } catch (error) {
-    if (options.wasSent?.(error) ?? true)
+    if (
+      !(error instanceof CatalogTrustRefusal) &&
+      (options.wasSent?.(error) ?? true)
+    )
       options.onResendFailure?.(model, cacheChain)
     return response
   }

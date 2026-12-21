@@ -17,8 +17,10 @@ import {
   type CacheChain,
   type CacheDiagnosticsRequestContext,
   type CacheKeepRealTurn,
+  CatalogTrustRefusal,
   type ClaudeCodeIdentity,
   type ClaudeGateway,
+  catalogTrustRefusalResponse,
   classifyGzipRejection,
   claudeGatewayHeaderValues,
   claudeGatewayModelUrl,
@@ -76,6 +78,7 @@ import {
   requestCacheLifetimeMs,
   requestShortestCacheLifetimeMs,
   requestSignal,
+  requireCatalogTrust,
   resolveClaudeModelCapabilities,
   resolveNativePoolPaths,
   rewriteApiKeyRequestBody,
@@ -91,6 +94,7 @@ import {
   stateRefusalPublicMessage,
   summarizeCacheTtl,
   TrailingAssistantHistoryError,
+  withCatalogTrustRefusal,
   withoutFallbackCredit,
 } from '@cortexkit/anthropic-auth-core'
 import type {
@@ -1523,6 +1527,9 @@ export function createNativeAnthropicAdapter<Q, P>(
     tracked(request, async (ensureLive) => {
       const { accountId, ...scope } = request
       const signal = scope.signal ?? requestSignal() ?? undefined
+      // A host retry can keep its earlier account, so this check can't be
+      // left to chooseAccount.
+      await requireCatalogTrust()
       let auth: NativeAnthropicAuthorization<P> | undefined
       try {
         auth = await raceWithSignal(signal, async () =>
@@ -2166,6 +2173,7 @@ export function createNativeAnthropicAdapter<Q, P>(
               const cleanBody = await raceWithSignal(recoverySignal, () =>
                 withoutFallbackCredit(createBody),
               )
+              await requireCatalogTrust()
               recoverySignal.throwIfAborted()
               billingSend = observeFinalWire(
                 cleanBody,
@@ -2571,6 +2579,20 @@ export function createNativeAnthropicAdapter<Q, P>(
       })
     }
 
+    // The host sends the prepared request as soon as it is returned.
+    async function requirePhysicalTrust(data: Data) {
+      try {
+        await requireCatalogTrust()
+      } catch (error) {
+        if (error instanceof CatalogTrustRefusal) {
+          localRefusals.set(data, 'catalog_trust')
+          dropDumpContext(data)
+          release(data)
+        }
+        throw error
+      }
+    }
+
     async function registerPhysical(
       prepared: Request,
       upstreamHeaders: Headers,
@@ -2582,6 +2604,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         text === undefined
           ? undefined
           : await wait(() => withoutFallbackCredit(text))
+      await requirePhysicalTrust(data)
       ensureLive()
       signal.throwIfAborted()
       // Threading, signing and credit removal can change the observed text.
@@ -2611,6 +2634,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       // still eligible before handing the credential to the host.
       if (data.route === 'api') {
         await admit()
+        await requirePhysicalTrust(data)
         ensureLive()
         signal.throwIfAborted()
         assertHostAuthorityStable()
@@ -2827,6 +2851,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           }
         },
         send: async ({ url, headers, body, bodyText, signal }) => {
+          await requireCatalogTrust()
           let authorization = candidate
           if (
             !authorization ||
@@ -2932,6 +2957,8 @@ export function createNativeAnthropicAdapter<Q, P>(
                 headers.set('authorization', `Bearer ${fresh.accessToken}`)
                 scope.dispose()
                 scope = makeScope(fresh)
+                await requireCatalogTrust()
+                signal.throwIfAborted()
                 assertHostAuthorityStable()
               } else if (!upstream && response.status === 401) {
                 void response.body?.cancel().catch(() => {})
@@ -3200,6 +3227,7 @@ export function createNativeAnthropicAdapter<Q, P>(
     ) =>
       tracked(input, async () => {
         const signal = input.signal ?? requestSignal() ?? undefined
+        await requireCatalogTrust()
         let noAccountMessage: string | undefined
         const choice = await raceWithSignal(signal, async () =>
           source.chooseAccount(
@@ -4042,9 +4070,33 @@ export function createNativeAnthropicAdapter<Q, P>(
     },
   }
 
+  const { rewriteResponse } = adapter
   return {
     preservesCacheTemplate: (data) => roundCacheSends.has(data),
-    adapter,
+    adapter: {
+      ...adapter,
+      // Recovery sends run inside this hook. Answer a refused one with a
+      // response the host ends the turn on; a throw could look like a failed
+      // connection.
+      async rewriteResponse(input) {
+        try {
+          return await withCatalogTrustRefusal(async () =>
+            rewriteResponse?.(input),
+          )
+        } catch (error) {
+          if (!(error instanceof CatalogTrustRefusal)) throw error
+          const { data } = input.attempt
+          if (data) {
+            localRefusals.set(data, 'catalog_trust')
+            dropDumpContext(data)
+            release(data)
+          }
+          if (!input.response.body?.locked)
+            void input.response.body?.cancel().catch(() => {})
+          return catalogTrustRefusalResponse(error)
+        }
+      },
+    },
     discardQuotaStopMessage(data) {
       quotaStopMessages.delete(data)
     },

@@ -137,6 +137,7 @@ import {
   reportSessionCacheTouch,
   requestCacheLifetimeMs,
   requestShortestCacheLifetimeMs,
+  requireCatalogTrust,
   resolveNativePoolPaths,
   routingCandidates,
   routingChoiceMatches,
@@ -170,6 +171,7 @@ import {
   summarizeCacheTtl,
   warnClaudeGatewayRelayIgnored,
   withCacheKeepRealTurn,
+  withCatalogTrustRefusal,
   withoutFallbackCredit,
 } from '@cortexkit/anthropic-auth-core'
 import {
@@ -2644,6 +2646,8 @@ async function sendAnthropicRequestAttempt(
       return sendDirect()
 
       async function sendDirect() {
+        await requireCatalogTrust()
+        signal.throwIfAborted()
         if (candidate) checkRemovedLogin(candidate)
         direct = true
         physical.started = true
@@ -2866,6 +2870,7 @@ async function sendAnthropicRequestAttempt(
             roundBilling,
             cacheChain,
           )
+      await requireCatalogTrust()
       const scope = createProviderErrorResponseScope(
         [secret, ...claudeGatewayHeaderValues(gateway)],
         'event-stream',
@@ -5670,6 +5675,19 @@ async function executeWithFallback(
 
 export const __executePiWithFallbackForTest = executeWithFallback
 
+/** A refusal ends the turn with its own message, whatever account routing makes of it. */
+function withPiCatalogTrust<T>(
+  signal: AbortSignal | undefined,
+  work: () => Promise<T>,
+): Promise<T> {
+  return runWithRequestSignal(signal, () =>
+    withCatalogTrustRefusal(async () => {
+      await requireCatalogTrust()
+      return work()
+    }),
+  )
+}
+
 export function streamCortexKitAnthropic(
   model: Model<Api>,
   context: Context,
@@ -5780,7 +5798,7 @@ export function streamCortexKitAnthropic(
       }
       const routingState = newPiRoutingState()
       Object.assign(request, { routingState })
-      const response = await runWithRequestSignal(options?.signal, () =>
+      const response = await withPiCatalogTrust(options?.signal, () =>
         withPiQuotaWait({
           signal: options?.signal,
           sessionId: options?.sessionId,

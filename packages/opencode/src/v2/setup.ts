@@ -32,6 +32,7 @@ import {
   setDumpEnabled,
   setLogLevel,
   signRequestBody,
+  startCatalogTrust,
   startSettings,
   stateLayoutIoFailure,
   stateLayoutOfPaths,
@@ -461,6 +462,7 @@ export async function setupAnthropicAuth(
     setDumpEnabled(isDumpPersistentlyEnabled(initial.policyStorage))
   } catch {}
   let active = true
+  startCatalogTrust()
   const models = createNativeClaudeModelRules(
     () => runtime.resolveSettings?.(initialStorage) ?? initialStorage,
     await readModelFacts(),

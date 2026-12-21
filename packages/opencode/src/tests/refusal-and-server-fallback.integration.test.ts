@@ -14,8 +14,10 @@ import {
   RecoveryThinkingStore,
   SERVER_FALLBACK_SIGNATURE_PREFIX,
   SERVER_SIDE_FALLBACK_BETA,
+  startCatalogTrust,
 } from '@cortexkit/anthropic-auth-core'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
+import { catalogTrustFixture } from '../../../core/src/tests/catalog-trust-fixture.ts'
 import { fixturePolicy } from '../../../e2e-tests/src/refusal-fixture-policy.ts'
 import {
   RECOVERY_FAMILY,
@@ -858,6 +860,94 @@ describe('auth.loader', () => {
         expect(billingId).toBe(firstId)
       }
       for (const row of reports) expect(row).not.toHaveProperty('cacheChain')
+    },
+  )
+
+  // The verified case shows that this reply does get a fallback send.
+  test.each(['verified', 'withdrawn'] as const)(
+    'a refused reply is retried only while the catalog is trusted: %s',
+    async (state) => {
+      const trust = await catalogTrustFixture(startCatalogTrust)
+      getBodyLifetime(testContext).deferCleanup(() => trust.dispose())
+      await trust.publish('verified')
+      await useTempAccountFile(
+        createFallbackStorage({ accounts: [], quota: { enabled: false } }),
+      )
+      await setUserRefusalFallbackMode(testContext, 'client')
+      const sends: string[] = []
+      globalThis.fetch = mock(
+        withNativeAdmission(
+          async (input: string | URL | Request, init?: RequestInit) => {
+            const url = extractUrl(input)
+            if (url.includes('/api/oauth/usage'))
+              return Response.json({
+                five_hour: { utilization: 0 },
+                seven_day: { utilization: 0 },
+              })
+            if (!url.includes('/v1/messages')) return Response.json({})
+            const { model } = JSON.parse(String(init?.body))
+            sends.push(model)
+            await trust.publish(state)
+            return new Response(
+              [
+                {
+                  type: 'message_start',
+                  message: {
+                    id: 'msg_refused',
+                    model,
+                    usage: { input_tokens: 12 },
+                  },
+                },
+                {
+                  type: 'message_delta',
+                  delta: {
+                    stop_reason: 'refusal',
+                    stop_details: {
+                      type: 'refusal',
+                      category: 'cyber',
+                      fallback_credit_token: 'catalog_refusal_credit',
+                    },
+                  },
+                  usage: { output_tokens: 1 },
+                },
+                { type: 'message_stop' },
+              ]
+                .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+                .join(''),
+              {
+                headers: {
+                  'content-type': 'text/event-stream',
+                  'anthropic-ratelimit-unified-5h-utilization': '0',
+                  'anthropic-ratelimit-unified-7d-utilization': '0',
+                },
+              },
+            )
+          },
+        ),
+      ) as unknown as typeof fetch
+      const plugin = await getPlugin(undefined, undefined, {
+        now: () => Date.now(),
+      })
+      const host = await plugin.auth.loader(
+        () => Promise.resolve({ type: 'oauth', ...syntheticMainHostAuth() }),
+        { models: {} },
+      )
+      const response: Response = await host.fetch(MESSAGES_URL, {
+        method: 'POST',
+        headers: { 'x-session-affinity': `ses_catalog_refusal_${state}` },
+        body: JSON.stringify({
+          model: 'claude-fable-5-2',
+          max_tokens: 128_000,
+          stream: true,
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+      })
+      expect(await response.text()).toContain('"stop_reason":"refusal"')
+      expect(sends).toEqual(
+        state === 'withdrawn'
+          ? ['claude-fable-5-2']
+          : ['claude-fable-5-2', 'claude-opus-4-8'],
+      )
     },
   )
 

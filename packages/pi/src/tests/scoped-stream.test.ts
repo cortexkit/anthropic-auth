@@ -27,6 +27,7 @@ import {
   sessionCacheActivity,
   setLogLevel,
   signRequestBody,
+  startCatalogTrust,
   stripBillingLineageFields,
   WORKER_SCRIPT,
 } from '@cortexkit/anthropic-auth-core'
@@ -55,6 +56,7 @@ import {
   type ProviderConfig,
 } from '@earendil-works/pi-coding-agent'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
+import { catalogTrustFixture } from '../../../core/src/tests/catalog-trust-fixture.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import {
   recordedTimers,
@@ -6544,6 +6546,84 @@ for (const rejectGzip of [false, true]) {
     })
   })
 }
+
+// The verified case shows that this reply does get a fallback send.
+for (const state of ['verified', 'withdrawn'] as const)
+  test(`Pi retries a refused reply only while the catalog is trusted: ${state}`, async () => {
+    const trust = await catalogTrustFixture(startCatalogTrust)
+    deferCleanup(() => trust.dispose())
+    await trust.publish('verified')
+    const f = await fixture('main-first')
+    const runtime = await f.native.service()
+    await runtime.updateSettings((settings) => ({
+      ...settings,
+      quota: { enabled: false },
+    }))
+    const sent: string[] = []
+    const sessionId = `pi-catalog-refusal-${state}`
+    beginPiPrimaryTurn(f.path, sessionId)
+    deferCleanup(() => {
+      endPiPrimaryTurn(f.path, sessionId)
+      forgetPiMessageThread(sessionId)
+    })
+    const response = await __sendPiAnthropicRequestForTest(
+      {
+        model,
+        context,
+        storagePath: f.path,
+        requestOrigin: 'agent-loop',
+        streamOptions: {
+          sessionId,
+          cacheRetention: 'short',
+          onResponse: () => {},
+          onProviderStreamEvent: () => {},
+        },
+      },
+      {
+        native: f.native,
+        fetch: Object.assign(
+          async (_input: unknown, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body))
+            sent.push(body.model)
+            await trust.publish(state)
+            return new Response(
+              [
+                {
+                  type: 'message_start',
+                  message: {
+                    id: 'msg_refused',
+                    model: body.model,
+                    usage: { input_tokens: 8 },
+                  },
+                },
+                {
+                  type: 'message_delta',
+                  delta: {
+                    stop_reason: 'refusal',
+                    stop_details: {
+                      type: 'refusal',
+                      category: 'cyber',
+                      fallback_credit_token: 'fixture-credit',
+                    },
+                  },
+                  usage: { output_tokens: 1 },
+                },
+                { type: 'message_stop' },
+              ]
+                .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+                .join(''),
+              { headers: { 'content-type': 'text/event-stream' } },
+            )
+          },
+          { preconnect: originalFetch.preconnect },
+        ) as typeof fetch,
+      },
+    )
+    expect(await response.text()).toContain('"stop_reason":"refusal"')
+    expect(sent).toEqual(
+      state === 'withdrawn' ? [model.id] : [model.id, 'claude-opus-4-8'],
+    )
+  })
 
 for (const scenario of [
   'first',

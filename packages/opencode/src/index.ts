@@ -28,6 +28,7 @@ import {
   CacheKeepManager,
   CacheKeepSessionRegistry,
   CacheKeepWarmRefusal,
+  CatalogTrustRefusal,
   CLAUDE_FABLE_MYTHOS_5_MODEL_SPECS,
   CLAUDE_HAIKU_4_5_MODEL_ID,
   CLAUDE_HAIKU_5_5_CONTEXT_WINDOW,
@@ -52,6 +53,7 @@ import {
   ConfirmedRefusals,
   type CustodyStatusState,
   cacheDiagnosticsMessageId,
+  catalogTrustRefusalResponse,
   clampHostRetryMs,
   claudeGatewayHeaderValues,
   claudeGatewayModelUrl,
@@ -252,6 +254,7 @@ import {
   reportSessionCacheTouch,
   requestCacheLifetimeMs,
   requestShortestCacheLifetimeMs,
+  requireCatalogTrust,
   resetClaustrumEnrollmentState,
   resetWaitDelayMs,
   resolveClaudeModelCapabilities,
@@ -275,6 +278,7 @@ import {
   shouldFallbackStatus,
   signRequestBody,
   snapshotHasServableLocalOAuth,
+  startCatalogTrust,
   startRoutingWait,
   startSettings,
   stateRefusalPublicMessage,
@@ -291,6 +295,7 @@ import {
   warnClaudeGatewayRelayIgnored,
   withAbortableFetch,
   withAnthropicBilling,
+  withCatalogTrustRefusal,
   withoutFallbackCredit,
   withSessionCacheReportHandoff,
 } from '@cortexkit/anthropic-auth-core'
@@ -1383,6 +1388,7 @@ const anthropicAuthPlugin = async (
     return entry
   }
 
+  startCatalogTrust()
   // Decide where this process keeps the account state before any pool path
   // is resolved: the config folder, or the state folder once it has moved
   // there. The decision also records that this process uses those files, so
@@ -7454,6 +7460,7 @@ const anthropicAuthPlugin = async (
             )
             account = { ...account, ...apiCredential }
             configureApiRouteHeaders(requestHeaders, account)
+            await requireCatalogTrust()
             init?.signal?.throwIfAborted()
             const betaInfo = getCacheDiagnosticsBetas(requestHeaders).catch(
               () => null,
@@ -8501,6 +8508,7 @@ const anthropicAuthPlugin = async (
                   return sendDirect()
 
                   async function sendDirect() {
+                    await requireCatalogTrust()
                     const scope = createProviderErrorResponseScope(
                       [
                         retryAuthorization?.accessToken ?? '',
@@ -8599,6 +8607,7 @@ const anthropicAuthPlugin = async (
                   const headers = new Headers(wireHeaders)
                   headers.delete('content-length')
                   if (gateway) applyClaudeGatewayHeaders(headers, gateway)
+                  await requireCatalogTrust()
                   payer.assertBackgroundHandoff?.()
                   const scope = createProviderErrorResponseScope(
                     [payer.accessToken, ...claudeGatewayHeaderValues(gateway)],
@@ -8691,7 +8700,8 @@ const anthropicAuthPlugin = async (
                 }
                 return response
               } catch (error) {
-                if (error === replan) throw error
+                if (error === replan || error instanceof CatalogTrustRefusal)
+                  throw error
                 if (typeof body === 'string') {
                   await dumpDirectRequest({
                     affinity: relayAffinity,
@@ -10071,7 +10081,15 @@ const anthropicAuthPlugin = async (
             ) => {
               const refusal = createRefusalOwner()
               try {
-                return await fetch(input, init, refusal)
+                return await withCatalogTrustRefusal(async () => {
+                  await requireCatalogTrust()
+                  return fetch(input, init, refusal)
+                })
+              } catch (error) {
+                if (!(error instanceof CatalogTrustRefusal)) throw error
+                const response = catalogTrustRefusalResponse(error)
+                localInvalidRequestResponses.add(response)
+                return response
               } finally {
                 refusal.finish()
               }
@@ -10712,6 +10730,7 @@ const anthropicAuthPlugin = async (
                     }
                   } catch {}
                 }
+                await requireCatalogTrust()
                 init?.signal?.throwIfAborted()
                 const response = await fetch(rewritten.input, {
                   ...init,

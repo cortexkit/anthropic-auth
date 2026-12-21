@@ -4,7 +4,8 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
-- Updated common-auth to 0.73.2.
+- Updated common-auth to 0.74.0.
+- When CortexKit withdraws the model list a program was started with, OpenCode and Pi send no further Claude requests, including retries and background cache warm-ups, and say why.
 - `setup --enroll-only` can now run while OpenCode or Pi is open. It writes only the vault enrollment files: it no longer marks, moves or recovers OpenCode's or Pi's account files, and it stops before enrolling if an earlier move of OpenCode's files stopped partway through.
 
 ## 2.27.0

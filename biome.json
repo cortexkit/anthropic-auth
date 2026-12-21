@@ -21,6 +21,7 @@
       "packages/*/src/**",
       "!packages/opencode/src/tests/fixtures/claustrum-golden",
       "!packages/opencode/src/tests/fixtures/claude-oauth-wire",
+      "!packages/core/src/tests/fixtures/catalog-trust-v1",
       "!packages/core/src/tests/fixtures/legacy-1x/*/config.json",
       "!packages/core/src/tests/fixtures/legacy-1x/*/state.json",
       "!packages/opencode/src/tui-compiled",

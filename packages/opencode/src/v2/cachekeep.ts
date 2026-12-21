@@ -10,6 +10,7 @@ import {
   CacheKeepSessionRegistry,
   type CacheKeepTarget,
   CacheKeepWarmRefusal,
+  CatalogTrustRefusal,
   currentCacheKeepRealTurn,
   getCacheKeepRegistryDirectories,
   isCacheKeepActiveNow,
@@ -27,6 +28,7 @@ import {
   RefusalFallbackRoundEngine,
   readSessionCachePolicy,
   requestCacheLifetimeMs,
+  requireCatalogTrust,
   sessionCacheActivity,
 } from '@cortexkit/anthropic-auth-core'
 import type { Attempt, RequestScope } from '@cortexkit/common-auth/opencode2'
@@ -933,7 +935,9 @@ export function createNativeCacheKeep(
         throw new CacheKeepWarmRefusal('subagents-disabled')
       const physical = await manager.reserveWarmDispatch(
         target,
-        () => {
+        async () => {
+          await requireCatalogTrust()
+          signal.throwIfAborted()
           source.assertBackgroundHandoff?.(provenance)
           stage = 'send'
           return (options.fetch ?? fetch)(request)
@@ -982,7 +986,11 @@ export function createNativeCacheKeep(
       warmResponseLifetimes.set(completed, actualWarmTtl)
       return completed
     } catch (error) {
-      if (error instanceof CacheKeepWarmRefusal || isCacheKeepWarmWait(error))
+      if (
+        error instanceof CacheKeepWarmRefusal ||
+        error instanceof CatalogTrustRefusal ||
+        isCacheKeepWarmWait(error)
+      )
         throw error
       const refusal = nativeAccountRefusal(error)
       if (refusal) throw refusal
