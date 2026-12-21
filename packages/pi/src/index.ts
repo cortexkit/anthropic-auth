@@ -6,7 +6,6 @@ import {
   CLAUDE_HAIKU_5_5_MAX_OUTPUT_TOKENS,
   CLAUDE_HAIKU_5_5_MODEL_ID,
   CLAUDE_HAIKU_5_5_PRICING,
-  CLAUDE_OPUS_5_6_MODEL_ID,
   CLAUDE_OPUS_SONNET_5_6_MODEL_IDS,
   CLAUDE_SONNET_5_5_CONTEXT_WINDOW,
   CLAUDE_SONNET_5_5_MAX_OUTPUT_TOKENS,
@@ -312,11 +311,8 @@ export default async function cortexKitPiAnthropicAuth(
             input: pricing.input,
             output: pricing.output,
             cacheRead: pricing.cacheRead,
-            // Match the corresponding 5.5 entry's cache duration for display.
-            cacheWrite:
-              id === CLAUDE_OPUS_5_6_MODEL_ID
-                ? pricing.cacheWrite1h
-                : pricing.cacheWrite5m,
+            // Pi bills one-hour cache writes separately, from the input price.
+            cacheWrite: pricing.cacheWrite5m,
           },
           contextWindow: catalogue.contextWindow,
           maxTokens: catalogue.maxOutputTokens,
@@ -336,7 +332,7 @@ export default async function cortexKitPiAnthropicAuth(
           max: 'max',
         },
         input: textImageInput(),
-        cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 8 },
+        cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
         contextWindow: 1_000_000,
         maxTokens: 128_000,
       },
