@@ -7,6 +7,7 @@ import {
   type NativePoolPaths,
   resolveLocalRoutingDestination,
   resolveNativePoolPaths,
+  type StateLayout,
 } from '@cortexkit/anthropic-auth-core'
 
 import {
@@ -31,6 +32,7 @@ export interface NativeSetupPaths {
 export async function resolveNativeSetupPaths(
   host: HarnessKind,
   env: NodeJS.ProcessEnv,
+  layout?: StateLayout,
 ): Promise<NativeSetupPaths> {
   const directory =
     host === 'pi' ? getPiAgentDir(env) : getOpenCodeConfigDir(env)
@@ -49,7 +51,11 @@ export async function resolveNativeSetupPaths(
         ? join(dirname(legacyConfigPath), ACCOUNT_STATE_FILE_NAME)
         : `${legacyConfigPath}.state.json`),
   )
-  const paths = await resolveNativePoolPaths(legacyConfigPath, legacyStatePath)
+  const paths = await resolveNativePoolPaths(
+    legacyConfigPath,
+    legacyStatePath,
+    layout,
+  )
   const routingOverride =
     host === 'pi'
       ? env.PI_ANTHROPIC_AUTH_ROUTING_STATE_FILE?.trim()

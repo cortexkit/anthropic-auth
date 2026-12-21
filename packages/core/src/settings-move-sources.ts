@@ -24,12 +24,8 @@ import {
 } from './settings-paths.ts'
 import { legacySettingsProtection } from './settings-protection-legacy.ts'
 import type { SettingsProtectionValues } from './settings-service.ts'
-import {
-  LEGACY_STATE_LAYOUT,
-  readStateLayoutMarker,
-  resolveStateHomeTarget,
-  type StateLayout,
-} from './state-layout-paths.ts'
+import { inspectOpenCodeStateLayout } from './state-layout-decision.ts'
+import { LEGACY_STATE_LAYOUT, type StateLayout } from './state-layout-paths.ts'
 
 export interface SettingsMoveSourcesOptions extends SettingsPathOptions {
   host: SettingsHost
@@ -100,29 +96,16 @@ async function peerLayout(
   if (host === 'pi') return LEGACY_STATE_LAYOUT
   const context = resolvePathOptions(options)
   const xdg = context.env.XDG_CONFIG_HOME
-  const target = resolveStateHomeTarget({
-    home: context.home,
+  const layout = await inspectOpenCodeStateLayout({
+    ...context,
     env: {
       XDG_CONFIG_HOME: xdg && context.paths.isAbsolute(xdg) ? xdg : undefined,
       XDG_STATE_HOME: context.env.XDG_STATE_HOME,
     },
   })
-  if (!target) return LEGACY_STATE_LAYOUT
-  const marker = await readStateLayoutMarker(target.dir)
-  if (!marker) return LEGACY_STATE_LAYOUT
-  if (
-    marker.identity !== target.identity ||
-    marker.sub !== (await canonicalPath(target.dir, context))
-  )
-    throw new Error('The peer state layout belongs to another dataset')
-  if (marker.phase === 'committed')
-    return { kind: 'state-home', dir: marker.sub }
-  if (
-    marker.phase === 'rolled-back' ||
-    (marker.phase === 'restored' && marker.restore?.cleanup === 'done')
-  )
-    return LEGACY_STATE_LAYOUT
-  throw new Error('The peer state layout transition is unfinished')
+  if (layout === 'unfinished')
+    throw new Error('The peer state layout transition is unfinished')
+  return layout
 }
 
 /**
