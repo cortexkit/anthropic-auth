@@ -411,7 +411,7 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
         ),
     )
     expect(createHash('sha256').update(bytes).digest('hex')).toBe(
-      '369d211ad5a4a3b090ed8e63b78fcff438be993e7c5fff2d7e6e370d2dc07a55',
+      'cffc240b86f8be065c6f6d3dc79e0d75c93e2f266ec72c60df74389f34ee92fb',
     )
   })
 
@@ -704,7 +704,7 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
         max: 'max',
       },
       input: ['text', 'image'],
-      cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
+      cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
       contextWindow: 1_000_000,
       maxTokens: 128_000,
     })
@@ -759,12 +759,12 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
     [
       'claude-opus-5-6',
       'Claude Opus 5.6',
-      { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 8 },
+      { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
     ],
     [
       'claude-sonnet-5-6',
       'Claude Sonnet 5.6',
-      { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
+      { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
     ],
   ])(
     'exposes %s with adaptive-only thinking levels in Pi',
@@ -809,7 +809,7 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
         max: 'max',
       },
       input: ['text', 'image'],
-      cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 8 },
+      cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
       contextWindow: 1_000_000,
       maxTokens: 128_000,
     })

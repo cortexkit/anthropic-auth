@@ -872,7 +872,7 @@ describe('provider.models', () => {
     expect(result?.['claude-sonnet-5-5']?.cost).toEqual({
       input: 2,
       output: 10,
-      cache: { read: 0.2, write: 2.5 },
+      cache: { read: 0.1, write: 2.5 },
     })
     expect(result?.['claude-haiku-5-5']?.cost).toEqual({
       input: 0.1,
