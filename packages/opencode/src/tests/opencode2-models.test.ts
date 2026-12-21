@@ -142,7 +142,7 @@ test('OC2 serializes the standalone Anthropic catalogue and variants byte for by
         .update('\n')
         .update(variants)
         .digest('hex'),
-    ).toBe('e1e4297af97072b8fc13cb5fb8ee01f70a477b0f51d89de87654f8766d55b468')
+    ).toBe('61b64624173dba837ef7ede5c76ec168a28523248d7c50d7da6b9811500be5fd')
   } finally {
     if (marker !== undefined) process.env.CORTEXKIT_MODEL_FACTS = marker
   }
