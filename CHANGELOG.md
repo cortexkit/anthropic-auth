@@ -4,6 +4,8 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- Claude Sonnet 5.5 and Sonnet 5.6 cache reads are priced at $0.10 per million tokens instead of $0.20. Automatic cache warming can keep an idle Sonnet chat warm for longer as a result.
+- Pi prices five-minute cache writes on Claude Opus 5.5 and Opus 5.6 at $5 per million tokens instead of $8.
 - Updated common-auth to 0.73.2.
 - `setup --enroll-only` can now run while OpenCode or Pi is open. It writes only the vault enrollment files: it no longer marks, moves or recovers OpenCode's or Pi's account files, and it stops before enrolling if an earlier move of OpenCode's files stopped partway through.
 

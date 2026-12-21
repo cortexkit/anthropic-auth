@@ -595,7 +595,7 @@ export const CLAUDE_MODEL_CAPABILITIES: readonly ClaudeModelCapabilities[] = [
       pricing: {
         input: 2,
         output: 10,
-        cacheRead: 0.2,
+        cacheRead: 0.1,
         cacheWrite5m: 2.5,
         cacheWrite1h: 4,
       },
@@ -623,7 +623,7 @@ export const CLAUDE_MODEL_CAPABILITIES: readonly ClaudeModelCapabilities[] = [
       pricing: {
         input: 2,
         output: 10,
-        cacheRead: 0.2,
+        cacheRead: 0.1,
         cacheWrite5m: 2.5,
         cacheWrite1h: 4,
       },
