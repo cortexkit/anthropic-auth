@@ -34,6 +34,10 @@ import { logger } from './logger.ts'
 import type { NativeLockEvent } from './native-lock-observer.ts'
 import { nativeVaultPaths } from './native-vault-paths.ts'
 import { ensureWindowsOwnerOnlyDirectory } from './owner-only.ts'
+import {
+  type PathResolutionOptions,
+  resolvePathOptions,
+} from './path-options.ts'
 import { requireNativePoolAuthority } from './pool-authority.ts'
 import {
   canonicalPath,
@@ -89,6 +93,7 @@ import {
   readRelocationPointer,
   readStateLayoutMarker,
   recordProcessStateLayout,
+  resolveStateHomeTarget,
   type StateHomeTarget,
   type StateLayout,
   StateLayoutFileError,
@@ -213,6 +218,31 @@ function isExplicit(env: NodeJS.ProcessEnv): boolean {
     env.OPENCODE_ANTHROPIC_AUTH_FILE?.trim() ||
       env.OPENCODE_ANTHROPIC_AUTH_STATE_FILE?.trim(),
   )
+}
+
+/** Observe OpenCode's layout for path inspection, not serving admission. Takes no locks and writes nothing. */
+export async function inspectOpenCodeStateLayout(
+  options: PathResolutionOptions = {},
+): Promise<StateLayout | 'unfinished'> {
+  const { env, home } = resolvePathOptions(options)
+  if (isExplicit(env)) return LEGACY_STATE_LAYOUT
+  const target = resolveStateHomeTarget({ env, home })
+  if (!target) return LEGACY_STATE_LAYOUT
+  const marker = await readStateLayoutMarker(target.dir)
+  if (!marker) return LEGACY_STATE_LAYOUT
+  if (
+    marker.identity !== target.identity ||
+    marker.sub !== (await canonicalPath(target.dir, options))
+  )
+    throw new Error('The peer state layout belongs to another dataset')
+  if (marker.phase === 'committed')
+    return { kind: 'state-home', dir: marker.sub }
+  if (
+    marker.phase === 'rolled-back' ||
+    (marker.phase === 'restored' && marker.restore?.cleanup === 'done')
+  )
+    return LEGACY_STATE_LAYOUT
+  return 'unfinished'
 }
 
 const privateFileCodes = new Set([
