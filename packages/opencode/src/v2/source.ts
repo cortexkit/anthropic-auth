@@ -1781,6 +1781,7 @@ export function createNativeAnthropicSource(
         killswitchAccountId: string | undefined
       }> = []
       let exhausted: OAuthQuotaSnapshot | undefined
+      let hasUnproved = false
       for (const { account, lineage, reading } of polled) {
         if (
           !account.accountIdentity ||
@@ -1788,8 +1789,10 @@ export function createNativeAnthropicSource(
           !reading ||
           reading.lineage !== lineage ||
           reading.reply.accountIdentity !== account.accountIdentity
-        )
-          return { status: 'unproved' }
+        ) {
+          hasUnproved = true
+          continue
+        }
         const { reply } = reading
         const killswitchAccountId =
           account.id === 'main' ? undefined : account.id
@@ -1872,7 +1875,9 @@ export function createNativeAnthropicSource(
           return { status: 'disproved' }
         }
       }
-      return { status: 'blocked', exhausted }
+      return hasUnproved
+        ? { status: 'unproved' }
+        : { status: 'blocked', exhausted }
     }
     const useKillswitchFallback =
       getFallbackToApiOnKillswitch(snapshot.policyStorage) &&

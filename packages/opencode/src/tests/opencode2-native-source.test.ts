@@ -9787,6 +9787,91 @@ describe('OC2 source over actual native services', () => {
     )
   })
 
+  test('fallback_to_api_on_killswitch checks all successful replies before allowing main-only fallback when an earlier secondary poll fails', async () => {
+    const secondIdentity = '00000000-0000-0000-0000-000000000002'
+    const thirdIdentity = '00000000-0000-0000-0000-000000000003'
+    const fixture = await local(undefined, cleanups, false, {
+      killswitch_enabled: true,
+      killswitch_default_five_hour: 0,
+      killswitch_default_seven_day: 4,
+      fallback_to_api_on_killswitch: true,
+    })
+    await fixture.store.add({
+      id: 'oauth-broken',
+      identity: secondIdentity,
+      credential: {
+        type: 'oauth',
+        access: 'sk-ant-oat01-broken',
+        refresh: 'refresh-oauth-broken',
+        expires: Date.now() + 3600_000,
+      },
+    })
+    await seedLocalAuthRefusal(fixture.paths, 'proven', 'oauth-broken')
+    await fixture.store.add({
+      id: 'oauth-healthy',
+      identity: thirdIdentity,
+      credential: {
+        type: 'oauth',
+        access: 'sk-ant-oat01-healthy',
+        refresh: 'refresh-oauth-healthy',
+        expires: Date.now() + 3600_000,
+      },
+    })
+    await seedLocalAuthRefusal(fixture.paths, 'proven', 'oauth-healthy')
+    const admittedHealthy =
+      await fixture.runtime.authorizeLocal('oauth-healthy')
+    if (admittedHealthy.status !== 'usable')
+      throw new Error('Native proof missing for oauth-healthy')
+    const checkedAt = Date.now()
+    await fixture.runtime.publishLocal(admittedHealthy.subject, {
+      quota: {
+        accountIdentity: thirdIdentity,
+        source: 'poll',
+        checkedAt,
+        five_hour: { usedPercent: 10, remainingPercent: 90, checkedAt },
+        seven_day: {
+          usedPercent: 98,
+          remainingPercent: 2,
+          checkedAt,
+          resetsAt: futureQuotaReset(),
+        },
+      },
+    })
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const native = createNativeAnthropicSource({
+      runtime: fixture.runtime,
+      paths: fixture.paths,
+      requestOptions: () => ({}),
+      fetch: Object.assign(
+        async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const auth = new Headers(init?.headers).get('authorization') ?? ''
+          if (auth.includes('sk-ant-oat01-broken'))
+            return new Response('unauthorized', { status: 401 })
+          if (auth.includes('sk-ant-oat01-healthy'))
+            return Response.json({
+              five_hour: { utilization: 10, resets_at: futureQuotaReset() },
+              seven_day: { utilization: 20, resets_at: futureQuotaReset() },
+            })
+          return Response.json({
+            five_hour: { utilization: 100, resets_at: futureQuotaReset() },
+            seven_day: { utilization: 50, resets_at: futureQuotaReset() },
+          })
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    cleanups.push(() => native.close())
+    expect(await native.chooseAccount(paidRetry, paidScope.hostRequestId)).toBe(
+      'oauth-healthy',
+    )
+    expect(await native.authorizeAccount(paidScope, 'paid')).toBeUndefined()
+  })
+
   test('fallback_to_api_on_killswitch rejects paid choice if an earlier login window resets before decision time', async () => {
     const secondIdentity = '00000000-0000-0000-0000-000000000002'
     const fixture = await local(undefined, cleanups, false, {
