@@ -113,7 +113,13 @@ export function createCatalogTrustCheck(options?: {
       // A launch without an id uses no catalog data, so an unreadable file
       // doesn't stop it.
       else if (!trust) reason = launchId ? 'unchecked' : undefined
-      else if (launchId && launchId !== trust.id) reason = 'changed'
+      // A computer without a catalog gives launches no id. An id seen there is
+      // from another catalog, even if it matches.
+      else if (
+        launchId &&
+        (trust.state !== 'verified' || launchId !== trust.id)
+      )
+        reason = 'changed'
       return reason
         ? { ok: false, reason, message: refusalMessage(reason) }
         : { ok: true }

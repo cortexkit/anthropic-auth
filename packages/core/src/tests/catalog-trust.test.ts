@@ -76,7 +76,7 @@ test.each([
   ['restored-file-before.json', ok, changed, ok],
   ['restored-file-after.json', ok, changed, ok],
   ['upgraded-file.json', ok, changed, ok],
-  ['first-release-pending-file.json', ok, changed, ok],
+  ['first-release-pending-file.json', changed, changed, ok],
   ['withdrawn-file.json', withdrawn, withdrawn, withdrawn],
 ])('%s decides each kind of launch', async (name, own, other, none) => {
   const text = sample(name)
@@ -108,7 +108,11 @@ test.each([
   ['restored-status.json', 'restored-file-after.json', ok],
   ['proof-pending-status.json', 'restored-file-after.json', ok],
   ['upgraded-status.json', 'upgraded-file.json', ok],
-  ['first-release-pending-status.json', 'first-release-pending-file.json', ok],
+  [
+    'first-release-pending-status.json',
+    'first-release-pending-file.json',
+    changed,
+  ],
   ['withdrawn-status.json', 'withdrawn-file.json', withdrawn],
 ])('the id in %s belongs to %s', async (status, file, expected) => {
   const launch = parsed(status).trust.id
@@ -200,7 +204,10 @@ test.each([
       file.clock.now += 1_000
       expect(await file.check()).toEqual(withdrawn)
     }
-    for (const state of ['verified', 'first_release_pending']) {
+    for (const [state, expected] of [
+      ['verified', ok],
+      ['first_release_pending', launch ? changed : ok],
+    ] as const) {
       await writeFile(file.path, sample('withdrawn-file.json'))
       file.clock.now += 1_000
       expect(await file.check()).toEqual(withdrawn)
@@ -209,7 +216,7 @@ test.each([
         JSON.stringify({ ...parsed('verified-file.json'), state }),
       )
       file.clock.now += 1_000
-      expect(await file.check()).toEqual(ok)
+      expect(await file.check()).toEqual(expected)
     }
   },
 )

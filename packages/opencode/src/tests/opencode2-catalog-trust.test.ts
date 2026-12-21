@@ -125,11 +125,11 @@ test('OC2 refuses primary and title requests before any credential is read', asy
   await expect(host.send('title')).rejects.toBeInstanceOf(CatalogTrustRefusal)
   await trust.publish('verified', 'b'.repeat(32))
   await expect(host.send()).rejects.toThrow(WITHDRAWN)
+  await trust.publish('first_release_pending')
+  await expect(host.send()).rejects.toThrow(WITHDRAWN)
   await trust.publish('missing')
   await expect(host.send()).rejects.toThrow(UNCHECKED)
   expect(host.counts).toEqual(before)
-  await trust.publish('first_release_pending')
-  await host.send()
 })
 
 test('OC2 refuses when the catalog is withdrawn while the request is prepared', async () => {
