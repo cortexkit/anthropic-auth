@@ -6,11 +6,14 @@ import {
   CLAUDE_HAIKU_5_5_MAX_OUTPUT_TOKENS,
   CLAUDE_HAIKU_5_5_MODEL_ID,
   CLAUDE_HAIKU_5_5_PRICING,
+  CLAUDE_OPUS_5_6_MODEL_ID,
+  CLAUDE_OPUS_SONNET_5_6_MODEL_IDS,
   CLAUDE_SONNET_5_5_CONTEXT_WINDOW,
   CLAUDE_SONNET_5_5_MAX_OUTPUT_TOKENS,
   CLAUDE_SONNET_5_5_MODEL_ID,
   CLAUDE_SONNET_5_5_PRICING,
   defaultAdaptiveEffort,
+  getClaudeModelCapabilities,
   getClaudeModelCatalogue,
   isVaultHosted,
   logger,
@@ -284,6 +287,34 @@ export default async function cortexKitPiAnthropicAuth(
             output: pricing.output,
             cacheRead: pricing.cacheRead,
             cacheWrite: pricing.cacheWrite5m,
+          },
+          contextWindow: catalogue.contextWindow,
+          maxTokens: catalogue.maxOutputTokens,
+        }
+      }),
+      ...CLAUDE_OPUS_SONNET_5_6_MODEL_IDS.map((id) => {
+        const catalogue = getClaudeModelCatalogue(id)
+        const pricing = catalogue.pricing
+        return {
+          id,
+          name: getClaudeModelCapabilities(id).name,
+          reasoning: true,
+          thinkingLevelMap: {
+            off: null,
+            minimal: null,
+            xhigh: 'xhigh',
+            max: 'max',
+          } as const,
+          input: textImageInput(),
+          cost: {
+            input: pricing.input,
+            output: pricing.output,
+            cacheRead: pricing.cacheRead,
+            // Match the corresponding 5.5 entry's cache duration for display.
+            cacheWrite:
+              id === CLAUDE_OPUS_5_6_MODEL_ID
+                ? pricing.cacheWrite1h
+                : pricing.cacheWrite5m,
           },
           contextWindow: catalogue.contextWindow,
           maxTokens: catalogue.maxOutputTokens,

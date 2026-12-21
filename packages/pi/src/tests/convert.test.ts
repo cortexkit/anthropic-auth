@@ -2772,6 +2772,60 @@ describe('Pi normalized transcripts', () => {
   })
 })
 
+test.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
+  'keeps %s thinking adaptive when reasoning is off or given a manual budget',
+  async (model) => {
+    const context = normalizeContext({ messages: [userMsg('hello')] })
+    const off = await buildAnthropicRequest(model, context, {}, defaultCache)
+    expect(off.body.thinking).toEqual({
+      type: 'adaptive',
+      display: 'summarized',
+    })
+    expect(off.body.output_config).toBeUndefined()
+    const manual = await buildAnthropicRequest(
+      model,
+      context,
+      { reasoning: 'medium', thinkingBudgets: { medium: 4096 } },
+      defaultCache,
+    )
+    expect(manual.body.thinking).toEqual({
+      type: 'adaptive',
+      display: 'summarized',
+    })
+    expect(manual.body.output_config).toEqual({ effort: 'medium' })
+  },
+)
+
+test.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
+  'removes unsupported %s wire settings supplied by a Pi payload hook',
+  async (model) => {
+    const { bodyText } = await buildAnthropicRequest(
+      model,
+      normalizeContext({ messages: [userMsg('hello')] }),
+      {},
+      defaultCache,
+      false,
+      undefined,
+      {
+        onPayload: (body) => ({
+          ...body,
+          temperature: 0.3,
+          top_p: 0.8,
+          top_k: 25,
+          tool_choice: { type: 'tool', name: 'example' },
+          thinking: { type: 'between_tools' },
+        }),
+      },
+    )
+    const sent = JSON.parse(bodyText)
+    expect(sent.temperature).toBeUndefined()
+    expect(sent.top_p).toBeUndefined()
+    expect(sent.top_k).toBeUndefined()
+    expect(sent.tool_choice).toBeUndefined()
+    expect(sent.thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+  },
+)
+
 describe('buildAnthropicRequest — Opus 5.5 thinking', () => {
   test('requests summarized adaptive thinking for Opus 5.5 without reasoning', async () => {
     const { body } = await buildAnthropicRequest(

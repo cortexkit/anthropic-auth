@@ -2976,6 +2976,30 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
     expect(body.tools[0]?.name).toBe('mcp_Bash')
   })
 
+  test.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
+    '%s strips unsupported sampling and forced tool choice on OC2',
+    async (model) => {
+      const { source } = makeSource()
+      const host = new Host(createNativeAnthropicAdapter({ source }).adapter)
+      const { final } = await host.run(
+        scopeOf({ modelID: model }),
+        hostRequest({
+          ...opus55Payload(),
+          model,
+          temperature: 0.3,
+          top_p: 0.8,
+          top_k: 25,
+        }),
+      )
+      const body = await bodyOf(final)
+      expect(body.temperature).toBeUndefined()
+      expect(body.top_p).toBeUndefined()
+      expect(body.top_k).toBeUndefined()
+      expect(body.tool_choice).toBeUndefined()
+      expect(body.thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+    },
+  )
+
   test.each([
     ['claude-haiku-5-5', 'adaptive', 'low'],
     ['claude-mythos-5-2', 'adaptive', 'low'],

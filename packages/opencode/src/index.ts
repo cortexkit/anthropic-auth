@@ -42,6 +42,7 @@ import {
   CLAUDE_OPUS_5_5_MODEL_ID,
   CLAUDE_OPUS_5_5_PRICING,
   CLAUDE_OPUS_5_5_RELEASE_DATE,
+  CLAUDE_OPUS_SONNET_5_6_MODEL_IDS,
   CLAUDE_SONNET_5_5_CONTEXT_WINDOW,
   CLAUDE_SONNET_5_5_MAX_OUTPUT_TOKENS,
   CLAUDE_SONNET_5_5_MODEL_ID,
@@ -106,6 +107,7 @@ import {
   getCacheKeepRegistryDirectories,
   getCacheKeepWindow,
   getClaudeCodeIdentityForVerifiedAccount,
+  getClaudeModelCapabilities,
   getClaudeModelCatalogue,
   getClaustrumMode,
   getHostClaustrumEnrollmentPaths,
@@ -1133,6 +1135,39 @@ function addNativeClaudeModels<
             variants: createNativeAdaptiveEffortVariants(),
           },
         }),
+    ...Object.fromEntries(
+      CLAUDE_OPUS_SONNET_5_6_MODEL_IDS.filter((id) => !models[id]).map((id) => {
+        const catalogue = getClaudeModelCatalogue(id)
+        const pricing = catalogue.pricing
+        return [
+          id,
+          {
+            ...base,
+            id,
+            name: getClaudeModelCapabilities(id).name,
+            api: base.api ? { ...base.api, id } : undefined,
+            cost: {
+              input: pricing.input,
+              output: pricing.output,
+              cache: { read: pricing.cacheRead, write: pricing.cacheWrite5m },
+            },
+            limit: {
+              ...(base.limit ?? {}),
+              context: catalogue.contextWindow,
+              output: catalogue.maxOutputTokens,
+            },
+            capabilities: {
+              ...(base.capabilities ?? {}),
+              reasoning: true,
+              attachment: true,
+              toolcall: true,
+            },
+            release_date: catalogue.releaseDate,
+            variants: createNativeAdaptiveEffortVariants(),
+          },
+        ]
+      }),
+    ),
   } as T
 }
 

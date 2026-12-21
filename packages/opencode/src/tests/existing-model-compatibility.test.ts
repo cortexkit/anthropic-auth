@@ -22,7 +22,9 @@ test('existing model request bodies stay byte-identical with only the expected c
     if (
       row.id === 'claude-fable-5-2' ||
       row.id === 'claude-mythos-5-2' ||
-      row.id === 'claude-opus-4-8'
+      row.id === 'claude-opus-4-8' ||
+      row.id === 'claude-opus-5-6' ||
+      row.id === 'claude-sonnet-5-6'
     )
       continue
     const requests: Record<string, unknown> = {}

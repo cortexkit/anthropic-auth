@@ -104,6 +104,36 @@ describe('model capability table', () => {
     expect(new Set(ids).size).toBe(ids.length)
   })
 
+  test.each([
+    ['opus', 'Claude Opus 5.6', 'medium'],
+    ['sonnet', 'Claude Sonnet 5.6', 'medium'],
+  ])('Claude %s 5.6 resolves ahead of its 5 prefix', (family, name, effort) => {
+    const id = `claude-${family}-5-6`
+    const predecessor = getClaudeModelCapabilities(`claude-${family}-5-5`)
+    for (const suffix of ['', '[1m]', '-20261221', '-20261221[1m]']) {
+      expect(resolveClaudeModelCapabilities(`${id}${suffix}`)).toMatchObject({
+        id,
+        name,
+        family,
+        thinkingModes: ['adaptive'],
+        rejectsForcedToolChoice: true,
+        efforts: {
+          variants: ['low', 'medium', 'high', 'xhigh', 'max'],
+          default: effort,
+        },
+        effortMarkers: 'with-adaptive-thinking',
+        turnEndNote: true,
+        thinkingBindingControls: true,
+        defaultPrefixMismatchBehavior: 'drop_block',
+        claudeCodeBetas: predecessor.claudeCodeBetas,
+        serverSideFallback: true,
+        refusalRecoveryFamily: `${family}-5-6`,
+        fastMode: false,
+        catalogue: { ...predecessor.catalogue, releaseDate: '2026-12-21' },
+      })
+    }
+  })
+
   test('every row is covered by the recorded behaviour snapshot', () => {
     // A new row must be added to the snapshot test's probe list, so its
     // decisions are recorded and reviewed with the row.
@@ -135,16 +165,21 @@ describe('model capability table', () => {
     }
   })
 
-  test('an unlisted Fable 5.x id resolves to the Fable 5 row until it has its own row', () => {
-    // `claude-fable-5` accepts any `-` suffix, so a new Fable 5.x id silently
-    // inherits Fable 5's decisions. Adding a row for the new id makes it win
-    // (longest id), and this expectation must then change with it.
-    expect(resolveClaudeModelCapabilities('claude-fable-5-5')?.id).toBe(
-      'claude-fable-5',
-    )
-    expect(resolveClaudeModelCapabilities('claude-mythos-5-5')?.id).toBe(
-      'claude-mythos-5',
-    )
+  test('unlisted minor versions do not inherit an older capability row', () => {
+    for (const id of [
+      'claude-opus-5-7',
+      'claude-sonnet-5-7[1m]',
+      'claude-opus-5-10',
+      'claude-fable-5-5',
+      'claude-mythos-5-5',
+    ]) {
+      expect(resolveClaudeModelCapabilities(id)).toBeUndefined()
+    }
+    for (const suffix of ['-fast', '-20260701', '-preview']) {
+      expect(resolveClaudeModelCapabilities(`claude-opus-5${suffix}`)?.id).toBe(
+        'claude-opus-5',
+      )
+    }
   })
 
   test('the Fable and Mythos id lists match the Fable and Mythos rows', () => {

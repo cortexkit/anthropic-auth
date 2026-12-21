@@ -226,8 +226,36 @@ export function isClaudeOpus55Model(model: unknown) {
   return resolvedModelId(model) === CLAUDE_OPUS_5_5_MODEL_ID
 }
 
+export const CLAUDE_OPUS_5_6_MODEL_ID = 'claude-opus-5-6'
+export const CLAUDE_SONNET_5_6_MODEL_ID = 'claude-sonnet-5-6'
+export const CLAUDE_OPUS_SONNET_5_6_MODEL_IDS = [
+  CLAUDE_OPUS_5_6_MODEL_ID,
+  CLAUDE_SONNET_5_6_MODEL_ID,
+] as const
+
+/** Remove request settings rejected by both Claude 5.6 models. */
+export function stripUnsupportedClaude56Options(body: Record<string, unknown>) {
+  delete body.temperature
+  delete body.top_p
+  delete body.top_k
+  const choice = body.tool_choice
+  if (
+    choice &&
+    typeof choice === 'object' &&
+    'type' in choice &&
+    (choice.type === 'any' || choice.type === 'tool')
+  ) {
+    delete body.tool_choice
+  }
+}
+
 export function isClaudeOpus5FamilyModel(model: unknown) {
-  return isClaudeOpus5Model(model) || isClaudeOpus55Model(model)
+  const id = resolvedModelId(model)
+  return (
+    id === CLAUDE_OPUS_5_MODEL_ID ||
+    id === CLAUDE_OPUS_5_5_MODEL_ID ||
+    id === CLAUDE_OPUS_5_6_MODEL_ID
+  )
 }
 
 export function isOpenAIReasoningSignature(value: unknown): boolean {
