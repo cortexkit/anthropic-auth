@@ -1,4 +1,5 @@
 import {
+  CatalogTrustRefusal,
   clampHostRetryMs,
   createQuotaRefusalResponse,
   hostRetryResponse,
@@ -37,6 +38,8 @@ export function markPiAccountHold(response: Response, hold: PiAccountHold) {
 const sendFailures = new WeakSet<object>()
 
 export function markPiSendFailure(error: unknown) {
+  // The last check before a relay post can still refuse it: nothing was sent.
+  if (error instanceof CatalogTrustRefusal) return
   if (typeof error === 'object' && error !== null) sendFailures.add(error)
 }
 

@@ -7,6 +7,7 @@ import {
   observeAnthropicBillingResponse,
   reportAnthropicBillingFailure,
 } from './billing.ts'
+import { requireCatalogTrust } from './catalog-trust-guard.ts'
 import { dumpRelayRequest } from './dump.ts'
 import {
   hasFallbackCreditInRequest,
@@ -239,7 +240,11 @@ async function authorizePhysicalAttempt<Scope>(
   createScope: (secrets: readonly string[]) => Scope,
 ): Promise<PhysicalAttempt<Scope>> {
   try {
+    // Checked before the credential is used and again after the wait for it:
+    // each attempt, on a reused WebSocket too, is its own model send.
+    await requireCatalogTrust()
     const authorization = authorize ? await authorize() : undefined
+    await requireCatalogTrust()
     if (authorization)
       payload.upstream = {
         ...payload.upstream,

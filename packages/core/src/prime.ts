@@ -19,6 +19,10 @@ import {
   quotaSnapshotOmitsFiveHour,
   quotaSnapshotPassesPolicy,
 } from './accounts.ts'
+import {
+  CatalogTrustRefusal,
+  requireCatalogTrust,
+} from './catalog-trust-guard.ts'
 import { getHostDataHome } from './host-paths.ts'
 import { logger } from './logger.ts'
 import {
@@ -1212,8 +1216,18 @@ export class PrimeManager {
   ): Promise<void> {
     let result: PrimeSendResult
     try {
+      await requireCatalogTrust()
       result = await this.options.sendPrime(evaluation.id, evidence)
-    } catch {
+    } catch (error) {
+      if (error instanceof CatalogTrustRefusal) {
+        // No request was sent, so another process may still use this window.
+        await Promise.all(markerPaths.map((path) => rm(path, { force: true })))
+        this.transient.set(evaluation.id, {
+          lastPrimedAt: now,
+          lastResult: 'skipped',
+        })
+        return
+      }
       logger.warn('prime', 'prime fire threw', { account: evaluation.label })
       this.transient.set(evaluation.id, {
         lastPrimedAt: now,

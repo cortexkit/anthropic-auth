@@ -1,2 +1,3 @@
 packages/opencode/src/tests/fixtures/claustrum-golden/* -text
 packages/opencode/src/tests/fixtures/claude-oauth-wire/* -text
+packages/core/src/tests/fixtures/catalog-trust-v1/* -text
