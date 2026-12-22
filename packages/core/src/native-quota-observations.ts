@@ -4,6 +4,7 @@ import {
   type OAuthQuotaSnapshot,
   quotaSnapshotCheckedAt,
 } from './accounts.ts'
+import { IncludedLimits } from './included-limits.ts'
 import { logger } from './logger.ts'
 import {
   createNativeUsagePublisher,
@@ -43,6 +44,8 @@ function joinAll(
 export type NativeQuotaObservation = {
   lineage: string
   accountUuid: string
+  /** Set on usage checks: the login that the record of used-up limits keys on. */
+  login?: string
   entry: QuotaEntry
   generalExhausted: boolean
   quotaErrorClearedAt?: number
@@ -88,6 +91,8 @@ export class NativeQuotaObservations extends Map<
   string,
   NativeQuotaObservation
 > {
+  /** Shared by every host session that uses this account runtime. */
+  readonly includedLimits = new IncludedLimits()
   private readonly publications = createNativeUsagePublisher('quota')
   /**
    * The per-login poll record: recent polls for each account, oldest first,
@@ -210,6 +215,12 @@ export class NativeQuotaObservations extends Map<
   ): Promise<void> {
     const previous = this.get(accountId)
     const poll = isPoll(observation)
+    if (poll && observation.login !== undefined)
+      this.includedLimits.observeCheck(
+        observation.login,
+        observation.entry.quota,
+        this.clock(),
+      )
     // Skip a write only when readings already on their way to the store
     // carry every field of this one. A newer clock alone is not enough: a
     // newer header reading still lacks a poll's model limits and credits.

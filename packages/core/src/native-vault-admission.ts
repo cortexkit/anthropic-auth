@@ -7,8 +7,13 @@ export const NATIVE_VAULT_NO_ACCOUNT_MESSAGE =
   'No vault account can serve this request. Open /claude to see which account needs signing in again.'
 
 export class NativeVaultNoAccountError extends Error {
-  constructor() {
-    super(NATIVE_VAULT_NO_ACCOUNT_MESSAGE)
+  /** `detail` adds why the accounts that are signed in can't serve either. */
+  constructor(detail?: string) {
+    super(
+      detail
+        ? `${NATIVE_VAULT_NO_ACCOUNT_MESSAGE} ${detail}`
+        : NATIVE_VAULT_NO_ACCOUNT_MESSAGE,
+    )
     this.name = 'NativeVaultNoAccountError'
   }
 }

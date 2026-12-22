@@ -6,6 +6,7 @@ import type {
 } from './accounts.ts'
 import {
   CLAUDE_MODEL_CAPABILITIES,
+  type ClaudeModelFamily,
   resolveClaudeModelCapabilities,
 } from './model-capabilities.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
@@ -111,6 +112,43 @@ export function latestRejectedScopedQuotaWindow(
   return latest
 }
 
+/** The model whose own weekly limit a window without a known model name can be. */
+function unnamedWindowFamily(modelId: string | undefined) {
+  return resolveClaudeModelCapabilities(modelId)?.family === 'fable'
+    ? ('fable' as const)
+    : undefined
+}
+
+/**
+ * The included limits that a successful reply's own numbers show used up. Only
+ * a raw utilization of at least 1 counts: not a status, which can say rejected
+ * on a reply that was served, and not the rounded percentage that is stored.
+ * A window named after a model belongs to that model. One without a known name
+ * belongs to the requested model, if that model has a weekly limit of its own
+ * that the reply doesn't also name.
+ */
+export function usedUpWindowsFromReply(headers: Headers, modelId?: string) {
+  const windows = new Map<'5h' | '7d' | ClaudeModelFamily, number>()
+  const add = (window: '5h' | '7d' | ClaudeModelFamily, suffix: string) => {
+    const used = finiteHeaderNumber(headers, `${PREFIX}${suffix}-utilization`)
+    const resetAt = parseQuotaResetTime(headerResetAt(headers, suffix) ?? '')
+    if (used !== undefined && used >= 1 && Number.isFinite(resetAt))
+      windows.set(window, Math.max(windows.get(window) ?? 0, resetAt))
+  }
+  add('5h', '5h')
+  add('7d', '7d')
+  const scopes = [...headers.keys()].flatMap((name) => {
+    const [, id, scope] = SCOPED_WINDOW_HEADER.exec(name) ?? []
+    return id && scope && name.endsWith('-utilization') ? [{ id, scope }] : []
+  })
+  const unnamed = unnamedWindowFamily(modelId)
+  for (const { id, scope } of scopes)
+    if (NAMED_SCOPES.has(scope)) add(scope as ClaudeModelFamily, id)
+    else if (unnamed && !scopes.some((row) => row.scope === unnamed))
+      add(unnamed, id)
+  return [...windows].map(([window, resetAt]) => ({ window, resetAt }))
+}
+
 /** Without a general or model-named rejection, an unnamed weekly rejection can identify Fable's pool. */
 export function unnamedRejectedScopedQuotaWindow(
   headers: Headers,
@@ -134,10 +172,7 @@ export function unnamedRejectedScopedQuotaWindow(
   if (!rejected) return undefined
   return {
     ...rejected,
-    pool:
-      resolveClaudeModelCapabilities(modelId)?.family === 'fable'
-        ? ('fable' as const)
-        : undefined,
+    pool: unnamedWindowFamily(modelId),
   }
 }
 

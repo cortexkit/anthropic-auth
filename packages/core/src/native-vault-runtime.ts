@@ -1723,6 +1723,7 @@ export function createNativeVaultRuntime(
             result.receipt.accountIdentity,
             result.receipt.recordVersion,
           ]),
+          login: result.receipt.credentialId,
           accountUuid,
           entry: { quota, checkedAt, refreshAfter: checkedAt },
           generalExhausted: nativePollQuotaGenerallyExhausted(quota),

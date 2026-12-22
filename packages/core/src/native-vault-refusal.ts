@@ -8,6 +8,7 @@ import {
   nativeAccountCanServe,
 } from './native-account-view.ts'
 import { NativeVaultNoAccountError } from './native-vault-admission.ts'
+import { describeUsedUpAccounts } from './quota-refusal.ts'
 import {
   createExhaustedNoRouteResponse,
   createStickyNoRouteResponse,
@@ -23,7 +24,7 @@ export function createNativeVaultNoRouteResponse(input: {
   policies?: ReadonlyMap<string, NativeAccountPolicy>
   providerBlockers?: readonly Pick<
     StickyQuotaBlocker,
-    'resetAt' | 'limitName'
+    'resetAt' | 'limitName' | 'provedBy'
   >[]
   /** Use the provider-exhaustion response when the caller has ruled out every route. */
   fallbackToProviderExhaustion?: boolean
@@ -36,12 +37,15 @@ export function createNativeVaultNoRouteResponse(input: {
     (account) => account.type === 'oauth',
   )
   // As in local sticky routing, a sign-in failure takes precedence over quota.
+  // When the accounts that are signed in are used up, the message says so too.
   if (
     accounts.some(
       (account) => account.enabled && account.state === 'needs_reauth',
     )
   )
-    throw new NativeVaultNoAccountError()
+    throw new NativeVaultNoAccountError(
+      describeUsedUpAccounts(input.providerBlockers ?? []),
+    )
   const active = accounts.filter(nativeAccountCanServe)
   const limits = new Set<NativeQuotaPolicyLimit>()
   for (const account of active) {

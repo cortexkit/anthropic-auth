@@ -18,6 +18,37 @@ function retryMinutes(seconds: number) {
   return minutes === 1 ? '1 minute' : `${minutes} minutes`
 }
 
+function formatReset(resetAt: number, now: number) {
+  const remaining = Math.max(0, resetAt - now)
+  return {
+    time: new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'UTC',
+      hour12: false,
+    }).format(resetAt),
+    duration:
+      remaining >= 3_600_000
+        ? `${Math.ceil(remaining / 3_600_000)} h`
+        : `${Math.ceil(remaining / 60_000)} min`,
+  }
+}
+
+/** For a refusal about another login's sign-in: why the rest can't serve either. */
+export function describeUsedUpAccounts(
+  exhausted: readonly { resetAt?: number; limitName: string }[],
+  now = Date.now(),
+): string | undefined {
+  const [first] = [...exhausted].sort(
+    (a, b) => (a.resetAt ?? Infinity) - (b.resetAt ?? Infinity),
+  )
+  if (!first) return undefined
+  const used = `No other Claude account has room for this request: the ${first.limitName} limit is used up`
+  if (first.resetAt === undefined) return `${used}.`
+  const { time, duration } = formatReset(first.resetAt, now)
+  return `${used}, and the earliest reset is ${time} UTC (in ${duration}).`
+}
+
 export function createQuotaRefusalResponse(
   reason: string,
   timing: ReturnType<typeof quotaRefusalTiming>,
@@ -54,21 +85,10 @@ export function createQuotaRefusalResponse(
     seconds === undefined
       ? ''
       : ` Retry in ${Math.floor(seconds / 60)}m ${seconds % 60}s.`
-  const resetTime =
+  const { time: resetTime, duration } =
     timing.resetAt === undefined
-      ? undefined
-      : new Intl.DateTimeFormat('en-GB', {
-          hour: '2-digit',
-          minute: '2-digit',
-          timeZone: 'UTC',
-          hour12: false,
-        }).format(timing.resetAt)
-  const remaining =
-    timing.resetAt === undefined ? 0 : Math.max(0, timing.resetAt - now)
-  const duration =
-    remaining >= 3_600_000
-      ? `${Math.ceil(remaining / 3_600_000)} h`
-      : `${Math.ceil(remaining / 60_000)} min`
+      ? { time: undefined, duration: undefined }
+      : formatReset(timing.resetAt, now)
   const providerLimits = [...new Set(options.providerLimitNames)]
   const room = timing.limitName
     ? providerLimits.includes(timing.limitName)

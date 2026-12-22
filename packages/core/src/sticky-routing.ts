@@ -899,6 +899,8 @@ export type StickyQuotaExhaustion = {
   readonly reason: 'five-hour' | 'seven-day' | 'model-scoped'
   /** The window's name as quota refusals show it, such as "weekly". */
   readonly limitName: string
+  /** What proved it, when that wasn't a refusal from Claude. */
+  readonly provedBy?: 'reply' | 'check'
 }
 
 /**
@@ -991,7 +993,10 @@ function quotaBlockerInForce(
  * It names the window that resets first across those accounts.
  */
 export function createExhaustedNoRouteResponse(input: {
-  exhausted: readonly Pick<StickyQuotaBlocker, 'resetAt' | 'limitName'>[]
+  exhausted: readonly Pick<
+    StickyQuotaBlocker,
+    'resetAt' | 'limitName' | 'provedBy'
+  >[]
   providerRefused?: boolean
   providerLimitNames?: readonly string[]
   storage?: AccountStorage | null
@@ -1001,14 +1006,20 @@ export function createExhaustedNoRouteResponse(input: {
   const now = input.now ?? Date.now()
   const earliest = input.exhausted
     .filter(
-      (row): row is Pick<StickyQuotaExhaustion, 'resetAt' | 'limitName'> =>
-        row.resetAt !== undefined,
+      (
+        row,
+      ): row is Pick<
+        StickyQuotaExhaustion,
+        'resetAt' | 'limitName' | 'provedBy'
+      > => row.resetAt !== undefined,
     )
     .sort((a, b) => a.resetAt - b.resetAt)[0]
   return createQuotaRefusalResponse(
     input.providerRefused
       ? 'Claude refused this request because its quota limit was reached.'
-      : 'The plugin’s last usage check found the included limit used up.',
+      : (earliest ?? input.exhausted[0])?.provedBy === 'reply'
+        ? 'Claude’s last reply showed the included limit used up.'
+        : 'The plugin’s last usage check found the included limit used up.',
     {
       resetAt: earliest?.resetAt,
       limitName: earliest?.limitName ?? input.exhausted[0]?.limitName,

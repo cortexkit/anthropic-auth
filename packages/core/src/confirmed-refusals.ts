@@ -3,11 +3,13 @@ import {
   type OAuthQuotaSnapshot,
   quotaFieldSource,
 } from './accounts.ts'
-import { localMessageThreadCredential } from './message-threads.ts'
 import {
-  type ClaudeModelFamily,
-  normalizeAnthropicModelId,
-} from './model-capabilities.ts'
+  includedLimitCovers as covers,
+  IncludedLimits,
+  type IncludedLimitWindow,
+  includedLimitFamily as modelFamily,
+} from './included-limits.ts'
+import { localMessageThreadCredential } from './message-threads.ts'
 import type { NativeAccountView } from './native-account-view.ts'
 import { classifyQuotaExhaustionFromHeaders } from './quota-headers.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
@@ -23,22 +25,10 @@ const WINDOW_STATUS =
   /^anthropic-ratelimit-unified-(5h|7d|7d[_-](fable|mythos|opus|sonnet|haiku))-status$/
 const WINDOW_RESET =
   /^anthropic-ratelimit-unified-(5h|7d|7d[_-](fable|mythos|opus|sonnet|haiku))-reset$/
-const MODEL_FAMILY =
-  /(?:^|[-_.\s])(fable|mythos|opus|sonnet|haiku)(?=$|[-_.\s])/
 
-type WindowKind = '5h' | '7d' | ClaudeModelFamily
+type WindowKind = IncludedLimitWindow
 type Refusal = { resetAt: number; recordedAt: number }
 type OverageWindow = WindowKind | 'login'
-
-function modelFamily(model: string | undefined) {
-  return model === undefined
-    ? undefined
-    : MODEL_FAMILY.exec(normalizeAnthropicModelId(model.toLowerCase()))?.[1]
-}
-
-function covers(kind: WindowKind, family: string | undefined) {
-  return kind === '5h' || kind === '7d' || kind === family
-}
 
 function headerResets(headers: Headers, now: number) {
   const resets = new Map<WindowKind, number>()
@@ -66,6 +56,13 @@ export function confirmedRefusalLogin(account: NativeAccountView) {
 
 /** For observations, the caller supplies the login that sent the authenticated request. */
 export class ConfirmedRefusals {
+  /**
+   * `includedLimits` holds what replies and usage checks prove while extra
+   * usage is off. Usage checks run in the account runtime, so hosts pass the
+   * runtime's own record.
+   */
+  constructor(readonly includedLimits: IncludedLimits = new IncludedLimits()) {}
+
   private readonly logins = new Map<string, Map<WindowKind, Refusal>>()
   private readonly includedWindows = new Map<string, Map<WindowKind, Refusal>>()
   private readonly knownResets = new Map<string, Map<WindowKind, number>>()
@@ -100,7 +97,7 @@ export class ConfirmedRefusals {
         : included?.reason === 'seven-day'
           ? '7d'
           : included?.reason === 'model-scoped'
-            ? (modelFamily(model) as ClaudeModelFamily | undefined)
+            ? modelFamily(model)
             : undefined
     const window =
       kind === '5h'
@@ -204,6 +201,7 @@ export class ConfirmedRefusals {
         this.observeIncludedWindows(login, model, headers, now)
       if (status === 429) this.observeExtraUsageRefusal({ ...input, now })
     }
+    this.includedLimits.observeReply({ login, model, status, headers, now })
     this.observeResponse(login, model, status, headers, now)
   }
 
