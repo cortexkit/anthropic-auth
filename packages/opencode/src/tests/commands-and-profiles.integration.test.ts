@@ -1869,6 +1869,102 @@ describe('auth.loader', () => {
     }
   })
 
+  test('a fallback identified during its first usage check still serves the request', async () => {
+    delete process.env.OPENCODE_ANTHROPIC_AUTH_DISABLE_PROFILE_HYDRATION
+    // This login comes from migration without a recorded account UUID. The
+    // plugin learns the UUID the first time it exchanges the login's token.
+    await useTempAccountFile(
+      createFallbackStorage({ routing: { mode: 'fallback-first' } }),
+    )
+    const fallbackExchangeStarted = lifetimeSignal()
+    const fallbackExchangeReleased = lifetimeSignal()
+    const usageCheckStarted = lifetimeSignal()
+    const usageCheckReleased = lifetimeSignal()
+    const messageAuthorizations: Array<string | null> = []
+    const provider = withNativeAdmission(
+      (input: string | URL | Request, init?: RequestInit) => {
+        const url = extractUrl(input)
+        if (url.includes('/api/oauth/usage')) {
+          return Promise.resolve(
+            Response.json({
+              five_hour: { utilization: 25 },
+              seven_day: { utilization: 30 },
+            }),
+          )
+        }
+        if (url.includes('/api/oauth/profile')) {
+          return Promise.resolve(
+            Response.json({
+              organization: {
+                organization_type: 'claude_team',
+                rate_limit_tier: 'default_claude_max_5x',
+              },
+            }),
+          )
+        }
+        if (url.startsWith(MESSAGES_URL))
+          messageAuthorizations.push(
+            new Headers(init?.headers).get('authorization'),
+          )
+        return Promise.resolve(new Response('ok'))
+      },
+    )
+    globalThis.fetch = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        if (
+          extractUrl(input).includes('/v1/oauth/token') &&
+          String(init?.body).includes('fallback-refresh')
+        ) {
+          fallbackExchangeStarted.raise()
+          await fallbackExchangeReleased.raised
+        }
+        return provider(input, init)
+      },
+    ) as unknown as typeof fetch
+    const plugin = await getPlugin()
+    const { nativeAccounts } = getPluginTestHandles(plugin)
+    const fetchQuota = nativeAccounts.fetchQuota
+    nativeAccounts.fetchQuota = async (routeId, ...rest) => {
+      if (routeId === 'fallback-1') {
+        usageCheckStarted.raise()
+        await usageCheckReleased.raised
+      }
+      return fetchQuota(routeId, ...rest)
+    }
+    const result = await plugin.auth.loader(
+      () =>
+        Promise.resolve({
+          type: 'oauth',
+          access: 'sk-ant-oat01-main-access',
+          refresh: 'main-refresh',
+          expires: Date.now() + 100000,
+        }),
+      { models: {} },
+    )
+    await fallbackExchangeStarted.raised
+
+    // The request finds no usage reading for the fallback and checks it, from
+    // an account view that has no UUID yet.
+    const request = result.fetch(MESSAGES_URL, EMPTY_POST)
+    await usageCheckStarted.raised
+    expect(
+      (await readNativeRuntimeState()).accounts['fallback-1']?.accountIdentity,
+    ).toBeUndefined()
+
+    // The startup profile load now records the UUID and redraws the sidebar
+    // before the request's usage check is sent.
+    fallbackExchangeReleased.raise()
+    await waitForSidebarState(
+      (state) => state.fallbacks[0]?.tierLabel === 'Team · Max 5x',
+    )
+    usageCheckReleased.raise()
+
+    expect((await request).status).toBe(200)
+    expect(messageAuthorizations).toEqual([
+      'Bearer sk-ant-oat01-fallback-access',
+    ])
+  })
+
   test('profile hydration keeps its plugin-scoped fetch across test turnover', async () => {
     delete process.env.OPENCODE_ANTHROPIC_AUTH_DISABLE_PROFILE_HYDRATION
     await useTempAccountFile(createFallbackStorage())
