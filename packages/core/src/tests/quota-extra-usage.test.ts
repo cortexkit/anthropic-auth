@@ -309,3 +309,127 @@ test('an attempted overage carries its known raw reset into the denial', () => {
   })
   expect(ledger.extraUsageBlocker('login', reset)?.resetAt).toBe(weeklyReset)
 })
+
+const accepted = (
+  window: string,
+  utilization = '1.0',
+  resetAt = reset,
+): Record<string, string> => ({
+  [`anthropic-ratelimit-unified-${window}-utilization`]: utilization,
+  [`anthropic-ratelimit-unified-${window}-reset`]: String(resetAt / 1000),
+})
+const haiku = 'claude-haiku-4-5'
+
+test('with extra usage off, an accepted reply at the included limit blocks later requests until the reset', () => {
+  for (const [window, reason] of [
+    ['5h', 'five-hour'],
+    ['7d', 'seven-day'],
+  ] as const) {
+    const ledger = new ConfirmedRefusals()
+    ledger.observeSend({
+      login: 'login',
+      model: modelId,
+      status: 200,
+      headers: new Headers(accepted(window)),
+      now,
+    })
+    expect(ledger.blocker('login', haiku, undefined, reset - 1)).toMatchObject({
+      reason,
+      resetAt: reset,
+    })
+    expect(ledger.blocker('other', haiku, undefined, now)).toBeUndefined()
+    expect(ledger.blocker('login', haiku, undefined, reset)).toBeUndefined()
+  }
+})
+
+test('an accepted reply below the limit, or one that only refuses overage, does not block', () => {
+  const ledger = new ConfirmedRefusals()
+  ledger.observeSend({
+    login: 'login',
+    model: modelId,
+    status: 200,
+    headers: new Headers({
+      ...accepted('5h', '0.2'),
+      ...accepted('7d', '0.996'),
+      'anthropic-ratelimit-unified-5h-status': 'allowed',
+      'anthropic-ratelimit-unified-overage-status': 'rejected',
+      'anthropic-ratelimit-unified-overage-utilization': '1.0',
+      'anthropic-ratelimit-unified-overage-reset': String(reset / 1000),
+    }),
+    now,
+  })
+  expect(ledger.blocker('login', modelId, undefined, now)).toBeUndefined()
+})
+
+test('only a newer poll with room ends the block from an accepted reply before its reset', () => {
+  const ledger = new ConfirmedRefusals()
+  ledger.observeSend({
+    login: 'login',
+    model: modelId,
+    status: 200,
+    headers: new Headers(accepted('7d')),
+    now,
+  })
+  const poll = (checkedAt: number, remainingPercent: number) => ({
+    ...quota,
+    seven_day: { ...window(remainingPercent), checkedAt },
+  })
+  expect(ledger.blocker('login', modelId, poll(now - 1, 40), now)).toBeDefined()
+  expect(
+    ledger.blocker('login', modelId, poll(now + 1, 0), now + 2),
+  ).toBeDefined()
+  expect(
+    ledger.blocker('login', modelId, poll(now + 1, 100), now + 2),
+  ).toBeUndefined()
+})
+
+test('an accepted reply at a model limit blocks only that model family', () => {
+  const ledger = new ConfirmedRefusals()
+  ledger.observeSend({
+    login: 'login',
+    model: modelId,
+    status: 200,
+    headers: new Headers(accepted('7d_fable')),
+    now,
+  })
+  expect(ledger.blocker('login', modelId, undefined, now)?.reason).toBe(
+    'model-scoped',
+  )
+  expect(ledger.blocker('login', haiku, undefined, now)).toBeUndefined()
+})
+
+test('with extra usage on, an accepted reply at the limit is not a refusal', () => {
+  const ledger = new ConfirmedRefusals()
+  ledger.observeSend({
+    login: 'login',
+    model: modelId,
+    status: 200,
+    headers: new Headers(accepted('7d')),
+    extraUsageEnabled: true,
+    now,
+  })
+  expect(ledger.blocker('login', modelId, undefined, now)).toBeUndefined()
+  expect(
+    ledger.includedWindowBlocker('login', modelId, undefined, now)?.reason,
+  ).toBe('seven-day')
+})
+
+test('an accepted reply below the limit that arrives late does not end the block', () => {
+  const ledger = new ConfirmedRefusals()
+  for (const [utilization, at] of [
+    ['1.0', now],
+    ['0.99', now + 1],
+    ['0.02', now + 2],
+  ] as const)
+    ledger.observeSend({
+      login: 'login',
+      model: modelId,
+      status: 200,
+      headers: new Headers(accepted('7d', utilization)),
+      now: at,
+    })
+  expect(ledger.blocker('login', modelId, undefined, now + 3)).toMatchObject({
+    reason: 'seven-day',
+    resetAt: reset,
+  })
+})

@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, spyOn } from 'bun:test'
+import { afterEach, expect, mock, setSystemTime, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
   chmod,
@@ -4363,6 +4363,114 @@ for (const [mode, window] of [
       await response.body?.cancel()
     })
   }
+}
+
+/** Extra usage is off, and the first send gets a 200 with `headers`. */
+async function acceptedFirstSend(
+  routingMode: RoutingMode,
+  headers: Record<string, string>,
+) {
+  const { plugin, served } = await stickyVaultRejectedFirstSend(
+    false,
+    undefined,
+    {
+      useExtraUsage: false,
+      routingMode,
+      quota: () => ({ source: 'poll' }),
+      firstRefusal: (common) =>
+        Response.json(
+          {
+            id: 'synthetic-message',
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'accepted-ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+          { headers: { ...common, ...headers } },
+        ),
+    },
+  )
+  const send = async (model = 'claude-opus-5-5') => {
+    const response = await sendNative(plugin, model, 'accepted-at-limit')
+    return { status: response.status, text: await response.text() }
+  }
+  return { served, send }
+}
+
+const acceptedAt = (window: string, utilization: string) => ({
+  [`anthropic-ratelimit-unified-${window}-utilization`]: utilization,
+  [`anthropic-ratelimit-unified-${window}-reset`]: String(
+    Math.floor(Date.now() / 1000) + 3 * 3_600,
+  ),
+})
+
+for (const mode of [
+  'sticky-balanced',
+  'main-first',
+  'fallback-first',
+] as const) {
+  for (const window of ['5h', '7d'] as const) {
+    test(`OC1 moves the next request after an accepted reply used up the included limit (${mode}, ${window})`, async () => {
+      const { served, send } = await acceptedFirstSend(
+        mode,
+        acceptedAt(window, '1.0'),
+      )
+      const first = await send()
+      expect(first.status).toBe(200)
+      expect(first.text).toContain('accepted-ok')
+      expect((await send()).status).toBe(200)
+      expect(served).toHaveLength(2)
+      expect(served[1]).not.toBe(served[0])
+    })
+  }
+}
+
+for (const mode of ['main-first', 'fallback-first'] as const) {
+  test(`OC1 keeps the login after an accepted reply just below the included limit (${mode})`, async () => {
+    const { served, send } = await acceptedFirstSend(mode, {
+      ...acceptedAt('5h', '0.2'),
+      ...acceptedAt('7d', '0.996'),
+      'anthropic-ratelimit-unified-5h-status': 'allowed',
+      'anthropic-ratelimit-unified-overage-status': 'rejected',
+      'anthropic-ratelimit-unified-overage-utilization': '1.0',
+    })
+    expect((await send()).status).toBe(200)
+    expect((await send()).status).toBe(200)
+    expect(served).toHaveLength(2)
+    expect(served[1]).toBe(served[0])
+  })
+
+  test(`OC1 returns to the login when a newer poll shows room after an accepted reply used up its limit (${mode})`, async () => {
+    const { served, send } = await acceptedFirstSend(
+      mode,
+      acceptedAt('7d', '1.0'),
+    )
+    expect((await send()).status).toBe(200)
+    expect((await send()).status).toBe(200)
+    expect(served[1]).not.toBe(served[0])
+    lifetimes.deferCleanup(() => {
+      setSystemTime()
+    })
+    // The saved reading is stale now, and the window has not reset yet.
+    setSystemTime(new Date(Date.now() + 15 * 60_000))
+    expect((await send()).status).toBe(200)
+    expect(served).toHaveLength(3)
+    expect(served[2]).toBe(served[0])
+  })
+
+  test(`OC1 blocks only the model family after an accepted reply used up its limit (${mode})`, async () => {
+    const { served, send } = await acceptedFirstSend(
+      mode,
+      acceptedAt('7d_fable', '1.0'),
+    )
+    expect((await send('claude-fable-5-1')).status).toBe(200)
+    expect((await send('claude-fable-5-1')).status).toBe(200)
+    expect((await send()).status).toBe(200)
+    expect(served).toHaveLength(3)
+    expect(served[1]).not.toBe(served[0])
+    expect(served[2]).toBe(served[0])
+  })
 }
 
 for (const kind of ['Prime', 'keep-warm', 'lane start'] as const) {

@@ -14772,6 +14772,148 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     ).toBe(fallback.id)
   })
 
+  /** Two vault logins with polled room and extra usage off. */
+  async function twoLoginsWithRoom(
+    mode: 'sticky-balanced' | 'main-first' | 'fallback-first',
+    now: number,
+  ) {
+    const fixture = await vaultWithFallback(false, { mode })
+    const poll = async (routeId: string, checkedAt: number) => {
+      const window = { usedPercent: 10, remainingPercent: 90, checkedAt }
+      const receipt = await fixture.runtime.authorizeVault(routeId)
+      expect(
+        await fixture.runtime.vault.publish(receipt, {
+          quota: {
+            accountIdentity: receipt.accountIdentity,
+            source: 'poll',
+            checkedAt,
+            five_hour: window,
+            seven_day: window,
+          },
+        }),
+      ).toBe(true)
+    }
+    const { accounts } = await fixture.runtime.read()
+    for (const account of accounts) await poll(account.id, now)
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    return { host, poll }
+  }
+  const acceptedAt = (
+    window: string,
+    utilization: string,
+    resetAt: number,
+  ): Record<string, string> => ({
+    [`anthropic-ratelimit-unified-${window}-utilization`]: utilization,
+    [`anthropic-ratelimit-unified-${window}-reset`]: String(resetAt / 1000),
+  })
+  const bearer = (request: Request) => request.headers.get('authorization')
+
+  test.each(
+    (['sticky-balanced', 'main-first', 'fallback-first'] as const).flatMap(
+      (mode) =>
+        (['5h', '7d'] as const).map((window) => [mode, window] as const),
+    ),
+  )(
+    'vault: an accepted reply that used up the included limit moves the next request (%s, %s)',
+    async (mode, window) => {
+      const now = wholeSecond()
+      await atTime(now, async () => {
+        const { host } = await twoLoginsWithRoom(mode, now)
+        const first = await host.send()
+        const reply = await host.response(
+          first,
+          200,
+          scope,
+          acceptedAt(window, '1.0', now + 3 * 3_600_000),
+        )
+        expect(reply.status).toBe(200)
+        expect(host.body(reply)).toBe('{}')
+        const next = await host.send()
+        expect(bearer(next)).not.toBe(bearer(first))
+        await host.response(next, 200)
+        expect(bearer(await host.send())).toBe(bearer(next))
+      })
+    },
+  )
+
+  test('vault: an accepted reply just below the included limit keeps the login', async () => {
+    const now = wholeSecond()
+    await atTime(now, async () => {
+      const { host } = await twoLoginsWithRoom('main-first', now)
+      const first = await host.send()
+      // Anthropic can refuse overage on a reply that is far below the limit.
+      await host.response(first, 200, scope, {
+        ...acceptedAt('5h', '0.2', now + 3_600_000),
+        ...acceptedAt('7d', '0.996', now + 3 * 3_600_000),
+        'anthropic-ratelimit-unified-5h-status': 'allowed',
+        'anthropic-ratelimit-unified-overage-status': 'rejected',
+        'anthropic-ratelimit-unified-overage-utilization': '1.0',
+      })
+      expect(bearer(await host.send())).toBe(bearer(first))
+    })
+  })
+
+  test.each(['the reset', 'a newer poll with room'] as const)(
+    'vault: %s ends the block from an accepted reply',
+    async (end) => {
+      const now = wholeSecond()
+      const reset = now + 3_600_000
+      const fixture = await atTime(now, async () => {
+        const fixture = await twoLoginsWithRoom('main-first', now)
+        const first = await fixture.host.send()
+        await fixture.host.response(
+          first,
+          200,
+          scope,
+          acceptedAt('7d', '1.0', reset),
+        )
+        const next = await fixture.host.send()
+        expect(bearer(next)).not.toBe(bearer(first))
+        await fixture.host.response(next, 200)
+        return { ...fixture, main: bearer(first) }
+      })
+      const later = end === 'the reset' ? reset : now + 60_000
+      await atTime(later, async () => {
+        if (end !== 'the reset') await fixture.poll('main', later)
+        expect(bearer(await fixture.host.send())).toBe(fixture.main)
+      })
+    },
+  )
+
+  test('vault: an accepted reply that used up a model limit blocks only that model', async () => {
+    const now = wholeSecond()
+    await atTime(now, async () => {
+      const { host } = await twoLoginsWithRoom('main-first', now)
+      const fable = { ...scope, modelID: 'claude-fable-5-1' }
+      const first = await host.send(fable)
+      await host.response(
+        first,
+        200,
+        fable,
+        acceptedAt('7d_fable', '1.0', now + 3 * 3_600_000),
+      )
+      const next = await host.send(fable)
+      expect(bearer(next)).not.toBe(bearer(first))
+      expect(bearer(await host.send())).toBe(bearer(first))
+    })
+  })
+
+  test('vault: accepted replies that used up every login give the usual quota error', async () => {
+    const now = wholeSecond()
+    await atTime(now, async () => {
+      const { host } = await twoLoginsWithRoom('main-first', now)
+      const spent = acceptedAt('7d', '1.0', now + 72 * 3_600_000)
+      await host.response(await host.send(), 200, scope, spent)
+      await host.response(await host.send(), 200, scope, spent)
+      const refusal = await host.send().then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+      expect(refusal).toBeInstanceOf(NativeVaultQuotaPolicyError)
+      expect((refusal as Error).message).toContain('weekly')
+    })
+  })
+
   test('vault: the only account confirmed exhausted refuses with the quota-policy error', async () => {
     const fixture = await vault([7, 8, 9])
     const native = source(fixture.runtime, fixture.paths)

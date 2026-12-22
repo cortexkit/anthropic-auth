@@ -1,4 +1,4 @@
-import { expect, test as registerTest, spyOn } from 'bun:test'
+import { expect, test as registerTest, setSystemTime, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import * as filesystem from 'node:fs/promises'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -568,7 +568,7 @@ const extraUsageWithRoom = {
 
 async function orderedExtraFixture(
   options: {
-    mode?: 'main-first' | 'fallback-first'
+    mode?: 'main-first' | 'fallback-first' | 'sticky-balanced'
     remaining?: number
     floor?: number
     paid?: boolean
@@ -721,6 +721,128 @@ test('Pi ordered chooser keeps a login that can use extra usage after a confirme
   expect(response.status).toBe(200)
   expect(sends).toEqual([`Bearer ${MAIN_ACCESS}`])
 })
+
+/** Extra usage is off, and the first send gets a 200 with `headers`. */
+async function acceptedFirstSend(
+  mode: 'main-first' | 'fallback-first' | 'sticky-balanced',
+  headers: (reset: number) => Record<string, string>,
+) {
+  const { run, reset, poll } = await orderedExtraFixture({
+    mode,
+    remaining: 100,
+    fallbacks: ['fallback'],
+    extraUsage: false,
+  })
+  const sent: string[] = []
+  useFetch(async (url, init) => {
+    if (url.includes('/api/oauth/usage')) return poll(100)
+    if (!url.includes('/messages')) throw new Error(`Unexpected URL: ${url}`)
+    sent.push(authorizationOf(init))
+    const response = eventStream(healthy('accepted reply'))
+    if (sent.length === 1)
+      for (const [name, value] of Object.entries(headers(reset)))
+        response.headers.set(name, value)
+    return response
+  })
+  const send = async () => {
+    const response = await run()
+    return { status: response.status, text: await response.text() }
+  }
+  return { sent, send }
+}
+
+for (const mode of [
+  'sticky-balanced',
+  'main-first',
+  'fallback-first',
+] as const) {
+  for (const window of ['5h', '7d'] as const) {
+    test(`Pi moves the next request after an accepted reply used up the included limit (${mode}, ${window})`, async () => {
+      const { sent, send } = await acceptedFirstSend(mode, (reset) => ({
+        [`anthropic-ratelimit-unified-${window}-utilization`]: '1.0',
+        [`anthropic-ratelimit-unified-${window}-reset`]: String(reset / 1000),
+      }))
+      const first = await send()
+      expect(first.status).toBe(200)
+      expect(first.text).toContain('accepted reply')
+      expect((await send()).status).toBe(200)
+      expect(sent).toHaveLength(2)
+      expect(sent[1]).not.toBe(sent[0])
+    })
+  }
+}
+
+for (const mode of ['main-first', 'fallback-first'] as const) {
+  test(`Pi keeps the login after an accepted reply just below the included limit (${mode})`, async () => {
+    const { sent, send } = await acceptedFirstSend(mode, (reset) => ({
+      'anthropic-ratelimit-unified-5h-status': 'allowed',
+      'anthropic-ratelimit-unified-5h-utilization': '0.2',
+      'anthropic-ratelimit-unified-5h-reset': String(reset / 1000),
+      'anthropic-ratelimit-unified-7d-utilization': '0.996',
+      'anthropic-ratelimit-unified-7d-reset': String(reset / 1000),
+      'anthropic-ratelimit-unified-overage-status': 'rejected',
+      'anthropic-ratelimit-unified-overage-utilization': '1.0',
+    }))
+    expect((await send()).status).toBe(200)
+    expect((await send()).status).toBe(200)
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toBe(sent[0])
+  })
+}
+
+for (const mode of ['main-first', 'fallback-first'] as const) {
+  test(`Pi returns to the login when a newer poll shows room after an accepted reply used up its limit (${mode})`, async () => {
+    const { sent, send } = await acceptedFirstSend(mode, (reset) => ({
+      'anthropic-ratelimit-unified-5h-utilization': '1.0',
+      'anthropic-ratelimit-unified-5h-reset': String(reset / 1000),
+    }))
+    expect((await send()).status).toBe(200)
+    expect((await send()).status).toBe(200)
+    expect(sent[1]).not.toBe(sent[0])
+    deferCleanup(() => {
+      setSystemTime()
+    })
+    // The saved reading is stale now, and the window has not reset yet.
+    setSystemTime(new Date(Date.now() + 15 * 60_000))
+    expect((await send()).status).toBe(200)
+    expect(sent).toHaveLength(3)
+    expect(sent[2]).toBe(sent[0])
+  })
+}
+
+for (const extraUsage of [false, true]) {
+  test(`Pi admits a login after an accepted reply at its limit only for routing or extra usage (extra usage: ${extraUsage})`, async () => {
+    const { native, reset } = await orderedExtraFixture({
+      remaining: 100,
+      extraUsage,
+    })
+    const attempt = await native.authorize('main', undefined, model.id)
+    native.observeConfirmedResponse(
+      attempt,
+      model.id,
+      200,
+      new Headers({
+        'anthropic-ratelimit-unified-5h-utilization': '1.0',
+        'anthropic-ratelimit-unified-5h-reset': String(reset / 1000),
+      }),
+    )
+    const again = native.authorize('main', undefined, model.id)
+    if (extraUsage) expect((await again).source).toBe('local')
+    else await expect(again).rejects.toThrow('refused')
+    const routed = await native.authorize(
+      'main',
+      undefined,
+      model.id,
+      'serve',
+      {
+        account_id: attempt.accountIdentity,
+        credential_id: 'local',
+        question: { requestId: 'synthetic-question', modelId: model.id },
+      },
+    )
+    expect(routed.accountIdentity).toBe(attempt.accountIdentity)
+  })
+}
 
 test('Pi records an overage-only 429 from a lane start', async () => {
   const { native } = await orderedExtraFixture({ remaining: 100 })
