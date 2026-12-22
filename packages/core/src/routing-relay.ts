@@ -7,7 +7,7 @@ import {
   SELECTION_WAIT_ENDED_MESSAGE,
   SIGN_IN_REQUIRED_MESSAGE,
 } from '@cortexkit/common-auth/routing-accessor'
-import { personUuidOf, sameAccount } from './account-identity.ts'
+import { sameAccount } from './account-identity.ts'
 import type { OAuthQuotaSnapshot } from './accounts.ts'
 import { clampHostRetryMs, MAX_HOST_RETRY_MS } from './host-retry.ts'
 import { logger } from './logger.ts'
@@ -268,20 +268,6 @@ export function routingWarmCredential(
           accounts.map((row) => row.accountIdentity),
         )),
   )?.credentialId
-}
-
-/**
- * The account part of an in-memory key for one login. A vault credential id
- * already names a single login, so the person id is enough there, and the key
- * stays the same when the vault adds the organization or a routing answer
- * leaves it out.
- */
-export function routingLoginAccount(login: RoutingSubject): string | undefined {
-  return login.accountIdentity !== undefined &&
-    login.credentialId !== undefined &&
-    login.credentialId !== 'local'
-    ? personUuidOf(login.accountIdentity)
-    : login.accountIdentity
 }
 
 export function routingChoiceMatches(

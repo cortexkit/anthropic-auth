@@ -175,44 +175,53 @@ export class StickyQuotaRetryCounter {
 
 const UNCONFIRMED_REFUSAL_MAX_AGE_MS = 60 * 60 * 1000
 
-export type StickyQuotaRefusalScope = {
+export type StickyQuotaRefusalScope<Login = string> = {
   sessionId: string
-  login: string
+  login: Login
   modelId?: string
 }
 
-export type StickyQuotaRefusalObservation = StickyQuotaRefusalScope & {
-  generation: number | undefined
-}
+export type StickyQuotaRefusalObservation<Login = string> =
+  StickyQuotaRefusalScope<Login> & {
+    generation: number | undefined
+  }
 
-type StickyQuotaRefusalSelection = {
+type StickyQuotaRefusalSelection<Login> = {
   generation: number
-  login?: string
+  login?: Login
   modelId?: string
   streak?: { count: number; at: number }
 }
 
 /** Observed upstream refusals, bounded in memory and separate from turn retries. */
-export class StickyQuotaRefusals {
-  private readonly sessions = new Map<string, StickyQuotaRefusalSelection>()
+export class StickyQuotaRefusals<Login = string> {
+  private readonly sessions = new Map<
+    string,
+    StickyQuotaRefusalSelection<Login>
+  >()
   private nextGeneration = 0
 
   constructor(
     private readonly now: () => number = Date.now,
     private readonly maxSessions = STICKY_ROUTING_MAX_ASSIGNMENTS,
+    private readonly sameLogin: (a: Login, b: Login) => boolean = Object.is,
   ) {}
+
+  private isLogin(entry: { login?: Login }, login: Login) {
+    return entry.login !== undefined && this.sameLogin(entry.login, login)
+  }
 
   clear(sessionId: string): void {
     this.sessions.delete(sessionId)
   }
 
   /** Retries on the same login and model keep the selection's generation. */
-  select(sessionId: string, modelId?: string, login?: string): number {
+  select(sessionId: string, modelId?: string, login?: Login): number {
     const entry = this.sessions.get(sessionId)
     if (
       entry &&
       entry.modelId === modelId &&
-      (login === undefined || entry.login === login)
+      (login === undefined || this.isLogin(entry, login))
     )
       return entry.generation
     const generation = ++this.nextGeneration
@@ -220,7 +229,10 @@ export class StickyQuotaRefusals {
     return generation
   }
 
-  private remember(sessionId: string, entry: StickyQuotaRefusalSelection) {
+  private remember(
+    sessionId: string,
+    entry: StickyQuotaRefusalSelection<Login>,
+  ) {
     this.clear(sessionId)
     if (this.sessions.size >= this.maxSessions) {
       let oldest = this.sessions.keys().next().value
@@ -239,9 +251,13 @@ export class StickyQuotaRefusals {
     this.sessions.set(sessionId, entry)
   }
 
-  private current(scope: StickyQuotaRefusalScope, now: number) {
+  private current(scope: StickyQuotaRefusalScope<Login>, now: number) {
     const entry = this.sessions.get(scope.sessionId)
-    if (entry?.login !== scope.login || entry.modelId !== scope.modelId)
+    if (
+      !entry ||
+      !this.isLogin(entry, scope.login) ||
+      entry.modelId !== scope.modelId
+    )
       return undefined
     if (entry.streak && now - entry.streak.at >= UNCONFIRMED_REFUSAL_MAX_AGE_MS)
       delete entry.streak
@@ -249,30 +265,33 @@ export class StickyQuotaRefusals {
   }
 
   attempt(
-    scope: StickyQuotaRefusalScope,
+    scope: StickyQuotaRefusalScope<Login>,
     now = this.now(),
   ): number | undefined {
     return this.current(scope, now)?.streak?.count
   }
 
-  shouldLeave(scope: StickyQuotaRefusalScope, now = this.now()): boolean {
+  shouldLeave(
+    scope: StickyQuotaRefusalScope<Login>,
+    now = this.now(),
+  ): boolean {
     return (
       (this.attempt(scope, now) ?? 0) > MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES
     )
   }
 
-  isCurrentSelection(scope: StickyQuotaRefusalObservation): boolean {
+  isCurrentSelection(scope: StickyQuotaRefusalObservation<Login>): boolean {
     const entry = this.sessions.get(scope.sessionId)
     return (
       entry !== undefined &&
       entry.generation === scope.generation &&
-      entry.login === scope.login &&
+      this.isLogin(entry, scope.login) &&
       entry.modelId === scope.modelId
     )
   }
 
   observe(
-    scope: StickyQuotaRefusalObservation,
+    scope: StickyQuotaRefusalObservation<Login>,
     status: number,
     responseHeaders: Headers,
     quota?: OAuthQuotaSnapshot | QuotaState,

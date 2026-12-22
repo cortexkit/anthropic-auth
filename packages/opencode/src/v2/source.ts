@@ -88,7 +88,6 @@ import {
   requestSignal,
   resolveClaudeModelCapabilities,
   routingHasHeldAccount,
-  routingLoginAccount,
   routingSend,
   runWithChildRequestSignal,
   type StickyQuotaBlocker,
@@ -172,8 +171,8 @@ type State = {
   readonly scope: NativeAnthropicSendScope & RequestChain
   readonly requestedModelID?: string
   readonly mainStep?: boolean
-  readonly refusalSelection?: StickyQuotaRefusalObservation
-  stickyStreamAcceptance?: StickyQuotaRefusalObservation
+  readonly refusalSelection?: StickyQuotaRefusalObservation<RoutingLogin>
+  stickyStreamAcceptance?: StickyQuotaRefusalObservation<RoutingLogin>
   /**
    * The model the send was authorized for, resolved as the account chooser
    * resolves it. Body rewriting can later name another serving model, but a
@@ -238,7 +237,7 @@ type RequestChain = {
 type RefusalReading = {
   readonly headers: Headers
   readonly receivedAt: number
-  readonly login: string
+  readonly login: RoutingLogin
   /** Times of the refused send, for a question about leaving the login. */
   readonly startedAtMs?: number
   readonly observedAtMs?: number
@@ -404,16 +403,28 @@ type RoutingLogin = Pick<
   NativeAccountView,
   'accountIdentity' | 'credentialId' | 'binding'
 >
-const routingLoginKey = (account: RoutingLogin) =>
-  JSON.stringify([
-    routingLoginAccount(account),
-    account.credentialId ?? 'local',
-    nativeLocalQuotaLineage(account.binding),
-  ])
 
 /** Whether two ids name one account, or both are unknown. */
 const accountsAgree = (a: string | undefined, b: string | undefined) =>
   a === b || (a !== undefined && b !== undefined && sameClaudeAccount(a, b))
+
+/** What a record keeps of the login that made a send. */
+const routingLogin = (account: RoutingLogin): RoutingLogin => ({
+  accountIdentity: account.accountIdentity,
+  credentialId: account.credentialId,
+  binding: account.binding,
+})
+
+/**
+ * Whether two sends used one login. A vault credential keeps its id when
+ * someone signs in to another organization on it, so the full account ids are
+ * compared: they differ for two organizations, and agree when only one of them
+ * names the organization.
+ */
+const sameRoutingLogin = (a: RoutingLogin, b: RoutingLogin) =>
+  accountsAgree(a.accountIdentity, b.accountIdentity) &&
+  a.credentialId === b.credentialId &&
+  nativeLocalQuotaLineage(a.binding) === nativeLocalQuotaLineage(b.binding)
 
 const refusalScope = (
   input: { sessionID: string; modelID?: string },
@@ -421,7 +432,7 @@ const refusalScope = (
 ) => ({
   sessionId: input.sessionID,
   modelId: input.modelID,
-  login: routingLoginKey(account),
+  login: routingLogin(account),
 })
 
 const servingRoutingLogin = (
@@ -460,7 +471,7 @@ function stickyHold(
   snapshot: NativeAccountSnapshot,
   servable: readonly NativeAccountView[],
   modelID: string,
-  refusals: StickyQuotaRefusals,
+  refusals: StickyQuotaRefusals<RoutingLogin>,
   mayLeave: (account: NativeAccountView) => boolean,
   turnRetry: (
     account: NativeAccountView,
@@ -642,7 +653,7 @@ export function createNativeAnthropicSource(
   // other's removals. The host cannot identify which request it retries when
   // two share a scope, so their subscription routing follows that scope.
   // Removals last until the request's retries end or its session is forgotten.
-  const removedLogins = new Map<string, Map<string, Set<string>>>()
+  const removedLogins = new Map<string, Map<string, RoutingLogin[]>>()
   // A caller that names no request (a keep-warm or Prime send, or a direct
   // source caller) is its own unnamed request: it never sees the removals of
   // the session's named requests.
@@ -650,7 +661,7 @@ export function createNativeAnthropicSource(
     removedLogins
       .get(chain.sessionID)
       ?.get(chainKey(chain))
-      ?.has(routingLoginKey(account)) === true
+      ?.some((login) => sameRoutingLogin(login, account)) === true
   const hasRemovals = (chain: RequestChain) =>
     removedLogins.get(chain.sessionID)?.has(chainKey(chain)) === true
   const removeLogin = (chain: RequestChain, account: RoutingLogin) => {
@@ -661,25 +672,30 @@ export function createNativeAnthropicSource(
     }
     let removed = chains.get(chainKey(chain))
     if (!removed) {
-      removed = new Set()
+      removed = []
       chains.set(chainKey(chain), removed)
       while (chains.size > MAX_CHAINS_PER_SESSION) {
         const oldest = chains.keys().next().value
         if (oldest !== undefined) chains.delete(oldest)
       }
     }
-    removed.add(routingLoginKey(account))
+    if (!isRemoved(chain, account)) removed.push(routingLogin(account))
   }
   const clearRemovals = (chain: RequestChain) => {
     const chains = removedLogins.get(chain.sessionID)
     chains?.delete(chainKey(chain))
     if (chains?.size === 0) removedLogins.delete(chain.sessionID)
   }
-  const stickyQuotaRefusals = new StickyQuotaRefusals(
+  const stickyQuotaRefusals = new StickyQuotaRefusals<RoutingLogin>(
     options.routingWaitClock?.now,
+    undefined,
+    sameRoutingLogin,
   )
   // Carry the chooser's generation from chooseAccount to the later http.request authorization.
-  const refusalChoices = new Map<string, StickyQuotaRefusalObservation>()
+  const refusalChoices = new Map<
+    string,
+    StickyQuotaRefusalObservation<RoutingLogin>
+  >()
   const turnQuotaRetries = new StickyQuotaRetryCounter()
   const turnIds = new Map<string, string>()
   const isMainStep = (
@@ -829,7 +845,7 @@ export function createNativeAnthropicSource(
   }
   // Record the login that actually went out, not its slot: a slot may name a
   // different subscription by the time the request considers paying.
-  const triedRoutes = new Map<string, Map<string, Map<string, string>>>()
+  const triedRoutes = new Map<string, Map<string, Map<string, RoutingLogin>>>()
   // Only a committed attempt can acquire proof. When its chain ends, a late
   // response can still update quota, but cannot recreate the attempt record.
   const refusalAttempts = new Map<
@@ -1266,7 +1282,7 @@ export function createNativeAnthropicSource(
   ) => {
     const refusalKey = key({ ...scope, modelID }, account.id)
     const refusal = refusalHeaders.get(refusalKey)
-    if (!refusal || refusal.login !== routingLoginKey(account)) return undefined
+    if (!refusal || !sameRoutingLogin(refusal.login, account)) return undefined
     const headers = currentRefusalHeaders(refusal, account, modelID, now)
     if (!headers) refusalHeaders.delete(refusalKey)
     else if (headers !== refusal.headers)
@@ -1309,7 +1325,7 @@ export function createNativeAnthropicSource(
         ? attempt.refusal
         : undefined
     // The default route can be reassigned without changing its local id.
-    if (refusal && refusal.login !== routingLoginKey(account))
+    if (refusal && !sameRoutingLogin(refusal.login, account))
       return skipped('proof_other_login')
     const responseHeaders = refusal
       ? currentRefusalHeaders(refusal, account, modelID, Date.now())
@@ -2036,9 +2052,7 @@ export function createNativeAnthropicSource(
     assertTransport(current, route === 'oauth' ? gateway() : undefined)
     const account = current.accounts.find((row) => row.id === accountId)
     const sameLogin =
-      !send ||
-      (account &&
-        routingLoginKey(send.routingLogin) === routingLoginKey(account))
+      !send || (account && sameRoutingLogin(send.routingLogin, account))
     const held = reservationFor(scope)
     const inherits =
       send?.heldFrom !== undefined &&
@@ -2570,7 +2584,7 @@ export function createNativeAnthropicSource(
         (validatedRetryPool ?? snapshot.accounts).some(
           (row) =>
             row.accountIdentity &&
-            routingLoginKey(row) !== routingLoginKey(refused) &&
+            !sameRoutingLogin(row, refused) &&
             eligibleSubscription(row, snapshot),
         )
       const refusedAccount = snapshot.accounts.find(
@@ -2672,12 +2686,12 @@ export function createNativeAnthropicSource(
           : triedFor(input)?.get(lastRefuser)) ??
         (refusedLogin &&
         (refusedLogin.accountIdentity || refusedLogin.credentialId)
-          ? routingLoginKey(refusedLogin)
+          ? routingLogin(refusedLogin)
           : undefined)
       const isLastRefuser = (account: NativeAccountView) =>
         lastRefuserLogin === undefined
           ? account.id === lastRefuser
-          : routingLoginKey(account) === lastRefuserLogin
+          : sameRoutingLogin(lastRefuserLogin, account)
       const removal =
         sharedRouting &&
         refusedLogin?.type === 'oauth' &&
@@ -3158,9 +3172,7 @@ export function createNativeAnthropicSource(
               stickyQuotaRefusals,
               (account) => {
                 const alternatives = oauth.filter(
-                  (row) =>
-                    routingLoginKey(row) !== routingLoginKey(account) &&
-                    !blockerFor(row),
+                  (row) => !sameRoutingLogin(row, account) && !blockerFor(row),
                 )
                 const usable =
                   alternatives.length > 0 &&
@@ -4187,7 +4199,7 @@ export function createNativeAnthropicSource(
           hostRequestId: input.hostRequestId,
         }).set(
           input.accountId,
-          routingLoginKey(servingRoutingLogin(state, input.provenance)),
+          routingLogin(servingRoutingLogin(state, input.provenance)),
         )
         refusalAttempts.set(input.attemptId, {
           chain: {
@@ -4571,9 +4583,7 @@ export function createNativeAnthropicSource(
             sessionID: input.sessionID,
             headers,
             receivedAt,
-            login: routingLoginKey(
-              servingRoutingLogin(state, input.provenance),
-            ),
+            login: routingLogin(servingRoutingLogin(state, input.provenance)),
             ...refusedSend,
           })
           if (refusalHeaders.size > 512) {
@@ -4598,9 +4608,7 @@ export function createNativeAnthropicSource(
             attempt.refusal = {
               headers: quotaHeaders,
               receivedAt,
-              login: routingLoginKey(
-                servingRoutingLogin(state, input.provenance),
-              ),
+              login: routingLogin(servingRoutingLogin(state, input.provenance)),
               ...refusedSend,
             }
           }
