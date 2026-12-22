@@ -175,6 +175,7 @@ import {
   NativeRuntimeError,
   type NativeUiOptions,
   NativeVaultNoAccountError,
+  type NativeVaultRuntimeOptions,
   nativeAccountCanServe,
   nativeAccountRefusal,
   nativeLocalAccountRefusal,
@@ -1297,6 +1298,11 @@ type PluginRuntimeOverrides = Partial<{
   clearInterval: typeof globalThis.clearInterval
   scopedRosterPollIntervalMs: number
   claustrumScopedConnect: () => Promise<NativeCustodyClient>
+  /** Clock and timers for vault waits; the plugin's own timers don't reach them. */
+  vaultClock: Pick<
+    NativeVaultRuntimeOptions,
+    'now' | 'setTimeout' | 'clearTimeout'
+  >
   nativeLocal: NativeAccountRuntimeOptions['local']
   cacheKeepAggregateRefreshIntervalMs: number
   /** Replaces the real-time wait between physical quota usage calls. */
@@ -1416,7 +1422,10 @@ const anthropicAuthPlugin = async (
     host: 'opencode' as const,
     local: runtimeOverrides.nativeLocal,
     vault: runtimeOverrides.claustrumScopedConnect
-      ? { connect: runtimeOverrides.claustrumScopedConnect }
+      ? {
+          connect: runtimeOverrides.claustrumScopedConnect,
+          ...runtimeOverrides.vaultClock,
+        }
       : undefined,
   }
   const withLegacy = async <T>(
@@ -2050,6 +2059,7 @@ const anthropicAuthPlugin = async (
     routingSessionId?: string,
     foreground?: boolean,
     vaultOptions?: NativeCustodyAuthorizeOptions,
+    spentVaultRetries?: Set<string>,
   ): Promise<NativeOAuthAuthorization> {
     assertNativeEnvironment()
     signal?.throwIfAborted()
@@ -2144,16 +2154,25 @@ const anthropicAuthPlugin = async (
     checkModelPolicy(account, snapshot.policyStorage)
     let result: NativeOAuthAuthorization
     if (account.source === 'vault') {
+      const { credentialId } = account
+      const options =
+        foreground === false ||
+        intent === 'cachekeep' ||
+        intent === 'prime' ||
+        (credentialId !== undefined && spentVaultRetries?.has(credentialId))
+          ? { refreshRetry: false }
+          : vaultOptions
       const receipt = await nativeAccounts
-        .authorizeVault(
-          routeId,
-          signal,
-          foreground === false || intent === 'cachekeep' || intent === 'prime'
-            ? { refreshRetry: false }
-            : vaultOptions,
-        )
+        .authorizeVault(routeId, signal, options)
         .catch((error) => {
           signal?.throwIfAborted()
+          if (
+            credentialId !== undefined &&
+            options?.refreshRetry !== false &&
+            error instanceof NativeCustodyError &&
+            error.refreshFailed
+          )
+            spentVaultRetries?.add(credentialId)
           if (intent === 'cachekeep') {
             const refusal = nativeAccountRefusal(error)
             if (refusal) throw refusal
@@ -2167,6 +2186,9 @@ const anthropicAuthPlugin = async (
             throw new NativeCredentialUnavailableError(account, error.code)
           throw error
         })
+      // The vault answered again and now holds a usable receipt, which an
+      // authorization made without retries would refuse to reuse.
+      if (credentialId !== undefined) spentVaultRetries?.delete(credentialId)
       result = {
         accessToken: receipt.accessToken,
         credentialId: receipt.credentialId,
@@ -6805,6 +6827,7 @@ const anthropicAuthPlugin = async (
           signal?: AbortSignal,
           deferCredential = false,
           laneStartRequest = false,
+          spentVaultRetries?: Set<string>,
         ) => {
           const currentActivation = await hostGetAuth()
           if (currentActivation.type !== 'oauth')
@@ -6972,6 +6995,7 @@ const anthropicAuthPlugin = async (
               undefined,
               undefined,
               laneStartRequest ? { refreshRetry: false } : undefined,
+              spentVaultRetries,
             )
           } catch (error) {
             if (error instanceof NativeUnsupportedCredentialError) throw error
@@ -7021,6 +7045,7 @@ const anthropicAuthPlugin = async (
                     undefined,
                     undefined,
                     laneStartRequest ? { refreshRetry: false } : undefined,
+                    spentVaultRetries,
                   )
                   denied = undefined
                 } catch (retryError) {
@@ -7576,6 +7601,7 @@ const anthropicAuthPlugin = async (
             input: string | URL | Request,
             init: RequestInit | undefined,
             hostRequestId: string,
+            spentVaultRetries: Set<string>,
             accessToken: string,
             refusalFallbackMode: RefusalFallbackMode,
             trace?: PerfTrace,
@@ -7749,6 +7775,8 @@ const anthropicAuthPlugin = async (
               undefined,
               relayAffinity ?? undefined,
               !laneStartRequest,
+              undefined,
+              spentVaultRetries,
             )
             if (
               trace &&
@@ -8027,6 +8055,7 @@ const anthropicAuthPlugin = async (
                 relayAffinity ?? undefined,
                 !laneStartRequest,
                 retryFromVault ? { refreshRetry: false } : undefined,
+                spentVaultRetries,
               )
               await requireCurrentNativeActivation(separateLocalLogin)
               init?.signal?.throwIfAborted()
@@ -8400,6 +8429,7 @@ const anthropicAuthPlugin = async (
                     laneStartRequest || retryFromVault
                       ? { refreshRetry: false }
                       : undefined,
+                    spentVaultRetries,
                   )
                   await requireCurrentNativeActivation(separateLocalLogin)
                   const currentRelay =
@@ -10130,6 +10160,11 @@ const anthropicAuthPlugin = async (
             refusalFallbackMode: RefusalFallbackMode
             refusal: ReturnType<typeof createRefusalOwner>
             attemptedPaid: Set<string>
+            /**
+             * Vault credentials whose refresh retries this request has used up.
+             * Later authorizations for them ask the vault once, without waiting.
+             */
+            spentVaultRetries: Set<string>
             refusedOAuth: Set<string>
             fallbackRefusalHeaders: Map<
               string,
@@ -10290,6 +10325,7 @@ const anthropicAuthPlugin = async (
                       input,
                       init,
                       routing.hostRequestId,
+                      routing.spentVaultRetries,
                       '',
                       routing.refusalFallbackMode,
                       trace,
@@ -10340,6 +10376,8 @@ const anthropicAuthPlugin = async (
                     undefined,
                     routing.sessionId ?? undefined,
                     !options?.laneStartRequest,
+                    undefined,
+                    routing.spentVaultRetries,
                   )
                 } catch (error) {
                   if (error instanceof NativeModelPolicyError) continue
@@ -10354,6 +10392,7 @@ const anthropicAuthPlugin = async (
                   input,
                   init,
                   routing.hostRequestId,
+                  routing.spentVaultRetries,
                   scopedAttempt.accessToken,
                   routing.refusalFallbackMode,
                   trace,
@@ -10373,6 +10412,7 @@ const anthropicAuthPlugin = async (
                   input,
                   init,
                   routing.hostRequestId,
+                  routing.spentVaultRetries,
                   account.access ?? '',
                   routing.refusalFallbackMode,
                   trace,
@@ -10610,6 +10650,7 @@ const anthropicAuthPlugin = async (
                 refusalFallbackMode,
                 refusal,
                 attemptedPaid: new Set(),
+                spentVaultRetries: new Set(),
                 refusedOAuth: new Set(),
                 fallbackRefusalHeaders: new Map(),
                 providerBlockers: new Map(),
@@ -10720,6 +10761,7 @@ const anthropicAuthPlugin = async (
                 init?.signal ?? undefined,
                 true,
                 laneStartRequest,
+                requestRouting.spentVaultRetries,
               )
               trace.mark('get_auth', {
                 ms: roundMs(nowMs() - authStart),
@@ -11198,6 +11240,7 @@ const anthropicAuthPlugin = async (
                         input,
                         init,
                         hostRequestId,
+                        requestRouting.spentVaultRetries,
                         '',
                         refusalFallbackMode,
                         trace,
@@ -11803,6 +11846,8 @@ const anthropicAuthPlugin = async (
                           undefined,
                           sessionId,
                           !laneStartRequest,
+                          undefined,
+                          requestRouting.spentVaultRetries,
                         )
                         scopedAttempt = credential.scopedAttempt
                         if (!scopedAttempt)
@@ -11849,6 +11894,7 @@ const anthropicAuthPlugin = async (
                         input,
                         init,
                         hostRequestId,
+                        requestRouting.spentVaultRetries,
                         scopedAttempt?.accessToken ?? selected.access ?? '',
                         refusalFallbackMode,
                         trace,
@@ -12464,6 +12510,7 @@ const anthropicAuthPlugin = async (
                   input,
                   init,
                   hostRequestId,
+                  requestRouting.spentVaultRetries,
                   '',
                   refusalFallbackMode,
                   trace,
@@ -12632,6 +12679,7 @@ const anthropicAuthPlugin = async (
                     init?.signal ?? undefined,
                     false,
                     laneStartRequest,
+                    requestRouting.spentVaultRetries,
                   ),
                 )
                 if (auth.access) {
@@ -12669,6 +12717,7 @@ const anthropicAuthPlugin = async (
                       undefined,
                       undefined,
                       laneStartRequest ? { refreshRetry: false } : undefined,
+                      requestRouting.spentVaultRetries,
                     )
                     const scopedAttempt = credential.scopedAttempt
                     if (!scopedAttempt)
@@ -12680,6 +12729,7 @@ const anthropicAuthPlugin = async (
                       input,
                       init,
                       hostRequestId,
+                      requestRouting.spentVaultRetries,
                       scopedAttempt.accessToken,
                       refusalFallbackMode,
                       trace,
@@ -13269,6 +13319,7 @@ const anthropicAuthPlugin = async (
                     input,
                     init,
                     hostRequestId,
+                    requestRouting.spentVaultRetries,
                     '',
                     refusalFallbackMode,
                     trace,
@@ -13285,6 +13336,7 @@ const anthropicAuthPlugin = async (
                 input,
                 init,
                 hostRequestId,
+                requestRouting.spentVaultRetries,
                 auth.access,
                 refusalFallbackMode,
                 trace,

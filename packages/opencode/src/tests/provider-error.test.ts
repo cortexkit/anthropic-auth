@@ -484,6 +484,7 @@ async function createPlugin(
   owner: BodyOwner,
   client?: NativeCustodyClient | undefined,
   quotaCallPause?: (ms: number) => Promise<void>,
+  vaultClock?: ReturnType<typeof vaultRetryClock>,
 ) {
   const creation = AnthropicAuthPlugin(
     {
@@ -507,6 +508,7 @@ async function createPlugin(
       cacheKeepAggregateRefreshIntervalMs: 0,
       ...(quotaCallPause ? { quotaCallPause } : {}),
       ...(client ? { claustrumScopedConnect: async () => client } : {}),
+      ...(vaultClock ? { vaultClock } : {}),
     },
   )
   lifetimes.trackDetached(creation)
@@ -934,6 +936,184 @@ test('refresh_failed: OC1 lane start refuses instead of sending with a kept rece
   expect(result.text).toContain('Native custody refused: unavailable')
   expect(reads).toBe(2)
   expect(sends).toBe(1)
+})
+
+/**
+ * A vault clock on which the waits between refresh retries take no real time.
+ * A wait of up to a second, the longest gap between retries, moves the clock to
+ * its end as soon as it is requested and runs any longer timer due by then,
+ * such as the overall retry limit. Nothing else moves the clock, so its elapsed
+ * time is exactly the time a request would have spent waiting for the vault.
+ */
+function vaultRetryClock() {
+  const start = Date.now()
+  let now = start
+  const timers = new Map<object, { at: number; run: () => void }>()
+  const setTimeout = ((run: () => void, ms = 0) => {
+    const handle = { unref() {} }
+    const at = now + ms
+    timers.set(handle, { at, run })
+    if (ms <= 1_000)
+      setImmediate(() => {
+        while (timers.has(handle)) {
+          const due = [...timers].sort((a, b) => a[1].at - b[1].at)[0]
+          if (!due || due[1].at > at) break
+          timers.delete(due[0])
+          now = Math.max(now, due[1].at)
+          due[1].run()
+        }
+      })
+    return handle
+  }) as unknown as typeof globalThis.setTimeout
+  const clearTimeout = ((handle: object) => {
+    timers.delete(handle)
+  }) as unknown as typeof globalThis.clearTimeout
+  return {
+    now: () => now,
+    elapsed: () => now - start,
+    setTimeout,
+    clearTimeout,
+  }
+}
+
+const refreshFailure = () =>
+  new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+// One retry budget: the first read, one after 250 ms, one 500 ms later, then
+// one each second until the ten seconds are over.
+const FULL_BUDGET_READS = 12
+
+/** A plugin on a vault clock, whose vault answers every read with `answer`. */
+async function vaultRetryFixture(
+  answer: (input: {
+    credentialId: string
+    elapsed: number
+  }) => 'fail' | 'serve',
+  fallbackId?: string,
+) {
+  const { owner, client } = await vaultFixture()
+  if (fallbackId) {
+    const list = client.listScoped
+    client.listScoped = async (token) => {
+      const listed = await list(token)
+      return {
+        ...listed,
+        view: 'synthetic-two-account-view',
+        rows: listed.rows.flatMap((row) => [
+          row,
+          {
+            ...row,
+            id: fallbackId,
+            accountId: '22222222-2222-4222-8222-222222222222',
+          },
+        ]),
+      }
+    }
+    const runtime = createNativeAccountRuntime({
+      paths: await resolveNativePoolPaths(
+        join(owner.directory, 'anthropic-auth.json'),
+        process.env.OPENCODE_ANTHROPIC_AUTH_STATE_FILE,
+      ),
+      host: 'opencode',
+      vault: { connect: async () => client },
+    })
+    try {
+      await runtime.vault.refresh()
+    } finally {
+      runtime.close()
+    }
+  }
+  const clock = vaultRetryClock()
+  const reads: string[] = []
+  const get = client.getScoped
+  client.getScoped = async (input) => {
+    reads.push(input.credentialId)
+    if (
+      answer({
+        credentialId: input.credentialId,
+        elapsed: clock.elapsed(),
+      }) === 'fail'
+    )
+      throw refreshFailure()
+    return get(input)
+  }
+  const plugin = await createPlugin(owner, client, undefined, clock)
+  const sent: string[] = []
+  owner.network.current = async (_url, init) => {
+    sent.push(authorizationOf(init))
+    return Response.json({ content: [], usage: {} })
+  }
+  const turn = (laneStart = false) =>
+    visible(
+      sendNative(owner, plugin, 'oc1-budget', undefined, false, laneStart),
+    )
+  return { clock, reads, sent, turn }
+}
+
+test('refresh_failed: OC1 waits through one vault retry budget per request, and the next request gets its own', async () => {
+  const records = captureLogs()
+  const { clock, reads, sent, turn } = await vaultRetryFixture(() => 'fail')
+  const refused = {
+    status: undefined,
+    text: 'Native custody refused: unavailable',
+  }
+  expect(await turn()).toEqual(refused)
+  expect(clock.elapsed()).toBe(10_000)
+  // Routing spends the budget; the send still asks the vault, once.
+  expect(reads).toHaveLength(FULL_BUDGET_READS + 1)
+
+  expect(await turn()).toEqual(refused)
+  expect(clock.elapsed()).toBe(20_000)
+  expect(reads).toHaveLength(2 * (FULL_BUDGET_READS + 1))
+  expect(sent).toEqual([])
+  expect(JSON.stringify(records)).not.toContain('refreshFailed')
+})
+
+test('refresh_failed: OC1 gives a fallback account its own full vault retry budget', async () => {
+  const fallback = 'oauth:anthropic:fallback'
+  const { clock, reads, turn } = await vaultRetryFixture(() => 'fail', fallback)
+  expect((await turn()).text).toBe('Native custody refused: unavailable')
+  expect(clock.elapsed()).toBe(20_000)
+  expect(reads.filter((id) => id === fallback)).toHaveLength(FULL_BUDGET_READS)
+  expect(reads.filter((id) => id !== fallback)).toHaveLength(
+    FULL_BUDGET_READS + 1,
+  )
+})
+
+test('refresh_failed: OC1 sends when the vault recovers after the retry budget is spent', async () => {
+  const { clock, sent, turn } = await vaultRetryFixture(({ elapsed }) =>
+    elapsed < 10_000 ? 'fail' : 'serve',
+  )
+  const result = await turn()
+  expect(result.status, result.text).toBe(200)
+  expect(sent).toEqual([`Bearer ${vaultAccess(1)}`])
+  expect(clock.elapsed()).toBe(10_000)
+})
+
+test('refresh_failed: OC1 can still send with a receipt kept from a recovery in the same request', async () => {
+  let recovered = false
+  const { clock, reads, sent, turn } = await vaultRetryFixture(
+    ({ elapsed }) => {
+      if (elapsed < 10_000 || recovered) return 'fail'
+      recovered = true
+      return 'serve'
+    },
+  )
+  const result = await turn()
+  expect(result.status, result.text).toBe(200)
+  expect(sent).toEqual([`Bearer ${vaultAccess(1)}`])
+  expect(clock.elapsed()).toBe(10_000)
+  // The vault failed again for at least one authorization after the recovery.
+  expect(reads.length).toBeGreaterThan(FULL_BUDGET_READS + 1)
+})
+
+test('refresh_failed: OC1 lane start never waits for the vault', async () => {
+  const { clock, reads, sent, turn } = await vaultRetryFixture(() => 'fail')
+  expect((await turn(true)).text).toContain(
+    'Native custody refused: unavailable',
+  )
+  expect(clock.elapsed()).toBe(0)
+  expect(reads).toHaveLength(2)
+  expect(sent).toEqual([])
 })
 
 test('refresh_failed: OC1 Prime evidence refuses a usable kept receipt', async () => {
