@@ -9,6 +9,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - Updated common-auth to 0.73.2.
 - `setup --enroll-only` can now run while OpenCode or Pi is open. It writes only the vault enrollment files: it no longer marks, moves or recovers OpenCode's or Pi's account files, and it stops before enrolling if an earlier move of OpenCode's files stopped partway through.
 - With the log level set to `debug`, each Claude subscription reply logs one line on how it arrived: time to the first byte, and for each part of the reply its number of pieces, its length, how long it took and the longest gap. It contains no reply text.
+- On Pi, summarizing the old part of a chat no longer writes the prompt cache twice after you have changed the effort level in that chat. The messages that stay keep the effort they were sent with.
 
 ## 2.27.0
 

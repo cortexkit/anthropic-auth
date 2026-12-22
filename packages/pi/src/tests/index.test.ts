@@ -1166,14 +1166,14 @@ type EffortBranchEntry = {
   firstKeptEntryId?: string
 }
 
-async function piEffortHarness(suffix: string) {
+async function piEffortHarness(suffix: string, modelId = 'claude-opus-5-5') {
   const branch: EffortBranchEntry[] = []
   const reply = (text: string, timestamp: number): AssistantMessage => ({
     role: 'assistant',
     content: [{ type: 'text', text }],
     api: 'cortexkit-anthropic-messages',
     provider: 'anthropic',
-    model: 'claude-opus-5-5',
+    model: modelId,
     usage: {
       input: 0,
       output: 0,
@@ -1198,12 +1198,12 @@ async function piEffortHarness(suffix: string) {
       thinkingLevel,
     })
   const h = await auditPiPrimaryHarness(suffix, {
-    modelId: 'claude-opus-5-5',
+    modelId,
     getBranch: () => branch,
   })
   const send = async (
     messages: Context['messages'],
-    reasoning: 'high' | 'xhigh' = 'xhigh',
+    reasoning: 'medium' | 'high' | 'xhigh' = 'xhigh',
     onPayload?: SimpleStreamOptions['onPayload'],
   ) => {
     // The full request (not a thread delta) exposes the marker's absolute index.
@@ -1339,6 +1339,116 @@ test('Pi Opus 5.5 can rebase top-level effort after compaction', async () => {
     compacted.body.messages.some((m: { role: string }) => m.role === 'system'),
   ).toBe(false)
 })
+
+/** Everything Anthropic caches, without the breakpoints that move each request. */
+function cachedPrefix(body: Record<string, any>, messages?: number) {
+  return JSON.parse(
+    JSON.stringify(
+      {
+        tools: body.tools,
+        system: body.system.slice(1),
+        effort: body.output_config,
+        messages: body.messages.slice(0, messages).map((message: any) => ({
+          ...message,
+          // A string and a lone text block are the same prompt.
+          content:
+            typeof message.content === 'string'
+              ? [{ type: 'text', text: message.content }]
+              : message.content,
+        })),
+      },
+      (key, value) => (key === 'cache_control' ? undefined : value),
+    ),
+  )
+}
+
+test.each([
+  { model: 'claude-opus-5-6', markers: true },
+  { model: 'claude-opus-5', markers: true },
+  { model: 'claude-sonnet-5', markers: false },
+])(
+  'Pi keeps the cached prefix when a compaction is recorded between two requests of a turn on $model',
+  async ({ model, markers }) => {
+    const h = await piEffortHarness('effort-mid-turn-compaction', model)
+    const second = h.user('second question', 3)
+    const secondAnswer = h.reply('answer at xhigh', 4)
+    const third = h.user('question at medium', 5)
+    h.changeLevel('xhigh')
+    for (const message of [
+      h.user('first question', 1),
+      h.reply('summarized away', 2),
+      second,
+      secondAnswer,
+    ])
+      h.append(message)
+    h.changeLevel('medium')
+    h.append(third)
+    await h.start()
+
+    // Magic Context replaces the old messages in the request first and records
+    // the compaction entry in the session afterwards.
+    const history = [h.user('summary', 3), second, { ...secondAnswer }, third]
+    h.setReply('call_1')
+    const before = await h.send(history, 'medium')
+    h.append(before.answer)
+    h.branch.push({
+      id: 'compaction',
+      type: 'compaction',
+      firstKeptEntryId: h.branch.find((entry) => entry.message === second)?.id,
+    })
+    const result: Context['messages'][number] = {
+      role: 'toolResult',
+      toolCallId: 'call_1',
+      toolName: 'read',
+      content: [{ type: 'text', text: 'file contents' }],
+      isError: false,
+      timestamp: 6,
+    }
+    h.append(result)
+    history.push(before.answer, result)
+    h.setReply('answer')
+    const after = await h.send(history, 'medium')
+
+    expect(cachedPrefix(after.body, before.body.messages.length)).toEqual(
+      cachedPrefix(before.body),
+    )
+    const marks = (body: Record<string, any>) =>
+      body.messages.flatMap((message: any, index: number) =>
+        message.role === 'system'
+          ? [[index, message.output_config.effort]]
+          : [],
+      )
+    expect(before.body.output_config).toEqual({
+      effort: markers ? 'xhigh' : 'medium',
+    })
+    expect(marks(before.body)).toEqual(markers ? [[3, 'medium']] : [])
+
+    // A later level change adds its own marker and keeps everything before it.
+    h.append(after.answer)
+    await h.settle()
+    h.changeLevel('high')
+    const fourth = h.user('question at high', 7)
+    h.append(fourth)
+    history.push(after.answer, fourth)
+    await h.start()
+    const changed = await h.send(history, 'high')
+    if (markers)
+      expect(cachedPrefix(changed.body, after.body.messages.length)).toEqual(
+        cachedPrefix(after.body),
+      )
+    expect(changed.body.output_config).toEqual({
+      effort: markers ? 'xhigh' : 'high',
+    })
+    expect(marks(changed.body)).toEqual(
+      markers
+        ? [
+            [3, 'medium'],
+            [changed.body.messages.length - 2, 'high'],
+          ]
+        : [],
+    )
+  },
+)
 
 test('Pi sends the marker when onPayload removes an older assistant', async () => {
   const h = await piEffortHarness('effort-on-payload')
