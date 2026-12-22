@@ -1897,7 +1897,11 @@ test('Pi billing lineage follows the user turn across tool iterations and retrie
   )
 })
 
-const row = (id: string, accountId: string): ScopedInventoryRow => ({
+const row = (
+  id: string,
+  accountId: string,
+  recordVersion = 1,
+): ScopedInventoryRow => ({
   id,
   accountId,
   credentialType: 'oauth',
@@ -1909,9 +1913,14 @@ const row = (id: string, accountId: string): ScopedInventoryRow => ({
   refreshAdapter: 'anthropic',
   operations: ['read'],
   state: 'active',
-  recordVersion: 1,
+  recordVersion,
   createdAtMs: null,
 })
+/** The same record, newer, naming another account. */
+const renamed = (from: ScopedInventoryRow | undefined, accountId: string) => {
+  if (!from) throw new Error('Missing vault record')
+  return row(from.id, accountId, from.recordVersion + 1)
+}
 async function fixture(
   mode: 'main-first' | 'fallback-first' | 'sticky-balanced' = 'main-first',
   relay = false,
@@ -2013,16 +2022,15 @@ async function fixture(
     }),
     getScoped: async (input) => {
       gets.push(input)
-      const accountId = rows.find(
-        (entry) => entry.id === input.credentialId,
-      )?.accountId
+      const listed = rows.find((entry) => entry.id === input.credentialId)
+      const accountId = listed?.accountId
       const material = `vault-test-access-${gets.length}`
       if (accountId) issuedBearers.set(`Bearer ${material}`, accountId)
       return {
         credentialId: input.credentialId,
         accountId,
         material,
-        recordVersion: gets.length,
+        recordVersion: gets.length + (listed?.recordVersion ?? 1) - 1,
         expiresAtMs: Date.now() + 600_000,
       }
     },
@@ -2401,7 +2409,7 @@ async function stickyContinueFixture({
   }
   let mainRebound = false
   const rebindMain = async (accountId: string) => {
-    f.rows[0] = row(routingMain.credential_id, accountId)
+    f.rows[0] = renamed(f.rows[0], accountId)
     await runtime.vault.refresh()
   }
   const encodings: (string | null)[] = []
@@ -3312,7 +3320,7 @@ test('Pi serves, warms and counts a request authorized while the vault adds its 
   f.client.getScoped = async (input) => {
     f.client.getScoped = get
     const answer = await get(input)
-    f.rows[0] = row('oauth:anthropic', longer)
+    f.rows[0] = renamed(f.rows[0], longer)
     await service.vault.refresh()
     return answer
   }

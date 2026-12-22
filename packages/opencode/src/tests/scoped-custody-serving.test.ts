@@ -1834,14 +1834,16 @@ const addedOrganization = 'aaaaaaaa-2222-4333-8444-555555555555'
 const withOrganization = (row: ScopedInventoryRow): ScopedInventoryRow => ({
   ...row,
   accountId: `${row.accountId}:${addedOrganization}`,
+  recordVersion: row.recordVersion + 1,
 })
+const bearerOf = (row: ScopedInventoryRow) =>
+  `Bearer ${row.id}-v${row.recordVersion}`
 
 /** A vault with two logins whose listed account ids can change during a run. */
 async function accountIdSeat(prefix: string, routing: string, floor = false) {
   const { root, plugins } = await startBody(prefix)
   const vault = {
     rows: [mainRow, workRow],
-    version: 1,
     /** Runs after the vault has read a credential, before it answers. */
     beforeAnswer: undefined as (() => Promise<void>) | undefined,
   }
@@ -1868,11 +1870,13 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
       grantTuples: undefined,
     }),
     getScoped: async ({ credentialId }) => {
+      const row = vault.rows.find(({ id }) => id === credentialId)
+      if (!row) throw new Error('Unknown credential')
       const answer = {
         credentialId,
-        accountId: vault.rows.find((row) => row.id === credentialId)?.accountId,
-        material: `${credentialId}-v${vault.version}`,
-        recordVersion: vault.version,
+        accountId: row.accountId,
+        material: `${credentialId}-v${row.recordVersion}`,
+        recordVersion: row.recordVersion,
         expiresAtMs: now + 3_600_000,
       }
       await vault.beforeAnswer?.()
@@ -1953,10 +1957,14 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
     sent,
     net,
     open,
-    /** The vault lists the longer ids, and a background poll saves them. */
+    /** The vault updates one record at a time, and a poll saves each list. */
     async addOrganizations() {
-      vault.rows = vault.rows.map(withOrganization)
-      await publishScopedRoster(fixture, client)
+      for (const changed of vault.rows) {
+        vault.rows = vault.rows.map((row) =>
+          row === changed ? withOrganization(row) : row,
+        )
+        await publishScopedRoster(fixture, client)
+      }
     },
   }
 }
@@ -1975,9 +1983,8 @@ for (const when of ['while OpenCode 1 runs', 'after a restart'] as const) {
         : undefined
     await host.send('ses_account_id_work')
     f.net.reply = undefined
-    const pinned = f.sent.at(-1)?.bearer
     await host.send('ses_account_id_work')
-    expect(f.sent.at(-1)?.bearer).toBe(pinned!)
+    expect(f.sent.at(-1)?.bearer).toBe(bearerOf(workRow))
 
     if (when === 'after a restart') await host.dispose()
     await f.addOrganizations()
@@ -1985,9 +1992,10 @@ for (const when of ['while OpenCode 1 runs', 'after a restart'] as const) {
     f.sent.length = 0
     await host.warmAfter(56)
     await host.warmAfter(0)
-    expect(f.sent).toEqual([{ bearer: pinned!, warm: true }])
+    const work = bearerOf(withOrganization(workRow))
+    expect(f.sent).toEqual([{ bearer: work, warm: true }])
     expect((await host.send('ses_account_id_work')).status).toBe(200)
-    expect(f.sent.at(-1)).toEqual({ bearer: pinned!, warm: false })
+    expect(f.sent.at(-1)).toEqual({ bearer: work, warm: false })
   })
 
   test(`saved usage still keeps main under its limit after the vault adds organizations ${when}`, async () => {
@@ -2001,9 +2009,8 @@ for (const when of ['while OpenCode 1 runs', 'after a restart'] as const) {
         seven_day: { utilization: 10, resets_at: reset },
       })
     }
-    const work = `Bearer ${workRow.id}-v1`
     expect((await host.send('ses_account_id_limit')).status).toBe(200)
-    expect(f.sent.map(({ bearer }) => bearer)).toEqual([work])
+    expect(f.sent.map(({ bearer }) => bearer)).toEqual([bearerOf(workRow)])
 
     if (when === 'after a restart') await host.dispose()
     await f.addOrganizations()
@@ -2012,7 +2019,9 @@ for (const when of ['while OpenCode 1 runs', 'after a restart'] as const) {
     if (when === 'after a restart') host = await f.open()
     f.sent.length = 0
     expect((await host.send('ses_account_id_limit')).status).toBe(200)
-    expect(f.sent.map(({ bearer }) => bearer)).toEqual([work])
+    expect(f.sent.map(({ bearer }) => bearer)).toEqual([
+      bearerOf(withOrganization(workRow)),
+    ])
   })
 }
 
@@ -2067,8 +2076,8 @@ for (const warmed of [false, true])
       )
       return response
     }
-    const main = `Bearer ${mainRow.id}-v1`
     expect((await host.send('ses_account_id_race')).status).toBe(200)
+    const main = bearerOf(withOrganization(mainRow))
     expect(f.sent).toEqual([{ bearer: main, warm: false }])
     await getPluginTestHandles(host.plugin).drainDispatchWork()
     await host.warmAfter(56)
@@ -2088,16 +2097,15 @@ test('a request in flight while the vault adds its organization retries its 401'
   const f = await accountIdSeat('opencode-account-id-', 'main-first')
   const host = await f.open()
   f.net.reply = async (bearer) => {
-    if (bearer !== `Bearer ${mainRow.id}-v1`) return undefined as never
-    f.vault.version = 2
+    if (bearer !== bearerOf(mainRow)) return undefined as never
     await f.addOrganizations()
     return new Response('expired', { status: 401 })
   }
   expect((await host.send('ses_account_id_401')).status).toBe(200)
   expect(f.sent.map(({ bearer }) => bearer)).toEqual([
-    `Bearer ${mainRow.id}-v1`,
-    `Bearer ${mainRow.id}-v2`,
+    bearerOf(mainRow),
+    bearerOf(withOrganization(mainRow)),
   ])
   expect((await host.send('ses_account_id_401')).status).toBe(200)
-  expect(f.sent.at(-1)?.bearer).toBe(`Bearer ${mainRow.id}-v2`)
+  expect(f.sent.at(-1)?.bearer).toBe(bearerOf(withOrganization(mainRow)))
 })
