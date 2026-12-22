@@ -199,6 +199,12 @@ for (const host of ['opencode', 'pi'] as const) {
       expect(f.opens()).toBe(0)
       expect(calls.length).toBeGreaterThan(0)
       const allowed = new Set([...Object.values(enrollment), journal])
+      // The spies see the whole process. An earlier test's file lock can still
+      // look for its eviction marker for a few milliseconds after that test.
+      const otherTestsPath = (path: string) =>
+        path.startsWith(join(tmpdir(), '')) &&
+        !path.startsWith(f.root) &&
+        path.includes('.lock.')
       const reads = new Set([
         'access',
         'lstat',
@@ -209,7 +215,9 @@ for (const host of ['opencode', 'pi'] as const) {
       ])
       expect(
         calls.filter(
-          ({ operation, path }) => !reads.has(operation) || !allowed.has(path),
+          ({ operation, path }) =>
+            (!reads.has(operation) || !allowed.has(path)) &&
+            !otherTestsPath(path),
         ),
       ).toEqual([])
     })
