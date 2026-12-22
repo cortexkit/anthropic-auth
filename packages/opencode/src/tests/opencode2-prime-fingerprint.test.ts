@@ -10,9 +10,11 @@ import {
   primeAccountMarkerDir,
   resolveNativePoolPaths,
   runNativeMigration,
+  startCatalogTrust,
 } from '@cortexkit/anthropic-auth-core'
 import { fingerprintOf } from '@cortexkit/common-auth/store'
 import { nativeQuotaCodec } from '../../../core/src/native-quota-codec.ts'
+import { catalogTrustFixture } from '../../../core/src/tests/catalog-trust-fixture.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { tokenFingerprint } from '../../../core/src/token-fingerprint.ts'
 import { createNativePrime } from '../v2/prime.ts'
@@ -231,6 +233,28 @@ test('a due OC2 account fires once through the real Prime manager', async () => 
     (row) => row.id === 'main',
   )
   expect(account?.prime?.count).toBe(1)
+})
+
+test('OC2 Prime sends nothing while the model catalog is withdrawn', async () => {
+  const trust = await catalogTrustFixture(startCatalogTrust)
+  try {
+    await trust.publish('withdrawn')
+    const { manager, tokens } = await fixture()
+    const evidence = await manager.options.getAccountEvidence('main')
+    if (!evidence) throw new Error('Expected a bound Prime account')
+    expect(await manager.options.sendPrime('main', evidence)).toMatchObject({
+      ok: false,
+    })
+    await manager.tick()
+    expect(tokens).toEqual([])
+    await trust.publish('verified')
+    expect(await manager.options.sendPrime('main', evidence)).toMatchObject({
+      ok: true,
+    })
+    expect(tokens).toHaveLength(1)
+  } finally {
+    await trust.dispose()
+  }
 })
 
 test('OC2 Prime respects the usage API cooldown from a non-Prime check', async () => {

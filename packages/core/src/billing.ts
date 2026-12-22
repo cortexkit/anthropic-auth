@@ -5,6 +5,7 @@ import {
   reportRouting,
 } from '@cortexkit/common-auth/routing-accessor'
 import type { CacheChain } from './cache-chain.ts'
+import { CatalogTrustRefusal } from './catalog-trust-guard.ts'
 import { logger, shouldEmit } from './logger.ts'
 import type { createRefusalBillingFacts } from './refusal-fallback-billing.ts'
 import { createServerFallbackBilling } from './server-fallback.ts'
@@ -500,7 +501,9 @@ export async function withAnthropicBilling(
   try {
     response = await send()
   } catch (error) {
-    reportAnthropicBillingFailure(input)
+    // This refusal comes from the sender's own last check: nothing was sent.
+    if (!(error instanceof CatalogTrustRefusal))
+      reportAnthropicBillingFailure(input)
     throw error
   }
   return observeAnthropicBillingResponse(input, response)

@@ -2,11 +2,13 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import {
   type CacheKeepRealTurn,
+  CatalogTrustRefusal,
   clampHostRetryMs,
   hostRetryResponse,
   type RoutingRefusalError,
   runWithRequestSignal,
   withCacheKeepRealTurn,
+  withCatalogTrustRefusal,
   withSessionCacheReportHandoff,
 } from '@cortexkit/anthropic-auth-core'
 import { hasVaultHost } from '@cortexkit/common-auth/claustrum'
@@ -65,7 +67,7 @@ export async function installNativeAnthropic<Q, P>(
   const retryWait = new AsyncLocalStorage<{
     hostRequestId: string
     terminalDelay?: number
-    refusal?: RoutingRefusalError
+    refusal?: RoutingRefusalError | CatalogTrustRefusal
   }>()
   const retryScopeKey = (input: {
     sessionID: string
@@ -127,9 +129,15 @@ export async function installNativeAnthropic<Q, P>(
           request.localReply = true
         return choice
       } catch (error) {
-        if (!retry || !isRetryRoutingRefusal(error)) throw error
+        if (
+          !retry ||
+          !(
+            isRetryRoutingRefusal(error) || error instanceof CatalogTrustRefusal
+          )
+        )
+          throw error
         // Common-auth catches chooser errors in retry hooks and leaves the
-        // host's retry in place. Stop it to surface the routing refusal.
+        // host's retry in place. Stop it to surface the refusal.
         retry.refusal = error
         return { hostRetry: 'veto' }
       }
@@ -379,7 +387,9 @@ export async function installNativeAnthropic<Q, P>(
         try {
           const result = await runWithRequestSignal(signal, () =>
             requestFinisher.run(completion, () =>
-              withCacheKeepRealTurn(turn, async () => callback(draft)),
+              withCacheKeepRealTurn(turn, () =>
+                withCatalogTrustRefusal(async () => callback(draft)),
+              ),
             ),
           )
           completed = true

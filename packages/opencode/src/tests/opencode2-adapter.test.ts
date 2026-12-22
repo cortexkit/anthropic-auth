@@ -45,6 +45,10 @@ import type {
   OpenCode2AuthAdapter,
   RequestScope,
 } from '@cortexkit/common-auth/opencode2'
+import {
+  catalogTrustFixture,
+  WITHDRAWN,
+} from '../../../core/src/tests/catalog-trust-fixture.ts'
 import { BILLING_LINEAGE_REQUEST_HEADER } from '../billing-lineage'
 import {
   EFFORT_PLAN_REQUEST_HEADER,
@@ -1642,6 +1646,41 @@ test('OpenCode 2 client fallback authorizes its resend for the request that made
     ).toEqual(['request-b'])
   } finally {
     native.dispose()
+  }
+})
+
+test('OpenCode 2 keeps the refused reply when the catalog is withdrawn before the fallback send', async () => {
+  const trust = await catalogTrustFixture(core.startCatalogTrust)
+  let sends = 0
+  const { source } = makeSource({
+    authorizeAccount: () =>
+      oauth('origin-oauth-bearer', { custody: 'local', receipt: 'local:1' }),
+  })
+  const native = createNativeAnthropicAdapter({
+    source,
+    fetch: (async () => {
+      sends++
+      return fallbackReply(FALLBACK_TARGET)
+    }) as unknown as typeof fetch,
+  })
+  try {
+    await trust.publish('verified')
+    const { attempt, final } = await new Host(native.adapter).run(
+      scopeOf({ modelID: FALLBACK_SOURCE }),
+      hostRequest({ ...sonnetPayload(), model: FALLBACK_SOURCE, stream: true }),
+    )
+    await trust.publish('withdrawn')
+    const response = await native.adapter.rewriteResponse?.({
+      ...attempt,
+      attempt,
+      request: final,
+      response: fallbackReply(FALLBACK_SOURCE, true),
+    })
+    expect(await response?.text()).toContain('"stop_reason":"refusal"')
+    expect(sends).toBe(0)
+  } finally {
+    native.dispose()
+    await trust.dispose()
   }
 })
 
@@ -6838,6 +6877,85 @@ test('OC2 thread resend bills nothing when a host authority change refuses it be
   } finally {
     native.dispose()
     delete process.env.CORTEXKIT_VAULT_HOST
+  }
+})
+
+test('OC2 answers a refused thread resend with a final 400 and sends nothing', async () => {
+  const trust = await catalogTrustFixture(core.startCatalogTrust)
+  let sends = 0
+  const reports: core.AnthropicBillingReport[] = []
+  const { source } = makeSource({
+    authorize: () =>
+      oauth(
+        'synthetic-thread-vault',
+        { custody: 'vault', receipt: 'thread', version: 7 },
+        {
+          dispatch: { kind: 'direct' },
+          // The rejection turns threads off for this account in the whole
+          // process, so it needs an account no other test uses.
+          identity: {
+            ...IDENTITY,
+            accountIdentity: '7f3c2a10-5b1e-4d0c-9a51-3f5f3c1d2e4b',
+          },
+        },
+      ),
+    billingRequest: (input) => ({
+      sessionId: input.sessionID,
+      credentialId: 'synthetic-credential-row',
+      requestKind: input.kind,
+      model: input.modelID,
+      onReport: (report) => reports.push(report),
+    }),
+  })
+  const native = createNativeAnthropicAdapter({
+    source,
+    fetch: Object.assign(
+      async () => {
+        sends++
+        return new Response('unexpected resend', { status: 500 })
+      },
+      { preconnect: fetch.preconnect },
+    ),
+  })
+  const host = new Host(native.adapter)
+  const payload = {
+    model: 'claude-sonnet-5',
+    stream: true,
+    messages: [{ role: 'user', content: `first ${'x'.repeat(9000)}` }],
+  }
+  try {
+    await trust.publish('verified')
+    const sent = await host.run(scopeOf(), hostRequest(payload))
+    await trust.publish('withdrawn')
+    const response = await native.adapter.rewriteResponse?.({
+      ...sent.attempt,
+      attempt: sent.attempt,
+      request: sent.final,
+      response: Response.json(
+        {
+          type: 'error',
+          error: {
+            type: 'invalid_request_error',
+            message: 'thread: Extra inputs are not permitted',
+          },
+        },
+        { status: 400, headers: { 'request-id': 'req_thread_refused' } },
+      ),
+    } as never)
+    expect(response?.status).toBe(400)
+    expect(await response?.json()).toEqual({
+      type: 'error',
+      error: { type: 'invalid_request_error', message: WITHDRAWN },
+    })
+    expect(sends).toBe(0)
+    expect(native.heldRedactorCount).toBe(0)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(reports.filter(({ outcome }) => outcome === 'failed')).toHaveLength(
+      1,
+    )
+  } finally {
+    native.dispose()
+    await trust.dispose()
   }
 })
 

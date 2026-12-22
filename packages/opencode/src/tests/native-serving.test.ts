@@ -49,6 +49,7 @@ import {
   sessionCacheActivity,
   setLogLevel,
   setRelocationMoveEnabledForTests,
+  startCatalogTrust,
   stickyRouteFamilyForModel,
 } from '@cortexkit/anthropic-auth-core'
 import { mutateVaultRoster } from '@cortexkit/common-auth/claustrum'
@@ -60,6 +61,11 @@ import {
   toNativeQuotaMap,
 } from '../../../core/src/native-quota-codec.ts'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
+import {
+  catalogTrustFixture,
+  UNCHECKED,
+  WITHDRAWN,
+} from '../../../core/src/tests/catalog-trust-fixture.ts'
 import {
   holdRefreshJoin,
   observeRefreshJoin,
@@ -5390,4 +5396,144 @@ test('OC1 OAuth: ANTHROPIC_BASE_URL on a foreign origin is refused', async () =>
   })
   await expectDestinationRefusal(await sendNative(plugin), upstream.origin)
   expect(upstream.received).toEqual([])
+})
+
+async function servingWithCatalogTrust() {
+  const trust = await catalogTrustFixture(startCatalogTrust)
+  lifetimes.deferCleanup(() => trust.dispose())
+  const fixture = await migrateServingFixture('claustrum')
+  const plugin = await createPlugin({
+    claustrumScopedConnect: async () => fixture.scopedClient,
+  })
+  return {
+    trust,
+    fixture,
+    plugin,
+    sent: () =>
+      fixture.records.filter((record) => record.url.includes('/v1/messages')),
+  }
+}
+
+async function expectCatalogRefusal(response: Response, message: string) {
+  // OpenCode 1 never retries a 400.
+  expect(response.status).toBe(400)
+  expect(await response.json()).toEqual({
+    type: 'error',
+    error: { type: 'invalid_request_error', message },
+  })
+}
+
+test('OC1 refuses every kind of request once the model catalog is withdrawn', async () => {
+  const { trust, fixture, plugin, sent } = await servingWithCatalogTrust()
+  await trust.publish('verified')
+  expect((await sendNative(plugin)).status).toBe(200)
+  expect(sent()).toHaveLength(1)
+  const reads = fixture.authorizedGets.length
+
+  await trust.publish('withdrawn')
+  await expectCatalogRefusal(await sendNative(plugin), WITHDRAWN)
+  await expectCatalogRefusal(
+    await sendNative(plugin, undefined, undefined, true, undefined, {
+      [LANE_START_REQUEST_HEADER]: '1',
+    }),
+    WITHDRAWN,
+  )
+  // A title request has no session affinity header.
+  const options = await load(plugin, async () =>
+    custodyTombstoneOAuth('anthropic'),
+  )
+  await expectCatalogRefusal(
+    await requestFetch(options)('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'claude-haiku-4-5', messages: [] }),
+    }),
+    WITHDRAWN,
+  )
+  await trust.publish('verified', 'b'.repeat(32))
+  await expectCatalogRefusal(await sendNative(plugin), WITHDRAWN)
+  await trust.publish('missing')
+  await expectCatalogRefusal(await sendNative(plugin), UNCHECKED)
+
+  expect(sent()).toHaveLength(1)
+  expect(fixture.authorizedGets).toHaveLength(reads)
+})
+
+test('OC1 does not resend after a 401 when the catalog was withdrawn meanwhile', async () => {
+  const { trust, fixture, plugin, sent } = await servingWithCatalogTrust()
+  await trust.publish('verified')
+  network.mockImplementation(async (input, init) => {
+    const response = await fixture.fetchProvider(input, init)
+    if (!String(input).includes('/v1/messages')) return response
+    fixture.rotateVault()
+    await trust.publish('withdrawn')
+    return Response.json(
+      { type: 'error', error: { type: 'authentication_error', message: 'no' } },
+      { status: 401, headers: { 'request-id': 'req_catalog' } },
+    )
+  })
+  await expectCatalogRefusal(await sendNative(plugin), WITHDRAWN)
+  expect(sent()).toHaveLength(1)
+})
+
+test('OC1 keep-warm and Prime send nothing while the catalog is withdrawn', async () => {
+  const { trust, fixture, plugin, sent } = await servingWithCatalogTrust()
+  await trust.publish('withdrawn')
+  await load(plugin, async () => custodyTombstoneOAuth('anthropic'))
+  const { cacheKeepManager, primeManager } = getPluginTestHandles(plugin)
+  if (!(cacheKeepManager instanceof CacheKeepManager))
+    throw new Error('No CacheKeep manager')
+  if (!(primeManager instanceof PrimeManager))
+    throw new Error('No Prime manager')
+  expect(
+    await cacheKeepManager.prewarmNow({
+      sessionId: 'catalog-trust-warm',
+      url: 'https://api.anthropic.com/v1/messages',
+      headers: new Headers(),
+      bodyText: cacheKeepPrewarmBody,
+      oauthAccountId: 'main',
+    }),
+  ).toEqual({ ok: false, refused: true, reason: 'catalog-withdrawn' })
+
+  const runtime = createNativeAccountRuntime({
+    paths: fixture.paths,
+    host: 'opencode',
+  })
+  try {
+    await runtime.updateSettings((settings) => ({
+      ...settings,
+      prime: { enabled: true },
+    }))
+  } finally {
+    runtime.close()
+  }
+  network.mockImplementation(async (input, init) =>
+    String(input).includes('/api/oauth/usage')
+      ? Response.json({
+          five_hour: {
+            utilization: 0,
+            resets_at: new Date(Date.now() - 120_000).toISOString(),
+          },
+          seven_day: {
+            utilization: 0,
+            resets_at: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+          },
+        })
+      : fixture.fetchProvider(input, init),
+  )
+  await primeManager.tick()
+  expect(sent()).toEqual([])
+  await trust.publish('verified')
+  await primeManager.tick()
+  expect(sent()).toHaveLength(1)
+  primeManager.stop()
+})
+
+test('OC1 sends the same bytes with a trusted catalog as without the variables', async () => {
+  const { trust, plugin, sent } = await servingWithCatalogTrust()
+  trust.launchWithout()
+  expect((await sendNative(plugin)).status).toBe(200)
+  await trust.publish('verified')
+  expect((await sendNative(plugin)).status).toBe(200)
+  expect(sent()).toHaveLength(2)
+  expect(sent()[1]).toEqual(sent()[0]!)
 })

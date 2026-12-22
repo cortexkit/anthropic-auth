@@ -47,6 +47,7 @@ import {
   sessionCacheActivity,
   setLogLevel,
   signRequestBody,
+  startCatalogTrust,
 } from '@cortexkit/anthropic-auth-core'
 import {
   type Attempt,
@@ -60,6 +61,7 @@ import {
   toNativeQuotaMap,
 } from '../../../core/src/native-quota-codec'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
+import { catalogTrustFixture } from '../../../core/src/tests/catalog-trust-fixture.ts'
 import * as wireTransform from '../transform'
 import * as nativeAdapters from '../v2/adapter'
 import {
@@ -1294,6 +1296,41 @@ test.each([200, 429])(
     expect(quota?.five_hour?.remainingPercent).toBe(status === 200 ? 75 : 0)
   },
 )
+
+test('OpenCode 2 keep-warm stops finally when the model catalog is withdrawn', async () => {
+  const trust = await catalogTrustFixture(startCatalogTrust)
+  cleanups.push(() => trust.dispose())
+  await trust.publish('verified')
+  const f = await fixture()
+  await (await f.live()).text()
+  f.due()
+  await f.timers.fire()
+  expect(f.sent).toHaveLength(1)
+  await (await f.live()).text()
+  // The catalog is withdrawn after the scheduler's own check, while the warm
+  // reserves its slot.
+  const { reserveWarmDispatch } = CacheKeepManager.prototype
+  const reserve = spyOn(
+    CacheKeepManager.prototype,
+    'reserveWarmDispatch',
+  ).mockImplementation(async function (
+    this: CacheKeepManager,
+    ...args: unknown[]
+  ) {
+    await trust.publish('withdrawn')
+    return Reflect.apply(reserveWarmDispatch, this, args)
+  })
+  cleanups.push(() => reserve.mockRestore())
+  f.due()
+  await f.timers.fire()
+  expect(reserve).toHaveBeenCalledTimes(1)
+  expect(f.sent).toHaveLength(1)
+  // The target is gone, so nothing tries it again.
+  f.due()
+  await f.timers.fire()
+  expect(reserve).toHaveBeenCalledTimes(1)
+  expect(f.sent).toHaveLength(1)
+})
 
 test('OpenCode 2 refuses a reserved warm before dispatch without billing it', async () => {
   const reports: unknown[] = []

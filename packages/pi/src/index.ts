@@ -23,6 +23,7 @@ import {
   readNativeEnrollmentMode,
   resolveClaudeModelCapabilities,
   sessionCacheActivity,
+  startCatalogTrust,
 } from '@cortexkit/anthropic-auth-core'
 import type {
   Api,
@@ -134,6 +135,7 @@ export default async function cortexKitPiAnthropicAuth(
     quotaWait?: PiQuotaWaitOptions
   } = {},
 ) {
+  startCatalogTrust()
   const modelFacts = await readModelFacts()
   const storagePath = getPiAccountStoragePath()
   const quotaWait = options.quotaWait

@@ -20,6 +20,10 @@ import type {
   CacheKeepStopReason,
   CacheKeepTrackedSession,
 } from './cachekeep-registry.ts'
+import {
+  CatalogTrustRefusal,
+  requireCatalogTrust,
+} from './catalog-trust-guard.ts'
 import { signRequestBody, stripBillingLineageFromBody } from './cch.ts'
 import { orderClaudeCodeBody } from './claude-code.ts'
 import { dumpDirectRequest, dumpResponseArtifact } from './dump.ts'
@@ -2633,6 +2637,7 @@ export class CacheKeepManager {
         }
       }
 
+      await requireCatalogTrust()
       const fetchImpl =
         this.options.fetchForTarget?.(target, attempt) ??
         this.options.fetchImpl ??
@@ -2678,6 +2683,7 @@ export class CacheKeepManager {
           if (!this.options.deferWarmReservation)
             await this.reserveWarmDispatch(target)
         }
+        await requireCatalogTrust()
         ensureActive()
         const scope = createProviderErrorResponseScope(
           cacheKeepSentCredentials(attemptHeaders),
@@ -2735,6 +2741,7 @@ export class CacheKeepManager {
         } catch (error) {
           if (
             error instanceof CacheKeepWarmRefusal ||
+            error instanceof CatalogTrustRefusal ||
             isCacheKeepWarmWait(error) ||
             nativeAccountRefusal(error)
           ) {
@@ -2861,6 +2868,8 @@ export class CacheKeepManager {
         return { ok: false, skipped: true, reason: 'wait' }
       if (error instanceof CacheKeepWarmRefusal)
         return { ok: false, refused: true, reason: error.reason }
+      if (error instanceof CatalogTrustRefusal)
+        return { ok: false, refused: true, reason: `catalog-${error.reason}` }
       const failure = classifyCacheKeepFailure(error, stage, responseStatus)
       const refusal = nativeAccountRefusal(error)
       if (refusal)
