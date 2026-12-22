@@ -32,6 +32,7 @@ import {
   nativeLocalPoolBindingMatches,
 } from './pool-binding.ts'
 import type { NativePoolPaths } from './pool-paths.ts'
+import { withEarlierVaultLimits } from './vault-account-limits.ts'
 
 /** Display and policy metadata, not evidence that a presented token was accepted for this account. */
 export interface NativeAccountView {
@@ -883,11 +884,11 @@ export function projectNativeAccountViews(input: {
             lastUsed: row.lastUsed,
           },
     )
-  const policyStorage: AccountStorage = {
+  const policyStorage: AccountStorage = withEarlierVaultLimits({
     version: 1,
     ...settings,
     accounts: fallbacks,
-  }
+  })
   // User-file-only preferences belong in request policy, not in the
   // legacy settings whitelist used by account-store writes and migration.
   const userRouting = input.settings.routing as AccountStorage['routing']

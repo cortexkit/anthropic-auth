@@ -1,11 +1,20 @@
 import { expect } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { writeFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { mutateVaultRoster } from '@cortexkit/common-auth/claustrum'
+import {
+  mutateVaultRoster,
+  vaultRouteId,
+} from '@cortexkit/common-auth/claustrum'
 import { savedAccountIs } from '../account-identity.ts'
-import { type OAuthQuotaSnapshot, QUOTA_URL } from '../accounts.ts'
+import {
+  getKillswitchConfig,
+  getKillswitchThresholdsForAccount,
+  type OAuthQuotaSnapshot,
+  QUOTA_URL,
+} from '../accounts.ts'
 import { cacheKeepAccountMatches } from '../cachekeep.ts'
+import { executeKillswitchCommand } from '../killswitch.ts'
 import {
   type NativeAccountRuntime,
   nativeAccountPolicy,
@@ -23,6 +32,7 @@ import {
   routingWarmCredential,
 } from '../routing-relay.ts'
 import { StickySessionRouter } from '../sticky-routing.ts'
+import { withEarlierVaultLimits } from '../vault-account-limits.ts'
 import { createTestLifetimeSuite } from './test-lifetime.ts'
 import {
   mainCredential,
@@ -729,4 +739,140 @@ test('a saved warm-up matches its login by credential and account', () => {
   expect(cacheKeepAccountMatches(person, `${person}:${org}`)).toBe(true)
   expect(cacheKeepAccountMatches(undefined, undefined)).toBe(true)
   expect(cacheKeepAccountMatches(person, undefined)).toBe(false)
+})
+
+/** Limits an older plugin saved before the vault named the organization. */
+async function earlierLimits(
+  runtime: NativeAccountRuntime,
+  accounts: Readonly<Record<string, number>>,
+) {
+  const written = await runtime.updateSettings((settings) => {
+    settings.killswitch = {
+      enabled: true,
+      main: { five_hour: 5, seven_day: 0, scoped: 0 },
+      accounts: Object.fromEntries(
+        Object.entries(accounts).map(([id, five_hour]) => [
+          id,
+          { five_hour, seven_day: 0, scoped: 0 },
+        ]),
+      ),
+    }
+    return settings
+  })
+  expect(written.outcome).toBe('updated')
+}
+
+for (const mode of ['user-file', 'legacy'] as const)
+  test(`limits saved under the route id from before the organization still apply (${mode} settings)`, async () => {
+    const f = await vaultAccountFixture(deferCleanup, long)
+    const earlier = vaultRouteId(workCredential, other)
+    const text = JSON.stringify({
+      killswitch_enabled: true,
+      killswitch_account_floors: [
+        {
+          account: earlier,
+          host: 'both',
+          five_hour: 60,
+          seven_day: 0,
+          scoped: 0,
+        },
+      ],
+    })
+    if (mode === 'user-file') await writeFile(f.settingsFile, text)
+    const runtime = f.open(
+      mode === 'user-file' ? await f.openSettings() : undefined,
+    )
+    await runtime.vault.refresh()
+    const work = (await account(runtime, workCredential)).id
+    expect(work).not.toBe(earlier)
+    await runtime.fetchQuota(work, usage(50, 10).send)
+    await runtime.drainQuotaPublications()
+    if (mode === 'legacy') await earlierLimits(runtime, { [earlier]: 60 })
+
+    const view = await runtime.read()
+    const row = view.accounts.find((item) => item.id === work)
+    if (!row) throw new Error('Missing account')
+    expect(nativeAccountPolicy(row, view)).toMatchObject({
+      quotaPolicyLimits: ['killswitch'],
+    })
+    // Every reader sees one answer: the request policy, the policy resolved for
+    // one model, and the status table.
+    const resolved = runtime.resolveSettings?.(
+      view.policyStorage,
+      'claude-sonnet-5',
+    )
+    for (const storage of [view.policyStorage, resolved ?? null])
+      expect(getKillswitchThresholdsForAccount(storage, work).five_hour).toBe(
+        60,
+      )
+    expect(
+      executeKillswitchCommand({
+        argumentsText: '',
+        config: getKillswitchConfig(view.policyStorage),
+        accountIds: [work],
+      }).text,
+    ).toContain(`| ${work} | ≥ 60%`)
+    if (mode === 'user-file')
+      expect(await readFile(f.settingsFile, 'utf8')).toBe(text)
+
+    // Limits saved from the menu go under the current route id and win.
+    await runtime.updateSettings((settings) => {
+      const killswitch = settings.killswitch as {
+        accounts: Record<string, unknown>
+      }
+      expect(Object.keys(killswitch.accounts)).toEqual([earlier])
+      return {
+        ...settings,
+        killswitch: {
+          ...killswitch,
+          accounts: {
+            ...killswitch.accounts,
+            [work]: { five_hour: 20, seven_day: 0, scoped: 0 },
+          },
+        },
+      }
+    })
+    const after = (await runtime.read()).policyStorage
+    expect(getKillswitchThresholdsForAccount(after, work).five_hour).toBe(20)
+  })
+
+test('earlier limits belong only to the credential they were saved for', async () => {
+  const f = await vaultAccountFixture(deferCleanup, {
+    [mainCredential]: `${other}:${org}`,
+    [workCredential]: `${person}:${org}`,
+    'oauth:anthropic:second': `${person}:${org2}`,
+  })
+  const runtime = f.open()
+  await runtime.vault.refresh()
+  const first = (await account(runtime, workCredential)).id
+  const second = (await account(runtime, 'oauth:anthropic:second')).id
+  await earlierLimits(runtime, {
+    [vaultRouteId(workCredential, person)]: 60,
+    [vaultRouteId('oauth:anthropic:gone', person)]: 70,
+  })
+  const { policyStorage } = await runtime.read()
+  const floor = (id: string) =>
+    getKillswitchThresholdsForAccount(policyStorage, id).five_hour
+  expect(floor(first)).toBe(60)
+  expect(floor(second)).toBe(5)
+})
+
+test('an entry that is another account’s own route id is not borrowed', () => {
+  const route = vaultRouteId(workCredential, person)
+  const vaultRow = (id: string, credentialId: string, uuid: string) => ({
+    id,
+    type: 'oauth' as const,
+    refresh: '',
+    claustrumScopedCredentialId: credentialId,
+    anthropicAccountUuid: uuid,
+  })
+  const storage = {
+    version: 1 as const,
+    killswitch: { enabled: true, accounts: { [route]: { five_hour: 60 } } },
+    accounts: [
+      vaultRow(route, 'oauth:anthropic:third', `${person}:${org}`),
+      vaultRow('new', workCredential, `${person}:${org2}`),
+    ],
+  }
+  expect(withEarlierVaultLimits(storage)).toBe(storage)
 })

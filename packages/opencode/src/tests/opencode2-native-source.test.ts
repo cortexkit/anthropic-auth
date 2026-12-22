@@ -58,7 +58,10 @@ import {
   TOKEN_URL,
 } from '@cortexkit/anthropic-auth-core'
 import { ClaustrumCredentialError } from '@cortexkit/claustrum-client'
-import { ClaustrumUnreachableError } from '@cortexkit/common-auth/claustrum'
+import {
+  ClaustrumUnreachableError,
+  vaultRouteId,
+} from '@cortexkit/common-auth/claustrum'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import {
   type AccountHeadersResult,
@@ -8747,6 +8750,34 @@ async function atTime<T>(now: number, work: () => Promise<T>) {
 describe('OC2 installed sticky quota hold (requires common-auth 0.27.0)', () => {
   const mainBearer = 'Bearer sk-ant-oat01-oauth:anthropic'
   const fallbackBearer = 'Bearer sk-ant-oat01-oauth:anthropic:work'
+
+  test('OC2 killswitch status shows limits saved before the vault added the organization', async () => {
+    const f = await vaultWithFallback()
+    f.removeCredential('oauth:anthropic:work')
+    await f.runtime.vault.refresh()
+    // An older plugin gave the longer account id a new route.
+    f.setIdentity('oauth:anthropic:work', organizationB)
+    await f.runtime.vault.refresh()
+    const work = (await f.runtime.read()).accounts.find(
+      (account) => account.credentialId === 'oauth:anthropic:work',
+    )?.id
+    if (!work) throw new Error('Missing vault account')
+    const earlier = vaultRouteId('oauth:anthropic:work', identity)
+    const limits = { five_hour: 60, seven_day: 10, scoped: 0 }
+    await f.runtime.updateSettings((settings) => ({
+      ...settings,
+      killswitch: { enabled: true, accounts: { [earlier]: limits } },
+    }))
+    const capabilities = createNativeMenuCapabilities({
+      runtime: f.runtime,
+      source: source(f.runtime, f.paths),
+      start: async () => {},
+    })
+    cleanups.push(() => capabilities.close())
+    const status = await capabilities.readStatus('killswitch')
+    expect(status).toContain(`"${work}":${JSON.stringify(limits)}`)
+    expect(status).not.toContain(`"${earlier}"`)
+  })
 
   test('OC2 Accounts status reports an incomplete vault account list', async () => {
     const f = await vaultWithFallback()
