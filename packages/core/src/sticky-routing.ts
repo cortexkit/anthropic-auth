@@ -13,8 +13,11 @@ import { basename, dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { readVaultRoster } from '@cortexkit/common-auth/claustrum'
 import {
-  type AccountStorage,
   acquireRefreshFileLock,
+  isChangingLockRecord,
+} from '@cortexkit/common-auth/fs'
+import {
+  type AccountStorage,
   failClosedOnUnknownQuota,
   getKillswitchThresholdsForAccount,
   getQuotaCheckIntervalMs,
@@ -1350,6 +1353,11 @@ export class StickySessionRouter {
         path: this.options.path,
         ttlMs: STICKY_ROUTING_LOCK_TTL_MS,
         renew: true,
+      }).catch((error) => {
+        // On Windows, a lock that another process is creating or removing at
+        // this moment can refuse to be read. That is a busy lock.
+        if (isChangingLockRecord(error, this.options.path, 'write')) return null
+        throw error
       })
       if (lock) {
         observer?.({ ...event, type: 'acquired' })
@@ -1358,6 +1366,9 @@ export class StickySessionRouter {
           release: async () => {
             try {
               await lock.release()
+            } catch {
+              // The state is already written, and a lock that can't be removed
+              // expires by itself.
             } finally {
               observer?.({ ...event, type: 'released' })
             }

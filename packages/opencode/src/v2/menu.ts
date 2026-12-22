@@ -313,7 +313,11 @@ export function createNativeMenuCapabilities(options: {
                 ? // A pending state may hold a request the vault already stored
                   // under this secret; setup replays that secret to resume it.
                   'An enrollment request may still be in progress. Quit OpenCode and run setup again; it picks up the same request.'
-                : 'Only terminal enrollment state may be reset; active enrollment was left unchanged.',
+                : result === 'busy'
+                  ? 'Another process is updating the enrollment, so nothing was changed. Try again shortly.'
+                  : result === 'refused'
+                    ? 'Enrollment was not reset: its files or their folder failed a safety check. Nothing was changed. Check that they belong to you and that no other user can change them.'
+                    : 'Only terminal enrollment state may be reset; active enrollment was left unchanged.',
         }
       }
       case 'quota-refresh': {

@@ -61,7 +61,9 @@ export function createPiCustodyCommands(): PiCustodyCommands {
           'Refused: An enrollment request may still be in progress. Quit Pi and run setup again; it picks up the same request.',
         'refused-approved':
           'Refused: Pi already has an approved enrollment token.',
-        busy: 'Pi enrollment is busy in another process.',
+        busy: 'Refused: Another process is updating the Pi enrollment, so nothing was changed. Try again shortly.',
+        refused:
+          'Refused: The Pi enrollment files or their folder failed a safety check. Nothing was changed. Check that they belong to you and that no other user can change them.',
       }
       return { text: messages[result] }
     },

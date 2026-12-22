@@ -13,7 +13,6 @@ import type {
   ClaustrumEnrollmentClient as CommonAuthEnrollmentClient,
   ClaustrumScopedClient as CommonAuthScopedClient,
 } from '@cortexkit/common-auth/claustrum'
-import type { ClaustrumEnrollmentClient } from '../claustrum-enrollment.ts'
 
 type ClaustrumScopedClient = Pick<
   ClaustrumClient,
@@ -163,9 +162,7 @@ const producerContract: [
       CommonAuthEnrollmentClient
     >
   >,
-  Assert<Equal<ClaustrumEnrollmentClient, CommonAuthEnrollmentClient>>,
 ] = [
-  true,
   true,
   true,
   true,

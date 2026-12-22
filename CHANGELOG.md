@@ -12,6 +12,9 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - With the credential vault, when the vault cannot refresh a Claude login, OpenCode 1 now reports the error after about 10 seconds instead of about 20.
 - After an upgrade from an old account file, the first message in OpenCode 1 could go to the main login although a preferred fallback login had quota left. It now goes to the fallback.
 - On Pi, summarizing the old part of a chat no longer writes the prompt cache twice after you have changed the effort level in that chat. The messages that stay keep the effort they were sent with.
+- Clearing a refused vault enrollment from the menu can no longer disturb an enrollment that is running at the same moment. If another process is using the enrollment, or its folder isn't safe, the menu now says so and changes nothing.
+- Two OpenCode or Pi processes could, rarely, write the session-to-account file at the same time, which could move a session to another account. They now take turns.
+- Pi now checks Claude usage on machines without an OpenCode config folder. Before, no usage check was ever sent there. Pi doesn't create that folder.
 
 ## 2.27.0
 

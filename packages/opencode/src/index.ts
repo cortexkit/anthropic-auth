@@ -2432,6 +2432,7 @@ const anthropicAuthPlugin = async (
   // rejected refresh token became usable, so it must not clear refresh errors.
   const quotaManager = new QuotaManager({
     storage: initialStorage,
+    hostPoolPath: async () => nativePaths.config,
     now: runtimeNow,
     pauseBetweenQuotaCalls: runtimeOverrides.quotaCallPause,
     fetchQuotaSnapshot: (request, dispatch) => {
@@ -5791,6 +5792,10 @@ const anthropicAuthPlugin = async (
           case 'busy':
             return {
               text: 'Another process is updating Claustrum enrollment; retry shortly.',
+            }
+          case 'refused':
+            return {
+              text: 'Claustrum enrollment was not reset: its files or their folder failed a safety check. Nothing was changed. Check that they belong to you and that no other user can change them.',
             }
         }
       },

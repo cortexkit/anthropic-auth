@@ -687,6 +687,7 @@ function getPiRoutingServices(
   if (!quotaManager) {
     quotaManager = new QuotaManager({
       storage,
+      hostPoolPath: () => native.poolPath(),
       pauseBetweenQuotaCalls: quotaCallPauseForTest,
       fetchQuotaSnapshot: async (request, dispatch) => {
         const id = request.kind === 'main' ? 'main' : request.accountId
