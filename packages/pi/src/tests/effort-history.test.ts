@@ -3,7 +3,6 @@ import type { Message } from '@earendil-works/pi-ai'
 import {
   collectPiEffortHistory,
   collectPiRequestEffortHistory,
-  deriveContextEntries,
 } from '../effort-history.ts'
 
 const entry = (
@@ -24,37 +23,10 @@ describe('Pi Fable 5.1 effort history', () => {
       entry('t2', 'thinking_level_change', { thinkingLevel: 'xhigh' }),
       entry('tool', 'message', { message: { role: 'toolResult' } }),
     ]
-    expect(collectPiEffortHistory(branch, branch)).toEqual([
+    expect(collectPiEffortHistory(branch)).toEqual([
       { afterAssistantMessages: 0, effort: 'low' },
       { afterAssistantMessages: 1, effort: 'high' },
       { afterAssistantMessages: 2, effort: 'xhigh' },
-    ])
-  })
-
-  test('folds pre-compaction effort into the new prefix and tracks later changes', () => {
-    const fullBranch = [
-      entry('t0', 'thinking_level_change', { thinkingLevel: 'low' }),
-      entry('u1', 'message', { message: { role: 'user' } }),
-      entry('a1', 'message', { message: { role: 'assistant' } }),
-      entry('t1', 'thinking_level_change', { thinkingLevel: 'high' }),
-      entry('u2', 'message', { message: { role: 'user' } }),
-      entry('a2', 'message', { message: { role: 'assistant' } }),
-      entry('compact', 'compaction', { firstKeptEntryId: 't1' }),
-      entry('t2', 'thinking_level_change', { thinkingLevel: 'xhigh' }),
-      entry('u3', 'message', { message: { role: 'user' } }),
-    ]
-    const contextEntries = [
-      fullBranch[6]!,
-      fullBranch[3]!,
-      fullBranch[4]!,
-      fullBranch[5]!,
-      fullBranch[7]!,
-      fullBranch[8]!,
-    ]
-    expect(deriveContextEntries(fullBranch)).toEqual(contextEntries)
-    expect(collectPiEffortHistory(contextEntries, fullBranch)).toEqual([
-      { afterAssistantMessages: 0, effort: 'high' },
-      { afterAssistantMessages: 1, effort: 'xhigh' },
     ])
   })
 
@@ -68,12 +40,12 @@ describe('Pi Fable 5.1 effort history', () => {
       entry('t2', 'thinking_level_change', { thinkingLevel: 'off' }),
       entry('u3', 'message', { message: { role: 'user' } }),
     ]
-    expect(collectPiEffortHistory(branch, branch, 'medium')).toEqual([
+    expect(collectPiEffortHistory(branch, 'medium')).toEqual([
       { afterAssistantMessages: 0, effort: 'medium' },
       { afterAssistantMessages: 1, effort: 'low' },
       { afterAssistantMessages: 2, effort: 'medium' },
     ])
-    expect(collectPiEffortHistory(branch, branch)[0]).toEqual({
+    expect(collectPiEffortHistory(branch)[0]).toEqual({
       afterAssistantMessages: 0,
       effort: 'high',
     })
@@ -89,7 +61,7 @@ describe('Pi Fable 5.1 effort history', () => {
       entry('a1', 'message', { message: { role: 'assistant', timestamp: 10 } }),
       entry('u2', 'message', { message: { role: 'toolResult' } }),
     ]
-    expect(collectPiEffortHistory(branch, branch)).toEqual([
+    expect(collectPiEffortHistory(branch)).toEqual([
       { afterAssistantMessages: 0, effort: 'high' },
       { afterAssistantMessages: 1, effort: 'xhigh' },
     ])
@@ -141,59 +113,243 @@ describe('Pi Fable 5.1 effort history', () => {
   })
 })
 
-// The host accessor these entries came from — buildContextEntries() — exists on
-// Pi but not on Oh My Pi 18.x, so the compaction trim is derived here from the
-// branch path both hosts expose (issue #200).
-describe('Pi context entries', () => {
-  test('carries an uncompacted branch through unchanged', () => {
-    const branch = [
-      entry('u1', 'message', { message: { role: 'user' } }),
-      entry('a1', 'message', { message: { role: 'assistant' } }),
-    ]
-    const derived = deriveContextEntries(branch)
-    expect(derived).toEqual(branch)
-    expect(derived).not.toBe(branch)
+/** What Pi or a context hook sends: some messages of the branch, in order. */
+describe('Pi effort history across a compaction', () => {
+  const reply = (timestamp: number) =>
+    ({ role: 'assistant', timestamp }) as Message
+  const prompt = (timestamp: number) => ({ role: 'user', timestamp }) as Message
+  const message = (value: Message) =>
+    entry(`m${value.timestamp}`, 'message', { message: value })
+  const level = (id: string, thinkingLevel: string, timestamp?: number) =>
+    entry(id, 'thinking_level_change', {
+      thinkingLevel,
+      ...(timestamp !== undefined && {
+        timestamp: new Date(timestamp).toISOString(),
+      }),
+    })
+  const compaction = (id: string, firstKeptEntryId: string) =>
+    entry(id, 'compaction', { firstKeptEntryId })
+  const summary = prompt(0)
+
+  /** The same messages must get the same efforts with and without the entry. */
+  function expectUnmoved(
+    branch: ReturnType<typeof entry>[],
+    messages: Message[],
+    expected: ReturnType<typeof collectPiRequestEffortHistory>,
+  ) {
+    const withoutCompaction = branch.filter(
+      (item) => item.type !== 'compaction',
+    )
+    for (const entries of [withoutCompaction, branch])
+      expect(collectPiRequestEffortHistory(entries, messages, 'high')).toEqual(
+        expected,
+      )
+  }
+
+  test('keeps the baseline and the changes of the retained tail', () => {
+    expectUnmoved(
+      [
+        level('low', 'low'),
+        message(prompt(1)),
+        message(reply(2)),
+        level('xhigh', 'xhigh'),
+        message(prompt(3)),
+        message(reply(4)),
+        level('medium', 'medium'),
+        message(prompt(5)),
+        message(reply(6)),
+        compaction('c', 'm3'),
+        message(prompt(7)),
+      ],
+      [summary, prompt(3), reply(4), prompt(5), reply(6), prompt(7)],
+      [
+        { afterAssistantMessages: 0, effort: 'xhigh' },
+        { afterAssistantMessages: 1, effort: 'medium' },
+      ],
+    )
   })
 
-  test('drops entries older than the compaction it retains from', () => {
-    const branch = [
-      entry('u1', 'message', { message: { role: 'user' } }),
-      entry('a1', 'message', { message: { role: 'assistant' } }),
-      entry('u2', 'message', { message: { role: 'user' } }),
-      entry('compact', 'compaction', { firstKeptEntryId: 'u2' }),
-      entry('a2', 'message', { message: { role: 'assistant' } }),
-    ]
-    expect(deriveContextEntries(branch).map((item) => item.id)).toEqual([
-      'compact',
-      'u2',
-      'a2',
-    ])
+  test('takes the baseline from the effort before a tail that starts inside a turn', () => {
+    expectUnmoved(
+      [
+        level('xhigh', 'xhigh'),
+        message(prompt(1)),
+        message(reply(2)),
+        message(reply(3)),
+        level('medium', 'medium'),
+        message(prompt(4)),
+        compaction('c', 'm3'),
+      ],
+      [summary, reply(3), prompt(4)],
+      [
+        { afterAssistantMessages: 0, effort: 'xhigh' },
+        { afterAssistantMessages: 1, effort: 'medium' },
+      ],
+    )
   })
 
-  test('retains nothing before a compaction with an unreachable first kept id', () => {
+  test('follows the messages through several compactions', () => {
     const branch = [
-      entry('u1', 'message', { message: { role: 'user' } }),
-      entry('compact', 'compaction', { firstKeptEntryId: 'pruned' }),
-      entry('u2', 'message', { message: { role: 'user' } }),
+      level('low', 'low'),
+      message(prompt(1)),
+      message(reply(2)),
+      level('xhigh', 'xhigh'),
+      message(prompt(3)),
+      message(reply(4)),
+      compaction('c1', 'm3'),
+      level('medium', 'medium'),
+      message(prompt(5)),
+      message(reply(6)),
+      level('max', 'max'),
+      message(prompt(7)),
+      message(reply(8)),
+      compaction('c2', 'm5'),
+      message(prompt(9)),
     ]
-    expect(deriveContextEntries(branch).map((item) => item.id)).toEqual([
-      'compact',
-      'u2',
-    ])
+    expectUnmoved(
+      branch,
+      [summary, prompt(5), reply(6), prompt(7), reply(8), prompt(9)],
+      [
+        { afterAssistantMessages: 0, effort: 'medium' },
+        { afterAssistantMessages: 1, effort: 'max' },
+      ],
+    )
+    // The newest compaction can keep the older one inside its tail.
+    branch[13] = compaction('c2', 'm3')
+    expectUnmoved(
+      branch,
+      [
+        summary,
+        prompt(3),
+        reply(4),
+        prompt(5),
+        reply(6),
+        prompt(7),
+        reply(8),
+        prompt(9),
+      ],
+      [
+        { afterAssistantMessages: 0, effort: 'xhigh' },
+        { afterAssistantMessages: 1, effort: 'medium' },
+        { afterAssistantMessages: 2, effort: 'max' },
+      ],
+    )
   })
 
-  test('anchors on the last compaction when a branch has several', () => {
+  test('uses the current effort when a compaction keeps no earlier message', () => {
     const branch = [
-      entry('u1', 'message', { message: { role: 'user' } }),
-      entry('c1', 'compaction', { firstKeptEntryId: 'u1' }),
-      entry('u2', 'message', { message: { role: 'user' } }),
-      entry('c2', 'compaction', { firstKeptEntryId: 'u2' }),
-      entry('u3', 'message', { message: { role: 'user' } }),
+      level('low', 'low'),
+      message(prompt(1)),
+      message(reply(2)),
+      level('xhigh', 'xhigh'),
+      message(prompt(3)),
+      message(reply(4)),
+      compaction('c', 'pruned'),
+      message(prompt(5)),
     ]
-    expect(deriveContextEntries(branch).map((item) => item.id)).toEqual([
-      'c2',
-      'u2',
-      'u3',
+    expectUnmoved(
+      branch,
+      [summary, prompt(5)],
+      [{ afterAssistantMessages: 0, effort: 'xhigh' }],
+    )
+    expectUnmoved(
+      [
+        ...branch,
+        message(reply(6)),
+        level('medium', 'medium'),
+        message(prompt(7)),
+      ],
+      [summary, prompt(5), reply(6), prompt(7)],
+      [
+        { afterAssistantMessages: 0, effort: 'xhigh' },
+        { afterAssistantMessages: 1, effort: 'medium' },
+      ],
+    )
+  })
+
+  test('uses a level chosen during the compaction for the retried request', () => {
+    // Pi drops the failed reply, compacts and sends the same prompt again, so
+    // the branch has no user message between the two replies.
+    expect(
+      collectPiRequestEffortHistory(
+        [
+          level('low', 'low'),
+          message(prompt(1)),
+          message(reply(2)),
+          level('xhigh', 'xhigh'),
+          compaction('c', 'm1'),
+        ],
+        [summary, prompt(1)],
+        'high',
+      ),
+    ).toEqual([{ afterAssistantMessages: 0, effort: 'xhigh' }])
+  })
+
+  test('keeps a retained reply at its starting effort when the level changed during it', () => {
+    expectUnmoved(
+      [
+        level('xhigh', 'xhigh', 1),
+        message(prompt(10)),
+        level('medium', 'medium', 25),
+        message(reply(20)),
+        compaction('c', 'm10'),
+        message(prompt(30)),
+      ],
+      [summary, prompt(10), reply(20), prompt(30)],
+      [
+        { afterAssistantMessages: 0, effort: 'xhigh' },
+        { afterAssistantMessages: 1, effort: 'medium' },
+      ],
+    )
+  })
+
+  test('counts off and a missing level as the default effort', () => {
+    const messages = [summary, prompt(3), reply(4), prompt(5)]
+    const tail = [
+      message(prompt(1)),
+      message(reply(2)),
+      message(prompt(3)),
+      message(reply(4)),
+      compaction('c', 'm3'),
+      message(prompt(5)),
+    ]
+    expectUnmoved(tail, messages, [
+      { afterAssistantMessages: 0, effort: 'high' },
     ])
+    expectUnmoved(
+      [level('low', 'low'), ...tail.slice(0, 2), level('off', 'off')].concat(
+        tail.slice(2, 4),
+        level('max', 'max'),
+        tail.slice(4),
+      ),
+      messages,
+      [
+        { afterAssistantMessages: 0, effort: 'high' },
+        { afterAssistantMessages: 1, effort: 'max' },
+      ],
+    )
+  })
+
+  test('keeps the efforts of a forked branch and its branch summary', () => {
+    expectUnmoved(
+      [
+        level('low', 'low'),
+        message(prompt(1)),
+        message(reply(2)),
+        level('xhigh', 'xhigh'),
+        message(prompt(3)),
+        message(reply(4)),
+        level('medium', 'medium'),
+        entry('left', 'branch_summary'),
+        message(reply(5)),
+        compaction('c', 'm3'),
+        message(prompt(6)),
+      ],
+      [summary, prompt(3), reply(4), prompt(0), reply(5), prompt(6)],
+      [
+        { afterAssistantMessages: 0, effort: 'xhigh' },
+        { afterAssistantMessages: 1, effort: 'medium' },
+      ],
+    )
   })
 })

@@ -303,8 +303,16 @@ function nativeCode(value: unknown): NativeCustodyErrorCode {
 
 export class NativeCustodyError extends Error {
   readonly code: NativeCustodyErrorCode
+  /**
+   * True when the vault's final answer was that it could not refresh the
+   * login. Not enumerable, so logged or serialized errors look the same.
+   */
+  declare readonly refreshFailed?: true
 
-  constructor(code: NativeCustodyErrorCode) {
+  constructor(
+    code: NativeCustodyErrorCode,
+    options?: { refreshFailed?: boolean },
+  ) {
     const safeCode = nativeCode(code)
     super(
       safeCode === 'vault-unreachable'
@@ -313,6 +321,8 @@ export class NativeCustodyError extends Error {
     )
     this.name = 'NativeCustodyError'
     this.code = safeCode
+    if (options?.refreshFailed)
+      Object.defineProperty(this, 'refreshFailed', { value: true })
   }
 }
 
@@ -805,13 +815,21 @@ export function createNativeCustody(
       if (primitive && error instanceof ClaustrumCredentialError)
         vaultRecovered('accessor')
       // Copy no vault error details into public errors. Map only common-auth's
-      // closed error kind; discard code, message, cause and data.
+      // closed error kind and whether the refresh failed; discard code, message,
+      // cause and data.
       throw new NativeCustodyError(
         error instanceof ClaustrumConsumerError
           ? nativeCode(error.kind)
           : error instanceof NativeCustodyError
             ? nativeCode(error.code)
             : 'unavailable',
+        {
+          // Common-auth retries only a transient refresh_failed answer.
+          refreshFailed:
+            error instanceof ClaustrumCredentialError &&
+            error.class === 'transient' &&
+            error.code === 'refresh_failed',
+        },
       )
     } finally {
       onClose.delete(stop)

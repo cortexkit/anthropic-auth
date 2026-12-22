@@ -558,6 +558,11 @@ export class PiNativeRuntime {
       : this.publishedRuntime?.getRefusalFallbackMode?.()
   }
 
+  /** Pi's own account pool file. */
+  async poolPath(): Promise<string> {
+    return (await this.paths).config
+  }
+
   async routingPath(): Promise<string> {
     return (await this.routingStorage()).path
   }

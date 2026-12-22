@@ -3329,7 +3329,13 @@ describe('Pi stream stop reasons', () => {
         cacheWrite: 13,
         totalTokens: 34,
       })
-      expect(records.filter((record) => record.level === 'warn')).toEqual([
+      // The log sink is process-wide: background work, such as Prime's settings
+      // check, can log on its own channel while this case runs.
+      expect(
+        records.filter(
+          (record) => record.level === 'warn' && record.channel === 'pi',
+        ),
+      ).toEqual([
         {
           level: 'warn',
           channel: 'pi',
@@ -5267,7 +5273,7 @@ describe('Pi API fallback routing helpers', () => {
             claudeCache: { enabled: true, mode: 'explicit' },
             accounts: [
               {
-                id: 'yiyi',
+                id: 'work',
                 type: 'oauth',
                 access: 'sk-ant-oat01-scarce-access',
                 refresh: 'scarce-refresh',
@@ -5275,7 +5281,7 @@ describe('Pi API fallback routing helpers', () => {
                 quota: quota(13),
               },
               {
-                id: 'ufuk2',
+                id: 'spare',
                 type: 'oauth',
                 access: 'sk-ant-oat01-abundant-access',
                 refresh: 'abundant-refresh',
@@ -5387,7 +5393,7 @@ describe('Pi API fallback routing helpers', () => {
             Object.values(
               JSON.parse(await readFile(routingPath, 'utf8')).assignments,
             ),
-          ).toMatchObject([{ accountId: 'ufuk2' }])
+          ).toMatchObject([{ accountId: 'spare' }])
         }
         expect(authorizations).toEqual(['Bearer sk-ant-oat01-abundant-access'])
 
@@ -5410,7 +5416,7 @@ describe('Pi API fallback routing helpers', () => {
           Object.values(
             JSON.parse(await readFile(routingPath, 'utf8')).assignments,
           ),
-        ).toMatchObject([{ accountId: 'yiyi' }])
+        ).toMatchObject([{ accountId: 'work' }])
       })
     }
   }
@@ -5471,7 +5477,7 @@ describe('Pi API fallback routing helpers', () => {
         routing: { mode: 'sticky-balanced' },
         accounts: [
           {
-            id: 'yiyi',
+            id: 'work',
             type: 'oauth',
             access: 'sk-ant-oat01-scarce-access',
             refresh: 'scarce-refresh',
@@ -5479,7 +5485,7 @@ describe('Pi API fallback routing helpers', () => {
             quota: quota(13),
           },
           {
-            id: 'ufuk2',
+            id: 'spare',
             type: 'oauth',
             access: 'sk-ant-oat01-abundant-access',
             refresh: 'abundant-refresh',

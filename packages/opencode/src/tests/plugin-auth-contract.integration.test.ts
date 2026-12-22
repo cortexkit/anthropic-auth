@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, spyOn } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { readFile, rm, writeFile } from 'node:fs/promises'
@@ -19,6 +19,7 @@ import {
   type SetupIO,
 } from '@cortexkit/anthropic-auth-core'
 import { ClaustrumCredentialError } from '@cortexkit/claustrum-client'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import * as commonAuthSetup from '@cortexkit/common-auth/setup'
 import type { NativeRefreshObservation } from '../../../core/src/native-refresh-coordinator.ts'
 import {
@@ -431,6 +432,68 @@ describe('scoped enrollment is explicit', () => {
     )
     expect(result.text).not.toContain('refused-pending')
   })
+
+  for (const obstacle of ['busy', 'refused'] as const) {
+    test(`enrollment-reset reports a ${obstacle} reset and changes nothing`, async () => {
+      await useTempAccountFile(createFallbackStorage({ accounts: [] }))
+      if (!testContext.tempConfigDir)
+        throw new Error('Missing local fixture directory')
+      process.env.OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE = join(
+        testContext.tempConfigDir,
+        'opencode-enrollment.json',
+      )
+      const stateFile = join(
+        testContext.tempConfigDir,
+        'opencode-enrollment-state.json',
+      )
+      const denied = JSON.stringify({
+        version: 1,
+        phase: 'denied',
+        proposedName: 'anthropic-auth-opencode',
+        updatedAt: 1,
+      })
+      await writeFile(stateFile, denied, { mode: 0o600 })
+      const plugin = await getPlugin(
+        createMockClient(),
+        testContext.tempConfigDir,
+      )
+      const lock =
+        obstacle === 'busy'
+          ? await acquireRefreshFileLock({
+              path: stateFile,
+              name: 'ceremony',
+              ttlMs: 30_000,
+            })
+          : undefined
+      // Only the reset checks who owns the enrollment folder, so make just
+      // that check see another user.
+      const realUser = process.geteuid?.bind(process)
+      const owner =
+        obstacle === 'refused' && realUser
+          ? spyOn(process, 'geteuid').mockImplementation(() =>
+              new Error().stack?.includes('ensureClaustrumPrivateDirectory')
+                ? realUser() + 1
+                : realUser(),
+            )
+          : undefined
+      try {
+        const result = await applyMenuAction(plugin, `ses_reset_${obstacle}`, {
+          sectionId: 'Accounts',
+          actionId: 'enrollment-reset',
+          confirmed: true,
+        })
+        expect(result.text).toContain(
+          obstacle === 'busy'
+            ? 'Another process is updating Claustrum enrollment'
+            : 'failed a safety check. Nothing was changed.',
+        )
+        expect(await readFile(stateFile, 'utf8')).toBe(denied)
+      } finally {
+        owner?.mockRestore()
+        await lock?.release()
+      }
+    })
+  }
 })
 
 describe('AnthropicAuthPlugin', () => {

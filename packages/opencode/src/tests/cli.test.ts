@@ -622,13 +622,13 @@ describe('CLI login', () => {
       })
       try {
         await concurrent.putAccount({
-          routeId: 'umut',
-          label: 'umut',
+          routeId: 'home',
+          label: 'home',
           accountIdentity: '00000000-0000-4000-8000-000000000112',
           credential: {
             type: 'oauth',
-            access: 'sk-ant-oat01-umut-access',
-            refresh: 'umut-refresh',
+            access: 'sk-ant-oat01-home-access',
+            refresh: 'home-refresh',
             expires: now + 3_600_000,
           },
         })
@@ -637,27 +637,27 @@ describe('CLI login', () => {
       }
       return {
         type: 'success' as const,
-        access: 'sk-ant-oat01-yiyi-access',
-        refresh: 'yiyi-refresh',
+        access: 'sk-ant-oat01-work-access',
+        refresh: 'work-refresh',
         expires: now + 3_600_000,
       }
     }
     await withAccountEnv(accountPath, fixture.env, () =>
-      login('yiyi', { prompt: async () => 'cli-code', exchange }),
+      login('work', { prompt: async () => 'cli-code', exchange }),
     )
     const rows = await readNativeRows(fixture)
-    expect(rows.map((row) => row.id)).toEqual(['umut', 'yiyi'])
+    expect(rows.map((row) => row.id)).toEqual(['home', 'work'])
     expect(rows[0]?.credential).toMatchObject({
       type: 'oauth',
-      refresh: 'umut-refresh',
+      refresh: 'home-refresh',
     })
     expect(rows[1]?.credential).toMatchObject({
       type: 'oauth',
-      refresh: 'yiyi-refresh',
+      refresh: 'work-refresh',
     })
     const metadata = JSON.parse(await readFile(fixture.paths.runtime, 'utf8'))
-    expect(Object.keys(metadata.accounts)).toEqual(['umut', 'yiyi'])
-    expect(bootstraps).toEqual(['Bearer sk-ant-oat01-yiyi-access'])
+    expect(Object.keys(metadata.accounts)).toEqual(['home', 'work'])
+    expect(bootstraps).toEqual(['Bearer sk-ant-oat01-work-access'])
     await expect(readFile(accountPath, 'utf8')).rejects.toThrow()
   })
 

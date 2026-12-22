@@ -1,19 +1,9 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
-import {
-  mkdir,
-  mkdtemp,
-  readdir,
-  readFile,
-  rm,
-  stat,
-  utimes,
-  writeFile,
-} from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   type AccountStorage,
-  acquireRefreshFileLock,
   buildQuotaOperationError,
   buildRefreshOperationError,
   ClaudeOAuthRefreshError,
@@ -41,6 +31,7 @@ import {
   quotaSnapshotPassesPolicy,
   shouldFallbackStatus,
 } from '@cortexkit/anthropic-auth-core'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { nativeAccountSettings } from '../../../core/src/native-account-view.ts'
 import { readLegacyJson } from '../../../core/src/tests/legacy-account-fixture.ts'
 
@@ -56,48 +47,6 @@ function deferred() {
     resolve = next
   })
   return { promise, resolve }
-}
-
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`timed out after ${ms}ms`)),
-          ms,
-        )
-      }),
-    ])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
-
-async function seedStaleRefreshLock(name: string, now: number, ttlMs: number) {
-  const lockPath = `${accountPath}.${name}.lock`
-  const evictPath = `${lockPath}.evicting`
-  await rm(lockPath, { recursive: true, force: true })
-  await rm(evictPath, { recursive: true, force: true })
-  await writeFile(
-    lockPath,
-    `${JSON.stringify({ ownerId: 'stale-owner', expiresAt: now - ttlMs })}\n`,
-    'utf8',
-  )
-  await mkdir(evictPath)
-  const staleTime = new Date(now - 10_000)
-  await utimes(evictPath, staleTime, staleTime)
-  return { lockPath, evictPath }
-}
-
-async function countRefreshLockLeaks(name: string) {
-  const entries = await readdir(tempDir)
-  return entries.filter(
-    (entry) =>
-      entry.startsWith(`anthropic-auth.json.${name}.lock.evicting`) ||
-      entry.startsWith(`anthropic-auth.json.${name}.lock.evicting.`),
-  ).length
 }
 
 const baseStorage = (): AccountStorage => ({
@@ -296,99 +245,67 @@ describe('account storage', () => {
     await afterStale?.release()
   })
 
-  test('refresh file lock stale-marker steal has a single winner under forced recreate race', async () => {
-    const name = 'test-refresh-forced-stale-steal'
-    const now = Date.now()
-    const ttlMs = 1_000
-    await seedStaleRefreshLock(name, now, ttlMs)
+  test('refresh file lock eviction leaves a newcomer lease alone after the overdue holder releases', async () => {
+    const name = 'test-refresh-overdue-release'
+    const ttlMs = 60_000
+    const lockPath = `${accountPath}.${name}.lock`
+    const overdue = await acquireRefreshFileLock({
+      name,
+      ttlMs,
+      path: accountPath,
+    })
+    if (!overdue) throw new Error('Setup did not acquire the lock')
+    const record = JSON.parse(await readFile(lockPath, 'utf8'))
+    await writeFile(
+      lockPath,
+      `${JSON.stringify({ ...record, expiresAt: Date.now() - 1 })}\n`,
+      'utf8',
+    )
 
-    const cSawStaleMarker = deferred()
-    const releaseCFromStaleMarker = deferred()
-    const cClaimedMarker = deferred()
-    const releaseCFromClaim = deferred()
-    const cConfirmedStaleLock = deferred()
-    const releaseCFromStaleLock = deferred()
-    const aAcquiredMarker = deferred()
-    const releaseAFromMarker = deferred()
-
-    const contenderC = acquireRefreshFileLock({
+    const confirmedStale = deferred()
+    const resumeEviction = deferred()
+    const evicting = acquireRefreshFileLock({
       name,
       ttlMs,
       path: accountPath,
       onStep: async (step) => {
-        if (step === 'stale-marker-stat') {
-          cSawStaleMarker.resolve()
-          await releaseCFromStaleMarker.promise
-        }
-        if (step === 'stale-marker-claimed') {
-          cClaimedMarker.resolve()
-          await releaseCFromClaim.promise
-        }
-        if (step === 'stale-lock-confirmed') {
-          cConfirmedStaleLock.resolve()
-          await releaseCFromStaleLock.promise
-        }
+        if (step !== 'stale-lock-confirmed') return
+        confirmedStale.resolve()
+        await resumeEviction.promise
       },
     })
+    await confirmedStale.promise
 
-    await withTimeout(cSawStaleMarker.promise, 1_000)
-
-    const contenderA = acquireRefreshFileLock({
+    // The evictor has judged the old file stale but has not deleted it yet.
+    // Releasing removes that file, so a newcomer can create its own lock there.
+    // Release may also wait for the evictor, so do not require it to finish
+    // before the evictor resumes.
+    const releasing = overdue.release()
+    await Promise.race([
+      releasing,
+      new Promise((resolve) => setTimeout(resolve, 250)),
+    ])
+    const startedAt = Date.now()
+    const newcomer = await acquireRefreshFileLock({
       name,
       ttlMs,
       path: accountPath,
-      onStep: (step) => {
-        if (step === 'eviction-marker-acquired') {
-          aAcquiredMarker.resolve()
-          return releaseAFromMarker.promise
-        }
-      },
     })
+    resumeEviction.resolve()
+    const evictor = await evicting
+    const newcomerKeptLock = await newcomer?.assertOwned().then(
+      () => true,
+      () => false,
+    )
+    const elapsedMs = Date.now() - startedAt
+    await releasing
+    await newcomer?.release()
+    await evictor?.release()
 
-    await withTimeout(aAcquiredMarker.promise, 1_000)
-    releaseCFromStaleMarker.resolve()
-    await withTimeout(cClaimedMarker.promise, 1_000)
-    releaseCFromClaim.resolve()
-    await withTimeout(cConfirmedStaleLock.promise, 1_000)
-
-    releaseAFromMarker.resolve()
-    const aLock = await withTimeout(contenderA, 1_000)
-    releaseCFromStaleLock.resolve()
-    const cLock = await withTimeout(contenderC, 1_000)
-    const winners = [aLock, cLock].filter(Boolean)
-
-    await Promise.all(winners.map((lock) => lock?.release()))
-
-    expect(winners).toHaveLength(1)
-    expect(await countRefreshLockLeaks(name)).toBe(0)
-  })
-
-  test('refresh file lock stale-marker steal has a single winner across high-volume contention', async () => {
-    const name = 'test-refresh-high-volume-stale-steal'
-    const ttlMs = 1_000
-    const contenders = 16
-    const rounds = 1_000
-
-    for (let round = 0; round < rounds; round++) {
-      const now = Date.now()
-      await seedStaleRefreshLock(name, now, ttlMs)
-
-      const locks = await Promise.all(
-        Array.from({ length: contenders }, () =>
-          acquireRefreshFileLock({
-            name,
-            ttlMs,
-            path: accountPath,
-          }),
-        ),
-      )
-      const winners = locks.filter(Boolean)
-
-      await Promise.all(winners.map((lock) => lock?.release()))
-
-      expect(winners, `round ${round}`).toHaveLength(1)
-      expect(await countRefreshLockLeaks(name), `round ${round}`).toBe(0)
-    }
+    // Both leases last a minute. Within that time, two locks mean two holders.
+    expect(elapsedMs).toBeLessThan(ttlMs)
+    expect([newcomer, evictor].filter(Boolean)).toHaveLength(1)
+    if (newcomer) expect(newcomerKeptLock).toBe(true)
   }, 30_000)
 
   test('refresh file lock renews while the holder is alive', async () => {
@@ -436,74 +353,30 @@ describe('account storage', () => {
     ).rejects.toThrow()
   })
 
-  describe('stale-lock eviction race', () => {
-    const N = 16
-    const ROUNDS = 50
+  test('fresh lock is never stolen by contenders', async () => {
+    const contenders = 16
+    const now = Date.now()
+    const lockPath = `${accountPath}.fresh-lock.lock`
 
-    test('concurrent stale-evictPath crash-recovery yields exactly one winner', async () => {
-      for (let round = 0; round < ROUNDS; round++) {
-        const lockPath = `${accountPath}.stale-crash.lock`
-        const evictPath = `${lockPath}.evicting`
+    await writeFile(
+      lockPath,
+      `${JSON.stringify({ ownerId: 'alive-owner', expiresAt: now + 120_000 })}\n`,
+      { encoding: 'utf8', mode: 0o600 },
+    )
 
-        // Seed a STALE evictPath (simulating crashed evictor)
-        await mkdir(evictPath, { recursive: true })
-        const staleDate = new Date(Date.now() - 60_000)
-        await utimes(evictPath, staleDate, staleDate)
+    const results = await Promise.all(
+      Array.from({ length: contenders }, () =>
+        acquireRefreshFileLock({
+          name: 'fresh-lock',
+          ttlMs: 60_000,
+          path: accountPath,
+        }),
+      ),
+    )
 
-        // Seed a stale lock
-        await writeFile(
-          lockPath,
-          `${JSON.stringify({ ownerId: 'dead-owner', expiresAt: Date.now() - 60_000 })}\n`,
-          { encoding: 'utf8', mode: 0o600 },
-        )
+    expect(results.every((r) => r === null)).toBe(true)
 
-        const results = await Promise.all(
-          Array.from({ length: N }, () =>
-            acquireRefreshFileLock({
-              name: 'stale-crash',
-              ttlMs: 60_000,
-              path: accountPath,
-            }),
-          ),
-        )
-
-        const winners = results.filter((r) => r !== null)
-        expect(
-          winners.length,
-          `Round ${round}: expected 1 winner, got ${winners.length}`,
-        ).toBe(1)
-
-        // .evicting marker must be cleaned up
-        await expect(stat(evictPath)).rejects.toThrow()
-
-        await winners[0]!.release()
-      }
-    })
-
-    test('fresh lock is never stolen by contenders', async () => {
-      const now = Date.now()
-      const lockPath = `${accountPath}.fresh-lock.lock`
-
-      await writeFile(
-        lockPath,
-        `${JSON.stringify({ ownerId: 'alive-owner', expiresAt: now + 120_000 })}\n`,
-        { encoding: 'utf8', mode: 0o600 },
-      )
-
-      const results = await Promise.all(
-        Array.from({ length: N }, () =>
-          acquireRefreshFileLock({
-            name: 'fresh-lock',
-            ttlMs: 60_000,
-            path: accountPath,
-          }),
-        ),
-      )
-
-      expect(results.every((r) => r === null)).toBe(true)
-
-      await expect(stat(`${lockPath}.evicting`)).rejects.toThrow()
-    })
+    await expect(stat(`${lockPath}.evicting`)).rejects.toThrow()
   })
 
   test('uses default fallback statuses when not configured', () => {
@@ -641,7 +514,7 @@ describe('getFallbackReauthLabels', () => {
       {
         id: 'expired',
         type: 'oauth',
-        label: 'ufuk2',
+        label: 'spare',
         enabled: true,
         access: 'expired-access',
         refresh: 'expired-refresh',
@@ -672,7 +545,7 @@ describe('getFallbackReauthLabels', () => {
       },
     )
 
-    expect(getFallbackReauthLabels(storage)).toEqual(['ufuk2'])
+    expect(getFallbackReauthLabels(storage)).toEqual(['spare'])
   })
 })
 

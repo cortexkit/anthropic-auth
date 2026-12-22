@@ -1,8 +1,9 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { NativeAccountRuntime } from '@cortexkit/anthropic-auth-core'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { createNativeMenuCapabilities } from '../v2/menu'
 import type { NativeSource } from '../v2/source'
 
@@ -54,3 +55,56 @@ test('OpenCode 2 enrollment reset keeps a pending request and tells the user to 
     capabilities.close()
   }
 })
+
+for (const obstacle of ['busy', 'refused'] as const) {
+  test(`OpenCode 2 reports a ${obstacle} enrollment reset and changes nothing`, async () => {
+    dir = await mkdtemp(join(tmpdir(), 'opencode2-enrollment-reset-'))
+    process.env.OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE = join(
+      dir,
+      'opencode-enrollment.json',
+    )
+    const statePath = join(dir, 'opencode-enrollment-state.json')
+    const denied = JSON.stringify({
+      version: 1,
+      phase: 'denied',
+      proposedName: 'anthropic-auth-opencode',
+      updatedAt: 1,
+    })
+    await writeFile(statePath, denied, { mode: 0o600 })
+    const capabilities = createNativeMenuCapabilities({
+      runtime: {} as NativeAccountRuntime,
+      source: {} as NativeSource,
+      start: async () => {},
+    })
+    const lock =
+      obstacle === 'busy'
+        ? await acquireRefreshFileLock({
+            path: statePath,
+            name: 'ceremony',
+            ttlMs: 30_000,
+          })
+        : undefined
+    // Makes the enrollment folder look like another user's.
+    const user = process.geteuid?.() ?? 0
+    const owner =
+      obstacle === 'refused'
+        ? spyOn(process, 'geteuid').mockReturnValue(user + 1)
+        : undefined
+    try {
+      const outcome = await capabilities.dispatch(
+        { action: 'enrollment-reset', values: {} },
+        {},
+      )
+      expect(outcome.ok).toBe(false)
+      expect(outcome.text).toContain(
+        obstacle === 'busy' ? 'Another process' : 'failed a safety check',
+      )
+      expect(outcome.text.toLowerCase()).toContain('nothing was changed')
+      expect(await readFile(statePath, 'utf8')).toBe(denied)
+    } finally {
+      owner?.mockRestore()
+      await lock?.release()
+      capabilities.close()
+    }
+  })
+}

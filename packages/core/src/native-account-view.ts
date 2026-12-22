@@ -12,6 +12,7 @@ import {
   type PrimeUsageCounters,
   type ProviderAccountUuid,
 } from './accounts.ts'
+import { localMessageThreadCredential } from './message-threads.ts'
 import { nativeLocalRefreshRestriction } from './native-local-runtime-readers.ts'
 import {
   fromNativeQuotaMap,
@@ -776,12 +777,15 @@ export function projectNativeAccountViews(input: {
             claustrumScopedCredentialId: row.credentialId,
             claustrumScopedState: row.state,
             // Quota caches discard replaced logins when this identifier changes.
-            // Pool and row IDs, account UUID and credential epoch stay stable
-            // during token refresh; the epoch changes when login is replaced.
+            // A local login is its pool, row and credential epoch: token refresh
+            // keeps all three, and every write of another login's credentials to
+            // the row either raises the epoch or disables the row. The account
+            // UUID stays out, because a migrated login can learn it while a
+            // request's usage check is running, and that is still the same login.
             // Vault entries use credential ID and account UUID. No tokens enter
             // this identifier.
             authLineageId: row.binding
-              ? JSON.stringify(row.binding)
+              ? localMessageThreadCredential(row.binding)
               : row.credentialId
                 ? JSON.stringify([row.credentialId, row.accountIdentity])
                 : undefined,

@@ -4,6 +4,7 @@ import { applyEdits, modify } from 'jsonc-parser'
 import {
   type AnthropicBillingReport,
   type AnthropicBillingRequest,
+  type AnthropicStreamTimingOptions,
   observeAnthropicBillingResponse,
   reportAnthropicBillingFailure,
 } from './billing.ts'
@@ -76,6 +77,7 @@ export type RefusalFallbackDispatchLifecycle = RefusalFallbackLifecycle & {
 
 export type RefusalFallbackDispatchOptions = {
   hostRequestId?: string
+  streamTiming?: Pick<AnthropicStreamTimingOptions, 'requestId' | 'sessionId'>
   /** The host-requested model, even if its wire spelling differs. */
   sourceModel: string
   origin: RefusalFallbackBinding & {
@@ -277,6 +279,7 @@ export function dispatchRefusalFallback(
         },
         observedSource,
         eventStream(guardedSource),
+        options.streamTiming && { ...options.streamTiming, model: sentModel },
       )
   if (!eventStream(guardedSource)) return source
 
@@ -418,7 +421,15 @@ export function dispatchRefusalFallback(
       const sse = eventStream(guarded)
       const observed =
         options.observePhysicalResponse?.(guarded, attempt) ?? guarded
-      const billed = observeAnthropicBillingResponse(billing, observed, sse)
+      const billed = observeAnthropicBillingResponse(
+        billing,
+        observed,
+        sse,
+        options.streamTiming && {
+          ...options.streamTiming,
+          model: attempt.model,
+        },
+      )
       if (billed.ok && sse && billed.body)
         return {
           kind: 'retry',

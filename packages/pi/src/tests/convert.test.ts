@@ -2082,7 +2082,7 @@ describe('convertMessages — signed thinking blocks', () => {
       { id: '3', type: 'thinking_level_change', thinkingLevel: 'low' },
       { id: '4', type: 'message', message: history[2] },
     ]
-    const effortTransitions = collectPiEffortHistory(entries, entries)
+    const effortTransitions = collectPiEffortHistory(entries)
     expect(effortTransitions).toEqual([
       { afterAssistantMessages: 0, effort: 'high' },
       { afterAssistantMessages: 1, effort: 'low' },
