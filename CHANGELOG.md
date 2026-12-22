@@ -10,6 +10,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - After an upgrade from an old account file, the first message in OpenCode 1 could go to the main login although a preferred fallback login had quota left. It now goes to the fallback.
 - On Pi, summarizing the old part of a chat no longer writes the prompt cache twice after you have changed the effort level in that chat. The messages that stay keep the effort they were sent with.
 - Clearing a refused vault enrollment from the menu can no longer disturb an enrollment that is running at the same moment. If another process is using the enrollment, or its folder isn't safe, the menu now says so and changes nothing.
+- When shared routing chooses the Claude login, a limit it has just recorded can no longer be cleared by the late answer of an earlier request. OpenCode and Pi now report which question chose the login and when each request was sent and refused.
 - Two OpenCode or Pi processes could, rarely, write the session-to-account file at the same time, which could move a session to another account. They now take turns.
 - Pi now checks Claude usage on machines without an OpenCode config folder. Before, no usage check was ever sent there. Pi doesn't create that folder.
 - `@cortexkit/anthropic-auth-core` no longer exports `acquireRefreshFileLock`, `ClaustrumEnrollmentManager`, `connectClaustrumEnrollmentClient` and their two client types. Use the ones in `@cortexkit/common-auth`.

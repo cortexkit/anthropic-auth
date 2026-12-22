@@ -13,6 +13,7 @@ import {
   type RoutingWaitClock,
   routingCandidates,
   routingHasHeldAccount,
+  routingSend,
   routingWarmCredential,
 } from '../routing-relay.ts'
 import {
@@ -304,7 +305,7 @@ test('a selection refusal is asked again after its retry time, and later silence
         }
       },
     }),
-  ).toEqual(capacitySelection)
+  ).toMatchObject(capacitySelection)
   // 120 seconds is clamped to routing's 30-second maximum; silence after a
   // refusal is asked again after one second.
   expect(sleeps).toEqual([7_000, 30_000, 1_000])
@@ -440,7 +441,7 @@ test('a main step keeps its marker when a selection re-ask changes the warm hint
       candidates,
       options,
     ),
-  ).resolves.toEqual(capacitySelection)
+  ).resolves.toMatchObject(capacitySelection)
   expect(requests[0]).toMatchObject({
     request_id: 'original-ask',
     step: 'main',
@@ -627,7 +628,7 @@ test('a completed selection offer refresh cancels its deadline timer', async () 
     }),
   )
   try {
-    await expect(result).resolves.toEqual(capacitySelection)
+    await expect(result).resolves.toMatchObject(capacitySelection)
     expect(timerSignal?.aborted).toBe(true)
   } finally {
     controller.abort()
@@ -693,7 +694,7 @@ test('capacity wait re-asks the same question and takes the selection without a 
         return () => notices.push('ended')
       },
     }),
-  ).toEqual(capacitySelection)
+  ).toMatchObject(capacitySelection)
   expect(requests).toHaveLength(2)
   expect(JSON.stringify(requests[0])).toBe(
     JSON.stringify({
@@ -1215,7 +1216,7 @@ test('continue after a limit offers the failed login and names its exhausted win
       sevenDayExhausted,
       { ...options, step: 'main' },
     ),
-  ).toEqual(otherWire)
+  ).toMatchObject(otherWire)
   await relay.continueAfterLimit(
     'session',
     'claude-fable-5',
@@ -1257,6 +1258,146 @@ test('continue after a limit offers the failed login and names its exhausted win
   expect(asks[0]?.requestId).not.toBe(asks[1]?.requestId)
 })
 
+test('a choice names the question that was answered, also after the offer changed during a wait', async () => {
+  const { clock } = fakeClock()
+  const asks: Array<Record<string, unknown>> = []
+  globals[key] = () => ({
+    accountFor: async (ask: Record<string, unknown>) => {
+      asks.push(ask)
+      return asks.length === 2
+        ? {
+            refused: {
+              code: 'account_selection_refused',
+              routing_code: 'account_selection_unavailable',
+              retry_after_secs: 1,
+            },
+          }
+        : otherWire
+    },
+  })
+  const relay = createRoutingRelay(undefined, clock)
+  const capacityWait = 'wait' as const
+  const direct = await relay.accountFor('session', 'model', [otherLogin], {
+    requestId: 'direct-question',
+    capacityWait,
+  })
+  const changed = await relay.accountFor('session', 'model', [failedLogin], {
+    requestId: 'replaced-question',
+    capacityWait,
+    waitsForSelection: true,
+    refreshSelectionOffer: async () => ({ candidates: [otherLogin] }),
+  })
+  const unnamed = await relay.accountFor('session', 'model', [otherLogin], {
+    capacityWait,
+  })
+  expect(asks.map((ask) => ask.request_id)).toEqual([
+    'direct-question',
+    'replaced-question',
+    expect.stringMatching(UUID),
+    expect.stringMatching(UUID),
+  ])
+  // Each earlier choice keeps its own id: a later ask in the session does not
+  // change what the first request reports.
+  expect([direct, changed, unnamed].map((choice) => choice?.question)).toEqual([
+    { requestId: 'direct-question', modelId: 'model' },
+    { requestId: String(asks[2]?.request_id), modelId: 'model' },
+    { requestId: String(asks[3]?.request_id), modelId: 'model' },
+  ])
+})
+
+test('a continue question names the question and times of the failed send, and its choice names the new question', async () => {
+  const { clock } = fakeClock()
+  const asks: Array<Record<string, unknown>> = []
+  globals[key] = () => ({
+    accountFor: async (ask: Record<string, unknown>) => {
+      asks.push(ask)
+      return otherWire
+    },
+  })
+  const choice = await createRoutingRelay(undefined, clock).continueAfterLimit(
+    'session',
+    'model',
+    [failedLogin, otherLogin],
+    {
+      ...sevenDayExhausted,
+      after: 'failed-question',
+      startedAtMs: 1_800_000_060_000.4,
+      observedAtMs: 1_800_000_061_000.6,
+    },
+    { capacityWait: { maxInRequestMs: 0 } },
+  )
+  expect(asks).toHaveLength(1)
+  expect(asks[0]).toMatchObject({
+    mode: 'continue',
+    after: 'failed-question',
+    exhausted: {
+      started_at_ms: 1_800_000_060_000,
+      observed_at_ms: 1_800_000_061_000,
+    },
+  })
+  expect(asks[0]?.request_id).not.toBe('failed-question')
+  expect(choice?.question).toEqual({
+    requestId: String(asks[0]?.request_id),
+    modelId: 'model',
+  })
+})
+
+test('reports carry the question and the times of their own send', async () => {
+  const reports: Array<Record<string, unknown>> = []
+  globals[key] = () => ({
+    report: (report: Record<string, unknown>) => reports.push(report),
+  })
+  const relay = createRoutingRelay()
+  const question = { requestId: 'question', modelId: 'claude-fable-5' }
+  const report = (
+    status: number,
+    sentModel: string,
+    from: typeof question | undefined,
+  ) =>
+    relay.report(
+      'session',
+      failedLogin,
+      new Headers({ 'anthropic-ratelimit-unified-5h-status': 'rejected' }),
+      status,
+      sentModel,
+      undefined,
+      undefined,
+      {
+        ...routingSend(from, sentModel, 1_800_000_000_000.5),
+        observedAtMs: 1_800_000_001_000.5,
+      },
+    )
+  report(200, 'claude-fable-5', question)
+  report(429, 'claude-fable-5', question)
+  // The refusal fallback of the same request, then a login chosen locally.
+  report(200, 'claude-opus-4-8', question)
+  report(200, 'claude-fable-5', undefined)
+  await Bun.sleep(0)
+  expect(reports).toEqual([
+    {
+      ...failedWire,
+      outcome: 'served',
+      headers: expect.anything(),
+      request_id: 'question',
+      started_at_ms: 1_800_000_000_000,
+    },
+    {
+      ...failedWire,
+      outcome: 'exhausted',
+      window: '5h',
+      request_id: 'question',
+      started_at_ms: 1_800_000_000_000,
+      observed_at_ms: 1_800_000_001_000,
+    },
+    ...Array(2).fill({
+      ...failedWire,
+      outcome: 'served',
+      headers: expect.anything(),
+      started_at_ms: 1_800_000_000_000,
+    }),
+  ])
+})
+
 test('continue after a limit includes an explicit zero retry-after', async () => {
   const { clock } = fakeClock()
   const routing = installFakeRouting(clock)
@@ -1267,7 +1408,7 @@ test('continue after a limit includes an explicit zero retry-after', async () =>
     { ...sevenDayExhausted, retryAfterS: 0 },
     { capacityWait: { maxInRequestMs: 0 } },
   )
-  expect(result).toEqual(otherWire)
+  expect(result).toMatchObject(otherWire)
   expect(routing.asks()).toHaveLength(1)
   expect(routing.asks()[0]?.exhausted).toMatchObject({ retry_after_s: 0 })
 })
@@ -1302,7 +1443,7 @@ test('continue after a limit clears the earlier admission and report silence on 
       sevenDayExhausted,
       options,
     ),
-  ).toEqual(otherWire)
+  ).toMatchObject(otherWire)
   expect(relay.shouldReport('session')).toBe(true)
   expect(relay.admitted('session', otherLogin)).toBe(true)
   expect(relay.admitted('session', failedLogin)).toBe(false)
@@ -1321,13 +1462,13 @@ test('continue after a limit admits an answer, including a hold on the failed lo
       { capacityWait: { maxInRequestMs: 0 } },
     )
   routing.script.push({ hold: failedWire, retryAfterMs: 4_000 })
-  expect(await ask()).toEqual({
+  expect(await ask()).toMatchObject({
     ...failedWire,
     hold: { retry_after_ms: 4_000 },
   })
   expect(relay.admitted('session', failedLogin)).toBe(true)
   routing.script.push('failed-without-hold')
-  expect(await ask()).toEqual(failedWire)
+  expect(await ask()).toMatchObject(failedWire)
   expect(relay.admitted('session', failedLogin)).toBe(true)
   expect(relay.shouldReport('session')).toBe(true)
 })

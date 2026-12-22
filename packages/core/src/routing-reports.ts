@@ -20,6 +20,22 @@ export type RoutingReportSubject = {
   credentialId?: string
 }
 
+/** One physical send to Anthropic, as its routing reports describe it. */
+export type RoutingSend = {
+  /**
+   * The routing question whose answer chose the login. Absent when no question
+   * did, or when the send used another model than the question named.
+   */
+  requestId?: string
+  /** When the request left, in Unix milliseconds. */
+  startedAtMs: number
+}
+
+export type RoutingReportSend = RoutingSend & {
+  /** When the plugin saw the refusal: its headers, or the error in the stream. */
+  observedAtMs?: number
+}
+
 // Shared routing's pool-name alphabet; it drops a report whose pool falls outside it.
 const ROUTING_POOL_NAME = /^[a-z0-9._-]{1,64}$/
 const FABLE_POOL = 'fable'
@@ -75,7 +91,11 @@ function headerScopePool(id: string) {
   return id === '7d_fable' || id === '7d-fable' ? FABLE_POOL : undefined
 }
 
-/** Pass serving or exhaustion evidence to routing without delaying or failing a send. */
+/**
+ * Pass serving or exhaustion evidence to routing without delaying or failing a
+ * send. The report is prepared later, so `sent` carries times taken when the
+ * request left and when its refusal was seen.
+ */
 export function reportRoutingResponse(
   sessionId: string,
   subject: RoutingReportSubject,
@@ -85,6 +105,7 @@ export function reportRoutingResponse(
   served = status < 400,
   quotaFor?: () => Promise<OAuthQuotaSnapshot | undefined>,
   upstreamHttp429 = true,
+  sent?: RoutingReportSend,
 ): void {
   const handedOff: Array<{ window: '5h' | '7d'; pool?: string }> = []
   let noReportReason = 'no_confirmed_window'
@@ -92,7 +113,15 @@ export function reportRoutingResponse(
   const send = (
     report: Extract<ReportRoutingInput, { outcome: 'served' | 'exhausted' }>,
   ) => {
-    reportRouting(report)
+    reportRouting({
+      ...report,
+      ...(sent?.requestId !== undefined && { requestId: sent.requestId }),
+      ...(sent && { startedAtMs: Math.floor(sent.startedAtMs) }),
+      ...(report.outcome === 'exhausted' &&
+        sent?.observedAtMs !== undefined && {
+          observedAtMs: Math.floor(sent.observedAtMs),
+        }),
+    })
     if (report.outcome === 'exhausted')
       handedOff.push({
         window: report.window,

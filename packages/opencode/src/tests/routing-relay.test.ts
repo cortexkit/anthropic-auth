@@ -37,7 +37,7 @@ describe('shared routing relay', () => {
     })
     expect(
       await relay.accountFor('session', 'model', candidates, wait),
-    ).toEqual({
+    ).toMatchObject({
       account_id: 'account',
       credential_id: 'credential',
     })
