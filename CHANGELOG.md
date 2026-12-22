@@ -10,6 +10,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - `setup --enroll-only` can now run while OpenCode or Pi is open. It writes only the vault enrollment files: it no longer marks, moves or recovers OpenCode's or Pi's account files, and it stops before enrolling if an earlier move of OpenCode's files stopped partway through.
 - With the log level set to `debug`, each Claude subscription reply logs one line on how it arrived: time to the first byte, and for each part of the reply its number of pieces, its length, how long it took and the longest gap. It contains no reply text.
 - With the credential vault, when the vault cannot refresh a Claude login, OpenCode 1 now reports the error after about 10 seconds instead of about 20.
+- After an upgrade from an old account file, the first message in OpenCode 1 could go to the main login although a preferred fallback login had quota left. It now goes to the fallback.
 
 ## 2.27.0
 

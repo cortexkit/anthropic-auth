@@ -1266,6 +1266,69 @@ describe('auth.loader', () => {
     expect(authorizations).toEqual(['Bearer sk-ant-oat01-fallback-access'])
   })
 
+  test('a fallback refresh that returns another account leaves the fallback off and unused', async () => {
+    const storage = bindPoolAccounts(
+      createFallbackStorage({ routing: { mode: 'fallback-first' } }),
+    )
+    const fallback = storage.accounts[0]
+    if (fallback?.type !== 'oauth')
+      throw new Error('Expected an OAuth fallback')
+    fallback.expires = Date.now() - 1_000
+    await useTempAccountFile(storage)
+    const before = (await readAccountStorage())?.accounts[0]
+    if (before?.type !== 'oauth') throw new Error('Expected a stored fallback')
+    let exchanges = 0
+    const authorizations: Array<string | null> = []
+    globalThis.fetch = mock(
+      withNativeBootstrap((input: any, init: any) => {
+        const url = extractUrl(input)
+        if (url === TOKEN_URL) {
+          exchanges++
+          return Response.json({
+            access_token: 'sk-ant-oat01-other-access',
+            refresh_token: 'other-refresh',
+            expires_in: 8 * 60 * 60,
+          })
+        }
+        if (url.includes('/api/claude_cli/bootstrap'))
+          return Response.json({
+            oauth_account: {
+              account_uuid: '00000000-0000-4000-8000-0000000000ff',
+            },
+          })
+        if (url.includes('/api/oauth/usage'))
+          return Response.json({
+            five_hour: { utilization: 25 },
+            seven_day: { utilization: 30 },
+          })
+        if (url.startsWith(MESSAGES_URL))
+          authorizations.push(new Headers(init?.headers).get('authorization'))
+        return new Response('ok')
+      }),
+    ) as unknown as typeof fetch
+    const plugin = await getPlugin()
+    const result = await plugin.auth.loader(
+      () => Promise.resolve({ type: 'oauth', ...syntheticMainHostAuth() }),
+      { models: {} },
+    )
+
+    for (let request = 0; request < 2; request++)
+      expect((await result.fetch(MESSAGES_URL, EMPTY_POST)).status).toBe(200)
+
+    expect(authorizations).toEqual([
+      'Bearer sk-ant-oat01-main-access',
+      'Bearer sk-ant-oat01-main-access',
+    ])
+    expect(exchanges).toBe(1)
+    // The row now holds the other account's tokens under its old UUID and quota
+    // key. Turning the row off is what keeps those tokens from being used.
+    expect((await readAccountStorage())?.accounts[0]).toMatchObject({
+      enabled: false,
+      anthropicAccountUuid: before.anthropicAccountUuid,
+      authLineageId: before.authLineageId,
+    })
+  })
+
   test('fetch wrapper refreshes expired token', async () => {
     await useTempAccountFile(createFallbackStorage({ accounts: [] }), {
       access: 'sk-ant-oat01-expired-token',
