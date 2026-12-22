@@ -2195,6 +2195,72 @@ function sseResponse(text: string, onCancel?: (reason: unknown) => void) {
   })
 }
 
+test('OpenCode 2 logs timing but not reply content without routing billing', async () => {
+  delete globals[routingKey]
+  const { source } = makeSource()
+  const native = createNativeAnthropicAdapter({ source })
+  const level = core.getLogLevel()
+  const records: core.LogTestRecord[] = []
+  core.setLogLevel('debug')
+  core.__setLogTestSink((record) => records.push(record))
+  try {
+    const host = new Host(native.adapter)
+    const started = await host.begin(scopeOf())
+    const { attempt } = started
+    native.bindHostAttempt(attempt, 1, 'oc2-timing-request')
+    const final = await host.send(
+      started,
+      hostRequest({ ...sonnetPayload(), stream: true }),
+    )
+    const privateText = 'private streamed OpenCode reply'
+    const upstream = sseResponse(
+      [
+        {
+          type: 'message_start',
+          message: { id: 'msg_private', model: 'claude-opus-5' },
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: privateText },
+        },
+        { type: 'message_stop' },
+      ]
+        .map(
+          (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+        )
+        .join(''),
+    )
+    const response = await native.adapter.rewriteResponse?.({
+      ...attempt,
+      request: final,
+      response: upstream,
+      attempt,
+    })
+    expect(await response?.text()).toContain(privateText)
+    const timing = records.filter(
+      (record) => record.channel === 'stream-timing',
+    )
+    expect(timing).toHaveLength(1)
+    expect(timing[0]).toMatchObject({
+      level: 'debug',
+      message: expect.stringMatching(
+        /^request=oc2-timing-request model=claude-opus-5 status=200 encoding=none send_to_headers_ms=\d+ .*text_deltas=1 thinking_deltas=0 stream_ms=\d+ outcome=complete$/,
+      ),
+      payload: {
+        session: scopeOf().sessionID,
+        blocks: [{ kind: 'text', frames: 1, chars: privateText.length }],
+      },
+    })
+    expect(JSON.stringify(timing)).not.toContain(privateText)
+    expect(JSON.stringify(timing)).not.toContain('msg_private')
+  } finally {
+    core.__setLogTestSink(null)
+    core.setLogLevel(level)
+    native.dispose()
+  }
+})
+
 test.each(['completed', 'cut', 'failed', 'transport'] as const)(
   'bills the physical OpenCode 2 attempt, including cache chain: %s',
   async (outcome) => {

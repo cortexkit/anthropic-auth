@@ -5,10 +5,20 @@ import {
   reportRouting,
 } from '@cortexkit/common-auth/routing-accessor'
 import type { CacheChain } from './cache-chain.ts'
-import { logger } from './logger.ts'
+import { logger, shouldEmit } from './logger.ts'
 import type { createRefusalBillingFacts } from './refusal-fallback-billing.ts'
 import { createServerFallbackBilling } from './server-fallback.ts'
-import { copyStreamResponseTiming } from './stream-completion.ts'
+import {
+  copyStreamResponseTiming,
+  streamResponseTiming,
+} from './stream-completion.ts'
+import {
+  type AnthropicStreamTimingOptions,
+  createStreamTiming,
+  type StreamTimingOutcome,
+} from './stream-timing.ts'
+
+export type { AnthropicStreamTimingOptions } from './stream-timing.ts'
 
 export type AnthropicBillingReport = Extract<
   ReportRoutingInput,
@@ -202,12 +212,11 @@ export function reportAnthropicBillingFailure(input: AnthropicBillingRequest) {
   )
 }
 
-/** One collector per physical upstream response, including relay responses. */
-export function createAnthropicBillingObserver(
+function createBillingCollector(
   input: AnthropicBillingRequest,
   status: number,
   headers: Headers,
-  sse = headers.get('content-type')?.includes('text/event-stream') ?? false,
+  sse: boolean,
 ) {
   const base = {
     ...identity(input),
@@ -307,9 +316,7 @@ export function createAnthropicBillingObserver(
     timeout.unref?.()
     void Promise.all([publication, facts]).then(report, report)
   }
-  const observe = (value: unknown) => {
-    const event = record(value)
-    if (!event) return
+  const observe = (event: Record<string, unknown>) => {
     serverFallback?.observe(event)
     const message = record(event.message) ?? event
     if (typeof message.id === 'string') providerResponseId = message.id
@@ -343,19 +350,44 @@ export function createAnthropicBillingObserver(
       stopped = true
       finish()
     }
+    if (!sse && record(event.usage)) finalUsage = true
   }
+  return { observe, finish }
+}
+
+/** One parser per physical upstream response, including relay responses. */
+export function createAnthropicBillingObserver(
+  input: AnthropicBillingRequest | undefined,
+  status: number,
+  headers: Headers,
+  sse = headers.get('content-type')?.includes('text/event-stream') ?? false,
+  timing?: AnthropicStreamTimingOptions,
+) {
+  const billing = input && createBillingCollector(input, status, headers, sse)
+  const streamTiming =
+    sse && timing && createStreamTiming(timing, status, headers)
   const decoder = new TextDecoder()
   const maxPending = 1_048_576
   let pending = ''
   let overflow = false
   const parse = (text: string) => {
     try {
-      const value = JSON.parse(text)
-      observe(value)
-      if (!sse && record(record(value)?.usage)) finalUsage = true
+      const event = record(JSON.parse(text))
+      if (!event) return
+      if (streamTiming)
+        streamTiming.observe(
+          event.type,
+          event.type === 'message_start'
+            ? record(event.message)
+            : record(event.delta),
+          event.index,
+        )
+      billing?.observe(event)
     } catch {}
   }
   const consume = (chunk: Uint8Array) => {
+    if (!billing && !streamTiming) return
+    if (streamTiming) streamTiming.read(chunk.byteLength)
     const text = decoder.decode(chunk, { stream: true })
     if (!sse) {
       if (pending.length + text.length <= maxPending) pending += text
@@ -375,25 +407,40 @@ export function createAnthropicBillingObserver(
   }
   return {
     push: consume,
-    finish() {
-      if (!sse && !overflow) parse(pending + decoder.decode())
-      finish()
+    finish(outcome: StreamTimingOutcome = 'complete') {
+      if (!sse && !overflow && billing) parse(pending + decoder.decode())
+      billing?.finish()
+      if (streamTiming) streamTiming.finish(outcome)
     },
   }
 }
 
 /** Observe only consumed response bytes: no tee, background drain or prompt logging. */
 export function observeAnthropicBillingResponse(
-  input: AnthropicBillingRequest,
+  input: AnthropicBillingRequest | undefined,
   response: Response,
-  sse?: boolean,
+  sse = response.headers.get('content-type')?.includes('text/event-stream') ??
+    false,
+  timing?: AnthropicStreamTimingOptions,
 ): Response {
-  if (!hasRoutingAccessor() && !input.onReport) return response
+  const billing =
+    input && (hasRoutingAccessor() || input.onReport) ? input : undefined
+  const enabledTiming =
+    timing && sse && shouldEmit('debug') ? timing : undefined
+  if (!billing && !enabledTiming) return response
+  const measured = enabledTiming ? streamResponseTiming(response) : undefined
   const observer = createAnthropicBillingObserver(
-    input,
+    billing,
     response.status,
     response.headers,
     sse,
+    enabledTiming
+      ? {
+          ...enabledTiming,
+          sentAt: enabledTiming.sentAt ?? measured?.sent,
+          headersAt: enabledTiming.headersAt ?? measured?.headers,
+        }
+      : undefined,
   )
   if (!response.ok || !response.body) {
     observer.finish()
@@ -414,13 +461,17 @@ export function observeAnthropicBillingResponse(
             controller.enqueue(next.value)
           }
         } catch (error) {
-          observer.finish()
+          observer.finish(
+            error instanceof Error && error.name === 'AbortError'
+              ? 'aborted'
+              : 'error',
+          )
           controller.error(error)
           reader.releaseLock()
         }
       },
       cancel(reason) {
-        observer.finish()
+        observer.finish('aborted')
         try {
           return reader.cancel(reason)
         } finally {

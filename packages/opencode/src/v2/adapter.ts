@@ -9,6 +9,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   type AnthropicBillingRequest,
   AnthropicOAuthOriginError,
+  type AnthropicStreamTimingOptions,
   apiKeyRequestBetas,
   applyClaudeGatewayHeaders,
   applyCustomHeaders,
@@ -85,6 +86,7 @@ import {
   sanitizeClaudeCodeRequestBody,
   sendWithRequestGzip,
   setDumpEnabled as setDumpEnabledCore,
+  shouldEmit,
   signRequestBody,
   stateLayoutOfPaths,
   stateRefusalCause,
@@ -1181,6 +1183,7 @@ export function createNativeAnthropicAdapter<Q, P>(
     headers: Headers
     bodyText: string
     framing: ProviderResponseMode
+    streamTiming?: AnthropicStreamTimingOptions
     join?: RefusalFallbackStreamOptions
     fallback?: RefusalFallbackDispatchOptions
     target400?: (response: Response, signal?: AbortSignal) => Promise<Response>
@@ -1214,6 +1217,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       readonly sessionID: string
       readonly redactor: ProviderErrorRedactor
       readonly scope: ProviderErrorResponseScope
+      readonly preparedAt: number
     }
   >()
   // What the retry hook may still read about a send after its credentials
@@ -1246,12 +1250,14 @@ export function createNativeAnthropicAdapter<Q, P>(
     const secrets = [
       ...new Set([...sendSecrets(send, physical), ...gatewaySecrets]),
     ]
+    const preparedAt = performance.now()
     const scope = createProviderErrorResponseScope(secrets, mode)
     modes.set(data, mode)
     owned.set(data, {
       sessionID: send.sessionID,
       redactor: createProviderErrorRedactor(secrets),
       scope,
+      preparedAt,
     })
     void scope.settled.then(() => {
       if (owned.get(data)?.scope === scope) release(data)
@@ -1349,12 +1355,13 @@ export function createNativeAnthropicAdapter<Q, P>(
   }
   const fetchDuring = (url: string, init: RequestInit, signal: AbortSignal) =>
     raceWithSignal(signal, async () => {
+      const sentAt = shouldEmit('debug') ? performance.now() : undefined
       const response = await (deps.fetch ?? globalThis.fetch)(url, {
         ...init,
         signal,
       })
       if (signal.aborted) void response.body?.cancel().catch(() => {})
-      return response
+      return copyStreamResponseTiming(response, response, sentAt)
     })
   const writeRejectedRecoveryDump = async (
     dump: DumpContext,
@@ -1991,6 +1998,20 @@ export function createNativeAnthropicAdapter<Q, P>(
       isRecord(finalPayload) && typeof finalPayload.model === 'string'
         ? finalPayload.model
         : undefined
+    const streamTiming =
+      data.route === 'oauth' &&
+      messages &&
+      responseMode === 'event-stream' &&
+      !isBackgroundDumpScope(attempt) &&
+      !isAuxiliaryAgent(attempt.agent) &&
+      correlation[LANE_START_REQUEST_HEADER] !== '1' &&
+      shouldEmit('debug')
+        ? {
+            requestId: hostRequestId,
+            sessionId: input.sessionID,
+            model: sentModel ?? input.modelID,
+          }
+        : undefined
     const fullBodyText = body
     const routed =
       sentModel !== undefined && remapModelId(input.modelID) !== sentModel
@@ -2201,12 +2222,17 @@ export function createNativeAnthropicAdapter<Q, P>(
                 if (roundPlan?.kind === 'round')
                   bindRoundBilling?.(billingSend.input)
                 billingSend.received = true
-                if (fromUpstream(received.headers, data))
-                  received = observeAnthropicBillingResponse(
-                    billingSend.input,
-                    received,
-                  )
               }
+              if (
+                (billingSend || streamTiming) &&
+                fromUpstream(received.headers, data)
+              )
+                received = observeAnthropicBillingResponse(
+                  billingSend?.input,
+                  received,
+                  undefined,
+                  streamTiming,
+                )
               if (received.ok && fromUpstream(received.headers, data)) {
                 recoveredRoundBody = createBody
                 if (clientSource) {
@@ -2645,6 +2671,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         headers: originHeaders,
         bodyText: body,
         framing: responseMode,
+        streamTiming,
       }
       physicalSends.set(data, physical)
       const credentialId = send.oauth.credentialId
@@ -2765,6 +2792,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       const postedSendFailures = new WeakSet<object>()
       const fallback: RefusalFallbackDispatchOptions = {
         hostRequestId,
+        streamTiming,
         sourceModel,
         origin: {
           accountId,
@@ -3102,7 +3130,13 @@ export function createNativeAnthropicAdapter<Q, P>(
                   folded: false,
                 }) ?? response
               const input = resendBilling(model, chain)
-              if (input) safe = observeAnthropicBillingResponse(input, safe)
+              if (input || streamTiming)
+                safe = observeAnthropicBillingResponse(
+                  input,
+                  safe,
+                  undefined,
+                  streamTiming && { ...streamTiming, model },
+                )
               return safe
             },
           })
@@ -3272,6 +3306,17 @@ export function createNativeAnthropicAdapter<Q, P>(
       const billingSend = data ? billingSends.get(data) : undefined
       const physical = data ? physicalSends.get(data) : undefined
       if (data) physicalSends.delete(data)
+      const timing = physical?.streamTiming
+      if (timing && upstream) {
+        // The host owns the fetch. Credential preparation precedes the send,
+        // so send_to_headers_ms is an upper bound when fetch timing is absent.
+        copyStreamResponseTiming(
+          response,
+          response,
+          data && owned.get(data)?.preparedAt,
+          'credential_scope',
+        )
+      }
       const observeUnjoined = (reply: Response) => {
         if (data?.route === 'api' && modes.get(data) === 'http') {
           const { promise, resolve } = Promise.withResolvers<boolean>()
@@ -3344,10 +3389,12 @@ export function createNativeAnthropicAdapter<Q, P>(
             requestBodyText: physical.bodyText,
             framing: physical.framing,
           })
-        if (billingSend && firstReceipt && upstream)
+        if ((firstReceipt || timing) && upstream)
           response = observeAnthropicBillingResponse(
-            billingSend.input,
+            firstReceipt ? billingSend?.input : undefined,
             response,
+            undefined,
+            timing,
           )
         if (threaded && upstream) {
           response = await rewriteWait(() =>
