@@ -4,8 +4,8 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
-- The credential vault will soon name each Claude login by person and organization instead of by person alone. When it does, your logins keep their order, limits, saved usage, main account and switched-off state. Chats stay on their login, and saved cache warm-ups are still sent. If you have logins for two organizations under the same person, a chat on one of them can move to another login once when this happens.
-- One person's logins in two organizations are kept apart. Each has its own limits, usage and switched-off state, and nothing saved for one is applied to the other.
+- The credential vault will soon name each Claude login by person and organization instead of by person alone. When it does, your logins keep their order, limits, saved usage, main account and switched-off state. Chats stay on their login, and saved cache warm-ups are still sent. If you have logins for two organizations under the same person, a chat on one of them can move to another login once when this happens. (#1099)
+- One person's logins in two organizations are kept apart. Each has its own limits, usage and switched-off state.
 - If you updated the credential vault before this plugin, the limits you had set per account apply again. The order of your logins and the main account are not restored in that case, so check them in `/claude`.
 - Updated common-auth to 0.76.2.
 
