@@ -1506,9 +1506,9 @@ describe('claude-start integration', () => {
     }
   })
 
-  test('claude-start shapes the last-resort primary OAuth send after an API-key failure', async () => {
-    // A healthy OAuth fallback would serve before the paid key. Exhausted main
-    // is the last resort here, so both sends exercise the same lane-start request.
+  test('claude-start does not send to a used-up main login after an API-key failure', async () => {
+    // The paid key opens only on a usage check that proves main used up, so
+    // main can't be the last resort behind it.
     await useTempAccountFile(
       bindPoolAccounts(
         createFallbackStorage({
@@ -1613,20 +1613,15 @@ describe('claude-start integration', () => {
       body,
     })
 
-    expect(response.status).toBe(200)
-    expect(sent).toHaveLength(2)
-    const [apiSend, oauthSend] = sent
+    expect(response.status).toBe(429)
+    expect(sent).toHaveLength(1)
+    const [apiSend] = sent
     expect(apiSend?.headers.get('x-api-key')).toBe('api-fails-key')
-    expect(oauthSend?.headers.get('authorization')).toBe(
-      'Bearer sk-ant-oat01-main-access',
-    )
     expect(apiSend?.body).toMatchObject({ max_tokens: 99 })
     expect(apiSend?.body.thinking).toEqual({
       type: 'enabled',
       budget_tokens: 10,
     })
-    expect(oauthSend?.body).toMatchObject({ max_tokens: 1, stream: true })
-    expect(oauthSend?.body.thinking).toBeUndefined()
   })
 
   test('claude-start clears the one-shot header before non-OAuth passthrough and session reuse', async () => {

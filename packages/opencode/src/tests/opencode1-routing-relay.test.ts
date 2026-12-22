@@ -597,7 +597,10 @@ describe('OC1 shared routing relay', () => {
         expect(await (await f.send()).text()).toBe('served')
         expect(f.sends).toEqual([
           ...(mode === 'main-first' ? [mainBearer] : []),
-          evidence === 'poll' ? healthyFallbackBearer : fallbackBearer,
+          // An old check still counts until its reset or a newer check.
+          evidence === 'poll' || evidence === 'stale poll'
+            ? healthyFallbackBearer
+            : fallbackBearer,
         ])
       },
     )
@@ -1658,11 +1661,10 @@ describe('OC1 shared routing relay', () => {
     setRouting(() => ({ accountFor: async () => null }))
     const response = await f.send()
     expect(response.status).toBe(429)
-    expect(await response.text()).toBe('refusal 2')
-    expect(f.sends).toEqual([
-      'Bearer paid-key',
-      'Bearer sk-ant-oat01-main-access',
-    ])
+    // The key opened on a usage check that proved main used up, so main isn't
+    // tried after it.
+    expect(await response.text()).toBe('refusal 1')
+    expect(f.sends).toEqual(['Bearer paid-key'])
   })
 
   for (const mode of ['main-first', 'fallback-first'] as const) {
