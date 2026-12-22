@@ -1702,7 +1702,7 @@ describe('auth.loader', () => {
           },
           accounts: [
             {
-              id: 'yiyi',
+              id: 'work',
               type: 'oauth',
               access: 'sk-ant-oat01-scarce-access',
               refresh: 'scarce-refresh',
@@ -1710,7 +1710,7 @@ describe('auth.loader', () => {
               quota: quota(13),
             },
             {
-              id: 'ufuk2',
+              id: 'spare',
               type: 'oauth',
               access: 'sk-ant-oat01-abundant-access',
               refresh: 'abundant-refresh',
@@ -2342,7 +2342,7 @@ describe('auth.loader', () => {
           },
           accounts: [
             {
-              id: 'ufuk2',
+              id: 'spare',
               type: 'oauth',
               access: 'sk-ant-oat01-abundant-access',
               refresh: 'abundant-refresh',
@@ -2465,7 +2465,7 @@ describe('auth.loader', () => {
               },
               accounts: [
                 {
-                  id: 'yiyi',
+                  id: 'work',
                   type: 'oauth',
                   access: 'sk-ant-oat01-scarce-access',
                   refresh: 'scarce-refresh',
@@ -2473,7 +2473,7 @@ describe('auth.loader', () => {
                   quota: quota(13),
                 },
                 {
-                  id: 'ufuk2',
+                  id: 'spare',
                   type: 'oauth',
                   access: 'sk-ant-oat01-abundant-access',
                   refresh: 'abundant-refresh',

@@ -136,7 +136,7 @@ describe('sticky-balanced session routing', () => {
       fable: 0,
     })
     const response = createStickyNoRouteResponse({
-      fallbackReauthLabels: ['ufuk2', 'yiyi'],
+      fallbackReauthLabels: ['spare', 'work'],
       routeQuotas: [exhausted.quota],
       modelId: 'claude-fable-5',
       now: NOW,
@@ -149,7 +149,7 @@ describe('sticky-balanced session routing', () => {
       error: {
         type: 'authentication_error',
         message:
-          'Fallback Claude OAuth accounts require re-login: ufuk2, yiyi. No OAuth account is currently routable for Fable.',
+          'Fallback Claude OAuth accounts require re-login: spare, work. No OAuth account is currently routable for Fable.',
       },
     })
   })
@@ -179,7 +179,7 @@ describe('sticky-balanced session routing', () => {
 
   test('weights Fable accounts by spendable quota and time to reset', () => {
     const scarce = candidate({
-      accountId: 'yiyi',
+      accountId: 'work',
       order: 1,
       fiveHour: 97,
       sevenDay: 51,
@@ -187,7 +187,7 @@ describe('sticky-balanced session routing', () => {
       resetHours: 132,
     })
     const abundant = candidate({
-      accountId: 'ufuk2',
+      accountId: 'spare',
       order: 2,
       fiveHour: 100,
       sevenDay: 99,
@@ -251,7 +251,7 @@ describe('sticky-balanced session routing', () => {
     const path = await statePath()
     const router = ownRouter({ path, now: () => NOW })
     const scarce = candidate({
-      accountId: 'yiyi',
+      accountId: 'work',
       order: 0,
       fiveHour: 97,
       sevenDay: 51,
@@ -259,14 +259,14 @@ describe('sticky-balanced session routing', () => {
       resetHours: 132,
     })
     const abundant = candidate({
-      accountId: 'ufuk2',
+      accountId: 'spare',
       order: 1,
       fiveHour: 100,
       sevenDay: 99,
       fable: 98,
       resetHours: 91,
     })
-    const counts = { yiyi: 0, ufuk2: 0 }
+    const counts = { work: 0, spare: 0 }
 
     for (let index = 0; index < 12; index++) {
       const resolution = await router.resolve({
@@ -274,14 +274,14 @@ describe('sticky-balanced session routing', () => {
         family: 'fable',
         modelId: 'claude-fable-5',
         candidates: [scarce, abundant],
-        retainAccountIds: new Set(['yiyi', 'ufuk2']),
+        retainAccountIds: new Set(['work', 'spare']),
         storage,
         inputBytes: 1_000_000,
       })
       counts[resolution!.accountId as keyof typeof counts] += 1
     }
 
-    expect(counts).toEqual({ yiyi: 1, ufuk2: 11 })
+    expect(counts).toEqual({ work: 1, spare: 11 })
   })
 
   test('seeds an existing cachekeep session from its current OAuth route', async () => {
