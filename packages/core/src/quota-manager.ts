@@ -416,6 +416,15 @@ export class QuotaManager {
   ): number | undefined {
     const previousIdentityKnown = this.mainQuotaIdentityKnown
     const previousAccountIdentity = this.mainAccountId
+    // A late answer can still name only the person. That is no reason to forget
+    // the organization.
+    if (
+      !force &&
+      accountIdentity &&
+      previousAccountIdentity &&
+      sameAccount(previousAccountIdentity, accountIdentity)
+    )
+      accountIdentity = fullerId(previousAccountIdentity, accountIdentity)
     if (
       !force &&
       previousIdentityKnown &&
@@ -425,7 +434,7 @@ export class QuotaManager {
       previousAccountIdentity !== accountIdentity &&
       sameAccount(previousAccountIdentity, accountIdentity)
     ) {
-      // The same login under a longer or shorter id. Its usage, its backoff and
+      // The same login under a longer id. Its usage, its backoff and
       // a poll already on its way all still belong to it.
       this.mainAccountId = accountIdentity
       if (this.main?.quota.accountIdentity !== undefined)

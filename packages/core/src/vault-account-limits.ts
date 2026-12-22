@@ -24,8 +24,10 @@ export function withEarlierVaultLimits(
       saved[account.id]
     )
       continue
-    // The id names the credential too, so another organization of the same
-    // person, which has its own credential, can't take these limits.
+    // The earlier id names the credential too, so a second organization that
+    // was added beside this one can't take these limits. A sign-in to another
+    // organization that replaced the login keeps its credential and does take
+    // them. That is accepted: a limit can only hold requests back.
     const earlier = vaultRouteId(
       account.claustrumScopedCredentialId,
       personUuidOf(account.anthropicAccountUuid),

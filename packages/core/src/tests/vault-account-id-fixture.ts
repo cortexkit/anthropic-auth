@@ -58,14 +58,27 @@ export async function vaultAccountFixture(
   await store.initialize()
   await store.close()
 
+  let accounts = initial
+  const versions = new Map<string, number>()
+  const versionOf = (credentialId: string) => versions.get(credentialId) ?? 7
   const vault = {
-    accounts: initial,
-    version: 7,
+    get accounts() {
+      return accounts
+    },
+    /** A record that names another account is a newer record. */
+    set accounts(next: VaultAccounts) {
+      for (const [id, accountId] of Object.entries(next))
+        if (accounts[id] !== undefined && accounts[id] !== accountId)
+          versions.set(id, versionOf(id) + 1)
+      accounts = next
+    },
+    /** Credentials whose sign-in lapsed, so the vault can't refresh them. */
+    lapsed: new Set<string>(),
     /** Awaited before each credential answer. */
     beforeAnswer: undefined as (() => Promise<void>) | undefined,
   }
   const rows = (): Row[] =>
-    Object.entries(vault.accounts).map(([id, accountId]) => ({
+    Object.entries(accounts).map(([id, accountId]) => ({
       id,
       accountId,
       credentialType: 'oauth',
@@ -75,21 +88,21 @@ export async function vaultAccountFixture(
       providerIds: [],
       chargeBasis: 'unknown',
       chargeBasisSource: 'unknown',
-      state: 'active',
+      state: vault.lapsed.has(id) ? 'needs_reauth' : 'active',
       operations: ['read'],
-      recordVersion: vault.version,
+      recordVersion: versionOf(id),
       createdAtMs: null,
     }))
   const client: NativeCustodyClient = {
     listScoped: async () => ({
-      view: JSON.stringify(vault.accounts),
+      view: JSON.stringify([accounts, [...vault.lapsed]]),
       rows: rows(),
       grants: undefined,
       grantTuples: undefined,
     }),
     getScoped: async (input) => {
-      const accountId = vault.accounts[input.credentialId]
-      const version = vault.version
+      const accountId = accounts[input.credentialId]
+      const version = versionOf(input.credentialId)
       await vault.beforeAnswer?.()
       return {
         credentialId: input.credentialId,

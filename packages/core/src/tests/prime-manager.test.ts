@@ -508,6 +508,17 @@ describe('PrimeManager storage namespaces', () => {
         { identity: org2, reset: 2_000_000 },
       ]),
     ).toBe(2)
+    // Prime starts both windows together, so they can also end together. Each
+    // is still primed once.
+    expect(
+      await primeAs(
+        await tempMarkerRoot(),
+        [org, org2, org, org2, person].map((identity) => ({
+          identity,
+          reset: 1_000_000,
+        })),
+      ),
+    ).toBe(2)
     // An older claim under the person id says nothing about the other one.
     expect(
       await primeAs(await tempMarkerRoot(), [

@@ -83,6 +83,19 @@ function usage(
   return { calls, send }
 }
 
+/** The vault updates its records one at a time, and each list is saved. */
+async function changeOneByOne(
+  f: Fixture,
+  runtime: NativeAccountRuntime,
+  accounts: Readonly<Record<string, string>>,
+) {
+  for (const [id, accountId] of Object.entries(accounts)) {
+    if (f.vault.accounts[id] === accountId) continue
+    f.vault.accounts = { ...f.vault.accounts, [id]: accountId }
+    await runtime.vault.refresh()
+  }
+}
+
 /** Both ways a user meets the change: during a run, and at the next start. */
 for (const when of ['while the process runs', 'after a restart'] as const) {
   const change = async (
@@ -92,9 +105,8 @@ for (const when of ['while the process runs', 'after a restart'] as const) {
   ) => {
     await runtime.drainQuotaPublications()
     if (when === 'after a restart') await runtime.close()
-    f.vault.accounts = accounts
     const next = when === 'after a restart' ? f.open() : runtime
-    await next.vault.refresh()
+    await changeOneByOne(f, next, accounts)
     return next
   }
 
@@ -384,7 +396,6 @@ test('a request that started before the change finishes and can retry its 401', 
   // The answer still names the person only; the roster already has both.
   expect((await racing).assertedAccountIdentity).toBe(person)
 
-  f.vault.version = 8
   const retry = await runtime.vault.prepareRetry(served)
   expect(retry).toMatchObject({
     retry: true,
@@ -516,6 +527,10 @@ test('the usage manager keeps usage and backoff for the same main account', asyn
   for (const id of [person, `${person}:${org}`])
     expect(manager.getMain(id)?.quota.five_hour?.remainingPercent).toBe(0)
   expect(manager.getMain(`${person}:${org2}`)).toBeNull()
+
+  // A late answer that names only the person doesn't take the organization back.
+  manager.setMainQuotaAccountIdentity(person)
+  expect(manager.isBackedOff()).toBe(true)
 
   // Another organization of the same person starts from nothing.
   manager.setMainQuotaAccountIdentity(`${person}:${org2}`)
@@ -657,56 +672,197 @@ test('one short row that becomes two organizations gives its state to one', asyn
   expect((await account(runtime, workCredential)).quota).toBeUndefined()
 })
 
-test('a main pin that saved only the person is not given to another organization', async () => {
-  const f = await vaultAccountFixture(deferCleanup, short)
+const [inOrg, inOrg2] = [`${person}:${org}`, `${person}:${org2}`]
+
+// One person's two records start as one account. The vault then names their
+// organizations one record at a time, so one list can name an organization for
+// one record and only the person for the other.
+for (const [name, steps] of [
+  [
+    'the serving record changes first',
+    [
+      { [mainCredential]: inOrg, [workCredential]: person },
+      { [mainCredential]: inOrg, [workCredential]: inOrg2 },
+    ],
+  ],
+  [
+    'the serving record changes second',
+    [
+      { [mainCredential]: person, [workCredential]: inOrg2 },
+      { [mainCredential]: inOrg, [workCredential]: inOrg2 },
+    ],
+  ],
+] as const)
+  test(`main keeps its state while one person's two records change one at a time: ${name}`, async () => {
+    const f = await vaultAccountFixture(deferCleanup, {
+      [mainCredential]: person,
+      [workCredential]: person,
+    })
+    const runtime = f.open()
+    await runtime.vault.refresh()
+    const pinned = (await runtime.read()).settings.mainAccountId
+    await runtime.fetchQuota('main', usage(100, 40).send)
+    await runtime.drainQuotaPublications()
+    for (const accounts of steps) {
+      f.vault.accounts = accounts
+      await runtime.vault.refresh()
+      const view = await runtime.read()
+      expect(view.settings.mainAccountId).toBe(pinned)
+      expect(await account(runtime, mainCredential)).toMatchObject({
+        id: 'main',
+        accountIdentity: accounts[mainCredential],
+        quota: {
+          accountIdentity: accounts[mainCredential],
+          five_hour: { remainingPercent: 0 },
+        },
+      })
+    }
+    const second = await account(runtime, workCredential)
+    expect(second.id).not.toBe(pinned)
+    expect(second).toMatchObject({ accountIdentity: inOrg2, enabled: true })
+    expect(second.quota).toBeUndefined()
+  })
+
+for (const [name, serving, lapsed] of [
+  ['the serving record is listed first', mainCredential, workCredential],
+  ['the serving record is listed second', workCredential, mainCredential],
+] as const)
+  test(`a login keeps its state when a lapsed record of the same person never changes: ${name}`, async () => {
+    const f = await vaultAccountFixture(deferCleanup, {
+      [mainCredential]: person,
+      [workCredential]: person,
+    })
+    f.vault.lapsed.add(lapsed)
+    const runtime = f.open()
+    await runtime.vault.refresh()
+    const row = async () =>
+      (await runtime.vault.read())?.rows.find(
+        (item) => item.credentialId === serving,
+      )
+    const before = await row()
+    expect(before?.aliases).toEqual([lapsed])
+    await runtime.fetchQuota('main', usage(100, 40).send)
+    await runtime.drainQuotaPublications()
+
+    f.vault.accounts = { ...f.vault.accounts, [serving]: inOrg }
+    await runtime.vault.refresh()
+    expect(await row()).toMatchObject({
+      routeId: before?.routeId,
+      addedAt: before?.addedAt,
+      accountIdentity: inOrg,
+    })
+    expect(await account(runtime, serving)).toMatchObject({
+      quota: { accountIdentity: inOrg, five_hour: { remainingPercent: 0 } },
+    })
+  })
+
+/** A chat pinned to main by a version that saved only the person. */
+async function personPin(f: Fixture) {
   const now = Date.now()
   const path = join(f.root, 'routing.json')
-  const pin = {
-    accountId: 'main',
-    accountIdentity: person,
-    family: 'general',
-    affinityModelId: 'claude-sonnet-5',
-    assignedAt: now,
-    lastSeenAt: now,
-    initialInputBytes: 1,
-    quotaCheckedAt: 0,
-  }
-  await writeFile(
-    path,
-    JSON.stringify({
-      version: 1,
-      updatedAt: now,
-      assignments: {
-        [createHash('sha256').update('session').digest('hex')]: pin,
+  const key = createHash('sha256').update('session').digest('hex')
+  const text = JSON.stringify({
+    version: 1,
+    updatedAt: now,
+    assignments: {
+      [key]: {
+        accountId: 'main',
+        accountIdentity: person,
+        family: 'general',
+        affinityModelId: 'claude-sonnet-5',
+        assignedAt: now,
+        lastSeenAt: now,
+        initialInputBytes: 1,
+        quotaCheckedAt: 0,
       },
-    }),
-    { mode: 0o600 },
-  )
-  const router = new StickySessionRouter({ path })
-  deferCleanup(() => router.close())
-  const resolution = (identities: ReadonlyMap<string, string>) =>
+    },
+  })
+  await writeFile(path, text, { mode: 0o600 })
+  const open = () => {
+    const router = new StickySessionRouter({ path })
+    deferCleanup(() => router.close())
+    return router
+  }
+  const resolve = (
+    router: StickySessionRouter,
+    identities: Readonly<Record<string, string>>,
+    options: { sessionId?: string; place?: boolean } = {},
+  ) =>
     router.resolve({
-      sessionId: 'session',
+      sessionId: options.sessionId ?? 'session',
       family: 'general',
       modelId: 'claude-sonnet-5',
-      candidates: [],
-      retainAccountIds: new Set(identities.keys()),
-      accountIdentities: identities,
+      candidates: options.place
+        ? [
+            {
+              accountId: 'main',
+              order: 0,
+              quota: {
+                source: 'poll',
+                checkedAt: now,
+                five_hour: {
+                  usedPercent: 10,
+                  remainingPercent: 90,
+                  checkedAt: now,
+                },
+                seven_day: {
+                  usedPercent: 10,
+                  remainingPercent: 90,
+                  checkedAt: now,
+                },
+              },
+            },
+          ]
+        : [],
+      retainAccountIds: new Set(Object.keys(identities)),
+      accountIdentities: new Map(Object.entries(identities)),
       storage: null,
       inputBytes: 1,
       preserveOnNoCandidate: true,
     })
+  const saved = async () =>
+    JSON.parse(await readFile(path, 'utf8')).assignments[key].accountIdentity
+  return { path, text, open, resolve, saved }
+}
+
+test('a main pin that saved only the person is not given to another organization', async () => {
+  const pin = await personPin(await vaultAccountFixture(deferCleanup, short))
+  const router = pin.open()
+  expect(await pin.resolve(router, { main: inOrg2, second: inOrg })).toBeNull()
+  expect(await pin.resolve(router, { main: inOrg })).toMatchObject({
+    accountId: 'main',
+    migrated: false,
+  })
+})
+
+test('a used pin learns the organization before a second one is added', async () => {
+  const pin = await personPin(await vaultAccountFixture(deferCleanup, short))
+  const router = pin.open()
+  expect(await pin.resolve(router, { main: inOrg })).toMatchObject({
+    accountId: 'main',
+    assignment: { accountIdentity: inOrg },
+  })
+  await router.drain()
+  // Learning alone doesn't write the file.
+  expect(await readFile(pin.path, 'utf8')).toBe(pin.text)
+  const both = { main: inOrg, second: inOrg2 }
+  expect(await pin.resolve(router, both)).toMatchObject({
+    accountId: 'main',
+    migrated: false,
+  })
+
+  // The next chat's ordinary write saves it, also for a later start.
+  await pin.resolve(router, both, { sessionId: 'other chat', place: true })
+  await router.drain()
+  expect(await pin.saved()).toBe(inOrg)
+  expect(await pin.resolve(router, both)).toMatchObject({ accountId: 'main' })
+  expect(await pin.resolve(pin.open(), both)).toMatchObject({
+    accountId: 'main',
+    migrated: false,
+  })
   expect(
-    await resolution(
-      new Map([
-        ['main', `${person}:${org2}`],
-        ['second', `${person}:${org}`],
-      ]),
-    ),
+    await pin.resolve(pin.open(), { main: inOrg2, second: inOrg }),
   ).toBeNull()
-  expect(
-    await resolution(new Map([['main', `${person}:${org}`]])),
-  ).toMatchObject({ accountId: 'main', migrated: false })
 })
 
 test('a saved person id names no account while two organizations are present', () => {

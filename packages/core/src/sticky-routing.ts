@@ -1241,6 +1241,29 @@ export function stickyRouteMatchesIdentity(
     : sameAccount(assignment.accountIdentity, identity)
 }
 
+type SavedPin = StickyRouteAssignment | undefined
+
+/** Whether two copies of a pin name one account, in either form of its id. */
+function samePinAccount(a: StickyRouteAssignment, b: StickyRouteAssignment) {
+  return (
+    a.accountIdentity === b.accountIdentity ||
+    (a.accountIdentity !== undefined &&
+      b.accountIdentity !== undefined &&
+      sameAccount(a.accountIdentity, b.accountIdentity))
+  )
+}
+
+function samePin(a: SavedPin, b: SavedPin) {
+  if (!a || !b) return a === b
+  return (
+    samePinAccount(a, b) &&
+    isDeepStrictEqual(
+      { ...a, accountIdentity: undefined },
+      { ...b, accountIdentity: undefined },
+    )
+  )
+}
+
 export class StickySessionRouter {
   private loaded = false
   private state: StickyRouteState
@@ -1248,6 +1271,14 @@ export class StickySessionRouter {
   private publicationChain: Promise<void> = Promise.resolve()
   private seedPublication: Promise<void> | undefined
   private readonly changes = new Map<string, StickyRouteChange>()
+  /**
+   * Longer account ids learned for pins saved with a shorter one. They wait in
+   * memory for the next write of this file, by any session.
+   */
+  private readonly learnedIdentities = new Map<
+    string,
+    { accountId: string; accountIdentity: string }
+  >()
   private readonly retryShutdown = new AbortController()
   private closing: Promise<void> | undefined
   private seedFinalized = false
@@ -1614,6 +1645,43 @@ export class StickySessionRouter {
         this.state.assignments[key] = { ...change.assignment }
       else delete this.state.assignments[key]
     }
+    this.applyLearnedIdentities(this.state)
+  }
+
+  /**
+   * A used pin that saved only the person takes the organization of the account
+   * it matched. Otherwise a second organization of that person, added later,
+   * would leave it unclear which of the two the pin means.
+   */
+  private learnIdentity(
+    key: string,
+    assignment: StickyRouteAssignment,
+    identity: string | undefined,
+  ) {
+    if (
+      !identity ||
+      !assignment.accountIdentity ||
+      identity.length <= assignment.accountIdentity.length
+    )
+      return
+    assignment.accountIdentity = identity
+    this.learnedIdentities.set(key, {
+      accountId: assignment.accountId,
+      accountIdentity: identity,
+    })
+  }
+
+  private applyLearnedIdentities(state: StickyRouteState) {
+    for (const [key, learned] of this.learnedIdentities) {
+      const pin = state.assignments[key]
+      if (
+        pin?.accountId === learned.accountId &&
+        pin.accountIdentity &&
+        sameAccount(pin.accountIdentity, learned.accountIdentity)
+      )
+        pin.accountIdentity = learned.accountIdentity
+      else this.learnedIdentities.delete(key)
+    }
   }
 
   private enqueuePublication(operation: string, work: () => Promise<void>) {
@@ -1686,8 +1754,7 @@ export class StickySessionRouter {
           // Replays only apply to the exact pin (or absence) seen by the decision.
           if (
             replay &&
-            (!change.base ||
-              !isDeepStrictEqual(current, change.base.assignment))
+            (!change.base || !samePin(current, change.base.assignment))
           ) {
             this.changes.delete(key)
             this.loaded = false
@@ -1699,7 +1766,7 @@ export class StickySessionRouter {
             if (change.operation === 'touch') {
               if (
                 current?.accountId !== change.assignment.accountId ||
-                current.accountIdentity !== change.assignment.accountIdentity ||
+                !samePinAccount(current, change.assignment) ||
                 current.affinityModelId !== change.assignment.affinityModelId ||
                 current.family !== change.assignment.family
               ) {
@@ -1712,12 +1779,16 @@ export class StickySessionRouter {
               )
             } else state.assignments[key] = { ...change.assignment }
           } else delete state.assignments[key]
+          this.applyLearnedIdentities(state)
           const outcome = await this.writeResolutionState(
             state,
             () => lock.assertOwned(),
             change.operation,
           )
           if (outcome === 'saved') {
+            for (const [id, { accountIdentity }] of this.learnedIdentities)
+              if (state.assignments[id]?.accountIdentity === accountIdentity)
+                this.learnedIdentities.delete(id)
             const latest = this.changes.get(key)
             if (latest === change) this.changes.delete(key)
             else if (latest && latest.base === change.base)
@@ -2030,6 +2101,11 @@ export class StickySessionRouter {
       input.retainAccountIds.has(this.logicalAccountId(cached)) &&
       !input.excludeAccountIds?.has(this.logicalAccountId(cached))
     ) {
+      this.learnIdentity(
+        key,
+        cached,
+        identityForAccount(this.logicalAccountId(cached)),
+      )
       if (
         !this.changes.has(key) &&
         this.now() - cached.lastSeenAt >= STICKY_ROUTING_TOUCH_INTERVAL_MS
@@ -2069,6 +2145,11 @@ export class StickySessionRouter {
       input.retainAccountIds.has(this.logicalAccountId(current)) &&
       !input.excludeAccountIds?.has(this.logicalAccountId(current))
     ) {
+      this.learnIdentity(
+        key,
+        current,
+        identityForAccount(this.logicalAccountId(current)),
+      )
       current.lastSeenAt = this.now()
       save('touch')
       logChoice(this.logicalAccountId(current))
