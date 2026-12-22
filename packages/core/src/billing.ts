@@ -380,6 +380,7 @@ export function createAnthropicBillingObserver(
           event.type === 'message_start'
             ? record(event.message)
             : record(event.delta),
+          event.index,
         )
       billing?.observe(event)
     } catch {}

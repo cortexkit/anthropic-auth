@@ -2006,7 +2006,11 @@ export function createNativeAnthropicAdapter<Q, P>(
       !isAuxiliaryAgent(attempt.agent) &&
       correlation[LANE_START_REQUEST_HEADER] !== '1' &&
       shouldEmit('debug')
-        ? { requestId: hostRequestId, model: sentModel ?? input.modelID }
+        ? {
+            requestId: hostRequestId,
+            sessionId: input.sessionID,
+            model: sentModel ?? input.modelID,
+          }
         : undefined
     const fullBodyText = body
     const routed =

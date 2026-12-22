@@ -2247,6 +2247,10 @@ test('OpenCode 2 logs timing but not reply content without routing billing', asy
       message: expect.stringMatching(
         /^request=oc2-timing-request model=claude-opus-5 status=200 encoding=none send_to_headers_ms=\d+ .*text_deltas=1 thinking_deltas=0 stream_ms=\d+ outcome=complete$/,
       ),
+      payload: {
+        session: scopeOf().sessionID,
+        blocks: [{ kind: 'text', frames: 1, chars: privateText.length }],
+      },
     })
     expect(JSON.stringify(timing)).not.toContain(privateText)
     expect(JSON.stringify(timing)).not.toContain('msg_private')

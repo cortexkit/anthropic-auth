@@ -8138,7 +8138,11 @@ const anthropicAuthPlugin = async (
               const servedModel =
                 model ?? parseRequestModel(sentBody) ?? modelForIdentity
               return servedModel
-                ? { requestId: hostRequestId, model: servedModel }
+                ? {
+                    requestId: hostRequestId,
+                    sessionId: relayAffinity || undefined,
+                    model: servedModel,
+                  }
                 : undefined
             }
             const finalUrl = (target: typeof gateway) =>

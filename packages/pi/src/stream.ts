@@ -1675,7 +1675,13 @@ async function sendAnthropicRequestAttempt(
   let nextAttempt: PiNativeAttempt | undefined
   let physicalModel = options.model.id
   const streamTiming = (model = physicalModel) =>
-    timingRequestId ? { requestId: timingRequestId, model } : undefined
+    timingRequestId
+      ? {
+          requestId: timingRequestId,
+          sessionId: options.streamOptions?.sessionId,
+          model,
+        }
+      : undefined
   const identity = verifiedUuid
     ? getClaudeCodeIdentityForVerifiedAccount(
         verifiedUuid,

@@ -76,7 +76,7 @@ export type RefusalFallbackDispatchLifecycle = RefusalFallbackLifecycle & {
 
 export type RefusalFallbackDispatchOptions = {
   hostRequestId?: string
-  streamTiming?: Pick<AnthropicStreamTimingOptions, 'requestId'>
+  streamTiming?: Pick<AnthropicStreamTimingOptions, 'requestId' | 'sessionId'>
   /** The host-requested model, even if its wire spelling differs. */
   sourceModel: string
   origin: RefusalFallbackBinding & {

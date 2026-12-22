@@ -75,6 +75,7 @@ test('stream timing measures each read and logs only metadata at EOF', async () 
   __setLogTestSink((record) => records.push(record))
   const textDelta = frame({
     type: 'content_block_delta',
+    index: 1,
     delta: { type: 'text_delta', text: 'private reply' },
   })
   const chunks = [
@@ -85,9 +86,17 @@ test('stream timing measures each read and logs only metadata at EOF', async () 
     textDelta.slice(20) +
       frame({
         type: 'content_block_delta',
+        index: 0,
         delta: { type: 'thinking_delta', thinking: 'private thought' },
       }),
-    textDelta + frame({ type: 'message_stop' }),
+    textDelta +
+      textDelta +
+      frame({
+        type: 'content_block_delta',
+        index: 2,
+        delta: { type: 'input_json_delta', partial_json: '{"a"' },
+      }) +
+      frame({ type: 'message_stop' }),
     frame({ type: 'ping' }),
   ].map((text) => new TextEncoder().encode(text))
   let now = 120
@@ -106,6 +115,7 @@ test('stream timing measures each read and logs only metadata at EOF', async () 
     undefined,
     {
       requestId: 'host-timing',
+      sessionId: 'ses_timing',
       model: request.model,
       sentAt: 100,
       now: () => now,
@@ -126,7 +136,27 @@ test('stream timing measures each read and logs only metadata at EOF', async () 
       {
         channel: 'stream-timing',
         level: 'debug',
-        message: `request=host-timing model=claude-opus-5 status=200 encoding=gzip send_to_headers_ms=20 headers_to_first_byte_ms=10 reads=4 bytes=${bytes} max_read_gap_ms=25 max_gap_at_ms=30 first_text_delta_ms=5 last_text_delta_ms=30 text_deltas=2 thinking_deltas=1 stream_ms=35 outcome=complete`,
+        message: `request=host-timing model=claude-opus-5 status=200 encoding=gzip send_to_headers_ms=20 headers_to_first_byte_ms=10 reads=4 bytes=${bytes} max_read_gap_ms=25 max_gap_at_ms=30 first_text_delta_ms=5 last_text_delta_ms=30 text_deltas=3 thinking_deltas=1 stream_ms=35 outcome=complete`,
+        payload: {
+          session: 'ses_timing',
+          blocks: [
+            { kind: 'text', frames: 3, chars: 39, span_ms: 25, max_gap_ms: 25 },
+            {
+              kind: 'thinking',
+              frames: 1,
+              chars: 15,
+              span_ms: 0,
+              max_gap_ms: 0,
+            },
+            {
+              kind: 'tool_input',
+              frames: 1,
+              chars: 4,
+              span_ms: 0,
+              max_gap_ms: 0,
+            },
+          ],
+        },
       },
     ])
   } finally {
