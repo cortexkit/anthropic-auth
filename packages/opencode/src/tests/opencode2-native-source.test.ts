@@ -11481,6 +11481,12 @@ describe('OC2 source over actual native services', () => {
               ...main,
               id: 'work',
               accountIdentity: fallbackIdentity,
+              // A login of its own: records of used-up limits are per login.
+              binding: main.binding && {
+                ...main.binding,
+                rowId: 'work',
+                identity: fallbackIdentity,
+              },
               quota: work,
             },
           ],
@@ -15011,6 +15017,455 @@ describe('OC2 Fable quota recovery', () => {
       expect(next?.headers.get('authorization')).toBe(
         'Bearer sk-ant-oat01-native-only',
       )
+    })
+  })
+})
+
+/**
+ * With extra usage off, proof that an included limit is used up keeps later
+ * requests off that login, wherever the proof came from.
+ */
+describe('OpenCode 2 stops at an included limit proven used up', () => {
+  // Installed before the runtime is built: it keeps a reference to Date.now.
+  const realNow = Date.now.bind(Date)
+  let offsetMs = 0
+  const FABLE = 'claude-fable-5-1'
+  const MODES = ['main-first', 'fallback-first', 'sticky-balanced'] as const
+  type LimitWindow = '5h' | '7d' | '7d_fable' | '7d_oi'
+
+  const replyHeaders = (window: LimitWindow, value: string, reset: number) => {
+    const headers: Record<string, string> = {
+      'anthropic-ratelimit-unified-status': 'allowed',
+      'request-id': 'req_included_limit',
+    }
+    const ids = ['5h', '7d', ...(window.startsWith('7d_') ? [window] : [])]
+    for (const id of ids) {
+      headers[`anthropic-ratelimit-unified-${id}-status`] = 'allowed'
+      headers[`anthropic-ratelimit-unified-${id}-utilization`] =
+        id === window ? value : '0.5'
+      headers[`anthropic-ratelimit-unified-${id}-reset`] = String(reset)
+    }
+    return headers
+  }
+
+  // Two logins stored locally, with the settings file leaving use_extra_usage out.
+  async function localPair(
+    mode: (typeof MODES)[number],
+    options: { quota?: boolean; useExtraUsage?: boolean },
+  ) {
+    const fixture = await local(undefined, cleanups, false, {
+      routing_mode: mode,
+      quota_enabled: options.quota === false ? 'off' : 'on',
+      ...(options.useExtraUsage && { use_extra_usage: true }),
+    })
+    await fixture.store.add({
+      id: 'alternate',
+      identity: fallbackIdentity,
+      credential: {
+        type: 'oauth',
+        access: 'sk-ant-oat01-native-alternate',
+        refresh: 'native-alternate-refresh',
+        expires: Date.now() + 3_600_000,
+      },
+    })
+    await seedLocalAuthRefusal(fixture.paths, 'proven', 'alternate')
+    return fixture as unknown as Awaited<ReturnType<typeof vaultWithFallback>>
+  }
+
+  async function limitSetup(
+    mode: (typeof MODES)[number],
+    options: {
+      single?: boolean
+      local?: boolean
+      quota?: boolean
+      useExtraUsage?: boolean
+      waitForReset?: boolean
+      pollLeft?: () => number
+      pollWindow?: LimitWindow
+    } = {},
+  ) {
+    offsetMs = 0
+    const clock = spyOn(Date, 'now').mockImplementation(
+      () => realNow() + offsetMs,
+    )
+    cleanups.push(() => clock.mockRestore())
+    const fixture = options.local
+      ? await localPair(mode, options)
+      : await vaultWithFallback(options.waitForReset, { mode })
+    if (options.single && !options.local) {
+      fixture.removeCredential('oauth:anthropic:work')
+      await fixture.runtime.vault.refresh()
+    }
+    if (!options.local)
+      await fixture.runtime.updateSettings((settings) => ({
+        ...settings,
+        quota: { enabled: options.quota ?? true },
+        routing: {
+          mode,
+          ...(options.useExtraUsage && { useExtraUsage: true }),
+          ...(options.waitForReset && { waitForReset: true }),
+        },
+      }))
+    const resetSeconds = Math.ceil(Date.now() / 1000) + 3 * 24 * 3600
+    const publish = async (
+      id: string,
+      left: Partial<Record<LimitWindow, number>> = {},
+      checkedAt = Date.now(),
+    ) => {
+      const save = async (quota: core.OAuthQuotaSnapshot) => {
+        if (options.local) {
+          const admitted = await fixture.runtime.authorizeLocal(id)
+          if (admitted.status !== 'usable') throw new Error(admitted.status)
+          return fixture.runtime.publishLocal(admitted.subject, {
+            quota: {
+              ...quota,
+              accountIdentity: admitted.subject.binding.identity,
+            },
+          })
+        }
+        const receipt = await fixture.runtime.authorizeVault(id)
+        return fixture.runtime.vault.publish(receipt, {
+          quota: { ...quota, accountIdentity: receipt.accountIdentity },
+        })
+      }
+      const row = (name: LimitWindow) => ({
+        checkedAt,
+        remainingPercent: left[name] ?? 50,
+        usedPercent: 100 - (left[name] ?? 50),
+        resetsAt: new Date(resetSeconds * 1000).toISOString(),
+      })
+      expect(
+        await save({
+          source: 'poll',
+          checkedAt,
+          five_hour: row('5h'),
+          seven_day: row('7d'),
+          scoped: [
+            {
+              ...row('7d_fable'),
+              id: 'fable',
+              title: 'Fable',
+              modelName: 'Fable',
+            },
+          ],
+        }),
+      ).toBe(true)
+    }
+    const accounts = (await fixture.runtime.read()).accounts
+    for (const account of accounts) await publish(account.id)
+    const polls: string[] = []
+    const used = (window: LimitWindow) =>
+      100 - (options.pollWindow === window ? (options.pollLeft?.() ?? 50) : 50)
+    const native = createNativeAnthropicSource({
+      runtime: fixture.runtime,
+      paths: fixture.paths,
+      requestOptions: () => ({}),
+      fetch: Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const work = (
+            new Headers(init?.headers).get('authorization') ?? ''
+          ).match(/:work|alternate/)
+          polls.push(work ? 'B' : 'A')
+          const reset = new Date(resetSeconds * 1000).toISOString()
+          return Response.json({
+            five_hour: {
+              utilization: work ? 50 : used('5h'),
+              resets_at: reset,
+            },
+            seven_day: {
+              utilization: work ? 50 : used('7d'),
+              resets_at: reset,
+            },
+          })
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    cleanups.push(() => native.close())
+    const host = await retryHost(native, { wire: createNativeWirePolicy() })
+    const loginOf = (request?: Request) =>
+      request
+        ? request.headers.get('authorization')?.match(/:work$|alternate/)
+          ? 'fallback'
+          : 'main'
+        : undefined
+    const attemptOnce = async (
+      sessionID = scope.sessionID,
+      modelID = FABLE,
+      agent = scope.agent,
+    ) => {
+      cleanups.push(() => sessionCacheActivity.forget(sessionID))
+      const input = { ...scope, sessionID, modelID, agent }
+      try {
+        const { sent, reply } = await host.exchange(true, input)
+        if (reply)
+          return {
+            input,
+            refused: `HTTP ${reply.status} ${await reply.clone().text()}`,
+          }
+        return { input, sent, login: loginOf(sent) }
+      } catch (error) {
+        return {
+          input,
+          refused: `${(error as Error).name}: ${(error as Error).message}`,
+        }
+      }
+    }
+    // A read that crosses a save of the local account files can miss a login's
+    // readings for a moment, which isn't what is tested here. A login that is
+    // really blocked stays blocked.
+    const attempt = async (...args: Parameters<typeof attemptOnce>) => {
+      let result = await attemptOnce(...args)
+      for (let i = 0; options.local && result.refused && i < 3; i++) {
+        await Bun.sleep(20)
+        result = await attemptOnce(...args)
+      }
+      return result
+    }
+    const idOf = (login: string | undefined) =>
+      accounts.find((account) =>
+        login === 'main' ? account.id === 'main' : account.id !== 'main',
+      )?.id ?? 'main'
+    const stored = async (id: string) =>
+      (await fixture.runtime.read()).accounts.find((row) => row.id === id)
+        ?.quota
+    const settle = async (id: string, since: number) => {
+      for (let i = 0; i < 200; i++) {
+        const quota = await stored(id)
+        if ((quota?.five_hour?.checkedAt ?? 0) >= since) {
+          await host.installation.drain()
+          await fixture.runtime.drainQuotaPublications()
+          return quota
+        }
+        await Bun.sleep(5)
+      }
+      throw new Error('header reading was not stored')
+    }
+    return {
+      fixture,
+      native,
+      host,
+      attempt,
+      idOf,
+      publish,
+      polls,
+      settle,
+      stored,
+      resetSeconds,
+      headers: (window: LimitWindow, value: string) =>
+        replyHeaders(window, value, resetSeconds),
+    }
+  }
+
+  type Setup = Awaited<ReturnType<typeof limitSetup>>
+  /** Send once, answered with a 200 that shows `window` at `value`. */
+  async function served(
+    f: Setup,
+    window: LimitWindow,
+    value = '1.0',
+    modelID = FABLE,
+  ) {
+    const first = await f.attempt(scope.sessionID, modelID)
+    if (!first.sent) throw new Error(`Not sent: ${first.refused}`)
+    const since = Date.now()
+    await f.host.response(
+      first.sent,
+      200,
+      first.input,
+      f.headers(window, value),
+    )
+    await f.settle(f.idOf(first.login), since)
+    return first
+  }
+
+  test.each(
+    MODES.flatMap((mode) => [
+      ['vault', mode, '7d_oi'] as const,
+      ...(['5h', '7d', '7d_fable', '7d_oi'] as const).map(
+        (window) => ['local', mode, window] as const,
+      ),
+    ]),
+  )(
+    'a reply at the limit moves the next request (%s, %s, %s)',
+    async (custody, mode, window) => {
+      const f = await limitSetup(mode, { local: custody === 'local' })
+      const first = await served(f, window)
+      const next = await f.attempt()
+      expect(next.refused).toBeUndefined()
+      expect(next.login).not.toBe(first.login)
+      // A model limit stops only its model. New sessions decide alike.
+      const opus = await f.attempt('session-other-model', 'claude-opus-5-5')
+      expect(opus.refused).toBeUndefined()
+      if (!window.startsWith('7d_')) expect(opus.login).not.toBe(first.login)
+      else if (mode !== 'sticky-balanced') expect(opus.login).toBe(first.login)
+      expect(f.polls).toEqual([])
+    },
+  )
+
+  test('0.996 on an unnamed model limit does not move the session', async () => {
+    const f = await limitSetup('main-first')
+    await served(f, '7d_oi', '0.996')
+    expect((await f.attempt()).login).toBe('main')
+  })
+
+  test('with extra usage on, a reply at the limit changes nothing', async () => {
+    for (const local of [false, true]) {
+      const f = await limitSetup('main-first', { useExtraUsage: true, local })
+      await served(f, '7d')
+      expect((await f.attempt()).login).toBe('main')
+    }
+  })
+
+  test('one login: the refusal names the limit, its reset and the reply', async () => {
+    for (const mode of MODES) {
+      const f = await limitSetup(mode, { single: true })
+      await served(f, '7d')
+      const second = await f.attempt()
+      expect(second.sent).toBeUndefined()
+      expect(second.refused).toStartWith('HTTP 429')
+      expect(second.refused).toContain(
+        'No account can serve this request until 20',
+      )
+      // An older host has no response slot, and shows the detailed text.
+      const error = await f.host
+        .exchange(false, { ...scope, modelID: FABLE })
+        .then(
+          () => undefined,
+          (reason: unknown) => reason as Error,
+        )
+      expect(error).toBeInstanceOf(NativeVaultQuotaPolicyError)
+      expect(error?.message).toMatch(
+        /^No Claude account has room for this request \(weekly limit or your quota floor\)\. This turn has stopped\. The earliest reset is \d\d:\d\d UTC \(in 7[23] h\)\. Send the message again after \d\d:\d\d UTC\. Claude’s last reply showed the included limit used up\.$/,
+      )
+      // A newer check with room ends it at once.
+      await Bun.sleep(5)
+      await f.publish('main', { '7d': 80 })
+      expect((await f.attempt()).login).toBe('main')
+    }
+  })
+
+  test('one login used up and the other signed out: the error names both', async () => {
+    const f = await limitSetup('main-first')
+    f.fixture.setState('oauth:anthropic:work', 'needs_reauth')
+    await f.fixture.runtime.vault.refresh()
+    await served(f, '7d')
+    const second = await f.attempt()
+    expect(second.sent).toBeUndefined()
+    expect(second.refused).toContain(
+      'Open /claude to see which account needs signing in again. No other Claude account has room for this request: the weekly limit is used up, and the earliest reset is ',
+    )
+  })
+
+  test.each([true, false])(
+    'a saved reset counts at the first message after the interval (periodic checks: %s)',
+    async (quota) => {
+      let left = 0
+      const f = await limitSetup('main-first', {
+        single: true,
+        quota,
+        pollWindow: '7d',
+        pollLeft: () => left,
+      })
+      await served(f, '7d')
+      left = 100
+      const log: string[] = []
+      for (const minute of [1, 4, 6]) {
+        offsetMs = minute * 60_000
+        const before = f.polls.length
+        const { login = 'refused' } = await f.attempt()
+        log.push(`${minute}: ${login}, ${f.polls.length - before} checks`)
+      }
+      expect(log).toEqual([
+        '1: refused, 0 checks',
+        '4: refused, 0 checks',
+        '6: main, 1 checks',
+      ])
+    },
+  )
+
+  test('checks off and still used up: one check per interval, and it stays refused', async () => {
+    const f = await limitSetup('main-first', {
+      single: true,
+      quota: false,
+      pollWindow: '7d',
+      pollLeft: () => 0,
+    })
+    await served(f, '7d')
+    for (const [minute, checks] of [
+      [1, 0],
+      [6, 1],
+      [9, 1],
+      [30, 2],
+    ] as const) {
+      offsetMs = minute * 60_000
+      expect((await f.attempt()).sent).toBeUndefined()
+      expect(f.polls).toHaveLength(checks)
+    }
+  })
+
+  test('steady traffic does not postpone the usage check', async () => {
+    // The replies stay just below the limit, so only a check can prove it.
+    const f = await limitSetup('main-first', {
+      pollWindow: '7d',
+      pollLeft: () => 0,
+    })
+    const log: (string | undefined)[] = []
+    for (let minute = 0; minute <= 16; minute += 4) {
+      offsetMs = minute * 60_000
+      const first = await served(f, '7d', '0.996', 'claude-opus-5-5')
+      log.push(first.login)
+      await Bun.sleep(20)
+    }
+    // Checked with the request at minute 8, so the next one moves for good.
+    expect(log).toEqual(['main', 'main', 'main', 'fallback', 'fallback'])
+    expect(f.polls.filter((login) => login === 'A').length).toBeLessThan(4)
+  })
+
+  test('proof that arrives between choosing and sending makes the host choose again', async () => {
+    const f = await limitSetup('main-first')
+    const input = { ...scope, modelID: FABLE }
+    expect(await f.native.chooseAccount(input)).toBe('main')
+    await served(f, '7d')
+    await expect(
+      f.native.authorizeAccount(input, 'main'),
+    ).rejects.toMatchObject({
+      code: 'ECONNRESET',
+      name: 'NativeTransientAccountError',
+    })
+  })
+
+  test('shared routing may still name the login after a reply at the limit', async () => {
+    const f = await limitSetup('main-first')
+    let answers = true
+    waitRecorder(() =>
+      answers
+        ? { account_id: identity, credential_id: 'oauth:anthropic' }
+        : null,
+    )
+    await served(f, '7d')
+    const routed = await f.attempt('session-routed')
+    expect(routed.login).toBe('main')
+    // Without a usable answer the local rule applies.
+    answers = false
+    expect((await f.attempt('session-unrouted')).login).toBe('fallback')
+  })
+
+  test('wait_for_reset waits for a used-up limit as for a refused login', async () => {
+    const f = await limitSetup('main-first', {
+      single: true,
+      waitForReset: true,
+    })
+    await served(f, '5h')
+    expect((await f.attempt()).refused).toStartWith('HTTP 429')
+    const hold = await f.native.chooseAccount({
+      ...scope,
+      modelID: FABLE,
+      phase: 'retry',
+      hostAttempt: 1,
+      localLimit: { reason: 'quota-exhausted' },
+    } as never)
+    expect(hold).toMatchObject({
+      waitThenReselect: { kind: 'terminal', delayMs: expect.any(Number) },
     })
   })
 })

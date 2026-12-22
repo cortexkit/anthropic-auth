@@ -620,7 +620,9 @@ export function createNativeAnthropicSource(
   options: NativeSourceOptions,
 ): NativeSource {
   const { runtime } = options
-  const confirmedRefusals = new ConfirmedRefusals()
+  const confirmedRefusals = new ConfirmedRefusals(
+    runtime.quotaObservations?.includedLimits,
+  )
   const usagePublications = createNativeUsagePublisher('native-auth')
   const routingRelay = createRoutingRelay(async (subject) => {
     const snapshot = await runtime.read()
@@ -1454,6 +1456,23 @@ export function createNativeAnthropicSource(
    * `reservation` names the model the request was authorized for, when body
    * rewriting sends a different one, and the send asking at final admission.
    */
+  const heldAdmission = (
+    scope: RequestScope & RequestChain,
+    account: NativeAccountView,
+    modelID: string,
+    now = Date.now(),
+    login = confirmedRefusalLogin(account),
+    reservation?: { modelID: string; attemptId?: string },
+  ) =>
+    hasRoutingReservation(
+      scope,
+      account,
+      reservation?.modelID ?? modelID,
+      login,
+      reservation?.attemptId,
+    ) ||
+    (grantedHolds.get(scope.sessionID)?.login === login &&
+      hasGrantedHold(scope, account, now, true))
   const confirmedBlocker = (
     scope: RequestScope & RequestChain,
     account: NativeAccountView,
@@ -1464,15 +1483,7 @@ export function createNativeAnthropicSource(
     reservation?: { modelID: string; attemptId?: string },
   ) =>
     !ignoreGrantedHold &&
-    (hasRoutingReservation(
-      scope,
-      account,
-      reservation?.modelID ?? modelID,
-      login,
-      reservation?.attemptId,
-    ) ||
-      (grantedHolds.get(scope.sessionID)?.login === login &&
-        hasGrantedHold(scope, account, now, true)))
+    heldAdmission(scope, account, modelID, now, login, reservation)
       ? undefined
       : confirmedRefusals.blocker(
           login,
@@ -1480,6 +1491,76 @@ export function createNativeAnthropicSource(
           login === confirmedRefusalLogin(account) ? account.quota : undefined,
           now,
         )
+  /**
+   * An included limit proven used up while extra usage is off. The login that
+   * shared routing named may still serve the request itself, but not a refusal
+   * fallback's extra send.
+   */
+  const includedBlocker = (
+    scope: RequestScope & Pick<NativeAnthropicSendScope, 'extraSend'>,
+    account: NativeAccountView,
+    snapshot: NativeAccountSnapshot,
+    modelID: string,
+    now = Date.now(),
+  ) =>
+    confirmedRefusals.includedLimitBlocker(account, {
+      model: modelID,
+      storage: snapshot.policyStorage,
+      routingAdmitted:
+        scope.extraSend?.kind !== 'refusal' &&
+        routingRelay.admitted(scope.sessionID, account),
+      now,
+    })
+  /**
+   * The chooser leaves out used-up logins. When another request's reply or a
+   * usage check proves the limit after the choice, nothing was sent yet, so the
+   * host retries with a fresh choice instead of ending the turn.
+   */
+  const assertIncludedRoom = (
+    scope: RequestScope & RequestChain,
+    account: NativeAccountView,
+    snapshot: NativeAccountSnapshot,
+    modelID: string,
+    login = confirmedRefusalLogin(account),
+    reservation?: { modelID: string; attemptId?: string },
+  ) => {
+    if (
+      account.type === 'oauth' &&
+      !heldAdmission(scope, account, modelID, Date.now(), login, reservation) &&
+      includedBlocker(scope, account, snapshot, modelID)
+    )
+      throw new NativeTransientAccountError()
+  }
+  /** With a paid key ready to serve, its own check of main comes first. */
+  const recheckIncluded = (
+    snapshot: NativeAccountSnapshot,
+    modelID: string,
+    signal: AbortSignal,
+    paidKeyReady: boolean,
+  ) =>
+    confirmedRefusals.recheckIncludedLimits({
+      snapshot,
+      model: modelID,
+      signal,
+      skip: (account) => paidKeyReady && account.id === 'main',
+      fetchQuota: (accountId, checkSignal) =>
+        runtime.fetchQuota(accountId, options.fetch, checkSignal),
+    })
+  // Called with a reply, not before a send: a check that ends between choosing
+  // a login and sending on it would only make the host choose again.
+  const startDueUsageCheck = (snapshot: NativeAccountSnapshot, login: string) =>
+    confirmedRefusals.startDueUsageCheck({
+      snapshot,
+      login,
+      fetchQuota: (accountId, signal) =>
+        runtime.fetchQuota(
+          accountId,
+          options.fetch,
+          signal,
+          undefined,
+          'admission',
+        ),
+    })
   // The host reserves a retry on the refused account when it accepts a hold.
   // Preserve admission for that retry without changing account selection.
   const permitHeldAdmission = (
@@ -1510,11 +1591,11 @@ export function createNativeAnthropicSource(
 
   /**
    * Confirmed exhaustion that keeps `account` from serving this request until
-   * a reset, read from the login-wide record and the evidence used for sticky
+   * a reset, read from the login-wide records and the evidence used for sticky
    * holds. The existing hold exception applies only to the session granted it.
    */
   const exhaustionInForce = (
-    scope: RequestScope,
+    scope: RequestScope & Pick<NativeAnthropicSendScope, 'extraSend'>,
     account: NativeAccountView,
     snapshot: NativeAccountSnapshot,
     modelID: string,
@@ -1540,12 +1621,19 @@ export function createNativeAnthropicSource(
       now,
     })
     const confirmed = confirmedBlocker(scope, account, modelID, true, now)
-    return existing &&
+    const refused =
+      existing &&
       (!confirmed ||
         existing.resetAt === undefined ||
         existing.resetAt >= confirmed.resetAt)
-      ? existing
-      : confirmed
+        ? existing
+        : confirmed
+    const included = includedBlocker(scope, account, snapshot, modelID, now)
+    return included &&
+      (!refused ||
+        (refused.resetAt !== undefined && included.resetAt > refused.resetAt))
+      ? included
+      : refused
   }
   const overageBlocker = (
     account: NativeAccountView,
@@ -1874,10 +1962,15 @@ export function createNativeAnthropicSource(
     >,
   ) =>
     quotaRefusalTiming({
-      readings: pool.map(({ quota, accountIdentity, id }) => ({
-        quota,
-        accountIdentity,
-        accountId: id,
+      readings: pool.map((account) => ({
+        quota: confirmedRefusals.includedDecisionQuota(account, {
+          model: modelID,
+          storage: snapshot.policyStorage,
+          routingAdmitted: routingRelay.admitted(input.sessionID, account),
+          now: options.now,
+        }),
+        accountIdentity: account.accountIdentity,
+        accountId: account.id,
       })),
       storage: snapshot.policyStorage,
       modelId: modelID,
@@ -2093,6 +2186,15 @@ export function createNativeAnthropicSource(
       )
       return false
     }
+    if (!usesExtra && !underHold && !scope.extraSend)
+      assertIncludedRoom(
+        scope,
+        account,
+        current,
+        modelID,
+        send?.login,
+        reservation,
+      )
     // Credential lookup and final admission both need the reservation. Final
     // admission claims it for this send's attempt, with no await since the
     // check above, so no other attempt can use it; the claim ends with the
@@ -2508,6 +2610,18 @@ export function createNativeAnthropicSource(
             active.signal.throwIfAborted()
           }
         }
+        // A login that serves nothing gets no new readings from replies, and a
+        // busy one gets only rounded ones. Check a used-up login on time, so a
+        // reset the person used at Claude counts for this request.
+        if (
+          await recheckIncluded(
+            snapshot,
+            modelID,
+            signal,
+            !!paidCandidate(input, snapshot),
+          )
+        )
+          refreshed = true
         if (refreshed) snapshot = await readSnapshot(signal, modelID)
         active.signal.throwIfAborted()
       }
@@ -2840,6 +2954,7 @@ export function createNativeAnthropicSource(
       // A paid route's poll can show that main still has quota after
       // all. The choice then runs once more with that fresh reading.
       let rechecked = false
+      let includedRechecked = false
       for (;;) {
         const { oauth, policies, validationWaits, declines } = await oauthPool(
           input,
@@ -3074,6 +3189,29 @@ export function createNativeAnthropicSource(
             }),
           )
         }
+        // Nothing is left to choose. Before refusing or waiting for a used-up
+        // limit, check whether it still is, even if periodic checks are off.
+        if (
+          !includedRechecked &&
+          oauth.every(
+            (account) => isLastRefuser(account) || blockerFor(account),
+          )
+        ) {
+          includedRechecked = true
+          if (
+            await recheckIncluded(
+              snapshot,
+              modelID,
+              signal,
+              !input.localLimit && !!paidCandidate(input, snapshot),
+            )
+          ) {
+            snapshot = await readSnapshot(signal, modelID)
+            active.signal.throwIfAborted()
+            assertTransport(snapshot, gateway())
+            continue
+          }
+        }
         // A refusal from a held account ends its hold unless this probe grants
         // another one.
         if (
@@ -3195,10 +3333,14 @@ export function createNativeAnthropicSource(
         // revisit an earlier refuser if no untried account can serve.
         const exhausted: Pick<StickyQuotaBlocker, 'resetAt' | 'limitName'>[] =
           []
+        const exhaustedIds = new Set<string>()
         const usable = oauth.filter((account) => {
           if (isLastRefuser(account)) return false
           const blocked = blockerFor(account)
-          if (blocked) exhausted.push(blocked)
+          if (blocked) {
+            exhausted.push(blocked)
+            exhaustedIds.add(account.id)
+          }
           return !blocked
         })
         const untried = excluded
@@ -3489,6 +3631,7 @@ export function createNativeAnthropicSource(
               modelId: modelID,
               policies,
               providerBlockers: exhausted,
+              exhaustedIds,
               sticky,
             })
           } catch (error) {
@@ -3508,6 +3651,9 @@ export function createNativeAnthropicSource(
         }
         if (!advice && !input.localLimit && !streakMigration) {
           let savedZeroDisproved = false
+          const main = primaryOAuth(snapshot)
+          const mainUsedUp =
+            main && includedBlocker(input, main, snapshot, modelID)
           const api = await paidFallback(
             input,
             snapshot,
@@ -3517,6 +3663,16 @@ export function createNativeAnthropicSource(
             },
             (choice) => rememberPaidChoice(input, choice),
           )
+          if (
+            mainUsedUp &&
+            !includedBlocker(
+              input,
+              { ...main, quota: undefined },
+              snapshot,
+              modelID,
+            )
+          )
+            savedZeroDisproved = true
           if (savedZeroDisproved && !rechecked) {
             // The poll showed main has room that the saved reading missed. Choose
             // again from a re-read snapshot, with a fresh paid poll per key
@@ -3800,6 +3956,17 @@ export function createNativeAnthropicSource(
         )
         return undefined
       }
+      if (!usesExtra && !underHold && !extraSend)
+        assertIncludedRoom(
+          scope,
+          account,
+          snapshot,
+          modelID,
+          undefined,
+          heldClaim === undefined
+            ? undefined
+            : { modelID, attemptId: heldClaim },
+        )
       const choice = nextIndex >= 0 ? queue?.splice(nextIndex, 1)[0] : undefined
       if (queue?.length === 0) recoveries.delete(queueKey)
       if (choice && !sameRetryAccount(account, choice.account)) return undefined
@@ -4597,6 +4764,8 @@ export function createNativeAnthropicSource(
             }
           }
         } else refusalHeaders.delete(refusalKey)
+        if (login && input.status < 300 && state.snapshot)
+          startDueUsageCheck(runtime.peek?.() ?? state.snapshot, login)
         state.responseHeaders = headers
         if (input.reportRouting !== false) {
           const served = input.status < 400 && !servedTurns.has(input.sessionID)
