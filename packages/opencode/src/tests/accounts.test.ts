@@ -514,7 +514,7 @@ describe('getFallbackReauthLabels', () => {
       {
         id: 'expired',
         type: 'oauth',
-        label: 'ufuk2',
+        label: 'spare',
         enabled: true,
         access: 'expired-access',
         refresh: 'expired-refresh',
@@ -545,7 +545,7 @@ describe('getFallbackReauthLabels', () => {
       },
     )
 
-    expect(getFallbackReauthLabels(storage)).toEqual(['ufuk2'])
+    expect(getFallbackReauthLabels(storage)).toEqual(['spare'])
   })
 })
 
