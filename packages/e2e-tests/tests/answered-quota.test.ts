@@ -18,7 +18,7 @@ describe.skipIf(process.platform !== 'linux')(
   'OpenCode 2 turn-start quota',
   () => {
     test.each([
-      ['2.4.6', 'oc2'],
+      ['2.6.6', 'oc2'],
       ['2.4.3', 'oc2-legacy'],
     ] as const)(
       'uses the quota reply only when OpenCode %s can answer locally',
