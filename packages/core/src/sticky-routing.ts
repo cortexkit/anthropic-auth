@@ -16,6 +16,7 @@ import {
   acquireRefreshFileLock,
   isChangingLockRecord,
 } from '@cortexkit/common-auth/fs'
+import { sameAccount, savedAccountIs } from './account-identity.ts'
 import {
   type AccountStorage,
   failClosedOnUnknownQuota,
@@ -1202,12 +1203,23 @@ function verifiedStickyRouteIdentity(identity: string | undefined) {
     : undefined
 }
 
+/**
+ * Whether a pin still names the account now at its route. `present` lists every
+ * account the vault shows. A vault route id belongs to one login, so there the
+ * ids only have to fit each other. The main slot can move to another login: a
+ * pin on it that saved only the person must not follow it to another
+ * organization of that person.
+ */
 export function stickyRouteMatchesIdentity(
-  assignment: Pick<StickyRouteAssignment, 'accountIdentity'>,
+  assignment: Pick<StickyRouteAssignment, 'accountId' | 'accountIdentity'>,
   accountIdentity: string | undefined,
+  present: Iterable<string | undefined>,
 ) {
   const identity = verifiedStickyRouteIdentity(accountIdentity)
-  return identity !== undefined && assignment.accountIdentity === identity
+  if (identity === undefined || !assignment.accountIdentity) return false
+  return assignment.accountId === STICKY_ROUTING_MAIN_ACCOUNT_ID
+    ? savedAccountIs(assignment.accountIdentity, identity, present)
+    : sameAccount(assignment.accountIdentity, identity)
 }
 
 export class StickySessionRouter {
@@ -1879,6 +1891,7 @@ export class StickySessionRouter {
       return stickyRouteMatchesIdentity(
         assignment,
         input.accountIdentities.get(this.logicalAccountId(assignment)),
+        input.accountIdentities.values(),
       )
     }
     const canSelect = (candidate: StickyRouteCandidate) =>

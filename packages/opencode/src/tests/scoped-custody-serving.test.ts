@@ -1828,3 +1828,276 @@ test('message threads keep vault refreshes but isolate credential and account re
     )
   }
 })
+
+const addedOrganization = 'aaaaaaaa-2222-4333-8444-555555555555'
+/** The same logins, as a vault lists them once it also names organizations. */
+const withOrganization = (row: ScopedInventoryRow): ScopedInventoryRow => ({
+  ...row,
+  accountId: `${row.accountId}:${addedOrganization}`,
+})
+
+/** A vault with two logins whose listed account ids can change during a run. */
+async function accountIdSeat(prefix: string, routing: string, floor = false) {
+  const { root, plugins } = await startBody(prefix)
+  const vault = {
+    rows: [mainRow, workRow],
+    version: 1,
+    /** Runs after the vault has read a credential, before it answers. */
+    beforeAnswer: undefined as (() => Promise<void>) | undefined,
+  }
+  let now = Date.now()
+  const fixture = await migrateScopedSeat(root, {
+    rows: () => [mainRow],
+    token: 'cd'.repeat(32),
+    expectedCredentials: [mainRow.id],
+    legacyConfig: scopedLegacyConfig({
+      routing: { mode: routing },
+      ...(floor && {
+        quota: { enabled: true },
+        killswitch: { enabled: true, main: { five_hour: 5, seven_day: 5 } },
+      }),
+      claudeCache: { enabled: true, mode: 'hybrid' },
+      cacheKeep: { enabled: true, always: true },
+    }),
+  })
+  const client: NativeCustodyClient = {
+    listScoped: async () => ({
+      view: JSON.stringify(vault.rows.map((row) => row.accountId)),
+      rows: vault.rows,
+      grants: undefined,
+      grantTuples: undefined,
+    }),
+    getScoped: async ({ credentialId }) => {
+      const answer = {
+        credentialId,
+        accountId: vault.rows.find((row) => row.id === credentialId)?.accountId,
+        material: `${credentialId}-v${vault.version}`,
+        recordVersion: vault.version,
+        expiresAtMs: now + 3_600_000,
+      }
+      await vault.beforeAnswer?.()
+      return answer
+    },
+    reportAuthFailureScoped: async () => {},
+    close: () => {},
+  }
+  await publishScopedRoster(fixture, client)
+  type Sent = { bearer: string | null; warm: boolean }
+  const sent: Sent[] = []
+  const net = {
+    reply: undefined as
+      | ((bearer: string | null) => Response | undefined | Promise<Response>)
+      | undefined,
+    usage: undefined as ((bearer: string | null) => Response) | undefined,
+  }
+  const answer =
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_ok","content":[{"type":"text","text":"Answer"}],"usage":{"input_tokens":1,"cache_creation_input_tokens":1000}}}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n'
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const bearer = new Headers(init?.headers).get('authorization')
+    if (!String(input).includes('/v1/messages'))
+      return net.usage?.(bearer) ?? new Response('{}', { status: 500 })
+    const text =
+      init?.body instanceof Uint8Array
+        ? gunzipSync(init.body).toString()
+        : String(init?.body)
+    const warm = JSON.parse(text).max_tokens === 0
+    sent.push({ bearer, warm })
+    if (warm) return Response.json({})
+    return (
+      (await net.reply?.(bearer)) ??
+      new Response(answer, { headers: { 'content-type': 'text/event-stream' } })
+    )
+  }) as typeof fetch
+  const open = async () => {
+    const plugin = await createPlugin(plugins, fixture, {
+      claustrumScopedConnect: async () => client,
+      scopedRosterPollIntervalMs: 0,
+      now: () => now,
+    })
+    const loader = await (plugin as any).auth.loader(
+      migratedActivation(fixture),
+      { models: {} },
+    )
+    // Saved warm-ups are restored in the background after the plugin starts.
+    await getPluginTestHandles(plugin).drainDispatchWork()
+    return {
+      plugin,
+      async send(session: string) {
+        const response: Response = await loader.fetch(MESSAGES_URL, {
+          method: 'POST',
+          headers: { 'x-session-affinity': session },
+          body: JSON.stringify({
+            model: 'claude-sonnet-5',
+            max_tokens: 32,
+            stream: true,
+            system: [{ type: 'text', text: 'Stable' }],
+            messages: [{ role: 'user', content: 'Question' }],
+          }),
+        })
+        await response.text()
+        return response
+      },
+      async warmAfter(minutes: number) {
+        now += minutes * 60_000
+        await getPluginTestHandles(plugin).cacheKeepManager.tick()
+      },
+      async dispose() {
+        plugins.delete(plugin)
+        await plugin.dispose?.()
+      },
+    }
+  }
+  return {
+    fixture,
+    vault,
+    sent,
+    net,
+    open,
+    /** The vault lists the longer ids, and a background poll saves them. */
+    async addOrganizations() {
+      vault.rows = vault.rows.map(withOrganization)
+      await publishScopedRoster(fixture, client)
+    },
+  }
+}
+
+for (const when of ['while OpenCode 1 runs', 'after a restart'] as const) {
+  test(`pins and a saved warm-up survive the vault adding organizations ${when}`, async () => {
+    const f = await accountIdSeat('opencode-account-id-', 'sticky-balanced')
+    let host = await f.open()
+    // Main refuses this session once, so its pin is on the other login.
+    f.net.reply = (bearer) =>
+      bearer?.includes(`${mainRow.id}-v`)
+        ? Response.json(
+            { type: 'error', error: { type: 'permission_error' } },
+            { status: 403 },
+          )
+        : undefined
+    await host.send('ses_account_id_work')
+    f.net.reply = undefined
+    const pinned = f.sent.at(-1)?.bearer
+    await host.send('ses_account_id_work')
+    expect(f.sent.at(-1)?.bearer).toBe(pinned!)
+
+    if (when === 'after a restart') await host.dispose()
+    await f.addOrganizations()
+    if (when === 'after a restart') host = await f.open()
+    f.sent.length = 0
+    await host.warmAfter(56)
+    await host.warmAfter(0)
+    expect(f.sent).toEqual([{ bearer: pinned!, warm: true }])
+    expect((await host.send('ses_account_id_work')).status).toBe(200)
+    expect(f.sent.at(-1)).toEqual({ bearer: pinned!, warm: false })
+  })
+
+  test(`saved usage still keeps main under its limit after the vault adds organizations ${when}`, async () => {
+    const f = await accountIdSeat('opencode-account-id-', 'main-first', true)
+    let host = await f.open()
+    const reset = new Date(Date.now() + 7_200_000).toISOString()
+    f.net.usage = (bearer) => {
+      const utilization = bearer?.includes(`${mainRow.id}-v`) ? 98 : 10
+      return Response.json({
+        five_hour: { utilization, resets_at: reset },
+        seven_day: { utilization: 10, resets_at: reset },
+      })
+    }
+    const work = `Bearer ${workRow.id}-v1`
+    expect((await host.send('ses_account_id_limit')).status).toBe(200)
+    expect(f.sent.map(({ bearer }) => bearer)).toEqual([work])
+
+    if (when === 'after a restart') await host.dispose()
+    await f.addOrganizations()
+    // From here every usage check fails, so only saved readings can decide.
+    f.net.usage = undefined
+    if (when === 'after a restart') host = await f.open()
+    f.sent.length = 0
+    expect((await host.send('ses_account_id_limit')).status).toBe(200)
+    expect(f.sent.map(({ bearer }) => bearer)).toEqual([work])
+  })
+}
+
+test('OpenCode 1 does not recheck a rate-limited main when the vault adds its organization', async () => {
+  const f = await accountIdSeat('opencode-account-id-', 'main-first', true)
+  const host = await f.open()
+  const checks: string[] = []
+  f.net.usage = (bearer) => {
+    if (!bearer?.includes(`${mainRow.id}-v`))
+      return Response.json({
+        five_hour: { utilization: 10 },
+        seven_day: { utilization: 10 },
+      })
+    checks.push(bearer)
+    return new Response('{}', {
+      status: 429,
+      headers: { 'retry-after': '900' },
+    })
+  }
+  await host.send('ses_account_id_backoff')
+  await host.send('ses_account_id_backoff')
+  expect(checks).toHaveLength(1)
+  await f.addOrganizations()
+  await host.send('ses_account_id_backoff')
+  await host.send('ses_account_id_backoff')
+  expect(checks).toHaveLength(1)
+})
+
+for (const warmed of [false, true])
+  test(`a request authorized while the vault adds its organization is served and counted${warmed ? ' in a warmed session' : ''}`, async () => {
+    const f = await accountIdSeat('opencode-account-id-', 'main-first')
+    const host = await f.open()
+    if (warmed) await host.send('ses_account_id_race')
+    f.sent.length = 0
+    f.vault.beforeAnswer = async () => {
+      f.vault.beforeAnswer = undefined
+      await f.addOrganizations()
+    }
+    const reset = String(Math.floor(Date.now() / 1000) + 7200)
+    f.net.reply = async () => {
+      const response = new Response(
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_race","content":[],"usage":{"input_tokens":1,"cache_creation_input_tokens":1000}}}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
+        {
+          headers: {
+            'content-type': 'text/event-stream',
+            'anthropic-ratelimit-unified-5h-utilization': '0.4',
+            'anthropic-ratelimit-unified-5h-reset': reset,
+            'anthropic-ratelimit-unified-7d-utilization': '0.1',
+            'anthropic-ratelimit-unified-7d-reset': reset,
+          },
+        },
+      )
+      return response
+    }
+    const main = `Bearer ${mainRow.id}-v1`
+    expect((await host.send('ses_account_id_race')).status).toBe(200)
+    expect(f.sent).toEqual([{ bearer: main, warm: false }])
+    await getPluginTestHandles(host.plugin).drainDispatchWork()
+    await host.warmAfter(56)
+    expect(f.sent.at(-1)).toEqual({ bearer: main, warm: true })
+    await host.dispose()
+    expect(
+      (await readNativeAccounts(f.fixture)).accounts.find(
+        ({ id }) => id === 'main',
+      ),
+    ).toMatchObject({
+      accountIdentity: withOrganization(mainRow).accountId,
+      quota: { five_hour: { remainingPercent: 60 } },
+    })
+  })
+
+test('a request in flight while the vault adds its organization retries its 401', async () => {
+  const f = await accountIdSeat('opencode-account-id-', 'main-first')
+  const host = await f.open()
+  f.net.reply = async (bearer) => {
+    if (bearer !== `Bearer ${mainRow.id}-v1`) return undefined as never
+    f.vault.version = 2
+    await f.addOrganizations()
+    return new Response('expired', { status: 401 })
+  }
+  expect((await host.send('ses_account_id_401')).status).toBe(200)
+  expect(f.sent.map(({ bearer }) => bearer)).toEqual([
+    `Bearer ${mainRow.id}-v1`,
+    `Bearer ${mainRow.id}-v2`,
+  ])
+  expect((await host.send('ses_account_id_401')).status).toBe(200)
+  expect(f.sent.at(-1)?.bearer).toBe(`Bearer ${mainRow.id}-v2`)
+})

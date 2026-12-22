@@ -62,6 +62,7 @@ import {
   personUuidOf,
   primeAccountEvidence,
   provedLimitWindows,
+  quotaAccountsConflict,
   quotaPollProvesGeneralExhaustion,
   quotaRefusalDetails,
   quotaRefusalRetryAfterSeconds,
@@ -87,6 +88,7 @@ import {
   requestSignal,
   resolveClaudeModelCapabilities,
   routingHasHeldAccount,
+  routingLoginAccount,
   routingSend,
   runWithChildRequestSignal,
   type StickyQuotaBlocker,
@@ -404,10 +406,14 @@ type RoutingLogin = Pick<
 >
 const routingLoginKey = (account: RoutingLogin) =>
   JSON.stringify([
-    account.accountIdentity,
+    routingLoginAccount(account),
     account.credentialId ?? 'local',
     nativeLocalQuotaLineage(account.binding),
   ])
+
+/** Whether two ids name one account, or both are unknown. */
+const accountsAgree = (a: string | undefined, b: string | undefined) =>
+  a === b || (a !== undefined && b !== undefined && sameClaudeAccount(a, b))
 
 const refusalScope = (
   input: { sessionID: string; modelID?: string },
@@ -1423,7 +1429,7 @@ export function createNativeAnthropicSource(
     return (
       held !== undefined &&
       held.scopeKey === key({ ...scope, modelID }, account.id) &&
-      held.accountIdentity === account.accountIdentity &&
+      accountsAgree(held.accountIdentity, account.accountIdentity) &&
       held.login === login &&
       (held.claimedBy === undefined || held.claimedBy === attemptId)
     )
@@ -1944,7 +1950,9 @@ export function createNativeAnthropicSource(
     expected: NativeAccountView,
   ) =>
     account.source === expected.source &&
-    account.accountIdentity === expected.accountIdentity &&
+    (account.source === 'vault'
+      ? accountsAgree(expected.accountIdentity, account.accountIdentity)
+      : account.accountIdentity === expected.accountIdentity) &&
     account.credentialId === expected.credentialId
   const sameRetryAccount = (
     account: NativeAccountView,
@@ -1952,10 +1960,7 @@ export function createNativeAnthropicSource(
   ) =>
     account.source === expected.source &&
     credentialFor(account) === credentialFor(expected) &&
-    (account.accountIdentity === expected.accountIdentity ||
-      (account.accountIdentity !== undefined &&
-        expected.accountIdentity !== undefined &&
-        sameClaudeAccount(expected.accountIdentity, account.accountIdentity)))
+    accountsAgree(expected.accountIdentity, account.accountIdentity)
   const heldRetryUntil = (
     input: ChooseAccountInput & RequestChain,
     snapshot: NativeAccountSnapshot,
@@ -1986,7 +1991,7 @@ export function createNativeAnthropicSource(
       account &&
       nativeAccountCanServe(account) &&
       !isRemoved(input, account) &&
-      account.accountIdentity === held.accountIdentity &&
+      accountsAgree(held.accountIdentity, account.accountIdentity) &&
       confirmedRefusalLogin(account) === held.login &&
       (!served || sameAccount(account, served.account))
     )
@@ -2997,7 +3002,10 @@ export function createNativeAnthropicSource(
                 ...(snapshot.mode === 'claustrum'
                   ? {
                       accountIdentities: new Map([
-                        [account.id, advice.account_id],
+                        [
+                          account.id,
+                          account.accountIdentity ?? advice.account_id,
+                        ],
                       ]),
                     }
                   : {}),
@@ -4639,9 +4647,7 @@ export function createNativeAnthropicSource(
       }
       const previous = state.quota
       const quota =
-        previous?.accountIdentity !== undefined &&
-        incoming.accountIdentity !== undefined &&
-        previous.accountIdentity !== incoming.accountIdentity
+        previous && quotaAccountsConflict(previous, incoming)
           ? incoming
           : joinQuota(previous, incoming, receivedAt)
       state.quota = quota

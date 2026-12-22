@@ -7,6 +7,7 @@ import {
   CacheKeepStore,
   type CacheKeepStoreOptions,
   type CacheKeepTarget,
+  cacheKeepAccountMatches,
   currentCacheKeepRealTurn,
   type HolderLiveness,
   isCacheKeepSubagentsEnabled,
@@ -149,8 +150,8 @@ export class PiCacheKeep {
         // One-off prewarmNow probes are not restart targets and have no claim.
         if (session && typeof identity === 'string') {
           const snapshot = await this.options.read(session.storagePath)
-          const account = snapshot.accounts.find(
-            (row) => accountKey(row) === identity,
+          const account = snapshot.accounts.find((row) =>
+            cacheKeepAccountMatches(identity, accountKey(row)),
           )
           if (!account)
             throw new NativeAccountRefusal(
@@ -370,8 +371,11 @@ export class PiCacheKeep {
           if (entry.cacheExpiresAt <= now) return 'expired'
           if (!session || entry.id !== sessionId) return undefined
           if (!snapshot) return 'invalid'
-          const account = snapshot.accounts.find(
-            (row) => accountKey(row) === entry.oauthAccountIdentity,
+          const account = snapshot.accounts.find((row) =>
+            cacheKeepAccountMatches(
+              entry.oauthAccountIdentity,
+              accountKey(row),
+            ),
           )
           if (!account) return 'foreign-identity'
           if (account.type !== 'oauth' || !nativeAccountCanServe(account))
@@ -510,13 +514,19 @@ export class PiCacheKeep {
       if (!session || !isFresh()) return
       const account =
         snapshot.accounts.find((row) => row.id === input.oauthAccountId) ??
-        snapshot.accounts.find(
-          (row) => row.accountIdentity === input.oauthAccountIdentity,
+        snapshot.accounts.find((row) =>
+          cacheKeepAccountMatches(
+            input.oauthAccountIdentity,
+            row.accountIdentity,
+          ),
         )
       if (
         account?.type !== 'oauth' ||
         !nativeAccountCanServe(account) ||
-        account.accountIdentity !== input.oauthAccountIdentity
+        !cacheKeepAccountMatches(
+          input.oauthAccountIdentity,
+          account.accountIdentity,
+        )
       ) {
         return
       }

@@ -453,6 +453,70 @@ describe('PrimeManager storage namespaces', () => {
     })
   }
 
+  // One store knows the login by its person id, the other also by its
+  // organization, as while a vault or another host is being updated.
+  const person = '11111111-2222-4333-8444-555555555555'
+  const org = `${person}:aaaaaaaa-2222-4333-8444-555555555555`
+  const org2 = `${person}:bbbbbbbb-2222-4333-8444-555555555555`
+  const primeAs = async (
+    markerDir: string,
+    accounts: readonly { identity: string; reset?: number }[],
+  ) => {
+    let sends = 0
+    for (const [index, { identity, reset }] of accounts.entries()) {
+      const now = (reset ?? 0) + PRIME_DUE_OFFSET_MS + 1
+      await manager({
+        storagePath: `/config/id-form-${index}/accounts.json`,
+        markerDir,
+        now: () => now,
+        loadStorage: async () => storage(reset),
+        refreshQuota: async () => ({}),
+        sendPrime: async () => {
+          sends++
+        },
+        accountIdentity: async () => identity,
+      }).tick()
+    }
+    return sends
+  }
+
+  for (const [name, accounts] of [
+    [
+      'person id first',
+      [
+        { identity: person, reset: 1_000_000 },
+        { identity: org, reset: 1_000_000 },
+      ],
+    ],
+    [
+      'organization first',
+      [
+        { identity: org, reset: 1_000_000 },
+        { identity: person, reset: 1_000_000 },
+      ],
+    ],
+    ['no known reset', [{ identity: person }, { identity: org }]],
+  ] as const)
+    test(`one login primes once under both forms of its account id: ${name}`, async () => {
+      expect(await primeAs(await tempMarkerRoot(), accounts)).toBe(1)
+    })
+
+  test('two organizations of one person each prime their own window', async () => {
+    expect(
+      await primeAs(await tempMarkerRoot(), [
+        { identity: org, reset: 1_000_000 },
+        { identity: org2, reset: 2_000_000 },
+      ]),
+    ).toBe(2)
+    // An older claim under the person id says nothing about the other one.
+    expect(
+      await primeAs(await tempMarkerRoot(), [
+        { identity: person, reset: 1_000_000 },
+        { identity: org2 },
+      ]),
+    ).toBe(2)
+  })
+
   test('sweeps stale verified account markers with the six-hour rule', async () => {
     const markerDir = await tempMarkerRoot()
     const accountDir = join(markerDir, 'accounts')

@@ -234,6 +234,69 @@ test.each(['warm', 'prewarmed', 'expired', 'live response'] as const)(
   },
 )
 
+test.each(['while Pi runs', 'after a restart'] as const)(
+  'a saved warm-up is sent once when the vault adds the organization to its login %s',
+  async (when) => {
+    const f = await fixture()
+    const person = '11111111-2222-4333-8444-555555555555'
+    const org = 'aaaaaaaa-2222-4333-8444-555555555555'
+    const account = (credentialId: string, accountIdentity: string) => ({
+      id: credentialId === 'oauth:anthropic' ? 'main' : credentialId,
+      source: 'vault' as const,
+      type: 'oauth' as const,
+      enabled: true,
+      state: 'active',
+      credentialId,
+      accountIdentity,
+    })
+    f.snapshot.mode = 'claustrum'
+    f.snapshot.accounts = [account('oauth:anthropic', person)]
+    const first = f.create()
+    await first.process.startSession('pi-storage', 'session-S')
+    expect(
+      await first.process.trackAccepted(
+        {
+          ...f.input('session-S'),
+          oauthAccountId: 'main',
+          oauthAccountIdentity: person,
+        },
+        f.snapshot,
+      ),
+    ).toEqual({ tracked: true })
+    if (when === 'after a restart') await first.process.stop()
+
+    // The other organization of the same person must not get this warm-up.
+    f.snapshot.accounts = [
+      account(
+        'oauth:anthropic:other',
+        `${person}:bbbbbbbb-2222-4333-8444-555555555555`,
+      ),
+      account('oauth:anthropic', `${person}:${org}`),
+    ]
+    const active = when === 'after a restart' ? f.create() : first
+    if (when === 'after a restart')
+      await active.process.startSession('pi-storage', 'session-S')
+    expect(active.process.manager.trackedRequest('session-S')).toMatchObject({
+      oauthAccountId: 'main',
+    })
+    f.advance(CACHE_KEEP_TTL_MS - CACHE_KEEP_PREWARM_LEAD_MS + 1)
+    await active.tick()
+    await active.tick()
+    expect(f.sends.map(({ session }) => session)).toEqual(['session-S'])
+    // The next accepted request continues the same tracked session.
+    expect(
+      await active.process.trackAccepted(
+        {
+          ...f.input('session-S', 'next prefix'),
+          oauthAccountId: 'main',
+          oauthAccountIdentity: person,
+        },
+        f.snapshot,
+      ),
+    ).toEqual({ tracked: true })
+  },
+)
+
 test('a first Pi track saves its accepted target identity on the first change', async () => {
   const f = await fixture()
   const active = f.create()

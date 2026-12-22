@@ -2,6 +2,12 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- The credential vault will soon name each Claude login by person and organization instead of by person alone. When it does, your logins keep their order, limits, saved usage, main account and switched-off state. Chats stay on their login, and saved cache warm-ups are still sent.
+- One person's logins in two organizations are kept apart. Each has its own limits, usage and switched-off state, and nothing saved for one is applied to the other.
+- Updated common-auth to 0.76.2.
+
 ## 2.28.0
 
 - When CortexKit withdraws the model list a program was started with, OpenCode and Pi send no further Claude requests, including retries and background cache warm-ups, and say why.

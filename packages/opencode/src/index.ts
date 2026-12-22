@@ -27,6 +27,7 @@ import {
   type CacheChain,
   CacheKeepManager,
   CacheKeepSessionRegistry,
+  type CacheKeepTarget,
   CacheKeepWarmRefusal,
   CatalogTrustRefusal,
   CLAUDE_FABLE_MYTHOS_5_MODEL_SPECS,
@@ -53,6 +54,7 @@ import {
   ConfirmedRefusals,
   type CustodyStatusState,
   cacheDiagnosticsMessageId,
+  cacheKeepAccountMatches,
   catalogTrustRefusalResponse,
   clampHostRetryMs,
   claudeGatewayHeaderValues,
@@ -184,6 +186,7 @@ import {
   nativeLocalQuotaLineage,
   nativeMigrationAuthorityPhase,
   nativeValidationRetryAt,
+  nativeVaultQuotaLineage,
   normalizeQuotaHeaders,
   type OAuthAccount,
   type OAuthAccountProfile,
@@ -224,6 +227,7 @@ import {
   type QuotaManagerOptions,
   type QuotaReadingPurpose,
   type QuotaState,
+  quotaAccountsConflict,
   quotaExhaustionFromHeaders,
   quotaPollProvesGeneralExhaustion,
   quotaRefusalTiming,
@@ -270,6 +274,7 @@ import {
   type StickyRouteCandidate,
   StickySessionRouter,
   sameAccount,
+  savedAccountIs,
   sendViaRelay,
   sendWithRequestGzip,
   sessionCacheActivity,
@@ -923,6 +928,10 @@ type StickyOAuthRoute = {
   scoped?: boolean
 }
 
+/** Whether two ids name one account, or both are unknown. */
+const accountsAgree = (a: string | undefined, b: string | undefined) =>
+  a === b || (a !== undefined && b !== undefined && sameAccount(a, b))
+
 type StickyOAuthLogin = Pick<
   NativeAccountView,
   'accountIdentity' | 'credentialId' | 'binding'
@@ -1548,11 +1557,7 @@ const anthropicAuthPlugin = async (
     return subject
       ? localHeaderRoutingLineage(subject.binding)
       : receipt
-        ? JSON.stringify([
-            receipt.credentialId,
-            receipt.accountIdentity,
-            receipt.recordVersion,
-          ])
+        ? nativeVaultQuotaLineage(receipt)
         : undefined
   }
   function currentHeaderRoutingObservation(
@@ -1566,7 +1571,8 @@ const anthropicAuthPlugin = async (
       !observation ||
       !lineage ||
       observation.lineage !== lineage ||
-      observation.accountUuid !== accountUuid ||
+      !accountUuid ||
+      !sameAccount(observation.accountUuid, accountUuid) ||
       getQuotaNextRefreshAt(
         observation.entry.quota,
         storage,
@@ -1600,12 +1606,9 @@ const anthropicAuthPlugin = async (
         ),
       }
     const held = observation.entry.quota
-    const quota =
-      committed.quota.accountIdentity !== undefined &&
-      held.accountIdentity !== undefined &&
-      committed.quota.accountIdentity !== held.accountIdentity
-        ? committed.quota
-        : joinQuota(committed.quota, held, Date.now())
+    const quota = quotaAccountsConflict(committed.quota, held)
+      ? committed.quota
+      : joinQuota(committed.quota, held, Date.now())
     return {
       ...observation.entry,
       quota,
@@ -1990,6 +1993,18 @@ const anthropicAuthPlugin = async (
       authorization.accountIdentity,
       authorization.credentialId,
     )
+  /** A restored warm-up may only be sent by the login whose cache it holds. */
+  const warmsSavedLogin = (
+    target: Readonly<CacheKeepTarget>,
+    authorization: NativeOAuthAuthorization,
+  ) => {
+    const saved = target.hostMetadata?.restartCredential
+    return (
+      saved === undefined ||
+      (typeof saved === 'string' &&
+        cacheKeepAccountMatches(saved, cacheKeepCredential(authorization)))
+    )
+  }
   function nativeWireIdentity(accountIdentity: string | undefined) {
     const accountUuid = asProviderAccountUuid(accountIdentity)
     if (!accountIdentity || !accountUuid)
@@ -2509,10 +2524,16 @@ const anthropicAuthPlugin = async (
       return undefined
     return { exhausted: true as const }
   }
+  /** Every fallback account id the policy view shows, for ambiguity checks. */
+  const storedAccountIds = (storage: AccountStorage | null) =>
+    (storage?.accounts ?? []).map((account) =>
+      isOAuthAccount(account) ? account.anthropicAccountUuid : undefined,
+    )
   async function reconcileMainQuotaAccountIdentity(
     accessToken: string,
     quotaKey: string | undefined,
-    accountIdentity?: string,
+    accountIdentity: string | undefined,
+    present: readonly (string | undefined)[],
   ): Promise<void> {
     if (
       mainQuotaIdentityAccessToken === accessToken &&
@@ -2522,7 +2543,7 @@ const anthropicAuthPlugin = async (
     const providerIdentityChanged =
       mainBoundAccountIdentity !== undefined &&
       accountIdentity !== undefined &&
-      mainBoundAccountIdentity !== accountIdentity
+      !savedAccountIs(mainBoundAccountIdentity, accountIdentity, present)
     mainQuotaIdentityAccessToken = accessToken
     mainQuotaAccountId = quotaKey
     quotaManager.setMainQuotaAccountIdentity(
@@ -2565,7 +2586,8 @@ const anthropicAuthPlugin = async (
       // account: fail closed without touching the global main identity.
       if (
         (credentialAccountIdentity !== undefined &&
-          credentialAccountIdentity !== nativePrimaryIdentity) ||
+          (nativePrimaryIdentity === undefined ||
+            !sameAccount(credentialAccountIdentity, nativePrimaryIdentity))) ||
         (scopedCustodyActive && credentialAccountIdentity === undefined)
       ) {
         return {
@@ -2615,6 +2637,7 @@ const anthropicAuthPlugin = async (
         accessToken,
         quotaKey,
         accountIdentity,
+        currentSnapshot.accounts.map((account) => account.accountIdentity),
       )
       if (
         accessToken.startsWith('sk-ant-oat') &&
@@ -3115,7 +3138,8 @@ const anthropicAuthPlugin = async (
     if (
       !account ||
       !served.accountIdentity ||
-      account.accountIdentity !== served.accountIdentity
+      !account.accountIdentity ||
+      !sameAccount(account.accountIdentity, served.accountIdentity)
     )
       return null
     // Publish the reading itself: the store joins it with the saved quota
@@ -3164,7 +3188,8 @@ const anthropicAuthPlugin = async (
     )
     if (
       !current?.quota ||
-      current.accountIdentity !== served.accountIdentity ||
+      !current.accountIdentity ||
+      !sameAccount(current.accountIdentity, served.accountIdentity) ||
       current.source !== account.source
     )
       return null
@@ -4119,10 +4144,8 @@ const anthropicAuthPlugin = async (
         'cachekeep',
       )
       if (
-        current.accountIdentity !== served.accountIdentity ||
-        (target.hostMetadata?.restartCredential !== undefined &&
-          cacheKeepCredential(current) !==
-            target.hostMetadata.restartCredential) ||
+        !accountsAgree(served.accountIdentity, current.accountIdentity) ||
+        !warmsSavedLogin(target, current) ||
         Boolean(current.scopedAttempt) !== Boolean(served.scopedAttempt)
       )
         return undefined
@@ -4165,10 +4188,11 @@ const anthropicAuthPlugin = async (
       )
       if (
         (target.oauthAccountIdentity &&
-          credential.accountIdentity !== target.oauthAccountIdentity) ||
-        (target.hostMetadata?.restartCredential !== undefined &&
-          cacheKeepCredential(credential) !==
-            target.hostMetadata.restartCredential)
+          !accountsAgree(
+            target.oauthAccountIdentity,
+            credential.accountIdentity,
+          )) ||
+        !warmsSavedLogin(target, credential)
       )
         throw new NativeAccountRefusal('credential-changed')
       const accessToken = credential.accessToken
@@ -4211,10 +4235,11 @@ const anthropicAuthPlugin = async (
         'cachekeep',
       )
       if (
-        finalCredential.accountIdentity !== credential.accountIdentity ||
-        (target.hostMetadata?.restartCredential !== undefined &&
-          cacheKeepCredential(finalCredential) !==
-            target.hostMetadata.restartCredential) ||
+        !accountsAgree(
+          credential.accountIdentity,
+          finalCredential.accountIdentity,
+        ) ||
+        !warmsSavedLogin(target, finalCredential) ||
         Boolean(finalCredential.scopedAttempt) !==
           Boolean(credential.scopedAttempt)
       )
@@ -4440,8 +4465,10 @@ const anthropicAuthPlugin = async (
       )
       if (!(await matches(physicalAuthorization))) return accountChanged
       if (
-        physicalAuthorization.accountIdentity !==
-          initialAuthorization.accountIdentity ||
+        !accountsAgree(
+          initialAuthorization.accountIdentity,
+          physicalAuthorization.accountIdentity,
+        ) ||
         Boolean(physicalAuthorization.scopedAttempt) !==
           Boolean(initialAuthorization.scopedAttempt)
       )
@@ -4505,7 +4532,10 @@ const anthropicAuthPlugin = async (
           if (
             !successor ||
             successor.credentialId !== scopedAttempt.credentialId ||
-            successor.accountIdentity !== scopedAttempt.accountIdentity ||
+            !accountsAgree(
+              scopedAttempt.accountIdentity,
+              successor.accountIdentity,
+            ) ||
             successor.recordVersion <= scopedAttempt.recordVersion ||
             !(await matches(physicalAuthorization))
           )
@@ -7811,8 +7841,11 @@ const anthropicAuthPlugin = async (
             if (
               oauthAccountId === 'main' &&
               mainQuotaIdentity?.accountIdentity &&
-              nativeAuthorization.accountIdentity !==
-                mainQuotaIdentity.accountIdentity
+              (nativeAuthorization.accountIdentity === undefined ||
+                !sameAccount(
+                  mainQuotaIdentity.accountIdentity,
+                  nativeAuthorization.accountIdentity,
+                ))
             ) {
               throw new NativeCredentialChangedError(
                 'Main account identity changed after request routing',
@@ -8244,7 +8277,10 @@ const anthropicAuthPlugin = async (
               return Boolean(
                 account?.type === 'oauth' &&
                   nativeAccountCanServe(account) &&
-                  account.accountIdentity === payer.accountIdentity &&
+                  accountsAgree(
+                    payer.accountIdentity,
+                    account.accountIdentity,
+                  ) &&
                   (account.binding
                     ? localMessageThreadCredential(account.binding)
                     : account.credentialId) === payer.credentialId,
@@ -9828,7 +9864,7 @@ const anthropicAuthPlugin = async (
               if (primaryAvailable) {
                 if (
                   mainQuotaIdentity &&
-                  mainQuotaIdentity !== primaryIdentity
+                  !sameAccount(mainQuotaIdentity, primaryIdentity)
                 ) {
                   // Main can be rebound while the previous login's quota is
                   // still cached. Use only a reading for the new account.
@@ -10926,6 +10962,7 @@ const anthropicAuthPlugin = async (
                   '',
                   requestMainAccountIdentity,
                   requestMainAccountIdentity,
+                  [storage?.mainAccountId, ...storedAccountIds(storage)],
                 )
                 requestMainQuotaIdentity = {
                   quotaKey: requestMainAccountIdentity,

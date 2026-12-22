@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 
+import { sameAccount } from './account-identity.ts'
 import { isInvalidGrantResponse, parseRetryAfterHeader } from './auth.ts'
 import type { ProviderAccountUuid } from './claude-code.ts'
 import { assertNotCustodyTombstone } from './claustrum.ts'
@@ -1280,7 +1281,12 @@ export function quotaRefusalTiming(input: {
       ? getQuotaMinimumRemainingThresholds(storage)
       : { five_hour: 0, seven_day: 0 }
   for (const { quota, accountIdentity, accountId } of input.readings) {
-    if (!accountIdentity || quota?.accountIdentity !== accountIdentity) continue
+    if (
+      !accountIdentity ||
+      quota?.accountIdentity === undefined ||
+      !sameAccount(quota.accountIdentity, accountIdentity)
+    )
+      continue
     const killswitch = isKillswitchEnabled(storage)
       ? getKillswitchThresholdsForAccount(
           storage,

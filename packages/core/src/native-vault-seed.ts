@@ -1,4 +1,5 @@
 import { lstat, readFile } from 'node:fs/promises'
+import { personUuidOf } from './account-identity.ts'
 import { validateNativeMigrationSettings } from './native-migration-source.ts'
 import type { NativeVaultRosterDocument } from './native-roster-seed.ts'
 
@@ -114,7 +115,11 @@ function uuid(value: unknown): value is string {
   )
 }
 
-/** Match public legacy IDs to verified vault UUIDs, never to labels, credential handles or row order. */
+/**
+ * Match public legacy IDs to verified vault accounts, never to labels, credential
+ * handles or row order. A legacy file names only the person, so it matches none
+ * of that person's accounts when the vault lists more than one.
+ */
 export function nativeVaultLegacyRoutes(
   source: unknown,
   roster: NativeVaultRosterDocument,
@@ -122,7 +127,10 @@ export function nativeVaultLegacyRoutes(
   const routes = new Map<string, { routeId: string; accountIdentity: string }>()
   if (!record(source) || (source.version !== undefined && source.version !== 1))
     return routes
-  const verified = new Map<string, string>()
+  const verified = new Map<
+    string,
+    { routeId: string; accountIdentity: string }
+  >()
   const ambiguous = new Set<string>()
   for (const row of roster.rows) {
     if (
@@ -130,17 +138,22 @@ export function nativeVaultLegacyRoutes(
       row.state !== 'active' ||
       row.stale ||
       row.unclaimed ||
-      !uuid(row.accountIdentity)
+      !row.accountIdentity
     )
       continue
-    if (verified.has(row.accountIdentity)) ambiguous.add(row.accountIdentity)
-    verified.set(row.accountIdentity, row.routeId)
+    const person = personUuidOf(row.accountIdentity)
+    if (!uuid(person)) continue
+    if (verified.has(person)) ambiguous.add(person)
+    verified.set(person, {
+      routeId: row.routeId,
+      accountIdentity: row.accountIdentity,
+    })
   }
   function add(id: unknown, identity: unknown) {
     if (typeof id !== 'string' || !uuid(identity) || ambiguous.has(identity))
       return
-    const routeId = verified.get(identity)
-    if (routeId) routes.set(id, { routeId, accountIdentity: identity })
+    const target = verified.get(identity)
+    if (target) routes.set(id, target)
   }
   const custody = record(source.claustrum) ? source.claustrum : undefined
   const primary = record(custody?.primaryAccount)

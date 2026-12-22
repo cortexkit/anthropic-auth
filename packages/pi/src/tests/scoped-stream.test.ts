@@ -3298,6 +3298,91 @@ test('Pi sticky-balanced routing Row A resumes an accepted hold with its replace
   expect(f.overrides()).toEqual([])
 })
 
+test('Pi serves, warms and counts a request authorized while the vault adds its organization', async () => {
+  const f = await fixture()
+  const service = await f.native.service()
+  await service.updateSettings((settings) => ({
+    ...settings,
+    quota: { enabled: false },
+    claudeCache: { enabled: true, mode: 'hybrid' },
+    cacheKeep: { enabled: true, always: true },
+  }))
+  const longer = `${fixtureAccountIdentity('main')}:aaaaaaaa-2222-4333-8444-555555555555`
+  const get = f.client.getScoped
+  f.client.getScoped = async (input) => {
+    f.client.getScoped = get
+    const answer = await get(input)
+    f.rows[0] = row('oauth:anthropic', longer)
+    await service.vault.refresh()
+    return answer
+  }
+  const reset = String(Math.floor(Date.now() / 1000) + 7200)
+  let sends = 0
+  globalThis.fetch = Object.assign(
+    async (input: Parameters<typeof fetch>[0]) => {
+      if (!String(input).includes('/v1/messages'))
+        return new Response('{}', { status: 500 })
+      sends++
+      const response = success()
+      for (const [name, value] of [
+        ['5h-utilization', '0.4'],
+        ['5h-reset', reset],
+        ['7d-utilization', '0.1'],
+        ['7d-reset', reset],
+      ] as const)
+        response.headers.set(`anthropic-ratelimit-unified-${name}`, value)
+      return response
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const sessionId = `pi-org-race-${f.path}`
+  deferCleanup(() => stopPiCacheKeep())
+  deferCleanup(() => sessionCacheActivity.forget(sessionId))
+  await startPiCacheKeepSession(f.path, sessionId)
+  const send = () =>
+    streamCortexKitAnthropic(model, context, { sessionId }).result()
+  expect(await send()).toMatchObject({ stopReason: 'stop' })
+  expect(sends).toBe(1)
+  await f.native.usagePublications.drain()
+  await service.drainQuotaPublications()
+  expect(
+    (await service.read()).accounts.find(({ id }) => id === 'main'),
+  ).toMatchObject({
+    accountIdentity: longer,
+    quota: { five_hour: { remainingPercent: 60 } },
+  })
+  expect((await getPiTrackedCacheKeepSessions()).map(({ id }) => id)).toContain(
+    sessionId,
+  )
+  expect((await send()).stopReason).toBe('stop')
+})
+
+for (const change of ['organization added', 'another account'] as const)
+  test(`Pi waiting for a limit after the vault's account id changes: ${change}`, async () => {
+    const f = await stickyContinueFixture({ route: false })
+    const result = await f.run(true, 0, () =>
+      f.rebindMain(
+        change === 'organization added'
+          ? `${fixtureAccountIdentity('main')}:aaaaaaaa-2222-4333-8444-555555555555`
+          : fixtureAccountIdentity('changed-main'),
+      ),
+    )
+    expect(f.waits).toHaveLength(1)
+    if (change === 'organization added') {
+      expect(result.stopReason).toBe('stop')
+      expect(f.sends).toEqual([
+        routingMain.credential_id,
+        routingMain.credential_id,
+      ])
+      // The session's pin still holds after the wait.
+      expect((await f.run()).stopReason).toBe('stop')
+      expect(f.sends.at(-1)).toBe(routingMain.credential_id)
+    } else {
+      expect(result.stopReason).toBe('error')
+      expect(f.sends).toEqual([routingMain.credential_id])
+    }
+  })
+
 for (const custody of ['local', 'vault'] as const) {
   test(`Pi resumes a short routing hold despite a confirmed blocker only for the reserved send (${custody})`, async () => {
     const f = await stickyContinueFixture({
