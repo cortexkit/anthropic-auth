@@ -15,22 +15,22 @@ import { newerPrimaryControl } from './refusal-newer-primary'
 export const repo = resolve(import.meta.dir, '../../..')
 export const hosts = {
   oc1: { pkg: 'opencode-ai', version: '1.19.6', bin: 'opencode' },
-  oc2: { pkg: '@opencode/cli', version: '2.4.6', bin: 'opencode' },
+  oc2: { pkg: '@opencode/cli', version: '2.6.6', bin: 'opencode' },
   pi: { pkg: '@earendil-works/pi-coding-agent', version: '1.6.0', bin: 'pi' },
 } as const
 const oc2PlatformPackages = {
-  '2.4.6': {
+  '2.6.6': {
     x64: {
       integrity:
-        'sha512-yTgIhVV52NAgbbRQZ+p/Y7nhGIXLuqJQXjE6LpVXjll77YsjFdpOrx1wXWHfswXoZHnwpY4MEKf5Kz40eBBU6g==',
+        'sha512-Hf7kfkEGVWB4DVRNYoVuGv6kGZXOeRmyeQQEoRJC1Y8ucGrxjlrdIg5TH8ovSnjq1v/y3PBG3lQolvMNbyVjwA==',
       sha256:
-        '0ca5e1a52f4854d8c75b60bd10de1bcde087defbde90f1344e6d65dd0c242971',
+        '5328c4344c275168580a3c44657079ecfa4edd5d63602cf98acd3aec76463134',
     },
     arm64: {
       integrity:
-        'sha512-cEi/8gfcYAuYBNfWfvhBfjv37fgdpN4rDEP+x8QXt8OaSQEibJsIneUVUtzi3Bq/J53fAY+kdaNnGwvV2uz94Q==',
+        'sha512-fRVjNMeXr2wWKay90Zb31FAZQmTawM3Izwd3jOMA/FB2cF1zqfHd9ScaC6udfoay2drUxFhXqHGzj4y7P7OcrQ==',
       sha256:
-        'd27224c969353e8733cb246bc15ceba1f80ae9a61e9836bb051f7d9fdf3e379a',
+        'd5eb9afd279ce040003a899e31dbd872a8cd8c48af4310d259f771623f461712',
     },
   },
   '2.4.3': {
