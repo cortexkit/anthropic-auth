@@ -4,11 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   type AccountStorage,
-  acquireRefreshFileLock,
+  getAccountStoragePath,
   type OAuthQuotaSnapshot,
   QuotaManager,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 
 function makeQuotaResponse(now: number) {
   return new Response(
@@ -160,6 +161,7 @@ describe('QuotaManager', () => {
     test('a confirmed main retarget cannot return the previous account cache on lock collision', async () => {
       const lock = await acquireRefreshFileLock({
         name: 'opencode-main-quota-refresh',
+        path: getAccountStoragePath(),
         ttlMs: 30_000,
       })
       expect(lock).not.toBeNull()
@@ -200,6 +202,7 @@ describe('QuotaManager', () => {
     test('fallback quota refresh does not call the API while another process holds the account lock', async () => {
       const lock = await acquireRefreshFileLock({
         name: 'opencode-fallback-quota-refresh-fallback-1',
+        path: getAccountStoragePath(),
         ttlMs: 30_000,
       })
       expect(lock).not.toBeNull()
@@ -2048,6 +2051,7 @@ describe('QuotaManager', () => {
       // its fresh header cache without sending a usage request.
       const lock = await acquireRefreshFileLock({
         name: 'opencode-main-quota-refresh',
+        path: getAccountStoragePath(),
         ttlMs: 30_000,
       })
       expect(lock).not.toBeNull()

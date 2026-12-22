@@ -9,6 +9,9 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - Updated common-auth to 0.73.2.
 - `setup --enroll-only` can now run while OpenCode or Pi is open. It writes only the vault enrollment files: it no longer marks, moves or recovers OpenCode's or Pi's account files, and it stops before enrolling if an earlier move of OpenCode's files stopped partway through.
 - With the log level set to `debug`, each Claude subscription reply logs one line on how it arrived: time to the first byte, and for each part of the reply its number of pieces, its length, how long it took and the longest gap. It contains no reply text.
+- Clearing a refused vault enrollment from the menu can no longer disturb an enrollment that is running at the same moment. If another process is using the enrollment, or its folder isn't safe, the menu now says so and changes nothing.
+- Two OpenCode or Pi processes could, rarely, write the session-to-account file at the same time, which could move a session to another account. They now take turns.
+- Pi now checks Claude usage on machines without an OpenCode config folder. Before, no usage check was ever sent there. Pi doesn't create that folder.
 
 ## 2.27.0
 

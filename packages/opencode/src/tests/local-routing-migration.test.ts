@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   __setLogTestSink,
-  acquireRefreshFileLock,
   createNativeAccountRuntime,
   custodyTombstoneOAuth,
   getLogLevel,
@@ -19,6 +18,7 @@ import {
   runNativeMigration,
   setLogLevel,
 } from '@cortexkit/anthropic-auth-core'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { createOpencodeClient, type Provider } from '@opencode-ai/sdk'
 import { $ } from 'bun'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'

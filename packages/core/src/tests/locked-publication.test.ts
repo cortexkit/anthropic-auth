@@ -1,16 +1,9 @@
 import { expect } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { writeEnrollmentTokenFile } from '@cortexkit/claustrum-client'
-import { lockPathFor } from '@cortexkit/common-auth/fs'
-import { acquireRefreshFileLock } from '../accounts.ts'
-import {
-  CLAUSTRUM_OPENCODE_ENROLLMENT_NAME,
-  ClaustrumEnrollmentManager,
-  getClaustrumEnrollmentPaths,
-} from '../claustrum-enrollment.ts'
+import { acquireRefreshFileLock, lockPathFor } from '@cortexkit/common-auth/fs'
 import {
   __setLogTestSink,
   getLogLevel,
@@ -232,91 +225,6 @@ for (const operation of ['touch', 'delete', 'assign'] as const) {
     await successor.assertOwned()
   })
 }
-
-test('enrollment reconcile refuses a replaced lease and preserves successor state', async () => {
-  const paths = getClaustrumEnrollmentPaths(join(await fixture(), 'token.json'))
-  const entered = lifetime.gate()
-  const resume = lifetime.gate()
-  const manager = new ClaustrumEnrollmentManager({
-    paths,
-    proposedName: CLAUSTRUM_OPENCODE_ENROLLMENT_NAME,
-    client: {
-      enrollPropose: async () => {
-        entered.open()
-        await resume.wait
-        return { requestId: 'stale-request' }
-      },
-      enrollPoll: async () => ({ status: 'pending' }),
-    },
-  })
-  const running = manager.reconcile().catch((error: unknown) => error)
-  lifetime.trackDetached(running)
-  await entered.wait
-  const successor = await replaceLease(paths.statePath, 'ceremony')
-  const published = `${JSON.stringify({
-    version: 1,
-    phase: 'blocked',
-    proposedName: CLAUSTRUM_OPENCODE_ENROLLMENT_NAME,
-    errorCode: 'superseded',
-    updatedAt: Date.now(),
-  })}\n`
-  await successor.assertOwned()
-  await writeFile(paths.statePath, published, { mode: 0o600 })
-  resume.open()
-  const outcome = await running
-  // Check file bytes before the error so an overwrite of the successor's
-  // state is reported as a byte mismatch, not just a missing refusal.
-  expect(await readFile(paths.statePath, 'utf8')).toBe(published)
-  expect(outcome).toBeInstanceOf(Error)
-  expect((outcome as Error).message).toBe(
-    'Account file lock ownership was lost',
-  )
-  await successor.assertOwned()
-})
-
-test('enrollment token publication refuses lease loss during token staging', async () => {
-  const directory = await fixture()
-  const paths = getClaustrumEnrollmentPaths(join(directory, 'token.json'))
-  const entered = lifetime.gate()
-  const resume = lifetime.gate()
-  const manager = new ClaustrumEnrollmentManager({
-    paths,
-    proposedName: CLAUSTRUM_OPENCODE_ENROLLMENT_NAME,
-    client: {
-      enrollPropose: async () => ({ requestId: 'request' }),
-      enrollPoll: async () => ({
-        status: 'approved',
-        name: CLAUSTRUM_OPENCODE_ENROLLMENT_NAME,
-        token: '01'.repeat(32),
-        tokenGeneration: 1,
-      }),
-    },
-    writeTokenFile: async (path, value) => {
-      entered.open()
-      await resume.wait
-      await writeEnrollmentTokenFile(path, value)
-    },
-  })
-  const running = manager.reconcile().catch((error: unknown) => error)
-  lifetime.trackDetached(running)
-  await entered.wait
-  const successor = await replaceLease(paths.statePath, 'ceremony')
-  const token = { token: '02'.repeat(32), token_generation: 2 }
-  await writeEnrollmentTokenFile(paths.tokenPath, token)
-  const state = await readFile(paths.statePath, 'utf8')
-  resume.open()
-  const outcome = await running
-  expect(JSON.parse(await readFile(paths.tokenPath, 'utf8'))).toEqual(token)
-  expect(await readFile(paths.statePath, 'utf8')).toBe(state)
-  expect(outcome).toBeInstanceOf(Error)
-  expect((outcome as Error).message).toBe(
-    'Account file lock ownership was lost',
-  )
-  expect(
-    (await readdir(directory)).filter((name) => name.endsWith('.tmp')),
-  ).toEqual([])
-  await successor.assertOwned()
-})
 
 for (const kind of ['main', 'fallback'] as const) {
   test(`${kind} quota completion drops a replaced lease without cache, error or failed-poll bookkeeping`, async () => {

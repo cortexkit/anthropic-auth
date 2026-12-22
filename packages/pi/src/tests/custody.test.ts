@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
@@ -7,6 +7,7 @@ import {
   getClaustrumMode,
   getHostClaustrumEnrollmentPaths,
 } from '@cortexkit/anthropic-auth-core'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { createPiCustodyCommands } from '../custody.ts'
 
 let dir: string | undefined
@@ -171,6 +172,43 @@ test('enrollment reset keeps a pending request and tells the user to rerun setup
   )
   expect(await readFile(paths.statePath, 'utf8')).toBe(pending)
 })
+
+for (const obstacle of ['busy', 'refused'] as const) {
+  test(`Pi reports a ${obstacle} enrollment reset as not done and changes nothing`, async () => {
+    const f = await fixture()
+    await rm(f.tokenPath)
+    const { statePath } = getHostClaustrumEnrollmentPaths('pi')
+    const denied = JSON.stringify({
+      version: 1,
+      phase: 'denied',
+      proposedName: 'anthropic-auth-pi',
+      updatedAt: 1,
+    })
+    await writeFile(statePath, denied, { mode: 0o600 })
+    const lock =
+      obstacle === 'busy'
+        ? await acquireRefreshFileLock({
+            path: statePath,
+            name: 'ceremony',
+            ttlMs: 30_000,
+          })
+        : undefined
+    // Makes the enrollment folder look like another user's.
+    const user = process.geteuid?.() ?? 0
+    const owner =
+      obstacle === 'refused'
+        ? spyOn(process, 'geteuid').mockReturnValue(user + 1)
+        : undefined
+    try {
+      // The Pi menu marks an action as not done by this prefix.
+      expect((await f.commands.reset()).text).toStartWith('Refused:')
+      expect(await readFile(statePath, 'utf8')).toBe(denied)
+    } finally {
+      owner?.mockRestore()
+      await lock?.release()
+    }
+  })
+}
 
 import {
   readLegacyJson,
