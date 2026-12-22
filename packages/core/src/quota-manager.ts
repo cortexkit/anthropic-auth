@@ -6,6 +6,13 @@
  * Handles deduplication, rate-limiting (429 backoff), and staleness.
  */
 
+import { stat } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import {
+  acquireRefreshFileLock,
+  isChangingLockRecord,
+  LockOwnershipError,
+} from '@cortexkit/common-auth/fs'
 import type {
   AccountOperationError,
   AccountStorage,
@@ -13,9 +20,9 @@ import type {
   OAuthQuotaSnapshot,
 } from './accounts.ts'
 import {
-  acquireRefreshFileLock,
   buildQuotaOperationError,
   fetchOAuthQuotaSnapshot,
+  getAccountStoragePath,
   getPersistedMainQuota,
   getQuotaCheckIntervalMs,
   getQuotaNextRefreshAt,
@@ -28,6 +35,7 @@ import {
   quotaSnapshotCheckedAt,
   quotaWindowHasReset,
 } from './accounts.ts'
+import { isLockFolderRefusal } from './lock-folder.ts'
 import { logger } from './logger.ts'
 import { nativeAccountCanServe } from './native-account-view.ts'
 import { headerOnlyQuota, joinQuota } from './quota-join.ts'
@@ -50,6 +58,84 @@ function pauseOnRealTimer(ms: number): Promise<void> {
     const id = nativeSetTimeout(resolve, ms)
     if (typeof id === 'object' && 'unref' in id) id.unref()
   })
+}
+
+const QUOTA_POLL_LOCK_TTL_MS = 30_000
+let warnedUnlockedPoll = false
+
+type QuotaPollLock = {
+  assertOwned(): Promise<void>
+  release(): Promise<void>
+}
+
+/**
+ * Both hosts lock polls beside OpenCode's account file. On a machine with only
+ * Pi that folder doesn't exist, and creating it would make setup report
+ * OpenCode as installed, so the lock goes beside the host's own pool file.
+ */
+async function quotaPollLockTarget(hostPoolPath?: () => Promise<string>) {
+  const shared = getAccountStoragePath()
+  if (!hostPoolPath) return shared
+  try {
+    await stat(dirname(shared))
+    return shared
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    return hostPoolPath()
+  }
+}
+
+/**
+ * Take the lock that keeps other processes from polling the same usage, or
+ * return null while one of them holds it. The lock only prevents duplicate
+ * requests: the account store saves readings under its own lock and joins them
+ * by their timestamps. So when the folder isn't private and no lock can be
+ * created there, the poll goes ahead without one. Any other failure throws.
+ */
+async function acquireQuotaPollLock(
+  name: string,
+  hostPoolPath?: () => Promise<string>,
+): Promise<QuotaPollLock | null> {
+  const path = await quotaPollLockTarget(hostPoolPath)
+  try {
+    const lock = await acquireRefreshFileLock({
+      name,
+      path,
+      ttlMs: QUOTA_POLL_LOCK_TTL_MS,
+    })
+    if (!lock) return null
+    return {
+      assertOwned: () =>
+        lock.assertOwned().catch((cause) => {
+          // A sign-in refresh before the poll can outlast the lease. That is
+          // harmless until another process takes the lock over, and refusing
+          // here would put the account into quota backoff.
+          if (
+            cause instanceof LockOwnershipError &&
+            cause.details.expectedOwnerId !== undefined &&
+            cause.details.expectedOwnerId === cause.details.observedOwnerId
+          )
+            return
+          // common-auth's message names the file, and this error can be shown
+          // as the account's quota error.
+          throw new Error('Quota refresh lock ownership was lost', { cause })
+        }),
+      // A lock that can't be removed expires by itself. Reporting that would
+      // turn a finished poll into a failed one.
+      release: () => lock.release().catch(() => {}),
+    }
+  } catch (error) {
+    if (isChangingLockRecord(error, path, name)) return null
+    if (!isLockFolderRefusal(error)) throw error
+    if (!warnedUnlockedPoll) {
+      warnedUnlockedPoll = true
+      logger.warn(
+        'quota',
+        'usage checks run without a lock because its folder is not private',
+      )
+    }
+    return { assertOwned: async () => {}, release: async () => {} }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +213,11 @@ export type QuotaManagerOptions = {
     },
     dispatch: QuotaRequestDispatch,
   ) => Promise<OAuthQuotaSnapshot>
+  /**
+   * This host's own account pool file. Usage polls lock beside it when
+   * OpenCode's config folder doesn't exist.
+   */
+  hostPoolPath?: () => Promise<string>
   now?: () => number
   /**
    * Waits before a physical usage GET until the minimum gap since the previous
@@ -219,6 +310,7 @@ export class QuotaManager {
   private storage: AccountStorage | null
   private readonly fetchImpl: typeof fetch
   private readonly fetchQuotaSnapshot: QuotaManagerOptions['fetchQuotaSnapshot']
+  private readonly hostPoolPath: QuotaManagerOptions['hostPoolPath']
   private readonly now: () => number
   private readonly pauseBetweenQuotaCalls: (ms: number) => Promise<void>
   private readonly onMainQuotaFetched: QuotaManagerOptions['onMainQuotaFetched']
@@ -230,6 +322,7 @@ export class QuotaManager {
     this.storage = opts.storage
     this.fetchImpl = opts.fetchImpl ?? fetch
     this.fetchQuotaSnapshot = opts.fetchQuotaSnapshot
+    this.hostPoolPath = opts.hostPoolPath
     this.now = opts.now ?? Date.now
     this.pauseBetweenQuotaCalls =
       opts.pauseBetweenQuotaCalls ?? pauseOnRealTimer
@@ -1075,10 +1168,10 @@ export class QuotaManager {
             fetched: false,
           }
         }
-        const fileLock = await acquireRefreshFileLock({
-          name: 'opencode-main-quota-refresh',
-          ttlMs: 30_000,
-        })
+        const fileLock = await acquireQuotaPollLock(
+          'opencode-main-quota-refresh',
+          this.hostPoolPath,
+        )
         if (!fileLock) {
           const cached = this.main
           if (
@@ -1247,10 +1340,10 @@ export class QuotaManager {
           if (cached) return { quota: cached.quota, fetched: false }
           throw new Error('Quota API rate-limited — try again later')
         }
-        const fileLock = await acquireRefreshFileLock({
-          name: QuotaManager.quotaLockName(accountId),
-          ttlMs: 30_000,
-        })
+        const fileLock = await acquireQuotaPollLock(
+          QuotaManager.quotaLockName(accountId),
+          this.hostPoolPath,
+        )
         if (!fileLock) {
           const cached = this.getFallback(accountId, account)
           if (cached && this.now() < cached.refreshAfter) {
