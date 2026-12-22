@@ -10,6 +10,7 @@ import {
 import type { OAuthQuotaSnapshot } from './accounts.ts'
 import { clampHostRetryMs, MAX_HOST_RETRY_MS } from './host-retry.ts'
 import { logger } from './logger.ts'
+import { remapModelId } from './model-remap.ts'
 import {
   type NativeAccountSnapshot,
   nativeAccountPolicy,
@@ -22,6 +23,8 @@ import { raceWithSignal } from './request-abort.ts'
 import {
   type ProvedLimitWindow,
   type ProvedLimitWindows,
+  type RoutingReportSend,
+  type RoutingSend,
   reportRoutingResponse,
 } from './routing-reports.ts'
 import { sessionCacheActivity } from './session-cache-activity.ts'
@@ -40,15 +43,44 @@ const ROUTING_ASK_WINDOW_MS = ROUTING_ASK_DEADLINE_MS + 500
 // Pause before asking again when routing goes quiet during a wait for it to
 // select an account; common-auth uses the same one-second minimum.
 const SELECTION_SILENCE_RETRY_MS = 1_000
+/** A question routing answered: its id and the model it asked about. */
+export type RoutingQuestion = { requestId: string; modelId: string }
 export type RoutingChoice = {
   account_id: string
   credential_id: string
+  /**
+   * The question whose answer named this login. Keep it with the choice: one
+   * session can have several requests, and so several questions, at once.
+   */
+  question: RoutingQuestion
   hold?: { retry_after_ms: number }
 }
 type RoutingSubject = { accountIdentity?: string; credentialId?: string }
 type RoutingOffer = {
   candidates: readonly RoutingSubject[]
   warmCredentialId?: string
+}
+
+/**
+ * Describe one physical send for its routing reports. `question` is the one
+ * whose answer chose the login, and `sentModelId` is the model in the body that
+ * was sent. A send of another model, such as a refusal fallback, names no
+ * question: routing reads the model from the question, so an accepted fallback
+ * would otherwise clear a limit of the model the question named.
+ */
+export function routingSend(
+  question: RoutingQuestion | undefined,
+  sentModelId: string | undefined,
+  startedAtMs: number,
+): RoutingSend {
+  const sameModel =
+    question !== undefined &&
+    (sentModelId === question.modelId ||
+      sentModelId === remapModelId(question.modelId))
+  return {
+    ...(sameModel && { requestId: question.requestId }),
+    startedAtMs,
+  }
 }
 
 function routingOffer({ candidates, warmCredentialId }: RoutingOffer) {
@@ -112,6 +144,10 @@ export type ContinueExhausted = ExhaustedWindow & {
   credentialId?: string
   /** When the 429 arrived; defaults to the time of the ask. */
   observedAtMs?: number
+  /** When the send that got the 429 left. */
+  startedAtMs?: number
+  /** Id of the question whose answer chose the failed login for that send. */
+  after?: string
 }
 
 // Windows with the same reset are ordered: a scoped pool, then the weekly
@@ -226,7 +262,7 @@ export function routingWarmCredential(
 }
 
 export function routingChoiceMatches(
-  choice: RoutingChoice,
+  choice: Pick<RoutingChoice, 'account_id' | 'credential_id'>,
   account: RoutingSubject,
 ) {
   return (
@@ -473,16 +509,15 @@ export function createRoutingRelay(
       ...(step !== undefined && { step }),
       ...routingOffer({ candidates, warmCredentialId }),
     }
+    let requestId = form.requestId ?? crypto.randomUUID()
     let input: AskRoutingInput<RoutingCandidate, boolean> =
       form.mode === 'continue'
         ? { ...question, ...form }
-        : waitsForSelection
-          ? {
-              ...question,
-              requestId: form.requestId ?? crypto.randomUUID(),
-              waitsForSelection: true,
-            }
-          : { ...question, requestId: form.requestId }
+        : {
+            ...question,
+            requestId,
+            ...(waitsForSelection && { waitsForSelection: true }),
+          }
     const reask = Symbol('changed routing offer')
     const waitFor = async (
       ms: number,
@@ -558,7 +593,8 @@ export function createRoutingRelay(
       ) {
         // The retry helper would resend the original offer after the sleep.
         // Restart with a new request id so routing uses the updated offer.
-        input = { ...input, ...offer, requestId: crypto.randomUUID() }
+        requestId = crypto.randomUUID()
+        input = { ...input, ...offer, requestId }
         throw reask
       }
     }
@@ -612,9 +648,10 @@ export function createRoutingRelay(
       return undefined
     }
     if ('refused' in result) throw new RoutingRefusalError(result.refused)
-    const choice = {
+    const choice: RoutingChoice = {
       account_id: result.candidate.accountId,
       credential_id: result.candidate.credentialId,
+      question: { requestId, modelId },
       ...(result.hold && result.hold.retry_after_ms > 0
         ? {
             hold: {
@@ -669,7 +706,8 @@ export function createRoutingRelay(
      * Ask routing whether the session should leave a login that a 429 proved
      * exhausted. Offer the failed login among the candidates so routing can
      * advise holding on it. Every call is a new question, so it gets its own
-     * request id. Outcomes match `accountFor`.
+     * request id and names the question behind the failed send in `after`.
+     * Outcomes match `accountFor`.
      */
     continueAfterLimit(
       sessionId: string,
@@ -686,6 +724,8 @@ export function createRoutingRelay(
         accountIdentity,
         credentialId,
         observedAtMs,
+        startedAtMs,
+        after,
         limitWindow,
         pool,
         resetsAtMs,
@@ -699,11 +739,15 @@ export function createRoutingRelay(
         {
           mode: 'continue',
           requestId: crypto.randomUUID(),
+          ...(after !== undefined && { after }),
           exhausted: {
             accountId: accountIdentity,
             credentialId: credentialId ?? 'local',
             // Routing accepts only a whole positive millisecond time.
             observedAtMs: Math.floor(observedAtMs ?? clock.now()),
+            ...(startedAtMs !== undefined && {
+              startedAtMs: Math.floor(startedAtMs),
+            }),
             limitWindow,
             ...(pool !== undefined && { pool }),
             ...(resetsAtMs !== undefined && { resetsAtMs }),
@@ -720,6 +764,7 @@ export function createRoutingRelay(
       modelId?: string,
       served = status < 400,
       upstreamHttp429 = true,
+      send?: RoutingReportSend,
     ) {
       if (silenced.has(sessionId)) return
       reportRoutingResponse(
@@ -731,6 +776,7 @@ export function createRoutingRelay(
         served,
         quotaFor ? () => quotaFor(subject) : undefined,
         upstreamHttp429,
+        send,
       )
     },
   }

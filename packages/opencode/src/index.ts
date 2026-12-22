@@ -262,6 +262,7 @@ import {
   resolveNativePoolPaths,
   rewriteApiKeyRequestBody,
   routingHasHeldAccount,
+  routingSend,
   STICKY_ROUTING_MAIN_ACCOUNT_ID,
   type StickyQuotaBlocker,
   StickyQuotaRefusals,
@@ -376,6 +377,7 @@ import {
 } from './request-policy.ts'
 import {
   createRoutingRelay,
+  type RoutingChoice,
   RoutingRefusalError,
   routingCandidates,
   routingChoiceMatches,
@@ -7635,6 +7637,8 @@ const anthropicAuthPlugin = async (
               model: string | undefined,
               attemptedOverage: boolean,
             ) => void,
+            /** Routing's answer, when it chose this login for this send. */
+            routingChoice?: RoutingChoice,
           ) {
             assertNotCustodyTombstone(accessToken, 'anthropic')
             const observeStickyReply = (
@@ -7999,6 +8003,27 @@ const anthropicAuthPlugin = async (
               | ReturnType<CacheKeepManager['beginRealTurn']>
               | undefined
             let roundMarked = false
+            // A 401 retry, a move from relay to direct, a gzip resend or a
+            // thread recovery is a new physical send with its own start.
+            type PhysicalSend = {
+              startedAtMs: number
+              modelId: string | undefined
+              respondedAtMs?: number
+            }
+            let sentModelId = modelForIdentity
+            let lastSend: PhysicalSend | undefined
+            // A refusal fallback answers inside the stream of an accepted
+            // response, so it must not replace that response's own send.
+            let streamedFallbackSend: PhysicalSend | undefined
+            const startPhysicalSend = (
+              modelId = sentModelId,
+            ): PhysicalSend => ({
+              startedAtMs: runtimeNow(),
+              modelId,
+            })
+            const markResponded = () => {
+              if (lastSend) lastSend.respondedAtMs ??= runtimeNow()
+            }
             const replan = new Error('Refusal round changed before dispatch')
             const acceptedCacheAttempts = new WeakSet<object>()
             const trackAcceptedRequest = (attempt: object, sentBody = body) => {
@@ -8512,6 +8537,12 @@ const anthropicAuthPlugin = async (
                   }
                 },
                 send: async ({ url, headers, body, bodyText, signal }) => {
+                  const model = parseRequestModel(bodyText)
+                  const markStarted = () => {
+                    const started = startPhysicalSend(model)
+                    if (resend) lastSend = started
+                    else streamedFallbackSend = started
+                  }
                   if (resendViaRelay) {
                     if (!relayConfig) throw new Error('Relay is unavailable')
                     const relayHeaders = new Headers(headers)
@@ -8527,7 +8558,11 @@ const anthropicAuthPlugin = async (
                       affinity: relayAffinity,
                       authorizeAttempt: async () => {
                         if (!fresh()) throw new Error('Source resend is stale')
-                        return { headers: relayHeaders }
+                        return {
+                          headers: relayHeaders,
+                          beforeDispatch: markStarted,
+                          onUpstreamStatus: markResponded,
+                        }
                       },
                       fallback: async () => {
                         if (
@@ -8577,6 +8612,7 @@ const anthropicAuthPlugin = async (
                       'event-stream',
                     )
                     try {
+                      markStarted()
                       const response = scope.redactResponse(
                         await fetchOAuthPhysical(gateway)(url, {
                           method,
@@ -8585,6 +8621,7 @@ const anthropicAuthPlugin = async (
                           signal,
                         }),
                       )
+                      if (resend) markResponded()
                       await dumpDirectRequest({
                         affinity: relayAffinity,
                         route,
@@ -8678,6 +8715,7 @@ const anthropicAuthPlugin = async (
                     markRoundSent()
                     noteSessionRequestSent(trace)
                     reportRoundSend()
+                    lastSend = startPhysicalSend()
                     response = scope.redactResponse(
                       await fetchOAuthPhysical(gateway)(finalUrl(gateway), {
                         ...init,
@@ -8686,6 +8724,7 @@ const anthropicAuthPlugin = async (
                         headers,
                       }),
                     )
+                    markResponded()
                     observeExtraUsageSend(
                       payer,
                       modelForIdentity,
@@ -8846,6 +8885,9 @@ const anthropicAuthPlugin = async (
                   : rounds.planRouted(input)
                 body = roundPlan.bodyText
               }
+              sentModelId =
+                (body === sourceBodyText ? model : parseRequestModel(body)) ??
+                modelForIdentity
               fullBodyText = body
               // Outside the round engine, warm replays sign their templates as usual.
               ordinaryTemplate =
@@ -9028,7 +9070,10 @@ const anthropicAuthPlugin = async (
                     headers: relayHeaders,
                     billing,
                     streamTiming: streamTiming(billing?.model, acceptedBody),
-                    beforeDispatch: nextAuthorization.assertBackgroundHandoff,
+                    beforeDispatch: () => {
+                      nextAuthorization.assertBackgroundHandoff?.()
+                      lastSend = startPhysicalSend()
+                    },
                     ...(keepCompletedReply && {
                       observePhysicalResponse: (response: Response) =>
                         observeCompletedReply(response, nextAuthorization),
@@ -9062,6 +9107,7 @@ const anthropicAuthPlugin = async (
                     }),
                     onUpstreamStatus: (status) => {
                       routingStatus = status
+                      markResponded()
                       if (
                         status >= 200 &&
                         status < 300 &&
@@ -9081,6 +9127,7 @@ const anthropicAuthPlugin = async (
                 },
                 onResponseHeaders: (headers) => {
                   routingHeaders = headers
+                  markResponded()
                   harvestQuotaHeaders(headers, served, modelForIdentity)
                   billingLineageTracker.commit(
                     activeBillingLineage,
@@ -9362,6 +9409,18 @@ const anthropicAuthPlugin = async (
                   accountIdentity: nativeAuthorization.accountIdentity,
                   credentialId: nativeAuthorization.scopedAttempt?.credentialId,
                 }
+                const question =
+                  routingChoice && routingChoiceMatches(routingChoice, subject)
+                    ? routingChoice.question
+                    : undefined
+                const reportedSend = (
+                  sent: PhysicalSend | undefined,
+                  observedAtMs = runtimeNow(),
+                ) =>
+                  sent && {
+                    ...routingSend(question, sent.modelId, sent.startedAtMs),
+                    observedAtMs,
+                  }
                 routingRelay.report(
                   relayAffinity,
                   subject,
@@ -9370,6 +9429,7 @@ const anthropicAuthPlugin = async (
                   modelForIdentity,
                   servedTurn,
                   usedDirectFetch || routingStatus === 429,
+                  reportedSend(lastSend, lastSend?.respondedAtMs),
                 )
                 if (response.status === 200) {
                   // Keep the upstream headers before sticky retries replace the
@@ -9383,6 +9443,7 @@ const anthropicAuthPlugin = async (
                       modelForIdentity,
                       false,
                       false,
+                      reportedSend(streamedFallbackSend ?? lastSend),
                     ),
                   )
                 }
@@ -11280,6 +11341,9 @@ const anthropicAuthPlugin = async (
                         account.id === 'main'
                           ? requestMainQuotaIdentity
                           : undefined,
+                        undefined,
+                        undefined,
+                        advice,
                       )
                     } catch (error) {
                       if (
@@ -11643,6 +11707,8 @@ const anthropicAuthPlugin = async (
                     !stickyRoutes.credentialUnavailable.has(account.id) &&
                     stickyRoutes.allRoutes.some((row) => row.id === account.id)
                   let advisedAccountId: string | undefined
+                  // The answer that named `advisedAccountId`.
+                  let advisedChoice = advice
                   if (advice) {
                     if (account && credentialCanServe(account)) {
                       advisedAccountId = account.id
@@ -11958,6 +12024,9 @@ const anthropicAuthPlugin = async (
                             }
                           }
                         },
+                        selected.id === advisedAccountId
+                          ? advisedChoice
+                          : undefined,
                       )
                     }
                     const sendSelectedRoute = async (
@@ -12320,6 +12389,7 @@ const anthropicAuthPlugin = async (
                             )
                               advisedAccountId = account.id
                           }
+                          advisedChoice = retryAdvice
                           if (!advisedAccountId)
                             routingRelay.override(
                               sessionId,

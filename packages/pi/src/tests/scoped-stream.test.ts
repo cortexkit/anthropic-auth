@@ -2195,12 +2195,21 @@ const routingSpare = {
 const initialMainRefusal = 'Fixture initial main login refused'
 const reboundMainRefusal = 'Fixture rebound main login refused'
 
+// What routing itself answers; the relay adds the question it answered.
+type WireLogin = Pick<RoutingChoice, 'account_id' | 'credential_id' | 'hold'>
+
+const answered = (login: WireLogin): RoutingChoice => ({
+  ...login,
+  question: { requestId: 'fixture-question', modelId: model.id },
+})
+
 type PiWireAsk = {
   mode?: 'continue'
   step?: 'main'
   request_id?: string
+  after?: string
   warm_credential?: string
-  candidates?: { accounts: RoutingChoice[] }
+  candidates?: { accounts: WireLogin[] }
   exhausted?: { account: string; credential_id: string; pool?: string }
 }
 
@@ -2210,16 +2219,16 @@ function installRunRouting(advance: (ms: number) => void) {
   const previous = globals[key]
   const log: Array<{ ask: PiWireAsk } | { report: Record<string, unknown> }> =
     []
-  const logins = new Map<string, RoutingChoice>()
+  const logins = new Map<string, WireLogin>()
   const script: Array<
-    | RoutingChoice
-    | (() => Promise<RoutingChoice>)
+    | WireLogin
+    | (() => Promise<WireLogin>)
     | 'no-answer'
     | {
         refused: { code: string; resets_at_ms?: number; routing_code?: string }
       }
   > = []
-  const same = (left: RoutingChoice, right: RoutingChoice) =>
+  const same = (left: WireLogin, right: WireLogin) =>
     left.account_id === right.account_id &&
     left.credential_id === right.credential_id
   globals[key] = (sessionId: string) => ({
@@ -2310,7 +2319,9 @@ async function stickyContinueFixture({
   relayStatus?: number
   relayReplies?: readonly (number | 'success')[]
   relayReply?: (post: number) => Response | undefined
-  modelReply?: (send: number) => Response | undefined
+  modelReply?: (
+    send: number,
+  ) => Response | undefined | Promise<Response | undefined>
   requestOrigin?: 'agent-loop' | 'direct'
   // The user message is large enough for the OAuth body to go gzipped.
   largeBody?: boolean
@@ -2527,7 +2538,7 @@ async function stickyContinueFixture({
       sends.push(payer)
       if (reboundScenario) modelBearers.push(authorization)
       encodings.push(headers.get('content-encoding'))
-      const reply = modelReply?.(sends.length)
+      const reply = await modelReply?.(sends.length)
       if (reply) return reply
       const status = replies[sends.length - 1]
       if (reboundScenario && status === 403) {
@@ -2644,6 +2655,8 @@ async function stickyContinueFixture({
     routing,
     native: f.native,
     rebindMain,
+    advance,
+    now: () => now,
     addWorkAndRequireMainSignIn: async () => {
       f.rows[0] = { ...f.rows[0]!, state: 'needs_reauth' }
       f.rows.push(row(routingWork.credential_id, routingWork.account_id))
@@ -2837,7 +2850,7 @@ test('Pi sticky-balanced routing Row A continues before a fitting hold and sends
   expect(f.waits).toEqual([])
   expect(f.overrides()).toEqual([])
   expect(f.authorize.mock.calls.map((call) => call[4])).toContainEqual(
-    routingWork,
+    expect.objectContaining(routingWork),
   )
   const [initial, continued] = f.routing.asks()
   expect(f.routing.asks()).toHaveLength(2)
@@ -2858,6 +2871,11 @@ test('Pi sticky-balanced routing Row A continues before a fitting hold and sends
     },
   })
   expect(continued.request_id).not.toBe(initial.request_id)
+  expect(continued.after).toBe(initial.request_id)
+  expect(continued.exhausted).toMatchObject({
+    started_at_ms: f.now(),
+    observed_at_ms: f.now(),
+  })
   expect(
     f.routing.log.filter(
       (entry) =>
@@ -2872,6 +2890,7 @@ test('Pi sticky-balanced routing Row A continues before a fitting hold and sends
         outcome: 'exhausted',
         credential_id: routingMain.credential_id,
         pool: 'fable',
+        request_id: initial.request_id,
       }),
     },
     { ask: continued },
@@ -2879,10 +2898,247 @@ test('Pi sticky-balanced routing Row A continues before a fitting hold and sends
       report: expect.objectContaining({
         outcome: 'served',
         credential_id: routingWork.credential_id,
+        request_id: continued.request_id,
       }),
     },
   ])
 })
+
+const sendReports = (f: Awaited<ReturnType<typeof stickyContinueFixture>>) =>
+  (f.routing?.log ?? []).flatMap((entry) =>
+    'report' in entry &&
+    (entry.report.outcome === 'served' || entry.report.outcome === 'exhausted')
+      ? [entry.report]
+      : [],
+  )
+
+test('Pi reports a late served with the question and start of its own request, not of the request that hit a limit', async () => {
+  const late = Promise.withResolvers<void>()
+  const firstSent = Promise.withResolvers<void>()
+  const f = await stickyContinueFixture({
+    replies: [0, 'proved-limit'],
+    modelReply: (send) => {
+      if (send === 1) {
+        firstSent.resolve()
+        return late.promise.then(success)
+      }
+      // The refusal of the second request arrives a quarter second later.
+      if (send === 2) f.advance(250)
+      return undefined
+    },
+  })
+  const start = f.now()
+  const first = f.run()
+  await firstSent.promise
+  f.advance(1_000)
+  expect((await f.run()).stopReason).toBe('stop')
+  f.advance(1_000)
+  late.resolve()
+  expect((await first).stopReason).toBe('stop')
+  await flushForkReports()
+
+  const [initial, second, continued] = f.routing?.asks() ?? []
+  const limit = {
+    request_id: second?.request_id,
+    started_at_ms: start + 1_000,
+    observed_at_ms: start + 1_250,
+  }
+  const reports = sendReports(f)
+  expect(reports).toHaveLength(3)
+  expect(reports[0]).toMatchObject({
+    ...routingMain,
+    ...limit,
+    outcome: 'exhausted',
+    window: '5h',
+  })
+  expect(continued).toMatchObject({
+    mode: 'continue',
+    after: second?.request_id,
+    exhausted: {
+      started_at_ms: limit.started_at_ms,
+      observed_at_ms: limit.observed_at_ms,
+    },
+  })
+  expect(reports[1]).toMatchObject({
+    ...routingWork,
+    outcome: 'served',
+    request_id: continued?.request_id,
+    started_at_ms: start + 1_250,
+  })
+  expect(reports[2]).toMatchObject({
+    ...routingMain,
+    outcome: 'served',
+    request_id: initial?.request_id,
+    started_at_ms: start,
+  })
+  for (const report of reports.slice(1))
+    expect(report).not.toHaveProperty('observed_at_ms')
+  expect(
+    new Set([initial, second, continued].map((ask) => ask?.request_id)).size,
+  ).toBe(3)
+})
+
+for (const resend of ['401 rotation', 'uncompressed', 'direct'] as const) {
+  test(`Pi names the same question with a new start for each physical send: ${resend}`, async () => {
+    const f = await stickyContinueFixture({
+      replies:
+        resend === '401 rotation'
+          ? [401]
+          : resend === 'uncompressed'
+            ? ['gzip-rejected']
+            : [],
+      largeBody: resend === 'uncompressed',
+      relay: resend === 'direct',
+      relayReply: () => {
+        f.advance(1_000)
+        return undefined
+      },
+      modelReply: (send) => {
+        if (send === 1 && resend !== 'direct') f.advance(1_000)
+        return undefined
+      },
+    })
+    const start = f.now()
+    expect((await f.run()).stopReason).toBe('stop')
+    await flushForkReports()
+    expect(f.sends).toHaveLength(resend === 'direct' ? 1 : 2)
+    expect(f.relayPosts()).toBe(resend === 'direct' ? 1 : 0)
+    expect(f.routing?.asks()).toHaveLength(1)
+    expect(sendReports(f)).toEqual([
+      expect.objectContaining({
+        outcome: 'served',
+        request_id: f.routing?.asks()[0]?.request_id,
+        started_at_ms: start + 1_000,
+      }),
+    ])
+  })
+}
+
+test('Pi reports nothing for a send refused by the model catalog check', async () => {
+  const trust = await catalogTrustFixture(startCatalogTrust)
+  deferCleanup(() => trust.dispose())
+  await trust.publish('verified')
+  const f = await stickyContinueFixture({
+    // The catalog is withdrawn while the first send is on its way.
+    modelReply: async () => {
+      await trust.publish('withdrawn')
+      return undefined
+    },
+  })
+  const start = f.now()
+  expect((await f.run()).stopReason).toBe('error')
+  await flushForkReports()
+  expect(f.sends).toEqual([routingMain.credential_id])
+  expect(sendReports(f)).toEqual([
+    expect.objectContaining({
+      ...routingMain,
+      outcome: 'exhausted',
+      started_at_ms: start,
+    }),
+  ])
+})
+
+test('Pi reports the send time without a question when routing is silent', async () => {
+  const f = await stickyContinueFixture({ replies: [] })
+  f.routing?.script.push('no-answer')
+  expect((await f.run()).stopReason).toBe('stop')
+  await flushForkReports()
+  const reports = sendReports(f)
+  expect(reports).toEqual([
+    expect.objectContaining({ outcome: 'served', started_at_ms: f.now() }),
+  ])
+  expect(reports[0]).not.toHaveProperty('request_id')
+})
+
+test('Pi reports a refusal fallback with its send time but without the question about another model', async () => {
+  const refused = [
+    {
+      type: 'message_start',
+      message: { model: model.id, usage: { input_tokens: 20 } },
+    },
+    {
+      type: 'message_delta',
+      delta: {
+        stop_reason: 'refusal',
+        stop_details: {
+          type: 'refusal',
+          category: 'cyber',
+          fallback_credit_token: 'fixture-credit',
+        },
+      },
+    },
+    { type: 'message_stop' },
+  ]
+  const f = await stickyContinueFixture({
+    replies: [],
+    requestOrigin: 'agent-loop',
+    modelReply: (send) => {
+      f.advance(1_000)
+      return send === 1
+        ? new Response(
+            refused
+              .map(
+                (event) =>
+                  `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+              )
+              .join(''),
+            { headers: { 'content-type': 'text/event-stream' } },
+          )
+        : undefined
+    },
+  })
+  deferCleanup(() => {
+    endPiPrimaryTurn(f.path, f.sessionId, true)
+    forgetPiMessageThread(f.sessionId)
+  })
+  const start = f.now()
+  for (const _ of ['refused', 'next step']) {
+    beginPiPrimaryTurn(f.path, f.sessionId)
+    expect((await f.run()).stopReason).toBe('stop')
+    endPiPrimaryTurn(f.path, f.sessionId)
+  }
+  await flushForkReports()
+  const models = f.authorize.mock.calls.map((call) => call[2])
+  expect(models[0]).toBe(model.id)
+  expect(models).toContain('claude-opus-4-8')
+  const reports = sendReports(f)
+  // The refused reply, its fallback, and the next step on the fallback model.
+  expect(reports.map((report) => report.request_id)).toEqual([
+    f.routing?.asks()[0]?.request_id,
+    undefined,
+    undefined,
+  ])
+  expect(reports.map((report) => report.started_at_ms)).toEqual([
+    start,
+    start + 1_000,
+    start + 2_000,
+  ])
+})
+
+for (const custody of ['vault', 'local'] as const) {
+  test(`Pi keeps the questions of two sessions apart when their requests overlap (${custody})`, async () => {
+    const f = await stickyContinueFixture({
+      replies: [],
+      local: custody === 'local',
+      alternative: custody === 'vault',
+    })
+    const other = `${f.sessionId}-other`
+    deferCleanup(() => sessionCacheActivity.forget(other))
+    const [one, two] = await Promise.all([
+      f.run(),
+      f.run(false, 0, undefined, undefined, other),
+    ])
+    expect([one.stopReason, two.stopReason]).toEqual(['stop', 'stop'])
+    await flushForkReports()
+    const ids = f.routing?.asks().map((ask) => ask.request_id)
+    expect(new Set(ids).size).toBe(2)
+    expect(
+      sendReports(f)
+        .map((report) => report.request_id)
+        .sort(),
+    ).toEqual(ids?.sort() ?? [])
+  })
+}
 
 for (const kind of ['direct', 'summary', 'SDK warm', 'lane start'] as const) {
   test(`Pi leaves ${kind} asks unmarked`, async () => {
@@ -3031,7 +3287,14 @@ test('Pi sticky-balanced routing Row A resumes an accepted hold with its replace
     undefined,
     'continue',
   ])
-  expect(f.retry.mock.calls.map((call) => call[4])).toEqual([hold])
+  expect(f.retry.mock.calls.map((call) => call[4])).toEqual([
+    expect.objectContaining(hold),
+  ])
+  // The reserved send answers to the question that granted the hold.
+  expect(sendReports(f).at(-1)).toMatchObject({
+    outcome: 'served',
+    request_id: f.routing.asks()[1]?.request_id,
+  })
   expect(f.overrides()).toEqual([])
 })
 
@@ -3055,7 +3318,13 @@ for (const custody of ['local', 'vault'] as const) {
     const result = await f.run(true, 0, async () => {
       if (custody === 'local') return
       try {
-        await f.native.authorize('main', undefined, model.id, 'serve', hold)
+        await f.native.authorize(
+          'main',
+          undefined,
+          model.id,
+          'serve',
+          answered(hold),
+        )
       } catch (error) {
         unreservedFailure = error
       }
@@ -3077,7 +3346,13 @@ for (const custody of ['local', 'vault'] as const) {
       expect(result.errorMessage).toContain('HTTP 429')
       expect(result.errorMessage).toContain('Fixture limit')
       await expect(
-        f.native.authorize('main', undefined, model.id, 'serve', hold),
+        f.native.authorize(
+          'main',
+          undefined,
+          model.id,
+          'serve',
+          answered(hold),
+        ),
       ).rejects.toThrow('Pi native quota policy refused the OAuth route')
     }
   })
@@ -3219,7 +3494,7 @@ test('Pi resumes an initial routing hold despite a confirmed blocker on the held
   f.routing.script.push(f.main, 'no-answer')
   expect((await f.run()).stopReason).not.toBe('stop')
   await expect(
-    f.native.authorize('main', undefined, model.id, 'serve', f.main),
+    f.native.authorize('main', undefined, model.id, 'serve', answered(f.main)),
   ).rejects.toThrow('Pi native quota policy refused the OAuth route')
   const waited = f.waits.length
   const hold = { ...f.main, hold: { retry_after_ms: 2000 } }
@@ -3384,7 +3659,7 @@ for (const { row, replies, fallbackOn } of [
       ...replies.map(() => routingMain.credential_id),
       routingWork.credential_id,
     ])
-    expect(f.authorize.mock.calls.at(-1)?.[4]).toEqual(routingWork)
+    expect(f.authorize.mock.calls.at(-1)?.[4]).toMatchObject(routingWork)
     expect(f.routing.log).toContainEqual({
       report: expect.objectContaining({
         outcome: 'served',
@@ -3482,7 +3757,7 @@ for (const status of [429, 401, 403]) {
       routingWork.credential_id,
       ...(status === 401 ? [routingWork.credential_id] : []),
     ])
-    expect(f.authorize.mock.calls.at(-1)?.[4]).toEqual(routingWork)
+    expect(f.authorize.mock.calls.at(-1)?.[4]).toMatchObject(routingWork)
     expect(f.waits).toEqual([])
 
     f.warmWork()
@@ -3861,7 +4136,9 @@ test('Pi sticky-balanced routing removal does not remove a replacement whose 401
   if (!f.routing) throw new Error('Missing fixture routing')
   expect((await f.run()).stopReason).toBe('stop')
   expect(f.routing.asks()).toHaveLength(2)
-  expect(f.retry.mock.calls.map((call) => call[4])).toEqual([routingWork])
+  expect(f.retry.mock.calls.map((call) => call[4])).toEqual([
+    expect.objectContaining(routingWork),
+  ])
   expect(f.sends).toEqual([
     routingMain.credential_id,
     routingWork.credential_id,
@@ -4005,7 +4282,7 @@ test('Pi sticky-balanced routing removal offers and sends a login below the loca
   expect((await f.run()).stopReason).toBe('stop')
   expect(f.routing.asks()).toHaveLength(2)
   expect(f.routing.asks()[1]?.candidates?.accounts).toEqual([routingWork])
-  expect(f.authorize.mock.calls.at(-1)?.[4]).toEqual(routingWork)
+  expect(f.authorize.mock.calls.at(-1)?.[4]).toMatchObject(routingWork)
   expect(f.sends).toEqual([
     routingMain.credential_id,
     routingWork.credential_id,
@@ -4271,7 +4548,7 @@ test('Pi main-first routing removal skips in-stream asks without an initial answ
     routingMain.credential_id,
     routingWork.credential_id,
   ])
-  expect(f.authorize.mock.calls.at(-1)?.[4]).toEqual(routingWork)
+  expect(f.authorize.mock.calls.at(-1)?.[4]).toMatchObject(routingWork)
 })
 
 test('Pi sticky-balanced routing removal leaves the local chooser and send trace unchanged without an accessor', async () => {
@@ -4397,7 +4674,7 @@ for (const [name, scenario] of [
       expect(result.stopReason).toBe('stop')
     }
     if (scenario === 'routed')
-      expect(f.authorize.mock.calls.at(-1)?.[4]).toEqual(rebound)
+      expect(f.authorize.mock.calls.at(-1)?.[4]).toMatchObject(rebound)
   })
 }
 

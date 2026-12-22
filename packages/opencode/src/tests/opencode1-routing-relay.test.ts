@@ -153,7 +153,7 @@ describe('OC1 shared routing relay', () => {
 
   async function fixture(
     mode = 'normal',
-    responseFor?: () => Response,
+    responseFor?: () => Response | Promise<Response>,
     modelId?: string,
     routingMode:
       | 'sticky-balanced'
@@ -819,12 +819,14 @@ describe('OC1 shared routing relay', () => {
       account_id: syntheticFallbackAccountUuid(0),
       outcome: 'served',
       headers: { 'anthropic-ratelimit-future': 'all' },
+      started_at_ms: expect.any(Number),
     }
-    expect(routingReports()).toEqual([touch, served])
+    const answered = { ...served, request_id: expect.any(String) }
+    expect(routingReports()).toEqual([touch, answered])
     answer = null
     await (await f.send()).text()
     expect(f.sends.at(-1)).toBe('Bearer sk-ant-oat01-fallback-access')
-    expect(routingReports()).toEqual([touch, served, touch, served])
+    expect(routingReports()).toEqual([touch, answered, touch, served])
   })
 
   for (const [mode, accountId, token] of [
@@ -2371,8 +2373,277 @@ describe('OC1 shared routing relay', () => {
         headers: {
           'anthropic-ratelimit-unified-5h-utilization': '0.996',
         },
+        started_at_ms: expect.any(Number),
       },
     ])
+  })
+
+  describe('questions and times of each send', () => {
+    let now = 0
+    let date: { mockRestore: () => void } | undefined
+    beforeEach(() => {
+      now = Date.now()
+      date = spyOn(Date, 'now').mockImplementation(() => now)
+    })
+    afterEach(() => {
+      date?.mockRestore()
+      sessionCacheActivity.forget(sessionId)
+    })
+    // These tests move the clock, so their session is not shared with others.
+    const sessionId = 'ses_relay_oc1_questions'
+    const questionFixture = (
+      responseFor: () => Response | Promise<Response>,
+      routingMode?: 'sticky-balanced' | 'main-first',
+    ) =>
+      fixture('normal', responseFor, undefined, routingMode, false, sessionId)
+
+    type Wire = Record<string, unknown>
+    const main = {
+      account_id: syntheticMainAccountUuid,
+      credential_id: 'local',
+    }
+    const fallback = {
+      account_id: syntheticFallbackAccountUuid(0),
+      credential_id: 'local',
+    }
+    function observeRouting(answer: (ask: number) => unknown) {
+      const asks: Wire[] = []
+      const reports: Wire[] = []
+      setRouting(() => ({
+        accountFor: async (ask: Wire) => answer(asks.push(ask)),
+        report: (report: Wire) => {
+          if (report.outcome === 'served' || report.outcome === 'exhausted')
+            if (report.kind === undefined) reports.push(report)
+        },
+      }))
+      return { asks, reports }
+    }
+    const served = () => new Response('ok')
+    const limited = () =>
+      new Response('limited', {
+        status: 429,
+        headers: {
+          'anthropic-ratelimit-unified-5h-status': 'rejected',
+          'anthropic-ratelimit-unified-5h-reset': String(
+            Math.floor(now / 1000) + 3600,
+          ),
+        },
+      })
+
+    test.each(['sticky-balanced', 'main-first'] as const)(
+      'a late served names its own request, not the one that hit a limit (%s)',
+      async (routingMode) => {
+        const late = Promise.withResolvers<void>()
+        const firstSent = Promise.withResolvers<void>()
+        let sends = 0
+        const f = await questionFixture(() => {
+          sends++
+          if (sends === 1) {
+            firstSent.resolve()
+            return late.promise.then(served)
+          }
+          if (sends > 2) return served()
+          now += 250
+          return limited()
+        }, routingMode)
+        const { asks, reports } = observeRouting((ask) =>
+          ask < 3 ? main : fallback,
+        )
+        const start = now
+        const first = f.send()
+        await firstSent.promise
+        now += 1_000
+        expect((await f.send()).status).toBe(200)
+        now += 1_000
+        late.resolve()
+        expect((await first).status).toBe(200)
+        await Bun.sleep(10)
+
+        expect(f.sends).toEqual([mainBearer, mainBearer, fallbackBearer])
+        expect(asks).toHaveLength(3)
+        expect(asks[0]?.request_id).not.toBe(asks[1]?.request_id)
+        expect(reports).toHaveLength(3)
+        expect(reports[0]).toMatchObject({
+          account_id: main.account_id,
+          outcome: 'exhausted',
+          request_id: asks[1]?.request_id,
+          started_at_ms: start + 1_000,
+          observed_at_ms: start + 1_250,
+        })
+        expect(reports[1]).toMatchObject({
+          account_id: fallback.account_id,
+          outcome: 'served',
+          request_id: asks[2]?.request_id,
+          started_at_ms: start + 1_250,
+        })
+        expect(reports[2]).toMatchObject({
+          account_id: main.account_id,
+          outcome: 'served',
+          request_id: asks[0]?.request_id,
+          started_at_ms: start,
+        })
+        for (const report of reports.slice(1))
+          expect(report).not.toHaveProperty('observed_at_ms')
+      },
+    )
+
+    test('the uncompressed resend keeps the question and has its own start', async () => {
+      let sends = 0
+      const f = await questionFixture(() => {
+        if (++sends > 1) return served()
+        now += 1_000
+        return new Response('Bad Request', { status: 400 })
+      })
+      const { asks, reports } = observeRouting(() => main)
+      const start = now
+      const response = await f.send({
+        model: 'claude-sonnet-5',
+        messages: [{ role: 'user', content: 'x'.repeat(9_000) }],
+        max_tokens: 10,
+      })
+      expect(response.status).toBe(200)
+      await Bun.sleep(10)
+      expect(f.sends).toHaveLength(2)
+      expect(asks).toHaveLength(1)
+      expect(reports).toEqual([
+        expect.objectContaining({
+          outcome: 'served',
+          request_id: asks[0]?.request_id,
+          started_at_ms: start + 1_000,
+        }),
+      ])
+    })
+
+    test('a send of the fallback model reports its start without the question about another model', async () => {
+      const f = await questionFixture(() => {
+        now += 1_000
+        const { model } = JSON.parse(f.bodies.at(-1) ?? '{}')
+        return new Response(
+          [
+            {
+              type: 'message_start',
+              message: { id: 'msg_oc1', model, usage: { input_tokens: 12 } },
+            },
+            ...(model === SOURCE_MODEL
+              ? []
+              : [
+                  {
+                    type: 'content_block_start',
+                    index: 0,
+                    content_block: { type: 'text', text: 'answer' },
+                  },
+                  { type: 'content_block_stop', index: 0 },
+                ]),
+            {
+              type: 'message_delta',
+              delta:
+                model === SOURCE_MODEL
+                  ? {
+                      stop_reason: 'refusal',
+                      stop_details: {
+                        type: 'refusal',
+                        category: 'bio',
+                        fallback_credit_token: 'synthetic-credit',
+                      },
+                    }
+                  : { stop_reason: 'end_turn' },
+              usage: { output_tokens: 2 },
+            },
+            { type: 'message_stop' },
+          ]
+            .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+            .join(''),
+          { headers: { 'content-type': 'text/event-stream' } },
+        )
+      })
+      const { asks, reports } = observeRouting(() => main)
+      const start = now
+      const refused = [{ role: 'user', content: 'hello' }]
+      const nextStep = [
+        ...refused,
+        { role: 'assistant', content: 'answer' },
+        { role: 'user', content: 'continue' },
+      ]
+      for (const messages of [refused, nextStep])
+        await (
+          await f.send({
+            model: SOURCE_MODEL,
+            stream: true,
+            max_tokens: 100,
+            messages,
+          })
+        ).text()
+      await Bun.sleep(10)
+      expect(f.bodies.map((body) => JSON.parse(body).model)).toEqual([
+        SOURCE_MODEL,
+        TARGET_MODEL,
+        TARGET_MODEL,
+      ])
+      expect(reports.map((report) => report.request_id)).toEqual([
+        asks[0]?.request_id,
+        undefined,
+      ])
+      expect(reports.map((report) => report.started_at_ms)).toEqual([
+        start,
+        start + 2_000,
+      ])
+    })
+
+    test('a silent routing leaves out the question and still reports the start', async () => {
+      const f = await questionFixture(served)
+      const { reports } = observeRouting(() => null)
+      const start = now
+      expect((await f.send()).status).toBe(200)
+      await Bun.sleep(10)
+      expect(reports).toEqual([
+        expect.objectContaining({ outcome: 'served', started_at_ms: start }),
+      ])
+      expect(reports[0]).not.toHaveProperty('request_id')
+    })
+
+    test('overlapping requests of two sessions keep their own questions', async () => {
+      const f = await questionFixture(served)
+      const { asks, reports } = observeRouting(() => main)
+      await Promise.all([
+        f.send(),
+        f.send(undefined, { 'x-session-affinity': `${sessionId}_other` }),
+      ])
+      await Bun.sleep(10)
+      const ids = asks.map((ask) => String(ask.request_id)).sort()
+      expect(new Set(ids).size).toBe(2)
+      expect(reports.map((report) => String(report.request_id)).sort()).toEqual(
+        ids,
+      )
+    })
+
+    test('an in-stream limit names its send and the moment the error was read', async () => {
+      const f = await questionFixture(() => {
+        now += 250
+        return new Response(
+          'event: error\ndata: {"type":"error","error":{"type":"rate_limit_error","message":"limited"}}\n\n',
+          {
+            headers: {
+              'content-type': 'text/event-stream',
+              'anthropic-ratelimit-unified-5h-status': 'rejected',
+            },
+          },
+        )
+      })
+      const { asks, reports } = observeRouting((ask) =>
+        ask === 1 ? main : null,
+      )
+      const start = now
+      await f.send()
+      await Bun.sleep(10)
+      expect(
+        reports.find((report) => report.outcome === 'exhausted'),
+      ).toMatchObject({
+        account_id: main.account_id,
+        request_id: asks[0]?.request_id,
+        started_at_ms: start,
+        observed_at_ms: start + 250,
+      })
+    })
   })
 
   for (const streaming of [false, true]) {
@@ -2424,6 +2695,8 @@ describe('OC1 shared routing relay', () => {
           outcome: 'exhausted',
           window: '7d',
           resets_at: reset * 1000,
+          started_at_ms: expect.any(Number),
+          observed_at_ms: expect.any(Number),
         },
       ])
       await response.body?.cancel()
@@ -2466,6 +2739,8 @@ describe('OC1 shared routing relay', () => {
           outcome: 'exhausted',
           window: '7d',
           pool,
+          started_at_ms: expect.any(Number),
+          observed_at_ms: expect.any(Number),
         },
       ])
     })
@@ -2506,6 +2781,8 @@ describe('OC1 shared routing relay', () => {
         window: '7d',
         pool: 'fable',
         resets_at: 1_796_184_000_000,
+        started_at_ms: expect.any(Number),
+        observed_at_ms: expect.any(Number),
       },
     ])
   })

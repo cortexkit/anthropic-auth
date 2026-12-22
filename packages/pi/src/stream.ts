@@ -142,6 +142,7 @@ import {
   routingCandidates,
   routingChoiceMatches,
   routingHasHeldAccount,
+  routingSend,
   routingWarmCredential,
   runWithRequestSignal,
   SERVER_SIDE_FALLBACK_BETA,
@@ -1509,7 +1510,10 @@ async function sendAnthropicRequestAttempt(
     routingState?: PiRoutingState
     now?: () => number
     onStoredRoutingScope?: (scope: OAuthQuotaSnapshot['scoped']) => void
-    onResponseLogin?: (login: PiRoutingLogin) => void
+    onResponseLogin?: (
+      login: PiRoutingLogin,
+      times: { startedAtMs?: number; observedAtMs: number },
+    ) => void
     requestRemovedLogins?: Set<string>
     expectedAccountIdentity?: string
     expectedCredentialId?: string
@@ -1796,6 +1800,20 @@ async function sendAnthropicRequestAttempt(
     PiNativeAttempt,
     StickyQuotaRefusalObservation
   >()
+  const clock = () => options.now?.() ?? Date.now()
+  // Each physical send of an attempt replaces the one before it: the
+  // uncompressed resend of a rejected gzip body leaves later than the first.
+  const physicalSends = new WeakMap<
+    PiNativeAttempt,
+    { startedAtMs: number; respondedAtMs?: number }
+  >()
+  const markStarted = (attempt: PiNativeAttempt) => {
+    physicalSends.set(attempt, { startedAtMs: clock() })
+  }
+  const markResponded = (attempt: PiNativeAttempt) => {
+    const sent = physicalSends.get(attempt)
+    if (sent) sent.respondedAtMs ??= clock()
+  }
   const observeResponseHeaders = (
     attempt: PiNativeAttempt,
     responseHeaders: Headers,
@@ -1805,11 +1823,16 @@ async function sendAnthropicRequestAttempt(
     alreadyRecorded = false,
     finalQuotaEvidence = false,
   ) => {
+    const sent = physicalSends.get(attempt)
+    const observedAtMs = sent?.respondedAtMs ?? clock()
     // The logical route can be rebound after placement. Attribute the result
     // to the credential that actually got an upstream response.
     if (upstreamConfirmed) {
       const login = piAttemptLogin(attempt)
-      options.onResponseLogin?.(login)
+      options.onResponseLogin?.(login, {
+        startedAtMs: sent?.startedAtMs,
+        observedAtMs,
+      })
       const scope = refusalAttempts.get(attempt)
       if (
         options.routingState?.trackStickyRefusals &&
@@ -1860,6 +1883,13 @@ async function sendAnthropicRequestAttempt(
     )
       return
     const payer = piBillingPayer(attempt)
+    // Routing knows a local login as `local`, not by the report's credential.
+    const { routingChoice } = options
+    const question =
+      routingChoice &&
+      routingChoiceMatches(routingChoice, piAttemptLogin(attempt))
+        ? routingChoice.question
+        : undefined
     const reportQuota = () =>
       selected?.accountIdentity === payer.accountId ? selected.quota : undefined
     if (status === 429) options.onStoredRoutingScope?.(reportQuota()?.scoped)
@@ -1871,6 +1901,11 @@ async function sendAnthropicRequestAttempt(
       sentModel,
       status < 400,
       async () => reportQuota(),
+      undefined,
+      sent && {
+        ...routingSend(question, sentModel, sent.startedAtMs),
+        observedAtMs,
+      },
     )
   }
   const billingForBody = (
@@ -2620,7 +2655,9 @@ async function sendAnthropicRequestAttempt(
             physical.started = true
             return {
               headers: relayHeaders,
+              beforeDispatch: () => markStarted(relayedCandidate),
               onUpstreamStatus: (status) => {
+                markResponded(relayedCandidate)
                 upstreamStatus = status
               },
             }
@@ -2665,6 +2702,7 @@ async function sendAnthropicRequestAttempt(
         if (candidate) checkRemovedLogin(candidate)
         direct = true
         physical.started = true
+        if (candidate) markStarted(candidate)
         const response = await fetchResponse(url, {
           method: 'POST',
           body,
@@ -2672,6 +2710,7 @@ async function sendAnthropicRequestAttempt(
           signal,
           redirect: 'error',
         })
+        if (candidate) markResponded(candidate)
         scope = createProviderErrorResponseScope(
           [
             ...(candidate ? [piAttemptAccessToken(candidate)] : []),
@@ -2937,10 +2976,12 @@ async function sendAnthropicRequestAttempt(
         tried.add(options.apiAccount.id)
       }
       try {
+        if (attempt) markStarted(attempt)
         raw = await fetchResponse(
           destination,
           primeSignal ? { ...request, signal: primeSignal } : request,
         )
+        if (attempt) markResponded(attempt)
         if (primeSignal) options.prime?.onDispatched?.(primeSignal)
       } catch (error) {
         // A response can time out before headers even if the provider got it.
@@ -3235,7 +3276,10 @@ async function sendAnthropicRequestAttempt(
           headers: authorizedHeaders,
           billing,
           streamTiming: streamTiming(),
-          beforeDispatch: attempt.assertBackgroundHandoff,
+          beforeDispatch: () => {
+            attempt.assertBackgroundHandoff?.()
+            markStarted(attempt)
+          },
           ...(clientRelay && {
             onRefusalCredit: (value: string) => {
               credit = value
@@ -3253,6 +3297,7 @@ async function sendAnthropicRequestAttempt(
                 ),
             }),
           onUpstreamStatus: (status) => {
+            markResponded(attempt)
             upstream = { attempt, status }
             if (!clientSource && trackOrdinary && status >= 200 && status < 300)
               accepted = trackAcceptedRequest(attempt, sentBody)
@@ -4804,6 +4849,9 @@ async function executeWithFallback(
     if (resolution && route) {
       let storedRoutingScope: OAuthQuotaSnapshot['scoped']
       let servedLogin: PiRoutingLogin | undefined
+      let servedTimes:
+        | { startedAtMs?: number; observedAtMs: number }
+        | undefined
       const selectRefusalLogin = (id: string) => {
         const account = accountView(id)
         if (!routingState.trackStickyRefusals || !account) return
@@ -4820,6 +4868,7 @@ async function executeWithFallback(
       selectRefusalLogin(route.id)
       const sendRoute = (selected: PiStickyRoute, choice?: RoutingChoice) => {
         servedLogin = undefined
+        servedTimes = undefined
         routingState.pendingStickyRefusal = undefined
         selectRefusalLogin(selected.id)
         return sendAnthropicRequest({
@@ -4829,8 +4878,9 @@ async function executeWithFallback(
             choice?.account_id ?? accountView(selected.id)?.accountIdentity,
           expectedCredentialId: piCredentialId(accountView(selected.id)),
           routingChoice: choice,
-          onResponseLogin: (login) => {
+          onResponseLogin: (login, times) => {
             servedLogin = login
+            servedTimes = times
           },
           onStoredRoutingScope: (scope) => {
             storedRoutingScope = scope
@@ -5073,11 +5123,9 @@ async function executeWithFallback(
       if (proactiveHold && proactiveHold.action === 'hold')
         return holdResponse(proactiveHold.retryAfterSeconds)
 
+      const routeChoice = route.id === advisedAccountId ? advice : undefined
       const { response, preflight } = await firstStreamingError(
-        await sendRoute(
-          route,
-          route.id === advisedAccountId ? advice : undefined,
-        ),
+        await sendRoute(route, routeChoice),
       )
       if (preflight instanceof Response && preflight.ok) {
         return hostRetryResponse(preflight)
@@ -5116,7 +5164,7 @@ async function executeWithFallback(
         })
       }
       if (primaryResponseAllowsApiFallback(preflight)) {
-        const observedAtMs = Date.now()
+        const failedTimes = servedTimes ?? { observedAtMs: Date.now() }
         const responseHeaders =
           preflight instanceof Response ? preflight.headers : response.headers
         const failure = await inspectQuotaFailure(
@@ -5172,7 +5220,11 @@ async function executeWithFallback(
                 ...exhausted,
                 accountIdentity: failed.accountIdentity,
                 credentialId: failed.credentialId,
-                observedAtMs,
+                ...failedTimes,
+                ...(routeChoice &&
+                  routingChoiceMatches(routeChoice, failed) && {
+                    after: routeChoice.question.requestId,
+                  }),
               },
               {
                 capacityWait: { maxInRequestMs: 0 },

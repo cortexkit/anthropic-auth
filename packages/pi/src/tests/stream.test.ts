@@ -893,6 +893,7 @@ async function expectPiHeldTarget400(veto: boolean) {
         routingChoice: {
           account_id: fixtureAccountIdentity('main'),
           credential_id: 'local',
+          question: { requestId: 'reserved-question', modelId: source.id },
           hold: { retry_after_ms: 1000 },
         },
         routingHoldAdmission: admission,
@@ -5096,6 +5097,8 @@ describe('Pi API fallback routing helpers', () => {
         outcome: 'exhausted',
         window: '5h',
         resets_at: 2_000_000_000_000,
+        started_at_ms: expect.any(Number),
+        observed_at_ms: expect.any(Number),
       },
       {
         account_id: fixtureAccountIdentity('full'),
@@ -5103,6 +5106,8 @@ describe('Pi API fallback routing helpers', () => {
         outcome: 'exhausted',
         window: '7d',
         resets_at: 2_000_000_100_000,
+        started_at_ms: expect.any(Number),
+        observed_at_ms: expect.any(Number),
       },
       {
         account_id: fixtureAccountIdentity('room'),
@@ -5112,6 +5117,7 @@ describe('Pi API fallback routing helpers', () => {
           'anthropic-ratelimit-unified-5h-utilization': '0.2',
           'anthropic-ratelimit-future-field': 'raw',
         },
+        started_at_ms: expect.any(Number),
       },
     ])
   })
@@ -5127,6 +5133,8 @@ describe('Pi API fallback routing helpers', () => {
           window: '7d',
           pool: 'fable',
           resets_at: 2_000_000_000_000,
+          started_at_ms: expect.any(Number),
+          observed_at_ms: expect.any(Number),
         },
       ],
     )

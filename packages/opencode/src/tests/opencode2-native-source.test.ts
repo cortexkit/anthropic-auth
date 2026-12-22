@@ -806,8 +806,10 @@ describe('OC2 shared routing relay', () => {
         account: defaultLogin.account_id,
         credential_id: defaultLogin.credential_id,
         observed_at_ms: f.now,
+        started_at_ms: f.now,
         ...exhausted,
       },
+      after: f.asks[0]?.request_id,
       waits_for_capacity: true,
     })
     expect(f.clock.sleep).not.toHaveBeenCalled()
@@ -2344,6 +2346,163 @@ describe('OC2 shared routing relay', () => {
     },
   )
 
+  const sendReports = async (reports: unknown[]) => {
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    return (reports as Record<string, unknown>[]).filter(
+      ({ outcome }) => outcome === 'served' || outcome === 'exhausted',
+    )
+  }
+
+  test('a late served names the question and start of its own request, not of the request that hit a limit', async () => {
+    const f = await provedRetry()
+    f.advance(1_000)
+    const second = await f.send()
+    f.advance(250)
+    const reset = f.now + 3_600_000
+    await f.host.response(second, 429, f.input, fiveHourRefusal(reset))
+    f.advance(1_000)
+    await f.host.response(f.first, 200, f.input)
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+
+    const [firstAsk, secondAsk, continued] = f.asks
+    expect(f.asks).toHaveLength(3)
+    expect(new Set(f.asks.map((ask) => ask.request_id)).size).toBe(3)
+    const limit = {
+      started_at_ms: f.now + 1_000,
+      observed_at_ms: f.now + 1_250,
+    }
+    expect(continued).toMatchObject({
+      mode: 'continue',
+      after: secondAsk?.request_id,
+      exhausted: limit,
+    })
+    const reports = await sendReports(f.reports)
+    expect(reports).toHaveLength(2)
+    expect(reports[0]).toMatchObject({
+      ...defaultLogin,
+      ...limit,
+      outcome: 'exhausted',
+      request_id: secondAsk?.request_id,
+    })
+    expect(reports[1]).toMatchObject({
+      ...defaultLogin,
+      outcome: 'served',
+      request_id: firstAsk?.request_id,
+      started_at_ms: f.now,
+    })
+    expect(reports[1]).not.toHaveProperty('observed_at_ms')
+  })
+
+  test('a rotated-credential resend keeps its question and has its own start', async () => {
+    const f = await provedRetry()
+    const get = f.fixture.client.getScoped.bind(f.fixture.client)
+    f.fixture.client.getScoped = async (input) => ({
+      ...(await get(input)),
+      ...(input.credentialId === defaultLogin.credential_id && {
+        material: 'sk-ant-oat01-main-newer',
+        recordVersion: 8,
+      }),
+    })
+    f.advance(1_000)
+    await f.host.response(f.first, 401, f.input)
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    const rotated = await f.send()
+    expect(rotated.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-main-newer',
+    )
+    await f.host.response(rotated, 200, f.input)
+    expect(f.asks).toHaveLength(1)
+    expect(await sendReports(f.reports)).toEqual([
+      expect.objectContaining({
+        outcome: 'served',
+        request_id: f.asks[0]?.request_id,
+        started_at_ms: f.now + 1_000,
+      }),
+    ])
+  })
+
+  test('the direct resend of a failed relay send keeps its question and has its own start', async () => {
+    const f = await provedRetry()
+    await f.fixture.runtime.updateRelay({
+      enabled: true,
+      transport: 'http',
+      url: 'https://relay.invalid',
+      fallbackToDirect: true,
+      token: 'synthetic-relay-token',
+    })
+    f.advance(1_000)
+    const relayed = await f.send()
+    expect(relayed.url).toContain('relay.invalid')
+    f.advance(1_000)
+    await f.host.response(relayed, 502, f.input)
+    await f.retry()
+    const direct = await f.send()
+    expect(direct.url).toContain('api.anthropic.com')
+    await f.host.response(direct, 200, f.input)
+    expect(f.asks).toHaveLength(2)
+    expect(await sendReports(f.reports)).toEqual([
+      expect.objectContaining({
+        outcome: 'served',
+        request_id: f.asks[1]?.request_id,
+        started_at_ms: f.now + 2_000,
+      }),
+    ])
+  })
+
+  test('a send of the fallback model reports its start without the question about another model', async () => {
+    const rounds = new core.RefusalFallbackRoundEngine()
+    const f = await provedRetry({ modelID: 'claude-opus-5', rounds })
+    startRoundBeforeNextPlan(rounds)
+    f.advance(1_000)
+    const fallback = await f.host.send(f.input, undefined, { stream: true })
+    expect(await fallback.clone().text()).toContain('claude-opus-4-8')
+    await f.host.streamed(
+      fallback,
+      'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-4-8"}}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
+      f.input,
+    )
+    const reports = await sendReports(f.reports)
+    expect(reports).toEqual([
+      expect.objectContaining({
+        outcome: 'served',
+        started_at_ms: f.now + 1_000,
+      }),
+    ])
+    expect(reports[0]).not.toHaveProperty('request_id')
+  })
+
+  test('a send on our own choice reports its start without a question', async () => {
+    const f = await provedRetry()
+    f.advance(1_000)
+    f.noAnswer()
+    const sent = await f.send()
+    const started = Date.now()
+    await f.host.response(sent, 200, f.input)
+    const reports = await sendReports(f.reports)
+    expect(reports).toEqual([
+      expect.objectContaining({ outcome: 'served', started_at_ms: started }),
+    ])
+    expect(reports[0]).not.toHaveProperty('request_id')
+  })
+
+  test('overlapping requests of two sessions keep their own questions', async () => {
+    const f = await provedRetry()
+    const other = { ...f.input, sessionID: 'ses_other_question' }
+    f.advance(1_000)
+    const second = await f.host.send(other)
+    await f.host.response(second, 200, other)
+    await f.host.response(f.first, 200, f.input)
+    expect(
+      (await sendReports(f.reports)).map((report) => [
+        report.request_id,
+        report.started_at_ms,
+      ]),
+    ).toEqual([
+      [f.asks[1]?.request_id, f.now + 1_000],
+      [f.asks[0]?.request_id, f.now],
+    ])
+  })
+
   test('a copied 429 limit still continues using the shared refusal reading', async () => {
     const f = await provedRetry()
     f.choose.mockRestore()
@@ -2484,7 +2643,11 @@ describe('OC2 shared routing relay', () => {
         expect.objectContaining({ outcome: 'exhausted', pool: 'fable' }),
       )
       expect(f.reports).toContainEqual(
-        expect.objectContaining({ outcome: 'served', ...workLogin }),
+        expect.objectContaining({
+          outcome: 'served',
+          ...workLogin,
+          request_id: f.asks[1]?.request_id,
+        }),
       )
       expect(f.reports).not.toContainEqual(
         expect.objectContaining({ kind: 'wait', reason: 'account_limit' }),
@@ -2574,6 +2737,7 @@ describe('OC2 shared routing relay', () => {
         credential_id: defaultLogin.credential_id,
         limit_window: 'five_hour',
         observed_at_ms: f.now,
+        started_at_ms: f.now,
         ...(reset !== undefined && { resets_at_ms: reset }),
       })
       expect(f.overrides()).toHaveLength(1)
@@ -2820,15 +2984,19 @@ describe('OC2 shared routing relay', () => {
     const native = source(f.runtime, f.paths, cleanups, clock)
     const host = await retryHost(native)
     const requests: Record<string, unknown>[] = []
-    bridge(async (request) => {
-      requests.push(request)
-      if (requests.length === 1) {
-        f.setState(workLogin.credential_id, 'active')
-        await f.runtime.vault.refresh()
-        return selectionUnavailable(1)
-      }
-      return workLogin
-    })
+    const reports: unknown[] = []
+    bridge(
+      async (request) => {
+        requests.push(request)
+        if (requests.length === 1) {
+          f.setState(workLogin.credential_id, 'active')
+          await f.runtime.vault.refresh()
+          return selectionUnavailable(1)
+        }
+        return workLogin
+      },
+      (report) => reports.push(report),
+    )
 
     const sent = await host.send()
     expect(requests).toHaveLength(2)
@@ -2840,6 +3008,13 @@ describe('OC2 shared routing relay', () => {
       'Bearer sk-ant-oat01-oauth:anthropic:work',
     )
     await host.response(sent, 200)
+    expect(await sendReports(reports)).toEqual([
+      expect.objectContaining({
+        ...workLogin,
+        outcome: 'served',
+        request_id: requests[1]?.request_id,
+      }),
+    ])
   })
 
   test('OC2 waits for capacity before serving on the selected vault account', async () => {
@@ -3764,8 +3939,12 @@ describe('OC2 shared routing relay', () => {
     const quotaReadings = spyOn(native, 'quotaFromHeaders')
     cleanups.push(() => quotaReadings.mockRestore())
     const reports: unknown[] = []
+    const asks: Record<string, unknown>[] = []
     bridge(
-      () => null,
+      (ask) => {
+        asks.push(ask)
+        return defaultLogin
+      },
       (report) => reports.push(report),
     )
     const host = await retryHost(native)
@@ -3822,6 +4001,12 @@ describe('OC2 shared routing relay', () => {
       ) as typeof fetch,
     )
     cleanups.push(() => fetchResend.mockRestore())
+    // The clock moves one second between the rejected send and its resend.
+    const resentAt = Date.now() + 1_000
+    setSystemTime(new Date(resentAt))
+    cleanups.push(() => {
+      setSystemTime()
+    })
     const response = await host.response(
       second,
       404,
@@ -3858,6 +4043,8 @@ describe('OC2 shared routing relay', () => {
         credential_id: 'oauth:anthropic',
         outcome: 'served',
         headers: { 'anthropic-ratelimit-unified-5h-utilization': '0.25' },
+        request_id: asks[1]?.request_id,
+        started_at_ms: resentAt,
       },
     ])
   })
@@ -8058,6 +8245,8 @@ describe('OC2 installed quota reroutes', () => {
           credential_id: main,
           outcome: 'served',
           headers: {},
+          request_id: expect.any(String),
+          started_at_ms: expect.any(Number),
         },
       ])
       expect(
@@ -8073,6 +8262,9 @@ describe('OC2 installed quota reroutes', () => {
           // A reset taken from the stored reading isn't sent: the relay would
           // label it as read from the refusal's headers.
           ...(storedPool !== 'stored-only' && { resets_at: reset * 1000 }),
+          request_id: expect.any(String),
+          started_at_ms: expect.any(Number),
+          observed_at_ms: expect.any(Number),
         },
       ])
       expect(

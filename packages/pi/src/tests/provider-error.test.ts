@@ -1095,6 +1095,7 @@ test('Pi rejects a Thalamus pick after an explicit overage-only 429', async () =
   const choice = {
     account_id: fixtureAccountIdentity('main'),
     credential_id: 'local',
+    question: { requestId: 'fixture-question', modelId: model.id },
   }
   const attempt = await native.authorize(
     'main',

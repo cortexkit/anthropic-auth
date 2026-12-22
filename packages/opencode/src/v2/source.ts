@@ -72,7 +72,9 @@ import {
   quotaWindowHasReset,
   RELAY_PROXY_REFUSAL,
   type RetryAccountCandidate,
+  type RoutingQuestion,
   RoutingRefusalError,
+  type RoutingReportSend,
   type RoutingWaitClock,
   raceWithSignal,
   readNativeAccountsForRequest,
@@ -85,6 +87,7 @@ import {
   requestSignal,
   resolveClaudeModelCapabilities,
   routingHasHeldAccount,
+  routingSend,
   runWithChildRequestSignal,
   type StickyQuotaBlocker,
   type StickyQuotaRefusalObservation,
@@ -121,6 +124,7 @@ import { extractAnthropicRequestId } from '../billing-lineage'
 import { isMainAnthropicStep } from '../request-class'
 import {
   createRoutingRelay,
+  type RoutingChoice,
   routingCandidates,
   routingChoiceMatches,
   routingWarmCredential,
@@ -130,6 +134,7 @@ import {
   type NativeAnthropicAttemptContext,
   type NativeAnthropicAuthorization,
   type NativeAnthropicBodyOptions,
+  type NativeAnthropicObservedSend,
   type NativeAnthropicRequestContext,
   type NativeAnthropicResponseContext,
   type NativeAnthropicResponseOptions,
@@ -179,6 +184,8 @@ type State = {
    * whose routing hold this send continues.
    */
   readonly heldFrom?: string
+  /** The routing question whose answer chose this send's login, if one did. */
+  readonly question?: RoutingQuestion
   readonly active: AbortController
   readonly account: NativeAccountView
   readonly snapshot?: NativeAccountSnapshot
@@ -230,6 +237,11 @@ type RefusalReading = {
   readonly headers: Headers
   readonly receivedAt: number
   readonly login: string
+  /** Times of the refused send, for a question about leaving the login. */
+  readonly startedAtMs?: number
+  readonly observedAtMs?: number
+  /** Id of the question whose answer chose the login for that send. */
+  readonly after?: string
 }
 type ContinueSkipCode =
   | 'no_proof'
@@ -725,6 +737,37 @@ export function createNativeAnthropicSource(
     heldRetry?: string
   }
   const routingReservations = new Map<string, Map<string, RoutingReservation>>()
+  // Routing's answer that chose the login a request is on, kept from the
+  // account choice until that request's sends read it. Requests of one session
+  // can overlap, so it belongs to the request and not to the session.
+  const routingChoices = new Map<string, Map<string, RoutingChoice>>()
+  const rememberRoutingChoice = (
+    chain: RequestChain,
+    choice: RoutingChoice,
+  ) => {
+    let chains = routingChoices.get(chain.sessionID)
+    if (!chains) {
+      chains = new Map()
+      routingChoices.set(chain.sessionID, chains)
+    }
+    chains.delete(chainKey(chain))
+    chains.set(chainKey(chain), choice)
+    if (chains.size > MAX_CHAINS_PER_SESSION) {
+      const oldest = chains.keys().next().value
+      if (oldest !== undefined) chains.delete(oldest)
+    }
+  }
+  const dropRoutingChoice = (chain: RequestChain) => {
+    const chains = routingChoices.get(chain.sessionID)
+    chains?.delete(chainKey(chain))
+    if (chains?.size === 0) routingChoices.delete(chain.sessionID)
+  }
+  const questionFor = (chain: RequestChain, account: RoutingLogin) => {
+    const choice = routingChoices.get(chain.sessionID)?.get(chainKey(chain))
+    return choice && routingChoiceMatches(choice, account)
+      ? choice.question
+      : undefined
+  }
   const reservationFor = (chain: RequestChain) =>
     routingReservations.get(chain.sessionID)?.get(chainKey(chain))
   const reserve = (chain: RequestChain, reservation: RoutingReservation) => {
@@ -837,6 +880,7 @@ export function createNativeAnthropicSource(
     refusalChoices.delete(refusalChoiceKey(chain))
     clearRemovals(chain)
     dropReservation(chain)
+    dropRoutingChoice(chain)
     dropPaidChoice(chain)
     if (chain.hostRequestId) {
       for (const [attemptId, attempt] of refusalAttempts)
@@ -1342,7 +1386,9 @@ export function createNativeAnthropicSource(
       holdUntilMs,
       exhausted,
       code,
-      observedAtMs: refusal?.receivedAt,
+      observedAtMs: refusal?.observedAtMs ?? refusal?.receivedAt,
+      startedAtMs: refusal?.startedAtMs,
+      after: refusal?.after,
     }
   }
 
@@ -2232,6 +2278,7 @@ export function createNativeAnthropicSource(
     input: NativeAnthropicAttemptContext<NativeSourceProvenance>,
     state: State,
     upstreamHttp429: boolean,
+    sent: RoutingReportSend | undefined,
   ) {
     if (state.exhaustionReported) return
     state.exhaustionReported = true
@@ -2249,8 +2296,25 @@ export function createNativeAnthropicSource(
       state.scope.modelID,
       false,
       upstreamHttp429,
+      sent,
     )
   }
+
+  /** The send a response answers, as routing reports and questions name it. */
+  const routingSendOf = (
+    input: NativeAnthropicObservedSend,
+    state: State,
+  ): RoutingReportSend | undefined =>
+    input.physicalSend && {
+      ...routingSend(
+        state.question,
+        input.physicalSend.modelID,
+        input.physicalSend.startedAtMs,
+      ),
+      ...(input.observedAtMs !== undefined && {
+        observedAtMs: input.observedAtMs,
+      }),
+    }
 
   const queueDirectResend = (
     input: NativeAnthropicAttemptContext<NativeSourceProvenance>,
@@ -2568,6 +2632,8 @@ export function createNativeAnthropicSource(
               accountIdentity: proved.account.accountIdentity,
               credentialId: proved.account.credentialId,
               observedAtMs: proved.observedAtMs,
+              startedAtMs: proved.startedAtMs,
+              after: proved.after,
             }
           : undefined
       if (
@@ -2682,6 +2748,8 @@ export function createNativeAnthropicSource(
         )
       if (noOffer)
         routingRelay.override(input.sessionID, 'no remaining account to offer')
+      // The login is chosen anew from here, by routing or by the local rules.
+      dropRoutingChoice(input)
       const advice = noOffer
         ? undefined
         : await raceWithSignal(signal, async () => {
@@ -2951,6 +3019,7 @@ export function createNativeAnthropicSource(
               if (selected.migrated && retainMs === undefined)
                 turnQuotaRetries.clear(input.sessionID)
               selectLogin(account)
+              rememberRoutingChoice(input, advice)
               if (implicitHoldUntil !== undefined)
                 return localLimitHold(account, implicitHoldUntil)
               if (advice.hold) {
@@ -3812,6 +3881,7 @@ export function createNativeAnthropicSource(
             account,
             active,
             relayFallback,
+            question: questionFor(scope, account),
             ...(heldClaim !== undefined && { heldFrom: heldClaim }),
           })
         }
@@ -3836,6 +3906,7 @@ export function createNativeAnthropicSource(
         retry: choice?.retry ?? false,
         skipVaultRefreshRetry,
         relayFallback,
+        question: questionFor(scope, account),
         quota: account.quota,
         extraUsageEnabled: getUseExtraUsage(snapshot.policyStorage),
         ...(heldClaim !== undefined && { heldFrom: heldClaim }),
@@ -4399,6 +4470,7 @@ export function createNativeAnthropicSource(
       const receivedAt = Date.now()
       options.onResponseHeaders?.(input)
       const state = states.get(input.provenance)
+      const sent = state && routingSendOf(input, state)
       const cacheAttempt = cacheAttempts.get(input.attemptId)
       if (state) {
         const login = input.route === 'oauth' && servingLogin(input.provenance)
@@ -4481,6 +4553,11 @@ export function createNativeAnthropicSource(
           input.accountId,
         )
         if (input.status === 429) {
+          const refusedSend = {
+            startedAtMs: sent?.startedAtMs,
+            observedAtMs: sent?.observedAtMs,
+            after: state.question?.requestId,
+          }
           refusalHeaders.delete(refusalKey)
           refusalHeaders.set(refusalKey, {
             sessionID: input.sessionID,
@@ -4489,6 +4566,7 @@ export function createNativeAnthropicSource(
             login: routingLoginKey(
               servingRoutingLogin(state, input.provenance),
             ),
+            ...refusedSend,
           })
           if (refusalHeaders.size > 512) {
             const oldest = refusalHeaders.keys().next().value
@@ -4515,6 +4593,7 @@ export function createNativeAnthropicSource(
               login: routingLoginKey(
                 servingRoutingLogin(state, input.provenance),
               ),
+              ...refusedSend,
             }
           }
         } else refusalHeaders.delete(refusalKey)
@@ -4522,7 +4601,7 @@ export function createNativeAnthropicSource(
         if (input.reportRouting !== false) {
           const served = input.status < 400 && !servedTurns.has(input.sessionID)
           if (served) servedTurns.add(input.sessionID)
-          if (input.status === 429) reportRateLimit(input, state, true)
+          if (input.status === 429) reportRateLimit(input, state, true, sent)
           else
             routingRelay.report(
               input.sessionID,
@@ -4537,6 +4616,8 @@ export function createNativeAnthropicSource(
               input.status,
               state.scope.modelID,
               served,
+              undefined,
+              sent,
             )
         }
       }
@@ -4753,7 +4834,7 @@ export function createNativeAnthropicSource(
       const state = states.get(input.provenance)
       if (state && input.errorType === 'rate_limit_error') {
         state.stickyStreamAcceptance = undefined
-        reportRateLimit(input, state, false)
+        reportRateLimit(input, state, false, routingSendOf(input, state))
       }
       return input.errorType === 'rate_limit_error'
         ? { reason: 'provider-rate-limit', status: 429 }
@@ -4863,6 +4944,7 @@ export function createNativeAnthropicSource(
       removedLogins.delete(sessionID)
       grantedHolds.delete(sessionID)
       routingReservations.delete(sessionID)
+      routingChoices.delete(sessionID)
       paidChoices.delete(sessionID)
       triedRoutes.delete(sessionID)
       sessions.get(sessionID)?.abort()
@@ -4932,6 +5014,7 @@ export function createNativeAnthropicSource(
       cacheAttempts.clear()
       removedLogins.clear()
       routingReservations.clear()
+      routingChoices.clear()
       paidChoices.clear()
       paidScopes.clear()
       triedRoutes.clear()

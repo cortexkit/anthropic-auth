@@ -216,7 +216,11 @@ const acceptedRoutingHold = (clock: Clock, resume: () => Promise<Response>) =>
           accountId: 'main',
           resetAt: clock.now + 50,
           reason: 'routing_hold',
-          refusedLoginChoice: { account_id: 'main', credential_id: 'login' },
+          refusedLoginChoice: {
+            account_id: 'main',
+            credential_id: 'login',
+            question: { requestId: 'question', modelId: 'model' },
+          },
         },
       ),
     resume,

@@ -322,6 +322,21 @@ export interface NativeAnthropicAttemptContext<P>
   readonly dispatch: 'direct' | 'http-relay'
 }
 
+/**
+ * The physical request behind a response, and when that response was seen.
+ * One host attempt can send more than once (a thread recovery or a refusal
+ * fallback), so this describes the latest send, not the attempt.
+ */
+export interface NativeAnthropicObservedSend {
+  readonly physicalSend?: {
+    /** When the request left, or was handed to the host to send. */
+    readonly startedAtMs: number
+    /** The model in the body that was sent. */
+    readonly modelID: string
+  }
+  readonly observedAtMs?: number
+}
+
 /** Non-nullable options accepted by rewriteRequestBody. */
 type RewriteBodyOptions = NonNullable<Parameters<typeof rewriteRequestBody>[1]>
 
@@ -404,7 +419,8 @@ type CacheDiagnosticsSend = Omit<
 
 /** An `error` event inside a streamed response. */
 export interface NativeAnthropicStreamErrorContext<P>
-  extends NativeAnthropicAttemptContext<P> {
+  extends NativeAnthropicAttemptContext<P>,
+    NativeAnthropicObservedSend {
   /** The provider's `error.type`, such as `overloaded_error`. */
   readonly errorType: string | undefined
   readonly message: string | undefined
@@ -539,10 +555,11 @@ export interface NativeAnthropicSource<Q, P> {
   /** Quota carried by the upstream response headers, read once per response. */
   readonly quotaFromHeaders?: (
     headers: Headers,
-    input: NativeAnthropicResponseContext<P> & {
-      /** Background cache requests harvest quota without reporting turn routing. */
-      readonly reportRouting?: boolean
-    },
+    input: NativeAnthropicResponseContext<P> &
+      NativeAnthropicObservedSend & {
+        /** Background cache requests harvest quota without reporting turn routing. */
+        readonly reportRouting?: boolean
+      },
   ) => Q | undefined
   /**
    * Classifies an error response before its body streams. `body()` reads a
@@ -1195,6 +1212,23 @@ export function createNativeAnthropicAdapter<Q, P>(
     settleSourceReturn?: () => void
   }
   const physicalSends = new WeakMap<Data, PhysicalSend>()
+  const startedSends = new WeakMap<
+    Data,
+    NonNullable<NativeAnthropicObservedSend['physicalSend']>
+  >()
+  const markStarted = (data: Data, modelID: string) => {
+    startedSends.set(data, {
+      startedAtMs: deps.now?.() ?? Date.now(),
+      modelID,
+    })
+  }
+  const observedSend = (data: Data): NativeAnthropicObservedSend => {
+    const physicalSend = startedSends.get(data)
+    return {
+      ...(physicalSend && { physicalSend }),
+      observedAtMs: deps.now?.() ?? Date.now(),
+    }
+  }
   const roundCacheSends = new WeakSet<Data>()
   const latestPrimary = new Map<string, object>()
   const markPrimary = (sessionID: string, marker: object) => {
@@ -2209,6 +2243,7 @@ export function createNativeAnthropicAdapter<Q, P>(
               if (roundPlan?.request)
                 rounds?.reportRoundSend(roundPlan.request, hostRequestId)
               posted = true
+              markStarted(data, sentModel ?? input.modelID)
               let received = await fetchDuring(url, init, recoverySignal)
               if (recoverySignal.aborted) {
                 void received.body?.cancel().catch(() => {})
@@ -2266,6 +2301,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 })
                 source.quotaFromHeaders?.(received.headers, {
                   ...contextOf(attempt, data, recoverySignal),
+                  ...observedSend(data),
                   provenance: authorized.provenance,
                   status: received.status,
                 })
@@ -2669,6 +2705,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       // The plan is accepted and the request goes to the host next: nothing
       // can prepare this send again, so its one-use admission is spent.
       source.commitRequest?.(contextOf(attempt, data))
+      markStarted(data, sentModel ?? input.modelID)
       const realTurn = currentCacheKeepRealTurn()
       if (roundPlan?.request) roundCacheSends.add(data)
       if (roundPlan?.request)
@@ -2940,6 +2977,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 usedRelay = true
                 const clientRequestId = headers.get('x-client-request-id')
                 posted = true
+                markStarted(data, modelID)
                 response = await fetchDuring(
                   relay.url,
                   {
@@ -2997,6 +3035,7 @@ export function createNativeAnthropicAdapter<Q, P>(
               usedRelay = false
               upstream = true
               posted = true
+              markStarted(data, modelID)
               response = await fetchDuring(
                 url,
                 {
@@ -3091,6 +3130,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             if (upstream)
               source.quotaFromHeaders?.(safe.headers, {
                 ...context,
+                ...observedSend(data),
                 status: safe.status,
                 reportRouting: false,
               })
@@ -3818,6 +3858,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         physicalAcceptances.set(data, { at: deps.now?.() ?? Date.now() })
       return source.quotaFromHeaders?.(headers, {
         ...contextOf(attempt, data),
+        ...observedSend(data),
         status,
       })
     },
@@ -3944,6 +3985,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       const limit = data
         ? source.limitFromStreamError?.({
             ...contextOf(attempt, data),
+            ...observedSend(data),
             errorType,
             message,
           })
