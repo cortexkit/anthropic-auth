@@ -3329,7 +3329,13 @@ describe('Pi stream stop reasons', () => {
         cacheWrite: 13,
         totalTokens: 34,
       })
-      expect(records.filter((record) => record.level === 'warn')).toEqual([
+      // The log sink is process-wide: background work, such as Prime's settings
+      // check, can log on its own channel while this case runs.
+      expect(
+        records.filter(
+          (record) => record.level === 'warn' && record.channel === 'pi',
+        ),
+      ).toEqual([
         {
           level: 'warn',
           channel: 'pi',
