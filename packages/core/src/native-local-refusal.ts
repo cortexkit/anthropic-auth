@@ -9,7 +9,9 @@ import {
   nativeAccountCanServe,
 } from './native-account-view.ts'
 import {
+  createExhaustedNoRouteResponse,
   createOAuthReauthError,
+  type StickyQuotaBlocker,
   stickyRouteCandidateWeight,
   stickyRouteFamilyForModel,
 } from './sticky-routing.ts'
@@ -87,5 +89,39 @@ export function createNativeLocalNoRouteError(input: {
         : []),
       ...(input.otherReasons ?? []),
     ].join(' '),
+  })
+}
+
+/**
+ * The local refusal when every account that could serve has used up an included
+ * limit: it names the limit, its reset and where the proof came from.
+ */
+export function createNativeLocalUsedUpResponse(input: {
+  snapshot: NativeAccountSnapshot
+  usedUp: ReadonlyMap<string, StickyQuotaBlocker>
+  sessionId?: string | null
+  waitForReset?: boolean
+}): Response | undefined {
+  const { snapshot, usedUp } = input
+  if (snapshot.mode !== 'local') return undefined
+  const exhausted: StickyQuotaBlocker[] = []
+  let needsSignIn = false
+  for (const account of snapshot.accounts) {
+    if (account.type !== 'oauth') continue
+    if (account.enabled && account.state === 'needs_reauth') needsSignIn = true
+    if (!nativeAccountCanServe(account)) continue
+    const blocker = usedUp.get(account.id)
+    if (!blocker) return undefined
+    exhausted.push(blocker)
+  }
+  if (!exhausted.length) return undefined
+  return createExhaustedNoRouteResponse({
+    exhausted,
+    storage: snapshot.policyStorage,
+    sessionId: input.sessionId,
+    waitForReset: input.waitForReset,
+    note: needsSignIn
+      ? 'Open /claude to see which account needs signing in again.'
+      : undefined,
   })
 }

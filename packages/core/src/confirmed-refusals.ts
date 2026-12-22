@@ -1,18 +1,29 @@
 import {
+  type AccountStorage,
   getScopedQuotaWindowForModel,
   type OAuthQuotaSnapshot,
+  quotaBackoffActive,
+  quotaEnabled,
   quotaFieldSource,
 } from './accounts.ts'
 import {
   includedLimitCovers as covers,
+  type IncludedLimitBlocker,
   IncludedLimits,
   type IncludedLimitWindow,
   includedLimitFamily as modelFamily,
+  savedUsageCheckAt,
 } from './included-limits.ts'
 import { localMessageThreadCredential } from './message-threads.ts'
-import type { NativeAccountView } from './native-account-view.ts'
+import { nativeAccountPolicy } from './native-account-runtime.ts'
+import {
+  type NativeAccountSnapshot,
+  type NativeAccountView,
+  nativeAccountCanServe,
+} from './native-account-view.ts'
 import { classifyQuotaExhaustionFromHeaders } from './quota-headers.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
+import { getUseExtraUsage } from './routing.ts'
 import {
   type StickyQuotaBlocker,
   type StickyQuotaExhaustion,
@@ -29,6 +40,19 @@ const WINDOW_RESET =
 type WindowKind = IncludedLimitWindow
 type Refusal = { resetAt: number; recordedAt: number }
 type OverageWindow = WindowKind | 'login'
+type UsageCheckInput = {
+  snapshot: NativeAccountSnapshot
+  fetchQuota: (accountId: string, signal: AbortSignal) => Promise<unknown>
+  now?: () => number
+}
+type IncludedLimitOptions = {
+  model: string | undefined
+  storage: AccountStorage | null
+  quota?: OAuthQuotaSnapshot
+  /** Shared routing named this login for the request. */
+  routingAdmitted?: boolean
+  now?: number
+}
 
 function headerResets(headers: Headers, now: number) {
   const resets = new Map<WindowKind, number>()
@@ -45,6 +69,15 @@ function trimOldest<K, V>(entries: Map<K, V>, limit: number) {
   if (entries.size <= limit) return
   const oldest = entries.keys().next()
   if (!oldest.done) entries.delete(oldest.value)
+}
+
+function checkableAccounts(snapshot: NativeAccountSnapshot, now: number) {
+  return snapshot.accounts.filter(
+    (account) =>
+      account.type === 'oauth' &&
+      nativeAccountCanServe(account) &&
+      !quotaBackoffActive(account.lastQuotaRefreshError, now),
+  )
 }
 
 export function confirmedRefusalLogin(account: NativeAccountView) {
@@ -67,6 +100,147 @@ export class ConfirmedRefusals {
   private readonly includedWindows = new Map<string, Map<WindowKind, Refusal>>()
   private readonly knownResets = new Map<string, Map<WindowKind, number>>()
   private readonly overage = new Map<string, Map<OverageWindow, number>>()
+
+  private includedInput(
+    account: NativeAccountView,
+    options: IncludedLimitOptions,
+  ) {
+    return {
+      ...options,
+      login: confirmedRefusalLogin(account),
+      quota: 'quota' in options ? options.quota : account.quota,
+    }
+  }
+
+  /**
+   * The one rule for logins without extra usage, called by every host: the
+   * included limit, proven used up, that keeps `account` from serving `model`.
+   * Pass `quota` when the host holds a newer reading than the account's.
+   */
+  includedLimitBlocker(
+    account: NativeAccountView,
+    options: IncludedLimitOptions,
+  ) {
+    return this.includedLimits.blocker(this.includedInput(account, options))
+  }
+
+  /** Every account of the pool that `includedLimitBlocker` keeps from serving. */
+  usedUpAccounts(
+    snapshot: NativeAccountSnapshot,
+    model: string | undefined,
+    now = Date.now(),
+  ) {
+    const usedUp = new Map<string, IncludedLimitBlocker>()
+    for (const account of snapshot.accounts) {
+      const blocker =
+        account.type === 'oauth' && nativeAccountCanServe(account)
+          ? this.includedLimitBlocker(account, {
+              model,
+              storage: snapshot.policyStorage,
+              now,
+            })
+          : undefined
+      if (blocker) usedUp.set(account.id, blocker)
+    }
+    return usedUp
+  }
+
+  /** The account's reading with used-up limits at 0%; see `decisionQuota`. */
+  includedDecisionQuota(
+    account: NativeAccountView,
+    options: IncludedLimitOptions,
+  ) {
+    return this.includedLimits.decisionQuota({
+      ...this.includedInput(account, options),
+      accountIdentity: account.accountIdentity,
+    })
+  }
+
+  /**
+   * Check used-up logins that are due; see `IncludedLimits.recheck`. A host
+   * that is about to run a login's usage check for another reason leaves that
+   * login out with `skip`.
+   */
+  recheckIncludedLimits(
+    input: UsageCheckInput & {
+      model: string | undefined
+      signal?: AbortSignal | null
+      skip?: (account: NativeAccountView) => boolean
+    },
+  ) {
+    const { snapshot, fetchQuota, now = Date.now, skip, ...rest } = input
+    return this.includedLimits.recheck({
+      ...rest,
+      now,
+      storage: snapshot.policyStorage,
+      accounts: checkableAccounts(snapshot, now())
+        .filter((account) => !skip?.(account))
+        .map((account) => ({
+          login: confirmedRefusalLogin(account),
+          quota: account.quota,
+          check: (signal) => fetchQuota(account.id, signal),
+        })),
+    })
+  }
+
+  /**
+   * For hosts that choose and refuse in several places: check used-up logins
+   * that are due before choosing. With periodic checks on, each one is due by
+   * itself. With them off, check only when no login could serve, so that the
+   * request would be refused.
+   */
+  async recheckBeforeChoice(
+    input: Parameters<ConfirmedRefusals['recheckIncludedLimits']>[0],
+  ) {
+    const { snapshot, model, now = Date.now } = input
+    const storage = snapshot.policyStorage
+    if (getUseExtraUsage(storage)) return false
+    const at = now()
+    if (
+      !quotaEnabled(storage) &&
+      checkableAccounts(snapshot, at).some(
+        (account) =>
+          account.state !== 'needs_reauth' &&
+          !account.localAuthDecline &&
+          (account.localRefreshBackoffUntil ?? 0) <= at &&
+          !this.includedLimitBlocker(account, { model, storage, now: at }) &&
+          !this.blocker(
+            confirmedRefusalLogin(account),
+            model,
+            account.quota,
+            at,
+          ) &&
+          nativeAccountPolicy(account, snapshot, model).status === 'allowed',
+      )
+    )
+      return false
+    return this.recheckIncludedLimits(input)
+  }
+
+  /**
+   * Start the periodic usage check of the login that just replied, if it is
+   * due. Replies keep the login's reading young, so the host's own refresh
+   * would never check it, yet they are too rounded to show a used-up limit.
+   * Nothing waits for this check. A login without a reading is left to the
+   * host's refresh.
+   */
+  startDueUsageCheck(input: UsageCheckInput & { login: string }) {
+    const { snapshot, login, fetchQuota, now = Date.now } = input
+    const storage = snapshot.policyStorage
+    if (getUseExtraUsage(storage) || !quotaEnabled(storage)) return
+    const at = now()
+    const account = checkableAccounts(snapshot, at).find(
+      (row) => confirmedRefusalLogin(row) === login,
+    )
+    if (!account?.quota) return
+    const savedCheckAt = savedUsageCheckAt(account.quota)
+    if (this.includedLimits.checkDue(login, storage, at, savedCheckAt))
+      void this.includedLimits.check(
+        login,
+        (signal) => fetchQuota(account.id, signal),
+        { now: at },
+      )
+  }
 
   observeExtraUsageRefusal(input: {
     login: string

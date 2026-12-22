@@ -5,6 +5,7 @@ import {
   getScopedQuotaWindowForModel,
   type OAuthQuotaSnapshot,
   quotaFieldSource,
+  quotaPollCheckedAt,
   quotaSnapshotCheckedAt,
   quotaSnapshotHasNoLimits,
   quotaSnapshotOmitsFiveHour,
@@ -58,6 +59,25 @@ export function includedLimitCovers(
   return window === '5h' || window === '7d' || window === family
 }
 
+/** A model limit read from reply headers keeps its header name as its id. */
+const readFromReply = (row: { id: string }) => /^7d[_-]/.test(row.id)
+
+/** When a saved reading's last usage check ran, or 0 when it shows none. */
+export function savedUsageCheckAt(quota: OAuthQuotaSnapshot | undefined) {
+  return (
+    quotaPollCheckedAt(
+      quota?.scoped?.some(readFromReply)
+        ? {
+            ...quota,
+            scoped: quota.scoped.filter((row) => !readFromReply(row)),
+          }
+        : quota,
+    ) ||
+    // Readings from before sources were recorded came from usage checks.
+    (quota?.source === undefined ? quotaSnapshotCheckedAt(quota) : 0)
+  )
+}
+
 /** Windows of a reading that came from a usage check, never from a reply. */
 function checkedWindows(quota: OAuthQuotaSnapshot) {
   const windows: [IncludedLimitWindow, AccountQuotaWindow][] = []
@@ -67,9 +87,7 @@ function checkedWindows(quota: OAuthQuotaSnapshot) {
     windows.push(['7d', quota.seven_day])
   if (quotaFieldSource(quota, 'scoped') === 'poll')
     for (const row of quota.scoped ?? []) {
-      // A model limit read from reply headers keeps its header name as its id,
-      // even in a reading whose other model limits came from a usage check.
-      if (/^7d[_-]/.test(row.id)) continue
+      if (readFromReply(row)) continue
       const family = includedLimitFamily(row.modelId ?? row.modelName)
       if (family) windows.push([family, row])
     }
@@ -315,7 +333,7 @@ export class IncludedLimits {
     return result
   }
 
-  /** Time of the login's last usage check that this process saw or tried. */
+  /** When this process last saw or tried a usage check of the login. */
   private lastCheck(login: string) {
     let last = Math.max(
       this.checkedAt.get(login) ?? 0,
@@ -401,13 +419,21 @@ export class IncludedLimits {
     const { model, storage, signal } = input
     const blocked = (login: string, quota?: OAuthQuotaSnapshot) =>
       this.blocker({ login, model, quota, storage, now: clock() }) !== undefined
+    // A saved check from before the proof was the last one. A newer saved check
+    // has read the limit too, but a reply's reading can have replaced its
+    // result, so only a check of our own can tell.
+    const savedCheckAt = (login: string, quota?: OAuthQuotaSnapshot) => {
+      const at = savedUsageCheckAt(quota)
+      const proven = this.inForce(login, model, clock())
+      return proven.every(([, proof]) => at <= proof.recordedAt) ? at : 0
+    }
     const due = new Map<string, (signal: AbortSignal) => Promise<unknown>>()
     for (const { login, quota, check } of input.accounts)
       if (
         login !== undefined &&
         blocked(login, quota) &&
         (this.attempts.get(login)?.work ||
-          this.checkDue(login, storage, clock()))
+          this.checkDue(login, storage, clock(), savedCheckAt(login, quota)))
       )
         due.set(login, check)
     if (!due.size) return false

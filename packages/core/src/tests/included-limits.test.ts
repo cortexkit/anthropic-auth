@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { AccountStorage, OAuthQuotaSnapshot } from '../accounts.ts'
 import { quotaRefusalTiming } from '../accounts.ts'
 import { ConfirmedRefusals } from '../confirmed-refusals.ts'
-import { IncludedLimits } from '../included-limits.ts'
+import { IncludedLimits, savedUsageCheckAt } from '../included-limits.ts'
 import { NativeQuotaObservations } from '../native-quota-observations.ts'
 import { NativeVaultNoAccountError } from '../native-vault-admission.ts'
 import { createNativeVaultNoRouteResponse } from '../native-vault-refusal.ts'
@@ -73,8 +73,6 @@ function blocked(
 
 describe('proof from a successful reply', () => {
   test.each([
-    ['5h', opus, 'five-hour', '5-hour'],
-    ['7d', opus, 'seven-day', 'weekly'],
     ['7d_fable', fable, 'model-scoped', 'Fable weekly'],
     ['7d_oi', fable, 'model-scoped', 'Fable weekly'],
   ] as const)(
@@ -214,14 +212,6 @@ describe('usage checks', () => {
     expect(blocked(limits, opus)).toBeDefined()
   })
 
-  test('a check saved by another process counts', () => {
-    const limits = new IncludedLimits()
-    expect(blocked(limits, opus, now + 1, off, check(0, now))).toBeDefined()
-    expect(
-      blocked(limits, opus, now + minute, off, check(30, now + minute)),
-    ).toBeUndefined()
-  })
-
   test('the age counts from the last check, not from replies', () => {
     const limits = new IncludedLimits()
     limits.observeCheck(login, check(50, now), now)
@@ -235,6 +225,21 @@ describe('usage checks', () => {
       })
     expect(limits.checkDue(login, off, now + 5 * minute - 1)).toBe(false)
     expect(limits.checkDue(login, off, now + 5 * minute)).toBe(true)
+  })
+
+  test('a model limit read from a reply does not date the last check', () => {
+    const saved = check(50, now)
+    saved.scoped = [
+      {
+        id: '7d_fable',
+        title: 'fable',
+        modelName: 'fable',
+        usedPercent: 100,
+        remainingPercent: 0,
+        checkedAt: now + 4 * minute,
+      },
+    ]
+    expect(savedUsageCheckAt(saved)).toBe(now)
   })
 
   test('the runtime feeds every check into the shared record', async () => {

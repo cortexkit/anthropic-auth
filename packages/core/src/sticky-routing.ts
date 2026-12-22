@@ -1001,6 +1001,10 @@ export function createExhaustedNoRouteResponse(input: {
   providerLimitNames?: readonly string[]
   storage?: AccountStorage | null
   sessionId?: string | null
+  /** The host supports waits as long as the reset, and nothing else can serve. */
+  waitForReset?: boolean
+  /** One more sentence for the person, after the reason. */
+  note?: string
   now?: number
 }): Response {
   const now = input.now ?? Date.now()
@@ -1014,15 +1018,25 @@ export function createExhaustedNoRouteResponse(input: {
       > => row.resetAt !== undefined,
     )
     .sort((a, b) => a.resetAt - b.resetAt)[0]
+  const reason = input.providerRefused
+    ? 'Claude refused this request because its quota limit was reached.'
+    : (earliest ?? input.exhausted[0])?.provedBy === 'reply'
+      ? 'Claude’s last reply showed the included limit used up.'
+      : 'The plugin’s last usage check found the included limit used up.'
   return createQuotaRefusalResponse(
-    input.providerRefused
-      ? 'Claude refused this request because its quota limit was reached.'
-      : (earliest ?? input.exhausted[0])?.provedBy === 'reply'
-        ? 'Claude’s last reply showed the included limit used up.'
-        : 'The plugin’s last usage check found the included limit used up.',
+    input.note ? `${reason} ${input.note}` : reason,
     {
       resetAt: earliest?.resetAt,
       limitName: earliest?.limitName ?? input.exhausted[0]?.limitName,
+      ...(input.waitForReset &&
+        earliest &&
+        input.exhausted.every((row) => row.resetAt !== undefined) && {
+          resetWaitMs:
+            stickyRetryAfterWithJitter(
+              input.sessionId ?? '',
+              (earliest.resetAt - now) / 1000,
+            ) * 1000,
+        }),
       retryAfterSeconds: quotaRefusalRetryAfterSeconds({
         resetAt: earliest?.resetAt,
         storage: input.storage,

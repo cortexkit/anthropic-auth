@@ -320,6 +320,22 @@ const accepted = (
 })
 const haiku = 'claude-haiku-4-5'
 
+/** Proof from a reply is kept apart from refusals and counts only with extra usage off. */
+const usedUp = (
+  ledger: ConfirmedRefusals,
+  login: string,
+  model: string,
+  quota: OAuthQuotaSnapshot | undefined,
+  at: number,
+) =>
+  ledger.includedLimits.blocker({
+    login,
+    model,
+    quota,
+    storage: { version: 1, accounts: [] },
+    now: at,
+  })
+
 test('with extra usage off, an accepted reply at the included limit blocks later requests until the reset', () => {
   for (const [window, reason] of [
     ['5h', 'five-hour'],
@@ -333,12 +349,12 @@ test('with extra usage off, an accepted reply at the included limit blocks later
       headers: new Headers(accepted(window)),
       now,
     })
-    expect(ledger.blocker('login', haiku, undefined, reset - 1)).toMatchObject({
+    expect(usedUp(ledger, 'login', haiku, undefined, reset - 1)).toMatchObject({
       reason,
       resetAt: reset,
     })
-    expect(ledger.blocker('other', haiku, undefined, now)).toBeUndefined()
-    expect(ledger.blocker('login', haiku, undefined, reset)).toBeUndefined()
+    expect(usedUp(ledger, 'other', haiku, undefined, now)).toBeUndefined()
+    expect(usedUp(ledger, 'login', haiku, undefined, reset)).toBeUndefined()
   }
 })
 
@@ -358,7 +374,7 @@ test('an accepted reply below the limit, or one that only refuses overage, does 
     }),
     now,
   })
-  expect(ledger.blocker('login', modelId, undefined, now)).toBeUndefined()
+  expect(usedUp(ledger, 'login', modelId, undefined, now)).toBeUndefined()
 })
 
 test('only a newer poll with room ends the block from an accepted reply before its reset', () => {
@@ -374,12 +390,13 @@ test('only a newer poll with room ends the block from an accepted reply before i
     ...quota,
     seven_day: { ...window(remainingPercent), checkedAt },
   })
-  expect(ledger.blocker('login', modelId, poll(now - 1, 40), now)).toBeDefined()
+  expect(usedUp(ledger, 'login', modelId, poll(now - 1, 40), now)).toBeDefined()
+  // A check that still reads 0% is proof itself, so only a newer one ends it.
   expect(
-    ledger.blocker('login', modelId, poll(now + 1, 0), now + 2),
+    usedUp(ledger, 'login', modelId, poll(now + 1, 0), now + 2),
   ).toBeDefined()
   expect(
-    ledger.blocker('login', modelId, poll(now + 1, 100), now + 2),
+    usedUp(ledger, 'login', modelId, poll(now + 2, 100), now + 2),
   ).toBeUndefined()
 })
 
@@ -392,10 +409,10 @@ test('an accepted reply at a model limit blocks only that model family', () => {
     headers: new Headers(accepted('7d_fable')),
     now,
   })
-  expect(ledger.blocker('login', modelId, undefined, now)?.reason).toBe(
+  expect(usedUp(ledger, 'login', modelId, undefined, now)?.reason).toBe(
     'model-scoped',
   )
-  expect(ledger.blocker('login', haiku, undefined, now)).toBeUndefined()
+  expect(usedUp(ledger, 'login', haiku, undefined, now)).toBeUndefined()
 })
 
 test('with extra usage on, an accepted reply at the limit is not a refusal', () => {
@@ -428,7 +445,7 @@ test('an accepted reply below the limit that arrives late does not end the block
       headers: new Headers(accepted('7d', utilization)),
       now: at,
     })
-  expect(ledger.blocker('login', modelId, undefined, now + 3)).toMatchObject({
+  expect(usedUp(ledger, 'login', modelId, undefined, now + 3)).toMatchObject({
     reason: 'seven-day',
     resetAt: reset,
   })
