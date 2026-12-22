@@ -3504,7 +3504,11 @@ const anthropicAuthPlugin = async (
           quotaManager.getFallback(
             account.id,
             currentAccount?.binding
-              ? { authLineageId: JSON.stringify(currentAccount.binding) }
+              ? {
+                  authLineageId: localMessageThreadCredential(
+                    currentAccount.binding,
+                  ),
+                }
               : account,
           )?.quota ??
           currentAccount?.quota ??
