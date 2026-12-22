@@ -9,6 +9,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { inspect } from 'node:util'
 import {
   ClaustrumConsumerError,
   type ClaustrumConsumerFailureKind,
@@ -290,6 +291,40 @@ describe('historical custody controls (12 B1 + 1 migration)', () => {
       f.custody.close()
       await both
     }
+  })
+
+  test('refresh_failed: the refusal is marked without changing how it reads or serializes', async () => {
+    const refusal = async (error: ClaustrumCredentialError) => {
+      const f = fixture()
+      f.client.getScoped = async () => {
+        throw error
+      }
+      try {
+        return await f.custody
+          .authorize(identity, undefined, { refreshRetry: false })
+          .then(
+            () => undefined,
+            (reason: unknown) => reason,
+          )
+      } finally {
+        f.custody.close()
+      }
+    }
+    const marked = await refusal(
+      new ClaustrumCredentialError('refresh_failed', 'transient', 'retry'),
+    )
+    const plain = await refusal(
+      new ClaustrumCredentialError('not_found', 'permanent', 'reauth'),
+    )
+    if (!(marked instanceof NativeCustodyError)) throw new Error('No refusal')
+    if (!(plain instanceof NativeCustodyError)) throw new Error('No refusal')
+    expect(marked.refreshFailed).toBe(true)
+    expect(plain.refreshFailed).toBeUndefined()
+    expect(marked.code).toBe('unavailable')
+    expect(marked.message).toBe(plain.message)
+    expect(JSON.stringify(marked)).toBe(JSON.stringify(plain))
+    expect({ ...marked }).toEqual({ ...plain })
+    expect(inspect(marked)).not.toContain('refreshFailed')
   })
 
   test('refresh_failed: custody 401 re-authorization refuses a usable kept receipt', async () => {
