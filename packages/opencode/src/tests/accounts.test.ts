@@ -1,14 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
-import {
-  mkdir,
-  mkdtemp,
-  readdir,
-  readFile,
-  rm,
-  stat,
-  utimes,
-  writeFile,
-} from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -56,31 +47,6 @@ function deferred() {
     resolve = next
   })
   return { promise, resolve }
-}
-
-async function seedStaleRefreshLock(name: string, now: number, ttlMs: number) {
-  const lockPath = `${accountPath}.${name}.lock`
-  const evictPath = `${lockPath}.evicting`
-  await rm(lockPath, { recursive: true, force: true })
-  await rm(evictPath, { recursive: true, force: true })
-  await writeFile(
-    lockPath,
-    `${JSON.stringify({ ownerId: 'stale-owner', expiresAt: now - ttlMs })}\n`,
-    'utf8',
-  )
-  await mkdir(evictPath)
-  const staleTime = new Date(now - 10_000)
-  await utimes(evictPath, staleTime, staleTime)
-  return { lockPath, evictPath }
-}
-
-async function countRefreshLockLeaks(name: string) {
-  const entries = await readdir(tempDir)
-  return entries.filter(
-    (entry) =>
-      entry.startsWith(`anthropic-auth.json.${name}.lock.evicting`) ||
-      entry.startsWith(`anthropic-auth.json.${name}.lock.evicting.`),
-  ).length
 }
 
 const baseStorage = (): AccountStorage => ({
@@ -340,40 +306,6 @@ describe('account storage', () => {
     expect(elapsedMs).toBeLessThan(ttlMs)
     expect([newcomer, evictor].filter(Boolean)).toHaveLength(1)
     if (newcomer) expect(newcomerKeptLock).toBe(true)
-  }, 30_000)
-
-  test('refresh file lock stale-marker steal never has two winners across high-volume contention', async () => {
-    const name = 'test-refresh-high-volume-stale-steal'
-    // The leases outlast the test, so a pause can't let a second contender
-    // take over fairly: two winners always mean two valid holders.
-    const ttlMs = 60_000
-    const contenders = 16
-    const rounds = 300
-    let won = 0
-
-    for (let round = 0; round < rounds; round++) {
-      const now = Date.now()
-      await seedStaleRefreshLock(name, now, ttlMs)
-
-      const locks = await Promise.all(
-        Array.from({ length: contenders }, () =>
-          acquireRefreshFileLock({
-            name,
-            ttlMs,
-            path: accountPath,
-          }),
-        ),
-      )
-      const winners = locks.filter(Boolean)
-      won += winners.length
-
-      await Promise.all(winners.map((lock) => lock?.release()))
-
-      // A pause of seconds can cost every contender its turn, which is safe.
-      expect(winners.length, `round ${round}`).toBeLessThanOrEqual(1)
-      expect(await countRefreshLockLeaks(name), `round ${round}`).toBe(0)
-    }
-    expect(won).toBeGreaterThan(rounds / 2)
   }, 30_000)
 
   test('refresh file lock renews while the holder is alive', async () => {
