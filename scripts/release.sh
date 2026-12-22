@@ -94,15 +94,30 @@ else
   git commit -m "release: $TAG"
 fi
 
-echo "→ Creating tag $TAG..."
-git tag -a "$TAG" -m "Release $TAG"
+echo "→ Pushing $BRANCH to origin..."
+git push origin "$BRANCH"
 echo ""
 
-echo "→ Pushing to origin..."
-git push origin "$BRANCH"
+# The release workflow publishes only a commit whose CI run on main passed, so
+# the tag waits for that run.
+COMMIT=$(git rev-parse HEAD)
+echo "→ Waiting for CI on main at $COMMIT..."
+CONCLUSION=""
+for _ in $(seq 1 180); do
+  CONCLUSION=$(gh run list --workflow ci.yml --branch main --event push --commit "$COMMIT" --limit 1 --json conclusion --jq '.[0].conclusion // ""' 2>/dev/null || true)
+  [[ -n "$CONCLUSION" ]] && break
+  sleep 30
+done
+if [[ "$CONCLUSION" != "success" ]]; then
+  echo "Error: CI on main did not pass (${CONCLUSION:-no result in 90 minutes}); not tagging $TAG"
+  exit 1
+fi
+
+echo "→ Creating tag $TAG..."
+git tag -a "$TAG" -m "Release $TAG"
 git push origin "$TAG"
 echo ""
 
-echo "  ✓ Released $TAG"
-echo "  → GitHub Actions will now: test → build → publish core, OpenCode, and Pi packages"
+echo "  ✓ Tagged $TAG"
+echo "  → GitHub Actions will now: check the CI result → build → test the packages on Windows → publish core, OpenCode, and Pi"
 echo "  → Watch: https://github.com/cortexkit/anthropic-auth/actions"
