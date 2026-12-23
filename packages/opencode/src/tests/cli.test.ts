@@ -940,6 +940,8 @@ describe('CLI help', () => {
       XDG_CONFIG_HOME: join(root, '.config'),
       XDG_DATA_HOME: join(root, '.local', 'share'),
       XDG_STATE_HOME: join(root, '.local', 'state'),
+      // On Linux the default log would land in the account fixture.
+      OPENCODE_ANTHROPIC_AUTH_LOG_FILE: join(scratch, 'plugin.log'),
       OPENCODE_ANTHROPIC_AUTH_FILE: join(root, 'anthropic-auth.json'),
       OPENCODE_ANTHROPIC_AUTH_STATE_FILE: join(
         root,
