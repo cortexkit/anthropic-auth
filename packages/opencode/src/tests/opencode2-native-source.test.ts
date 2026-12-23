@@ -15393,7 +15393,8 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
   let offsetMs = 0
   const FABLE = 'claude-fable-5-1'
   const MODES = ['main-first', 'fallback-first', 'sticky-balanced'] as const
-  type LimitWindow = '5h' | '7d' | '7d_fable' | '7d_oi'
+  type LimitWindow =
+    '5h' | '7d' | '7d_fable' | '7d_oi' | '7d_sonnet' | '7d_opus'
 
   const replyHeaders = (window: LimitWindow, value: string, reset: number) => {
     const headers: Record<string, string> = {
@@ -15442,6 +15443,8 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       quota?: boolean
       useExtraUsage?: boolean
       waitForReset?: boolean
+      /** The second login has no reading. */
+      unread?: boolean
       pollLeft?: () => number
       pollWindow?: LimitWindow
     } = {},
@@ -15509,13 +15512,45 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
               title: 'Fable',
               modelName: 'Fable',
             },
+            ...(left['7d_sonnet'] === undefined
+              ? []
+              : [
+                  {
+                    ...row('7d_sonnet'),
+                    id: 'claude-weekly-scoped-sonnet',
+                    title: 'Sonnet only',
+                    modelName: 'Sonnet',
+                  },
+                ]),
           ],
         }),
       ).toBe(true)
     }
     const accounts = (await fixture.runtime.read()).accounts
-    for (const account of accounts) await publish(account.id)
+    for (const account of accounts)
+      if (!options.unread || account.id === 'main') await publish(account.id)
+    // Local readings are saved a moment later. While the first one of a login is
+    // being saved, a read can find it in neither place and take the login for
+    // unread. Wait for it, so that every refusal below is a real one.
+    if (options.local) {
+      const expected = options.unread ? 1 : accounts.length
+      for (let i = 0; ; i++) {
+        const { commonAuthPool } = JSON.parse(
+          await readFile(fixture.paths.config, 'utf8'),
+        ) as { commonAuthPool: { rows: Record<string, { quota?: unknown }> } }
+        const saved = Object.values(commonAuthPool.rows)
+        if (saved.filter((row) => row.quota).length >= expected) break
+        if (i === 400) throw new Error('readings were not saved')
+        await Bun.sleep(5)
+      }
+    }
     const polls: string[] = []
+    let answerCheck:
+      | ((
+          login: string,
+          signal?: AbortSignal | null,
+        ) => Response | Promise<Response> | undefined)
+      | undefined
     const used = (window: LimitWindow) =>
       100 - (options.pollWindow === window ? (options.pollLeft?.() ?? 50) : 50)
     const native = createNativeAnthropicSource({
@@ -15528,6 +15563,8 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
             new Headers(init?.headers).get('authorization') ?? ''
           ).match(/:work|alternate/)
           polls.push(work ? 'B' : 'A')
+          const answer = answerCheck?.(work ? 'fallback' : 'main', init?.signal)
+          if (answer) return answer
           const reset = new Date(resetSeconds * 1000).toISOString()
           return Response.json({
             five_hour: {
@@ -15551,7 +15588,7 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
           ? 'fallback'
           : 'main'
         : undefined
-    const attemptOnce = async (
+    const attempt = async (
       sessionID = scope.sessionID,
       modelID = FABLE,
       agent = scope.agent,
@@ -15572,17 +15609,6 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
           refused: `${(error as Error).name}: ${(error as Error).message}`,
         }
       }
-    }
-    // A read that crosses a save of the local account files can miss a login's
-    // readings for a moment, which isn't what is tested here. A login that is
-    // really blocked stays blocked.
-    const attempt = async (...args: Parameters<typeof attemptOnce>) => {
-      let result = await attemptOnce(...args)
-      for (let i = 0; options.local && result.refused && i < 3; i++) {
-        await Bun.sleep(20)
-        result = await attemptOnce(...args)
-      }
-      return result
     }
     const idOf = (login: string | undefined) =>
       accounts.find((account) =>
@@ -15614,6 +15640,9 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       settle,
       stored,
       resetSeconds,
+      answerChecks: (answer: typeof answerCheck) => {
+        answerCheck = answer
+      },
       headers: (window: LimitWindow, value: string) =>
         replyHeaders(window, value, resetSeconds),
     }
@@ -15745,6 +15774,114 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
     },
   )
 
+  test.each(
+    (['vault', 'local'] as const).flatMap((custody) =>
+      (['reply', 'check'] as const).map((proof) => [proof, custody] as const),
+    ),
+  )(
+    'a Sonnet limit shown used up by a %s moves the chat for good (%s)',
+    async (proof, custody) => {
+      const sonnet = 'claude-sonnet-5-5'
+      const f = await limitSetup('sticky-balanced', {
+        local: custody === 'local',
+      })
+      const byReply = proof === 'reply'
+      const first = await served(
+        f,
+        byReply ? '7d_sonnet' : '5h',
+        byReply ? '1.0' : '0.5',
+        sonnet,
+      )
+      if (!byReply) {
+        await Bun.sleep(5)
+        await f.publish(f.idOf(first.login), { '7d_sonnet': 0 })
+      }
+      const other = first.login === 'main' ? 'fallback' : 'main'
+      for (let i = 0; i < 2; i++)
+        expect(await f.attempt(scope.sessionID, sonnet)).toMatchObject({
+          login: other,
+        })
+    },
+  )
+
+  test.each(['vault', 'local'] as const)(
+    'sticky-balanced takes the free login while usage checks fail (%s)',
+    async (custody) => {
+      const f = await limitSetup('sticky-balanced', {
+        local: custody === 'local',
+      })
+      expect((await served(f, '7d')).login).toBe('main')
+      f.answerChecks(() => new Response('forbidden', { status: 403 }))
+      for (const minute of [6, 7]) {
+        offsetMs = minute * 60_000
+        expect((await f.attempt()).login).toBe('fallback')
+      }
+    },
+  )
+
+  test.each(
+    (['vault', 'local'] as const).flatMap((custody) =>
+      (['main-first', 'sticky-balanced'] as const).map(
+        (mode) => [custody, mode] as const,
+      ),
+    ),
+  )(
+    'a refusal names no reset when the other login only lacks a reading (%s, %s)',
+    async (custody, mode) => {
+      const f = await limitSetup(mode, {
+        local: custody === 'local',
+        unread: true,
+      })
+      f.answerChecks(() => new Response('forbidden', { status: 403 }))
+      await served(f, '7d')
+      expect((await f.attempt()).refused).toContain(
+        'No account can serve this request right now. It is tried again after a short wait.',
+      )
+      const error = await f.host
+        .exchange(false, { ...scope, modelID: FABLE })
+        .then(
+          () => undefined,
+          (reason: unknown) => reason as Error,
+        )
+      expect(error?.message).toContain('Reset time is unknown.')
+      expect(error?.message).toContain(core.UNREAD_ACCOUNT_NOTE)
+    },
+  )
+
+  test.each(MODES)(
+    'a hanging check does not delay a request that another login can serve (%s)',
+    async (mode) => {
+      const f = await limitSetup(mode)
+      const usedUp = (await served(f, '7d')).login
+      const other = usedUp === 'main' ? 'fallback' : 'main'
+      offsetMs = 6 * 60_000
+      f.answerChecks((login, signal) =>
+        login === usedUp
+          ? new Promise((_, reject) =>
+              signal?.addEventListener('abort', () => reject(signal.reason), {
+                once: true,
+              }),
+            )
+          : undefined,
+      )
+      const start = performance.now()
+      expect((await f.attempt()).login).toBe(other)
+      expect(performance.now() - start).toBeLessThan(5_000)
+      const letter = usedUp === 'main' ? 'A' : 'B'
+      expect(f.polls.filter((login) => login === letter)).toHaveLength(1)
+    },
+  )
+
+  test('a refusal-fallback round ends when the replacing model is used up', async () => {
+    const opus = 'claude-opus-5-5'
+    const f = await limitSetup('main-first', { single: true })
+    await served(f, '7d_opus', '0.5', opus)
+    expect(f.native.roundTargetAllowed('main', opus)).toBe(true)
+    await served(f, '7d_opus', '1.0', opus)
+    expect(f.native.roundTargetAllowed('main', opus)).toBe(false)
+    expect(f.native.roundTargetAllowed('main', FABLE)).toBe(true)
+  })
+
   test('checks off and still used up: one check per interval, and it stays refused', async () => {
     const f = await limitSetup('main-first', {
       single: true,
@@ -15753,6 +15890,9 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       pollLeft: () => 0,
     })
     await served(f, '7d')
+    const { runtime } = f.fixture
+    const fetchQuota = spyOn(runtime, 'fetchQuota')
+    cleanups.push(() => fetchQuota.mockRestore())
     for (const [minute, checks] of [
       [1, 0],
       [6, 1],
@@ -15763,6 +15903,8 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       expect((await f.attempt()).sent).toBeUndefined()
       expect(f.polls).toHaveLength(checks)
     }
+    // As a request's own check, it may be answered by the vault's quota monitor.
+    for (const args of fetchQuota.mock.calls) expect(args[4]).toBe('admission')
   })
 
   test('steady traffic does not postpone the usage check', async () => {

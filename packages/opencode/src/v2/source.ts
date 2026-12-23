@@ -27,6 +27,7 @@ import {
   getScopedQuotaWindowForModel,
   getUseExtraUsage,
   getWaitForReset,
+  hasUnreadAccount,
   isDumpPersistentlyEnabled,
   isKillswitchEnabled,
   isQuotaBearingHeaderFrame,
@@ -605,6 +606,12 @@ export interface NativeSource
     input: NativeAnthropicAttemptContext<NativeSourceProvenance>,
     onRefusal?: OnAccountRefusal,
   ) => Promise<void> | void
+  /**
+   * Whether an account may serve the model that replaces a refused one for the
+   * next messages. These are the plugin's own choice of model, so a used-up
+   * included limit rules it out even on a login that shared routing named.
+   */
+  readonly roundTargetAllowed: (accountId: string, modelID: string) => boolean
   readonly close: () => Promise<void>
   readonly drainRoutingPublications: () => Promise<void>
   readonly resetRouting: (sessionID: string) => Promise<void>
@@ -1572,14 +1579,22 @@ export function createNativeAnthropicSource(
     modelID: string,
     signal: AbortSignal,
     paidKeyReady: boolean,
+    wait = true,
   ) =>
     confirmedRefusals.recheckIncludedLimits({
       snapshot,
       model: modelID,
       signal,
+      wait,
       skip: (account) => paidKeyReady && account.id === 'main',
       fetchQuota: (accountId, checkSignal) =>
-        runtime.fetchQuota(accountId, options.fetch, checkSignal),
+        runtime.fetchQuota(
+          accountId,
+          options.fetch,
+          checkSignal,
+          undefined,
+          'admission',
+        ),
     })
   // Called with a reply, not before a send: a check that ends between choosing
   // a login and sending on it would only make the host choose again.
@@ -2610,6 +2625,8 @@ export function createNativeAnthropicSource(
         for (const account of snapshot.accounts) {
           if (!nativeAccountCanServe(account) || account.type !== 'oauth')
             continue
+          // Its own check runs beside this request; see below.
+          if (includedBlocker(input, account, snapshot, modelID)) continue
           const now = Date.now()
           const fresh = quotaSnapshotHasStandardWindows(account.quota)
             ? stickyQuotaAdmissionIsFresh(
@@ -2645,17 +2662,16 @@ export function createNativeAnthropicSource(
         }
         // A login that serves nothing gets no new quota readings from replies,
         // and the percentages in a busy login's replies are rounded, which
-        // can't show room for sure. Check a used-up login on time, so a
-        // reset the person used at Claude counts for this request.
-        if (
-          await recheckIncluded(
-            snapshot,
-            modelID,
-            signal,
-            !!paidCandidate(input, snapshot),
-          )
+        // can't show room for sure. Check a used-up login on time, beside this
+        // request. It waits for the check only when nothing else can serve,
+        // which shows below.
+        void recheckIncluded(
+          snapshot,
+          modelID,
+          signal,
+          !!paidCandidate(input, snapshot),
+          false,
         )
-          refreshed = true
         if (refreshed) snapshot = await readSnapshot(signal, modelID)
         active.signal.throwIfAborted()
       }
@@ -3369,6 +3385,11 @@ export function createNativeAnthropicSource(
         const exhausted: Pick<StickyQuotaBlocker, 'resetAt' | 'limitName'>[] =
           []
         const exhaustedIds = new Set<string>()
+        const usedUpAccountIds = new Set(
+          oauth
+            .filter((row) => includedBlocker(input, row, snapshot, modelID))
+            .map((row) => row.id),
+        )
         const usable = oauth.filter((account) => {
           if (isLastRefuser(account)) return false
           const blocked = blockerFor(account)
@@ -3402,6 +3423,8 @@ export function createNativeAnthropicSource(
               candidates: retryPool(routes),
             })
         }
+        const unreadAccount = () =>
+          usedUpAccountIds.size > 0 && hasUnreadAccount(snapshot, exhaustedIds)
         // As in the vault refusal, a sign-in failure takes precedence over quota.
         const quotaExplainsRefusal = () =>
           exhausted.length > 0 &&
@@ -3414,6 +3437,7 @@ export function createNativeAnthropicSource(
         const exhaustedRefusal = () =>
           createExhaustedNoRouteResponse({
             exhausted,
+            unreadAccount: unreadAccount(),
             providerRefused:
               input.phase === 'retry' &&
               input.rerouteFrom?.limit.status === 429,
@@ -3496,6 +3520,7 @@ export function createNativeAnthropicSource(
                       ),
                     }
                   : {}),
+                usedUpAccountIds,
                 storage: snapshot.policyStorage,
                 inputBytes: 1,
                 preferredAccountId: input.previousAccountId,
@@ -3612,6 +3637,7 @@ export function createNativeAnthropicSource(
             )
               complete = false
           }
+          if (unreadAccount()) resetAt = undefined
           return {
             resetAt,
             retryAfterSeconds: quotaRefusalRetryAfterSeconds({
@@ -5038,6 +5064,20 @@ export function createNativeAnthropicSource(
       return input.errorType === 'rate_limit_error'
         ? { reason: 'provider-rate-limit', status: 429 }
         : undefined
+    },
+    roundTargetAllowed(accountId, modelID) {
+      const snapshot = runtime.peek?.()
+      const account = snapshot?.accounts.find((row) => row.id === accountId)
+      return Boolean(
+        snapshot &&
+          account &&
+          nativeAccountPolicy(account, snapshot, modelID).status ===
+            'allowed' &&
+          !confirmedRefusals.includedLimitBlocker(account, {
+            model: modelID,
+            storage: snapshot.policyStorage,
+          }),
+      )
     },
     onResendStreamEnd(input, rateLimited) {
       finishStickyStream(input, rateLimited)
