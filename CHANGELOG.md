@@ -7,6 +7,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - On Linux, the log and the sidebar state are now kept in your own account instead of the shared `/tmp`, so several people can use the plugin on one computer: `~/.local/state/cortexkit/anthropic-auth/opencode-anthropic-auth.log` and `~/.local/state/cortexkit/anthropic-auth/sidebar-state.json` (under `$XDG_STATE_HOME` when set). Old files in `/tmp` are ignored. On macOS and Linux, only your account can read a new log.
 - The account menu in OpenCode 1 no longer shows the credential vault as available when its connection file belongs to another account or can be read by others. Connections already refused such a file.
 - Updated common-auth to 0.76.3. After a session, the locks of the account file are released at once, so the next start doesn't wait for them. A new usage reading is no longer missed when it's read at the moment it is being saved.
+- An invalid `use_extra_usage` value in the settings file, such as `"off"` or `0`, now turns extra usage off at once. Before, a running OpenCode or Pi kept extra usage on if it was on before the edit, and an invalid `opencode` or `pi` override used the file's `default`, which could be on. Status still names the invalid entry.
 
 ## 2.29.0
 

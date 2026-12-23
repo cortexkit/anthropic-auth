@@ -15,10 +15,12 @@ import {
   openSettings,
   type ValueOf,
 } from '@cortexkit/common-auth/settings'
+import { createEmptyStorage } from '../accounts.ts'
 import { __setLogTestSink, type LogTestRecord } from '../logger.ts'
 import { CLAUDE_MODEL_CAPABILITIES } from '../model-capabilities.ts'
 import { acquireNativeAccountRuntime } from '../native-account-runtime.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
+import { getUseExtraUsage } from '../routing.ts'
 import { settingsDefinition } from '../settings-definition.ts'
 import {
   __waitForSettingsRecordMirrorsForTest,
@@ -28,6 +30,7 @@ import {
   readSettingsProtectionCopy,
   writeSettingsProtectionCopy,
 } from '../settings-protection-copy.ts'
+import { resolveSettingsRecord } from '../settings-record.ts'
 import {
   mostRestrictiveSettingsProtection,
   openSettingsService,
@@ -1376,6 +1379,126 @@ test('the common-auth watch alone updates the in-memory generation after a hand 
   await writeFile(f.file, '{"dump_enabled":true}')
   await updated.promise
   expect(service.resolve('opencode').dump_enabled).toBe(true)
+})
+
+function extraUsage(generation: SettingsGeneration, model?: string) {
+  const read = (host: SettingsHost) =>
+    getUseExtraUsage(
+      resolveSettingsRecord(createEmptyStorage(), generation, host, model),
+    )
+  return { opencode: read('opencode'), pi: read('pi') }
+}
+
+for (const [label, before, after, expected, invalidKey] of [
+  ['the text "off"', true, 'off', [false, false], 'use_extra_usage'],
+  ['the text "no"', true, 'no', [false, false], 'use_extra_usage'],
+  ['the number 0', true, 0, [false, false], 'use_extra_usage'],
+  ['null', true, null, [false, false], 'use_extra_usage'],
+  ['a list', true, [false], [false, false], 'use_extra_usage'],
+  [
+    'an invalid Pi override over a default of true',
+    true,
+    { default: true, pi: 'off' },
+    [true, false],
+    'use_extra_usage.pi',
+  ],
+  [
+    'an invalid OpenCode override that was true',
+    { opencode: true, pi: true },
+    { opencode: 'off', pi: true },
+    [false, true],
+    'use_extra_usage.opencode',
+  ],
+  [
+    'an invalid default under a valid Pi override',
+    true,
+    { default: 'off', pi: true },
+    [false, true],
+    'use_extra_usage.default',
+  ],
+  [
+    'an invalid Pi override beside a model key',
+    true,
+    { default: true, pi: 'off', 'claude-opus-5-5': true },
+    [true, false],
+    'use_extra_usage.pi',
+  ],
+  [
+    'only an invalid model key',
+    true,
+    { 'claude-opus-5-5': 'off' },
+    [false, false],
+    'use_extra_usage.claude-opus-5-5',
+  ],
+  [
+    // The setting takes no model keys, so the valid default still decides.
+    'an invalid model key beside a default of true',
+    true,
+    { default: true, 'claude-opus-5-5': 'off' },
+    [true, true],
+    'use_extra_usage.claude-opus-5-5',
+  ],
+] as const) {
+  const [opencode, pi] = expected
+
+  test(`extra usage changed to ${label} while running applies at once and is named in Status`, async () => {
+    const f = await fixture(JSON.stringify({ use_extra_usage: before }), true)
+    const service = await f.open()
+    expect(extraUsage(service.snapshot())).toEqual({ opencode: true, pi: true })
+    const changed = new Promise<SettingsGeneration>((resolve) => {
+      service.watch(resolve)
+    })
+    await writeFile(f.file, JSON.stringify({ use_extra_usage: after }))
+    const generation = await changed
+    expect(extraUsage(generation)).toEqual({ opencode, pi })
+    expect(extraUsage(generation, 'claude-opus-5-5')).toEqual({ opencode, pi })
+    expect(service.status().invalidKeys).toEqual([invalidKey])
+  })
+
+  test(`extra usage set to ${label} at start resolves the same and is named in Status`, async () => {
+    const f = await fixture(JSON.stringify({ use_extra_usage: after }))
+    const service = await f.open()
+    expect(extraUsage(service.snapshot())).toEqual({ opencode, pi })
+    expect(extraUsage(service.snapshot(), 'claude-opus-5-5')).toEqual({
+      opencode,
+      pi,
+    })
+    expect(service.status().invalidKeys).toEqual([invalidKey])
+  })
+}
+
+test('extra usage keeps its last value while the file is broken JSON and turns off once it parses without the setting', async () => {
+  const f = await fixture('{"use_extra_usage":true}')
+  const service = await f.open()
+  await writeFile(f.file, '{"dump_enabled":tru')
+  await service.refresh()
+  expect(service.status().state).toBe('unparseable')
+  expect(extraUsage(service.snapshot())).toEqual({ opencode: true, pi: true })
+  await writeFile(f.file, '{"dump_enabled":true}')
+  await service.refresh()
+  expect(extraUsage(service.snapshot())).toEqual({ opencode: false, pi: false })
+})
+
+test('extra usage is off at start when the file is broken JSON', async () => {
+  const service = await (await fixture('{"use_extra_usage":true')).open()
+  expect(service.status().state).toBe('unparseable')
+  expect(extraUsage(service.snapshot())).toEqual({ opencode: false, pi: false })
+})
+
+test('extra usage turns off once a deleted file has stayed missing for 2 s', async () => {
+  const f = await fixture('{"use_extra_usage":true}')
+  const timer = manualTimer()
+  const service = await f.open({
+    dependencies: { ...f.options.dependencies, schedule: timer.schedule },
+  })
+  await rm(f.file)
+  await service.refresh()
+  expect(timer.delays).toEqual([2_000])
+  expect(extraUsage(service.snapshot())).toEqual({ opencode: true, pi: true })
+  timer.fire()
+  await service.refresh()
+  expect(service.status().missing).toBe(true)
+  expect(extraUsage(service.snapshot())).toEqual({ opencode: false, pi: false })
 })
 
 test('a separate install opens no handle and reads or watches no user file', async () => {

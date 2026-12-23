@@ -138,6 +138,12 @@ settings file for OpenCode 1, OpenCode 2 and Pi. It accepts `opencode` and
 { "schema_version": 1, "use_extra_usage": true }
 ```
 
+Any other value, such as `"off"` or `0`, counts as **off** at once for the
+hosts that would use it, even if the setting was `true` before. An invalid
+`opencode` or `pi` override is off for that host too; it does not fall back to
+`default`. Status names the invalid entry. If the whole file can't be parsed or
+read, a running host keeps the last value until it reads again.
+
 This setting doesn't enable extra usage on your Claude subscription. It lets
 the plugin send a foreground request when an included five-hour, seven-day or
 model weekly limit is used up and a recent usage check shows extra usage is
