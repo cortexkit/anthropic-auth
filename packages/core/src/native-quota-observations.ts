@@ -243,7 +243,10 @@ export class NativeQuotaObservations extends Map<
     const poll = isPoll(observation)
     if (poll && observation.login !== undefined)
       this.includedLimits.observeCheck(
-        observation.login,
+        {
+          credential: observation.login,
+          accountIdentity: observation.accountUuid,
+        },
         observation.entry.quota,
         this.clock(),
       )

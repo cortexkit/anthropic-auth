@@ -1985,7 +1985,10 @@ const anthropicAuthPlugin = async (
   ) {
     if (!authorization.extraUsageEnabled && !authorization.extraUsage) {
       confirmedForegroundRefusals.includedLimits.observeReply({
-        login: authorization.credentialId,
+        login: {
+          credential: authorization.credentialId,
+          accountIdentity: authorization.accountIdentity,
+        },
         model,
         status,
         headers,
@@ -2011,6 +2014,7 @@ const anthropicAuthPlugin = async (
     }
     confirmedForegroundRefusals.observeSend({
       login: authorization.credentialId,
+      accountIdentity: authorization.accountIdentity,
       model,
       status,
       headers,
@@ -2199,7 +2203,8 @@ const anthropicAuthPlugin = async (
         throw intent === 'cachekeep'
           ? new NativeAccountRefusal('account-policy')
           : new NativeModelPolicyError(view, getQuotaCheckIntervalMs(storage))
-      // Background work asks even when shared routing named the login.
+      // Background work stops at a used-up included limit even when shared
+      // routing named the login.
       if (background && includedBlocker(view, storage, modelId))
         throw intent === 'cachekeep'
           ? new NativeAccountRefusal('account-policy')
@@ -3425,7 +3430,8 @@ const anthropicAuthPlugin = async (
               },
               // With extra usage off, the record of used-up limits holds what
               // a successful reply proves, until a check or the reset ends it.
-              // It needs a reset still ahead, so other proof stays here.
+              // That record needs a reset time in the future, so exhaustion
+              // without one is still kept in this observation.
               generalExhausted:
                 Boolean(confirmed.five_hour || confirmed.seven_day) &&
                 (getUseExtraUsage(headerRoutingPolicyStorage) ||
@@ -8450,8 +8456,8 @@ const anthropicAuthPlugin = async (
               )
               if (!account || !nativeAccountCanServe(account)) return false
               const storage = snapshot.policyStorage
-              // The retry is the plugin's own send, so it asks even when
-              // shared routing named the login.
+              // The retry is the plugin's own send, so a used-up included
+              // limit stops it even when shared routing named the login.
               if (includedBlocker(account, storage, model)) return false
               const quota = routingAccountQuota(
                 account,

@@ -152,6 +152,7 @@ function backgroundQuotaBlocked(
   quota = account.quota,
 ) {
   return backgroundExtraUsageBlocked({
+    accountIdentity: account.accountIdentity,
     quota,
     storage: snapshot.policyStorage,
     modelId,
@@ -1005,6 +1006,7 @@ export class PiNativeRuntime {
   ): void {
     this.confirmedRefusals.observeSend({
       login: servingLogin(attempt),
+      accountIdentity: attempt.accountIdentity,
       model,
       status,
       headers,
@@ -1043,7 +1045,10 @@ export class PiNativeRuntime {
       this.observeConfirmedResponse(attempt, model, status, headers)
     else
       this.confirmedRefusals.includedLimits.observeReply({
-        login: servingLogin(attempt),
+        login: {
+          credential: servingLogin(attempt),
+          accountIdentity: attempt.accountIdentity,
+        },
         model,
         status,
         headers,

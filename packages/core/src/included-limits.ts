@@ -1,3 +1,4 @@
+import { sameAccount } from './account-identity.ts'
 import {
   type AccountQuotaWindow,
   type AccountStorage,
@@ -29,6 +30,15 @@ const MODEL_FAMILY =
 
 /** An included limit: the 5-hour, the weekly, or one model family's weekly limit. */
 export type IncludedLimitWindow = '5h' | '7d' | ClaudeModelFamily
+
+/**
+ * The login a record belongs to. A vault credential keeps its id when someone
+ * signs in to another organization on it, so the account is compared as well:
+ * it differs for two organizations, and agrees when only one of the two ids
+ * names the organization. A plain string is a credential with no known account.
+ */
+export type IncludedLimitLogin =
+  string | { readonly credential: string; readonly accountIdentity?: string }
 
 type Proof = {
   resetAt: number
@@ -115,10 +125,40 @@ export class IncludedLimits {
   /** The newest check that showed room, so an older saved reading can't undo it. */
   private readonly room = new Map<string, Map<IncludedLimitWindow, number>>()
   private readonly checkedAt = new Map<string, number>()
+  /** Which accounts each credential has served, each with its own record key. */
+  private readonly accounts = new Map<
+    string,
+    { accountIdentity?: string; key: string }[]
+  >()
+  private nextKey = 0
   private readonly attempts = new Map<
     string,
     { at: number; work?: Promise<void> }
   >()
+
+  private key(login: IncludedLimitLogin): string {
+    const { credential, accountIdentity } =
+      typeof login === 'string'
+        ? { credential: login, accountIdentity: undefined }
+        : login
+    const accounts = this.accounts.get(credential) ?? []
+    let account = accounts.findLast(
+      (known) =>
+        known.accountIdentity === undefined ||
+        accountIdentity === undefined ||
+        sameAccount(known.accountIdentity, accountIdentity),
+    )
+    if (!account) {
+      account = { accountIdentity, key: `${credential}#${++this.nextKey}` }
+      this.accounts.set(credential, [...accounts, account].slice(-4))
+      forgetOldest(this.accounts)
+    } else if (
+      (accountIdentity?.length ?? 0) > (account.accountIdentity?.length ?? 0)
+    )
+      // The account has learned its organization, and keeps its record.
+      account.accountIdentity = accountIdentity
+    return account.key
+  }
 
   private record(login: string, window: IncludedLimitWindow, proof: Proof) {
     const windows =
@@ -133,7 +173,7 @@ export class IncludedLimits {
 
   /** Record what a successful reply's own numbers prove. */
   observeReply(input: {
-    login: string
+    login: IncludedLimitLogin
     model?: string
     status: number
     headers: Headers
@@ -146,7 +186,7 @@ export class IncludedLimits {
       input.model,
     ))
       if (resetAt > now)
-        this.record(input.login, window, {
+        this.record(this.key(input.login), window, {
           resetAt,
           recordedAt: now,
           provedBy: 'reply',
@@ -154,7 +194,12 @@ export class IncludedLimits {
   }
 
   /** Record a completed usage check, whichever part of the host ran it. */
-  observeCheck(login: string, quota: OAuthQuotaSnapshot, now = Date.now()) {
+  observeCheck(
+    checked: IncludedLimitLogin,
+    quota: OAuthQuotaSnapshot,
+    now = Date.now(),
+  ) {
+    const login = this.key(checked)
     const at = quotaSnapshotCheckedAt(quota) || now
     const last = this.checkedAt.get(login) ?? 0
     this.checkedAt.delete(login)
@@ -232,16 +277,17 @@ export class IncludedLimits {
    * that resets last is returned, because the login can serve only after that.
    */
   blocker(input: {
-    login: string | undefined
+    login: IncludedLimitLogin | undefined
     model: string | undefined
     quota: OAuthQuotaSnapshot | undefined
     storage: AccountStorage | null
     routingAdmitted?: boolean
     now?: number
   }): IncludedLimitBlocker | undefined {
-    const { login, model, quota, storage, now = Date.now() } = input
-    if (!login || input.routingAdmitted || getUseExtraUsage(storage))
+    const { model, quota, storage, now = Date.now() } = input
+    if (!input.login || input.routingAdmitted || getUseExtraUsage(storage))
       return undefined
+    const login = this.key(input.login)
     this.readWindows(login, quota, now)
     let latest: [IncludedLimitWindow, Proof] | undefined
     for (const entry of this.inForce(login, model, now))
@@ -276,8 +322,9 @@ export class IncludedLimits {
       accountIdentity?: string
     },
   ): OAuthQuotaSnapshot | undefined {
-    const { login, model, quota, now = Date.now() } = input
-    if (!login || !this.blocker(input)) return quota
+    const { model, quota, now = Date.now() } = input
+    if (!input.login || !this.blocker(input)) return quota
+    const login = this.key(input.login)
     const current = <T extends AccountQuotaWindow>(window: T): T => ({
       ...window,
       checkedAt: now,
@@ -350,13 +397,14 @@ export class IncludedLimits {
    * is the time of a check saved by another process, when the caller knows it.
    */
   checkDue(
-    login: string | undefined,
+    checked: IncludedLimitLogin | undefined,
     storage: AccountStorage | null,
     now = Date.now(),
     savedCheckAt = 0,
   ) {
+    if (checked === undefined) return false
+    const login = this.key(checked)
     return (
-      login !== undefined &&
       !this.attempts.get(login)?.work &&
       now - Math.max(this.lastCheck(login), savedCheckAt) >=
         getQuotaCheckIntervalMs(storage)
@@ -370,10 +418,11 @@ export class IncludedLimits {
    * interval's attempt and leaves the proof in place.
    */
   check(
-    login: string,
+    checked: IncludedLimitLogin,
     run: (signal: AbortSignal) => Promise<unknown>,
     options: { now?: number; signal?: AbortSignal | null } = {},
   ): Promise<void> {
+    const login = this.key(checked)
     let attempt = this.attempts.get(login)
     if (!attempt?.work) {
       const started: { at: number; work?: Promise<void> } = {
@@ -406,7 +455,7 @@ export class IncludedLimits {
    */
   async recheck(input: {
     accounts: readonly {
-      login: string | undefined
+      login: IncludedLimitLogin | undefined
       quota: OAuthQuotaSnapshot | undefined
       check: (signal: AbortSignal) => Promise<unknown>
     }[]
@@ -417,22 +466,28 @@ export class IncludedLimits {
   }): Promise<boolean> {
     const clock = input.now ?? Date.now
     const { model, storage, signal } = input
-    const blocked = (login: string, quota?: OAuthQuotaSnapshot) =>
+    const blocked = (login: IncludedLimitLogin, quota?: OAuthQuotaSnapshot) =>
       this.blocker({ login, model, quota, storage, now: clock() }) !== undefined
     // A saved check from before the proof was the last one. A newer saved check
     // has read the limit too, but a reply's reading can have replaced its
     // result, so only a check of our own can tell.
-    const savedCheckAt = (login: string, quota?: OAuthQuotaSnapshot) => {
+    const savedCheckAt = (
+      login: IncludedLimitLogin,
+      quota?: OAuthQuotaSnapshot,
+    ) => {
       const at = savedUsageCheckAt(quota)
-      const proven = this.inForce(login, model, clock())
+      const proven = this.inForce(this.key(login), model, clock())
       return proven.every(([, proof]) => at <= proof.recordedAt) ? at : 0
     }
-    const due = new Map<string, (signal: AbortSignal) => Promise<unknown>>()
+    const due = new Map<
+      IncludedLimitLogin,
+      (signal: AbortSignal) => Promise<unknown>
+    >()
     for (const { login, quota, check } of input.accounts)
       if (
         login !== undefined &&
         blocked(login, quota) &&
-        (this.attempts.get(login)?.work ||
+        (this.attempts.get(this.key(login))?.work ||
           this.checkDue(login, storage, clock(), savedCheckAt(login, quota)))
       )
         due.set(login, check)

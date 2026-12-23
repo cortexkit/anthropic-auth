@@ -80,6 +80,13 @@ function checkableAccounts(snapshot: NativeAccountSnapshot, now: number) {
   )
 }
 
+function includedLimitLogin(account: NativeAccountView) {
+  const credential = confirmedRefusalLogin(account)
+  return credential === undefined
+    ? undefined
+    : { credential, accountIdentity: account.accountIdentity }
+}
+
 export function confirmedRefusalLogin(account: NativeAccountView) {
   if (account.type !== 'oauth') return undefined
   return account.source === 'vault'
@@ -107,7 +114,7 @@ export class ConfirmedRefusals {
   ) {
     return {
       ...options,
-      login: confirmedRefusalLogin(account),
+      login: includedLimitLogin(account),
       quota: 'quota' in options ? options.quota : account.quota,
     }
   }
@@ -176,7 +183,7 @@ export class ConfirmedRefusals {
       accounts: checkableAccounts(snapshot, now())
         .filter((account) => !skip?.(account))
         .map((account) => ({
-          login: confirmedRefusalLogin(account),
+          login: includedLimitLogin(account),
           quota: account.quota,
           check: (signal) => fetchQuota(account.id, signal),
         })),
@@ -232,11 +239,12 @@ export class ConfirmedRefusals {
     const account = checkableAccounts(snapshot, at).find(
       (row) => confirmedRefusalLogin(row) === login,
     )
-    if (!account?.quota) return
+    const checked = account && includedLimitLogin(account)
+    if (!checked || !account.quota) return
     const savedCheckAt = savedUsageCheckAt(account.quota)
-    if (this.includedLimits.checkDue(login, storage, at, savedCheckAt))
+    if (this.includedLimits.checkDue(checked, storage, at, savedCheckAt))
       void this.includedLimits.check(
-        login,
+        checked,
         (signal) => fetchQuota(account.id, signal),
         { now: at },
       )
@@ -361,6 +369,8 @@ export class ConfirmedRefusals {
 
   observeSend(input: {
     login: string
+    /** The account that sent the request, as its credential named it. */
+    accountIdentity?: string
     model?: string
     status: number
     headers: Headers
@@ -375,7 +385,13 @@ export class ConfirmedRefusals {
         this.observeIncludedWindows(login, model, headers, now)
       if (status === 429) this.observeExtraUsageRefusal({ ...input, now })
     }
-    this.includedLimits.observeReply({ login, model, status, headers, now })
+    this.includedLimits.observeReply({
+      login: { credential: login, accountIdentity: input.accountIdentity },
+      model,
+      status,
+      headers,
+      now,
+    })
     this.observeResponse(login, model, status, headers, now)
   }
 

@@ -1693,6 +1693,7 @@ export function createNativeAnthropicSource(
   ) =>
     isBackground(scope) &&
     backgroundExtraUsageBlocked({
+      accountIdentity: account.accountIdentity,
       quota: account.quota,
       storage: snapshot.policyStorage,
       modelId: modelID,
@@ -2642,8 +2643,9 @@ export function createNativeAnthropicSource(
             active.signal.throwIfAborted()
           }
         }
-        // A login that serves nothing gets no new readings from replies, and a
-        // busy one gets only rounded ones. Check a used-up login on time, so a
+        // A login that serves nothing gets no new quota readings from replies,
+        // and the percentages in a busy login's replies are rounded, which
+        // can't show room for sure. Check a used-up login on time, so a
         // reset the person used at Claude counts for this request.
         if (
           await recheckIncluded(
@@ -4711,6 +4713,7 @@ export function createNativeAnthropicSource(
           }
           confirmedRefusals.observeSend({
             login,
+            accountIdentity: serving.accountIdentity,
             model: state.scope.modelID,
             status: input.status,
             headers,
