@@ -337,7 +337,7 @@ test('packed Core types and Node runtime work in a fresh consumer without common
   )
   expect(manifest.devDependencies['@cortexkit/common-auth']).toBe('0.77.0')
   expect(manifest.dependencies['@cortexkit/claustrum-client']).toBe('0.27.2')
-  expect(manifest.dependencies['@cortexkit/subc-client']).toBe('^0.29.0')
+  expect(manifest.dependencies['@cortexkit/subc-client']).toBe('^0.29.5')
   expect(manifest.dependencies['jsonc-parser']).toBe('^3.3.1')
   expect(manifest.dependencies['@cortexkit/private-files']).toBe('0.2.2')
   expect(manifest.dependencies['@cortexkit/common-auth']).toBeUndefined()
