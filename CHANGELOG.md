@@ -2,7 +2,7 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
-## Unreleased
+## 2.29.0
 
 - With extra usage off, a Claude login gets no more requests once a reply or a usage check shows that one of its included limits is used up: the 5-hour, the weekly, or a model's own weekly limit. Requests move to another login. If there is none, they are refused with the time of the reset; OpenCode 1 and Pi also name the limit. This holds in every routing mode, for cache warm-ups and Prime too, and the login is used again after the reset. An account chosen by shared routing is still used. (#1098)
 - If you have a paid API key set up and extra usage turned on at Claude, but off in the plugin, requests past a used-up 5-hour or weekly limit can now be paid on that key instead of as extra usage at Claude. The key still opens only after its own fresh usage check. (#1098)
