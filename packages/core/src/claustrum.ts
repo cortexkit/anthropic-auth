@@ -1,7 +1,7 @@
 import { readdirSync, statSync } from 'node:fs'
-import * as fs from 'node:fs/promises'
 import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
+import { PROTOCOL_VERSION, readConnectionFile } from '@cortexkit/subc-client'
 
 function errorCode(error: unknown): string {
   return error &&
@@ -140,72 +140,37 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function isEndpoint(value: unknown): value is ClaustrumEndpoint {
-  return (
-    isRecord(value) &&
-    typeof value.host === 'string' &&
-    value.host.trim().length > 0 &&
-    typeof value.port === 'number' &&
-    Number.isInteger(value.port) &&
-    value.port > 0 &&
-    value.port <= 65_535
-  )
-}
-
+/**
+ * Whether the vault's connection file can be used, for display. It is read with
+ * the reader that connections use, which refuses a file that belongs to another
+ * account or that others can read, so a file in a shared temp folder never
+ * shows as available when a connection would refuse it.
+ */
 export async function detectClaustrumConnection(
   explicitPath?: string,
 ): Promise<ClaustrumDetection> {
   const path = resolveClaustrumConnectionPath(explicitPath)
-  let raw: string
   try {
-    raw = await fs.readFile(path, 'utf8')
+    const { schema, endpoints } = await readConnectionFile(path)
+    return {
+      status: 'available',
+      schema,
+      // The reader accepts only this version, or a file that names none.
+      wireVersion: PROTOCOL_VERSION,
+      endpoints,
+    }
   } catch (error) {
     const code = errorCode(error)
     if (code === 'ENOENT') return { status: 'absent', path }
     return {
       status: 'malformed',
       path,
-      reason: `unreadable (${code})`,
-    }
-  }
-
-  let value: unknown
-  try {
-    value = JSON.parse(raw)
-  } catch {
-    return {
-      status: 'malformed',
-      path,
-      reason: 'invalid JSON',
-    }
-  }
-
-  if (
-    !isRecord(value) ||
-    typeof value.schema !== 'number' ||
-    !Number.isFinite(value.schema) ||
-    typeof value.wire_version !== 'number' ||
-    !Number.isFinite(value.wire_version) ||
-    !Array.isArray(value.endpoints) ||
-    value.endpoints.length === 0 ||
-    !value.endpoints.every(isEndpoint)
-  ) {
-    return {
-      status: 'malformed',
-      path,
+      // The reader's own message can quote the file, which holds a secret key.
       reason:
-        'connection file has an invalid schema, wire_version, or endpoints',
+        code === 'unknown'
+          ? 'connection file is invalid or not private to this account'
+          : `unreadable (${code})`,
     }
-  }
-
-  return {
-    status: 'available',
-    schema: value.schema,
-    wireVersion: value.wire_version,
-    endpoints: value.endpoints.map((endpoint) => ({
-      host: endpoint.host,
-      port: endpoint.port,
-    })),
   }
 }
 

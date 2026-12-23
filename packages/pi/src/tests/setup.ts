@@ -1,9 +1,18 @@
-import { afterEach, beforeEach } from 'bun:test'
+import { afterAll, afterEach, beforeEach } from 'bun:test'
+import { mkdtempSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 delete process.env.CORTEXKIT_VAULT_HOST
+
+// Core resolves its log path once, when a test file first imports it. That is
+// before any beforeEach below runs, so the log needs its own sandbox here.
+const logDir = mkdtempSync(join(tmpdir(), 'anthropic-auth-pi-log-'))
+process.env.OPENCODE_ANTHROPIC_AUTH_LOG_FILE = join(logDir, 'auth.log')
+afterAll(async () => {
+  await rm(logDir, { recursive: true, force: true })
+})
 
 // Tests keep their account stores in temporary folders chosen with
 // environment variables, never in the operating system account's default

@@ -130,11 +130,15 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import type { PrimeUsageCounters } from '@cortexkit/anthropic-auth-core'
+import { dirname, join, win32 } from 'node:path'
+import type {
+  DefaultFilePathInputs,
+  PrimeUsageCounters,
+} from '@cortexkit/anthropic-auth-core'
 import {
   formatQuota,
   isQuotaStale,
+  linuxDefaultFileRoot,
   logger,
   parseQuotaResetTime,
   quotaDisplayProjection,
@@ -143,11 +147,21 @@ import {
 } from '@cortexkit/anthropic-auth-core'
 
 const STATE_FILE_ENV = 'OPENCODE_ANTHROPIC_AUTH_SIDEBAR_STATE_FILE'
-const DEFAULT_STATE_DIR = join(tmpdir(), 'opencode-anthropic-auth')
-const DEFAULT_STATE_FILE = join(DEFAULT_STATE_DIR, 'sidebar-state.json')
+
+/** The state file when `OPENCODE_ANTHROPIC_AUTH_SIDEBAR_STATE_FILE` is unset. */
+export function getDefaultSidebarStateFile(
+  inputs: DefaultFilePathInputs = {},
+): string {
+  const joinPath = inputs.platform === 'win32' ? win32.join : join
+  return joinPath(
+    linuxDefaultFileRoot(inputs) ??
+      joinPath(inputs.temp ?? tmpdir(), 'opencode-anthropic-auth'),
+    'sidebar-state.json',
+  )
+}
 
 export function getSidebarStateFile(): string {
-  return process.env[STATE_FILE_ENV] || DEFAULT_STATE_FILE
+  return process.env[STATE_FILE_ENV] || getDefaultSidebarStateFile()
 }
 
 export const DEFAULT_SIDEBAR_STATE: SidebarState = {
@@ -721,7 +735,12 @@ export async function setSidebarState(
 ): Promise<void> {
   writeChain = writeChain
     .then(async () => {
-      await mkdir(dirname(stateFile), { recursive: true })
+      // The default folder can also hold the log and account state, so create it
+      // private. A path the user chose keeps ordinary folder permissions.
+      await mkdir(dirname(stateFile), {
+        recursive: true,
+        ...(stateFile === getDefaultSidebarStateFile() && { mode: 0o700 }),
+      })
       for (let attempt = 0; attempt < 2; attempt++) {
         const repairingPostRenameLoss = attempt === 1
         const lock = await acquireSidebarStateLock(stateFile)

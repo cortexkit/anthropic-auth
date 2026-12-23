@@ -2,6 +2,10 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { CUSTODY_HANDLE_PATTERN } from './constants.ts'
+import {
+  type DefaultFilePathInputs,
+  linuxDefaultFileRoot,
+} from './state-root.ts'
 
 // -- Level ----------------------------------------------------------------
 
@@ -44,13 +48,31 @@ export function shouldEmit(level: LogLevel): boolean {
 
 // -- File path -------------------------------------------------------------
 
-const LOG_FILE =
-  process.env.OPENCODE_ANTHROPIC_AUTH_LOG_FILE ??
-  path.join(os.tmpdir(), 'opencode-anthropic-auth.log')
+const LOG_FILE_NAME = 'opencode-anthropic-auth.log'
+
+/** The log's path when `OPENCODE_ANTHROPIC_AUTH_LOG_FILE` doesn't set one. */
+export function getDefaultLogFilePath(
+  inputs: DefaultFilePathInputs = {},
+): string {
+  const pathApi = inputs.platform === 'win32' ? path.win32 : path
+  return pathApi.join(
+    linuxDefaultFileRoot(inputs) ?? inputs.temp ?? os.tmpdir(),
+    LOG_FILE_NAME,
+  )
+}
+
+const LOG_FILE_OVERRIDE = process.env.OPENCODE_ANTHROPIC_AUTH_LOG_FILE
+const LOG_FILE = LOG_FILE_OVERRIDE ?? getDefaultLogFilePath()
 
 export function getLogFilePath(): string {
   return LOG_FILE
 }
+
+// A log at the default path is private to its owner. A path the user chose
+// keeps the permissions they arranged for it, and its folder is never created.
+const PRIVATE_FOLDER = { recursive: true, mode: 0o700 } as const
+const APPEND_OPTIONS =
+  LOG_FILE_OVERRIDE === undefined ? { mode: 0o600 } : undefined
 
 // -- Rotation --------------------------------------------------------------
 
@@ -368,8 +390,14 @@ async function writeBatch(
   dropSnapshot: number,
 ): Promise<void> {
   try {
+    if (LOG_FILE_OVERRIDE === undefined)
+      await fs.promises.mkdir(path.dirname(LOG_FILE), PRIVATE_FOLDER)
     await rotateLogFile(LOG_FILE)
-    await fs.promises.appendFile(LOG_FILE, formatBatch(batch, dropSnapshot))
+    await fs.promises.appendFile(
+      LOG_FILE,
+      formatBatch(batch, dropSnapshot),
+      APPEND_OPTIONS,
+    )
     droppedLines -= dropSnapshot
     retryDelayMs = 0
   } catch {
@@ -491,8 +519,14 @@ if (!isTestEnv) {
     if (inFlight || retryDelayMs || !hasPending()) return
     cancelFlushTimer()
     try {
+      if (LOG_FILE_OVERRIDE === undefined)
+        fs.mkdirSync(path.dirname(LOG_FILE), PRIVATE_FOLDER)
       rotateLogFileSync()
-      fs.appendFileSync(LOG_FILE, formatBatch(buffer, droppedLines))
+      fs.appendFileSync(
+        LOG_FILE,
+        formatBatch(buffer, droppedLines),
+        APPEND_OPTIONS,
+      )
       buffer = []
       bufferedBytes = 0
       droppedLines = 0

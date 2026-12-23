@@ -2,6 +2,12 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- On Linux, the log and the sidebar state are now kept in your own account instead of the shared `/tmp`, so several people can use the plugin on one computer: `~/.local/state/cortexkit/anthropic-auth/opencode-anthropic-auth.log` and `~/.local/state/cortexkit/anthropic-auth/sidebar-state.json` (under `$XDG_STATE_HOME` when set). Old files in `/tmp` are ignored. On macOS and Linux, only your account can read a new log.
+- The account menu in OpenCode 1 no longer shows the credential vault as available when its connection file belongs to another account or can be read by others. Connections already refused such a file.
+- Updated common-auth to 0.76.3. After a session, the locks of the account file are released at once, so the next start doesn't wait for them. A new usage reading is no longer missed when it's read at the moment it is being saved.
+
 ## 2.29.0
 
 - With extra usage off, a Claude login gets no more requests once a reply or a usage check shows that one of its included limits is used up: the 5-hour, the weekly, or a model's own weekly limit. Requests move to another login. If there is none, they are refused with the time of the reset; OpenCode 1 and Pi also name the limit. This holds in every routing mode, for cache warm-ups and Prime too, and the login is used again after the reset. An account chosen by shared routing is still used. (#1098)

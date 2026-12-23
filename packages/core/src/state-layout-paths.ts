@@ -6,6 +6,13 @@ import * as nodePath from 'node:path'
 
 import { getOpenCodeConfigDir } from './accounts.ts'
 import { parseJsonRedacted } from './json.ts'
+import { anthropicAuthStateRoot, type StatePathApi } from './state-root.ts'
+
+export {
+  anthropicAuthStateRoot,
+  type StatePathApi,
+  type StateRootInputs,
+} from './state-root.ts'
 
 /**
  * Where a dataset's machine-written files live.
@@ -75,42 +82,6 @@ export function recordProcessStateLayout(
 /** Forget every recorded layout decision; tests only. */
 export function resetProcessStateLayoutsForTests(): void {
   decidedLayouts.clear()
-}
-
-/** The `node:path` functions the pure helpers use; tests pass `path.win32`. */
-export type StatePathApi = Pick<typeof nodePath, 'join' | 'isAbsolute'>
-
-export interface StateRootInputs {
-  /** `XDG_STATE_HOME` exactly as read; undefined or empty means unset. */
-  xdgStateHome: string | undefined
-  /** Home directory used when `XDG_STATE_HOME` is unset or not usable. */
-  home: string
-  /**
-   * Use a relative `XDG_STATE_HOME` as given. The XDG base-directory rules say
-   * a relative value is invalid and must be ignored, which is the default and
-   * what the CLI diagnostics folder has always done. Host enrollment files and
-   * the RPC folder have always accepted a relative value, so they keep doing
-   * so: changing it would hide an existing enrollment.
-   */
-  acceptRelative?: boolean
-}
-
-/**
- * The CortexKit state root of anthropic-auth:
- * `<XDG_STATE_HOME or ~/.local/state>/cortexkit/anthropic-auth`. Enrollment
- * files, RPC port files, CLI diagnostics and relocated pool state all live
- * under it.
- */
-export function anthropicAuthStateRoot(
-  inputs: StateRootInputs,
-  pathApi: StatePathApi = nodePath,
-): string {
-  const { xdgStateHome, home, acceptRelative = false } = inputs
-  const base =
-    xdgStateHome && (acceptRelative || pathApi.isAbsolute(xdgStateHome))
-      ? xdgStateHome
-      : pathApi.join(home, '.local', 'state')
-  return pathApi.join(base, 'cortexkit', 'anthropic-auth')
 }
 
 function errorCode(error: unknown): unknown {

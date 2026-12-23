@@ -104,7 +104,14 @@ try {
 }
 `,
     ],
-    { cwd: import.meta.dir, stdout: 'pipe', stderr: 'pipe' },
+    {
+      cwd: import.meta.dir,
+      // Without this, Bun passes on the environment the test process started
+      // with, and the child would log to the real state folder.
+      env: process.env,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    },
   )
   const deadline = setTimeout(() => child.kill(), 15_000)
   try {

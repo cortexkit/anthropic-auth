@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import {
   mkdir,
+  mkdtemp,
   readdir,
   readFile,
   rm,
@@ -10,7 +11,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   formatQuota,
   quotaDisplayProjection,
@@ -32,8 +33,10 @@ import {
   formatQuotaRowLabel,
   getCollapsedAccounts,
   getCollapsedQuotaSummary,
+  getDefaultSidebarStateFile,
   getFableRecoverySummary,
   getSidebarState,
+  getSidebarStateFile,
   normalizeSidebarState,
   quotaLabelColumnWidth,
   resolveActiveAccount,
@@ -1537,6 +1540,52 @@ describe('normalizeSidebarState', () => {
     // Idempotent: normalizing again yields the same result
     expect(normalizeSidebarState(out)).toEqual(out)
   })
+})
+
+describe('default sidebar state file', () => {
+  test('is in the state folder on Linux and in the temp folder elsewhere', () => {
+    const at = (
+      platform: NodeJS.Platform,
+      env: NodeJS.ProcessEnv,
+      temp: string,
+    ) => getDefaultSidebarStateFile({ platform, env, temp })
+    const home = { HOME: '/home/a' }
+    const inHome =
+      '/home/a/.local/state/cortexkit/anthropic-auth/sidebar-state.json'
+    expect(at('linux', home, '/tmp')).toBe(inHome)
+    expect(at('linux', { ...home, XDG_STATE_HOME: '/s' }, '/tmp')).toBe(
+      '/s/cortexkit/anthropic-auth/sidebar-state.json',
+    )
+    // The server and the terminal interface can start in different folders.
+    expect(at('linux', { ...home, XDG_STATE_HOME: 's' }, '/tmp')).toBe(inHome)
+    const withState = { ...home, XDG_STATE_HOME: '/s' }
+    expect(at('darwin', withState, '/var/folders/a/T')).toBe(
+      '/var/folders/a/T/opencode-anthropic-auth/sidebar-state.json',
+    )
+    expect(at('win32', withState, 'C:\\Users\\a\\Temp')).toBe(
+      'C:\\Users\\a\\Temp\\opencode-anthropic-auth\\sidebar-state.json',
+    )
+  })
+
+  test.skipIf(process.platform === 'win32')(
+    'gets a private folder when the plugin creates it',
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), 'default-sidebar-state-'))
+      // The test preload restores these after each test.
+      delete process.env.OPENCODE_ANTHROPIC_AUTH_SIDEBAR_STATE_FILE
+      process.env.XDG_STATE_HOME = join(root, 'state')
+      process.env.TMPDIR = join(root, 'temp')
+      try {
+        const file = getSidebarStateFile()
+        expect(file.startsWith(`${root}/`)).toBe(true)
+        await setSidebarState({ ...DEFAULT_SIDEBAR_STATE, lastUpdated: 1 })
+        expect((await stat(file)).mode & 0o777).toBe(0o600)
+        expect((await stat(dirname(file))).mode & 0o777).toBe(0o700)
+      } finally {
+        await rm(root, { recursive: true, force: true })
+      }
+    },
+  )
 })
 
 describe('getSidebarState malformed file round-trip', () => {

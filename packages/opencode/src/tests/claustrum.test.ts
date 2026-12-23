@@ -30,6 +30,25 @@ const baseStorage = (): AccountStorage => ({
   ],
 })
 
+/** A file the vault client accepts: valid fields, closed to other accounts. */
+async function writeConnection(
+  path: string,
+  fields: Record<string, unknown> = {},
+) {
+  await writeFile(
+    path,
+    JSON.stringify({
+      schema: 1,
+      wire_version: 2,
+      key: Array.from('bearer-secret'.padEnd(32, '!'), (c) => c.charCodeAt(0)),
+      daemon_id: Array(16).fill(7),
+      endpoints: [{ host: '127.0.0.1', port: 8757 }],
+      ...fields,
+    }),
+    { mode: 0o600 },
+  )
+}
+
 beforeEach(async () => {
   tempDir = await mkdtemp(join(tmpdir(), 'anthropic-auth-claustrum-'))
 })
@@ -41,18 +60,12 @@ afterEach(async () => {
 describe('Claustrum connection detection', () => {
   test('reports an available connection without projecting its bearer key', async () => {
     const path = join(tempDir, 'subc-connection.json')
-    await writeFile(
-      path,
-      JSON.stringify({
-        schema: 1,
-        wire_version: 2,
-        key: 'bearer-secret',
-        endpoints: [
-          { host: '127.0.0.1', port: 8757 },
-          { host: '[::1]', port: 8757 },
-        ],
-      }),
-    )
+    await writeConnection(path, {
+      endpoints: [
+        { host: '127.0.0.1', port: 8757 },
+        { host: '[::1]', port: 8757 },
+      ],
+    })
 
     const result = await detectClaustrumConnection(path)
 
@@ -65,7 +78,6 @@ describe('Claustrum connection detection', () => {
         { host: '[::1]', port: 8757 },
       ],
     })
-    expect(JSON.stringify(result)).not.toContain('bearer-secret')
     expect('key' in result).toBe(false)
   })
 
@@ -91,7 +103,7 @@ describe('Claustrum connection detection', () => {
 
   test('reports malformed JSON and invalid shape distinctly from absence', async () => {
     const path = join(tempDir, 'malformed.json')
-    await writeFile(path, '{"schema":1,"wire_version":"2"}')
+    await writeConnection(path, { wire_version: '2' })
 
     const result = await detectClaustrumConnection(path)
 
@@ -101,7 +113,9 @@ describe('Claustrum connection detection', () => {
   test('does not expose parser text from malformed secret-bearing JSON', async () => {
     const path = join(tempDir, 'secret-bearing-malformed.json')
     const canary = 'CANARYSECRET'
-    await writeFile(path, `{"schema":1,"key":ckh_${canary}}`)
+    await writeFile(path, `{"schema":1,"key":ckh_${canary}}`, {
+      mode: 0o600,
+    })
 
     const result = await detectClaustrumConnection(path)
 
@@ -111,10 +125,7 @@ describe('Claustrum connection detection', () => {
 
   test('rejects an empty endpoint list as malformed', async () => {
     const path = join(tempDir, 'empty-endpoints.json')
-    await writeFile(
-      path,
-      JSON.stringify({ schema: 1, wire_version: 2, endpoints: [] }),
-    )
+    await writeConnection(path, { endpoints: [] })
 
     const result = await detectClaustrumConnection(path)
 
@@ -123,14 +134,9 @@ describe('Claustrum connection detection', () => {
 
   test('rejects an endpoint with an invalid port as malformed', async () => {
     const path = join(tempDir, 'invalid-endpoint.json')
-    await writeFile(
-      path,
-      JSON.stringify({
-        schema: 1,
-        wire_version: 2,
-        endpoints: [{ host: '127.0.0.1', port: '8757' }],
-      }),
-    )
+    await writeConnection(path, {
+      endpoints: [{ host: '127.0.0.1', port: '8757' }],
+    })
 
     const result = await detectClaustrumConnection(path)
 
@@ -139,21 +145,16 @@ describe('Claustrum connection detection', () => {
 
   test('reads the explicitly configured connection path', async () => {
     const configuredPath = join(tempDir, 'configured.json')
-    await writeFile(
-      configuredPath,
-      JSON.stringify({
-        schema: 7,
-        wire_version: 9,
-        endpoints: [{ host: 'vault.test', port: 1234 }],
-      }),
-    )
+    await writeConnection(configuredPath, {
+      endpoints: [{ host: 'vault.test', port: 1234 }],
+    })
 
     const result = await detectClaustrumConnection(configuredPath)
 
     expect(result).toEqual({
       status: 'available',
-      schema: 7,
-      wireVersion: 9,
+      schema: 1,
+      wireVersion: 2,
       endpoints: [{ host: 'vault.test', port: 1234 }],
     })
   })

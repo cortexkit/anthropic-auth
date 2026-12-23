@@ -444,6 +444,7 @@ export * from './state-layout-decision.ts'
 export * from './state-layout-errors.ts'
 export * from './state-layout-paths.ts'
 export * from './state-layout-restore.ts'
+export * from './state-root.ts'
 export * from './sticky-routing.ts'
 export type { IncompleteStreamDiagnostics } from './stream-completion.ts'
 export {
