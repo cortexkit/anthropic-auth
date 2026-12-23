@@ -15476,6 +15476,7 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       id: string,
       left: Partial<Record<LimitWindow, number>> = {},
       checkedAt = Date.now(),
+      fiveHourReset = resetSeconds * 1000,
     ) => {
       const save = async (quota: core.OAuthQuotaSnapshot) => {
         if (options.local) {
@@ -15497,7 +15498,9 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
         checkedAt,
         remainingPercent: left[name] ?? 50,
         usedPercent: 100 - (left[name] ?? 50),
-        resetsAt: new Date(resetSeconds * 1000).toISOString(),
+        resetsAt: new Date(
+          name === '5h' ? fiveHourReset : resetSeconds * 1000,
+        ).toISOString(),
       })
       expect(
         await save({
@@ -15872,6 +15875,72 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
     },
   )
 
+  type Settings = Parameters<
+    Parameters<Setup['fixture']['runtime']['updateSettings']>[0]
+  >[0]
+  const RULES = {
+    floor: (settings: Settings) => ({
+      ...settings,
+      quota: {
+        enabled: true,
+        minimumRemaining: { five_hour: 5, seven_day: 5 },
+      },
+    }),
+    killswitch: (settings: Settings) => ({
+      ...settings,
+      killswitch: { enabled: true },
+    }),
+  }
+
+  test.each([
+    ['an old zero that has reset', true],
+    ['floor', true],
+    ['killswitch', false],
+  ] as const)(
+    'sticky-balanced and failing checks: %s',
+    async (rule, serves) => {
+      const f = await limitSetup('sticky-balanced')
+      if (rule in RULES)
+        await f.fixture.runtime.updateSettings(
+          RULES[rule as keyof typeof RULES],
+        )
+      expect((await served(f, '7d')).login).toBe('main')
+      if (!(rule in RULES)) {
+        offsetMs = 60_000
+        await f.publish(
+          f.idOf('fallback'),
+          { '5h': 0 },
+          Date.now(),
+          Date.now() + 30 * 60_000,
+        )
+      }
+      f.answerChecks(() => new Response('forbidden', { status: 403 }))
+      offsetMs = 45 * 60_000
+      const { login, refused } = await f.attempt()
+      if (serves) expect(login).toBe('fallback')
+      else expect(refused).toStartWith('HTTP 429')
+    },
+  )
+
+  test('a check that ends while routing is asked counts for this request', async () => {
+    let left = 0
+    const f = await limitSetup('main-first', {
+      single: true,
+      pollWindow: '7d',
+      pollLeft: () => left,
+    })
+    await f.fixture.runtime.updateSettings(RULES.floor)
+    offsetMs = 4 * 60_000
+    await served(f, '7d')
+    left = 100
+    waitRecorder(async () => {
+      await Bun.sleep(100)
+      return null
+    })
+    offsetMs = 6 * 60_000
+    expect(await f.attempt()).toMatchObject({ login: 'main' })
+  })
+
   test('a refusal-fallback round ends when the replacing model is used up', async () => {
     const opus = 'claude-opus-5-5'
     const f = await limitSetup('main-first', { single: true })
@@ -15904,6 +15973,7 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       expect(f.polls).toHaveLength(checks)
     }
     // As a request's own check, it may be answered by the vault's quota monitor.
+    expect(fetchQuota).toHaveBeenCalled()
     for (const args of fetchQuota.mock.calls) expect(args[4]).toBe('admission')
   })
 

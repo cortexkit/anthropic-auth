@@ -2675,6 +2675,7 @@ export function createNativeAnthropicSource(
         if (refreshed) snapshot = await readSnapshot(signal, modelID)
         active.signal.throwIfAborted()
       }
+      const usedUpAtStart = confirmedRefusals.usedUpAccounts(snapshot, modelID)
       const retryReason = input.rerouteFrom?.limit.reason
       if (
         retryReason &&
@@ -3251,13 +3252,17 @@ export function createNativeAnthropicSource(
           )
         ) {
           includedRechecked = true
+          const freed = await recheckIncluded(
+            snapshot,
+            modelID,
+            signal,
+            !input.localLimit && !!paidCandidate(input, snapshot),
+          )
+          // A check beside this request can also have ended before this one.
+          const usedUp = confirmedRefusals.usedUpAccounts(snapshot, modelID)
           if (
-            await recheckIncluded(
-              snapshot,
-              modelID,
-              signal,
-              !input.localLimit && !!paidCandidate(input, snapshot),
-            )
+            freed ||
+            [...usedUpAtStart.keys()].some((id) => !usedUp.has(id))
           ) {
             snapshot = await readSnapshot(signal, modelID)
             active.signal.throwIfAborted()
@@ -3386,8 +3391,14 @@ export function createNativeAnthropicSource(
           []
         const exhaustedIds = new Set<string>()
         const usedUpAccountIds = new Set(
-          oauth
-            .filter((row) => includedBlocker(input, row, snapshot, modelID))
+          // Not `oauth`: a floor already left out a login at 0% there.
+          snapshot.accounts
+            .filter(
+              (row) =>
+                row.type === 'oauth' &&
+                nativeAccountCanServe(row) &&
+                includedBlocker(input, row, snapshot, modelID),
+            )
             .map((row) => row.id),
         )
         const usable = oauth.filter((account) => {
@@ -3637,9 +3648,9 @@ export function createNativeAnthropicSource(
             )
               complete = false
           }
-          if (unreadAccount()) resetAt = undefined
           return {
-            resetAt,
+            // The reset still sets the pace, but it may not be the earliest.
+            resetAt: unreadAccount() ? undefined : resetAt,
             retryAfterSeconds: quotaRefusalRetryAfterSeconds({
               resetAt,
               storage: snapshot.policyStorage,
