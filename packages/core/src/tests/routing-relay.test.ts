@@ -1593,6 +1593,176 @@ test('continue after a limit with no in-request capacity wait surfaces a concurr
   expect(relay.admitted('session', otherLogin)).toBe(false)
 })
 
+const savedReset = (clock: RoutingWaitClock) => ({
+  refused: {
+    code: 'concurrency_full',
+    resets_at_ms: clock.now() + 5_000,
+    reason: 'saved_reset',
+  },
+})
+
+function continueQuestion(
+  answers: ((clock: RoutingWaitClock) => unknown)[],
+  options: Partial<
+    Parameters<ReturnType<typeof createRoutingRelay>['continueAfterLimit']>[4]
+  > = {},
+) {
+  const { clock, sleeps } = fakeClock()
+  const asks: Record<string, unknown>[] = []
+  const reports: Record<string, unknown>[] = []
+  const notices: string[] = []
+  globals[key] = () => ({
+    accountFor: async (ask: Record<string, unknown>) => {
+      asks.push(ask)
+      return answers.shift()?.(clock)
+    },
+    report: (report: Record<string, unknown>) => reports.push(report),
+  })
+  const relay = createRoutingRelay(undefined, {
+    ...clock,
+    // The deadline that runs beside an offer refresh is not a pause.
+    sleep: (ms, signal) =>
+      ms > 10_000 ? new Promise(() => {}) : clock.sleep(ms, signal),
+  })
+  const answer = relay.continueAfterLimit(
+    'session',
+    'model',
+    [failedLogin, otherLogin],
+    sevenDayExhausted,
+    {
+      capacityWait: { maxInRequestMs: 240_000, stopWithinBudget: true },
+      onCapacityWait: (notice) => {
+        notices.push(notice ?? 'full')
+        return () => notices.push('clear')
+      },
+      ...options,
+    },
+  )
+  void answer.catch(() => {})
+  return { answer, asks, clock, notices, relay, reports, sleeps }
+}
+
+test('continue after a limit waits for a saved reset, asks the same question and says so', async () => {
+  const before = Date.now()
+  const f = continueQuestion([
+    savedReset,
+    savedReset,
+    savedReset,
+    () => failedWire,
+  ])
+  const choice = await f.answer
+  expect(choice).toMatchObject(failedWire)
+  expect(choice?.waitedSinceMs).toBeGreaterThanOrEqual(before)
+  expect(f.relay.admittedAfterWait('session', failedLogin)).toBe(true)
+  expect(f.relay.admittedAfterWait('session', otherLogin)).toBe(false)
+  expect(f.sleeps).toEqual([5_000, 5_000, 5_000])
+  expect(f.asks).toHaveLength(4)
+  expect(f.asks).toEqual(Array(4).fill(f.asks[0]))
+  expect(f.notices).toEqual(['saved_reset', 'clear'])
+  await flushReports()
+  expect(f.reports).toEqual([
+    {
+      kind: 'wait',
+      phase: 'start',
+      wait_id: expect.any(String),
+      reason: 'account_limit',
+      next_ms: 1_800_000_005_000,
+      message:
+        'Every Claude account is at its limit. Waiting up to a minute for a saved reset.',
+    },
+    expect.objectContaining({ phase: 'end', outcome: 'resumed' }),
+  ])
+})
+
+test('a wait on a full pool keeps its own notice and sends no wait report', async () => {
+  const f = continueQuestion([
+    (clock) => capacityRefusal(clock.now() + 5_000),
+    savedReset,
+    (clock) => capacityRefusal(clock.now() + 5_000),
+    () => otherWire,
+  ])
+  await f.answer
+  expect(f.notices).toEqual([
+    'full',
+    'clear',
+    'saved_reset',
+    'clear',
+    'full',
+    'clear',
+  ])
+  const only = continueQuestion([
+    (clock) => capacityRefusal(clock.now() + 5_000),
+    () => otherWire,
+  ])
+  await only.answer
+  await flushReports()
+  expect(only.reports).toEqual([])
+})
+
+test.each([
+  {
+    outcome: 'a final refusal',
+    answers: [
+      savedReset,
+      () => ({ refused: { code: 'account_limit_exhausted' } }),
+    ],
+    error: { code: 'account_limit_exhausted' },
+  },
+  {
+    outcome: 'silence until the bound',
+    answers: [savedReset],
+    error: { code: 'concurrency_full' },
+  },
+])(
+  'a wait after a limit ends with $outcome and no local choice',
+  async ({ answers, error }) => {
+    const f = continueQuestion([...answers])
+    await expect(f.answer).rejects.toMatchObject({
+      name: 'RoutingRefusalError',
+      ...error,
+    })
+    expect(f.clock.now()).toBeLessThanOrEqual(1_800_000_240_000)
+    // Without an override the session's reports go on: routing is in charge.
+    expect(f.relay.shouldReport('session')).toBe(true)
+    await flushReports()
+    expect(f.reports.at(-1)).toMatchObject({
+      phase: 'end',
+      outcome: 'abandoned',
+    })
+  },
+)
+
+test('a changed offer during a wait after a limit gets a new question id, an unchanged one keeps it', async () => {
+  const joined = { accountIdentity: 'joined', credentialId: 'joined-cred' }
+  const offers = [
+    [failedLogin, otherLogin],
+    [failedLogin, otherLogin, joined],
+    [failedLogin, otherLogin, joined],
+  ]
+  const f = continueQuestion(
+    [
+      savedReset,
+      savedReset,
+      // Silence after the new question still means waiting, not a local choice.
+      () => undefined,
+      () => ({ account_id: 'joined', credential_id: 'joined-cred' }),
+    ],
+    {
+      refreshSelectionOffer: async () => ({ candidates: offers.shift() ?? [] }),
+    },
+  )
+  const choice = await f.answer
+  const ids = f.asks.map((ask) => ask.request_id)
+  expect(ids[1]).toBe(ids[0])
+  expect(ids[2]).not.toBe(ids[0])
+  expect(ids[3]).toBe(ids[2])
+  expect(f.asks[3]).toMatchObject({
+    mode: 'continue',
+    exhausted: f.asks[0]?.exhausted,
+  })
+  expect(choice?.question.requestId).toBe(String(ids[2]))
+})
+
 const resetSecs = 1_800_003_600
 const exhaustedReports = (reports: Record<string, unknown>[]) =>
   reports.filter((report) => report.outcome === 'exhausted')

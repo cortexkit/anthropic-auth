@@ -173,6 +173,10 @@ function confirmedQuotaBlocked(
   )
 }
 
+/** An answer that ended a wait for an account, not a hold on one. */
+const endedWait = (choice?: RoutingChoice) =>
+  choice?.waitedSinceMs !== undefined && !choice.hold
+
 function requestPolicy(
   routeId: string,
   modelId?: string,
@@ -197,15 +201,18 @@ function requestPolicy(
       backgroundQuotaBlocked(confirmedRefusals, account, current, modelId)
     )
       return { status: 'blocked', reason: 'quota-ineligible' }
-    const usage = foreground
-      ? foregroundQuota(
-          confirmedRefusals,
-          account,
-          current,
-          modelId,
-          routingChoice,
-        )
-      : undefined
+    // Routing took the login back after a newer reading, so an earlier refusal
+    // of its extra usage is out of date too.
+    const usage =
+      foreground && !endedWait(heldChoice)
+        ? foregroundQuota(
+            confirmedRefusals,
+            account,
+            current,
+            modelId,
+            routingChoice,
+          )
+        : undefined
     if (usage?.blocked) return { status: 'blocked', reason: 'quota-ineligible' }
     if (usage?.extra) return { status: 'allowed' }
     if (
@@ -656,7 +663,9 @@ export class PiNativeRuntime {
   ): Promise<PiNativeAttempt> {
     const background = intent === 'cachekeep'
     const heldChoice =
-      !background && resumeRoutingHold && routingChoice?.hold
+      !background &&
+      resumeRoutingHold &&
+      (routingChoice?.hold || endedWait(routingChoice))
         ? routingChoice
         : undefined
     const runtime = await this.service()
@@ -692,7 +701,8 @@ export class PiNativeRuntime {
         }),
         ...(useExtraUsage &&
           intent === 'foreground' &&
-          sameLogin && {
+          sameLogin &&
+          !endedWait(heldChoice) && {
             extraUsage: this.foregroundQuota(row, view, modelId, routingChoice)
               ?.extra,
           }),
@@ -847,7 +857,9 @@ export class PiNativeRuntime {
     // A rotated credential for a send under an accepted routing hold is still
     // that send's login, so it is admitted under the hold like authorize().
     const heldChoice =
-      resumeRoutingHold && routingChoice?.hold ? routingChoice : undefined
+      resumeRoutingHold && (routingChoice?.hold || endedWait(routingChoice))
+        ? routingChoice
+        : undefined
     const runtime = await this.service()
     const policy = requestPolicy(
       routeId,
@@ -1150,6 +1162,11 @@ export class PiNativeRuntime {
       routingChoice,
       quota,
     )
+  }
+
+  /** A refusal newer than `sinceMs` that keeps the login from serving. */
+  refusedSince(account: NativeAccountView, modelId: string, sinceMs: number) {
+    return this.confirmedRefusals.refusedSince(account, modelId, sinceMs)
   }
 
   confirmedQuotaBlocked(

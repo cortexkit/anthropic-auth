@@ -133,7 +133,7 @@ import {
   type RefusalFallbackRoundInput,
   type RefusalFallbackRoundPlan,
   type RoutingChoice,
-  RoutingRefusalError,
+  type RoutingWaitNotice,
   raceWithSignal,
   readSessionCachePolicy,
   readUnreadLogins,
@@ -150,6 +150,7 @@ import {
   routingSend,
   routingWarmCredential,
   runWithRequestSignal,
+  SAVED_RESET_WAIT_MESSAGE,
   SERVER_SIDE_FALLBACK_BETA,
   STICKY_ROUTING_MAIN_ACCOUNT_ID,
   type StickyQuotaBlocker,
@@ -3769,6 +3770,9 @@ type PiRoutingState = {
   overageRefused?: Set<string>
   attemptedPaid?: Set<string>
   askedInStream?: boolean
+  // Logins this request took back after a wait for an account. A second
+  // refusal is new, so the request doesn't take them back again.
+  reopenedLogins?: Set<string>
   recordHeldFailure?: (
     response: Response,
     login?: PiRoutingLogin,
@@ -3792,7 +3796,7 @@ type PiFallbackOptions = {
   onResolvedToolNames?: (toolNames: ReadonlyMap<string, string>) => void
   onForkEffortApplied?: (effort: PiForkEffortHint | undefined) => void
   onThreadPrepared?: (fail: () => void) => void
-  onCapacityWait?: (reason?: 'selection') => () => void
+  onCapacityWait?: (reason?: RoutingWaitNotice) => () => void
   routingRelay?: ReturnType<typeof createRoutingRelay>
   routingState?: PiRoutingState
   now?: () => number
@@ -3900,6 +3904,45 @@ async function executeWithFallback(
   const wasRemoved = (account: PiRoutingLogin) =>
     routingState.overageRefused?.has(piTriedLoginKey(account)) ||
     (sharedRouting && removedLogins()?.has(piRoutingLoginKey(account)))
+  /**
+   * Whether routing let this request wait and then named the login from a newer
+   * reading, so limits this host recorded before that no longer block it.
+   */
+  const reopens = (choice: RoutingChoice, account: NativeAccountView) =>
+    !sdkWarm &&
+    !options.laneStart &&
+    !choice.hold &&
+    choice.waitedSinceMs !== undefined &&
+    routingChoiceMatches(choice, account) &&
+    !routingState.reopenedLogins?.has(piRoutingLoginKey(account)) &&
+    !native.refusedSince(account, options.model.id, choice.waitedSinceMs)
+  /**
+   * The admission past those limits, for one send on the login. Without such a
+   * limit there is nothing to pass, unless the login just refused this request.
+   */
+  const reopen = (
+    choice: RoutingChoice | undefined,
+    id: string,
+    justRefused = false,
+  ) => {
+    const account = accountView(id)
+    if (!choice || !account || !reopens(choice, account)) return undefined
+    if (
+      !justRefused &&
+      !native.confirmedQuotaBlocked(
+        account,
+        snapshot,
+        options.model.id,
+        true,
+      ) &&
+      !native.foregroundQuota(account, snapshot, options.model.id, choice)
+        ?.blocked
+    )
+      return undefined
+    routingState.reopenedLogins ??= new Set()
+    routingState.reopenedLogins.add(piRoutingLoginKey(account))
+    return { used: false }
+  }
   const removeLogin = (account: PiRoutingLogin | undefined) =>
     removePiRoutingLogin(
       retryKey,
@@ -4841,7 +4884,8 @@ async function executeWithFallback(
           routingChoiceMatches(advice, account) &&
           (sdkWarm
             ? !warmQuotaBlocked(account, quota)
-            : !native.foregroundQuota(
+            : reopens(advice, account) ||
+              !native.foregroundQuota(
                 account,
                 snapshot,
                 options.model.id,
@@ -5080,7 +5124,11 @@ async function executeWithFallback(
         }
       }
       selectRefusalLogin(route.id)
-      const sendRoute = (selected: PiStickyRoute, choice?: RoutingChoice) => {
+      const sendRoute = (
+        selected: PiStickyRoute,
+        choice?: RoutingChoice,
+        admission = reopen(choice, selected.id),
+      ) => {
         servedLogin = undefined
         servedTimes = undefined
         routingState.pendingStickyRefusal = undefined
@@ -5092,6 +5140,7 @@ async function executeWithFallback(
             choice?.account_id ?? accountView(selected.id)?.accountIdentity,
           expectedCredentialId: piCredentialId(accountView(selected.id)),
           routingChoice: choice,
+          routingHoldAdmission: admission,
           onResponseLogin: (login, times) => {
             servedLogin = login
             servedTimes = times
@@ -5226,6 +5275,7 @@ async function executeWithFallback(
         selected: PiStickyRoute,
         pending: Response,
         onPlaced?: () => void,
+        admission?: ReturnType<typeof reopen>,
       ) => {
         const replacement = await router.resolve({
           sessionId,
@@ -5250,12 +5300,20 @@ async function executeWithFallback(
         routingState.advice = Promise.resolve(answer)
         void pending.body?.cancel().catch(() => {})
         clearPiStickyQuotaRetries(options.storagePath, sessionId)
-        const response = await sendRoute(selected, answer)
+        const response = await sendRoute(selected, answer, admission)
         // A routed replacement uses the same return path as a local migration.
         // Only record its failure for the host's next invocation.
         await recordReplacementFailure(selected, servedLogin, response)
         return hostRetryResponse(response)
       }
+      const inStreamOffer = (candidates: NativeAccountView[]) => ({
+        candidates,
+        warmCredentialId: routingWarmCredential(
+          candidates,
+          resolution?.assignment,
+          sessionId,
+        ),
+      })
       const resolveInStreamAnswer = async (
         answer: RoutingChoice,
         candidates: NativeAccountView[],
@@ -5422,7 +5480,7 @@ async function executeWithFallback(
             piRoutingLoginKey(placed) !== piRoutingLoginKey(failed)
           )
             await refreshRoutingSnapshot()
-          const candidates = routingOffers()
+          let candidates = routingOffers()
           const signal = options.streamOptions?.signal
           let answer: RoutingChoice | undefined
           try {
@@ -5441,7 +5499,14 @@ async function executeWithFallback(
                   }),
               },
               {
-                capacityWait: { maxInRequestMs: 0 },
+                capacityWait: 'wait',
+                maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
+                onCapacityWait: options.onCapacityWait,
+                refreshSelectionOffer: async () => {
+                  await refreshRoutingSnapshot()
+                  candidates = routingOffers()
+                  return inStreamOffer(candidates)
+                },
                 step,
                 signal,
                 warmCredentialId: routingWarmCredential(
@@ -5452,20 +5517,28 @@ async function executeWithFallback(
               },
             )
           } catch (error) {
+            // A refusal from routing ends the turn, as before the first send.
+            // As a 429 response Pi would retry it and ask routing again.
             void preflight.body?.cancel().catch(() => {})
-            if (error instanceof RoutingRefusalError) return error.response()
             throw error
           }
           const answeredFailed = answer && routingChoiceMatches(answer, failed)
+          const refusedLogin =
+            answer &&
+            answeredFailed &&
+            candidates.find((account) => routingChoiceMatches(answer, account))
+          // Routing waited and then named the refused login: it is open again.
+          const failedReopened =
+            !!answer && !!refusedLogin && reopens(answer, refusedLogin)
           if (
             answer &&
             (answeredFailed
-              ? !!answer.hold || decision.action === 'hold'
+              ? !!answer.hold || decision.action === 'hold' || failedReopened
               : !answer.hold)
           ) {
             const admitted = await resolveInStreamAnswer(answer, candidates)
             if (admitted) {
-              if (answeredFailed) {
+              if (answeredFailed && !failedReopened) {
                 routingState.advice = Promise.resolve(answer)
                 routingState.recordHeldFailure = (response, login) =>
                   recordReplacementFailure(admitted, login, response)
@@ -5487,6 +5560,10 @@ async function executeWithFallback(
                   answer,
                   admitted,
                   preflight,
+                  undefined,
+                  failedReopened
+                    ? reopen(answer, admitted.id, true)
+                    : undefined,
                 )
                 if (replacement) return replacement
               }
@@ -5530,12 +5607,14 @@ async function executeWithFallback(
           if (!deferRemoval) removeLogin(failed)
           if (!routingState.askedInStream) {
             await refreshRoutingSnapshot()
-            const candidates = routingOffers().filter(
-              (account) =>
-                !deferRemoval ||
-                !failed ||
-                piRoutingLoginKey(account) !== piRoutingLoginKey(failed),
-            )
+            const remainingOffers = () =>
+              routingOffers().filter(
+                (account) =>
+                  !deferRemoval ||
+                  !failed ||
+                  piRoutingLoginKey(account) !== piRoutingLoginKey(failed),
+              )
+            let candidates = remainingOffers()
             if (candidates.some((account) => account.accountIdentity)) {
               routingState.askedInStream = true
               let answer: RoutingChoice | undefined
@@ -5547,7 +5626,15 @@ async function executeWithFallback(
                   {
                     requestId: randomUUID(),
                     step,
-                    capacityWait: { maxInRequestMs: 0 },
+                    capacityWait: 'wait',
+                    maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
+                    onCapacityWait: options.onCapacityWait,
+                    afterRefusal: true,
+                    refreshSelectionOffer: async () => {
+                      await refreshRoutingSnapshot()
+                      candidates = remainingOffers()
+                      return inStreamOffer(candidates)
+                    },
                     signal,
                     warmCredentialId: routingWarmCredential(
                       candidates,
@@ -5558,8 +5645,6 @@ async function executeWithFallback(
                 )
               } catch (error) {
                 void pending.body?.cancel().catch(() => {})
-                if (error instanceof RoutingRefusalError)
-                  return error.response()
                 throw error
               }
               if (answer && !answer.hold) {
@@ -6112,11 +6197,13 @@ export function streamCortexKitAnthropic(
         requestRemovedLogins:
           piRemovalTurn(context) === undefined ? new Set<string>() : undefined,
         onCapacityWait: setWorkingMessage
-          ? (reason?: 'selection') => {
+          ? (reason?: RoutingWaitNotice) => {
               setWorkingMessage(
-                reason === 'selection'
-                  ? 'Waiting for routing to choose an account (Esc to cancel)'
-                  : 'Waiting for a free account slot (Esc to cancel)',
+                reason === 'saved_reset'
+                  ? `${SAVED_RESET_WAIT_MESSAGE} (Esc to cancel)`
+                  : reason === 'selection'
+                    ? 'Waiting for routing to choose an account (Esc to cancel)'
+                    : 'Waiting for a free account slot (Esc to cancel)',
               )
               return () =>
                 setWorkingMessage(piRefusalRoundStatus(noticeSession))

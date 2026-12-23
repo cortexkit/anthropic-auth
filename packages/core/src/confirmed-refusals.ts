@@ -492,6 +492,24 @@ export class ConfirmedRefusals {
     return this.blockerIn(this.logins, login, model, quota, now)
   }
 
+  /** Like `blocker`, but only a refusal newer than `sinceMs` counts. */
+  refusedSince(
+    account: NativeAccountView,
+    model: string | undefined,
+    sinceMs: number,
+    now = Date.now(),
+  ) {
+    return this.blockerIn(
+      this.logins,
+      confirmedRefusalLogin(account),
+      model,
+      account.quota,
+      now,
+      undefined,
+      sinceMs,
+    )
+  }
+
   private blockerIn(
     logins: Map<string, Map<WindowKind, Refusal>>,
     login: string | undefined,
@@ -499,6 +517,7 @@ export class ConfirmedRefusals {
     quota: OAuthQuotaSnapshot | undefined,
     now: number,
     confirmedReasons?: Set<StickyQuotaBlocker['reason']>,
+    sinceMs = -Infinity,
   ): StickyQuotaExhaustion | undefined {
     if (login === undefined) return undefined
     const windows = logins.get(login)
@@ -528,7 +547,7 @@ export class ConfirmedRefusals {
         windows.delete(kind)
         continue
       }
-      if (!covers(kind, family)) continue
+      if (!covers(kind, family) || refusal.recordedAt <= sinceMs) continue
       const reason =
         kind === '5h'
           ? 'five-hour'

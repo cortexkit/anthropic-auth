@@ -23,6 +23,8 @@ import { loginOc2 } from './opencode2-login'
 import {
   fixturePolicy,
   replacementFixtureToken,
+  secondFixtureIdentity,
+  secondFixtureToken,
 } from './refusal-fixture-policy'
 import {
   type Env,
@@ -151,6 +153,7 @@ export async function startOc2(fixture: HostFixture): Promise<HostSession> {
     env.ANTHROPIC_AUTH_SETTINGS_FILE,
   )
   if (fixture.relay) await policy.relay(fixture.relay)
+  if (fixture.secondAccount) await policy.addSecondAccount()
   const newer = fixture.overlap ? newerPrimaryControl(directory) : undefined
   const native = pathToFileURL(
     join(repo, 'packages/opencode/dist/v2/server.js'),
@@ -169,7 +172,7 @@ export async function startOc2(fixture: HostFixture): Promise<HostSession> {
     `import native, { setupAnthropicAuth } from ${JSON.stringify(native)};
 import { appendFileSync } from 'node:fs';
 ${newer?.source ?? ''}
- ${routingCaptureSource(fixture.routingCapture)}
+ ${routingCaptureSource(fixture.routingCapture, fixture.routingAnswers)}
  globalThis[Symbol.for('cortexkit.anthropic-auth.test-oauth-loopback-origin')] = ${JSON.stringify(origin)};
  globalThis[Symbol.for('cortexkit.anthropic-auth.test-only.relay-account-home')] = 'unchecked';
  export default { ...native, async setup(ctx) {
@@ -219,6 +222,7 @@ ${newer?.source ?? ''}
     local: {
       refreshToken: async () => { throw new Error('Unexpected fixture refresh'); },
       resolveIdentity: async token => {
+         if (token === ${JSON.stringify(secondFixtureToken)}) return { accountUuid: ${JSON.stringify(secondFixtureIdentity)}, deviceId: 'fixture', sessionId: 'fixture' };
          if (!${JSON.stringify([oc2Token, replacementFixtureToken])}.includes(token)) throw new Error('Unexpected fixture token');
         return { accountUuid: ${JSON.stringify(oc2Identity)}, deviceId: 'fixture', sessionId: 'fixture' };
       },
@@ -443,6 +447,7 @@ ${newer?.source ?? ''}
       compact: () => queue('compact', {}, 'compaction'),
       newerPrimary: newer?.send,
       policy,
+      interrupt: () => post(`/api/session/${id}/interrupt`),
       async prompt(text) {
         const raw = await run(
           [
@@ -536,7 +541,7 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
 `
         : "import { existsSync, readFileSync, unlinkSync } from 'node:fs';"
     }
- ${routingCaptureSource(fixture.routingCapture)}
+ ${routingCaptureSource(fixture.routingCapture, fixture.routingAnswers)}
   export default async function (pi) {
    globalThis[Symbol.for('cortexkit.anthropic-auth.test-only.relay-account-home')] = 'unchecked';
    const file = ${JSON.stringify(edit)};
@@ -558,7 +563,7 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
     ${fixture.relay ? `if (url.origin === ${JSON.stringify(fixture.relay.url)} && url.pathname === '/' && headers.get('x-relay-token') === ${JSON.stringify(fixture.relay.token)}) return send(input, init);` : ''}
     const official = url.origin === 'https://api.anthropic.com' && url.pathname === '/v1/messages';
     const auth = headers.get('authorization');
-    if (!official || !${JSON.stringify(['Bearer sk-ant-oat01-pi-host-fixture-access', `Bearer ${replacementFixtureToken}`])}.includes(auth))
+    if (!official || !${JSON.stringify(['Bearer sk-ant-oat01-pi-host-fixture-access', `Bearer ${replacementFixtureToken}`, `Bearer ${secondFixtureToken}`])}.includes(auth))
       throw new Error('Unexpected non-fixture Pi fetch: ' + url.href);
     return send(new URL(url.pathname + url.search, mock), init);
   };
@@ -613,6 +618,7 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
   )
   const policy = fixturePolicy(paths, 'pi', env.ANTHROPIC_AUTH_SETTINGS_FILE)
   if (fixture.relay) await policy.relay(fixture.relay)
+  if (fixture.secondAccount) await policy.addSecondAccount()
   const waitForTrackedPrefix = async () => {
     const store = cacheKeepStoreDirectory(
       paths.storageId,
@@ -728,6 +734,10 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
           if (event.type === 'agent_end') return readOutcome(events)
         }
       },
+      async interrupt() {
+        await child.stdin.write(`${JSON.stringify({ type: 'abort' })}\n`)
+        await child.stdin.flush()
+      },
       close,
     }
   }
@@ -741,6 +751,7 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
       await writeFile(edit, JSON.stringify([from, to]))
     },
     prompt: (text) => rpc.prompt(text),
+    interrupt: () => rpc.interrupt(),
     waitForTrackedPrefix,
     close: () => rpc.close(),
     async restart() {

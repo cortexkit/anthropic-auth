@@ -576,7 +576,10 @@ describe('OC2 shared routing relay', () => {
     fallbackOn,
     rounds,
     fetch: hostFetch,
+    pauses,
   }: {
+    // Routing pauses that pass at once instead of waiting for advance().
+    pauses?: number[]
     mode?: 'sticky-balanced' | 'main-first'
     maxSameAccountWait?: 'max'
     spare?: boolean
@@ -631,7 +634,7 @@ describe('OC2 shared routing relay', () => {
           : snapshot
       },
     }
-    const clock = capacityClock()
+    const clock = capacityClock(pauses)
     const order: string[] = []
     const createRelay = core.createRoutingRelay
     const relay = createRelay(
@@ -666,6 +669,7 @@ describe('OC2 shared routing relay', () => {
     const asks: Record<string, unknown>[] = []
     const reports: unknown[] = []
     let scripted: (() => unknown) | undefined
+    let queued: (() => unknown)[] = []
     const runs = new Map<string, RoutingLogin>()
     const sameLogin = (a: RoutingLogin, b?: RoutingLogin) =>
       a.account_id === b?.account_id && a.credential_id === b.credential_id
@@ -693,7 +697,7 @@ describe('OC2 shared routing relay', () => {
               ) ?? candidates[0])
             : (candidates.find((candidate) => sameLogin(candidate, run)) ??
               candidates[0])
-        scripted = undefined
+        scripted = queued.shift()
         if (answer && typeof answer === 'object' && 'account_id' in answer)
           runs.set(sessionId, answer as RoutingLogin)
         return answer
@@ -734,6 +738,15 @@ describe('OC2 shared routing relay', () => {
       },
       script(answer: unknown) {
         scripted = () => answer
+      },
+      /** Answers for the next questions, in order. A function runs when asked. */
+      scriptAll(answers: unknown[]) {
+        queued = answers.map((answer) =>
+          typeof answer === 'function'
+            ? (answer as () => unknown)
+            : () => answer,
+        )
+        scripted = queued.shift()
       },
       scriptRemovedLogin(login: RoutingLogin) {
         scripted = async () => {
@@ -992,7 +1005,8 @@ describe('OC2 shared routing relay', () => {
         expect(ask?.warm_credential).toBeUndefined()
         expect(ask?.exhausted).toBeUndefined()
         expect(f.accountFor.mock.calls.at(-1)?.[3]?.capacityWait).toEqual({
-          maxInRequestMs: 0,
+          maxInRequestMs: 240_000,
+          stopWithinBudget: true,
         })
         const next = await f.send()
         expect(next.headers.get('authorization')).toBe(
@@ -1009,10 +1023,10 @@ describe('OC2 shared routing relay', () => {
     }
   }
 
-  test('row D sticky-balanced surfaces a removal capacity refusal without a second ask', async () => {
+  test('row D sticky-balanced surfaces a removal capacity refusal beyond the wait bound without a second ask', async () => {
     const f = await provedRetry()
     await f.host.response(f.first, 403, f.input)
-    f.script(capacityFull(f.now + 10_000))
+    f.script(capacityFull(f.now + 300_000))
     await expect(f.retry()).rejects.toMatchObject({
       code: 'concurrency_full',
       message: capacityRefusalText,
@@ -1028,7 +1042,7 @@ describe('OC2 shared routing relay', () => {
     const f = await provedRetry()
     f.warm()
     await f.host.response(f.first, 429, f.input, { 'retry-after-ms': '2000' })
-    f.script(capacityFull(f.now + 10_000))
+    f.script(capacityFull(f.now + 300_000))
     await expect(f.host.retry(true, f.input)).rejects.toMatchObject({
       code: 'concurrency_full',
       message: capacityRefusalText,
@@ -1182,7 +1196,8 @@ describe('OC2 shared routing relay', () => {
       expect(asks[1]?.warm_credential).toBeUndefined()
       expect(asks[1]?.exhausted).toBeUndefined()
       expect(accountFor.mock.calls.at(-1)?.[3]?.capacityWait).toEqual({
-        maxInRequestMs: 0,
+        maxInRequestMs: 240_000,
+        stopWithinBudget: true,
       })
       expect(clock.sleep).not.toHaveBeenCalled()
       expect((await host.send()).headers.get('authorization')).toBe(
@@ -2991,8 +3006,10 @@ describe('OC2 shared routing relay', () => {
       'Bearer sk-ant-oat01-oauth:anthropic',
     )
   })
-  function capacityFull(resetsAtMs: number) {
-    return { refused: { code: 'concurrency_full', resets_at_ms: resetsAtMs } }
+  function capacityFull(resetsAtMs: number, reason?: string) {
+    return {
+      refused: { code: 'concurrency_full', resets_at_ms: resetsAtMs, reason },
+    }
   }
 
   test('OC2 sends the login selected from a refreshed routing offer', async () => {
@@ -3323,12 +3340,14 @@ describe('OC2 shared routing relay', () => {
     }
   })
 
-  test('OC2 retry-phase selection does not wait for capacity', async () => {
+  test('OC2 retry-phase selection waits for capacity like the first ask', async () => {
     const f = await vaultWithFallback()
-    const clock = capacityClock()
+    const clock = capacityClock([60_000])
     const native = source(f.runtime, f.paths, cleanups, clock)
     let asks = 0
-    bridge(() => (++asks === 1 ? capacityFull(clock.now() + 60_000) : null))
+    bridge(() =>
+      ++asks === 1 ? capacityFull(clock.now() + 60_000) : workLogin,
+    )
 
     await expect(
       native.chooseAccount({
@@ -3339,9 +3358,244 @@ describe('OC2 shared routing relay', () => {
           limit: { status: 429, reason: 'provider-429' },
         },
       }),
-    ).rejects.toMatchObject({ code: 'concurrency_full' })
-    expect(clock.sleep).not.toHaveBeenCalled()
-    expect(asks).toBe(1)
+    ).resolves.toStartWith(vaultRouteId(workLogin.credential_id))
+    expect(asks).toBe(2)
+  })
+
+  describe('a wait after a refusal, in the middle of a task', () => {
+    const pauses = () => Array<number>(4).fill(5_000)
+    const usedUp = (_id: string, now: number) => {
+      const spent = {
+        usedPercent: 100,
+        remainingPercent: 0,
+        checkedAt: now,
+        resetsAt: new Date(now + 3_600_000).toISOString(),
+      }
+      return {
+        source: 'poll' as const,
+        checkedAt: now,
+        five_hour: spent,
+        seven_day: { usedPercent: 0, remainingPercent: 100, checkedAt: now },
+      }
+    }
+    const full = (f: Awaited<ReturnType<typeof provedRetry>>) => () =>
+      capacityFull(f.clock.now() + 5_000, 'saved_reset')
+    const refuse = (
+      f: Awaited<ReturnType<typeof provedRetry>>,
+      request = f.first,
+      resetIn = 3_600_000,
+    ) =>
+      f.host.response(request, 429, f.input, {
+        ...fiveHourRefusal(f.now + resetIn),
+      })
+
+    test.each([
+      ['a far reset', 3_600_000, undefined],
+      ['a reset the local rule would wait for', 120_000, 'max'],
+    ] as const)(
+      'sends again at once on the same account after three questions (%s)',
+      async (_case, resetIn, maxSameAccountWait) => {
+        const f = await provedRetry({
+          pauses: pauses(),
+          quotaFor: usedUp,
+          maxSameAccountWait,
+        })
+        f.warm()
+        f.readQuota()
+        await refuse(f, f.first, resetIn)
+        f.scriptAll([full(f), full(f), full(f), defaultLogin])
+        expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+        const questions = f.asks.slice(1)
+        expect(questions).toHaveLength(4)
+        // The same question each time, offering used-up accounts too.
+        expect(questions).toEqual(Array(4).fill(questions[0]))
+        expect(questions[0]?.mode).toBe('continue')
+        expectOffers(questions[0], [defaultLogin, workLogin])
+        expect(f.authorize).toHaveBeenCalledTimes(1)
+
+        const again = await f.send()
+        expect(again.headers.get('authorization')).toBe(
+          f.first.headers.get('authorization'),
+        )
+        expect(f.asks).toHaveLength(5)
+        await f.host.response(again, 200, f.input)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(f.reports).toContainEqual(
+          expect.objectContaining({
+            outcome: 'served',
+            ...defaultLogin,
+            request_id: questions[0]?.request_id,
+          }),
+        )
+        expect(
+          f.reports.filter(
+            (report) => (report as { kind?: string }).kind === 'wait',
+          ),
+        ).toEqual([
+          expect.objectContaining({
+            phase: 'start',
+            reason: 'account_limit',
+            message: core.SAVED_RESET_WAIT_MESSAGE,
+          }),
+          expect.objectContaining({ phase: 'end', outcome: 'resumed' }),
+        ])
+        expect(f.overrides()).toEqual([])
+      },
+    )
+
+    test('sends on another account despite its confirmed refusal and its reading at 100%', async () => {
+      const f = await provedRetry({ pauses: pauses(), quotaFor: usedUp })
+      f.readQuota()
+      await refuse(f)
+      f.script(workLogin)
+      // The reading at 100% keeps work out until routing says it was reset.
+      f.scriptAll([full(f), workLogin])
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      const work = await f.send()
+      expect(work.headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+      await refuse(f, work)
+      // The first account was refused by this very request.
+      f.scriptAll([full(f), full(f), full(f), defaultLogin])
+      expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
+      const again = await f.send()
+      expect(again.headers.get('authorization')).toBe(
+        f.first.headers.get('authorization'),
+      )
+      expect((await f.host.response(again, 200, f.input)).ok).toBe(true)
+      expect(f.overrides()).toEqual([])
+    })
+
+    test('takes an account back once per request; its next refusal follows the usual rules', async () => {
+      const f = await provedRetry({ pauses: pauses(), quotaFor: usedUp })
+      f.readQuota()
+      await refuse(f)
+      f.scriptAll([full(f), defaultLogin])
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      await refuse(f, await f.send())
+      f.scriptAll([full(f), defaultLogin])
+      const decision = await f.retry(2).catch((error: unknown) => error)
+      expect(decision).not.toEqual({ retry: true, delay: 0 })
+      expect(f.authorize).toHaveBeenCalledTimes(2)
+    })
+
+    test('a refusal newer than the last "still full" answer still blocks the account', async () => {
+      const f = await provedRetry({ pauses: pauses(), spare: true })
+      const other = { ...f.input, sessionID: 'ses_other_wait' }
+      f.script(workLogin)
+      const busy = await f.host.send(other)
+      await refuse(f)
+      f.scriptAll([
+        full(f),
+        async () => {
+          setSystemTime(new Date(f.now + 1_000))
+          await f.host.response(busy, 429, other, {
+            ...fiveHourRefusal(f.now + 3_600_000),
+          })
+          return workLogin
+        },
+      ])
+      await f.retry()
+      expect(f.overrides()).toHaveLength(1)
+    })
+
+    test('ends the turn once with the usual text when routing gives up', async () => {
+      const f = await provedRetry({ pauses: pauses() })
+      await refuse(f)
+      f.scriptAll([
+        full(f),
+        full(f),
+        { refused: { code: 'account_limit_exhausted' } },
+      ])
+      await expect(f.retry()).rejects.toMatchObject({
+        code: 'account_limit_exhausted',
+        message: 'Shared routing has no account for this request right now.',
+      })
+      expect(f.asks).toHaveLength(4)
+      expect(f.authorize).toHaveBeenCalledTimes(1)
+      expect(f.overrides()).toEqual([])
+    })
+
+    test('stops asking and queues nothing when the user stops the run', async () => {
+      // No pause passes by itself here: the wait lasts until the stop ends it.
+      const f = await provedRetry({ pauses: [] })
+      await refuse(f)
+      f.script(full(f)())
+      const retry = f.retry()
+      while (!f.clock.sleep.mock.calls.length)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      await f.host.interruptRun()
+      expect(await retry).toEqual({ retry: false })
+      f.advance(60_000)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(f.asks).toHaveLength(2)
+      expect(f.authorize).toHaveBeenCalledTimes(1)
+      expect(f.overrides()).toEqual([])
+      // The next prompt asks afresh instead of taking a queued retry.
+      f.script(workLogin)
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+      expect(f.asks[2]?.mode).toBeUndefined()
+    })
+
+    test('keeps asking when routing goes silent, and ends at the four-minute bound', async () => {
+      const f = await provedRetry({
+        pauses: [5_000, ...Array<number>(240).fill(1_000)],
+      })
+      await refuse(f)
+      const start = f.clock.now()
+      f.scriptAll([full(f), ...Array(240).fill(null)])
+      await expect(f.retry()).rejects.toMatchObject({
+        code: 'concurrency_full',
+        message: capacityRefusalText,
+      })
+      expect(f.asks.length).toBeGreaterThan(200)
+      expect(f.clock.now() - start).toBeLessThanOrEqual(240_000)
+      expect(f.authorize).toHaveBeenCalledTimes(1)
+      expect(f.overrides()).toEqual([])
+    })
+
+    test('asks a new question when the accounts change during the wait, and uses the one that joined', async () => {
+      const f = await provedRetry({ pauses: pauses(), unavailableSpare: true })
+      await refuse(f)
+      f.scriptAll([
+        full(f),
+        async () => {
+          f.fixture.setState(spareLogin.credential_id, 'active')
+          await f.fixture.runtime.vault.refresh()
+          return full(f)()
+        },
+        spareLogin,
+      ])
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      const [first, second, third] = f.asks.slice(1)
+      expect(second?.request_id).toBe(first?.request_id)
+      expect(third?.request_id).not.toBe(first?.request_id)
+      expect(third).toMatchObject({
+        mode: 'continue',
+        exhausted: first?.exhausted,
+        after: first?.after,
+      })
+      expectOffers(third, [defaultLogin, workLogin, spareLogin])
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${spareLogin.credential_id}`,
+      )
+    })
+
+    test('the ask after a removed login waits too', async () => {
+      const f = await provedRetry({ pauses: pauses(), quotaFor: usedUp })
+      f.readQuota()
+      await f.host.response(f.first, 403, f.input)
+      f.scriptAll([full(f), workLogin])
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      expect(f.asks[1]?.mode).toBeUndefined()
+      expect(f.asks[2]?.request_id).toBe(f.asks[1]?.request_id)
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+    })
   })
 
   test.each([
@@ -3480,9 +3734,9 @@ describe('OC2 shared routing relay', () => {
     },
   )
 
-  test('row A sticky-balanced surfaces continue capacity refusal without waiting or rewriting the provider 429', async () => {
+  test('row A sticky-balanced surfaces a continue capacity refusal beyond the wait bound without waiting or rewriting the provider 429', async () => {
     const f = await provedRetry()
-    f.script(capacityFull(f.now + 60_000))
+    f.script(capacityFull(f.now + 300_000))
     const before = JSON.stringify({
       type: 'error',
       error: { type: 'rate_limit_error', message: 'Provider quota exceeded' },

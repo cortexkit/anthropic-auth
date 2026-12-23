@@ -3,6 +3,7 @@ import {
   type AskRoutingInput,
   askRoutingUntilCapacity,
   type RoutingCandidate,
+  type RoutingCapacityWaitReason,
   type RoutingRefusal,
   SELECTION_WAIT_ENDED_MESSAGE,
   SIGN_IN_REQUIRED_MESSAGE,
@@ -28,6 +29,7 @@ import {
   type RoutingSend,
   reportRoutingResponse,
 } from './routing-reports.ts'
+import { startRoutingWait } from './routing-wait.ts'
 import { sessionCacheActivity } from './session-cache-activity.ts'
 import {
   type StickyRouteAssignment,
@@ -55,7 +57,20 @@ export type RoutingChoice = {
    */
   question: RoutingQuestion
   hold?: { retry_after_ms: number }
+  /**
+   * Set when this answer ended a wait for an account: when routing last said
+   * that every account was busy or used up. Routing names an account again only
+   * after a newer reading, so older refusals and readings of the named login no
+   * longer count against it. Milliseconds since the epoch.
+   */
+  waitedSinceMs?: number
 }
+/** Why a wait inside a routing question goes on; nothing for a full pool. */
+export type RoutingWaitNotice = 'selection' | 'saved_reset' | undefined
+export const SAVED_RESET_WAIT_MESSAGE =
+  'Every Claude account is at its limit. Waiting up to a minute for a saved reset.'
+/** `cause` is the reason routing gave with its refusal, such as `saved_reset`. */
+type RoutingPause = { reason: RoutingCapacityWaitReason; cause?: string }
 type RoutingSubject = { accountIdentity?: string; credentialId?: string }
 type RoutingOffer = {
   candidates: readonly RoutingSubject[]
@@ -112,7 +127,8 @@ type RoutingAskOptions = {
   maxNoAnswerWaitMs?: number
   signal?: AbortSignal
   warmCredentialId?: string
-  onCapacityWait?: (reason?: 'selection') => () => void
+  /** Called when a wait starts, and again when its reason changes. */
+  onCapacityWait?: (reason?: RoutingWaitNotice) => () => void
   /**
    * Set only on the first placement ask of a request whose run holds no
    * account yet. Routing may then answer that no account can be selected right
@@ -122,8 +138,14 @@ type RoutingAskOptions = {
    * limit if routing goes silent.
    */
   waitsForSelection?: boolean
-  /** Rebuild the offer after a selection pause so a newly usable login can be chosen. */
+  /**
+   * Rebuild the offer after a pause so a newly usable login can be chosen. This
+   * is for a selection wait, and for a wait on a full pool in an ask after a
+   * refusal (`afterRefusal`).
+   */
   refreshSelectionOffer?: () => Promise<RoutingOffer>
+  /** The request was already refused on an account. */
+  afterRefusal?: boolean
 }
 type ContinueAsk = Extract<AskRoutingInput, { mode: 'continue' }>
 type AskForm =
@@ -300,6 +322,24 @@ export function routingWarmCredential(
   )?.credentialId
 }
 
+/** A usage reading without the windows that were read at `sinceMs` or before. */
+export function quotaReadSince(
+  quota: OAuthQuotaSnapshot | undefined,
+  sinceMs: number,
+): OAuthQuotaSnapshot | undefined {
+  const newer = <Window extends { checkedAt: number }>(
+    window: Window | undefined,
+  ) => (window && window.checkedAt > sinceMs ? window : undefined)
+  return (
+    quota && {
+      ...quota,
+      five_hour: newer(quota.five_hour),
+      seven_day: newer(quota.seven_day),
+      scoped: quota.scoped?.filter(newer),
+    }
+  )
+}
+
 export function routingChoiceMatches(
   choice: Pick<RoutingChoice, 'account_id' | 'credential_id'>,
   account: RoutingSubject,
@@ -399,9 +439,11 @@ export class RoutingRefusalError extends Error {
 
 async function waitForCapacity(ms: number, signal?: AbortSignal) {
   // A delay above the platform timer limit would fire almost immediately.
+  // The timer keeps the process alive: without a screen, a waiting Pi has
+  // nothing else to run and would exit before routing answers.
   do {
     const delay = Math.min(ms, 2_147_483_647)
-    await sleep(delay, undefined, { signal, ref: false })
+    await sleep(delay, undefined, { signal })
     ms -= delay
   } while (ms > 0)
 }
@@ -459,6 +501,7 @@ export function createRoutingRelay(
       onCapacityWait,
       waitsForSelection = false,
       refreshSelectionOffer,
+      afterRefusal = false,
     }: Omit<RoutingAskOptions, 'requestId'>,
     form: AskForm,
   ): Promise<RoutingChoice | undefined> => {
@@ -490,7 +533,16 @@ export function createRoutingRelay(
     let lastCapacityReset: number | undefined
     let noAnswerUntil: number | undefined
     let selectionAskAt: number | undefined
-    let clearWait: (() => void) | undefined
+    // When routing last refused because every account was busy or used up.
+    // From the first such refusal on, silence no longer means a local choice.
+    let waitedSinceMs: number | undefined
+    let shownWait: { notice: RoutingWaitNotice; clear?: () => void } | undefined
+    let endWaitReport: ReturnType<typeof startRoutingWait>
+    const showWait = (notice: RoutingWaitNotice) => {
+      if (shownWait && shownWait.notice === notice) return
+      shownWait?.clear?.()
+      shownWait = { notice, clear: onCapacityWait?.(notice) }
+    }
     // Set once routing has said no account can be selected yet. From then on
     // this ask ends only with routing's choice, a refusal or cancellation.
     let selectionWaited = false
@@ -523,14 +575,16 @@ export function createRoutingRelay(
       const stopTimer = new AbortController()
       try {
         // A host can stall while rebuilding the offer, even after the
-        // selection pause has ended. Do not let that read hold up the request.
+        // pause has ended. Do not let that read hold up the request.
         const offer = await raceWithSignal(signal, () =>
           Promise.race([
             refreshSelectionOffer(),
             clock.sleep(deadline - now, stopTimer.signal).then(() => {
               throw noAnswerFirst
                 ? capacityRefusal(lastCapacityReset, clock.now(), 'no_answer')
-                : selectionWaitEnded(clock.now())
+                : selectionWaited
+                  ? selectionWaitEnded(clock.now())
+                  : capacityRefusal(lastCapacityReset, clock.now())
             }),
           ]),
         )
@@ -559,10 +613,7 @@ export function createRoutingRelay(
             ...(waitsForSelection && { waitsForSelection: true }),
           }
     const reask = Symbol('changed routing offer')
-    const waitFor = async (
-      ms: number,
-      reason: 'capacity' | 'no_answer' | 'selection',
-    ) => {
+    const waitFor = async (ms: number, { reason, cause }: RoutingPause) => {
       signal?.throwIfAborted()
       const now = clock.now()
       const sleepUntil = now + ms
@@ -579,6 +630,8 @@ export function createRoutingRelay(
       } else if (reason === 'capacity') {
         lastCapacityReset = sleepUntil
         noAnswerUntil = undefined
+        // Hosts stamp refusals and readings with the system clock.
+        waitedSinceMs = Date.now()
       }
       if (
         (waitUntil !== undefined &&
@@ -588,7 +641,24 @@ export function createRoutingRelay(
         throw selectionWaited
           ? selectionWaitEnded(now)
           : capacityRefusal(lastCapacityReset, now)
-      clearWait ??= onCapacityWait?.(selectionWaited ? 'selection' : undefined)
+      if (reason !== 'no_answer') {
+        const savedReset = reason === 'capacity' && cause === 'saved_reset'
+        showWait(
+          savedReset
+            ? 'saved_reset'
+            : selectionWaited
+              ? 'selection'
+              : undefined,
+        )
+        if (savedReset)
+          endWaitReport ??= startRoutingWait({
+            sessionId,
+            reason: 'account_limit',
+            delayMs: ms,
+            nextMs: sleepUntil,
+            message: SAVED_RESET_WAIT_MESSAGE,
+          })
+      }
       // If a retry can't finish by the deadline, wait out the
       // remaining budget without starting another routing ask.
       const wakeAt =
@@ -604,21 +674,23 @@ export function createRoutingRelay(
         wokeAt + ROUTING_ASK_WINDOW_MS > noAnswerUntil
       )
         await endNoAnswerWait(wokeAt, noAnswerUntil)
-      if (!selectionWaited) {
-        if (stopWithinBudget && !hasAskWindow(wokeAt))
-          throw capacityRefusal(lastCapacityReset, wokeAt)
-        return
+      const checkAskWindow = (now: number) => {
+        if (selectionWaited) checkSelectionAskWindow(now)
+        else if (stopWithinBudget && !hasAskWindow(now))
+          throw capacityRefusal(lastCapacityReset, now)
       }
-      checkSelectionAskWindow(wokeAt)
+      checkAskWindow(wokeAt)
+      if (!selectionWaited && !afterRefusal) return
       const offer = await refreshOfferWithinWait(wokeAt)
       signal?.throwIfAborted()
-      selectionAskAt = clock.now()
-      checkSelectionAskWindow(selectionAskAt)
+      const askAt = clock.now()
+      if (selectionWaited) selectionAskAt = askAt
+      checkAskWindow(askAt)
       if (
         noAnswerUntil !== undefined &&
-        selectionAskAt + ROUTING_ASK_WINDOW_MS > noAnswerUntil
+        askAt + ROUTING_ASK_WINDOW_MS > noAnswerUntil
       )
-        await endNoAnswerWait(selectionAskAt, noAnswerUntil)
+        await endNoAnswerWait(askAt, noAnswerUntil)
       if (
         offer &&
         (offer.warmCredentialId !== input.warmCredentialId ||
@@ -638,19 +710,13 @@ export function createRoutingRelay(
         throw reask
       }
     }
-    const sleep =
-      waitUntil === undefined &&
-      maxNoAnswerWaitMs === undefined &&
-      !onCapacityWait &&
-      !waitsForSelection &&
-      clock === routingWaitClock
-        ? undefined
-        : (
-            ms: number,
-            _signal: AbortSignal | undefined,
-            { reason }: { reason: 'capacity' | 'no_answer' | 'selection' },
-          ) => waitFor(ms, reason)
+    const sleep = (
+      ms: number,
+      _signal: AbortSignal | undefined,
+      pause: RoutingPause,
+    ) => waitFor(ms, pause)
     let result: Awaited<ReturnType<typeof askRoutingUntilCapacity>>
+    let answered = false
     try {
       for (;;) {
         try {
@@ -659,16 +725,20 @@ export function createRoutingRelay(
             now: clock.now,
             sleep,
           })
-          if (result || !selectionWaited) break
+          if (result || (!selectionWaited && waitedSinceMs === undefined)) break
           // Silence does not give the plugin permission to pick a login
-          // once routing has started waiting to select one.
-          await waitFor(SELECTION_SILENCE_RETRY_MS, 'no_answer')
+          // once routing has started a wait for one.
+          await waitFor(SELECTION_SILENCE_RETRY_MS, { reason: 'no_answer' })
         } catch (error) {
           if (error !== reask) throw error
         }
       }
+      answered = !!result && !('refused' in result)
     } finally {
-      clearWait?.()
+      shownWait?.clear?.()
+      endWaitReport?.(
+        signal?.aborted ? 'cancelled' : answered ? 'resumed' : 'abandoned',
+      )
     }
     signal?.throwIfAborted()
     const now = clock.now()
@@ -692,6 +762,7 @@ export function createRoutingRelay(
       account_id: result.candidate.accountId,
       credential_id: result.candidate.credentialId,
       question: { requestId, modelId },
+      ...(waitedSinceMs !== undefined && { waitedSinceMs }),
       ...(result.hold && result.hold.retry_after_ms > 0
         ? {
             hold: {
@@ -718,6 +789,14 @@ export function createRoutingRelay(
     admitted(sessionId: string, subject: RoutingSubject) {
       const choice = admissions.get(sessionId)
       return !!choice && routingChoiceMatches(choice, subject)
+    },
+    /** Whether the session's answer named this login after a wait for one. */
+    admittedAfterWait(sessionId: string, subject: RoutingSubject) {
+      const choice = admissions.get(sessionId)
+      return (
+        choice?.waitedSinceMs !== undefined &&
+        routingChoiceMatches(choice, subject)
+      )
     },
     policy(
       sessionId: string,
@@ -757,7 +836,7 @@ export function createRoutingRelay(
       // A continue ask comes from a run that already holds an account.
       options: Omit<
         RoutingAskOptions,
-        'requestId' | 'waitsForSelection' | 'refreshSelectionOffer'
+        'requestId' | 'waitsForSelection' | 'afterRefusal'
       >,
     ): Promise<RoutingChoice | undefined> {
       const {
@@ -775,7 +854,7 @@ export function createRoutingRelay(
         sessionId,
         modelId,
         candidates,
-        { ...options, waitsForSelection: false },
+        { ...options, waitsForSelection: false, afterRefusal: true },
         {
           mode: 'continue',
           requestId: crypto.randomUUID(),

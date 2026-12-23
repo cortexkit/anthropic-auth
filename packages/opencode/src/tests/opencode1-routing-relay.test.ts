@@ -447,12 +447,14 @@ describe('OC1 shared routing relay', () => {
     const send = async (
       payload?: Record<string, unknown> | ReadableStream<Uint8Array>,
       headers?: Record<string, string>,
+      signal?: AbortSignal,
     ): Promise<Response> => {
       const request = ++requests
       trace.mark(`request ${request} start`)
       try {
         return await loader.fetch(MESSAGES_URL, {
           method: 'POST',
+          signal,
           headers: { 'x-session-affinity': sessionId, ...headers },
           body:
             payload instanceof ReadableStream
@@ -2229,19 +2231,18 @@ describe('OC1 shared routing relay', () => {
     expect(ids[1]).not.toBe(ids[0])
   })
 
-  // A retry ask comes after a failed attempt has used part of OpenCode 1's
-  // 5-minute response budget, so a full pool must become a host retry at once
-  // rather than a wait inside the request (a 2-minute wait here would also
-  // outlast the test's timeout).
+  // OpenCode 1 gives a request five minutes to answer. An ask after a refusal
+  // waits for what is left of four minutes; a full pool that stays full longer
+  // becomes a host retry at once.
   for (const mode of ['sticky-balanced', 'main-first'] as const) {
-    test(`${mode} retry ask hands a full pool to the host without waiting`, async () => {
+    test(`${mode} retry ask hands a pool that stays full past its budget to the host without waiting`, async () => {
       const f = await fixture(
         'normal',
         () => new Response(null, { status: 403 }),
         undefined,
         mode === 'sticky-balanced' ? undefined : mode,
       )
-      const reset = Date.now() + 2 * 60_000
+      const reset = Date.now() + 5 * 60_000
       let choices = 0
       setRouting(() => ({
         accountFor: async () =>
@@ -2262,6 +2263,158 @@ describe('OC1 shared routing relay', () => {
       expect(f.sends).toHaveLength(1)
     })
   }
+
+  for (const mode of ['sticky-balanced', 'main-first'] as const) {
+    const main = {
+      account_id: syntheticMainAccountUuid,
+      credential_id: 'local',
+    }
+    const fallback = {
+      account_id: syntheticFallbackAccountUuid(0),
+      credential_id: 'local',
+    }
+    const limit = () =>
+      new Response(
+        JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }),
+        {
+          status: 429,
+          headers: {
+            'anthropic-ratelimit-unified-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-reset': String(
+              Math.floor(Date.now() / 1000) + 3600,
+            ),
+          },
+        },
+      )
+    /** The first `refusals` sends hit the limit; `answers` follow in order. */
+    const waiting = async (
+      answers: unknown[],
+      refusals = 1,
+      orderedQuota?: Parameters<typeof fixture>[6],
+    ) => {
+      let sends = 0
+      const f = await fixture(
+        'normal',
+        () =>
+          ++sends > refusals
+            ? new Response('ok', { headers: { 'request-id': 'req_ok' } })
+            : limit(),
+        undefined,
+        mode,
+        false,
+        'ses_relay_oc1',
+        orderedQuota,
+      )
+      const asks: Record<string, unknown>[] = []
+      setRouting(() => ({
+        accountFor: async (request: Record<string, unknown>) => {
+          asks.push(request)
+          const answer = answers.shift()
+          return typeof answer === 'function' ? answer() : answer
+        },
+      }))
+      return { ...f, asks }
+    }
+    const full =
+      (waitMs = 20) =>
+      () => ({
+        refused: {
+          code: 'concurrency_full',
+          resets_at_ms: Date.now() + waitMs,
+          reason: 'saved_reset',
+        },
+      })
+
+    test(`${mode} waits after a refusal and sends again on the same account`, async () => {
+      const f = await waiting([main, full(), full(), full(), main])
+      expect((await f.send()).status).toBe(200)
+      expect(f.sends).toEqual([mainBearer, mainBearer])
+      expect(f.asks).toHaveLength(5)
+      expect(f.asks.slice(2)).toEqual(Array(3).fill(f.asks[1]))
+      expect(
+        (f.asks[1]?.candidates as { accounts: unknown[] } | undefined)
+          ?.accounts,
+      ).toEqual(expect.arrayContaining([main, fallback]))
+    })
+
+    test(`${mode} waits after a refusal and sends on another account whose reading is at 100%`, async () => {
+      const f = await waiting([main, full(), fallback], 1, { evidence: 'poll' })
+      expect((await f.send()).status).toBe(200)
+      expect(f.sends).toEqual([mainBearer, fallbackBearer])
+    })
+
+    test(`${mode} ends a wait after a refusal with routing's refusal, without a send`, async () => {
+      const f = await waiting([
+        main,
+        full(),
+        { refused: { code: 'account_limit_exhausted' } },
+      ])
+      const response = await f.send()
+      expect(response.status).toBe(429)
+      expect(await response.json()).toMatchObject({
+        error: { code: 'account_limit_exhausted' },
+      })
+      expect(f.sends).toEqual([mainBearer])
+    })
+
+    test(`${mode} ends a wait after a refusal when the request is aborted`, async () => {
+      const controller = new AbortController()
+      const f = await waiting([
+        main,
+        () => {
+          setTimeout(() => controller.abort(), 10)
+          return full(60_000)()
+        },
+      ])
+      await expect(
+        f.send(undefined, undefined, controller.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' })
+      expect(f.asks).toHaveLength(2)
+      expect(f.sends).toEqual([mainBearer])
+    })
+  }
+
+  test('main-first takes an account back only once per request', async () => {
+    const main = {
+      account_id: syntheticMainAccountUuid,
+      credential_id: 'local',
+    }
+    let sends = 0
+    const f = await fixture(
+      'normal',
+      () => {
+        sends++
+        return new Response('{}', {
+          status: 429,
+          headers: {
+            'anthropic-ratelimit-unified-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-reset': String(
+              Math.floor(Date.now() / 1000) + 3600,
+            ),
+          },
+        })
+      },
+      undefined,
+      'main-first',
+    )
+    let asks = 0
+    setRouting(() => ({
+      accountFor: async () =>
+        ++asks % 2
+          ? main
+          : {
+              refused: {
+                code: 'concurrency_full',
+                resets_at_ms: Date.now() + 10,
+              },
+            },
+    }))
+    expect((await f.send()).status).toBe(429)
+    expect(f.sends.filter((bearer) => bearer === mainBearer)).toHaveLength(2)
+    expect(sends).toBeLessThanOrEqual(3)
+  })
 
   test.each(['floor', 'reserve', 'unknown quota'])(
     'routing quota trust serves OC1 advice despite %s',

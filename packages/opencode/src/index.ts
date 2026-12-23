@@ -402,6 +402,7 @@ import {
 } from './request-policy.ts'
 import {
   createRoutingRelay,
+  quotaReadSince,
   type RoutingChoice,
   RoutingRefusalError,
   routingCandidates,
@@ -1985,7 +1986,12 @@ const anthropicAuthPlugin = async (
     if (
       !getUseExtraUsage(storage) ||
       !account ||
-      !nativeAccountCanServe(account)
+      !nativeAccountCanServe(account) ||
+      // Routing took this login back after a newer reading, so its included
+      // limits and refused extra usage from before no longer apply.
+      (sessionId &&
+        hasSharedRouting() &&
+        routingRelay.admittedAfterWait(sessionId, account))
     )
       return undefined
     return foregroundExtraUsagePolicy({
@@ -8045,6 +8051,7 @@ const anthropicAuthPlugin = async (
             )
             if (
               trace &&
+              routingChoice?.waitedSinceMs === undefined &&
               overageRefusedThisRequest
                 .get(trace)
                 ?.has(nativeAuthorization.credentialId)
@@ -11046,6 +11053,7 @@ const anthropicAuthPlugin = async (
             fetch: withRefusalOwner(
               async (input, init, refusal, choseAgain) => {
                 const hostRequestId = randomUUID()
+                const requestStartedAt = Date.now()
                 const requestSequence = ++sidebarRequestSequence
                 if (input instanceof Request && init?.signal === undefined)
                   init = { ...init, signal: input.signal }
@@ -11467,17 +11475,19 @@ const anthropicAuthPlugin = async (
                 let sharedRoutingDecision = false
                 // The OpenCode 1 host (the app this plugin's fetch runs inside)
                 // abandons a model request that has no response after 5 minutes.
-                // The first ask may wait up to 4 minutes for a free account slot.
-                // An ask after a failed attempt has already spent part of that
-                // budget, so it doesn't wait in the request: a full pool becomes
-                // a host retry instead.
+                // The first ask may wait up to 4 minutes for an account. An ask
+                // after a refusal may wait for what is left of 4 minutes since
+                // the request began; then a full pool becomes a host retry.
                 async function askSharedRouting(
                   routingSessionId: string,
-                  maxInRequestMs = 240_000,
+                  afterRefusal = false,
                   omit?: (
                     snapshot: NativeAccountSnapshot,
                   ) => ReadonlySet<string>,
                 ) {
+                  const maxInRequestMs = afterRefusal
+                    ? Math.max(0, requestStartedAt + 240_000 - Date.now())
+                    : 240_000
                   const offers = (view: NativeAccountSnapshot) => {
                     const omitted = omit?.(view)
                     return routingCandidates(view.accounts).filter(
@@ -11499,8 +11509,9 @@ const anthropicAuthPlugin = async (
                       requestId: hostRequestId,
                       step: mainStep ? 'main' : undefined,
                       capacityWait: { maxInRequestMs },
+                      afterRefusal,
                       waitsForSelection:
-                        maxInRequestMs > 0 &&
+                        !afterRefusal &&
                         !routingHasHeldAccount(
                           assignment,
                           candidates,
@@ -11548,6 +11559,39 @@ const anthropicAuthPlugin = async (
                     probed,
                     assignment,
                   }
+                }
+                const reopenedLogins = new Set<string>()
+                /**
+                 * Whether routing let this request wait and then named the login
+                 * from a newer reading, so limits recorded before that no longer
+                 * block it. A second refusal is new: a request takes each login
+                 * back only once.
+                 */
+                function reopens(
+                  advice: RoutingChoice,
+                  account: NativeAccountView,
+                  storage: AccountStorage,
+                ) {
+                  const since = advice.waitedSinceMs
+                  if (since === undefined || advice.hold) return false
+                  return (
+                    !reopenedLogins.has(
+                      `${advice.account_id} ${advice.credential_id}`,
+                    ) &&
+                    !stickyQuotaBlockerInForce({
+                      quota: quotaReadSince(
+                        routingAccountQuota(account, storage),
+                        since,
+                      ),
+                      modelId: routingModelId,
+                      now: runtimeNow(),
+                    })
+                  )
+                }
+                function rememberReopened(advice: RoutingChoice) {
+                  reopenedLogins.add(
+                    `${advice.account_id} ${advice.credential_id}`,
+                  )
                 }
                 function retryQuotaBlocked(
                   account: NativeAccountView,
@@ -11708,7 +11752,7 @@ const anthropicAuthPlugin = async (
                       try {
                         pick = await askSharedRouting(
                           routingSessionId,
-                          lastRefuser === undefined ? undefined : 0,
+                          lastRefuser !== undefined,
                         )
                       } catch (error) {
                         if (error instanceof RoutingRefusalError)
@@ -11732,11 +11776,16 @@ const anthropicAuthPlugin = async (
                       )
                       const advisedLogin =
                         account && confirmedRefusalLogin(account)
+                      const reopened =
+                        !!advice &&
+                        !!account &&
+                        reopens(advice, account, snapshot.policyStorage)
                       if (
                         account?.id === 'main' &&
                         providerRestriction &&
                         (!providerRestriction.exhausted ||
-                          (!providerRestriction.included &&
+                          (!reopened &&
+                            !providerRestriction.included &&
                             !advisedUsage?.extra))
                       ) {
                         routingRelay.override(
@@ -11748,14 +11797,16 @@ const anthropicAuthPlugin = async (
                       if (
                         !account ||
                         advisedUsage?.blocked ||
-                        (advisedLogin &&
+                        (!reopened &&
+                          advisedLogin &&
                           overageRefusedThisRequest
                             .get(trace)
                             ?.has(advisedLogin)) ||
                         unavailable.has(account.id) ||
                         (advice?.hold
                           ? account.id !== lastRefuser
-                          : lastRefuser !== undefined &&
+                          : !reopened &&
+                            lastRefuser !== undefined &&
                             (account.id === lastRefuser ||
                               (!advisedUsage?.extra &&
                                 blockedOnRetry(account, snapshot)) ||
@@ -11773,7 +11824,11 @@ const anthropicAuthPlugin = async (
                       }
                       // This fetch loop sends retries without a host retry limit.
                       // Allow one revisit per account so alternating advice ends.
-                      if (!advice?.hold && revisited.has(account.id)) {
+                      if (
+                        !advice?.hold &&
+                        !reopened &&
+                        revisited.has(account.id)
+                      ) {
                         routingRelay.override(
                           routingSessionId,
                           'account retry budget spent',
@@ -11798,7 +11853,9 @@ const anthropicAuthPlugin = async (
                         preserveOnNoCandidate: true,
                         routingAccountId: account.id,
                         preferWarmRetryAccount:
-                          lastRefuser !== undefined && !advice?.hold,
+                          lastRefuser !== undefined &&
+                          !advice?.hold &&
+                          !reopened,
                         accountIdentities: routing.accountIdentities,
                       })
                       if (!selected) {
@@ -11814,6 +11871,8 @@ const anthropicAuthPlugin = async (
                       countSessionRequest()
                       triedSharedAccount = true
                       if (refused.has(account.id)) revisited.add(account.id)
+                      if (advice && reopened && lastRefuser !== undefined)
+                        rememberReopened(advice)
                       let response: Response
                       try {
                         response = await sendWithAccessToken(
@@ -12245,7 +12304,7 @@ const anthropicAuthPlugin = async (
                         : new Set<string>()
                     }
                     const { snapshot, advice, account } =
-                      await askSharedRouting(sessionId, 240_000, omitSpentLogin)
+                      await askSharedRouting(sessionId, false, omitSpentLogin)
                     const omittedOnRequest = omitSpentLogin(snapshot)
                     const credentialCanServe = (account: NativeAccountView) =>
                       // Advice can override local quota policy, not a missing credential.
@@ -12956,9 +13015,12 @@ const anthropicAuthPlugin = async (
                             probed,
                           } = await askSharedRouting(
                             sessionId,
-                            0,
+                            true,
                             leaveUnconfirmed ? omitSpentLogin : undefined,
                           )
+                          // Accounts and tokens can have changed during a wait.
+                          if (retryAdvice?.waitedSinceMs !== undefined)
+                            stickyRoutes = await rebuildRetryRoutes()
                           retrySnapshot = snapshot
                           allowPaidFallback = probed && !retryAdvice
                           if (retryAdvice) {
@@ -12974,9 +13036,14 @@ const anthropicAuthPlugin = async (
                                 )
                               }
                               if (
-                                !retryAdvice.hold &&
-                                !failed &&
-                                !retryQuotaBlocked(account, snapshot)
+                                reopens(
+                                  retryAdvice,
+                                  account,
+                                  snapshot.policyStorage,
+                                ) ||
+                                (!retryAdvice.hold &&
+                                  !failed &&
+                                  !retryQuotaBlocked(account, snapshot))
                               )
                                 advisedAccountId = account.id
                             }
@@ -13023,7 +13090,13 @@ const anthropicAuthPlugin = async (
                             !excludedRouteIds.has(candidate.accountId),
                         )
                         if (advisedAccountId || alternatives.length > 0) {
-                          resolution = await resolveRoute(excludedRouteIds)
+                          resolution = await resolveRoute(
+                            new Set(
+                              [...excludedRouteIds].filter(
+                                (id) => id !== advisedAccountId,
+                              ),
+                            ),
+                          )
                           if (advisedAccountId && !resolution) {
                             routingRelay.override(
                               sessionId,

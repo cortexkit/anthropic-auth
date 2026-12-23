@@ -9,7 +9,7 @@ import {
 } from '../../opencode/src/tests/support/packed-host-install'
 import { fixtureSource, toolChunkTimeoutMs } from './mock-refusal'
 import { hostPlatformEnv, spawnOpencode } from './opencode-runner'
-import { fixturePolicy } from './refusal-fixture-policy'
+import { fixturePolicy, secondFixtureIdentity } from './refusal-fixture-policy'
 import { newerPrimaryControl } from './refusal-newer-primary'
 
 export const repo = resolve(import.meta.dir, '../../..')
@@ -31,6 +31,20 @@ const oc2PlatformPackages = {
         'sha512-AorHS/AjYMOe28JI/EWBVpNLf7eQSMpU8sGf8rK8SENixtiKGtYxPRGdwPvNUVtyf+5tuVgiwmmOiZdiS4K1Ug==',
       sha256:
         '1eeba81d810fff55f6cfbbacbeb566ee8b39c542b21650137000879294643634',
+    },
+  },
+  '2.5.1': {
+    x64: {
+      integrity:
+        'sha512-U0NG5ofVscMnoZoDas9NUfZ+6dDc26Tm1yhBBpcR2LioteLzy4dyKjxYVFTFjS0UinqiKLn0iJfbDzG4XUONjg==',
+      sha256:
+        '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b',
+    },
+    arm64: {
+      integrity:
+        'sha512-2CZ0V0Fd5be4B1K+eh9B8UISg+LxifXlwsiOMGCCgZswYeqVrPLu7XbXA0+WYk/sAAC6sydUer8YJxoEJJwMpA==',
+      sha256:
+        '4b96d3cd2390ee0479eb9214510a3885b144f7d61f25cbfe913afa12bb58efd3',
     },
   },
   '2.4.3': {
@@ -154,20 +168,26 @@ async function installOc2(
   return executable
 }
 
-export async function installHost(host: Host | 'oc2-legacy', root: string) {
+/** Older OpenCode 2 releases that some tests also run against. */
+const olderOc2 = { 'oc2-legacy': '2.4.3', 'oc2-2.5.1': '2.5.1' } as const
+
+export async function installHost(
+  host: Host | keyof typeof olderOc2,
+  root: string,
+) {
   const { pkg, version, bin } =
-    host === 'oc2-legacy'
-      ? { ...hosts.oc2, version: '2.4.3' as const }
-      : hosts[host]
+    host in olderOc2
+      ? { ...hosts.oc2, version: olderOc2[host as keyof typeof olderOc2] }
+      : hosts[host as Host]
   const dir = join(root, host)
   const env = await hostEnv(dir)
   await writeFile(join(dir, 'package.json'), JSON.stringify({ private: true }))
   let executable: string
-  if (host === 'oc2' || host === 'oc2-legacy') {
+  if (pkg === hosts.oc2.pkg) {
     executable = await installOc2(
       dir,
       env,
-      host === 'oc2' ? hosts.oc2.version : '2.4.3',
+      version as keyof typeof oc2PlatformPackages,
     )
   } else {
     await mustRun(
@@ -304,16 +324,47 @@ export type HostFixture = {
   relay?: { url: string; token: string; port: number }
   dump?: boolean
   routingCapture?: string
+  /**
+   * File with the stand-in's answers to routing questions, as JSON:
+   * `{ id, answers }`. A new `id` starts the list again.
+   */
+  routingAnswers?: string
+  /** Add a second account to the pool. */
+  secondAccount?: boolean
   retryCapture?: string
 }
 
-export function routingCaptureSource(file: string | undefined) {
+/** One answer of the routing stand-in; `null` is silence. */
+export type RoutingAnswer =
+  | { account: 'main' | 'second' }
+  | { waitMs: number; reason?: string }
+  | { refused: string }
+  | null
+
+export function routingCaptureSource(
+  file: string | undefined,
+  answers?: string,
+) {
   if (!file) return ''
   return `
-import { appendFileSync as recordRouting } from 'node:fs';
+import { appendFileSync as recordRouting, readFileSync as readRouting } from 'node:fs';
+const routingScript = { id: undefined, next: 0 };
+function routingAnswer(ask) {
+  const { id, answers } = JSON.parse(readRouting(${JSON.stringify(answers ?? '')}, 'utf8'));
+  if (id !== routingScript.id) Object.assign(routingScript, { id, next: 0 });
+  const answer = answers[routingScript.next++];
+  if (!answer) return null;
+  if ('waitMs' in answer)
+    return { refused: { code: 'concurrency_full', resets_at_ms: Date.now() + answer.waitMs, reason: answer.reason } };
+  if ('refused' in answer) return { refused: { code: answer.refused } };
+  return ask.candidates.accounts.find(
+    ({ account_id }) => (account_id === ${JSON.stringify(secondFixtureIdentity)}) === (answer.account === 'second'),
+  );
+}
 globalThis[Symbol.for('cortexkit.routing')] = (sessionId) => ({
   accountFor(ask) {
     recordRouting(${JSON.stringify(file)}, JSON.stringify({ sessionId, ask }) + '\\n');
+    ${answers ? 'return Promise.resolve(routingAnswer(ask));' : ''}
   },
   report(report) {
     recordRouting(${JSON.stringify(file)}, JSON.stringify({ sessionId, report }) + '\\n');
@@ -340,6 +391,8 @@ export type Outcome = {
 
 export type HostSession = {
   prompt: (text: string) => Promise<Outcome>
+  /** Stop the running turn, as Esc does. */
+  interrupt?: () => Promise<void>
   /** Queue what the /claude menu's lane start queues, and wait for the session. */
   laneStart?: () => Promise<Outcome>
   /** Summarize the chat's history, as /compact does. */

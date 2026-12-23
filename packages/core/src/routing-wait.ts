@@ -26,6 +26,8 @@ export function startRoutingWait(input: {
   delayMs: number
   nextMs?: number
   attempt?: number
+  /** Fixed plugin text that says more than the reason's own. */
+  message?: string
 }): ((outcome: WaitOutcome) => void) | undefined {
   if (
     !input.sessionId ||
@@ -38,7 +40,7 @@ export function startRoutingWait(input: {
     kind: 'wait' as const,
     waitId: randomUUID(),
     reason: input.reason,
-    message: messages[input.reason],
+    message: input.message ?? messages[input.reason],
     ...(input.nextMs !== undefined ? { nextMs: Math.round(input.nextMs) } : {}),
     ...(input.attempt !== undefined ? { attempt: input.attempt } : {}),
   }
