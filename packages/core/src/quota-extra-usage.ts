@@ -84,23 +84,40 @@ export function foregroundExtraUsagePolicy(
   }
 }
 
-/** Synthetic requests must not charge extra usage when included quota is exhausted. */
+/**
+ * Requests the plugin sends by itself, such as cache warm-ups, stop when the
+ * included quota is exhausted: with extra usage on they must not charge it, and
+ * with it off nothing more may be sent.
+ */
 export function backgroundExtraUsageBlocked(input: {
   quota: OAuthQuotaSnapshot | undefined
   storage: AccountStorage | null
   modelId?: string
   confirmed?: ConfirmedRefusals
   login?: string
+  accountIdentity?: string
   now?: number
 }) {
   const { quota, storage, modelId, confirmed, login, now = Date.now() } = input
-  return (
-    getUseExtraUsage(storage) &&
-    Boolean(
-      confirmed?.extraUsageBlocker(login, now, modelId) ||
-        confirmed?.includedWindowBlocker(login, modelId, quota, now) ||
+  if (!getUseExtraUsage(storage))
+    return Boolean(
+      confirmed?.includedLimits.blocker({
+        login: login && {
+          credential: login,
+          accountIdentity: input.accountIdentity,
+        },
+        model: modelId,
+        quota,
+        storage,
+        now,
+      }) ||
+        confirmed?.blocker(login, modelId, quota, now) ||
         stickyQuotaBlockerInForce({ quota, modelId, now }),
     )
+  return Boolean(
+    confirmed?.extraUsageBlocker(login, now, modelId) ||
+      confirmed?.includedWindowBlocker(login, modelId, quota, now) ||
+      stickyQuotaBlockerInForce({ quota, modelId, now }),
   )
 }
 

@@ -152,6 +152,7 @@ function backgroundQuotaBlocked(
   quota = account.quota,
 ) {
   return backgroundExtraUsageBlocked({
+    accountIdentity: account.accountIdentity,
     quota,
     storage: snapshot.policyStorage,
     modelId,
@@ -209,7 +210,13 @@ function requestPolicy(
     if (usage?.extra) return { status: 'allowed' }
     if (
       !heldChoice &&
-      confirmedQuotaBlocked(confirmedRefusals, account, modelId, usage)
+      (confirmedQuotaBlocked(confirmedRefusals, account, modelId, usage) ||
+        confirmedRefusals?.includedLimitBlocker(account, {
+          model: modelId,
+          storage: current.policyStorage,
+          routingAdmitted:
+            !!routingChoice && routingChoiceMatches(routingChoice, account),
+        }))
     )
       return { status: 'blocked', reason: 'quota-ineligible' }
     if (routingChoice && routingChoiceMatches(routingChoice, account))
@@ -316,7 +323,7 @@ export interface PiVaultPollOptions {
 
 export class PiNativeRuntime {
   private publishedRuntime?: NativeAccountRuntime
-  private readonly confirmedRefusals = new ConfirmedRefusals()
+  private confirmedRefusals = new ConfirmedRefusals()
   private readonly pendingReports = new Set<Promise<void>>()
   private readonly profileShutdown = new AbortController()
   private readonly attemptedProfiles = new Set<string>()
@@ -452,6 +459,11 @@ export class PiNativeRuntime {
           setLogLevel(getPersistedLogLevel(initial.policyStorage) ?? 'info')
       } catch {}
       runtime.applySettingsEffects?.()
+      // Usage checks run in the account runtime, which keeps the record of
+      // used-up limits. Nothing is recorded before the runtime is ready.
+      this.confirmedRefusals = new ConfirmedRefusals(
+        runtime.quotaObservations.includedLimits,
+      )
       this.publishedRuntime = runtime
       if (this.closed) runtime.close()
       // Refresh returns at once while this host uses local accounts, so the
@@ -670,18 +682,28 @@ export class PiNativeRuntime {
       view: NativeAccountSnapshot,
       login: string,
     ) => {
-      if (intent === 'serve' || !getUseExtraUsage(view.policyStorage)) return {}
+      if (intent === 'serve') return {}
+      const useExtraUsage = getUseExtraUsage(view.policyStorage)
       const sameLogin = confirmedRefusalLogin(row) === login
       return {
-        extraUsageEnabled: true,
-        extraUsageQuota: sameLogin ? row.quota : undefined,
-        ...(intent === 'foreground' &&
+        ...(useExtraUsage && {
+          extraUsageEnabled: true,
+          extraUsageQuota: sameLogin ? row.quota : undefined,
+        }),
+        ...(useExtraUsage &&
+          intent === 'foreground' &&
           sameLogin && {
             extraUsage: this.foregroundQuota(row, view, modelId, routingChoice)
               ?.extra,
           }),
         ...((background || intent === 'background') && {
           assertBackgroundHandoff: () => {
+            // Proof can arrive between authorization and this send.
+            if (!useExtraUsage) {
+              if (sameLogin && this.includedLimitBlocker(row, view, modelId))
+                throw new NativeAccountRefusal('account-policy')
+              return
+            }
             if (
               backgroundExtraUsageBlocked({
                 quota: sameLogin ? row.quota : undefined,
@@ -844,7 +866,7 @@ export class PiNativeRuntime {
           extraUsageQuota: served.extraUsageQuota,
           assertBackgroundHandoff: served.assertBackgroundHandoff,
         }
-      : {}
+      : { assertBackgroundHandoff: served.assertBackgroundHandoff }
     if (served.source === 'vault') {
       const current = await runtime.read()
       const account = current.accounts.find(
@@ -984,6 +1006,7 @@ export class PiNativeRuntime {
   ): void {
     this.confirmedRefusals.observeSend({
       login: servingLogin(attempt),
+      accountIdentity: attempt.accountIdentity,
       model,
       status,
       headers,
@@ -991,6 +1014,125 @@ export class PiNativeRuntime {
       quota: attempt.extraUsageQuota,
       attemptedOverage: attempt.extraUsage,
     })
+    const runtime = this.closed ? undefined : this.publishedRuntime
+    const snapshot =
+      !attempt.background && status >= 200 && status < 300
+        ? runtime?.peek?.()
+        : undefined
+    if (runtime && snapshot)
+      this.confirmedRefusals.startDueUsageCheck({
+        snapshot,
+        login: servingLogin(attempt),
+        fetchQuota: (accountId, signal) =>
+          runtime.fetchQuota(
+            accountId,
+            fetchPiOAuth,
+            signal,
+            undefined,
+            'admission',
+          ),
+      })
+  }
+
+  /** What a cache warm-up's reply proves about its login. */
+  observeWarmReply(
+    attempt: PiNativeAttempt,
+    model: string,
+    status: number,
+    headers: Headers,
+  ) {
+    if (attempt.extraUsageEnabled)
+      this.observeConfirmedResponse(attempt, model, status, headers)
+    else
+      this.confirmedRefusals.includedLimits.observeReply({
+        login: {
+          credential: servingLogin(attempt),
+          accountIdentity: attempt.accountIdentity,
+        },
+        model,
+        status,
+        headers,
+      })
+  }
+
+  /**
+   * Check used-up logins that are due before this request chooses a login.
+   * True when one of them can serve again.
+   */
+  async recheckIncludedLimits(
+    snapshot: NativeAccountSnapshot,
+    model: string,
+    signal?: AbortSignal,
+  ) {
+    return this.confirmedRefusals.recheckBeforeChoice(
+      await this.usageCheck(snapshot, model, signal),
+    )
+  }
+
+  /** Before a refusal: whether a login that was used up can serve now. */
+  async freedSince(
+    usedUp: ReadonlyMap<string, unknown>,
+    snapshot: NativeAccountSnapshot,
+    model: string,
+    signal?: AbortSignal,
+  ) {
+    return this.confirmedRefusals.freedSince(
+      usedUp,
+      await this.usageCheck(snapshot, model, signal),
+    )
+  }
+
+  private async usageCheck(
+    snapshot: NativeAccountSnapshot,
+    model: string,
+    signal?: AbortSignal,
+  ) {
+    const runtime = await this.service()
+    return {
+      snapshot,
+      model,
+      signal,
+      fetchQuota: (accountId: string, checkSignal: AbortSignal) =>
+        runtime.fetchQuota(
+          accountId,
+          fetchPiOAuth,
+          checkSignal,
+          undefined,
+          'admission',
+        ),
+    }
+  }
+
+  /** The included limit, proven used up, that keeps a login from serving. */
+  includedLimitBlocker(
+    account: NativeAccountView,
+    snapshot: NativeAccountSnapshot,
+    model: string | undefined,
+    quota = account.quota,
+  ) {
+    return this.confirmedRefusals.includedLimitBlocker(account, {
+      model,
+      storage: snapshot.policyStorage,
+      quota,
+    })
+  }
+
+  /** Readings for choosing and refusing: used-up limits stand at 0%. */
+  decisionQuota(
+    account: NativeAccountView,
+    snapshot: NativeAccountSnapshot,
+    model: string,
+    quota = account.quota,
+  ) {
+    return this.confirmedRefusals.includedDecisionQuota(account, {
+      model,
+      storage: snapshot.policyStorage,
+      quota,
+    })
+  }
+
+  usedUpAccounts(snapshot: NativeAccountSnapshot, model: string) {
+    return this.confirmedRefusals.usedUpAccounts(snapshot, model)
   }
 
   foregroundQuota(

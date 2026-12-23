@@ -14,6 +14,7 @@ import {
   QUOTA_URL,
 } from '../accounts.ts'
 import { cacheKeepAccountMatches } from '../cachekeep.ts'
+import { ConfirmedRefusals } from '../confirmed-refusals.ts'
 import { executeKillswitchCommand } from '../killswitch.ts'
 import {
   type NativeAccountRuntime,
@@ -1031,4 +1032,56 @@ test('an entry that is another account’s own route id is not borrowed', () => 
     ],
   }
   expect(withEarlierVaultLimits(storage)).toBe(storage)
+})
+
+/** A login whose reply showed the weekly limit used up. */
+async function usedUpLogin(accountIdentity: string) {
+  const f = await vaultAccountFixture(deferCleanup, {
+    ...short,
+    [workCredential]: accountIdentity,
+  })
+  const runtime = f.open()
+  await runtime.vault.refresh()
+  const confirmed = new ConfirmedRefusals(
+    runtime.quotaObservations.includedLimits,
+  )
+  const receipt = await runtime.vault.authorize(
+    (await account(runtime, workCredential)).id,
+  )
+  confirmed.observeSend({
+    login: receipt.credentialId,
+    accountIdentity: receipt.accountIdentity,
+    model: 'claude-opus-5-5',
+    status: 200,
+    headers: new Headers({
+      'anthropic-ratelimit-unified-7d-utilization': '1.0',
+      'anthropic-ratelimit-unified-7d-reset': String(
+        Math.ceil(Date.now() / 1000) + 3600,
+      ),
+    }),
+  })
+  const blocked = async () => {
+    const view = await runtime.read()
+    return confirmed.includedLimitBlocker(
+      await account(runtime, workCredential),
+      { model: 'claude-opus-5-5', storage: view.policyStorage },
+    )
+  }
+  expect(await blocked()).toMatchObject({ limitName: 'weekly' })
+  return { f, runtime, blocked }
+}
+
+test('a used-up limit stays with a login that only gains its organization', async () => {
+  const { f, runtime, blocked } = await usedUpLogin(other)
+  await changeOneByOne(f, runtime, { [workCredential]: `${other}:${org}` })
+  expect(await blocked()).toMatchObject({ limitName: 'weekly' })
+})
+
+test('a sign-in to another organization does not inherit a used-up limit', async () => {
+  const { f, runtime, blocked } = await usedUpLogin(`${other}:${org}`)
+  await changeOneByOne(f, runtime, { [workCredential]: `${other}:${org2}` })
+  expect(await blocked()).toBeUndefined()
+  // The first organization's limit is still used up.
+  await changeOneByOne(f, runtime, { [workCredential]: `${other}:${org}` })
+  expect(await blocked()).toMatchObject({ limitName: 'weekly' })
 })

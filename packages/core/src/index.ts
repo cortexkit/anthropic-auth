@@ -69,6 +69,7 @@ export * from './gateway.ts'
 export * from './holder-registry.ts'
 export * from './host-paths.ts'
 export * from './host-retry.ts'
+export * from './included-limits.ts'
 export * from './json.ts'
 export * from './killswitch.ts'
 export * from './logger.ts'
@@ -180,7 +181,11 @@ export type {
   NativeLocalFailurePolicyInput,
 } from './native-local-credential-service.ts'
 export { createNativeLocalCredentialService } from './native-local-credential-service.ts'
-export { createNativeLocalNoRouteError } from './native-local-refusal.ts'
+export {
+  createNativeLocalNoRouteError,
+  createNativeLocalUsedUpResponse,
+  hasUnreadAccount,
+} from './native-local-refusal.ts'
 export type { NativeLocalExternalPolicy } from './native-local-runtime-readers.ts'
 export type { NativeLockEvent } from './native-lock-observer.ts'
 export { withNativeLock } from './native-lock-observer.ts'

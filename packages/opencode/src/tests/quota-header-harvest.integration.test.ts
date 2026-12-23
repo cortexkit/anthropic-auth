@@ -344,12 +344,17 @@ describe('auth.loader', () => {
             scenario === 'zero with future reset' ||
             scenario === 'a decision’s own poll after joining proves exhaustion'
           if (unrelatedPoll) expect(joinedRemaining).toBe(0)
+          // The cached zero proves main used up, and backoff keeps the key's
+          // own check from running, so neither is sent.
+          const provedBefore = scenario === 'backoff with cached zero'
           expect(sends).toEqual([
-            'Bearer sk-ant-oat01-main-access',
+            ...(provedBefore ? [] : ['Bearer sk-ant-oat01-main-access']),
             ...(paid ? ['Bearer header-key'] : []),
           ])
           expect(response.status).toBe(paid ? 200 : 429)
-          expect(await response.text()).toBe(paid ? 'ok' : 'primary refused')
+          const text = await response.text()
+          if (provedBefore) expect(text).toContain('rate_limit_error')
+          else expect(text).toBe(paid ? 'ok' : 'primary refused')
         } finally {
           release.open()
         }

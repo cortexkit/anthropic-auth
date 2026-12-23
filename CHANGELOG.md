@@ -7,6 +7,15 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - On Linux, the log and the sidebar state are now kept in your own account instead of the shared `/tmp`, so several people can use the plugin on one computer: `~/.local/state/cortexkit/anthropic-auth/opencode-anthropic-auth.log` and `~/.local/state/cortexkit/anthropic-auth/sidebar-state.json` (under `$XDG_STATE_HOME` when set). Old files in `/tmp` are ignored. On macOS and Linux, only your account can read a new log.
 - The account menu in OpenCode 1 no longer shows the credential vault as available when its connection file belongs to another account or can be read by others. Connections already refused such a file.
 
+## 2.29.0
+
+- With extra usage off, a Claude login gets no more requests once a reply or a usage check shows that one of its included limits is used up: the 5-hour, the weekly, or a model's own weekly limit. Requests move to another login. If there is none, they are refused with the time of the reset; OpenCode 1 and Pi also name the limit. This holds in every routing mode, for cache warm-ups and Prime too, and the login is used again after the reset. An account chosen by shared routing is still used. (#1098)
+- If you have a paid API key set up and extra usage turned on at Claude, but off in the plugin, requests past a used-up 5-hour or weekly limit can now be paid on that key instead of as extra usage at Claude. The key still opens only after its own fresh usage check. (#1098)
+- If you reset a used-up limit at Claude, the plugin notices with your next message, usually within one check interval. This also works with periodic usage checks turned off. While another login serves your messages, the check runs beside a message, which doesn't wait for it, and the reset login is used from the message after that. (#1098)
+- Usage checks run on time while you are chatting. A login in steady use could go unchecked for hours before. (#1098)
+- Pi: with extra usage off, main-first and fallback-first no longer send to a main login whose limit is used up before they try the next one. If no login is left, the message is refused at once when the reset is more than 15 minutes away; with `wait_for_reset` on, Pi waits for it. (#1098)
+- With `sticky-balanced` and a used-up login, chats move to another login even while usage checks fail. With the killswitch on, a login still needs a current usage reading. (#1098)
+
 ## 2.28.1
 
 - The credential vault will soon name each Claude login by person and organization instead of by person alone. When it does, your logins keep their order, limits, saved usage, main account and switched-off state. Chats stay on their login, and saved cache warm-ups are still sent. If you have logins for two organizations under the same person, a chat on one of them can move to another login once when this happens. (#1099)

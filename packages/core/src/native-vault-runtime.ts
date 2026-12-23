@@ -1749,6 +1749,7 @@ export function createNativeVaultRuntime(
         routeId,
         {
           lineage: nativeVaultQuotaLineage(result.receipt),
+          login: result.receipt.credentialId,
           accountUuid,
           entry: { quota, checkedAt, refreshAfter: checkedAt },
           generalExhausted: nativePollQuotaGenerallyExhausted(quota),

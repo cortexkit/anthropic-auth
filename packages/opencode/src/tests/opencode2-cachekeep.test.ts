@@ -1552,6 +1552,7 @@ test('OpenCode 2 prewarm classifies a vault authorization refusal without creden
       drainRoutingPublications: async () => {},
       resetRouting: async () => {},
       servedAccount: () => undefined,
+      roundTargetAllowed: () => true,
       recordPrime: async () => false,
       primeEvidence: async () => undefined,
       authorizeAccount: () => {

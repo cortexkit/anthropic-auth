@@ -26,6 +26,7 @@ import {
 } from './claude-code.ts'
 import type { ClaudeGateway } from './gateway.ts'
 import { type LogLevel, logger } from './logger.ts'
+import { localMessageThreadCredential } from './message-threads.ts'
 import {
   applyNativeMetadataPatch,
   captureNativeMetadataPatch,
@@ -2286,6 +2287,7 @@ function buildNativeAccountRuntime(
         routeId,
         {
           lineage,
+          login: localMessageThreadCredential(result.attempt.subject.binding),
           accountUuid: result.attempt.subject.binding.identity,
           entry: {
             quota,

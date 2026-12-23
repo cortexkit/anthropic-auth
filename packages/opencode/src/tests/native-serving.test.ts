@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, spyOn } from 'bun:test'
+import { afterEach, expect, mock, setSystemTime, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
   chmod,
@@ -4080,6 +4080,8 @@ async function stickyVaultRejectedFirstSend(
     fallback?: boolean
     acceptFirst?: boolean
     repeatRefusal?: boolean
+    /** Leave the second login without a usage reading. */
+    unread?: boolean
     settings?: Record<string, unknown>
   } = {},
 ) {
@@ -4113,6 +4115,7 @@ async function stickyVaultRejectedFirstSend(
       checkedAt: Date.now(),
     })
     for (const route of (await runtime.read()).accounts) {
+      if (options.unread && route.id !== 'main') continue
       const receipt = await runtime.authorizeVault(route.id)
       expect(
         await runtime.vault.publish(receipt, {
@@ -4353,7 +4356,8 @@ for (const [mode, window] of [
         'claude-fable-5-1',
         'extra-usage',
       )
-      if (enabled || (mode !== 'sticky-balanced' && window === 'scoped')) {
+      // Ordered routing used to try main once more with its model limit used up.
+      if (enabled) {
         expect(response.status).toBe(200)
         expect(served).toEqual(['oauth:anthropic'])
       } else {
@@ -4363,6 +4367,117 @@ for (const [mode, window] of [
       await response.body?.cancel()
     })
   }
+}
+
+/** Extra usage is off, and the first send gets a 200 with `headers`. */
+async function acceptedFirstSend(
+  routingMode: RoutingMode,
+  headers: Record<string, string>,
+) {
+  const { plugin, served } = await stickyVaultRejectedFirstSend(
+    false,
+    undefined,
+    {
+      useExtraUsage: false,
+      routingMode,
+      quota: () => ({ source: 'poll' }),
+      firstRefusal: (common) =>
+        Response.json(
+          {
+            id: 'synthetic-message',
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'accepted-ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+          { headers: { ...common, ...headers } },
+        ),
+    },
+  )
+  const send = async (model = 'claude-opus-5-5') => {
+    const response = await sendNative(plugin, model, 'accepted-at-limit')
+    return { status: response.status, text: await response.text() }
+  }
+  return { served, send }
+}
+
+const acceptedAt = (window: string, utilization: string) => ({
+  [`anthropic-ratelimit-unified-${window}-utilization`]: utilization,
+  [`anthropic-ratelimit-unified-${window}-reset`]: String(
+    Math.floor(Date.now() / 1000) + 3 * 3_600,
+  ),
+})
+
+for (const mode of [
+  'sticky-balanced',
+  'main-first',
+  'fallback-first',
+] as const) {
+  for (const window of ['5h', '7d'] as const) {
+    test(`OC1 moves the next request after an accepted reply used up the included limit (${mode}, ${window})`, async () => {
+      const { served, send } = await acceptedFirstSend(
+        mode,
+        acceptedAt(window, '1.0'),
+      )
+      const first = await send()
+      expect(first.status).toBe(200)
+      expect(first.text).toContain('accepted-ok')
+      expect((await send()).status).toBe(200)
+      expect(served).toHaveLength(2)
+      expect(served[1]).not.toBe(served[0])
+    })
+  }
+}
+
+for (const mode of ['main-first', 'fallback-first'] as const) {
+  test(`OC1 keeps the login after an accepted reply just below the included limit (${mode})`, async () => {
+    const { served, send } = await acceptedFirstSend(mode, {
+      ...acceptedAt('5h', '0.2'),
+      ...acceptedAt('7d', '0.996'),
+      'anthropic-ratelimit-unified-5h-status': 'allowed',
+      'anthropic-ratelimit-unified-overage-status': 'rejected',
+      'anthropic-ratelimit-unified-overage-utilization': '1.0',
+    })
+    expect((await send()).status).toBe(200)
+    expect((await send()).status).toBe(200)
+    expect(served).toHaveLength(2)
+    expect(served[1]).toBe(served[0])
+  })
+
+  test(`OC1 returns to the login when a newer poll shows room after an accepted reply used up its limit (${mode})`, async () => {
+    const { served, send } = await acceptedFirstSend(
+      mode,
+      acceptedAt('7d', '1.0'),
+    )
+    expect((await send()).status).toBe(200)
+    expect((await send()).status).toBe(200)
+    expect(served[1]).not.toBe(served[0])
+    lifetimes.deferCleanup(() => {
+      setSystemTime()
+    })
+    // The saved reading is stale now, and the window has not reset yet. The
+    // other login serves meanwhile, so the check runs beside a request.
+    setSystemTime(new Date(Date.now() + 15 * 60_000))
+    expect((await send()).status).toBe(200)
+    await Bun.sleep(50)
+    expect((await send()).status).toBe(200)
+    expect(served).toHaveLength(4)
+    expect(served[3]).toBe(served[0])
+  })
+
+  test(`OC1 blocks only the model family after an accepted reply used up its limit (${mode})`, async () => {
+    const { served, send } = await acceptedFirstSend(
+      mode,
+      acceptedAt('7d_fable', '1.0'),
+    )
+    expect((await send('claude-fable-5-1')).status).toBe(200)
+    expect((await send('claude-fable-5-1')).status).toBe(200)
+    expect((await send()).status).toBe(200)
+    expect(served).toHaveLength(3)
+    expect(served[1]).not.toBe(served[0])
+    expect(served[2]).toBe(served[0])
+  })
 }
 
 for (const kind of ['Prime', 'keep-warm', 'lane start'] as const) {
@@ -5537,3 +5652,700 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
   expect(sent()).toHaveLength(2)
   expect(sent()[1]).toEqual(sent()[0]!)
 })
+
+/**
+ * With extra usage off, proof that an included limit is used up keeps later
+ * requests off that login, wherever the proof came from.
+ */
+{
+  const FABLE = 'claude-fable-5-1'
+  const MODES = ['main-first', 'fallback-first', 'sticky-balanced'] as const
+  type LimitMode = (typeof MODES)[number]
+  type LimitWindow = '5h' | '7d' | '7d_fable' | '7d_oi' | '7d_sonnet'
+
+  // The same fixture as stickyVaultRejectedFirstSend, with locally stored logins.
+  const localLogins: typeof stickyVaultRejectedFirstSend = async (
+    _relay,
+    _afterSend,
+    options = {},
+  ) => {
+    const fixture = await migrateServingFixture('local', options.fallback)
+    const runtime = createNativeAccountRuntime({
+      paths: fixture.paths,
+      host: 'opencode',
+    })
+    try {
+      for (const { id } of (await runtime.read()).accounts) {
+        if (options.unread && id !== 'main') continue
+        const admitted = await runtime.authorizeLocal(id)
+        if (admitted.status !== 'usable') throw new Error(admitted.status)
+        expect(
+          await runtime.publishLocal(admitted.subject, {
+            quota: {
+              ...options.quota?.(id),
+              accountIdentity: admitted.subject.binding.identity,
+            },
+          }),
+        ).toBe(true)
+      }
+    } finally {
+      await runtime.close()
+    }
+    const served: string[] = []
+    const refusal = options.firstRefusal
+    if (!refusal) throw new Error('Missing reply')
+    network.mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      if (!url.includes('/v1/messages'))
+        return fixture.fetchProvider(input, init)
+      served.push(
+        new Headers(init?.headers).get('authorization')?.includes('fallback')
+          ? 'oauth:secondary'
+          : 'oauth:anthropic',
+      )
+      return refusal({ 'request-id': 'req_included_limit' })
+    })
+    const file = join(directory, 'settings.jsonc')
+    process.env.ANTHROPIC_AUTH_SETTINGS_FILE = file
+    await writeFile(
+      file,
+      JSON.stringify({
+        schema_version: 1,
+        routing_mode: options.routingMode,
+        quota_enabled: 'on',
+        refresh_enabled: false,
+        ...options.settings,
+      }),
+    )
+    return { fixture, served, plugin: await createPlugin() } as never
+  }
+
+  async function limitSetup(
+    mode: LimitMode,
+    options: {
+      single?: boolean
+      local?: boolean
+      window: LimitWindow
+      value: string
+      useExtraUsage?: boolean
+      /** The second login has no reading. */
+      unread?: boolean
+      settings?: Record<string, unknown>
+    },
+  ) {
+    const resetSeconds = Math.ceil(Date.now() / 1000) + 3 * 24 * 3600
+    const resetsAt = new Date(resetSeconds * 1000).toISOString()
+    const left: Record<string, Partial<Record<LimitWindow, number>>> = {}
+    const fiveHourReset: Record<string, number | undefined> = {}
+    const row = (id: string, name: LimitWindow, checkedAt = Date.now()) => ({
+      checkedAt,
+      remainingPercent: left[id]?.[name] ?? 50,
+      usedPercent: 100 - (left[id]?.[name] ?? 50),
+      resetsAt:
+        name === '5h' && fiveHourReset[id]
+          ? new Date(fiveHourReset[id]).toISOString()
+          : resetsAt,
+    })
+    const quota = (id: string): OAuthQuotaSnapshot => ({
+      source: 'poll',
+      checkedAt: Date.now(),
+      five_hour: row(id, '5h'),
+      seven_day: row(id, '7d'),
+      scoped: [
+        {
+          ...row(id, '7d_fable'),
+          id: 'fable',
+          title: 'Fable',
+          modelName: 'Fable',
+        },
+        ...(left[id]?.['7d_sonnet'] === undefined
+          ? []
+          : [
+              {
+                ...row(id, '7d_sonnet'),
+                id: 'claude-weekly-scoped-sonnet',
+                title: 'Sonnet only',
+                modelName: 'Sonnet',
+              },
+            ]),
+      ],
+    })
+    const state: { full?: string; served?: string[] } = {}
+    const { plugin, served } = await (options.local
+      ? localLogins
+      : stickyVaultRejectedFirstSend)(false, undefined, {
+      fallback: !options.single,
+      useExtraUsage: options.useExtraUsage ?? false,
+      routingMode: mode,
+      // Extra usage is off by default, without a key in the settings file.
+      settings: {
+        use_extra_usage: options.useExtraUsage,
+        ...options.settings,
+      },
+      quota,
+      unread: options.unread,
+      repeatRefusal: true,
+      firstRefusal: (headers) => {
+        const all: Record<string, string> = {
+          ...headers,
+          'anthropic-ratelimit-unified-status': 'allowed',
+        }
+        const ids = [
+          '5h',
+          '7d',
+          ...(options.window.startsWith('7d_') ? [options.window] : []),
+        ]
+        // Only the login that served first has used up its window.
+        const login = state.served?.at(-1)
+        state.full ??= login
+        const full = login === state.full
+        for (const id of ids) {
+          all[`anthropic-ratelimit-unified-${id}-status`] = 'allowed'
+          all[`anthropic-ratelimit-unified-${id}-utilization`] =
+            full && id === options.window ? options.value : '0.5'
+          all[`anthropic-ratelimit-unified-${id}-reset`] = String(resetSeconds)
+        }
+        return Response.json(
+          {
+            id: 'msg_included_limit',
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+          { headers: all },
+        )
+      },
+    })
+    state.served = served
+    const polls: string[] = []
+    const base = network.getMockImplementation()
+    if (!base) throw new Error('Missing network')
+    let pollLeft: Partial<Record<LimitWindow, number>> = {}
+    network.mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      if (!url.includes('/api/oauth/usage')) {
+        return base(input, init)
+      }
+      const fallback = (
+        new Headers(init?.headers).get('authorization') ?? ''
+      ).includes('fallback')
+      polls.push(fallback ? 'B' : 'A')
+      return Response.json({
+        five_hour: {
+          utilization: fallback ? 50 : 100 - (pollLeft['5h'] ?? 50),
+          resets_at: resetsAt,
+        },
+        seven_day: {
+          utilization: fallback ? 50 : 100 - (pollLeft['7d'] ?? 50),
+          resets_at: resetsAt,
+        },
+      })
+    })
+    const native = getPluginTestHandles(plugin).nativeAccounts
+    const name = (login?: string) =>
+      login === undefined
+        ? undefined
+        : login === 'oauth:anthropic'
+          ? 'main'
+          : 'fallback'
+    const attempt = async (
+      session: string,
+      model = FABLE,
+      headers?: Record<string, string>,
+    ) => {
+      lifetimes.deferCleanup(() => sessionCacheActivity.forget(session))
+      const before = served.length
+      const since = Date.now()
+      let text = ''
+      let status: number | string = 'threw'
+      try {
+        const response = await sendNative(
+          plugin,
+          model,
+          session,
+          false,
+          undefined,
+          headers,
+        )
+        status = response.status
+        text = await response.text()
+      } catch (error) {
+        text = `${(error as Error).name}: ${(error as Error).message}`
+      }
+      const logins = served.slice(before).map(name)
+      return {
+        since,
+        logins,
+        show: logins.length ? logins.join('>') : `refused: ${status} ${text}`,
+      }
+    }
+    const idOf = async (login: string | undefined) =>
+      (await native.read()).accounts.find((account) =>
+        login === 'main' ? account.id === 'main' : account.id !== 'main',
+      )?.id ?? 'main'
+    const settle = async (login: string | undefined, since: number) => {
+      const id = await idOf(login)
+      for (let i = 0; i < 300; i++) {
+        const quota = (await native.read()).accounts.find(
+          (account) => account.id === id,
+        )?.quota
+        if (
+          (quota?.five_hour?.checkedAt ?? 0) >= since &&
+          quota?.fieldSources?.five_hour === 'headers'
+        )
+          return quota
+        await Bun.sleep(5)
+      }
+      throw new Error('header reading was not stored')
+    }
+    const publishPoll = async (
+      login: string | undefined,
+      values: Partial<Record<LimitWindow, number>>,
+      resetAt?: number,
+    ) => {
+      const id = await idOf(login)
+      left[id] = values
+      fiveHourReset[id] = resetAt
+      if (options.local) {
+        const admitted = await native.authorizeLocal(id)
+        if (admitted.status !== 'usable') throw new Error(admitted.status)
+        expect(
+          await native.publishLocal(admitted.subject, {
+            quota: {
+              ...quota(id),
+              accountIdentity: admitted.subject.binding.identity,
+            },
+          }),
+        ).toBe(true)
+        return
+      }
+      const receipt = await native.authorizeVault(id)
+      expect(
+        await native.vault.publish(receipt, {
+          quota: { ...quota(id), accountIdentity: receipt.accountIdentity },
+        }),
+      ).toBe(true)
+    }
+    return {
+      plugin,
+      native,
+      attempt,
+      settle,
+      publishPoll,
+      polls,
+      served,
+      state,
+      setPollLeft: (value: typeof pollLeft) => {
+        pollLeft = value
+      },
+    }
+  }
+
+  const session = 'session-included-limit'
+
+  for (const local of [false, true])
+    for (const mode of MODES)
+      for (const window of ['5h', '7d', '7d_fable', '7d_oi'] as const) {
+        // The plain vault cases stand beside this block, on their own fixture.
+        if (!local && window !== '7d_oi') continue
+        test(`OC1 a reply at the limit moves the next request (${local ? 'local' : 'vault'}, ${mode}, ${window})`, async () => {
+          const f = await limitSetup(mode, { window, value: '1.0', local })
+          const first = await f.attempt(session)
+          expect(first.logins).toHaveLength(1)
+          await f.settle(first.logins[0], first.since)
+          const second = await f.attempt(session)
+          expect(second.logins).toHaveLength(1)
+          expect(second.logins).not.toEqual(first.logins)
+          expect(f.polls).toEqual([])
+        })
+      }
+
+  test('OC1 0.996 on an unnamed model limit does not move the session', async () => {
+    const f = await limitSetup('main-first', {
+      window: '7d_oi',
+      value: '0.996',
+    })
+    const first = await f.attempt(session)
+    await f.settle(first.logins[0], first.since)
+    expect((await f.attempt(session)).logins).toEqual(['main'])
+  })
+
+  test('OC1 with extra usage on, a reply at the limit changes nothing', async () => {
+    const f = await limitSetup('main-first', {
+      window: '7d',
+      value: '1.0',
+      useExtraUsage: true,
+    })
+    const first = await f.attempt(session)
+    await f.settle(first.logins[0], first.since)
+    expect((await f.attempt(session)).logins).toEqual(['main'])
+  })
+
+  for (const local of [false, true])
+    for (const mode of MODES)
+      test(`OC1 one login: the refusal names the limit and its reset (${local ? 'local' : 'vault'}, ${mode})`, async () => {
+        const f = await limitSetup(mode, {
+          window: '7d',
+          value: '1.0',
+          single: true,
+          local,
+        })
+        const first = await f.attempt(session)
+        await f.settle(first.logins[0], first.since)
+        const second = await f.attempt(session)
+        expect(second.logins).toEqual([])
+        expect(second.show).toMatch(
+          /^refused: 429 .*No Claude account has room for this request( \(weekly limit or your quota floor\))?\. The earliest reset is \d\d:\d\d UTC \(in 7[23] h\)\. Retrying every 15 minutes\./,
+        )
+        expect(second.show).toContain('weekly')
+        // A newer check with room ends it at once.
+        await Bun.sleep(5)
+        await f.publishPoll('main', { '7d': 80 })
+        expect((await f.attempt(session)).logins).toEqual(['main'])
+      })
+
+  const realNow = Date.now.bind(Date)
+  // Installed before the runtime is built: it keeps a reference to Date.now.
+  let offsetMs = 0
+  const movableClock = () => {
+    offsetMs = 0
+    const clock = spyOn(Date, 'now').mockImplementation(
+      () => realNow() + offsetMs,
+    )
+    lifetimes.deferCleanup(() => clock.mockRestore())
+  }
+
+  for (const checks of ['on', 'off'] as const)
+    for (const mode of MODES)
+      test(`OC1 a saved reset counts at the first message after the interval (${mode}, periodic checks ${checks})`, async () => {
+        movableClock()
+        const f = await limitSetup(mode, {
+          window: '7d',
+          value: '1.0',
+          single: true,
+          settings: { quota_enabled: checks },
+        })
+        const first = await f.attempt(session)
+        await f.settle(first.logins[0], first.since)
+        f.setPollLeft({ '7d': 100 })
+        const log: string[] = []
+        for (const minute of [1, 4, 6]) {
+          offsetMs = minute * 60_000
+          const { logins } = await f.attempt(session)
+          log.push(`${minute}: ${logins[0] ?? 'refused'}`)
+        }
+        expect(log).toEqual(['1: refused', '4: refused', '6: main'])
+      })
+
+  /**
+   * Answer usage checks with `reply`, or as usual when it returns nothing, and
+   * record which login each one was for.
+   */
+  const answerChecks = (
+    reply: (
+      login: string,
+      init: RequestInit | undefined,
+    ) => Response | Promise<Response> | undefined,
+  ) => {
+    const base = network.getMockImplementation()
+    if (!base) throw new Error('Missing network')
+    const checks: string[] = []
+    network.mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      if (!url.includes('/api/oauth/usage')) return base(input, init)
+      const bearer = new Headers(init?.headers).get('authorization')
+      const login = bearer?.includes('fallback') ? 'fallback' : 'main'
+      checks.push(login)
+      return reply(login, init) ?? base(input, init)
+    })
+    return checks
+  }
+
+  for (const proof of ['reply', 'check'] as const)
+    for (const local of [false, true])
+      test(`OC1 a Sonnet limit shown used up by a ${proof} moves the chat for good (${local ? 'local' : 'vault'})`, async () => {
+        const sonnet = 'claude-sonnet-5-5'
+        const f = await limitSetup('sticky-balanced', {
+          window: proof === 'reply' ? '7d_sonnet' : '5h',
+          value: proof === 'reply' ? '1.0' : '0.5',
+          local,
+        })
+        const first = await f.attempt(session, sonnet)
+        await f.settle(first.logins[0], first.since)
+        if (proof === 'check') {
+          await Bun.sleep(5)
+          await f.publishPoll(first.logins[0], { '7d_sonnet': 0 })
+        }
+        const other = first.logins[0] === 'main' ? 'fallback' : 'main'
+        for (let i = 0; i < 2; i++)
+          expect((await f.attempt(session, sonnet)).show).toBe(other)
+      })
+
+  for (const local of [false, true])
+    test(`OC1 sticky-balanced takes the free login while usage checks fail (${local ? 'local' : 'vault'})`, async () => {
+      movableClock()
+      const f = await limitSetup('sticky-balanced', {
+        window: '7d',
+        value: '1.0',
+        local,
+      })
+      const first = await f.attempt(session)
+      await f.settle(first.logins[0], first.since)
+      answerChecks(() => new Response('forbidden', { status: 403 }))
+      for (const minute of [6, 7]) {
+        offsetMs = minute * 60_000
+        expect((await f.attempt(session)).show).toBe('fallback')
+      }
+    })
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    for (const local of [false, true])
+      test(`OC1 a refusal names no reset when the other login only lacks a reading (${local ? 'local' : 'vault'}, ${mode})`, async () => {
+        const f = await limitSetup(mode, {
+          window: '7d',
+          value: '1.0',
+          unread: true,
+          local,
+        })
+        answerChecks(() => new Response('forbidden', { status: 403 }))
+        const first = await f.attempt(session)
+        expect(first.show).toBe('main')
+        await f.settle('main', first.since)
+        const { show } = await f.attempt(session)
+        expect(show).toStartWith('refused: 429')
+        expect(show).toContain(
+          'The usage of another account could not be read, so it is not known when that one can serve.',
+        )
+        // The known reset still sets the pace.
+        expect(show).toContain('Retry in 15m 0s. Reset time is unknown.')
+        expect(show).not.toContain('earliest reset')
+      })
+
+  for (const local of [false, true])
+    for (const [name, settings, serves] of [
+      ['an old zero that has reset', {}, true],
+      ['a floor', { quota_minimum_remaining_seven_day: 5 }, true],
+      ['the killswitch', { killswitch_enabled: true }, false],
+    ] as const)
+      test(`OC1 sticky-balanced and failing checks: ${name} (${local ? 'local' : 'vault'})`, async () => {
+        movableClock()
+        const f = await limitSetup('sticky-balanced', {
+          window: '7d',
+          value: '1.0',
+          local,
+          settings,
+        })
+        const first = await f.attempt(session)
+        expect(first.show).toBe('main')
+        await f.settle('main', first.since)
+        if (name === 'an old zero that has reset') {
+          offsetMs = 60_000
+          await f.publishPoll('fallback', { '5h': 0 }, Date.now() + 30 * 60_000)
+        }
+        answerChecks(() => new Response('forbidden', { status: 403 }))
+        offsetMs = 45 * 60_000
+        const { show } = await f.attempt(session)
+        if (serves) expect(show).toBe('fallback')
+        else expect(show).toStartWith('refused: ')
+      })
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    for (const delay of [0, 60])
+      test(`OC1 waits for main's check when the other login turns out full (${mode}, ${delay} ms)`, async () => {
+        movableClock()
+        const f = await limitSetup(mode, { window: '7d', value: '1.0' })
+        const first = await f.attempt(session)
+        expect(first.show).toBe('main')
+        await f.settle('main', first.since)
+        offsetMs = 6 * 60_000
+        const resets_at = new Date(Date.now() + 2 * 86_400_000).toISOString()
+        const checks = answerChecks(async (login) => {
+          if (login === 'main') await Bun.sleep(delay)
+          return Response.json({
+            five_hour: { utilization: 10, resets_at },
+            seven_day: { utilization: login === 'main' ? 5 : 100, resets_at },
+            limits: [],
+          })
+        })
+        expect((await f.attempt(session)).show).toBe('main')
+        expect(checks.filter((login) => login === 'main')).toHaveLength(1)
+      })
+
+  for (const mode of MODES)
+    test(`OC1 a hanging check does not delay a request that another login can serve (${mode})`, async () => {
+      movableClock()
+      const f = await limitSetup(mode, { window: '7d', value: '1.0' })
+      const first = await f.attempt(session)
+      await f.settle(first.logins[0], first.since)
+      const usedUp = first.logins[0] ?? ''
+      const other = usedUp === 'main' ? 'fallback' : 'main'
+      offsetMs = 6 * 60_000
+      const checks = answerChecks((login, init) =>
+        login === usedUp
+          ? new Promise((_, reject) =>
+              init?.signal?.addEventListener(
+                'abort',
+                () => reject(init.signal?.reason),
+                { once: true },
+              ),
+            )
+          : undefined,
+      )
+      const start = performance.now()
+      expect((await f.attempt(session)).show).toBe(other)
+      expect(performance.now() - start).toBeLessThan(5_000)
+      expect(checks.filter((login) => login === usedUp)).toHaveLength(1)
+    })
+
+  test('OC1 a failed check leaves the login blocked', async () => {
+    movableClock()
+    const f = await limitSetup('main-first', {
+      window: '7d',
+      value: '1.0',
+      single: true,
+      settings: { quota_enabled: 'off' },
+    })
+    const first = await f.attempt(session)
+    await f.settle(first.logins[0], first.since)
+    const checks = answerChecks(
+      () => new Response('unavailable', { status: 403 }),
+    )
+    const fetchQuota = spyOn(f.native, 'fetchQuota')
+    lifetimes.deferCleanup(() => fetchQuota.mockRestore())
+    for (const [minute, expected] of [
+      [6, 1],
+      [9, 1],
+      [12, 2],
+    ] as const) {
+      offsetMs = minute * 60_000
+      expect((await f.attempt(session)).logins).toEqual([])
+      expect(checks).toHaveLength(expected)
+    }
+    // As a request's own check, it may be answered by the vault's quota monitor.
+    expect(fetchQuota).toHaveBeenCalled()
+    for (const args of fetchQuota.mock.calls) expect(args[4]).toBe('admission')
+  })
+
+  for (const local of [false, true])
+    test(`OC1 steady traffic does not postpone the usage check (${local ? 'local' : 'vault'})`, async () => {
+      movableClock()
+      // The replies stay just below the limit, so only a check can prove it.
+      const f = await limitSetup('main-first', {
+        window: '7d',
+        value: '0.996',
+        local,
+      })
+      f.setPollLeft({ '7d': 0 })
+      const log: (string | undefined)[] = []
+      for (let minute = 0; minute <= 20; minute += 4) {
+        offsetMs = minute * 60_000
+        const sent = await f.attempt(session, 'claude-opus-5-5')
+        // Let the reply's reading and a check it started be recorded.
+        await Bun.sleep(150)
+        log.push(sent.logins[0])
+      }
+      expect(log.slice(0, 2)).toEqual(['main', 'main'])
+      expect(log.slice(3)).toEqual(['fallback', 'fallback', 'fallback'])
+    }, 20_000)
+
+  test('OC1 shared routing may still name the login after a reply at the limit', async () => {
+    const f = await limitSetup('main-first', { window: '7d', value: '1.0' })
+    const key = Symbol.for('cortexkit.routing')
+    const globals = globalThis as Record<symbol, unknown>
+    const prior = globals[key]
+    lifetimes.deferCleanup(() => {
+      if (prior === undefined) delete globals[key]
+      else globals[key] = prior
+    })
+    const first = await f.attempt(session)
+    await f.settle(first.logins[0], first.since)
+    const main = (await f.native.read()).accounts.find(
+      (account) => account.id === 'main',
+    )
+    let answers = true
+    globals[key] = () => ({
+      accountFor: async () =>
+        answers
+          ? {
+              account_id: main?.accountIdentity,
+              credential_id: main?.credentialId,
+            }
+          : null,
+      report() {},
+    })
+    expect((await f.attempt('session-routed')).logins).toEqual(['main'])
+    answers = false
+    expect((await f.attempt('session-unrouted')).logins).toEqual(['fallback'])
+  })
+
+  for (const kind of [
+    'Prime',
+    'keep-warm',
+    'lane start',
+    'lane start under shared routing',
+  ] as const)
+    test(`OC1 ${kind} sends nothing on a used-up login`, async () => {
+      const f = await limitSetup('main-first', {
+        window: '7d',
+        value: '1.0',
+        single: true,
+        settings: {
+          claude_cache_enabled: 'on',
+          claude_cache_mode: 'hybrid',
+          cache_keep_enabled: true,
+          cache_keep_always: true,
+        },
+      })
+      const first = await f.attempt(session)
+      await f.settle(first.logins[0], first.since)
+      const handles = getPluginTestHandles(f.plugin)
+      if (kind === 'Prime') {
+        const prime = handles.primeManager as PrimeManager
+        const evidence = await prime.options.getAccountEvidence('main')
+        if (!evidence) throw new Error('Missing Prime evidence')
+        await prime.options.sendPrime('main', evidence).catch(() => {})
+      } else if (kind === 'keep-warm') {
+        const keep = handles.cacheKeepManager as CacheKeepManager
+        const target = {
+          sessionId: 'session-included-limit-warm',
+          url: 'https://api.anthropic.com/v1/messages',
+          headers: new Headers({ 'content-type': 'application/json' }),
+          bodyText: cacheKeepPrewarmBody,
+          oauthAccountId: 'main',
+        }
+        const { policyStorage: storage } = await handles.nativeAccounts.read()
+        keep.track({ ...target, storage, cacheMode: 'hybrid' })
+        // The refusal that ends keep-warm until a real request starts it again.
+        expect(
+          await keep.prewarmNow({ ...target, isSubagent: false }),
+        ).toMatchObject({ ok: false, refusal: 'account-policy' })
+      } else {
+        if (kind !== 'lane start') {
+          const key = Symbol.for('cortexkit.routing')
+          const globals = globalThis as Record<symbol, unknown>
+          const prior = globals[key]
+          lifetimes.deferCleanup(() => {
+            if (prior === undefined) delete globals[key]
+            else globals[key] = prior
+          })
+          const main = (await f.native.read()).accounts.find(
+            (account) => account.id === 'main',
+          )
+          globals[key] = () => ({
+            accountFor: async () => ({
+              account_id: main?.accountIdentity,
+              credential_id: main?.credentialId,
+            }),
+            report() {},
+          })
+        }
+        const lane = await f.attempt('session-lane', 'claude-sonnet-4-6', {
+          [LANE_START_REQUEST_HEADER]: '1',
+        })
+        expect(lane.logins).toEqual([])
+      }
+      expect(f.served).toEqual(['oauth:anthropic'])
+    })
+}

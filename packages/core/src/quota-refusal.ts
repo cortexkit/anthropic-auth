@@ -18,6 +18,44 @@ function retryMinutes(seconds: number) {
   return minutes === 1 ? '1 minute' : `${minutes} minutes`
 }
 
+function formatReset(resetAt: number, now: number) {
+  const remaining = Math.max(0, resetAt - now)
+  return {
+    time: new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'UTC',
+      hour12: false,
+    }).format(resetAt),
+    duration:
+      remaining >= 3_600_000
+        ? `${Math.ceil(remaining / 3_600_000)} h`
+        : `${Math.ceil(remaining / 60_000)} min`,
+  }
+}
+
+/** For a refusal that can't name the earliest reset; see `hasUnreadAccount`. */
+export const UNREAD_ACCOUNT_NOTE =
+  'The usage of another account could not be read, so it is not known when that one can serve.'
+
+/** For a refusal about another login's sign-in: why the rest can't serve either. */
+export function describeUsedUpAccounts(
+  exhausted: readonly { resetAt?: number; limitName: string }[],
+  unreadAccount = false,
+  now = Date.now(),
+): string | undefined {
+  const [first] = [...exhausted].sort(
+    (a, b) => (a.resetAt ?? Infinity) - (b.resetAt ?? Infinity),
+  )
+  if (!first) return undefined
+  if (unreadAccount)
+    return `No other Claude account can serve this request now: the ${first.limitName} limit is used up on one, and the usage of another could not be read.`
+  const used = `No other Claude account has room for this request: the ${first.limitName} limit is used up`
+  if (first.resetAt === undefined) return `${used}.`
+  const { time, duration } = formatReset(first.resetAt, now)
+  return `${used}, and the earliest reset is ${time} UTC (in ${duration}).`
+}
+
 export function createQuotaRefusalResponse(
   reason: string,
   timing: ReturnType<typeof quotaRefusalTiming>,
@@ -38,8 +76,9 @@ export function createQuotaRefusalResponse(
           ? undefined
           : clampHostRetryMs(timing.retryAfterSeconds * 1000) / 1000,
   }
+  const shownReset = timing.unreadAccount ? undefined : timing.resetAt
   const reset =
-    timing.resetAt === undefined
+    shownReset === undefined
       ? 'Reset time is unknown.'
       : `Reset at ${new Intl.DateTimeFormat('en-US', {
           month: 'long',
@@ -48,27 +87,16 @@ export function createQuotaRefusalResponse(
           minute: '2-digit',
           timeZoneName: 'short',
           timeZone: 'UTC',
-        }).format(timing.resetAt)}.`
+        }).format(shownReset)}.`
   const seconds = timing.retryAfterSeconds
   const retry =
-    seconds === undefined
+    seconds === undefined || (timing.unreadAccount && resetWaitMs !== undefined)
       ? ''
       : ` Retry in ${Math.floor(seconds / 60)}m ${seconds % 60}s.`
-  const resetTime =
-    timing.resetAt === undefined
-      ? undefined
-      : new Intl.DateTimeFormat('en-GB', {
-          hour: '2-digit',
-          minute: '2-digit',
-          timeZone: 'UTC',
-          hour12: false,
-        }).format(timing.resetAt)
-  const remaining =
-    timing.resetAt === undefined ? 0 : Math.max(0, timing.resetAt - now)
-  const duration =
-    remaining >= 3_600_000
-      ? `${Math.ceil(remaining / 3_600_000)} h`
-      : `${Math.ceil(remaining / 60_000)} min`
+  const { time: resetTime, duration } =
+    shownReset === undefined
+      ? { time: undefined, duration: undefined }
+      : formatReset(shownReset, now)
   const providerLimits = [...new Set(options.providerLimitNames)]
   const room = timing.limitName
     ? providerLimits.includes(timing.limitName)
