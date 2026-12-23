@@ -129,7 +129,6 @@ import {
   getThinkingPrefixMismatchBehavior,
   getUseExtraUsage,
   getWaitForReset,
-  hasUnreadAccount,
   hostRetryResponse,
   type IdentityState,
   type IncludedLimitBlocker,
@@ -257,6 +256,7 @@ import {
   readPeerLegacySettingsProtection,
   readSessionCachePolicy,
   readThreeWayBoolean,
+  readUnreadLogins,
   refreshBackoffActive,
   remapModelId,
   remapRequestBodyModel,
@@ -303,6 +303,7 @@ import {
   TrailingAssistantHistoryError,
   tokenFingerprint,
   UNREAD_ACCOUNT_NOTE,
+  unreadUsage,
   usedUpWindowsFromReply,
   VAULT_HOST_CONNECT_REFUSAL,
   VAULT_HOST_STATUS,
@@ -10145,6 +10146,8 @@ const anthropicAuthPlugin = async (
                         stored.id,
                         '',
                         stored,
+                        undefined,
+                        true,
                       )
                     } catch {}
                   }
@@ -10189,6 +10192,8 @@ const anthropicAuthPlugin = async (
                       account.id,
                       account.access ?? '',
                       account,
+                      undefined,
+                      true,
                     )
                   } catch {}
                 }
@@ -11154,7 +11159,11 @@ const anthropicAuthPlugin = async (
                     credentialModelId,
                     runtimeNow(),
                   )
-                /** Before a refusal; at most once per request. */
+                /**
+                 * Before a refusal, at most once per request: choose again when
+                 * a used-up login is free, or when the usage of a login has
+                 * become known that was refused only for lack of a reading.
+                 */
                 const chooseAgainIfFreed = async () => {
                   if (
                     usageCheck &&
@@ -11163,6 +11172,24 @@ const anthropicAuthPlugin = async (
                       usedUpAtStart,
                       usageCheck,
                     ))
+                  )
+                    throw new ChooseLoginAgain()
+                  if (
+                    !choseAgain &&
+                    !laneStartRequest &&
+                    (await readUnreadLogins({
+                      read: () => nativeAccounts.read(credentialModelId),
+                      usedUp: (snapshot) =>
+                        confirmedForegroundRefusals.usedUpAccounts(
+                          snapshot,
+                          credentialModelId,
+                          runtimeNow(),
+                        ),
+                      quotaManager,
+                      model: credentialModelId,
+                      signal: init?.signal,
+                      now: runtimeNow,
+                    }))
                   )
                     throw new ChooseLoginAgain()
                 }
@@ -11837,6 +11864,7 @@ const anthropicAuthPlugin = async (
                     return quotaRefusal(
                       'No OAuth account currently satisfies quota policy.',
                     )
+                  await chooseAgainIfFreed()
                   return reportHostWait(
                     new Response(
                       JSON.stringify({
@@ -11866,7 +11894,9 @@ const anthropicAuthPlugin = async (
                   scopedModelId?: string,
                 ) {
                   await chooseAgainIfFreed()
-                  const current = await nativeAccounts.read()
+                  const current = quotaManager.withQuotaErrors(
+                    await nativeAccounts.read(),
+                  )
                   const model = scopedModelId ?? credentialModelId
                   const waitForReset =
                     getWaitForReset(current.policyStorage) &&
@@ -11876,10 +11906,15 @@ const anthropicAuthPlugin = async (
                     model,
                     runtimeNow(),
                   )
-                  const unreadAccount = hasUnreadAccount(current, usedUp)
+                  const unread = unreadUsage(
+                    current,
+                    usedUp,
+                    model,
+                    runtimeNow(),
+                  )
                   const usedUpReason = describeUsedUpAccounts(
                     [...usedUp.values()],
-                    unreadAccount,
+                    !!unread,
                   )
                   const reauth = createNativeLocalNoRouteError({
                     snapshot: current,
@@ -11903,7 +11938,8 @@ const anthropicAuthPlugin = async (
                     )
                   )
                     reason = `${reason} Open /claude to see which account needs signing in again.`
-                  if (unreadAccount) reason = `${reason} ${UNREAD_ACCOUNT_NOTE}`
+                  if (unread?.besideUsedUp)
+                    reason = `${reason} ${UNREAD_ACCOUNT_NOTE}`
                   return reportHostWait(
                     createQuotaRefusalResponse(
                       reason,
@@ -11928,7 +11964,7 @@ const anthropicAuthPlugin = async (
                         sessionTtlMs: sessionCacheActivity.ttlMs(sessionId),
                         sessionId,
                         waitForReset,
-                        unreadAccount,
+                        unread,
                       }),
                       Date.now(),
                       {
@@ -11950,7 +11986,9 @@ const anthropicAuthPlugin = async (
                 const modelDeniedResponse = async () => {
                   await chooseAgainIfFreed()
                   if (isScopedCustodyActive(storage)) {
-                    const snapshot = await nativeAccounts.read()
+                    const snapshot = quotaManager.withQuotaErrors(
+                      await nativeAccounts.read(),
+                    )
                     const exhausted = new Map<string, StickyQuotaBlocker>([
                       ...requestRouting.providerBlockers,
                       ...usedUpAccounts(snapshot),
@@ -12208,7 +12246,9 @@ const anthropicAuthPlugin = async (
                     const noRouteResponse = async () => {
                       if (auth.modelDenied) return modelDeniedResponse()
                       if (isScopedCustodyActive(storage)) {
-                        const current = await nativeAccounts.read()
+                        const current = quotaManager.withQuotaErrors(
+                          await nativeAccounts.read(),
+                        )
                         const usedUp = usedUpAccounts(current)
                         return reportHostWait(
                           createNativeVaultNoRouteResponse({
@@ -12237,10 +12277,17 @@ const anthropicAuthPlugin = async (
                         )
                       }
                       const usedUp = usedUpAccounts(snapshot)
-                      const unreadAccount = hasUnreadAccount(snapshot, usedUp)
+                      const unread = unreadUsage(
+                        quotaManager.withQuotaErrors(
+                          await nativeAccounts.read(),
+                        ),
+                        usedUp,
+                        routingModelId,
+                        runtimeNow(),
+                      )
                       const usedUpReason = describeUsedUpAccounts(
                         [...usedUp.values()],
-                        unreadAccount,
+                        !!unread,
                       )
                       const reauth = createNativeLocalNoRouteError({
                         otherReasons: usedUpReason ? [usedUpReason] : undefined,
@@ -12284,7 +12331,7 @@ const anthropicAuthPlugin = async (
                         storage: stickyRoutes.storage,
                         sessionId,
                         modelId: routingModelId,
-                        unreadAccount,
+                        unread,
                         waitForReset: getWaitForReset(storage) && !advice,
                       })
                       trace.done('return_sticky_no_route', {
@@ -13513,6 +13560,8 @@ const anthropicAuthPlugin = async (
                           auth.access,
                           requestMainQuotaIdentity?.generation,
                           expiredScope ? 'admission' : undefined,
+                          undefined,
+                          true,
                         )
                         routingQuotaEntry = routingMainQuotaEntry(
                           requestMainQuotaIdentity,
@@ -13631,6 +13680,7 @@ const anthropicAuthPlugin = async (
                 ) {
                   const kept = keptRefusalResponse()
                   if (kept) return kept
+                  await chooseAgainIfFreed()
                   const lastError = quotaManager.getLastApiError()
                   const msg = lastError
                     ? formatQuotaBackoffMessage(lastError, Date.now())
@@ -13690,6 +13740,8 @@ const anthropicAuthPlugin = async (
                           )
                             ? 'admission'
                             : undefined,
+                          undefined,
+                          true,
                         ),
                         // Fallback-first may have just polled these accounts.
                         // Keep those fresh readings rather than polling twice.

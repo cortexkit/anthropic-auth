@@ -71,7 +71,6 @@ import {
   getUseExtraUsage,
   getWaitForReset,
   hasCacheDiagnosticsBeta,
-  hasUnreadAccount,
   hostRetryHeaders,
   hostRetryResponse,
   isCache1hPersistentlyEnabled,
@@ -135,6 +134,7 @@ import {
   RoutingRefusalError,
   raceWithSignal,
   readSessionCachePolicy,
+  readUnreadLogins,
   reportAnthropicBillingFailure,
   reportRoutingResponse,
   reportSessionCacheTouch,
@@ -174,6 +174,7 @@ import {
   stickyRouteCandidateWeight,
   stickyRouteFamilyForModel,
   summarizeCacheTtl,
+  unreadUsage,
   warnClaudeGatewayRelayIgnored,
   withCacheKeepRealTurn,
   withCatalogTrustRefusal,
@@ -3836,7 +3837,11 @@ async function executeWithFallback(
     options.choseAgain || options.laneStart || sdkWarm
       ? undefined
       : native.usedUpAccounts(chosenFrom, options.model.id)
-  /** Before a refusal: start over once if a check freed a used-up login. */
+  /**
+   * Before a refusal: start over once if a check freed a used-up login.
+   * `chooseAgainIfRead` does the same when the usage of a login has become
+   * known that was refused only for lack of a reading.
+   */
   const chooseAgainIfFreed = async () =>
     usedUpAtStart &&
     (await native.freedSince(
@@ -3845,6 +3850,17 @@ async function executeWithFallback(
       options.model.id,
       options.streamOptions?.signal,
     ))
+      ? executeWithFallback({ ...options, choseAgain: true })
+      : chooseAgainIfRead()
+  const chooseAgainIfRead = async () =>
+    usedUpAtStart &&
+    (await readUnreadLogins({
+      read: () => native.view(options.streamOptions?.signal, options.model.id),
+      usedUp: (current) => native.usedUpAccounts(current, options.model.id),
+      quotaManager,
+      model: options.model.id,
+      signal: options.streamOptions?.signal,
+    }))
       ? executeWithFallback({ ...options, choseAgain: true })
       : undefined
   let storage = snapshot.policyStorage
@@ -3898,9 +3914,11 @@ async function executeWithFallback(
       ...current,
       // Quota on a removed login cannot explain why the remaining routes fail.
       // Keep accounts that actually need sign-in so that message still wins.
-      accounts: current.accounts.filter(
-        (account) => account.state === 'needs_reauth' || !wasRemoved(account),
-      ),
+      accounts: quotaManager
+        .withQuotaErrors(current)
+        .accounts.filter(
+          (account) => account.state === 'needs_reauth' || !wasRemoved(account),
+        ),
     }
   }
   const accountView = (id: string) =>
@@ -4927,10 +4945,14 @@ async function executeWithFallback(
         })
       }
       const usedUp = native.usedUpAccounts(snapshot, options.model.id)
-      const unreadAccount = hasUnreadAccount(snapshot, usedUp)
+      const unread = unreadUsage(
+        quotaManager.withQuotaErrors(snapshot),
+        usedUp,
+        options.model.id,
+      )
       const usedUpReason = describeUsedUpAccounts(
         [...usedUp.values()],
-        unreadAccount,
+        !!unread,
       )
       const reauth = createNativeLocalNoRouteError({
         snapshot: {
@@ -4967,7 +4989,7 @@ async function executeWithFallback(
         storage,
         sessionId,
         modelId: options.model.id,
-        unreadAccount,
+        unread,
         waitForReset,
       })
     }
@@ -5748,11 +5770,12 @@ async function executeWithFallback(
         }),
       )
     }
-    const unreadAccount = hasUnreadAccount(snapshot, usedUp)
-    const usedUpReason = describeUsedUpAccounts(
-      [...usedUp.values()],
-      unreadAccount,
+    const unread = unreadUsage(
+      quotaManager.withQuotaErrors(snapshot),
+      usedUp,
+      options.model.id,
     )
+    const usedUpReason = describeUsedUpAccounts([...usedUp.values()], !!unread)
     const reauth = createNativeLocalNoRouteError({
       snapshot,
       modelId: options.model.id,
@@ -5787,7 +5810,7 @@ async function executeWithFallback(
           providerBlockers.values(),
           (blocker) => blocker.limitName,
         ),
-        unreadAccount,
+        unread,
         waitForReset,
       }),
     )
@@ -5817,10 +5840,11 @@ async function executeWithFallback(
         const fallback = await tryFallbackAccounts()
         if (fallback) return fallback
       }
+      const again = await chooseAgainIfRead()
+      if (again) return again
       if (orderedQuotaRefusal) throw orderedQuotaRefusal
-      const current = await native.view(
-        options.streamOptions?.signal,
-        options.model.id,
+      const current = quotaManager.withQuotaErrors(
+        await native.view(options.streamOptions?.signal, options.model.id),
       )
       const reauth = createNativeLocalNoRouteError({
         snapshot: current,
@@ -5846,6 +5870,11 @@ async function executeWithFallback(
           waitForReset: getWaitForReset(current.policyStorage) && !advice,
           sessionTtlMs: sessionCacheActivity.ttlMs(
             options.streamOptions?.sessionId,
+          ),
+          unread: unreadUsage(
+            current,
+            native.usedUpAccounts(current, options.model.id),
+            options.model.id,
           ),
         }),
         Date.now(),

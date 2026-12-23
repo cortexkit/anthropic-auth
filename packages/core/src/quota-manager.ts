@@ -11,7 +11,9 @@ import { dirname } from 'node:path'
 import {
   acquireRefreshFileLock,
   isChangingLockRecord,
+  LockContentionError,
   LockOwnershipError,
+  withLock,
 } from '@cortexkit/common-auth/fs'
 import { sameAccount } from './account-identity.ts'
 import type {
@@ -32,6 +34,7 @@ import {
   isQuotaPolicyAuthError,
   mergeMainQuotaErrorClearedAt,
   quotaBackoffActive,
+  quotaCheckFailedOnTheWay,
   quotaFieldSource,
   quotaSnapshotCheckedAt,
   quotaWindowHasReset,
@@ -39,6 +42,7 @@ import {
 import { isLockFolderRefusal } from './lock-folder.ts'
 import { logger } from './logger.ts'
 import {
+  type NativeAccountSnapshot,
   nativeAccountCanServe,
   sameAuthLineage,
 } from './native-account-view.ts'
@@ -47,6 +51,7 @@ import {
   joinQuota,
   quotaAccountsConflict,
 } from './quota-join.ts'
+import { AUXILIARY_REQUEST_TIMEOUT_MS } from './request-abort.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
 
 export { tokenFingerprint } from './token-fingerprint.ts'
@@ -69,6 +74,7 @@ function pauseOnRealTimer(ms: number): Promise<void> {
 }
 
 const QUOTA_POLL_LOCK_TTL_MS = 30_000
+const MAIN_QUOTA_LOCK = 'opencode-main-quota-refresh'
 let warnedUnlockedPoll = false
 
 type QuotaPollLock = {
@@ -113,21 +119,7 @@ async function acquireQuotaPollLock(
     })
     if (!lock) return null
     return {
-      assertOwned: () =>
-        lock.assertOwned().catch((cause) => {
-          // A sign-in refresh before the poll can outlast the lease. That is
-          // harmless until another process takes the lock over, and refusing
-          // here would put the account into quota backoff.
-          if (
-            cause instanceof LockOwnershipError &&
-            cause.details.expectedOwnerId !== undefined &&
-            cause.details.expectedOwnerId === cause.details.observedOwnerId
-          )
-            return
-          // common-auth's message names the file, and this error can be shown
-          // as the account's quota error.
-          throw new Error('Quota refresh lock ownership was lost', { cause })
-        }),
+      assertOwned: () => assertPollLockOwned(lock),
       // A lock that can't be removed expires by itself. Reporting that would
       // turn a finished poll into a failed one.
       release: () => lock.release().catch(() => {}),
@@ -135,16 +127,80 @@ async function acquireQuotaPollLock(
   } catch (error) {
     if (isChangingLockRecord(error, path, name)) return null
     if (!isLockFolderRefusal(error)) throw error
-    if (!warnedUnlockedPoll) {
-      warnedUnlockedPoll = true
-      logger.warn(
-        'quota',
-        'usage checks run without a lock because its folder is not private',
-      )
-    }
-    return { assertOwned: async () => {}, release: async () => {} }
+    return unlockedPoll()
   }
 }
+
+function assertPollLockOwned(lock: { assertOwned(): Promise<void> }) {
+  return lock.assertOwned().catch((cause) => {
+    // A sign-in refresh before the poll can outlast the lease. That is
+    // harmless until another process takes the lock over, and refusing
+    // here would put the account into quota backoff.
+    if (
+      cause instanceof LockOwnershipError &&
+      cause.details.expectedOwnerId !== undefined &&
+      cause.details.expectedOwnerId === cause.details.observedOwnerId
+    )
+      return
+    // common-auth's message names the file, and this error can be shown
+    // as the account's quota error.
+    throw new Error('Quota refresh lock ownership was lost', { cause })
+  })
+}
+
+function unlockedPoll(): QuotaPollLock {
+  if (!warnedUnlockedPoll) {
+    warnedUnlockedPoll = true
+    logger.warn(
+      'quota',
+      'usage checks run without a lock because its folder is not private',
+    )
+  }
+  return { assertOwned: async () => {}, release: async () => {} }
+}
+
+/**
+ * Run `check` with the same lock, after waiting for a check that holds it now.
+ * A holder finishes within the time a usage check may take, so the wait ends
+ * then too. Undefined when the lock is still held.
+ */
+async function withQuotaPollLock<T>(
+  name: string,
+  hostPoolPath: (() => Promise<string>) | undefined,
+  check: (lock: QuotaPollLock) => Promise<T>,
+): Promise<T | undefined> {
+  let started = false
+  try {
+    return await withLock(
+      await quotaPollLockTarget(hostPoolPath),
+      {
+        name,
+        ttlMs: QUOTA_POLL_LOCK_TTL_MS,
+        timeoutMs: AUXILIARY_REQUEST_TIMEOUT_MS,
+      },
+      (lock) => {
+        started = true
+        return check({
+          assertOwned: () => assertPollLockOwned(lock),
+          // withLock releases it.
+          release: async () => {},
+        })
+      },
+    )
+  } catch (error) {
+    if (started) throw error
+    if (error instanceof LockContentionError) return undefined
+    if (!isLockFolderRefusal(error)) throw error
+    return check(unlockedPoll())
+  }
+}
+
+/**
+ * Until when messages leave a login's usage alone, because a check that one of
+ * them made has failed. Shared by every manager in this process: each project
+ * in an OpenCode server has its own.
+ */
+const failedMessageChecks = new Map<string, number>()
 
 // ---------------------------------------------------------------------------
 // Types
@@ -189,6 +245,12 @@ export function quotaPollProvesGeneralExhaustion(
       parseQuotaResetTime(window.resetsAt) > now
     )
   })
+}
+
+/** What is known now about the usage of a login that a message needs. */
+export type QuotaLoginState = {
+  hasReading: boolean
+  error?: AccountOperationError
 }
 
 /** Insula is still fetching or its upstream failed; preserve quota without recording a poll. */
@@ -314,6 +376,10 @@ export class QuotaManager {
   private inflightMainAccessToken: string | undefined
   private inflightMainToken = 0
   private inflightFallbacks = new Map<string, Promise<QuotaRefreshResult>>()
+  /** When a check last found another one of the same login running. */
+  private busyLogins = new Map<string, number>()
+  /** Checks for messages that would be refused, by route id. */
+  private refusedMessageChecks = new Map<string, Promise<boolean>>()
 
   // --- Rate-limiting (scoped per route so a fallback 429 never backs off the
   // main account or vice versa) ---
@@ -576,6 +642,7 @@ export class QuotaManager {
     expectedIdentityGeneration?: number,
     purpose?: QuotaReadingPurpose,
     onPollReply?: QuotaPollReply,
+    forMessage = purpose === 'admission',
   ): Promise<OAuthQuotaSnapshot> {
     const mainAccountId = mainAccountIdOrAccessToken
     const credential = accessToken ?? mainAccountIdOrAccessToken
@@ -588,6 +655,7 @@ export class QuotaManager {
         expectedIdentityGeneration,
         purpose,
         onPollReply,
+        forMessage,
       )
     ).quota
   }
@@ -599,6 +667,8 @@ export class QuotaManager {
     purpose?: QuotaReadingPurpose,
     // Called only for a raw reply from a poll dispatched for this caller.
     onPollReply?: QuotaPollReply,
+    // A message made this check; see `checkForRefusedMessage`.
+    forMessage = purpose === 'admission',
   ): Promise<QuotaRefreshResult> {
     const effectiveAccountId = mainAccountIdOrAccessToken
     const credential = accessToken ?? mainAccountIdOrAccessToken
@@ -642,16 +712,37 @@ export class QuotaManager {
       throw new Error('Quota API rate-limited — try again later')
     }
 
-    this.inflightMainAccountId = effectiveAccountId
-    this.inflightMainAccessToken = credential
+    return this._startMain(
+      effectiveAccountId,
+      credential,
+      generation,
+      purpose,
+      onPollReply,
+      forMessage,
+    )
+  }
+
+  private _startMain(
+    accountId: string | undefined,
+    accessToken: string | undefined,
+    generation: number,
+    purpose: QuotaReadingPurpose | undefined,
+    onPollReply: QuotaPollReply | undefined,
+    forMessage: boolean,
+    heldLock?: QuotaPollLock,
+  ): Promise<QuotaRefreshResult> {
+    this.inflightMainAccountId = accountId
+    this.inflightMainAccessToken = accessToken
     const inflightToken = ++this.inflightMainToken
     this.inflightMain = this._fetchMain(
-      effectiveAccountId,
-      credential ?? '',
+      accountId,
+      accessToken ?? '',
       generation,
       inflightToken,
       purpose,
       onPollReply,
+      forMessage,
+      heldLock,
     )
     return this.inflightMain
   }
@@ -661,6 +752,7 @@ export class QuotaManager {
     accessToken: string,
     account: Pick<OAuthAccount, 'authLineageId'> | undefined,
     purpose?: QuotaReadingPurpose,
+    forMessage = purpose === 'admission',
   ): Promise<OAuthQuotaSnapshot> {
     return (
       await this.refreshFallbackWithMetadata(
@@ -668,6 +760,7 @@ export class QuotaManager {
         accessToken,
         account,
         purpose,
+        forMessage,
       )
     ).quota
   }
@@ -677,6 +770,8 @@ export class QuotaManager {
     accessToken: string,
     account: Pick<OAuthAccount, 'authLineageId'> | undefined,
     purpose?: QuotaReadingPurpose,
+    // A message made this check; see `checkForRefusedMessage`.
+    forMessage = purpose === 'admission',
   ): Promise<QuotaRefreshResult> {
     if (!accessToken && !this.canFetchWithoutAccessToken()) {
       throw new Error('Fallback OAuth access token is unavailable')
@@ -693,6 +788,24 @@ export class QuotaManager {
       throw new Error('Quota API rate-limited — try again later')
     }
 
+    return this._startFallback(
+      accountId,
+      accessToken,
+      account,
+      purpose,
+      forMessage,
+    )
+  }
+
+  private _startFallback(
+    accountId: string,
+    accessToken: string,
+    account: Pick<OAuthAccount, 'authLineageId'> | undefined,
+    purpose: QuotaReadingPurpose | undefined,
+    forMessage: boolean,
+    heldLock?: QuotaPollLock,
+  ): Promise<QuotaRefreshResult> {
+    const inflightKey = QuotaManager.fallbackInflightKey(accountId)
     const generation = this.fallbackGenerations.get(accountId) ?? 0
     const promise = this._fetchFallback(
       accountId,
@@ -700,6 +813,8 @@ export class QuotaManager {
       generation,
       account,
       purpose,
+      forMessage,
+      heldLock,
     )
     this.inflightFallbacks.set(inflightKey, promise)
     void promise.then(
@@ -715,6 +830,150 @@ export class QuotaManager {
       },
     )
     return promise
+  }
+
+  /**
+   * The last chance of a message that is about to be refused, for a login that
+   * can't serve only because its usage is unknown. If another check of the
+   * login is running, in any project or process, wait for it. If that brought
+   * no reading, check the login once more, although it is in backoff.
+   *
+   * A failed check of a message ends this until its own backoff is over. So a
+   * failing server gets at most one extra request per login and backoff,
+   * however many messages arrive. A 429 or a refused login keeps its backoff.
+   *
+   * `state` must read the stored accounts anew. True means that there is a
+   * reading now.
+   */
+  checkForRefusedMessage(
+    login: {
+      /** 'main', or the id of another login. */
+      id: string
+      accountIdentity?: string
+      authLineage?: Pick<OAuthAccount, 'authLineageId'>
+    },
+    state: () => Promise<QuotaLoginState>,
+  ): Promise<boolean> {
+    const running = this.refusedMessageChecks.get(login.id)
+    if (running) return running
+    const check = this._checkForRefusedMessage(login, state)
+      .catch(() => false)
+      .finally(() => this.refusedMessageChecks.delete(login.id))
+    this.refusedMessageChecks.set(login.id, check)
+    return check
+  }
+
+  private async _checkForRefusedMessage(
+    login: Parameters<QuotaManager['checkForRefusedMessage']>[0],
+    state: () => Promise<QuotaLoginState>,
+  ): Promise<boolean> {
+    if (!this.canFetchWithoutAccessToken()) return false
+    const main = login.id === 'main'
+    const key = await this._messageCheckKey(login.id)
+    // A lock's holder is gone once its lease has run out.
+    const busy =
+      this.now() - (this.busyLogins.get(login.id) ?? -Infinity) <
+      QUOTA_POLL_LOCK_TTL_MS
+    this.busyLogins.delete(login.id)
+    const mayCheck = (current: QuotaLoginState) => {
+      if ((failedMessageChecks.get(key) ?? 0) > this.now()) return false
+      const error = this._laterError(login.id, current.error)
+      return error && quotaBackoffActive(error, this.now())
+        ? quotaCheckFailedOnTheWay(error)
+        : busy
+    }
+    const before = await state()
+    if (before.hasReading) return true
+    if (!mayCheck(before)) return false
+    const checked = await withQuotaPollLock(
+      main ? MAIN_QUOTA_LOCK : QuotaManager.quotaLockName(login.id),
+      this.hostPoolPath,
+      async (lock) => {
+        const current = await state()
+        if (current.hasReading) return true
+        if (!mayCheck(current)) return false
+        if (!main)
+          return (
+            await this._startFallback(
+              login.id,
+              '',
+              login.authLineage,
+              'admission',
+              true,
+              lock,
+            )
+          ).fetched
+        if (!sameMain(this.mainAccountId, login.accountIdentity)) return false
+        return (
+          await this._startMain(
+            this.mainAccountId,
+            '',
+            this.mainGeneration,
+            'admission',
+            undefined,
+            true,
+            lock,
+          )
+        ).fetched
+      },
+    )
+    return checked ?? false
+  }
+
+  private async _messageCheckKey(id: string) {
+    return JSON.stringify([
+      (await this.hostPoolPath?.()) ?? getAccountStoragePath(),
+      id,
+    ])
+  }
+
+  private async _noteFailedMessageCheck(id: string) {
+    const until = this._quotaError(id)?.nextRetryAt
+    const now = this.now()
+    if (until === undefined || until <= now) return
+    for (const [key, end] of failedMessageChecks)
+      if (end <= now) failedMessageChecks.delete(key)
+    failedMessageChecks.set(await this._messageCheckKey(id), until)
+  }
+
+  private _quotaError(id: string) {
+    return id === 'main'
+      ? this.mainLastApiError
+      : this.fallbackApiErrors.get(id)
+  }
+
+  private _laterError(id: string, saved: AccountOperationError | undefined) {
+    const held = this._quotaError(id)
+    return saved && (!held || saved.checkedAt > held.checkedAt) ? saved : held
+  }
+
+  /**
+   * The snapshot with the failed checks that only this manager knows, such as
+   * one that found another check running. A refusal needs them to say when the
+   * next check may run.
+   */
+  withQuotaErrors(snapshot: NativeAccountSnapshot): NativeAccountSnapshot {
+    return {
+      ...snapshot,
+      accounts: snapshot.accounts.map((account) => {
+        const error = this._laterError(
+          account.id,
+          account.lastQuotaRefreshError,
+        )
+        if (
+          !error ||
+          error === account.lastQuotaRefreshError ||
+          error.checkedAt <= (account.quotaErrorClearedAt ?? -1)
+        )
+          return account
+        // A plain copy would lose the hidden refresh deadline.
+        const copy: typeof account = Object.create(
+          Object.prototype,
+          Object.getOwnPropertyDescriptors(account),
+        )
+        return Object.assign(copy, { lastQuotaRefreshError: error })
+      }),
+    }
   }
 
   async refreshAllFallbacks(
@@ -1200,12 +1459,15 @@ export class QuotaManager {
     inflightToken: number,
     purpose?: QuotaReadingPurpose,
     onPollReply?: QuotaPollReply,
+    forMessage = false,
+    // The caller holds the lock and has decided to check during a backoff.
+    heldLock?: QuotaPollLock,
   ): Promise<QuotaRefreshResult> {
     return this._enqueueApiFetch(async () => {
       try {
         // Re-check backoff inside gate — may have been set by
         // a preceding queued call while we waited
-        if (this.isBackedOff()) {
+        if (!heldLock && this.isBackedOff()) {
           if (this.main && sameMain(this.mainAccountId, mainAccountId)) {
             return { quota: this.main.quota, fetched: false }
           }
@@ -1221,10 +1483,9 @@ export class QuotaManager {
             fetched: false,
           }
         }
-        const fileLock = await acquireQuotaPollLock(
-          'opencode-main-quota-refresh',
-          this.hostPoolPath,
-        )
+        const fileLock =
+          heldLock ??
+          (await acquireQuotaPollLock(MAIN_QUOTA_LOCK, this.hostPoolPath))
         if (!fileLock) {
           const cached = this.main
           if (
@@ -1234,6 +1495,7 @@ export class QuotaManager {
           ) {
             return { quota: cached.quota, fetched: false }
           }
+          this.busyLogins.set('main', this.now())
           throw new Error('Quota refresh is already in progress')
         }
         try {
@@ -1364,6 +1626,7 @@ export class QuotaManager {
             }
           }
           this._handleMainFetchError(error, generation)
+          if (forMessage) await this._noteFailedMessageCheck('main')
           throw error
         } finally {
           await fileLock.release()
@@ -1383,29 +1646,38 @@ export class QuotaManager {
     generation: number,
     account: Pick<OAuthAccount, 'authLineageId'> | undefined,
     purpose?: QuotaReadingPurpose,
+    forMessage = false,
+    // The caller holds the lock and has decided to check during a backoff.
+    heldLock?: QuotaPollLock,
   ): Promise<QuotaRefreshResult> {
+    // Finding another check running is not a check of its own.
+    let checked = heldLock !== undefined
     return this._enqueueApiFetch(async () => {
       try {
         if ((this.fallbackGenerations.get(accountId) ?? 0) !== generation) {
           return { quota: { accountIdentity: accountId }, fetched: false }
         }
         // Re-check backoff inside gate — scoped to this fallback account
-        if (this.isFallbackBackedOff(accountId)) {
+        if (!heldLock && this.isFallbackBackedOff(accountId)) {
           const cached = this.getFallback(accountId, account)
           if (cached) return { quota: cached.quota, fetched: false }
           throw new Error('Quota API rate-limited — try again later')
         }
-        const fileLock = await acquireQuotaPollLock(
-          QuotaManager.quotaLockName(accountId),
-          this.hostPoolPath,
-        )
+        const fileLock =
+          heldLock ??
+          (await acquireQuotaPollLock(
+            QuotaManager.quotaLockName(accountId),
+            this.hostPoolPath,
+          ))
         if (!fileLock) {
           const cached = this.getFallback(accountId, account)
           if (cached && this.now() < cached.refreshAfter) {
             return { quota: cached.quota, fetched: false }
           }
+          this.busyLogins.set(accountId, this.now())
           throw new Error('Quota refresh is already in progress')
         }
+        checked = true
         try {
           let fetchStartedAt = this.now()
           let dispatched = false
@@ -1494,6 +1766,7 @@ export class QuotaManager {
           }
         }
         this._handleFallbackFetchError(accountId, error, generation)
+        if (forMessage && checked) await this._noteFailedMessageCheck(accountId)
         throw error
       }
     })

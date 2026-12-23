@@ -454,3 +454,8 @@ export {
 } from './stream-completion.ts'
 export * from './thinking-binding.ts'
 export * from './turn-end-note.ts'
+export {
+  readUnreadLogins,
+  type UnreadUsage,
+  unreadUsage,
+} from './unread-logins.ts'

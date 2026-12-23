@@ -56,6 +56,7 @@ import {
 import { commitRequestChange, requestSignal } from './request-abort.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
 import { sessionCacheActivity } from './session-cache-activity.ts'
+import type { UnreadUsage } from './unread-logins.ts'
 
 export const STICKY_ROUTING_MAIN_ACCOUNT_ID = 'main'
 export const STICKY_ROUTING_ASSIGNMENT_TTL_MS = 7 * 24 * 60 * 60_000
@@ -388,8 +389,8 @@ export function createStickyNoRouteResponse(input: {
   providerLimitNames?: readonly string[]
   routingMode?: 'main-first' | 'fallback-first' | 'sticky-balanced'
   waitForReset?: boolean
-  /** See `hasUnreadAccount`. */
-  unreadAccount?: boolean
+  /** See `unreadUsage`. */
+  unread?: UnreadUsage
   modelId?: string
   now?: number
 }): Response {
@@ -422,7 +423,7 @@ export function createStickyNoRouteResponse(input: {
     now,
     sessionTtlMs: sessionCacheActivity.ttlMs(input.sessionId),
     waitForReset: input.waitForReset,
-    unreadAccount: input.unreadAccount,
+    unread: input.unread,
     sessionId: input.sessionId,
   })
   const limitNames = input.vaultPolicyLimits?.map((limit) =>
@@ -438,7 +439,7 @@ export function createStickyNoRouteResponse(input: {
       ? `${modelName} weekly limit reached, no routable OAuth accounts.`
       : `No OAuth account currently satisfies ${input.routingMode ?? 'sticky-balanced'} quota policy.`
   return createQuotaRefusalResponse(
-    input.unreadAccount ? `${reason} ${UNREAD_ACCOUNT_NOTE}` : reason,
+    input.unread?.besideUsedUp ? `${reason} ${UNREAD_ACCOUNT_NOTE}` : reason,
     timing,
     now,
     { providerLimitNames: input.providerLimitNames },
@@ -1040,8 +1041,8 @@ export function createExhaustedNoRouteResponse(input: {
   sessionId?: string | null
   /** The host supports waits as long as the reset, and nothing else can serve. */
   waitForReset?: boolean
-  /** See `hasUnreadAccount`. */
-  unreadAccount?: boolean
+  /** See `unreadUsage`. */
+  unread?: UnreadUsage
   /** One more sentence for the person, after the reason. */
   note?: string
   now?: number
@@ -1064,15 +1065,16 @@ export function createExhaustedNoRouteResponse(input: {
       : 'The plugin’s last usage check found the included limit used up.'
   const resetAt = earliest?.resetAt
   return createQuotaRefusalResponse(
-    [reason, input.unreadAccount && UNREAD_ACCOUNT_NOTE, input.note]
+    [reason, input.unread && UNREAD_ACCOUNT_NOTE, input.note]
       .filter(Boolean)
       .join(' '),
     {
       resetAt,
-      unreadAccount: input.unreadAccount,
+      unread: input.unread,
       limitName: earliest?.limitName ?? input.exhausted[0]?.limitName,
       ...(input.waitForReset &&
         earliest &&
+        !((input.unread?.nextCheckAt ?? Infinity) < earliest.resetAt) &&
         input.exhausted.every((row) => row.resetAt !== undefined) && {
           resetWaitMs:
             stickyRetryAfterWithJitter(
@@ -1082,6 +1084,7 @@ export function createExhaustedNoRouteResponse(input: {
         }),
       retryAfterSeconds: quotaRefusalRetryAfterSeconds({
         resetAt,
+        nextCheckAt: input.unread?.nextCheckAt,
         storage: input.storage,
         sessionTtlMs: sessionCacheActivity.ttlMs(input.sessionId),
         now,

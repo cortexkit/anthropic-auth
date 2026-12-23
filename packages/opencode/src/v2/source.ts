@@ -3448,7 +3448,7 @@ export function createNativeAnthropicSource(
         const exhaustedRefusal = () =>
           createExhaustedNoRouteResponse({
             exhausted,
-            unreadAccount: unreadAccount(),
+            unread: unreadAccount() ? { besideUsedUp: true } : undefined,
             providerRefused:
               input.phase === 'retry' &&
               input.rerouteFrom?.limit.status === 429,
