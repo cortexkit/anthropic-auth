@@ -3258,7 +3258,7 @@ export function createNativeAnthropicSource(
             signal,
             !input.localLimit && !!paidCandidate(input, snapshot),
           )
-          // A check beside this request can also have ended before this one.
+          // The usage check started above can also have ended in the meantime.
           const usedUp = confirmedRefusals.usedUpAccounts(snapshot, modelID)
           if (
             freed ||

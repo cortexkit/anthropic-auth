@@ -1262,7 +1262,7 @@ export function quotaRefusalTiming(input: {
   now?: number
 }): {
   resetAt: number | undefined
-  /** `resetAt` may guide a wait, but the text must not call it the earliest. */
+  /** `resetAt` may guide a wait, but a refusal must not show it as the earliest. */
   unreadAccount?: boolean
   retryAfterSeconds: number | undefined
   limitName?: string
