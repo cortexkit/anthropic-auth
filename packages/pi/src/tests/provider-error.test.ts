@@ -3440,7 +3440,13 @@ test('Pi never sends a hand-padded stored paid key', async () => {
     await saveNativePiFixture(
       {
         version: 1,
-        quota: { mainQuota: quota() },
+        quota: {
+          mainQuota: quota(),
+          // The settings file alone can't loosen a rule that this older store
+          // still holds.
+          ...(options.settings?.quota_fail_closed_on_unknown_quota ===
+            'off' && { failClosedOnUnknownQuota: false }),
+        },
         accounts: options.single
           ? []
           : [
