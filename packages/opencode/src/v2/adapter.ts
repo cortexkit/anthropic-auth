@@ -122,13 +122,17 @@ import {
   EFFORT_PLAN_REQUEST_HEADER,
   EffortMarkerCorrelationError,
 } from '../effort-history'
-import { LANE_START_REQUEST_HEADER } from '../lane-start'
+import {
+  LANE_START_EMPTY_REPLY_TEXT,
+  LANE_START_REQUEST_HEADER,
+} from '../lane-start'
 import { requireOAuthDestination } from '../oauth-destination'
 import { isAuxiliaryAgent, isMainAnthropicStep } from '../request-class'
 import {
   createStrippedStream,
   NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
   observeCompletedCacheReply,
+  rewriteLaneStartResponse,
   rewriteRequestBody,
   rewriteUrl,
   setOAuthHeaders,
@@ -1201,6 +1205,7 @@ export function createNativeAnthropicAdapter<Q, P>(
   >()
   const cacheDiagnosticsSends = new WeakMap<Data, CacheDiagnosticsSend>()
   const serverFallbackSends = new WeakMap<Data, string>()
+  const laneStartSends = new WeakSet<Data>()
   type PhysicalSend = {
     headers: Headers
     bodyText: string
@@ -1919,11 +1924,15 @@ export function createNativeAnthropicAdapter<Q, P>(
           })
         }
       } else {
-        if (body !== undefined && messages)
+        if (body !== undefined && messages) {
+          const laneStart = correlation[LANE_START_REQUEST_HEADER] === '1'
+          if (laneStart) laneStartSends.add(data)
           body = rewriteApiKeyRequestBody(body, {
             sessionId: input.sessionID,
             modelId: input.modelID,
+            laneStart,
           })
+        }
         headers.delete('authorization')
         headers.delete('x-api-key')
         for (const [name, value] of Object.entries(send.apiHeaders ?? {})) {
@@ -3683,13 +3692,25 @@ export function createNativeAnthropicAdapter<Q, P>(
         })
       }
       // Only the OAuth route prefixes tool names, so only its responses are
-      // mapped back. An API response reaches the host byte for byte.
+      // mapped back. An API response reaches the host byte for byte, apart from
+      // the lane-start finish and empty-reply text on a lane-start stream.
       if (data?.route !== 'oauth' || !safe.body) {
+        const paidLaneStart =
+          data?.route === 'api' &&
+          laneStartSends.has(data) &&
+          safe.ok &&
+          modes.get(data) === 'event-stream'
+        if (data) laneStartSends.delete(data)
         return rewrittenFailure(
           data,
-          data && modes.get(data) === 'event-stream'
-            ? guardAnthropicStreamResponse(safe, onIncompleteStream)
-            : safe,
+          paidLaneStart && data
+            ? rewriteLaneStartResponse(safe, {
+                emptyReplyText: LANE_START_EMPTY_REPLY_TEXT,
+                onIncompleteStream,
+              })
+            : data && modes.get(data) === 'event-stream'
+              ? guardAnthropicStreamResponse(safe, onIncompleteStream)
+              : safe,
         )
       }
       const diagnostics = cacheDiagnosticsSends.get(data)
@@ -3722,7 +3743,6 @@ export function createNativeAnthropicAdapter<Q, P>(
           localRefusals.set(data, 'response_tool_names')
           release(data)
         },
-        laneStartOAuthServed: true,
         ...(json ? { responseMode: 'json' as const } : {}),
       }
       if (!data || !dumpHandle) {

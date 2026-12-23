@@ -36,6 +36,7 @@ import {
   encodeOpenCodeEffortPlan,
   markOpenCodeEffortTransitions,
 } from '../effort-history'
+import { LANE_START_EMPTY_REPLY_TEXT } from '../lane-start'
 import {
   addFastModeBetaHeader,
   CC_VERSION_SUFFIX_SESSION_LIMIT,
@@ -49,6 +50,7 @@ import {
   prefixToolNames,
   prependClaudeCodeIdentity,
   resetPinnedFirstUserTextsForTest,
+  rewriteLaneStartResponse,
   rewriteRequestBody,
   rewriteUrl,
   sanitizeSystemText,
@@ -2170,19 +2172,112 @@ describe('createStrippedStream', () => {
     })
   })
 
-  test('leaves API-key-served lane-start max_tokens finish unchanged', async () => {
-    const body = sse('message_delta', {
-      type: 'message_delta',
-      delta: { stop_reason: 'max_tokens' },
-      usage: { output_tokens: 1 },
+  describe('rewriteLaneStartResponse on paid routes', () => {
+    const start = (index: number, block: Record<string, unknown>) =>
+      sse('content_block_start', {
+        type: 'content_block_start',
+        index,
+        content_block: block,
+      })
+    const delta = (index: number, value: Record<string, unknown>) =>
+      sse('content_block_delta', {
+        type: 'content_block_delta',
+        index,
+        delta: value,
+      })
+    const stop = (index: number) =>
+      sse('content_block_stop', { type: 'content_block_stop', index })
+    const finish = (stopReason: string) =>
+      sse('message_delta', {
+        type: 'message_delta',
+        delta: { stop_reason: stopReason },
+        usage: { output_tokens: 1 },
+      })
+    const text = (index: number, value: string) =>
+      start(index, { type: 'text', text: '' }) +
+      delta(index, { type: 'text_delta', text: value }) +
+      stop(index)
+    const thinking =
+      start(0, { type: 'thinking', thinking: '' }) +
+      delta(0, { type: 'thinking_delta', thinking: 'The' }) +
+      stop(0)
+    const messageStop = sse('message_stop', { type: 'message_stop' })
+
+    test.each([
+      ['no blocks', '', 0],
+      ['only thinking', thinking, 1],
+      ['only whitespace', text(0, ' \n'), 1],
+    ])(
+      'matches the login route for a lane start with %s',
+      async (_label, blocks, index) => {
+        const body = blocks + finish('max_tokens') + messageStop
+        const login = await createStrippedStream(new Response(body), {
+          laneStart: true,
+          laneStartEmptyReplyText: LANE_START_EMPTY_REPLY_TEXT,
+          requireMessageStop: true,
+        }).text()
+        const paid = await rewriteLaneStartResponse(new Response(body), {
+          emptyReplyText: LANE_START_EMPTY_REPLY_TEXT,
+        }).text()
+
+        expect(paid).toBe(login)
+        expect(paid).toBe(
+          blocks +
+            text(index, LANE_START_EMPTY_REPLY_TEXT) +
+            finish('end_turn') +
+            messageStop,
+        )
+      },
+    )
+
+    test('rewrites a lane-start max_tokens finish to end_turn without a sentence when none is configured', async () => {
+      const body = finish('max_tokens') + messageStop
+      expect(await rewriteLaneStartResponse(new Response(body)).text()).toBe(
+        finish('end_turn') + messageStop,
+      )
     })
 
-    const text = await createStrippedStream(new Response(body), {
-      laneStart: true,
-      laneStartOAuthServed: false,
-    }).text()
+    test('passes paid tool calls, thinking signatures and mid-stream error frames through byte for byte', async () => {
+      const tool =
+        start(0, {
+          type: 'tool_use',
+          id: 'toolu_paid',
+          name: 'bash',
+          input: {},
+        }) +
+        delta(0, {
+          type: 'input_json_delta',
+          partial_json: '{"command":"ls"}',
+        }) +
+        stop(0)
+      const body = tool + finish('tool_use') + messageStop
+      expect(
+        await rewriteLaneStartResponse(new Response(body), {
+          emptyReplyText: LANE_START_EMPTY_REPLY_TEXT,
+        }).text(),
+      ).toBe(body)
 
-    expect(text).toBe(body)
+      const streamError = sse('error', {
+        type: 'error',
+        error: { type: 'overloaded_error', message: 'Overloaded' },
+      })
+      const replyWithError =
+        text(0, 'O') + finish('max_tokens') + streamError + messageStop
+      // Paid error frames pass through instead of becoming a retryable
+      // connection error, while the lane start still finishes as end_turn.
+      expect(
+        await rewriteLaneStartResponse(new Response(replyWithError), {
+          emptyReplyText: LANE_START_EMPTY_REPLY_TEXT,
+        }).text(),
+      ).toBe(text(0, 'O') + finish('end_turn') + streamError + messageStop)
+    })
+
+    test('leaves non-OK responses untouched', async () => {
+      const response = new Response('{"type":"error"}', { status: 429 })
+      expect(await rewriteLaneStartResponse(response).text()).toBe(
+        '{"type":"error"}',
+      )
+    })
   })
 
   test('passes through dropped-thinking input transformations', async () => {

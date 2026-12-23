@@ -27,6 +27,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+/**
+ * Cap a lane start at one output token and drop `thinking`, whose manual token
+ * budget would otherwise require a larger `max_tokens`. This is the lane-start
+ * cap the login route applies; it leaves everything else in a paid body alone.
+ */
+export function applyLaneStartRequestCap(
+  body: Record<string, unknown>,
+): boolean {
+  let changed = false
+  if (body.max_tokens !== 1) {
+    body.max_tokens = 1
+    changed = true
+  }
+  if ('thinking' in body) {
+    delete body.thinking
+    changed = true
+  }
+  return changed
+}
+
 /** Validate the transcript, scrub plugin-only fallback state and apply proxy aliases. */
 export function prepareApiKeyRequestBody(
   body: Record<string, unknown>,
@@ -67,6 +87,7 @@ export function rewriteApiKeyRequestBody(
   options: {
     sessionId?: string
     modelId: string
+    laneStart?: boolean
     scrubHostMarkers?: (body: Record<string, unknown>) => boolean
   },
 ): string {
@@ -77,11 +98,12 @@ export function rewriteApiKeyRequestBody(
     return text
   }
   if (!isRecord(body)) return text
+  const capped = options.laneStart === true && applyLaneStartRequestCap(body)
   const changed = prepareApiKeyRequestBody(body, options.scrubHostMarkers)
   applyRunnerTurnNotes(body, {
     sessionId: options.sessionId,
     modelId: options.modelId,
     isOAuth: false,
   })
-  return changed ? JSON.stringify(body) : text
+  return capped || changed ? JSON.stringify(body) : text
 }

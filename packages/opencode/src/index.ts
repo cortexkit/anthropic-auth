@@ -16,6 +16,7 @@ import {
   apiKeyRequestBetas,
   applyClaudeGatewayHeaders,
   applyCustomHeaders,
+  applyLaneStartRequestCap,
   assertNotCustodyTombstone,
   assignedRoutingAccount,
   authorize,
@@ -7632,7 +7633,7 @@ const anthropicAuthPlugin = async (
             route: string,
           ) {
             const start = nowMs()
-            const { trace } = routing
+            const { trace, laneStartRequest } = routing
             const requestHeaders = mergeHeaders(input, init)
             const directAffinity =
               requestHeaders.get('x-session-affinity') ||
@@ -7654,6 +7655,7 @@ const anthropicAuthPlugin = async (
             requestHeaders.delete('x-opencode-parent-session-id')
             requestHeaders.delete(EFFORT_PLAN_REQUEST_HEADER)
             requestHeaders.delete(BILLING_LINEAGE_REQUEST_HEADER)
+            requestHeaders.delete(LANE_START_REQUEST_HEADER)
             // The API-key route sends no Claude Code headers; drop the marker.
             requestHeaders.delete(REQUEST_CLASS_REQUEST_HEADER)
             const billingRequestKind = takeBillingRequestKind(requestHeaders)
@@ -7670,6 +7672,7 @@ const anthropicAuthPlugin = async (
                 body = rewriteApiKeyRequestBody(body, {
                   sessionId: directAffinity || undefined,
                   modelId: parseRequestModel(body) ?? '',
+                  laneStart: laneStartRequest,
                   // OpenCode 1 carries effort transitions in its transcript.
                   // Validate and consume them without sending OAuth effort messages.
                   scrubHostMarkers: (payload) => {
@@ -7796,6 +7799,7 @@ const anthropicAuthPlugin = async (
                     rewritten.url?.toString() ?? fetchInputUrl(rewritten.input),
                   method: fetchMethod(input, init),
                   headers: requestHeaders,
+                  tag: laneStartRequest ? 'start' : undefined,
                 })
               }
               throw error
@@ -7810,12 +7814,13 @@ const anthropicAuthPlugin = async (
                   rewritten.url?.toString() ?? fetchInputUrl(rewritten.input),
                 method: fetchMethod(input, init),
                 headers: requestHeaders,
+                tag: laneStartRequest ? 'start' : undefined,
               })
             }
             attachCacheDiagnosticsResponse(response, {
-              source: 'turn',
+              source: laneStartRequest ? 'start' : 'turn',
               accountId: account.id,
-              synthetic: false,
+              synthetic: laneStartRequest,
               betaInfo,
               requestedModel: parseRequestModel(body),
               dump,
@@ -7966,6 +7971,7 @@ const anthropicAuthPlugin = async (
             requestHeaders.delete('x-opencode-parent-session-id')
             requestHeaders.delete(EFFORT_PLAN_REQUEST_HEADER)
             requestHeaders.delete(BILLING_LINEAGE_REQUEST_HEADER)
+            requestHeaders.delete(LANE_START_REQUEST_HEADER)
             const requestClass = takeRequestClassHeader(requestHeaders)
             const cacheRequest = trace && cacheRequestByTrace.get(trace)
             const primary =
@@ -10465,7 +10471,6 @@ const anthropicAuthPlugin = async (
             }
           }
 
-          const responseRouteKinds = new WeakMap<Response, 'oauth' | 'api'>()
           const serverFallbackResponses = new WeakMap<Response, string>()
           function cancelAbandonedResponse(response?: Response) {
             void response?.body?.cancel().catch(() => {})
@@ -10579,6 +10584,7 @@ const anthropicAuthPlugin = async (
             providerBlockers: Map<string, StickyQuotaBlocker>
             sessionId: string | null
             modelId: string | undefined
+            laneStartRequest: boolean
             hostRequestId: string
             shared?: {
               afterRefusal: (
@@ -10759,7 +10765,6 @@ const anthropicAuthPlugin = async (
                         trace,
                       )
                       if (!result.rateLimited) {
-                        responseRouteKinds.set(result.response, 'oauth')
                         return result.response
                       }
                       refusal.keep(result.response, true)
@@ -10851,11 +10856,6 @@ const anthropicAuthPlugin = async (
                 fallbackAgain = rateLimited = inspected.rateLimited
               }
               if (!fallbackAgain) {
-                responseRouteKinds.set(
-                  response,
-                  isApiKeyAccount(account) ? 'api' : 'oauth',
-                )
-
                 options?.onSuccess?.(account)
                 if (isOAuthAccount(account))
                   scheduleServedFallbackQuotaRefresh(account, storage)
@@ -11077,6 +11077,7 @@ const anthropicAuthPlugin = async (
                   // The requested model: a refusal round's serving model is
                   // chosen later, per send, and checks its own quota there.
                   modelId: requestModel ?? undefined,
+                  laneStartRequest,
                 }
                 if (sessionId && requestClass === 'main') {
                   cacheRequestByTrace.set(trace, {
@@ -11129,8 +11130,6 @@ const anthropicAuthPlugin = async (
                     onResponseFailure: diagnosticsContext?.failThread,
                     perf: (stage, data) => trace.mark(stage, data),
                     laneStart: laneStartRequest,
-                    laneStartOAuthServed:
-                      responseRouteKinds.get(response) !== 'api',
                     ...(diagnosticsContext
                       ? diagnosticsContext.streaming
                         ? {
@@ -11256,16 +11255,30 @@ const anthropicAuthPlugin = async (
                   const rewritten = rewriteUrl(input)
                   const passthroughHeaders = mergeHeaders(input, init)
                   passthroughHeaders.delete(BILLING_REQUEST_KIND_HEADER)
+                  passthroughHeaders.delete(LANE_START_REQUEST_HEADER)
                   applyCustomHeaders(passthroughHeaders)
                   let passthroughBody = await fetchBody(input, init)
+                  const originalPassthroughBody = passthroughBody
                   if (typeof passthroughBody === 'string') {
                     try {
                       const parsed = JSON.parse(passthroughBody)
-                      if (remapRequestBodyModel(parsed)) {
-                        passthroughBody = JSON.stringify(parsed)
+                      let changed = remapRequestBodyModel(parsed)
+                      if (
+                        laneStartRequest &&
+                        parsed !== null &&
+                        typeof parsed === 'object' &&
+                        !Array.isArray(parsed)
+                      ) {
+                        changed = applyLaneStartRequestCap(parsed) || changed
                       }
+                      if (changed) passthroughBody = JSON.stringify(parsed)
                     } catch {}
                   }
+                  if (
+                    passthroughBody !== originalPassthroughBody &&
+                    typeof passthroughBody === 'string'
+                  )
+                    passthroughHeaders.delete('content-length')
                   await requireCatalogTrust()
                   init?.signal?.throwIfAborted()
                   const response = await fetch(rewritten.input, {
@@ -11276,7 +11289,9 @@ const anthropicAuthPlugin = async (
                   trace.done('non_oauth_passthrough', {
                     status: response.status,
                   })
-                  return hostRetryResponse(response)
+                  return hostRetryResponse(
+                    laneStartRequest ? wrapResponse(response) : response,
+                  )
                 }
                 const storage = await loadAccounts(
                   accountStoragePath,

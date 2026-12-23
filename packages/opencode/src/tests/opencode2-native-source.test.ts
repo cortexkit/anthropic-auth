@@ -102,7 +102,11 @@ import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.t
 import { vaultOutageClock } from '../../../core/src/tests/vault-outage-clock.ts'
 import { tokenFingerprint } from '../../../core/src/token-fingerprint'
 import { BILLING_LINEAGE_REQUEST_HEADER } from '../billing-lineage'
-import { LANE_START_REQUEST_HEADER, LANE_START_TEXT } from '../lane-start'
+import {
+  LANE_START_EMPTY_REPLY_TEXT,
+  LANE_START_REQUEST_HEADER,
+  LANE_START_TEXT,
+} from '../lane-start'
 import { ROUTING_HOLD_LIMIT_MS } from '../routing-relay'
 import {
   CLAUDE_POOL_LOGIN_METHOD_ID,
@@ -10380,6 +10384,140 @@ describe('OC2 source over actual native services', () => {
       )
     },
   )
+
+  test('OC2 lane start served by a paid API key sends one token and gets the login route reply handling', async () => {
+    const laneBody = {
+      stream: true,
+      max_tokens: 8192,
+      thinking: { type: 'enabled', budget_tokens: 4096 },
+      system: [{ type: 'text', text: 'Host system prompt.' }],
+      tools: [
+        {
+          name: 'bash',
+          description: 'Run a command',
+          input_schema: { type: 'object', properties: {} },
+        },
+      ],
+      tool_choice: { type: 'auto' },
+    }
+    const messageStart =
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_lane_reply","model":"claude-sonnet-5","content":[],"stop_reason":null,"usage":{"input_tokens":40,"output_tokens":0}}}\n\n'
+    const thinkingOnlyStream =
+      messageStart +
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}\n\n' +
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Considering"}}\n\n' +
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n' +
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":1}}\n\n' +
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    const sseReply = (body: string) =>
+      new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    const makeWiredSource = (
+      fixture: Awaited<ReturnType<typeof localWithPaidRoute>>,
+      utilization: number,
+      wire: ReturnType<typeof createNativeWirePolicy>,
+    ) => {
+      const native = createNativeAnthropicSource({
+        runtime: fixture.runtime,
+        paths: fixture.paths,
+        isLaneStart: wire.isLaneStart,
+        requestOptions: wire.requestOptions,
+        responseOptions: wire.responseOptions,
+        onRequestId: wire.onRequestId,
+        onForgetSession: (sessionID) => wire.forgetSession(sessionID),
+        fetch: Object.assign(
+          async (input: Parameters<typeof fetch>[0]) => {
+            expect(String(input)).toBe(core.QUOTA_URL)
+            return Response.json({
+              five_hour: { utilization, resets_at: futureQuotaReset() },
+              seven_day: { utilization: 50 },
+            })
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      })
+      cleanups.push(() => native.close())
+      return native
+    }
+
+    // Login route baseline: main OAuth serves the lane start.
+    const oauthFixture = await localWithPaidRoute()
+    const oauthWire = createNativeWirePolicy()
+    const oauthHost = await retryHost(
+      makeWiredSource(oauthFixture, 0, oauthWire),
+      { wire: oauthWire },
+    )
+    const oauthScope = { ...scope, sessionID: 'ses_oc2_lane_oauth' }
+    await oauthHost.observe(
+      [contextText('user', LANE_START_TEXT, 'msg_lane_oauth')],
+      oauthScope,
+    )
+    const oauthSent = await oauthHost.send(
+      oauthScope,
+      placeholderSecret('anthropic'),
+      laneBody,
+    )
+    expect(oauthSent.headers.get('x-api-key')).toBeNull()
+    expect(oauthSent.headers.get(LANE_START_REQUEST_HEADER)).toBeNull()
+    const oauthRequestBody = JSON.parse(await oauthSent.clone().text())
+    expect(oauthRequestBody.max_tokens).toBe(1)
+    expect(oauthRequestBody.thinking).toBeUndefined()
+    const oauthThinkingReply = await (
+      await oauthHost.rewriteResponse(
+        oauthSent,
+        sseReply(thinkingOnlyStream),
+        oauthScope,
+      )
+    ).text()
+    expect(oauthThinkingReply).toContain(LANE_START_EMPTY_REPLY_TEXT)
+    expect(oauthThinkingReply).toContain('"stop_reason":"end_turn"')
+    await oauthHost.installation.drain()
+
+    // Paid route: main's general quota is exhausted, so a paid API key serves.
+    const paidFixture = await localWithPaidRoute()
+    const paidWire = createNativeWirePolicy()
+    const paidHost = await retryHost(
+      makeWiredSource(paidFixture, 100, paidWire),
+      { wire: paidWire },
+    )
+    const paidLaneScope = { ...scope, sessionID: 'ses_oc2_lane_paid' }
+    await paidHost.observe(
+      [contextText('user', LANE_START_TEXT, 'msg_lane_paid')],
+      paidLaneScope,
+    )
+    let paidSent = await paidHost.send(paidLaneScope, undefined, laneBody)
+    if (paidSent.headers.get('x-api-key') !== 'synthetic-api-key') {
+      await paidHost.response(paidSent, 429, paidLaneScope)
+      expect(await paidHost.retry(true, paidLaneScope)).toMatchObject({
+        retry: true,
+      })
+      paidSent = await paidHost.send(paidLaneScope, undefined, laneBody)
+    }
+    expect(paidSent.headers.get('x-api-key')).toBe('synthetic-api-key')
+    expect(paidSent.headers.get(LANE_START_REQUEST_HEADER)).toBeNull()
+    const paidRawBody = await paidSent.clone().text()
+    const paidRequestBody = JSON.parse(paidRawBody)
+    expect(paidRequestBody.max_tokens).toBe(1)
+    expect(paidRequestBody).not.toHaveProperty('thinking')
+    expect(paidRequestBody.system).toEqual(laneBody.system)
+    expect(paidRequestBody.tools).toEqual(laneBody.tools)
+    expect(paidRequestBody.tool_choice).toEqual(laneBody.tool_choice)
+    expect(paidRawBody).not.toContain(core.CLAUDE_CODE_IDENTITY)
+    expect(paidRawBody).not.toContain('x-anthropic-billing-header')
+    expect(paidRawBody).not.toContain('cch=')
+
+    const paidThinkingReply = await (
+      await paidHost.rewriteResponse(
+        paidSent,
+        sseReply(thinkingOnlyStream),
+        paidLaneScope,
+      )
+    ).text()
+    expect(paidThinkingReply).toBe(oauthThinkingReply)
+    await paidHost.installation.drain()
+  })
 
   test('OC2 checks unavailable paid keys under the host model when probing quota stop text', async () => {
     const fixture = await localWithPaidRoute()

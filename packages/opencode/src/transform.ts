@@ -2550,7 +2550,6 @@ export function createStrippedStream(
       diagnostics: IncompleteStreamDiagnostics,
     ) => void | Promise<void>
     laneStart?: boolean
-    laneStartOAuthServed?: boolean
     /** Text the host gets when a lane start's reply has no text of its own. */
     laneStartEmptyReplyText?: string
   } = {},
@@ -2602,10 +2601,9 @@ export function createStrippedStream(
   }
   const sseErrors = createSseErrorState()
   const sseFinish = options.onComplete ? createSseFinishState() : undefined
-  const laneStartFinish =
-    options.laneStart && options.laneStartOAuthServed !== false
-      ? createSseLaneStartFinishRewriteState(options.laneStartEmptyReplyText)
-      : undefined
+  const laneStartFinish = options.laneStart
+    ? createSseLaneStartFinishRewriteState(options.laneStartEmptyReplyText)
+    : undefined
   const serverSideFallback = options.serverSideFallbackModel
     ? createServerSideFallbackStreamRewriter({
         requestedModel: options.serverSideFallbackModel,
@@ -2913,4 +2911,96 @@ export function createStrippedStream(
     statusText: response.statusText,
     headers: response.headers,
   })
+}
+
+/**
+ * A lane start's reply handling without OAuth stream rewriting: a one-token
+ * `max_tokens` stop becomes `end_turn`, and a reply with no text or tool call
+ * gets `emptyReplyText` when one is given. Paid tool names, thinking blocks and
+ * mid-stream error frames pass through byte for byte instead of being mapped or
+ * turned into retryable stream errors.
+ */
+export function rewriteLaneStartResponse(
+  response: Response,
+  options: {
+    emptyReplyText?: string
+    onIncompleteStream?: (
+      diagnostics: IncompleteStreamDiagnostics,
+    ) => void | Promise<void>
+  } = {},
+): Response {
+  if (!response.ok || !response.body) return response
+  const completion = createAnthropicStreamCompletion(response)
+  const laneStartFinish = createSseLaneStartFinishRewriteState(
+    options.emptyReplyText,
+  )
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+  const encoder = new TextEncoder()
+  let readerReleased = false
+  const releaseReader = () => {
+    if (readerReleased) return
+    readerReleased = true
+    reader.releaseLock()
+  }
+
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      while (true) {
+        try {
+          const { done, value } = await reader.read()
+          if (!done && value) completion.push(value)
+          if (done) {
+            const incomplete = completion.finish()
+            if (incomplete) {
+              await options.onIncompleteStream?.(incomplete.diagnostics)
+              releaseReader()
+              controller.error(incomplete)
+              return
+            }
+            const flushed = updateSseLaneStartFinishRewriteState(
+              laneStartFinish,
+              decoder.decode(),
+              NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
+              true,
+            )
+            releaseReader()
+            if (flushed) controller.enqueue(encoder.encode(flushed))
+            controller.close()
+            return
+          }
+          const rewritten = updateSseLaneStartFinishRewriteState(
+            laneStartFinish,
+            decoder.decode(value, { stream: true }),
+            NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
+          )
+          if (rewritten) {
+            controller.enqueue(encoder.encode(rewritten))
+            return
+          }
+        } catch (error) {
+          releaseReader()
+          await reader.cancel(error).catch(() => {})
+          controller.error(error)
+          return
+        }
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason)
+      } finally {
+        releaseReader()
+      }
+    },
+  })
+
+  return copyStreamResponseTiming(
+    response,
+    new Response(stream, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    }),
+  )
 }

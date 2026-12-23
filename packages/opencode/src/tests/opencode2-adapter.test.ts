@@ -55,7 +55,10 @@ import {
   encodeOpenCodeEffortPlan,
   markOpenCodeEffortTransitions,
 } from '../effort-history'
-import { LANE_START_REQUEST_HEADER } from '../lane-start'
+import {
+  LANE_START_EMPTY_REPLY_TEXT,
+  LANE_START_REQUEST_HEADER,
+} from '../lane-start'
 import {
   hasPinnedFirstUserTextForTest,
   NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
@@ -3435,6 +3438,200 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
     expect(final.signal.aborted).toBe(false)
     controller.abort(new Error('user stopped the turn'))
     expect(final.signal.aborted).toBe(true)
+  })
+})
+
+describe('OpenCode 2 paid API-key lane start', () => {
+  const laneHeaders = { [LANE_START_REQUEST_HEADER]: '1' }
+
+  const runLane = async (
+    payload: Record<string, unknown>,
+    laneStart = true,
+  ) => {
+    const { source, seen } = makeSource({
+      authorize: () =>
+        apiKey('sk-ant-api03-paid-lane', { custody: 'api', receipt: 'api:1' }),
+    })
+    const native = createNativeAnthropicAdapter({ source })
+    const host = new Host(native.adapter)
+    try {
+      const run = await host.run(
+        scopeOf({ modelID: String(payload.model) }),
+        hostRequest(payload, {
+          headers: laneStart ? laneHeaders : {},
+        }),
+      )
+      return { native, run, seen }
+    } catch (error) {
+      native.dispose()
+      throw error
+    }
+  }
+
+  test('caps a paid lane start at one token without OAuth shaping and shapes its reply like the login route', async () => {
+    const thinkingShapes: Array<[string, unknown]> = [
+      ['claude-opus-4-8', { type: 'enabled', budget_tokens: 16_000 }],
+      ['claude-sonnet-5', { type: 'enabled', budget_tokens: 1_024 }],
+      ['claude-opus-5-5', { type: 'adaptive' }],
+    ]
+    for (const [model, thinking] of thinkingShapes) {
+      const payload = {
+        ...sonnetPayload(),
+        model,
+        thinking,
+      }
+      const { native, run, seen } = await runLane(payload)
+      try {
+        const rawBody = await run.final.clone().text()
+        const sentBody = JSON.parse(rawBody)
+        expect(sentBody.max_tokens).toBe(1)
+        expect(sentBody).not.toHaveProperty('thinking')
+        // Paid requests keep their own system prompt, tool names and tool
+        // choice: no Claude Code identity, tool prefix or signature.
+        expect(sentBody.system).toEqual(payload.system)
+        expect(sentBody.tools).toEqual(payload.tools)
+        expect(sentBody.tool_choice).toEqual(payload.tool_choice)
+        expect(sentBody.messages).toEqual(payload.messages)
+        expect(rawBody).not.toContain(CLAUDE_CODE_IDENTITY)
+        expect(rawBody).not.toContain('x-anthropic-billing-header')
+        expect(rawBody).not.toContain('cch=')
+        expect(run.final.headers.get(LANE_START_REQUEST_HEADER)).toBeNull()
+        expect(run.final.headers.get('x-api-key')).toBe(
+          'sk-ant-api03-paid-lane',
+        )
+        expect(run.final.headers.get('authorization')).toBeNull()
+        expect(seen.requestOptions).toEqual([])
+
+        const sseText =
+          sse('message_start', {
+            type: 'message_start',
+            message: {
+              id: 'msg_paid_lane',
+              model,
+              content: [],
+              stop_reason: null,
+              usage: { input_tokens: 40, output_tokens: 0 },
+            },
+          }) +
+          sse('content_block_start', {
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'thinking', thinking: '' },
+          }) +
+          sse('content_block_delta', {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'thinking_delta', thinking: 'The' },
+          }) +
+          sse('content_block_stop', {
+            type: 'content_block_stop',
+            index: 0,
+          }) +
+          sse('message_delta', {
+            type: 'message_delta',
+            delta: { stop_reason: 'max_tokens' },
+            usage: { output_tokens: 1 },
+          }) +
+          sse('message_stop', { type: 'message_stop' })
+
+        const response = await native.adapter.rewriteResponse?.({
+          ...run.attempt,
+          attempt: run.attempt,
+          request: run.final,
+          response: sseResponse(sseText),
+        })
+        const rewritten = await response?.text()
+        expect(rewritten).toContain(LANE_START_EMPTY_REPLY_TEXT)
+        expect(rewritten).toContain('"stop_reason":"end_turn"')
+        expect(rewritten).not.toContain('"stop_reason":"max_tokens"')
+        expect(rewritten).toContain('"thinking":"The"')
+        expect(rewritten).toContain('"type":"message_stop"')
+      } finally {
+        native.dispose()
+      }
+    }
+  })
+
+  test('keeps paid lane-start text replies without the empty-reply sentence and passes paid error frames through', async () => {
+    const { native, run } = await runLane(sonnetPayload())
+    try {
+      const textReply =
+        sse('content_block_start', {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'text', text: '' },
+        }) +
+        sse('content_block_delta', {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: 'O' },
+        }) +
+        sse('content_block_stop', { type: 'content_block_stop', index: 0 }) +
+        sse('message_delta', {
+          type: 'message_delta',
+          delta: { stop_reason: 'max_tokens' },
+          usage: { output_tokens: 1 },
+        }) +
+        sse('message_stop', { type: 'message_stop' })
+      const textResponse = await native.adapter.rewriteResponse?.({
+        ...run.attempt,
+        attempt: run.attempt,
+        request: run.final,
+        response: sseResponse(textReply),
+      })
+      const rewrittenText = await textResponse?.text()
+      expect(rewrittenText).toContain('"text":"O"')
+      expect(rewrittenText).toContain('"stop_reason":"end_turn"')
+      expect(rewrittenText).not.toContain(LANE_START_EMPTY_REPLY_TEXT)
+
+      const { native: errorNative, run: errorRun } = await runLane(
+        sonnetPayload(),
+      )
+      try {
+        const errorEvent = sse('error', {
+          type: 'error',
+          error: { type: 'overloaded_error', message: 'Overloaded' },
+        })
+        const errorResponse = await errorNative.adapter.rewriteResponse?.({
+          ...errorRun.attempt,
+          attempt: errorRun.attempt,
+          request: errorRun.final,
+          response: sseResponse(errorEvent),
+        })
+        expect(await errorResponse?.text()).toBe(errorEvent)
+      } finally {
+        errorNative.dispose()
+      }
+    } finally {
+      native.dispose()
+    }
+  })
+
+  test('leaves an ordinary paid request uncapped and its max_tokens finish unchanged', async () => {
+    const payload = sonnetPayload()
+    const { native, run } = await runLane(payload, false)
+    try {
+      const sentBody = JSON.parse(await run.final.clone().text())
+      expect(sentBody.max_tokens).toBe(32000)
+      expect(sentBody.thinking).toEqual(payload.thinking)
+      expect(run.final.headers.get(LANE_START_REQUEST_HEADER)).toBeNull()
+
+      const finish =
+        sse('message_delta', {
+          type: 'message_delta',
+          delta: { stop_reason: 'max_tokens' },
+          usage: { output_tokens: 100 },
+        }) + sse('message_stop', { type: 'message_stop' })
+      const response = await native.adapter.rewriteResponse?.({
+        ...run.attempt,
+        attempt: run.attempt,
+        request: run.final,
+        response: sseResponse(finish),
+      })
+      expect(await response?.text()).toBe(finish)
+    } finally {
+      native.dispose()
+    }
   })
 })
 
