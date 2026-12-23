@@ -1,5 +1,11 @@
-import { expect, test } from 'bun:test'
-import { CLAUDE_MODEL_CAPABILITIES } from '@cortexkit/anthropic-auth-core'
+import { expect, spyOn, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import {
+  CLAUDE_MODEL_CAPABILITIES,
+  logger,
+  readModelFacts,
+} from '@cortexkit/anthropic-auth-core'
 import type { Model, Plugin } from '@opencode/plugin'
 import { createNativeClaudeModelRules } from '../v2/models'
 
@@ -27,7 +33,10 @@ function hostModel(modelID = 'claude-fable-5-1'): Model.Info {
   } as unknown as Model.Info
 }
 
-async function providerCatalogue(inventory: Record<string, Model.Info[]>) {
+async function providerCatalogue(
+  inventory: Record<string, Model.Info[]>,
+  rules = createNativeClaudeModelRules(),
+) {
   const writes: string[] = []
   const models = new Map(
     Object.entries(inventory).map(([provider, rows]) => [
@@ -35,7 +44,6 @@ async function providerCatalogue(inventory: Record<string, Model.Info[]>) {
       new Map(rows.map((row) => [String(row.id), row])),
     ]),
   )
-  const rules = createNativeClaudeModelRules()
   await rules.installProviderModels({
     provider: {
       transform: async (
@@ -62,6 +70,175 @@ async function providerCatalogue(inventory: Record<string, Model.Info[]>) {
   } as never)
   return { models, writes }
 }
+
+function transformModels(
+  rules: ReturnType<typeof createNativeClaudeModelRules>,
+  rows: Model.Info[],
+) {
+  rules.install({
+    model: {
+      transform: (apply: (editor: unknown) => void) =>
+        apply({
+          list: () => rows,
+          update: (
+            _provider: string,
+            id: string,
+            mutate: (model: Model.Info) => void,
+          ) => {
+            const row = rows.find((candidate) => candidate.id === id)
+            if (row) mutate(row)
+          },
+        }),
+    },
+  } as never)
+}
+
+test('OC2 adds Opus 5.6 and Sonnet 5.6 to the standalone catalogue', async () => {
+  const { models } = await providerCatalogue({ anthropic: [] })
+  const catalogue = models.get('anthropic')!
+  for (const [family, name] of [
+    ['opus', 'Claude Opus 5.6'],
+    ['sonnet', 'Claude Sonnet 5.6'],
+  ]) {
+    const id = `claude-${family}-5-6`
+    const row = catalogue.get(id)
+    expect(row).toMatchObject({
+      id,
+      modelID: id,
+      name,
+      family: `claude-${family}`,
+      time: { released: Date.parse('2026-12-21') },
+      limit: { context: 1_000_000, output: 128_000 },
+    })
+    expect(row?.cost).toEqual(catalogue.get(`claude-${family}-5-5`)?.cost)
+    expect(row?.variants.map(({ id }) => String(id))).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
+  }
+})
+
+test('OC2 serializes the standalone Anthropic catalogue and variants byte for byte', async () => {
+  const marker = process.env.CORTEXKIT_MODEL_FACTS
+  delete process.env.CORTEXKIT_MODEL_FACTS
+  try {
+    const host = hostModel('claude-opus-5')
+    const { models } = await providerCatalogue({ anthropic: [host] })
+    // Keep the original byte comparison for the catalogue that predates 5.6.
+    const rows = [...models.get('anthropic')!.values()].filter(
+      ({ id }) => id !== 'claude-opus-5-6' && id !== 'claude-sonnet-5-6',
+    )
+    const catalogue = JSON.stringify(rows)
+    transformModels(createNativeClaudeModelRules(), rows)
+    const variants = JSON.stringify(
+      rows.map(({ id, variants }) => [id, variants]),
+    )
+    expect(
+      createHash('sha256')
+        .update(catalogue)
+        .update('\n')
+        .update(variants)
+        .digest('hex'),
+    ).toBe('61b64624173dba837ef7ede5c76ec168a28523248d7c50d7da6b9811500be5fd')
+  } finally {
+    if (marker !== undefined) process.env.CORTEXKIT_MODEL_FACTS = marker
+  }
+})
+
+test('OC2 uses hosted facts only for added rows and replaces effort variants, not other modes', async () => {
+  const facts = await readModelFacts({
+    CORTEXKIT_MODEL_FACTS: fileURLToPath(
+      new URL(
+        '../../../core/src/tests/fixtures/model-facts.json',
+        import.meta.url,
+      ),
+    ),
+  })
+  const rules = createNativeClaudeModelRules(undefined, facts)
+  const host = hostModel()
+  const speed = { id: 'fast', settings: { speed: 'fast' } }
+  const existing = {
+    ...host,
+    variants: [
+      speed,
+      { id: 'max' },
+      { id: 'custom', settings: { effort: 'low' } },
+      { id: 'raw', body: { output_config: { effort: 'high' } } },
+    ],
+  } as unknown as Model.Info
+  const before = structuredClone(existing)
+  const { models } = await providerCatalogue({ anthropic: [existing] }, rules)
+  const catalogue = models.get('anthropic')!
+  expect(catalogue.get(host.id)).toBe(existing)
+  expect(existing).toEqual(before)
+  expect(catalogue.get('claude-fable-5-2')).toMatchObject({
+    name: 'Catalog Fable Added',
+    limit: { context: 1_000_000, output: 42_000 },
+    capabilities: { input: ['image', 'pdf'] },
+    cost: [{ input: 8, output: 40, cache: { read: 0.2, write: 10 } }],
+  })
+
+  transformModels(rules, [...catalogue.values()])
+  expect<unknown>(existing.variants).toEqual([
+    speed,
+    {
+      id: 'medium',
+      settings: {
+        effort: 'medium',
+        thinking: { type: 'adaptive', display: 'summarized' },
+      },
+    },
+  ])
+  expect(
+    catalogue.get('claude-fable-5-2')?.variants.map(({ id }) => id),
+  ).toEqual(['max', 'low'] as unknown as Model.VariantID[])
+  expect(catalogue.get('claude-haiku-5-5')?.variants).toEqual([])
+  expect(
+    catalogue.get('claude-mythos-5-2')?.variants.map(({ id }) => String(id)),
+  ).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+})
+
+test('OC2 leaves host variants intact without a table-defined adaptive effort', () => {
+  const ids = [
+    'claude-fable-5',
+    'claude-opus-4-8',
+    'claude-opus-4-5',
+    'claude-sonnet-5',
+    'claude-sonnet-4-5',
+  ]
+  const variants = [
+    {
+      id: 'low',
+      settings: { thinking: { type: 'enabled', budget_tokens: 4096 } },
+    },
+    { id: 'fast', settings: { speed: 'fast' } },
+  ] as unknown as Model.Info['variants']
+  const rows = ids.map((id) => ({ ...hostModel(id), variants }))
+  const facts = new Map(
+    ids.map((id) => [
+      `anthropic/${id}`,
+      { reasoningOptions: ['low', 'xhigh'] },
+    ]),
+  )
+  const rules = createNativeClaudeModelRules(undefined, facts)
+  const debug = spyOn(logger, 'debug')
+  try {
+    transformModels(rules, rows)
+    transformModels(rules, rows)
+    for (const row of rows) expect(row.variants).toBe(variants)
+    expect(
+      debug.mock.calls.filter(([channel]) => channel === 'model-facts'),
+    ).toEqual([
+      ['model-facts', 'Ignoring unsupported model effort'],
+      ['model-facts', 'Ignoring unsupported model effort'],
+    ])
+  } finally {
+    debug.mockRestore()
+  }
+})
 
 test('OC2 fills missing Anthropic catalogue rows with table limits, prices and effort variants', async () => {
   const host = hostModel()

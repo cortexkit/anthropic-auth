@@ -1,3 +1,4 @@
+import { requireCatalogTrust } from './catalog-trust-guard.ts'
 import {
   applyClaudeGatewayHeaders,
   CLAUDE_GATEWAY_PROXY_REFUSAL,
@@ -194,6 +195,8 @@ export interface ClaudeModelFetchOptions {
     | (() => ClaudeGateway | undefined)
   /** Opt in for hosts whose CacheKeep transport owns the physical direct send. */
   readonly requestGzipLatch?: RequestGzipLatch
+  /** Synchronous veto at the network handoff, including a gzip resend. */
+  readonly beforeDispatch?: () => void
 }
 
 /**
@@ -202,7 +205,8 @@ export interface ClaudeModelFetchOptions {
  * api.anthropic.com goes to the gateway instead, carrying the gateway
  * headers; only the URL and those headers change. Other URLs are not moved
  * and are checked without the gateway, so nothing but a model request can
- * reach it. Redirects are refused either way.
+ * reach it. Redirects are refused either way. Every send, a gzip resend
+ * included, first checks that the model catalog is still trusted.
  */
 export function createClaudeModelFetch(
   options: ClaudeModelFetchOptions = {},
@@ -238,9 +242,15 @@ export function createClaudeModelFetch(
               init.headers ?? (input instanceof Request ? input.headers : {}),
             ),
             latch: options.requestGzipLatch,
-            send: (body, headers) => direct(input, { ...init, body, headers }),
+            send: async (body, headers) => {
+              await requireCatalogTrust()
+              options.beforeDispatch?.()
+              return direct(input, { ...init, body, headers })
+            },
           })
         }
+        await requireCatalogTrust()
+        options.beforeDispatch?.()
         return direct(input, init)
       }
       const headers = applyClaudeGatewayHeaders(
@@ -253,6 +263,8 @@ export function createClaudeModelFetch(
         input instanceof Request
           ? new Request(target.toString(), input)
           : target
+      await requireCatalogTrust()
+      options.beforeDispatch?.()
       return createAnthropicOAuthFetch(() => ({ ...origin(), gateway }))(
         routed,
         { ...init, headers },

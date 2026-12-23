@@ -234,6 +234,69 @@ test.each(['warm', 'prewarmed', 'expired', 'live response'] as const)(
   },
 )
 
+test.each(['while Pi runs', 'after a restart'] as const)(
+  'a saved warm-up is sent once when the vault adds the organization to its login %s',
+  async (when) => {
+    const f = await fixture()
+    const person = '11111111-2222-4333-8444-555555555555'
+    const org = 'aaaaaaaa-2222-4333-8444-555555555555'
+    const account = (credentialId: string, accountIdentity: string) => ({
+      id: credentialId === 'oauth:anthropic' ? 'main' : credentialId,
+      source: 'vault' as const,
+      type: 'oauth' as const,
+      enabled: true,
+      state: 'active',
+      credentialId,
+      accountIdentity,
+    })
+    f.snapshot.mode = 'claustrum'
+    f.snapshot.accounts = [account('oauth:anthropic', person)]
+    const first = f.create()
+    await first.process.startSession('pi-storage', 'session-S')
+    expect(
+      await first.process.trackAccepted(
+        {
+          ...f.input('session-S'),
+          oauthAccountId: 'main',
+          oauthAccountIdentity: person,
+        },
+        f.snapshot,
+      ),
+    ).toEqual({ tracked: true })
+    if (when === 'after a restart') await first.process.stop()
+
+    // The other organization of the same person must not get this warm-up.
+    f.snapshot.accounts = [
+      account(
+        'oauth:anthropic:other',
+        `${person}:bbbbbbbb-2222-4333-8444-555555555555`,
+      ),
+      account('oauth:anthropic', `${person}:${org}`),
+    ]
+    const active = when === 'after a restart' ? f.create() : first
+    if (when === 'after a restart')
+      await active.process.startSession('pi-storage', 'session-S')
+    expect(active.process.manager.trackedRequest('session-S')).toMatchObject({
+      oauthAccountId: 'main',
+    })
+    f.advance(CACHE_KEEP_TTL_MS - CACHE_KEEP_PREWARM_LEAD_MS + 1)
+    await active.tick()
+    await active.tick()
+    expect(f.sends.map(({ session }) => session)).toEqual(['session-S'])
+    // The next accepted request continues the same tracked session.
+    expect(
+      await active.process.trackAccepted(
+        {
+          ...f.input('session-S', 'next prefix'),
+          oauthAccountId: 'main',
+          oauthAccountIdentity: person,
+        },
+        f.snapshot,
+      ),
+    ).toEqual({ tracked: true })
+  },
+)
+
 test('a first Pi track saves its accepted target identity on the first change', async () => {
   const f = await fixture()
   const active = f.create()
@@ -1226,6 +1289,44 @@ test.each([false, true])(
     expect(f.sends).toHaveLength(24)
   },
 )
+
+test('Pi tool_waits reads the running tool for the accepted session', async () => {
+  const f = await fixture()
+  const key = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const original = globals[key]
+  let wait: { since: number } | null = { since: f.now() }
+  const reads: string[] = []
+  globals[key] = (session: string) => {
+    if (session !== 'planned-pi') return null
+    return {
+      cache: () => ({ ttl: 'long', keep_warm: 'tool_waits' }),
+      tool_wait: () => {
+        reads.push(session)
+        return wait
+      },
+    }
+  }
+  cleanups.push(() => {
+    if (original === undefined) delete globals[key]
+    else globals[key] = original
+  })
+  f.snapshot.policyStorage.cacheKeep = { enabled: false }
+  const keeper = f.create()
+  await keeper.process.trackAccepted(f.input('planned-pi'), f.snapshot)
+  expect(reads).toEqual([])
+
+  f.advance(3_300_000)
+  await keeper.tick()
+  expect(reads).toContain('planned-pi')
+  expect(f.sends).toHaveLength(1)
+
+  wait = null
+  f.advance(3_300_000)
+  await keeper.tick()
+  expect(f.sends).toHaveLength(1)
+  expect(keeper.process.manager.trackedCount()).toBe(0)
+})
 
 test('ttl-only policy cannot restore a Pi child after the local subagent opt-out', async () => {
   const key = Symbol.for('cortexkit.routing')

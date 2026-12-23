@@ -12,6 +12,7 @@ The flat keys below describe user choices, not a complete default configuration.
 | --- | --- |
 | `routing_mode`, `max_same_account_wait` | Routing order (`main-first`, `fallback-first`, `sticky-balanced`) and longest same-account wait (`off`, `15m`, `cache`) |
 | `wait_for_reset` | Opt-in wait until an exhausted pool's earliest usable reset on OpenCode and Pi; false by default |
+| `use_extra_usage` | Opt in to spending [Claude extra usage](settings-file.md#use-claude-extra-usage) after an included limit is used up; false by default |
 | `fallback_on` | Retryable OAuth fallback statuses; default `[401, 403, 429]` |
 | `refresh_enabled`, `refresh_interval_minutes`, `refresh_refresh_before_expiry_minutes` | Token refresh policy |
 | `quota_enabled`, `quota_check_interval_minutes`, `quota_refresh_every_n_requests`, `quota_minimum_remaining_five_hour`, `quota_minimum_remaining_seven_day`, `quota_minimum_remaining_scoped`, `quota_fail_closed_on_unknown_quota`, `quota_show_toasts` | Quota policy, floors and notifications |
@@ -76,6 +77,6 @@ Local refresh and its persisted retry delay are bound to the refresh-token gener
 
 ## Quota and killswitch
 
-Quota routing compares **remaining** percentages. `five_hour` / `seven_day` accept menu aliases `5h` / `1w`. A killswitch floor is the minimum remaining percentage required to use an account. A positive five-hour or seven-day floor blocks requests on that account when its reading is missing, regardless of `quota_fail_closed_on_unknown_quota`; without a positive floor, unknown readings follow that setting. A positive `scoped` floor requires a model-specific quota reading; an explicitly empty scoped list means no separate window applies. OpenCode offers the threshold edits in **Limits**; Pi does not.
+Quota routing compares **remaining** percentages. `five_hour` / `seven_day` accept menu aliases `5h` / `1w`. A successful usage check with no quota windows and no extra usage counts as no plan limits, not unknown quota. A killswitch floor is the minimum remaining percentage required to use an account. A positive five-hour or seven-day floor blocks requests on that account when its reading is unknown, regardless of `quota_fail_closed_on_unknown_quota`; it does not require a window that the usage check shows does not apply. Without a positive floor, unknown readings follow that setting. A positive `scoped` floor requires a model-specific quota reading; an explicitly empty scoped list means no separate window applies. OpenCode offers the threshold edits in **Limits**; Pi does not.
 
 Implementation: [settings import whitelist](../packages/core/src/native-migration-source.ts), [native account view](../packages/core/src/native-account-view.ts), [sticky routing](../packages/core/src/sticky-routing.ts), [account policy](../packages/core/src/accounts.ts), and [native credential runtime](../packages/core/src/native-account-runtime.ts).

@@ -88,8 +88,7 @@ export const TEST_RELAY_ACCOUNT_HOME_KEY = Symbol.for(
 )
 
 type TestAccountHome =
-  | 'unchecked'
-  | (() => string | undefined | Promise<string | undefined>)
+  'unchecked' | (() => string | undefined | Promise<string | undefined>)
 
 function testAccountHome(): TestAccountHome | undefined {
   const value = (globalThis as Record<symbol, unknown>)[

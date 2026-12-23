@@ -4,22 +4,36 @@ import {
   type ReportRoutingInput,
   reportRouting,
 } from '@cortexkit/common-auth/routing-accessor'
-import { logger } from './logger.ts'
-import { copyStreamResponseTiming } from './stream-completion.ts'
+import type { CacheChain } from './cache-chain.ts'
+import { CatalogTrustRefusal } from './catalog-trust-guard.ts'
+import { logger, shouldEmit } from './logger.ts'
+import type { createRefusalBillingFacts } from './refusal-fallback-billing.ts'
+import { createServerFallbackBilling } from './server-fallback.ts'
+import {
+  copyStreamResponseTiming,
+  streamResponseTiming,
+} from './stream-completion.ts'
+import {
+  type AnthropicStreamTimingOptions,
+  createStreamTiming,
+  type StreamTimingOutcome,
+} from './stream-timing.ts'
+
+export type { AnthropicStreamTimingOptions } from './stream-timing.ts'
 
 export type AnthropicBillingReport = Extract<
   ReportRoutingInput,
   { kind: 'billing' }
 >
 type BillingReport = AnthropicBillingReport
-export type AnthropicBillingWarming = NonNullable<
-  NonNullable<BillingReport['cache']>['warming']
->
+type BillingCache = NonNullable<BillingReport['cache']>
+export type AnthropicBillingWarming = NonNullable<BillingCache['warming']>
 export type AnthropicBillingRequest = Omit<
   BillingReport,
   | 'kind'
   | 'attemptId'
   | 'provider'
+  | 'cache'
   | 'outcome'
   | 'status'
   | 'providerRequestId'
@@ -28,6 +42,9 @@ export type AnthropicBillingRequest = Omit<
   | 'usageByModel'
 > & {
   attemptId?: string
+  cache?: Omit<BillingCache, 'chain'> & { chain?: never }
+  /** The chain of this physical request, set only for a prepared conversation. */
+  cacheChain?: CacheChain
   /**
    * Read once a completed response finishes, after the host has let CacheKeep
    * track or refuse it, so the report carries the keep-warm state that request
@@ -41,6 +58,10 @@ export type AnthropicBillingRequest = Omit<
    * warming state includes it.
    */
   cacheWarmingAfter?: () => Promise<void> | undefined
+  /** Refusal facts, resolved once the refused attempt and any retry are combined into the host's one reply. */
+  refusalBilling?: ReturnType<typeof createRefusalBillingFacts>
+  /** Set only when the OAuth request actually sends provider fallback opt-in. */
+  serverFallbackBilling?: Parameters<typeof createServerFallbackBilling>[0]
   /** In-process consumer of each billing report; nothing it adds is sent to shared routing. */
   onReport?: (report: AnthropicBillingReport) => void
 }
@@ -155,8 +176,11 @@ function detachReport(
 }
 
 function identity({
+  cacheChain: _chain,
   cacheWarming: _,
   cacheWarmingAfter: _after,
+  refusalBilling: _refusal,
+  serverFallbackBilling: _server,
   onReport: _observer,
   ...input
 }: AnthropicBillingRequest) {
@@ -168,25 +192,41 @@ function identity({
   }
 }
 
+function publishedCache(
+  cache: AnthropicBillingRequest['cache'],
+  { cacheChain, chargeBasis }: AnthropicBillingRequest,
+): BillingReport['cache'] {
+  if (chargeBasis === 'metered_api') return cache
+  if (cacheChain) return { ...cache, chain: cacheChain }
+  if (cache)
+    return { ...cache, chain: { continued: false, reason: 'not_chained' } }
+}
+
 export function reportAnthropicBillingFailure(input: AnthropicBillingRequest) {
   detachReport(
-    { ...identity(input), cache: undefined, outcome: 'failed' },
+    {
+      ...identity(input),
+      cache: publishedCache(undefined, input),
+      outcome: 'failed',
+    },
     input.onReport,
   )
 }
 
-/** One collector per physical upstream response, including relay responses. */
-export function createAnthropicBillingObserver(
+function createBillingCollector(
   input: AnthropicBillingRequest,
   status: number,
   headers: Headers,
-  sse = headers.get('content-type')?.includes('text/event-stream') ?? false,
+  sse: boolean,
 ) {
   const base = {
     ...identity(input),
     status,
     providerRequestId: headers.get('request-id') ?? undefined,
   }
+  const serverFallback =
+    input.serverFallbackBilling &&
+    createServerFallbackBilling(input.serverFallbackBilling)
   let sent = false
   let finalUsage = false
   let failed = status >= 400
@@ -204,6 +244,8 @@ export function createAnthropicBillingObserver(
     // A stream is complete only once message_stop arrives after its final usage.
     const completed = finalUsage && (!sse || stopped)
     const outcome = failed ? 'failed' : completed ? 'completed' : 'cut'
+    let fallback: BillingReport['fallback'] =
+      outcome === 'completed' ? serverFallback?.facts() : undefined
     const publish = (readWarming: boolean) => {
       let cache = failed ? undefined : base.cache
       if (readWarming && !cache?.warming && input.cacheWarming) {
@@ -214,12 +256,19 @@ export function createAnthropicBillingObserver(
         if (warming) cache = { ...cache, warming }
       }
       detachReport(
-        { ...base, cache, providerResponseId, outcome, ...measured },
+        {
+          ...base,
+          cache: publishedCache(cache, input),
+          providerResponseId,
+          outcome,
+          ...measured,
+          ...(fallback && { fallback }),
+        },
         input.onReport,
       )
     }
-    if (outcome !== 'completed' || !input.cacheWarmingAfter) {
-      publish(outcome === 'completed')
+    if (outcome !== 'completed') {
+      publish(false)
       return
     }
     let publication: Promise<void> | undefined
@@ -231,31 +280,45 @@ export function createAnthropicBillingObserver(
         stopReason === 'max_tokens')
     ) {
       try {
-        publication = input.cacheWarmingAfter()
+        publication = input.cacheWarmingAfter?.()
       } catch {}
     }
-    if (!publication) {
-      publish(false)
+    const refusal = input.refusalBilling
+    let facts: Promise<void> | undefined
+    if (refusal?.routedAnswer) {
+      if ((stopped || !sse) && stopReason !== 'refusal')
+        fallback = refusal.routedAnswer()
+    } else if (
+      stopped &&
+      refusal &&
+      (!refusal.refusalOnly || stopReason === 'refusal')
+    ) {
+      facts = refusal.promise.then((value) => {
+        fallback = value
+      })
+    }
+    if (!publication && !facts) {
+      publish(!input.cacheWarmingAfter)
       return
     }
-    // Billing may wait for signing and tracking, but must never hold the stream.
+    // Billing can wait for the join and cache bookkeeping, but never holds the reply.
     let reported = false
     const report = () => {
       if (reported) return
       reported = true
       clearTimeout(timeout)
-      publish(true)
+      publish(!input.cacheWarmingAfter || !!publication)
     }
     const timeout = setTimeout(() => {
-      logger.warn('billing', 'timed out waiting for the CacheKeep template')
+      if (publication)
+        logger.warn('billing', 'timed out waiting for the CacheKeep template')
       report()
     }, 1000)
     timeout.unref?.()
-    void publication.then(report, report)
+    void Promise.all([publication, facts]).then(report, report)
   }
-  const observe = (value: unknown) => {
-    const event = record(value)
-    if (!event) return
+  const observe = (event: Record<string, unknown>) => {
+    serverFallback?.observe(event)
     const message = record(event.message) ?? event
     if (typeof message.id === 'string') providerResponseId = message.id
     const usage = record(message.usage)
@@ -280,24 +343,52 @@ export function createAnthropicBillingObserver(
       if (usage) finalUsage = true
       stopReason = record(event.delta)?.stop_reason
     }
-    if (event.type === 'message' && usage) finalUsage = true
+    if (event.type === 'message' && usage) {
+      finalUsage = true
+      stopReason = event.stop_reason
+    }
     if (event.type === 'message_stop') {
       stopped = true
       finish()
     }
+    if (!sse && record(event.usage)) finalUsage = true
   }
+  return { observe, finish }
+}
+
+/** One parser per physical upstream response, including relay responses. */
+export function createAnthropicBillingObserver(
+  input: AnthropicBillingRequest | undefined,
+  status: number,
+  headers: Headers,
+  sse = headers.get('content-type')?.includes('text/event-stream') ?? false,
+  timing?: AnthropicStreamTimingOptions,
+) {
+  const billing = input && createBillingCollector(input, status, headers, sse)
+  const streamTiming =
+    sse && timing && createStreamTiming(timing, status, headers)
   const decoder = new TextDecoder()
   const maxPending = 1_048_576
   let pending = ''
   let overflow = false
   const parse = (text: string) => {
     try {
-      const value = JSON.parse(text)
-      observe(value)
-      if (!sse && record(record(value)?.usage)) finalUsage = true
+      const event = record(JSON.parse(text))
+      if (!event) return
+      if (streamTiming)
+        streamTiming.observe(
+          event.type,
+          event.type === 'message_start'
+            ? record(event.message)
+            : record(event.delta),
+          event.index,
+        )
+      billing?.observe(event)
     } catch {}
   }
   const consume = (chunk: Uint8Array) => {
+    if (!billing && !streamTiming) return
+    if (streamTiming) streamTiming.read(chunk.byteLength)
     const text = decoder.decode(chunk, { stream: true })
     if (!sse) {
       if (pending.length + text.length <= maxPending) pending += text
@@ -317,25 +408,40 @@ export function createAnthropicBillingObserver(
   }
   return {
     push: consume,
-    finish() {
-      if (!sse && !overflow) parse(pending + decoder.decode())
-      finish()
+    finish(outcome: StreamTimingOutcome = 'complete') {
+      if (!sse && !overflow && billing) parse(pending + decoder.decode())
+      billing?.finish()
+      if (streamTiming) streamTiming.finish(outcome)
     },
   }
 }
 
 /** Observe only consumed response bytes: no tee, background drain or prompt logging. */
 export function observeAnthropicBillingResponse(
-  input: AnthropicBillingRequest,
+  input: AnthropicBillingRequest | undefined,
   response: Response,
-  sse?: boolean,
+  sse = response.headers.get('content-type')?.includes('text/event-stream') ??
+    false,
+  timing?: AnthropicStreamTimingOptions,
 ): Response {
-  if (!hasRoutingAccessor() && !input.onReport) return response
+  const billing =
+    input && (hasRoutingAccessor() || input.onReport) ? input : undefined
+  const enabledTiming =
+    timing && sse && shouldEmit('debug') ? timing : undefined
+  if (!billing && !enabledTiming) return response
+  const measured = enabledTiming ? streamResponseTiming(response) : undefined
   const observer = createAnthropicBillingObserver(
-    input,
+    billing,
     response.status,
     response.headers,
     sse,
+    enabledTiming
+      ? {
+          ...enabledTiming,
+          sentAt: enabledTiming.sentAt ?? measured?.sent,
+          headersAt: enabledTiming.headersAt ?? measured?.headers,
+        }
+      : undefined,
   )
   if (!response.ok || !response.body) {
     observer.finish()
@@ -356,14 +462,22 @@ export function observeAnthropicBillingResponse(
             controller.enqueue(next.value)
           }
         } catch (error) {
-          observer.finish()
+          observer.finish(
+            error instanceof Error && error.name === 'AbortError'
+              ? 'aborted'
+              : 'error',
+          )
           controller.error(error)
           reader.releaseLock()
         }
       },
       cancel(reason) {
-        observer.finish()
-        return reader.cancel(reason)
+        observer.finish('aborted')
+        try {
+          return reader.cancel(reason)
+        } finally {
+          reader.releaseLock()
+        }
       },
     },
     { highWaterMark: 0 },
@@ -387,7 +501,9 @@ export async function withAnthropicBilling(
   try {
     response = await send()
   } catch (error) {
-    reportAnthropicBillingFailure(input)
+    // This refusal comes from the sender's own last check: nothing was sent.
+    if (!(error instanceof CatalogTrustRefusal))
+      reportAnthropicBillingFailure(input)
     throw error
   }
   return observeAnthropicBillingResponse(input, response)

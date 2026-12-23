@@ -29,6 +29,7 @@ import {
   isOwnerOnly,
   isSecretKey,
   isStateLayoutRefusalCode,
+  NativeCustodyError,
   type NativeCustodyErrorCode,
   NativeMigrationError,
   NativePiAuthSlotError,
@@ -135,6 +136,7 @@ const CUSTODY_CODES = everyCode<NativeCustodyErrorCode>()([
   'not-enrolled',
   'invalid-token',
   'unavailable',
+  'vault-unreachable',
   'identity-changed',
   'identity-unasserted',
   'insufficient-validity',
@@ -281,9 +283,8 @@ const ERROR_FIELD_VALUES = {
 /**
  * Every fixed message a known failure can carry. Messages of error classes
  * this package can import are produced by constructing that class with each
- * of its codes. NativeCustodyError is exported only as a type, so its fixed
- * message is derived from the closed code list. Plain Error messages and
- * unexported authority, runtime and metadata errors need literal entries.
+ * of its codes. Plain Error messages and unexported authority, runtime and
+ * metadata errors need literal entries.
  * If those messages change, the generic diagnostic path handles them instead
  * of displaying unchecked text.
  */
@@ -300,7 +301,7 @@ const CLOSED_MESSAGES: ReadonlySet<string> = new Set([
   ),
   ...MIGRATION_CODES.map((code) => new NativeMigrationError(code).message),
   ...PI_SLOT_CODES.map((code) => new NativePiAuthSlotError(code).message),
-  ...CUSTODY_CODES.map((code) => `Native custody refused: ${code}`),
+  ...CUSTODY_CODES.map((code) => new NativeCustodyError(code).message),
   // An enrollment that could not be read because the private-files native
   // backend did not load names that cause and its remedy instead.
   PRIVATE_FILES_UNAVAILABLE_MESSAGE,

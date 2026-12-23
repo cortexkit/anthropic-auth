@@ -70,11 +70,87 @@ function usage() {
   opencode-anthropic-auth list
   opencode-anthropic-auth relay setup
 
+Commands:
+  setup  Configure OpenCode and Pi hosts for native accounts.
+  login  Sign in with Claude and save an OAuth fallback account.
+  api  Manage API fallback routes.
+  list  Show saved fallback accounts.
+  relay  Manage the Cloudflare relay Worker.
+
+Run opencode-anthropic-auth <command> --help for command help.
 Setup --yes selects every found host, including Pi. Run setup without --yes to choose hosts.
 Run setup --help to list every setup option.
 Native credentials are managed by the offline setup migration.
 Legacy import source:
   ${getAccountStoragePath()}`)
+}
+
+function loginUsage() {
+  console.log(`Usage:
+  opencode-anthropic-auth login [label] [--help]
+
+Arguments:
+  [label]  Optional label for the saved account. Without a label, you are asked for one.
+
+Options:
+  --help, -h  Show this help.`)
+}
+
+function apiUsage() {
+  console.log(`Usage:
+  opencode-anthropic-auth api <subcommand> [--help]
+
+Commands:
+  add  Add an API fallback route.
+
+Options:
+  --help, -h  Show this help.`)
+}
+
+function apiAddUsage() {
+  console.log(`Usage:
+  opencode-anthropic-auth api add [label] [--help]
+
+Arguments:
+  [label]  Optional label for the saved route. Without a label, you are asked for one.
+
+Options:
+  --help, -h  Show this help.`)
+}
+
+function listUsage() {
+  console.log(`Usage:
+  opencode-anthropic-auth list [--help]
+
+Options:
+  --help, -h  Show this help.`)
+}
+
+function relayUsage() {
+  console.log(`Usage:
+  opencode-anthropic-auth relay <subcommand> [--help]
+
+Commands:
+  setup  Deploy the relay Worker and save its settings.
+
+Options:
+  --help, -h  Show this help.`)
+}
+
+function relaySetupUsage() {
+  console.log(`Usage:
+  opencode-anthropic-auth relay setup [--help]
+
+Options:
+  --help, -h  Show this help.`)
+}
+
+function isHelpFlag(value: string): boolean {
+  return value === '--help' || value === '-h'
+}
+
+function hasHelpFlag(values: readonly string[]): boolean {
+  return values.some(isHelpFlag)
 }
 
 function requireText(value: string | undefined, name: string) {
@@ -506,7 +582,8 @@ interface CliFailureContext {
 }
 
 async function main(failure: CliFailureContext) {
-  const [command, subcommandOrLabel, maybeLabel] = process.argv.slice(2)
+  const argv = process.argv.slice(2)
+  const [command, ...rest] = argv
   if (
     !command ||
     command === 'help' ||
@@ -517,38 +594,200 @@ async function main(failure: CliFailureContext) {
     return
   }
 
+  if (command.startsWith('-')) {
+    console.error(
+      `Unknown option: ${command}. Run \`opencode-anthropic-auth --help\` to list commands.`,
+    )
+    process.exitCode = 1
+    return
+  }
+
   if (command === 'setup') {
     failure.stage = 'cli-setup'
-    const code = await runSetupCommand(process.argv.slice(3))
+    const code = await runSetupCommand(rest)
     if (code !== 0) process.exitCode = code
     return
   }
 
   if (command === 'login') {
+    if (hasHelpFlag(rest)) {
+      loginUsage()
+      return
+    }
+    const unknown = rest.find((arg) => arg.startsWith('-'))
+    if (unknown !== undefined) {
+      console.error(
+        `Unknown login option: ${unknown}. Run \`opencode-anthropic-auth login --help\` to list its options.`,
+      )
+      process.exitCode = 1
+      return
+    }
+    if (rest.length > 1) {
+      console.error(
+        `Unknown login argument: ${rest[1]}. Run \`opencode-anthropic-auth login --help\` for usage.`,
+      )
+      process.exitCode = 1
+      return
+    }
     failure.stage = 'cli-login'
-    await login(subcommandOrLabel, { secrets: failure.secrets })
+    await login(rest[0], { secrets: failure.secrets })
     return
   }
 
-  if (command === 'api' && subcommandOrLabel === 'add') {
-    failure.stage = 'cli-api-add'
-    await addApiRoute(maybeLabel, { secrets: failure.secrets })
+  if (command === 'api') {
+    const [subcommand, ...subRest] = rest
+    if (subcommand === undefined) {
+      console.error(
+        'Missing api subcommand. Run `opencode-anthropic-auth api --help` to list subcommands.',
+      )
+      process.exitCode = 1
+      return
+    }
+    if (subcommand === 'add') {
+      if (hasHelpFlag(rest)) {
+        apiAddUsage()
+        return
+      }
+      const unknown = subRest.find((arg) => arg.startsWith('-'))
+      if (unknown !== undefined) {
+        console.error(
+          `Unknown api add option: ${unknown}. Run \`opencode-anthropic-auth api add --help\` to list its options.`,
+        )
+        process.exitCode = 1
+        return
+      }
+      if (subRest.length > 1) {
+        console.error(
+          `Unknown api add argument: ${subRest[1]}. Run \`opencode-anthropic-auth api add --help\` for usage.`,
+        )
+        process.exitCode = 1
+        return
+      }
+      failure.stage = 'cli-api-add'
+      await addApiRoute(subRest[0], { secrets: failure.secrets })
+      return
+    }
+    if (isHelpFlag(subcommand)) {
+      apiUsage()
+      return
+    }
+    if (hasHelpFlag(rest)) {
+      apiUsage()
+      console.error(
+        `Unknown api subcommand: ${subcommand}. Run \`opencode-anthropic-auth api --help\` to list subcommands.`,
+      )
+      process.exitCode = 1
+      return
+    }
+    if (subcommand.startsWith('-')) {
+      console.error(
+        `Unknown api option: ${subcommand}. Run \`opencode-anthropic-auth api --help\` to list its options.`,
+      )
+      process.exitCode = 1
+      return
+    }
+    console.error(
+      `Unknown api subcommand: ${subcommand}. Run \`opencode-anthropic-auth api --help\` to list subcommands.`,
+    )
+    process.exitCode = 1
     return
   }
 
   if (command === 'list') {
+    if (hasHelpFlag(rest)) {
+      listUsage()
+      return
+    }
+    const unknownOption = rest.find((arg) => arg.startsWith('-'))
+    if (unknownOption !== undefined) {
+      console.error(
+        `Unknown list option: ${unknownOption}. Run \`opencode-anthropic-auth list --help\` to list its options.`,
+      )
+      process.exitCode = 1
+      return
+    }
+    if (rest.length > 0) {
+      console.error(
+        `Unknown list argument: ${rest[0]}. Run \`opencode-anthropic-auth list --help\` for usage.`,
+      )
+      process.exitCode = 1
+      return
+    }
     failure.stage = 'cli-list'
     await listAccounts()
     return
   }
 
-  if (command === 'relay' && subcommandOrLabel === 'setup') {
-    failure.stage = 'cli-relay-setup'
-    await relaySetup({ secrets: failure.secrets })
+  if (command === 'relay') {
+    const [subcommand, ...subRest] = rest
+    if (subcommand === undefined) {
+      console.error(
+        'Missing relay subcommand. Run `opencode-anthropic-auth relay --help` to list subcommands.',
+      )
+      process.exitCode = 1
+      return
+    }
+    if (subcommand === 'setup') {
+      if (hasHelpFlag(rest)) {
+        relaySetupUsage()
+        return
+      }
+      const unknown = subRest.find((arg) => arg.startsWith('-'))
+      if (unknown !== undefined) {
+        console.error(
+          `Unknown relay setup option: ${unknown}. Run \`opencode-anthropic-auth relay setup --help\` to list its options.`,
+        )
+        process.exitCode = 1
+        return
+      }
+      if (subRest.length > 0) {
+        console.error(
+          `Unknown relay setup argument: ${subRest[0]}. Run \`opencode-anthropic-auth relay setup --help\` for usage.`,
+        )
+        process.exitCode = 1
+        return
+      }
+      failure.stage = 'cli-relay-setup'
+      await relaySetup({ secrets: failure.secrets })
+      return
+    }
+    if (isHelpFlag(subcommand)) {
+      relayUsage()
+      return
+    }
+    if (hasHelpFlag(rest)) {
+      relayUsage()
+      console.error(
+        `Unknown relay subcommand: ${subcommand}. Run \`opencode-anthropic-auth relay --help\` to list subcommands.`,
+      )
+      process.exitCode = 1
+      return
+    }
+    if (subcommand.startsWith('-')) {
+      console.error(
+        `Unknown relay option: ${subcommand}. Run \`opencode-anthropic-auth relay --help\` to list its options.`,
+      )
+      process.exitCode = 1
+      return
+    }
+    console.error(
+      `Unknown relay subcommand: ${subcommand}. Run \`opencode-anthropic-auth relay --help\` to list subcommands.`,
+    )
+    process.exitCode = 1
     return
   }
 
-  usage()
+  if (hasHelpFlag(rest)) {
+    usage()
+    console.error(
+      `Unknown command: ${command}. Run \`opencode-anthropic-auth --help\` to list commands.`,
+    )
+    process.exitCode = 1
+    return
+  }
+  console.error(
+    `Unknown command: ${command}. Run \`opencode-anthropic-auth --help\` to list commands.`,
+  )
   process.exitCode = 1
 }
 

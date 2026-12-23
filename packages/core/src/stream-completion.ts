@@ -2,7 +2,7 @@ import { logger } from './logger.ts'
 import {
   createSseFramer,
   decodeSseFrame,
-  isTerminatedSseFrame,
+  finishSseFrame,
   parseSseFrame,
 } from './sse.ts'
 
@@ -36,6 +36,10 @@ const timings = new WeakMap<
       | undefined
   }
 >()
+
+export function streamResponseTiming(response: Response) {
+  return timings.get(response)
+}
 
 /** Preserve physical-send timing across wrappers without reading or cloning the body. */
 export function copyStreamResponseTiming(
@@ -162,9 +166,8 @@ export function createAnthropicStreamCompletion(response: Response) {
   const end = () => {
     if (eofAt !== undefined) return
     eofAt = performance.now()
-    const tail = framer.finish()
-    // A final CR blank line is complete even though the framer waits for a possible LF.
-    if (tail && isTerminatedSseFrame(tail)) inspect(tail)
+    const tail = finishSseFrame(framer)
+    if (tail) inspect(tail)
   }
   return {
     end,

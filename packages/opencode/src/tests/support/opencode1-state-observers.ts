@@ -2,6 +2,7 @@ import { watch } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type {
   AccountStorage,
+  NativeAccountRuntime,
   OAuthQuotaSnapshot,
 } from '@cortexkit/anthropic-auth-core'
 import {
@@ -127,6 +128,28 @@ export async function waitForAccountStorage(
   }
   const storage = await readAccountStorage(ctx)
   throw new Error(`Account storage did not match: ${JSON.stringify(storage)}`)
+}
+
+/** Wait on the plugin's view, which includes accepted quota not yet on disk. */
+export async function waitForPluginAccountView(
+  ctx: Opencode1TestContext,
+  nativeAccounts: NativeAccountRuntime,
+  predicate: (storage: AccountStorage | null) => boolean,
+) {
+  const changes = untilStateOrTestEnd(ctx, STATE_READ_PAUSE_MS)
+  try {
+    while (!changes.ended) {
+      await changes.next()
+      const { policyStorage } = await nativeAccounts.read()
+      if (predicate(policyStorage)) return policyStorage
+    }
+  } finally {
+    changes.close()
+  }
+  const { policyStorage } = await nativeAccounts.read()
+  throw new Error(
+    `Plugin account view did not match: ${JSON.stringify(policyStorage)}`,
+  )
 }
 
 /** Wait on pool file changes, not an in-memory cache event, when asserting disk quota. */

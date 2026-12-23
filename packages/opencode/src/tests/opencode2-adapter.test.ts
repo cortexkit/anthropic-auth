@@ -38,12 +38,17 @@ import {
 import type {
   AccountHeadersResult,
   Attempt,
+  ChooseAccountInput,
   ChooseAccountResult,
   HeaderEdits,
   LimitSignal,
   OpenCode2AuthAdapter,
   RequestScope,
 } from '@cortexkit/common-auth/opencode2'
+import {
+  catalogTrustFixture,
+  WITHDRAWN,
+} from '../../../core/src/tests/catalog-trust-fixture.ts'
 import { BILLING_LINEAGE_REQUEST_HEADER } from '../billing-lineage'
 import {
   EFFORT_PLAN_REQUEST_HEADER,
@@ -102,6 +107,18 @@ const ENV_KEYS = [
 ]
 const savedEnv = new Map<string, string | undefined>()
 const routingKey = Symbol.for('cortexkit.routing')
+type BillingAccessorRow = Pick<
+  core.AnthropicBillingReport,
+  'kind' | 'model' | 'status'
+> & {
+  attempt_id: string
+  fallback?: unknown
+  cache?: {
+    ttl_ms?: number
+    warming?: { on: boolean }
+    chain?: core.CacheChain
+  }
+}
 const globals = globalThis as Record<symbol, unknown>
 const originalRouting = globals[routingKey]
 // Test-only OAuth loopback origin, read by oauth-destination.ts from this
@@ -133,6 +150,7 @@ const ACCOUNT_UUID =
   '6f1d1c2e-0000-4000-8000-00000000a11c' as ProviderAccountUuid
 const IDENTITY: ClaudeCodeIdentity = {
   deviceId: 'd'.repeat(64),
+  accountIdentity: ACCOUNT_UUID,
   accountUuid: ACCOUNT_UUID,
   sessionId: '11111111-2222-4333-8444-555555555555',
 }
@@ -269,8 +287,11 @@ class Host {
     readonly adapter: OpenCode2AuthAdapter<Quota, Data, ChooseAccountResult>,
   ) {}
 
-  async begin(scope: RequestScope) {
-    const input = { ...scope, phase: 'request' as const }
+  async begin(
+    scope: RequestScope,
+    phase: ChooseAccountInput['phase'] = 'request',
+  ) {
+    const input = { ...scope, phase }
     const accountId = await this.adapter.chooseAccount(input)
     // A hold is honoured only by the retry hook; a request needs an account.
     if (typeof accountId !== 'string') throw new Error('installer: no-account')
@@ -313,8 +334,12 @@ class Host {
     return final
   }
 
-  async run(scope: RequestScope, request: Request) {
-    const started = await this.begin(scope)
+  async run(
+    scope: RequestScope,
+    request: Request,
+    phase?: ChooseAccountInput['phase'],
+  ) {
+    const started = await this.begin(scope, phase)
     const final = await this.send(started, request)
     return { ...started, final }
   }
@@ -968,9 +993,19 @@ test.each([
   },
 )
 
-test.each([false, true])(
-  'OpenCode 2 sends round and routed title bodies with source headers and resends a target 400 once (source socket loss: %s)',
-  async (loseResend) => {
+test.each([
+  'answer',
+  'socket loss',
+  'installer signal',
+  'relay-local 200',
+] as const)(
+  'OpenCode 2 sends round and routed title bodies with source headers and resends a target 400 once: %s',
+  async (resend) => {
+    const loseResend = resend === 'socket loss'
+    const relayLocal = resend === 'relay-local 200'
+    let relayed = false
+    const resendSignal = Promise.withResolvers<AbortSignal | null | undefined>()
+    const releaseResend = Promise.withResolvers<Response>()
     const events: core.RefusalFallbackRoundEvent[] = []
     const rounds = new core.RefusalFallbackRoundEngine((event) =>
       events.push(event),
@@ -979,9 +1014,29 @@ test.each([false, true])(
     const templates: string[] = []
     const admitted: string[] = []
     const reports: core.AnthropicBillingReport[] = []
+    const finalWire: Array<{ attemptId: string; bodyText: string }> = []
     const { source } = makeSource({
+      authorize(scope, accountId) {
+        const extra = 'extraSend' in scope
+        return oauth(
+          'synthetic-cache-touch-credential',
+          { custody: 'local', receipt: `local:${accountId}` },
+          relayed && !extra
+            ? {
+                dispatch: {
+                  kind: 'http-relay',
+                  url: 'https://relay.example.test',
+                  token: 'test-relay-token',
+                },
+              }
+            : {},
+        )
+      },
       admitRequest(input) {
         admitted.push(input.modelID)
+      },
+      onFinalRequestPrepared(input) {
+        finalWire.push(input)
       },
       billingRequest: (input) => ({
         sessionId: input.sessionID,
@@ -997,12 +1052,21 @@ test.each([false, true])(
       onRoundCacheTemplate(input) {
         if (input.template) templates.push(input.template.bodyText)
       },
-      fetch: (async (_url, init) => {
+      fetch: (async (url, init) => {
         const body = String(init?.body)
         physicalExtras.push({ body, headers: new Headers(init?.headers) })
+        if (new URL(String(url)).hostname === 'relay.example.test') {
+          const response = fallbackReply(FALLBACK_SOURCE)
+          response.headers.delete('request-id')
+          return response
+        }
         const model = JSON.parse(body).model
         if (loseResend && physicalExtras.length === 3)
           throw new Error('source socket closed before headers')
+        if (resend === 'installer signal' && physicalExtras.length === 3) {
+          resendSignal.resolve(init?.signal)
+          return releaseResend.promise
+        }
         return fallbackReply(model, model === FALLBACK_SOURCE)
       }) as typeof fetch,
     })
@@ -1020,12 +1084,14 @@ test.each([false, true])(
     const expose = (
       send: Awaited<ReturnType<typeof prepare>>,
       response: Response,
+      signal?: AbortSignal,
     ) =>
       native.adapter.rewriteResponse?.({
         ...send.attempt,
         attempt: send.attempt,
         request: send.final,
         response,
+        ...(signal && { signal }),
       })
     try {
       const original = await prepare(messages)
@@ -1055,7 +1121,31 @@ test.each([false, true])(
       expect(JSON.parse(titleText).model).toBe(FALLBACK_TARGET)
       expect(JSON.parse(titleText)).not.toHaveProperty('thread')
       expect(await core.hasValidRequestBodySignature(titleText)).toBe(true)
+      relayed = relayLocal
       const round = await prepare(next)
+      if (relayLocal) {
+        expect(round.final.url).toBe('https://relay.example.test/')
+        const envelope = JSON.parse(await round.final.clone().text())
+        expect(JSON.parse(envelope.body).model).toBe(FALLBACK_TARGET)
+        const bad = Response.json(
+          { error: { message: 'invalid target request' } },
+          { status: 400, headers: { 'request-id': 'req_target_rejected' } },
+        )
+        native.adapter.quotaFromHeaders?.(
+          bad.headers,
+          bad.status,
+          round.attempt,
+        )
+        const result = await expose(round, bad)
+        expect(result?.status).toBe(200)
+        if (!result) return
+        expect(await result.text()).toContain('the retry answered')
+        expect(physicalExtras).toHaveLength(2)
+        const resend = JSON.parse(physicalExtras.at(-1)?.body ?? '{}')
+        expect(JSON.parse(resend.body ?? '{}').model).toBe(FALLBACK_SOURCE)
+        expect(native.acceptedResponse(result)).toBeUndefined()
+        return
+      }
       const roundText = await round.final.clone().text()
       expect(JSON.parse(roundText).model).toBe(FALLBACK_TARGET)
       expect(stableHeaders(round.final.headers)).toEqual(originalHeaders)
@@ -1073,6 +1163,27 @@ test.each([false, true])(
         'round_started',
         'step_served',
       ])
+      if (resend === 'installer signal') {
+        const abort = new AbortController()
+        const result = Promise.resolve(
+          expose(round, bad(), abort.signal),
+        ).catch((error: unknown) => error)
+        try {
+          const signal = await resendSignal.promise
+          expect(signal).toBeInstanceOf(AbortSignal)
+          const reason = new Error('response hook closed')
+          abort.abort(reason)
+          expect(signal?.aborted).toBe(true)
+          expect(
+            await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
+          ).toBe(reason)
+          expect(physicalExtras).toHaveLength(3)
+        } finally {
+          releaseResend.resolve(fallbackReply(FALLBACK_SOURCE, false))
+          await result
+        }
+        return
+      }
       const result = await expose(round, bad())
       expect(await result?.text()).toContain(
         loseResend ? 'invalid target request' : '"stop_reason":"refusal"',
@@ -1091,6 +1202,12 @@ test.each([false, true])(
         expect(body).not.toContain(PRIVATE_CREDIT)
         expect(await core.hasValidRequestBodySignature(body)).toBe(true)
       }
+      if (resend === 'answer') {
+        expect(finalWire.at(-1)).toMatchObject({
+          attemptId: round.attempt.attemptId,
+          bodyText: physicalExtras.at(-1)?.body,
+        })
+      }
       if (loseResend) {
         await Bun.sleep(10)
         expect(
@@ -1108,107 +1225,313 @@ test.each([false, true])(
   },
 )
 
-test('OpenCode 2 joins a credited retry after a rejected continue recovers to a refusal', async () => {
-  const sent: Record<string, unknown>[] = []
-  const sentDigests: string[] = []
-  const reports: core.AnthropicBillingReport[] = []
-  const { source } = makeSource({
-    billingRequest: (input) => ({
-      sessionId: input.sessionID,
-      credentialId: 'synthetic-credential-row',
-      requestKind: input.kind,
-      model: input.modelID,
-      onReport: (report) => reports.push(report),
-    }),
-  })
-  const native = createNativeAnthropicAdapter({
-    source,
-    fetch: (async (_url, init) => {
-      const text = String(init?.body)
-      sentDigests.push(wireDigest(text))
-      const body = JSON.parse(text)
-      sent.push(body)
-      return fallbackReply(body.model, body.model === FALLBACK_SOURCE)
-    }) as typeof fetch,
-  })
-  const host = new Host(native.adapter)
-  const scope = scopeOf({
-    modelID: FALLBACK_SOURCE,
-    sessionID: 'ses_credited_recovery_wire',
-  })
-  const messages = [{ role: 'user', content: 'first' }]
-  const payload = { model: FALLBACK_SOURCE, stream: true, max_tokens: 100 }
-  const prepare = (history: typeof messages) =>
-    host.run(scope, hostRequest({ ...payload, messages: history }))
-  const expose = (
-    { attempt, final }: Awaited<ReturnType<typeof prepare>>,
-    response: Response,
-  ) =>
-    native.adapter.rewriteResponse?.({
-      ...attempt,
-      attempt,
-      request: final,
-      response,
+test.each(['relay proxy', 'host authority'] as const)(
+  'OpenCode 2 bills no target-400 resend that a local check refuses before sending: %s',
+  async (veto) => {
+    core.isVaultHosted()
+    const rounds = new core.RefusalFallbackRoundEngine()
+    const reports: core.AnthropicBillingReport[] = []
+    const physical: string[] = []
+    let relayed = false
+    let armed = false
+    let resendLookups = 0
+    const { source } = makeSource({
+      authorize(scope) {
+        const extraSend = (scope as { extraSend?: { kind: string } }).extraSend
+        if (armed && extraSend?.kind === 'source-resend') {
+          resendLookups++
+          // The host's vault authority changes while the resend is being
+          // authorized.
+          if (veto === 'host authority')
+            process.env.CORTEXKIT_VAULT_HOST = 'thalamus'
+          // The direct send after the refused relay post is not authorized.
+          if (resendLookups > 1) return undefined
+        }
+        return oauth(
+          'sk-ant-oat01-local-token',
+          { custody: 'local', receipt: 'local:acct-local' },
+          relayed && !extraSend
+            ? {
+                dispatch: {
+                  kind: 'http-relay',
+                  url: 'https://relay.example.test',
+                  token: 'test-relay-token',
+                },
+              }
+            : {},
+        )
+      },
+      allowsDirectRefusalRetry: () => true,
+      billingRequest: (input) => ({
+        sessionId: input.sessionID,
+        credentialId: 'synthetic-credential-row',
+        requestKind: input.kind,
+        model: input.modelID,
+        onReport: (report) => reports.push(report),
+      }),
     })
-  try {
-    await (
-      await expose(await prepare(messages), fallbackReply(FALLBACK_SOURCE))
-    )?.text()
-    const next = [
-      ...messages,
-      { role: 'assistant', content: 'the retry answered' },
-      { role: 'user', content: 'second' },
-    ]
-    const continued = await prepare(next)
-    const continuation = await continued.final.clone().text()
-    expect(JSON.parse(continuation).thread).toMatchObject({ type: 'continue' })
-    const response = await expose(
-      continued,
-      Response.json(
-        {
-          type: 'error',
-          error: {
-            type: 'not_found_error',
-            details: { error_code: 'thread_not_found' },
-          },
-        },
-        { status: 404 },
-      ),
+    const proxyCheck = core.relayProxyApplies
+    let proxied = false
+    // A proxy setting that would carry relay sends in plain text appears
+    // just before the resend.
+    const proxy = spyOn(core, 'relayProxyApplies').mockImplementation(
+      (url, env) => proxied || proxyCheck(url, env),
     )
-    const text = await response?.text()
-    expect(sent[0]).toMatchObject({
-      model: FALLBACK_SOURCE,
-      thread: { type: 'create' },
-      messages: next,
+    const native = createNativeAnthropicAdapter({
+      source,
+      rounds,
+      fetch: (async (url, init) => {
+        physical.push(url instanceof Request ? url.url : url.toString())
+        const model = JSON.parse(String(init?.body)).model
+        return fallbackReply(model, model === FALLBACK_SOURCE)
+      }) as typeof fetch,
     })
-    expect(text).toContain('the retry answered')
-    expect(text).not.toContain(PRIVATE_CREDIT)
-    expect(text).not.toContain('"stop_reason":"refusal"')
-    expect(sent).toHaveLength(2)
-    expect(sent[1]).toMatchObject({
-      model: FALLBACK_TARGET,
-      thread: { type: 'create' },
-      messages: next,
-      fallback_credit_token: PRIVATE_CREDIT,
+    const host = new Host(native.adapter)
+    const primary = scopeOf({ modelID: FALLBACK_SOURCE })
+    const payload = { ...sonnetPayload(), model: FALLBACK_SOURCE, stream: true }
+    const prepare = (history: Array<{ role: string; content: string }>) =>
+      host.run(primary, hostRequest({ ...payload, messages: history }))
+    const expose = (
+      send: Awaited<ReturnType<typeof prepare>>,
+      response: Response,
+    ) =>
+      native.adapter.rewriteResponse?.({
+        ...send.attempt,
+        attempt: send.attempt,
+        request: send.final,
+        response,
+      })
+    try {
+      const messages = [{ role: 'user', content: 'source turn' }]
+      const original = await prepare(messages)
+      expect(
+        await (
+          await expose(original, fallbackReply(FALLBACK_SOURCE, true))
+        )?.text(),
+      ).toContain('the retry answered')
+      relayed = veto === 'relay proxy'
+      const round = await prepare([
+        ...messages,
+        { role: 'assistant', content: 'the retry answered' },
+        { role: 'user', content: 'next turn' },
+      ])
+      const roundText = await round.final.clone().text()
+      // A relayed send carries the signed body inside the relay envelope.
+      const roundBody = JSON.parse(
+        relayed ? JSON.parse(roundText).body : roundText,
+      )
+      expect(roundBody.model).toBe(FALLBACK_TARGET)
+      if (relayed) expect(round.final.url).toBe('https://relay.example.test/')
+      const sentBefore = physical.length
+      armed = true
+      proxied = veto === 'relay proxy'
+      const rejected = Response.json(
+        { error: { message: 'invalid target request' } },
+        { status: 400, headers: { 'request-id': 'req_target_rejected' } },
+      )
+      // The resend sent nothing. After a host authority change the response
+      // hook may refuse too, so only the relay case returns the target's 400.
+      const outcome = await Promise.resolve(expose(round, rejected)).then(
+        (response) => response?.text(),
+        (error: unknown) => error,
+      )
+      if (veto === 'relay proxy')
+        expect(outcome).toContain('invalid target request')
+      expect(resendLookups).toBe(veto === 'relay proxy' ? 2 : 1)
+      expect(physical.slice(sentBefore)).toEqual([])
+      // Billing reports are delivered on a later timer turn.
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(
+        reports.filter(
+          ({ outcome, status, model }) =>
+            outcome === 'failed' &&
+            status === undefined &&
+            model === FALLBACK_SOURCE,
+        ),
+      ).toEqual([])
+    } finally {
+      proxy.mockRestore()
+      native.dispose()
+      delete process.env.CORTEXKIT_VAULT_HOST
+    }
+  },
+)
+
+test.each(['continue', 'recovery create', 'recovery stateless'] as const)(
+  'OpenCode 2 bills a credited retry from %s',
+  async (origin) => {
+    const sent: Record<string, unknown>[] = []
+    const sentDigests: string[] = []
+    const reports: BillingAccessorRow[] = []
+    globals[routingKey] = () => ({
+      report: (report: BillingAccessorRow) => {
+        if (report.kind === 'billing') reports.push(report)
+      },
     })
-    // Pin the signed bytes of the continuation, recovery create and credited
-    // retry. Parsed JSON checks would miss changes to property order.
-    expect([wireDigest(continuation), ...sentDigests]).toEqual([
-      'f9d508b2c5c08c4130ec429a1b7280a2a67ec8f8433d77ef06c5edf4239b7296',
-      '1cf02a9338da5602814d5730ec0ca78ea9a50091b66f5ab96d8b3e5c122d6bb9',
-      '43fb87cb79707bab6a68c18d70d3bdb532e6a18b75cb38a28480f48fe8cccf20',
-    ])
-    await until(() => reports.length >= 4)
-    expect(reports.map(({ model, status }) => [model, status])).toEqual([
-      [FALLBACK_SOURCE, 200],
-      [FALLBACK_SOURCE, 404],
-      [FALLBACK_SOURCE, 200],
-      [FALLBACK_TARGET, 200],
-    ])
-  } finally {
-    native.dispose()
-  }
-})
+    const { source } = makeSource({
+      ...(origin === 'recovery stateless' && {
+        authorizeAccount: () =>
+          oauth(
+            'sk-ant-oat01-stateless-recovery-token',
+            { custody: 'local', receipt: 'local:stateless' },
+            {
+              identity: {
+                ...IDENTITY,
+                accountIdentity: '698c5039-170b-4dd7-acf5-93b1ad59cf44',
+                accountUuid:
+                  '698c5039-170b-4dd7-acf5-93b1ad59cf44' as ProviderAccountUuid,
+              },
+            },
+          ),
+      }),
+      billingRequest: (input) => ({
+        sessionId: input.sessionID,
+        credentialId: 'synthetic-credential-row',
+        requestKind: input.kind,
+        model: input.modelID,
+        chargeBasis: 'subscription_included',
+      }),
+    })
+    const native = createNativeAnthropicAdapter({
+      source,
+      fetch: (async (_url, init) => {
+        const text = String(init?.body)
+        sentDigests.push(wireDigest(text))
+        const body = JSON.parse(text)
+        sent.push(body)
+        if (origin === 'recovery stateless' && sent.length === 1)
+          return Response.json(
+            {
+              error: {
+                type: 'invalid_request_error',
+                details: { error_code: 'thread_unsupported_request' },
+              },
+            },
+            { status: 400 },
+          )
+        return fallbackReply(body.model, body.model === FALLBACK_SOURCE)
+      }) as typeof fetch,
+    })
+    const host = new Host(native.adapter)
+    const scope = scopeOf({
+      modelID: FALLBACK_SOURCE,
+      sessionID:
+        origin === 'recovery create'
+          ? 'ses_credited_recovery_wire'
+          : `ses_credited_recovery_wire_${origin.replaceAll(' ', '_')}`,
+    })
+    const messages = [{ role: 'user', content: 'first' }]
+    const payload = { model: FALLBACK_SOURCE, stream: true, max_tokens: 100 }
+    const prepare = (history: typeof messages) =>
+      host.run(scope, hostRequest({ ...payload, messages: history }))
+    const expose = (
+      { attempt, final }: Awaited<ReturnType<typeof prepare>>,
+      response: Response,
+    ) =>
+      native.adapter.rewriteResponse?.({
+        ...attempt,
+        attempt,
+        request: final,
+        response,
+      })
+    try {
+      await (
+        await expose(await prepare(messages), fallbackReply(FALLBACK_SOURCE))
+      )?.text()
+      const next = [
+        ...messages,
+        { role: 'assistant', content: 'the retry answered' },
+        { role: 'user', content: 'second' },
+      ]
+      const continued = await prepare(next)
+      const continuation = await continued.final.clone().text()
+      expect(JSON.parse(continuation).thread).toMatchObject({
+        type: 'continue',
+      })
+      const response = await expose(
+        continued,
+        origin === 'continue'
+          ? fallbackReply(FALLBACK_SOURCE, true)
+          : Response.json(
+              {
+                type: 'error',
+                error: {
+                  type: 'not_found_error',
+                  details: { error_code: 'thread_not_found' },
+                },
+              },
+              { status: 404 },
+            ),
+      )
+      const text = await response?.text()
+      if (origin !== 'continue')
+        expect(sent[0]).toMatchObject({
+          model: FALLBACK_SOURCE,
+          thread: { type: 'create' },
+          messages: next,
+        })
+      expect(text).toContain('the retry answered')
+      expect(text).not.toContain(PRIVATE_CREDIT)
+      expect(text).not.toContain('"stop_reason":"refusal"')
+      expect(sent).toHaveLength(
+        origin === 'continue' ? 1 : origin === 'recovery create' ? 2 : 3,
+      )
+      expect(sent.at(-1)).toMatchObject({
+        model: FALLBACK_TARGET,
+        messages: next,
+        fallback_credit_token: PRIVATE_CREDIT,
+      })
+      if (origin === 'recovery stateless') {
+        expect(sent[1]).not.toHaveProperty('thread')
+        expect(sent[2]).not.toHaveProperty('thread')
+      } else expect(sent.at(-1)?.thread).toEqual({ type: 'create' })
+      // Pin the signed bytes of the continuation, recovery create and credited
+      // retry. Parsed JSON checks would miss changes to property order.
+      if (origin === 'recovery create')
+        expect([wireDigest(continuation), ...sentDigests]).toEqual([
+          'f9d508b2c5c08c4130ec429a1b7280a2a67ec8f8433d77ef06c5edf4239b7296',
+          '1cf02a9338da5602814d5730ec0ca78ea9a50091b66f5ab96d8b3e5c122d6bb9',
+          '43fb87cb79707bab6a68c18d70d3bdb532e6a18b75cb38a28480f48fe8cccf20',
+        ])
+      await until(() => reports.length >= sent.length + 2)
+      const first = { continued: false, reason: 'first' } as const
+      const rejected = { continued: false, reason: 'rejected' } as const
+      expect(
+        reports.map(({ model, status, cache }) => [
+          model,
+          status,
+          cache?.chain,
+        ]),
+      ).toEqual([
+        [FALLBACK_SOURCE, 200, first],
+        [
+          FALLBACK_SOURCE,
+          origin === 'continue' ? 200 : 404,
+          { continued: true },
+        ],
+        ...(origin === 'recovery stateless'
+          ? [[FALLBACK_SOURCE, 400, rejected]]
+          : []),
+        ...(origin !== 'continue' ? [[FALLBACK_SOURCE, 200, rejected]] : []),
+        [
+          FALLBACK_TARGET,
+          200,
+          origin === 'continue'
+            ? { continued: false, reason: 'request_changed' }
+            : rejected,
+        ],
+      ])
+      expect(new Set(reports.map(({ attempt_id }) => attempt_id)).size).toBe(
+        reports.length,
+      )
+      expect(
+        reports.every(({ attempt_id }) => typeof attempt_id === 'string'),
+      ).toBe(true)
+    } finally {
+      native.dispose()
+    }
+  },
+)
 
 test.each([
   [false, 'http-relay'],
@@ -1284,6 +1607,83 @@ test.each([
   },
 )
 
+test('OpenCode 2 client fallback authorizes its resend for the request that made the refused send', async () => {
+  const scopes: Array<{ extraSend?: unknown; hostRequestId?: string }> = []
+  const { source } = makeSource({
+    authorizeAccount(input) {
+      scopes.push(input)
+      return oauth(
+        input.extraSend ? 'retry-oauth-bearer' : 'origin-oauth-bearer',
+        { custody: 'local', receipt: 'local:1' },
+      )
+    },
+  })
+  const native = createNativeAnthropicAdapter({
+    source,
+    fetch: (async (_url, _init) =>
+      fallbackReply(FALLBACK_TARGET)) as typeof fetch,
+  })
+  try {
+    const { attempt, final } = await new Host(native.adapter).run(
+      scopeOf({ modelID: FALLBACK_SOURCE }),
+      hostRequest({ ...sonnetPayload(), model: FALLBACK_SOURCE, stream: true }),
+    )
+    // The installer names the request this send belongs to.
+    native.bindHostAttempt(attempt, 1, 'request-b')
+    const response = await native.adapter.rewriteResponse?.({
+      ...attempt,
+      attempt,
+      request: final,
+      response: fallbackReply(FALLBACK_SOURCE, true),
+    })
+    expect(await response?.text()).toContain('the retry answered')
+    // The resend answers to its own request's removed logins, not to the
+    // removals of every request in the session.
+    expect(
+      scopes
+        .filter((scope) => scope.extraSend)
+        .map((scope) => scope.hostRequestId),
+    ).toEqual(['request-b'])
+  } finally {
+    native.dispose()
+  }
+})
+
+test('OpenCode 2 keeps the refused reply when the catalog is withdrawn before the fallback send', async () => {
+  const trust = await catalogTrustFixture(core.startCatalogTrust)
+  let sends = 0
+  const { source } = makeSource({
+    authorizeAccount: () =>
+      oauth('origin-oauth-bearer', { custody: 'local', receipt: 'local:1' }),
+  })
+  const native = createNativeAnthropicAdapter({
+    source,
+    fetch: (async () => {
+      sends++
+      return fallbackReply(FALLBACK_TARGET)
+    }) as unknown as typeof fetch,
+  })
+  try {
+    await trust.publish('verified')
+    const { attempt, final } = await new Host(native.adapter).run(
+      scopeOf({ modelID: FALLBACK_SOURCE }),
+      hostRequest({ ...sonnetPayload(), model: FALLBACK_SOURCE, stream: true }),
+    )
+    await trust.publish('withdrawn')
+    const response = await native.adapter.rewriteResponse?.({
+      ...attempt,
+      attempt,
+      request: final,
+      response: fallbackReply(FALLBACK_SOURCE, true),
+    })
+    expect(await response?.text()).toContain('"stop_reason":"refusal"')
+    expect(sends).toBe(0)
+  } finally {
+    native.dispose()
+    await trust.dispose()
+  }
+})
+
 test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
   'OpenCode 2 client fallback: %s',
   async (scenario) => {
@@ -1294,7 +1694,12 @@ test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
     }
     const authModels: string[] = []
     const admittedModels: string[] = []
-    const reports: core.AnthropicBillingReport[] = []
+    const reports: BillingAccessorRow[] = []
+    globals[routingKey] = () => ({
+      report: (report: BillingAccessorRow) => {
+        if (report.kind === 'billing') reports.push(report)
+      },
+    })
     const prepared = spyOn(
       { record: (_input: { bodyText: string }) => {} },
       'record',
@@ -1322,7 +1727,8 @@ test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
         credentialId: 'synthetic-credential-row',
         requestKind: input.kind,
         model: input.modelID,
-        onReport: (report) => reports.push(report),
+        chargeBasis: 'subscription_included',
+        cacheWarming: () => (scenario === 'answer' ? { on: true } : undefined),
       }),
     })
     const native = createNativeAnthropicAdapter({
@@ -1383,6 +1789,7 @@ test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
         fallback_credit_token: PRIVATE_CREDIT,
       })
       expect(await core.hasValidRequestBodySignature(physical)).toBe(true)
+      expect(JSON.parse(physical)).not.toHaveProperty('thread')
       const original = await final.clone().text()
       const sameHeaders = (request: Request) =>
         [...request.headers].filter(([name]) => name !== 'authorization')
@@ -1405,11 +1812,23 @@ test.each(['answer', 'reject', 'gateway moved', 'new primary'] as const)(
       ])
       expect(JSON.stringify(reports)).not.toContain(PRIVATE_CREDIT)
       if (scenario === 'answer') {
+        expect(reports[1]?.cache).toEqual({
+          ttl_ms: 300_000,
+          warming: { on: true },
+          chain: { continued: false, reason: 'not_chained' },
+        })
         expect(text).toContain('the retry answered')
         expect(text).toContain('"input_tokens":25')
         expect(text).not.toContain('"stop_reason":"refusal"')
         expect(completed).toEqual([])
       } else {
+        expect(reports[1]?.cache).toBeUndefined()
+        expect(reports[0]?.fallback).toMatchObject({
+          host_request_id: expect.any(String),
+          role: 'refused',
+        })
+        expect(reports[1]).toMatchObject({ outcome: 'failed' })
+        expect(reports[1]).not.toHaveProperty('fallback')
         expect(text).toContain('"stop_reason":"refusal"')
         expect(text).not.toContain('the retry answered')
         expect(completed).toEqual([])
@@ -1815,12 +2234,83 @@ function sseResponse(text: string, onCancel?: (reason: unknown) => void) {
   })
 }
 
+test('OpenCode 2 logs timing but not reply content without routing billing', async () => {
+  delete globals[routingKey]
+  const { source } = makeSource()
+  const native = createNativeAnthropicAdapter({ source })
+  const level = core.getLogLevel()
+  const records: core.LogTestRecord[] = []
+  core.setLogLevel('debug')
+  core.__setLogTestSink((record) => records.push(record))
+  try {
+    const host = new Host(native.adapter)
+    const started = await host.begin(scopeOf())
+    const { attempt } = started
+    native.bindHostAttempt(attempt, 1, 'oc2-timing-request')
+    const final = await host.send(
+      started,
+      hostRequest({ ...sonnetPayload(), stream: true }),
+    )
+    const privateText = 'private streamed OpenCode reply'
+    const upstream = sseResponse(
+      [
+        {
+          type: 'message_start',
+          message: { id: 'msg_private', model: 'claude-opus-5' },
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: privateText },
+        },
+        { type: 'message_stop' },
+      ]
+        .map(
+          (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+        )
+        .join(''),
+    )
+    const response = await native.adapter.rewriteResponse?.({
+      ...attempt,
+      request: final,
+      response: upstream,
+      attempt,
+    })
+    expect(await response?.text()).toContain(privateText)
+    const timing = records.filter(
+      (record) => record.channel === 'stream-timing',
+    )
+    expect(timing).toHaveLength(1)
+    expect(timing[0]).toMatchObject({
+      level: 'debug',
+      message: expect.stringMatching(
+        /^request=oc2-timing-request model=claude-opus-5 status=200 encoding=none send_to_headers_ms=\d+ .*text_deltas=1 thinking_deltas=0 stream_ms=\d+ outcome=complete$/,
+      ),
+      payload: {
+        session: scopeOf().sessionID,
+        blocks: [{ kind: 'text', frames: 1, chars: privateText.length }],
+      },
+    })
+    expect(JSON.stringify(timing)).not.toContain(privateText)
+    expect(JSON.stringify(timing)).not.toContain('msg_private')
+  } finally {
+    core.__setLogTestSink(null)
+    core.setLogLevel(level)
+    native.dispose()
+  }
+})
+
 test.each(['completed', 'cut', 'failed', 'transport'] as const)(
-  'bills the physical OpenCode 2 attempt: %s',
+  'bills the physical OpenCode 2 attempt, including cache chain: %s',
   async (outcome) => {
+    const completed = outcome === 'completed'
     const reports: Record<string, unknown>[] = []
-    globals[routingKey] = () => ({
-      report: (payload: Record<string, unknown>) => reports.push(payload),
+    const sessionID = `ses_physical_billing_${outcome}`
+    globals[routingKey] = (sessionId: string) => ({
+      report: (payload: Record<string, unknown>) => {
+        if (sessionId === sessionID && payload.kind === 'billing')
+          reports.push(payload)
+      },
     })
     const { source } = makeSource({
       billingRequest: (input) => ({
@@ -1829,13 +2319,14 @@ test.each(['completed', 'cut', 'failed', 'transport'] as const)(
         accountId: ACCOUNT_UUID,
         model: input.modelID,
         requestKind: input.kind,
+        chargeBasis: 'subscription_included',
       }),
     })
     const native = createNativeAnthropicAdapter({ source })
     try {
       const host = new Host(native.adapter)
       const { attempt, final } = await host.run(
-        scopeOf(),
+        scopeOf({ sessionID }),
         hostRequest(sonnetPayload()),
       )
       if (outcome !== 'transport') {
@@ -1875,7 +2366,7 @@ test.each(['completed', 'cut', 'failed', 'transport'] as const)(
         } else await response?.text()
       }
       await native.adapter.onAttemptEnd?.(attempt, {
-        outputStarted: outcome === 'completed',
+        outputStarted: completed,
       })
       await Bun.sleep(10)
       expect(reports).toHaveLength(1)
@@ -1886,9 +2377,19 @@ test.each(['completed', 'cut', 'failed', 'transport'] as const)(
         ),
         credential_id: 'local:acct-local',
         account_id: ACCOUNT_UUID,
-        outcome: outcome === 'transport' ? 'failed' : outcome,
+        outcome: completed
+          ? 'completed'
+          : outcome === 'transport'
+            ? 'failed'
+            : outcome,
+        cache: { chain: { continued: false, reason: 'first' } },
       })
-      if (outcome === 'completed')
+      expect(reports[0]).not.toHaveProperty('cacheChain')
+      if (outcome === 'failed' || outcome === 'transport')
+        expect(reports[0]?.cache).toEqual({
+          chain: { continued: false, reason: 'first' },
+        })
+      if (completed)
         expect(reports[0]).toMatchObject({
           provider_response_id: 'msg_01',
           provider_request_id: 'req_011CTestUpstream000000001',
@@ -1902,6 +2403,87 @@ test.each(['completed', 'cut', 'failed', 'transport'] as const)(
     }
   },
 )
+
+test('a same-login OpenCode 2 retry that prepares again still reports the failed send history change', async () => {
+  const sessionID = 'ses_billing_reprepared_retry'
+  const scope = scopeOf({ sessionID, modelID: FALLBACK_SOURCE })
+  const reports: BillingAccessorRow[] = []
+  globals[routingKey] = (sessionId: string) => ({
+    report: (report: BillingAccessorRow) => {
+      if (sessionId === sessionID && report.kind === 'billing')
+        reports.push(report)
+    },
+  })
+  const { source } = makeSource({
+    billingRequest: (input) => ({
+      sessionId: input.sessionID,
+      credentialId: input.provenance.receipt,
+      model: input.modelID,
+      requestKind: input.kind,
+      chargeBasis: 'subscription_included',
+    }),
+  })
+  const native = createNativeAnthropicAdapter({ source })
+  const host = new Host(native.adapter)
+  const prepare = (
+    messages: { role: string; content: string }[],
+    phase?: ChooseAccountInput['phase'],
+  ) =>
+    host.run(
+      scope,
+      hostRequest({
+        model: FALLBACK_SOURCE,
+        stream: true,
+        max_tokens: 100,
+        messages,
+      }),
+      phase,
+    )
+  const consume = async (
+    { attempt, final }: Awaited<ReturnType<typeof prepare>>,
+    response: Response,
+  ) => {
+    const observed = await native.adapter.rewriteResponse?.({
+      ...attempt,
+      attempt,
+      request: final,
+      response,
+    })
+    await observed?.text()
+  }
+  try {
+    await consume(
+      await prepare([{ role: 'user', content: 'original' }]),
+      fallbackReply(FALLBACK_SOURCE),
+    )
+    const messages = [
+      { role: 'user', content: 'edited original' },
+      { role: 'assistant', content: 'the retry answered' },
+      { role: 'user', content: 'next' },
+    ]
+    const failed = await prepare(messages)
+    const body = await failed.final.clone().text()
+    expect(JSON.parse(body).thread).toEqual({ type: 'create' })
+    await consume(failed, Response.json({ type: 'error' }, { status: 503 }))
+
+    // The failed full send consumed the previous anchor, so a fresh prepare
+    // has no anchor even though the body is unchanged. The tracker remembers
+    // why the failed send could not continue, so the retry still reports the
+    // history change instead of a first request.
+    const retry = await prepare(messages, 'retry')
+    expect(retry.attempt.accountId).toBe(failed.attempt.accountId)
+    expect(await retry.final.clone().text()).toBe(body)
+    await consume(retry, fallbackReply(FALLBACK_SOURCE))
+    await until(() => reports.length >= 3)
+    expect(reports.map(({ status, cache }) => [status, cache?.chain])).toEqual([
+      [200, { continued: false, reason: 'first' }],
+      [503, { continued: false, reason: 'history_changed' }],
+      [200, { continued: false, reason: 'history_changed' }],
+    ])
+  } finally {
+    native.dispose()
+  }
+})
 
 test('billing attempt ids never repeat across plugin loads', async () => {
   const reports: Record<string, unknown>[] = []
@@ -1946,6 +2528,66 @@ test('billing attempt ids never repeat across plugin loads', async () => {
   expect(reports).toHaveLength(2)
   expect(reports[0]?.attempt_id).not.toBe(reports[1]?.attempt_id)
 })
+
+test.each([
+  ['upstream success', 200, 'req_relaySuccess', undefined],
+  ['upstream rejection', 401, 'req_relayRejection', 401],
+  ['relay-local rejection', 401, null, null],
+] as const)(
+  'an abandoned relay response bills only a physical upstream send: %s',
+  async (_label, status, requestId, billedStatus) => {
+    const reports: Record<string, unknown>[] = []
+    globals[routingKey] = () => ({
+      report: (payload: Record<string, unknown>) => reports.push(payload),
+    })
+    const { source } = makeSource({
+      authorize: () =>
+        oauth(
+          'sk-ant-oat01-test-relay',
+          { custody: 'local', receipt: 'local:1' },
+          {
+            dispatch: {
+              kind: 'http-relay',
+              url: 'https://relay.example.test/send',
+              token: 'relay-secret',
+            },
+          },
+        ),
+      billingRequest: (input) => ({
+        sessionId: input.sessionID,
+        credentialId: input.provenance.receipt,
+        model: input.modelID,
+        requestKind: input.kind,
+      }),
+    })
+    const native = createNativeAnthropicAdapter({ source })
+    try {
+      const { attempt } = await new Host(native.adapter).run(
+        scopeOf(),
+        hostRequest(sonnetPayload()),
+      )
+      const hook = { signal: AbortSignal.abort() }
+      const headers = new Headers(requestId ? { 'request-id': requestId } : {})
+      native.adapter.quotaFromHeaders?.(headers, status, attempt, hook)
+      await native.adapter.onAttemptEnd?.(
+        attempt,
+        { status, outputStarted: false },
+        hook,
+      )
+      await Bun.sleep(10)
+      if (billedStatus === null) expect(reports).toEqual([])
+      else {
+        expect(reports).toHaveLength(1)
+        expect(reports[0]).toMatchObject({ kind: 'billing', outcome: 'failed' })
+        expect(reports[0]?.status).toBe(billedStatus)
+        if (billedStatus)
+          expect(reports[0]?.provider_request_id).toBe(requestId)
+      }
+    } finally {
+      native.dispose()
+    }
+  },
+)
 
 type InspectedBody = Record<string, unknown> & {
   tools: Array<{ name: string }>
@@ -2188,6 +2830,7 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
 
   test('logs one INFO record with only validated metadata for each server fallback step', async () => {
     const wire = createNativeWirePolicy()
+    const prepared: Array<{ attemptId: string; bodyText: string }> = []
     const { source } = makeSource({
       requestOptions: (input) =>
         wire.requestOptions(input, {
@@ -2195,6 +2838,9 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
           refusalFallbackMode: 'server',
         } as core.NativeAccountSnapshot),
       responseOptions: wire.responseOptions,
+      onRequestPrepared(input) {
+        prepared.push(input)
+      },
     })
     const native = createNativeAnthropicAdapter({ source })
     const host = new Host(native.adapter)
@@ -2232,6 +2878,15 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
           { ...scope, modelID },
           hostRequest({ ...sonnetPayload(), model: modelID, stream: true }),
         )
+        if (step === 'primary') {
+          expect(await final.clone().json()).toMatchObject({
+            fallbacks: 'default',
+          })
+          expect(prepared.at(-1)?.attemptId).toBe(attempt.attemptId)
+          expect(JSON.parse(prepared.at(-1)?.bodyText ?? '{}')).toMatchObject({
+            fallbacks: 'default',
+          })
+        }
         const frames = [
           sse('message_start', {
             type: 'message_start',
@@ -2425,6 +3080,30 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
     expect(body.thinking).toEqual({ ...CLAUDE_OPUS_5_5_ADAPTIVE_THINKING })
     expect(body.tools[0]?.name).toBe('mcp_Bash')
   })
+
+  test.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
+    '%s strips unsupported sampling and forced tool choice on OC2',
+    async (model) => {
+      const { source } = makeSource()
+      const host = new Host(createNativeAnthropicAdapter({ source }).adapter)
+      const { final } = await host.run(
+        scopeOf({ modelID: model }),
+        hostRequest({
+          ...opus55Payload(),
+          model,
+          temperature: 0.3,
+          top_p: 0.8,
+          top_k: 25,
+        }),
+      )
+      const body = await bodyOf(final)
+      expect(body.temperature).toBeUndefined()
+      expect(body.top_p).toBeUndefined()
+      expect(body.top_k).toBeUndefined()
+      expect(body.tool_choice).toBeUndefined()
+      expect(body.thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+    },
+  )
 
   test.each([
     ['claude-haiku-5-5', 'adaptive', 'low'],
@@ -3407,6 +4086,409 @@ describe('OpenCode 2 native Anthropic adapter: responses', () => {
 })
 
 describe('OpenCode 2 native Anthropic adapter: attempts and lifecycle', () => {
+  test.each(['chooseAccount', 'accountHeaders', 'retrySameAccount'] as const)(
+    'installer signal interrupts an uncooperative %s source',
+    async (hook) => {
+      const gate = Promise.withResolvers<void>()
+      const entered = Promise.withResolvers<AbortSignal | undefined>()
+      const wait = (signal?: AbortSignal) => {
+        entered.resolve(signal)
+        return gate.promise
+      }
+      const native = createNativeAnthropicAdapter({
+        source: makeSource({
+          chooseAccount: async ({ signal }) => {
+            await wait(signal)
+            return 'acct-local'
+          },
+          authorizeAccount: async ({ signal }) => {
+            await wait(signal)
+            return oauth('sk-ant-oat01-late', {
+              custody: 'local',
+              receipt: 'r',
+            })
+          },
+          retrySameAccount: async ({ signal }) => {
+            await wait(signal)
+            return { accountId: 'acct-local' }
+          },
+        }).source,
+      })
+      const abort = new AbortController()
+      const input = {
+        ...scopeOf(),
+        accountId: 'acct-local',
+        signal: abort.signal,
+      }
+      const stopped = new Error('installer ended the hook')
+      const result = Promise.resolve(
+        hook === 'chooseAccount'
+          ? native.adapter.chooseAccount({ ...input, phase: 'request' })
+          : hook === 'accountHeaders'
+            ? native.adapter.accountHeaders(input)
+            : native.adapter.retrySameAccount?.({
+                ...input,
+                attempt: 1,
+                error: { type: 'unknown', message: 'provider error' },
+              }),
+      ).catch((error: unknown) => error)
+      try {
+        expect(await entered.promise).toBe(abort.signal)
+        abort.abort(stopped)
+        expect(
+          await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
+        ).toBe(stopped)
+        expect(native.pendingSendCount).toBe(0)
+      } finally {
+        gate.resolve()
+        await result
+        native.dispose()
+      }
+    },
+  )
+
+  test('installer signal cancels the stalled rewriteRequest body reader', async () => {
+    const { source, seen } = makeSource()
+    const native = createNativeAnthropicAdapter({ source })
+    const host = new Host(native.adapter)
+    const { attempt } = await host.begin(scopeOf())
+    const pulled = Promise.withResolvers<void>()
+    const cancelled = Promise.withResolvers<unknown>()
+    const request = new Request(UPSTREAM, {
+      method: 'POST',
+      body: new ReadableStream<Uint8Array>({
+        pull() {
+          pulled.resolve()
+        },
+        cancel(reason) {
+          cancelled.resolve(reason)
+        },
+      }),
+      duplex: 'half',
+    } as RequestInit)
+    const controller = new AbortController()
+    const reason = new Error('request hook closed')
+    const work = native.adapter.rewriteRequest?.({
+      ...attempt,
+      request,
+      attempt,
+      signal: controller.signal,
+    })
+    const result = Promise.resolve(work).catch((error: unknown) => error)
+    try {
+      await pulled.promise
+      controller.abort(reason)
+      expect(
+        await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
+      ).toBe(reason)
+      expect(await cancelled.promise).toBe(reason)
+      expect(request.signal.aborted).toBe(false)
+      expect(seen.requestOptions).toHaveLength(0)
+    } finally {
+      native.dispose()
+    }
+  })
+
+  test.each([
+    'request preparation',
+    'failure body',
+    'quota stop',
+    'response dump',
+  ] as const)(
+    'installer signal interrupts %s without waiting for the source',
+    async (phase) => {
+      const gate = Promise.withResolvers<void>()
+      const entered = Promise.withResolvers<AbortSignal | undefined>()
+      const bodyError = Promise.withResolvers<unknown>()
+      const wait = (signal?: AbortSignal) => {
+        entered.resolve(signal)
+        return gate.promise
+      }
+      const native = createNativeAnthropicAdapter({
+        source: makeSource({
+          onRequestPrepared: ({ signal }) =>
+            phase === 'request preparation' ? wait(signal) : undefined,
+          isDumpEnabled: async (signal) => {
+            if (phase === 'response dump') await wait(signal)
+            return false
+          },
+          limitFromResponse: async (input) => {
+            if (phase === 'failure body') {
+              entered.resolve(input.signal)
+              try {
+                await input.body()
+              } catch (error) {
+                bodyError.resolve(error)
+                throw error
+              }
+            }
+            return undefined
+          },
+          quotaStopMessage: async ({ signal }) => {
+            await wait(signal)
+            return 'late stop message'
+          },
+        }).source,
+      })
+      const host = new Host(native.adapter)
+      const started = await host.begin(scopeOf())
+      const { attempt } = started
+      const request = hostRequest(sonnetPayload())
+      const abort = new AbortController()
+      let readingBody = false
+      if (phase !== 'request preparation') await host.send(started, request)
+      native.bindHostAttempt(attempt, 1)
+      const response = Response.json({}, { status: 429 })
+      const work =
+        phase === 'request preparation'
+          ? native.adapter.rewriteRequest?.({
+              ...attempt,
+              request,
+              attempt,
+              signal: abort.signal,
+            })
+          : phase === 'response dump'
+            ? native.adapter.rewriteResponse?.({
+                ...attempt,
+                request,
+                response,
+                attempt,
+                signal: abort.signal,
+              })
+            : native.adapter.limitFromResponse?.({
+                ...attempt,
+                status: response.status,
+                headers: response.headers,
+                attempt,
+                signal: abort.signal,
+                body: async () => {
+                  readingBody = true
+                  await gate.promise
+                  return '{}'
+                },
+              })
+      const result = Promise.resolve(work).catch((error: unknown) => error)
+      try {
+        const signal = await entered.promise
+        expect(signal).toBeInstanceOf(AbortSignal)
+        if (phase === 'failure body') await until(() => readingBody)
+        const reason = new Error('installer ended the hook')
+        abort.abort(reason)
+        expect(
+          await Promise.race([result, Bun.sleep(200).then(() => 'waiting')]),
+        ).toBe(reason)
+        expect(signal?.aborted).toBe(true)
+        if (phase === 'failure body')
+          expect(
+            await Promise.race([
+              bodyError.promise,
+              Bun.sleep(200).then(() => 'waiting'),
+            ]),
+          ).toBe(reason)
+      } finally {
+        gate.resolve()
+        await result
+        native.dispose()
+      }
+    },
+  )
+
+  test('aborting the dump setting check cancels the unsent reply and bills the physical send once', async () => {
+    const reports: Record<string, unknown>[] = []
+    globals[routingKey] = () => ({
+      report: (payload: Record<string, unknown>) => reports.push(payload),
+    })
+    const entered = Promise.withResolvers<void>()
+    const setting = Promise.withResolvers<boolean>()
+    const native = createNativeAnthropicAdapter({
+      source: makeSource({
+        isDumpEnabled() {
+          entered.resolve()
+          return setting.promise
+        },
+        billingRequest: (input) => ({
+          sessionId: input.sessionID,
+          credentialId: input.provenance.receipt,
+          model: input.modelID,
+          requestKind: input.kind,
+        }),
+      }).source,
+    })
+    try {
+      const { attempt, final: request } = await new Host(native.adapter).run(
+        scopeOf(),
+        hostRequest(sonnetPayload()),
+      )
+      const cancelled: unknown[] = []
+      const response = new Response(
+        new ReadableStream<Uint8Array>({
+          cancel(reason) {
+            cancelled.push(reason)
+          },
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      )
+      const abort = new AbortController()
+      const reason = new Error('installer abandoned the response')
+      const rewritten = native.adapter.rewriteResponse?.({
+        ...attempt,
+        attempt,
+        request,
+        response,
+        signal: abort.signal,
+      })
+      await entered.promise
+      abort.abort(reason)
+      await expect(rewritten).rejects.toBe(reason)
+      await native.adapter.onAttemptEnd?.(
+        attempt,
+        { status: 200, outputStarted: false },
+        { signal: abort.signal },
+      )
+      await Bun.sleep(10)
+      expect(reports).toEqual([
+        expect.objectContaining({
+          kind: 'billing',
+          outcome: 'cut',
+          status: 200,
+        }),
+      ])
+      expect(cancelled).toEqual([reason])
+      expect(response.body?.locked).toBe(false)
+    } finally {
+      setting.resolve(false)
+      native.dispose()
+    }
+  })
+
+  test('installer signal interrupts the eager 429 clone without draining the original body', async () => {
+    const native = createNativeAnthropicAdapter({
+      source: makeSource({ quotaStopMessage: () => 'quota stop' }).source,
+    })
+    const host = new Host(native.adapter)
+    const { attempt, final: request } = await host.run(
+      scopeOf(),
+      hostRequest(sonnetPayload()),
+    )
+    native.bindHostAttempt(attempt, 1)
+    const headers = new Headers()
+    await native.adapter.limitFromResponse?.({
+      ...attempt,
+      attempt,
+      headers,
+      status: 429,
+      body: async () => '{}',
+    })
+    const controller =
+      Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>()
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(stream) {
+          controller.resolve(stream)
+        },
+      }),
+      { status: 429, headers },
+    )
+    const abort = new AbortController()
+    const reason = new Error('response hook closed')
+    const done = Promise.resolve(
+      native.adapter.rewriteResponse?.({
+        ...attempt,
+        attempt,
+        request,
+        response,
+        signal: abort.signal,
+      }),
+    ).catch((error: unknown) => error)
+    try {
+      await Bun.sleep(0)
+      abort.abort(reason)
+      expect(
+        await Promise.race([done, Bun.sleep(200).then(() => 'waiting')]),
+      ).toBe(reason)
+      expect(response.bodyUsed).toBe(false)
+    } finally {
+      ;(await controller.promise).close()
+      await done
+      native.dispose()
+    }
+  })
+
+  test('installer signal reaches thread recovery authorization and the physical resend', async () => {
+    const entered = Promise.withResolvers<AbortSignal | null | undefined>()
+    const release = Promise.withResolvers<Response>()
+    let authorizationSignal: AbortSignal | undefined
+    const native = createNativeAnthropicAdapter({
+      source: makeSource({
+        authorizeAccount(scope) {
+          if (scope.extraSend) authorizationSignal = scope.signal
+          return oauth(
+            'sk-ant-oat01-recovery',
+            {
+              custody: 'local',
+              receipt: 'recovery',
+            },
+            {
+              identity: {
+                ...IDENTITY,
+                accountIdentity: '6f1d1c2e-0000-4000-8000-00000000ab07',
+                accountUuid:
+                  '6f1d1c2e-0000-4000-8000-00000000ab07' as ProviderAccountUuid,
+              },
+            },
+          )
+        },
+      }).source,
+      fetch: Object.assign(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          entered.resolve(init?.signal)
+          return release.promise
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    const host = new Host(native.adapter)
+    const { attempt, final: request } = await host.run(
+      scopeOf(),
+      hostRequest({
+        model: 'claude-sonnet-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'first' }],
+      }),
+    )
+    expect(JSON.parse(await request.clone().text()).thread.type).toBe('create')
+    const response = Response.json(
+      { error: { details: { error_code: 'thread_unsupported_request' } } },
+      { status: 400 },
+    )
+    const hook = new AbortController()
+    const done = Promise.resolve(
+      native.adapter.rewriteResponse?.({
+        ...attempt,
+        attempt,
+        request,
+        response,
+        signal: hook.signal,
+      }),
+    ).catch((error: unknown) => error)
+    try {
+      const fetchSignal = await entered.promise
+      expect(authorizationSignal).toBeInstanceOf(AbortSignal)
+      expect(fetchSignal).toBeInstanceOf(AbortSignal)
+      const reason = new Error('response hook closed')
+      hook.abort(reason)
+      expect(authorizationSignal?.aborted).toBe(true)
+      expect(fetchSignal?.aborted).toBe(true)
+      expect(
+        await Promise.race([done, Bun.sleep(200).then(() => 'waiting')]),
+      ).toBe(reason)
+      expect(native.heldRedactorCount).toBe(0)
+    } finally {
+      release.resolve(Response.json({}))
+      await done
+      native.dispose()
+    }
+  })
   test('each send keeps its own credential and provenance', async () => {
     let issued = 0
     const tokens: string[] = []
@@ -4365,6 +5447,7 @@ describe.each(['direct', 'http'] as const)(
                 change === 'different account' && version === 2
                   ? {
                       ...IDENTITY,
+                      accountIdentity: 'another-account',
                       accountUuid: 'another-account' as ProviderAccountUuid,
                     }
                   : IDENTITY,
@@ -4644,17 +5727,63 @@ describe.each(['direct', 'http'] as const)(
     })
 
     test.each([
-      'thread_not_found',
-      'thread_fingerprint_mismatch',
-      'thread_already_continued',
-      'thread_continue_in_flight',
-      'thread_unsupported_request',
-      'unrelated',
+      ['thread_not_found', undefined],
+      ['thread_fingerprint_mismatch', undefined],
+      ['thread_already_continued', undefined],
+      ['thread_continue_in_flight', undefined],
+      ['thread_unsupported_request', undefined],
+      ['unrelated', undefined],
+      ['thread_not_found', 'bare retry'],
+      ['thread_not_found', 'different organization'],
+      ['thread_not_found', 'replacement credential after bare pin'],
+      ['thread_not_found', 'qualified assertion on the same credential'],
+      ['thread_not_found', 'different assertions under the same bare roster'],
     ])(
-      '%s recovery sends at most one full create with the same request id',
-      async (code) => {
+      '%s recovery sends at most one full create with the same request id (%s)',
+      async (code, accountChange) => {
         process.env.ANTHROPIC_INSECURE = '1'
-        const { source } = makeSource({ authorize })
+        const orgA = `${ACCOUNT_UUID}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
+        const orgB = `${ACCOUNT_UUID}:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`
+        const { source } = makeSource({
+          authorizeAccount(scope) {
+            const result = authorize()
+            if (!accountChange || result.route !== 'oauth') return result
+            const repinned =
+              accountChange === 'replacement credential after bare pin'
+            const qualifiedAssertion =
+              accountChange === 'qualified assertion on the same credential'
+            const changedAssertion =
+              accountChange ===
+              'different assertions under the same bare roster'
+            if (qualifiedAssertion || changedAssertion) {
+              return {
+                ...result,
+                assertedAccountIdentity: qualifiedAssertion
+                  ? scope.extraSend
+                    ? orgA
+                    : ACCOUNT_UUID
+                  : scope.extraSend
+                    ? orgB
+                    : orgA,
+              }
+            }
+            const accountIdentity = scope.extraSend
+              ? accountChange === 'bare retry'
+                ? ACCOUNT_UUID
+                : orgB
+              : repinned
+                ? ACCOUNT_UUID
+                : orgA
+            return {
+              ...result,
+              credentialId:
+                repinned && scope.extraSend
+                  ? 'replacement-credential'
+                  : result.credentialId,
+              identity: { ...IDENTITY, accountIdentity },
+            }
+          },
+        })
         const resent: Request[] = []
         const tls: (Bun.TLSOptions | undefined)[] = []
         const native = createNativeAnthropicAdapter({
@@ -4741,7 +5870,14 @@ describe.each(['direct', 'http'] as const)(
           ),
         } as never)
         await response?.text()
-        expect(resent).toHaveLength(code === 'unrelated' ? 0 : 1)
+        expect(resent).toHaveLength(
+          code === 'unrelated' ||
+            accountChange === 'different organization' ||
+            accountChange === 'replacement credential after bare pin' ||
+            accountChange === 'different assertions under the same bare roster'
+            ? 0
+            : 1,
+        )
         if (resent[0]) {
           if (transport === 'direct') {
             expect(resent[0].headers.get('authorization')).toBe(
@@ -5017,6 +6153,7 @@ test.each(['changed identity', 'replacement scope', 'configured 400'])(
               scenario === 'changed identity' && authorizations >= 3
                 ? {
                     ...IDENTITY,
+                    accountIdentity: '6f1d1c2e-0000-4000-8000-00000000b22d',
                     accountUuid:
                       '6f1d1c2e-0000-4000-8000-00000000b22d' as ProviderAccountUuid,
                   }
@@ -5624,6 +6761,203 @@ for (const transport of ['direct-gzip', 'http-relay'] as const) {
     }
   })
 }
+
+test('OC2 thread resend bills nothing when a host authority change refuses it before the fetch', async () => {
+  core.isVaultHosted()
+  let armed = false,
+    sends = 0
+  const reports: core.AnthropicBillingReport[] = []
+  const { source } = makeSource({
+    authorize: () =>
+      oauth(
+        'synthetic-thread-vault',
+        { custody: 'vault', receipt: 'thread', version: 7 },
+        { dispatch: { kind: 'direct' } },
+      ),
+    billingRequest(input) {
+      // The resend's final preparation asks for its billing row after the
+      // awaited body preparation. The host's vault authority changes then,
+      // so the check that follows refuses the resend before its fetch.
+      if (armed) process.env.CORTEXKIT_VAULT_HOST = 'thalamus'
+      return {
+        sessionId: input.sessionID,
+        credentialId: 'synthetic-credential-row',
+        requestKind: input.kind,
+        model: input.modelID,
+        onReport: (report) => reports.push(report),
+      }
+    },
+  })
+  const native = createNativeAnthropicAdapter({
+    source,
+    fetch: Object.assign(
+      async () => {
+        sends++
+        return new Response('unexpected resend', { status: 400 })
+      },
+      { preconnect: fetch.preconnect },
+    ),
+  })
+  const host = new Host(native.adapter)
+  const payload = {
+    model: 'claude-sonnet-5',
+    stream: true,
+    messages: [{ role: 'user', content: `first ${'x'.repeat(9000)}` }],
+  }
+  try {
+    const first = await host.run(scopeOf(), hostRequest(payload))
+    await (
+      await native.adapter.rewriteResponse?.({
+        ...first.attempt,
+        attempt: first.attempt,
+        request: first.final,
+        response: new Response(
+          sse('message_start', {
+            type: 'message_start',
+            message: {
+              id: 'msg_thread_billing',
+              content: [{ type: 'text', text: 'answer' }],
+            },
+          }) +
+            sse('message_delta', {
+              type: 'message_delta',
+              delta: { stop_reason: 'end_turn' },
+            }) +
+            sse('message_stop', { type: 'message_stop' }),
+          {
+            headers: {
+              'content-type': 'text/event-stream',
+              'request-id': 'req_thread_billing_anchor',
+            },
+          },
+        ),
+      } as never)
+    )?.text()
+    const second = await host.run(
+      scopeOf(),
+      hostRequest({
+        ...payload,
+        messages: [
+          ...payload.messages,
+          { role: 'assistant', content: 'answer' },
+          { role: 'user', content: 'next' },
+        ],
+      }),
+    )
+    armed = true
+    await Promise.allSettled([
+      native.adapter.rewriteResponse?.({
+        ...second.attempt,
+        attempt: second.attempt,
+        request: second.final,
+        response: Response.json(
+          {
+            type: 'error',
+            error: {
+              type: 'not_found_error',
+              details: { error_code: 'thread_not_found' },
+            },
+          },
+          {
+            status: 404,
+            headers: { 'request-id': 'req_thread_billing_rejected' },
+          },
+        ),
+      } as never),
+    ])
+    expect(process.env.CORTEXKIT_VAULT_HOST).toBe('thalamus')
+    expect(sends).toBe(0)
+    // Billing reports are delivered on a later timer turn.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(
+      reports.filter(
+        ({ outcome, status }) => outcome === 'failed' && status === undefined,
+      ),
+    ).toEqual([])
+  } finally {
+    native.dispose()
+    delete process.env.CORTEXKIT_VAULT_HOST
+  }
+})
+
+test('OC2 answers a refused thread resend with a final 400 and sends nothing', async () => {
+  const trust = await catalogTrustFixture(core.startCatalogTrust)
+  let sends = 0
+  const reports: core.AnthropicBillingReport[] = []
+  const { source } = makeSource({
+    authorize: () =>
+      oauth(
+        'synthetic-thread-vault',
+        { custody: 'vault', receipt: 'thread', version: 7 },
+        {
+          dispatch: { kind: 'direct' },
+          // The rejection turns threads off for this account in the whole
+          // process, so it needs an account no other test uses.
+          identity: {
+            ...IDENTITY,
+            accountIdentity: '7f3c2a10-5b1e-4d0c-9a51-3f5f3c1d2e4b',
+          },
+        },
+      ),
+    billingRequest: (input) => ({
+      sessionId: input.sessionID,
+      credentialId: 'synthetic-credential-row',
+      requestKind: input.kind,
+      model: input.modelID,
+      onReport: (report) => reports.push(report),
+    }),
+  })
+  const native = createNativeAnthropicAdapter({
+    source,
+    fetch: Object.assign(
+      async () => {
+        sends++
+        return new Response('unexpected resend', { status: 500 })
+      },
+      { preconnect: fetch.preconnect },
+    ),
+  })
+  const host = new Host(native.adapter)
+  const payload = {
+    model: 'claude-sonnet-5',
+    stream: true,
+    messages: [{ role: 'user', content: `first ${'x'.repeat(9000)}` }],
+  }
+  try {
+    await trust.publish('verified')
+    const sent = await host.run(scopeOf(), hostRequest(payload))
+    await trust.publish('withdrawn')
+    const response = await native.adapter.rewriteResponse?.({
+      ...sent.attempt,
+      attempt: sent.attempt,
+      request: sent.final,
+      response: Response.json(
+        {
+          type: 'error',
+          error: {
+            type: 'invalid_request_error',
+            message: 'thread: Extra inputs are not permitted',
+          },
+        },
+        { status: 400, headers: { 'request-id': 'req_thread_refused' } },
+      ),
+    } as never)
+    expect(response?.status).toBe(400)
+    expect(await response?.json()).toEqual({
+      type: 'error',
+      error: { type: 'invalid_request_error', message: WITHDRAWN },
+    })
+    expect(sends).toBe(0)
+    expect(native.heldRedactorCount).toBe(0)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(reports.filter(({ outcome }) => outcome === 'failed')).toHaveLength(
+      1,
+    )
+  } finally {
+    native.dispose()
+    await trust.dispose()
+  }
+})
 
 describe('OpenCode 2 native Anthropic adapter: user gateway', () => {
   const OAUTH_TOKEN = 'sk-ant-oat01-gateway-canary'

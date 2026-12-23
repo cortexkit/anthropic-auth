@@ -75,9 +75,7 @@ export interface NativeCustodyActivationRoster {
 }
 
 export type NativeCustodyActivationPhase =
-  | 'prepared'
-  | 'published'
-  | 'committed'
+  'prepared' | 'published' | 'committed'
 
 /**
  * The offline switch of a migrated pool from local to vault custody. Every
@@ -110,8 +108,7 @@ export interface NativeCustodyActivationPlan {
 }
 
 export type NativeCustodyActivation =
-  | { kind: 'requested' }
-  | NativeCustodyActivationPlan
+  { kind: 'requested' } | NativeCustodyActivationPlan
 
 interface NativeMigrationRecord {
   storageId: string
@@ -145,8 +142,7 @@ export interface NativeEmptyInitJournal {
 }
 
 export type NativeMigrationJournal =
-  | NativeLegacyMigrationJournal
-  | NativeEmptyInitJournal
+  NativeLegacyMigrationJournal | NativeEmptyInitJournal
 
 export class NativeAuthorityError extends Error {
   constructor(

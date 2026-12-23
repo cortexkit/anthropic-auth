@@ -5,7 +5,6 @@ import type {
   CustodyStatusState,
   MessageThreadTracker,
   PrimeManager,
-  ProviderAccountUuid,
   QuotaManager,
 } from '@cortexkit/anthropic-auth-core'
 
@@ -19,11 +18,11 @@ export interface PluginTestHandles {
   resolveMainQuotaIdentity: (
     accessToken: string,
     model?: string,
-    credentialAccountUuid?: string,
+    credentialAccountIdentity?: string,
     credentialRecordVersion?: number,
   ) => Promise<{
     quotaKey: string | undefined
-    providerAccountUuid: ProviderAccountUuid | undefined
+    accountIdentity: string | undefined
     generation: number
     routingLineage?: string
     stale: boolean

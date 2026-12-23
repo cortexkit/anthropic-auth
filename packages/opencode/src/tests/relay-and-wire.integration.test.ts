@@ -175,6 +175,7 @@ describe('OAuth billing lineage', () => {
         {
           sessionID: 'ses_billing_relay',
           message: { id: 'msg_billing_relay' },
+          model: { providerID: 'anthropic' },
         },
         output,
       )
@@ -1676,6 +1677,7 @@ describe('audit OC1 primary gates', () => {
         sessionID: 'compaction-session',
         agent: 'compaction',
         message: { id: 'summary-input' },
+        model: { providerID: 'anthropic' },
       },
       output,
     )

@@ -1,4 +1,4 @@
-import { expect } from 'bun:test'
+import { expect, spyOn } from 'bun:test'
 import {
   mkdtemp,
   readdir,
@@ -1217,21 +1217,52 @@ for (const point of ['before-write', 'after-write'] as const) {
   })
 }
 
+function renewableJournalLease(paths: NativePoolPaths) {
+  const ttlMs = 600
+  const renewed = Promise.withResolvers<boolean>()
+  const realNow = Date.now.bind(Date)
+  const clock = spyOn(Date, 'now').mockImplementation(realNow)
+  deferCleanup(() => clock.mockRestore())
+  return {
+    lockOptions: {
+      ttlMs,
+      timeoutMs: 3_000,
+      onStep(step: string) {
+        if (step === 'renewal-write-finished') renewed.resolve(true)
+      },
+    },
+    async expire() {
+      // Renewal is scheduled at one third of the TTL, so waiting until the
+      // initial expiry no longer expires the lease. Verify a renewal first,
+      // then step the clock beyond its new expiry without changing its bytes.
+      expect(
+        await Promise.race([
+          renewed.promise,
+          Bun.sleep(ttlMs).then(() => false),
+        ]),
+      ).toBe(true)
+      const lockPath = `${paths.journal}.migration-journal.lock`
+      const before = await readFile(lockPath, 'utf8')
+      const owner = JSON.parse(before)
+      expect(owner.expiresAt).toBeGreaterThan(Date.now())
+      clock.mockReturnValue(owner.expiresAt + 1)
+      const after = await readFile(lockPath, 'utf8')
+      return before === after && owner.expiresAt <= Date.now()
+    },
+  }
+}
+
 test('expired successor lease refuses before publishing even while its owner bytes remain', async () => {
   const paths = await fixture()
   const input = captureInput(paths)
+  const lease = renewableJournalLease(paths)
   let matchedOwnerAfterExpiry = false
   await expect(
     beginNativeMigration(paths, input, {
-      lockOptions: { ttlMs: 100, timeoutMs: 3_000 },
+      lockOptions: lease.lockOptions,
       onWriteStep: async (step) => {
-        if (step !== 'before-write') return
-        const lockPath = `${paths.journal}.migration-journal.lock`
-        const before = JSON.parse(await readFile(lockPath, 'utf8'))
-        await Bun.sleep(Math.max(0, before.expiresAt - Date.now() + 1))
-        const after = JSON.parse(await readFile(lockPath, 'utf8'))
-        matchedOwnerAfterExpiry =
-          before.ownerId === after.ownerId && after.expiresAt <= Date.now()
+        if (step === 'before-write')
+          matchedOwnerAfterExpiry = await lease.expire()
       },
     }),
   ).rejects.toMatchObject({ name: 'LockOwnershipError' })
@@ -1249,18 +1280,14 @@ test('expired expectation publisher refuses without changing either verified exp
   await beginNativeMigration(paths, captureInput(paths))
   await advanceNativeMigration(paths, 'building', 'verified')
   const before = await readFile(paths.journal, 'utf8')
+  const lease = renewableJournalLease(paths)
   let matchedOwnerAfterExpiry = false
   await expect(
     recordNativeMigrationExpectations(paths, expectations, {
-      lockOptions: { ttlMs: 100, timeoutMs: 3_000 },
+      lockOptions: lease.lockOptions,
       onWriteStep: async (step) => {
-        if (step !== 'before-write') return
-        const lockPath = `${paths.journal}.migration-journal.lock`
-        const owner = JSON.parse(await readFile(lockPath, 'utf8'))
-        await Bun.sleep(Math.max(0, owner.expiresAt - Date.now() + 1))
-        const after = JSON.parse(await readFile(lockPath, 'utf8'))
-        matchedOwnerAfterExpiry =
-          owner.ownerId === after.ownerId && after.expiresAt <= Date.now()
+        if (step === 'before-write')
+          matchedOwnerAfterExpiry = await lease.expire()
       },
     }),
   ).rejects.toMatchObject({ name: 'LockOwnershipError' })

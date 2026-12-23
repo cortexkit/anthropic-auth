@@ -7,9 +7,11 @@ import {
   spyOn,
   test,
 } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import {
   CacheKeepManager,
@@ -36,10 +38,18 @@ import {
 } from '../stream.ts'
 import {
   fixtureAccountIdentity,
-  saveNativePiFixture,
+  saveNativePiFixture as provisionNativePiFixture,
 } from './native-fixture.ts'
 
 let tempDir: string | undefined
+let fixtureWork: Promise<void> | undefined
+const nativeEnv = [
+  'CORTEXKIT_MODEL_FACTS',
+  'PI_ANTHROPIC_AUTH_FILE',
+  'PI_CODING_AGENT_DIR',
+  'OPENCODE_ANTHROPIC_AUTH_STATE_FILE',
+] as const
+let previousNativeEnv: Array<string | undefined> = []
 const originalFetch = globalThis.fetch
 
 // Fable 5.1 is the family that carries mid-conversation effort markers, so it
@@ -58,18 +68,42 @@ const fableModel = {
 }
 const messagesUrl = `${fableModel.baseUrl}/v1/messages`
 
+function saveNativePiFixture(
+  ...args: Parameters<typeof provisionNativePiFixture>
+) {
+  fixtureWork = provisionNativePiFixture(...args)
+  return fixtureWork
+}
+
 beforeEach(async () => {
+  previousNativeEnv = nativeEnv.map((key) => process.env[key])
+  delete process.env.CORTEXKIT_MODEL_FACTS
   tempDir = await mkdtemp(join(tmpdir(), 'pi-native-index-'))
   const storagePath = join(tempDir, 'anthropic-auth.json')
   process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
-  await saveNativePiFixture({ version: 1, accounts: [] }, storagePath)
+  process.env.PI_CODING_AGENT_DIR = tempDir
+  process.env.OPENCODE_ANTHROPIC_AUTH_STATE_FILE = join(
+    tempDir,
+    'anthropic-auth-state.json',
+  )
 })
 
 afterEach(async () => {
-  await closePiNativeRuntime(getPiAccountStoragePath())
+  const root = tempDir
+  const storagePath = getPiAccountStoragePath()
+  const pending = fixtureWork
+  fixtureWork = undefined
+  // A timed-out test may still be provisioning its disposable pool.
+  await pending?.catch(() => {})
+  await closePiNativeRuntime(storagePath)
+  if (root) await rm(root, { recursive: true, force: true })
+  if (tempDir !== root) return
   globalThis.fetch = originalFetch
-  delete process.env.PI_ANTHROPIC_AUTH_FILE
-  if (tempDir) await rm(tempDir, { recursive: true, force: true })
+  for (const [index, key] of nativeEnv.entries()) {
+    const previous = previousNativeEnv[index]
+    if (previous === undefined) delete process.env[key]
+    else process.env[key] = previous
+  }
   tempDir = undefined
 })
 
@@ -128,6 +162,7 @@ function mockPi() {
 test.each(['anthropic', 'other-provider'] as const)(
   'Pi turn start keeps the restored prefix until the %s request route is decided',
   async (route) => {
+    await saveNativePiFixture({ version: 1, accounts: [] })
     const key = Symbol.for('cortexkit.routing')
     const globals = globalThis as Record<symbol, unknown>
     const original = globals[key]
@@ -254,6 +289,8 @@ test('the keep-warm provider observer never transforms or refuses input', async 
 
 test('a Pi API-key request ends a restored target inside the request path without a turn hook', async () => {
   const storagePath = getPiAccountStoragePath()
+  // Initialize account storage before setting mainAccountId to the API account.
+  await saveNativePiFixture({ version: 1, accounts: [] }, storagePath)
   await saveNativePiFixture(
     {
       version: 1,
@@ -363,6 +400,233 @@ test('a Pi API-key request ends a restored target inside the request path withou
 })
 
 describe('cortexKitPiAnthropicAuth provider registration', () => {
+  test('Pi serializes the standalone Anthropic model list byte for byte', async () => {
+    const { pi, providers } = mockPi()
+    await cortexKitPiAnthropicAuth(pi)
+    const bytes = JSON.stringify(
+      providers
+        .get('anthropic')
+        ?.models?.filter(
+          ({ id }) => id !== 'claude-opus-5-6' && id !== 'claude-sonnet-5-6',
+        ),
+    )
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe(
+      'cffc240b86f8be065c6f6d3dc79e0d75c93e2f266ec72c60df74389f34ee92fb',
+    )
+  })
+
+  test('Pi applies hosted facts without changing the offered IDs, prices or missing models', async () => {
+    const standalone = mockPi()
+    await cortexKitPiAnthropicAuth(standalone.pi)
+    const before = standalone.providers.get('anthropic')!.models!
+
+    process.env.CORTEXKIT_MODEL_FACTS = fileURLToPath(
+      new URL(
+        '../../../core/src/tests/fixtures/model-facts.json',
+        import.meta.url,
+      ),
+    )
+    const { pi, providers } = mockPi()
+    const debug = spyOn(logger, 'debug')
+    try {
+      await cortexKitPiAnthropicAuth(pi)
+      const after = providers.get('anthropic')!.models!
+      const find = (id: string) => after.find((model) => model.id === id)
+      const levels = (id: string, models = after) =>
+        getSupportedThinkingLevels(
+          models.find((model) => model.id === id) as unknown as Parameters<
+            typeof getSupportedThinkingLevels
+          >[0],
+        )
+      const unchanged = ({
+        id,
+        cost,
+        reasoning,
+        api,
+        baseUrl,
+      }: Record<string, unknown>) => ({ id, cost, reasoning, api, baseUrl })
+      expect(after.map(unchanged)).toEqual(before.map(unchanged))
+      expect(find('claude-fable-5-1')).toMatchObject({
+        name: 'Catalog Fable Existing',
+        contextWindow: 654_321,
+        maxTokens: 54_321,
+        input: ['text'],
+      })
+      expect(levels('claude-fable-5-1')).toEqual(['medium'])
+      expect(find('claude-fable-5-2')).toMatchObject({
+        name: 'Catalog Fable Added',
+        contextWindow: 1_000_000,
+        maxTokens: 42_000,
+        input: ['text', 'image'],
+      })
+      expect(levels('claude-fable-5-2')).toEqual(['low', 'max'])
+      expect(levels('claude-opus-4-8')).toEqual(
+        levels('claude-opus-4-8', before),
+      )
+      expect(levels('claude-haiku-5-5')).toEqual([])
+      for (const id of ['claude-mythos-5-2', 'claude-opus-4-5']) {
+        expect(find(id)).toEqual(before.find((model) => model.id === id))
+      }
+      expect(
+        debug.mock.calls.filter(([channel]) => channel === 'model-facts'),
+      ).toEqual([
+        ['model-facts', 'Ignoring unsupported model effort'],
+        ['model-facts', 'Ignoring unsupported model effort'],
+      ])
+    } finally {
+      debug.mockRestore()
+    }
+  })
+
+  test('Pi keeps its bundled thinking levels on rows without adaptive effort variants', async () => {
+    const ids = [
+      'claude-fable-5',
+      'claude-sonnet-5',
+      'claude-opus-4-8',
+      'claude-opus-4-5',
+      'claude-sonnet-4-5',
+    ]
+    const standalone = mockPi()
+    await cortexKitPiAnthropicAuth(standalone.pi)
+    const path = join(tempDir!, 'model-facts.json')
+    await writeFile(
+      path,
+      JSON.stringify({
+        schema: 1,
+        models: Object.fromEntries(
+          ids.map((id) => [
+            `anthropic/${id}`,
+            { reasoning_options: ['low', 'xhigh', 'max'] },
+          ]),
+        ),
+      }),
+    )
+    process.env.CORTEXKIT_MODEL_FACTS = path
+    const hosted = mockPi()
+    await cortexKitPiAnthropicAuth(hosted.pi)
+    const levels = ({ providers }: ReturnType<typeof mockPi>) =>
+      Object.fromEntries(
+        providers
+          .get('anthropic')!
+          .models!.filter((model) => ids.includes(String(model.id)))
+          .map((model) => [
+            model.id,
+            getSupportedThinkingLevels(
+              model as unknown as Parameters<
+                typeof getSupportedThinkingLevels
+              >[0],
+            ),
+          ]),
+      )
+    expect(Object.keys(levels(standalone))).toHaveLength(ids.length)
+    expect(levels(hosted)).toEqual(levels(standalone))
+  })
+
+  test.each([
+    [
+      'Haiku 5.5 default',
+      'claude-haiku-5-5',
+      {},
+      4096,
+      { type: 'adaptive', display: 'summarized' },
+    ],
+    [
+      'Haiku 5.5 above cap',
+      'claude-haiku-5-5',
+      { maxTokens: 8192 },
+      4096,
+      { type: 'adaptive', display: 'summarized' },
+    ],
+    [
+      'Haiku 5.5 below cap',
+      'claude-haiku-5-5',
+      { maxTokens: 2048 },
+      2048,
+      { type: 'adaptive', display: 'summarized' },
+    ],
+    [
+      'Sonnet 4.5 low',
+      'claude-sonnet-4-5',
+      { reasoning: 'low' },
+      4096,
+      { type: 'enabled', budget_tokens: 3072 },
+    ],
+    [
+      'Opus 4.8 low',
+      'claude-opus-4-8',
+      { reasoning: 'low' },
+      128_000,
+      { type: 'enabled', budget_tokens: 4096 },
+    ],
+  ] as const)(
+    'Pi sends the hosted output and thinking budget for %s',
+    async (_label, id, options, maxTokens, thinking) => {
+      await saveNativePiFixture({
+        version: 1,
+        main: { type: 'opencode', provider: 'anthropic' },
+        accounts: [],
+      })
+      const path = join(tempDir!, 'model-facts.json')
+      await writeFile(
+        path,
+        JSON.stringify({
+          schema: 1,
+          models: {
+            'anthropic/claude-haiku-5-5': { limit: { output: 4096 } },
+            'anthropic/claude-sonnet-4-5': {
+              limit: { output: 4096 },
+              reasoning_options: ['low'],
+            },
+            'anthropic/claude-opus-4-8': { reasoning_options: ['low'] },
+          },
+        }),
+      )
+      process.env.CORTEXKIT_MODEL_FACTS = path
+      const { pi, providers } = mockPi()
+      await cortexKitPiAnthropicAuth(pi)
+      let sent: AnthropicRequestBody | undefined
+      globalThis.fetch = mock(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = input.toString()
+          if (url.includes('/api/claude_cli/bootstrap')) {
+            return Response.json({
+              oauth_account: { account_uuid: 'pi-facts-account' },
+            })
+          }
+          if (init?.method !== 'POST' || !url.startsWith(messagesUrl))
+            throw new Error(`unexpected request: ${init?.method} ${url}`)
+          sent = JSON.parse(String(init.body))
+          return new Response(
+            [
+              'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}\n\n',
+              'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n',
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ].join(''),
+          )
+        },
+      ) as unknown as typeof fetch
+
+      const provider = providers.get('anthropic')!
+      const model = provider.models!.find((candidate) => candidate.id === id)!
+      const stream = provider.streamSimple!(
+        model,
+        { messages: [{ role: 'user', content: 'Test', timestamp: 0 }] },
+        { apiKey: 'sk-ant-oat-test', ...options },
+      ) as AsyncIterable<unknown>
+      for await (const _event of stream) {
+        // Drain the provider stream.
+      }
+      expect(sent).toBeDefined()
+      expect({
+        max_tokens: sent?.max_tokens,
+        thinking: sent?.thinking,
+      }).toEqual({
+        max_tokens: maxTokens,
+        thinking,
+      })
+    },
+  )
+
   test('exposes Claude Sonnet 5 in the Pi Anthropic catalog', async () => {
     const { pi, providers } = mockPi()
 
@@ -440,7 +704,7 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
         max: 'max',
       },
       input: ['text', 'image'],
-      cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
+      cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
       contextWindow: 1_000_000,
       maxTokens: 128_000,
     })
@@ -491,6 +755,41 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
     )
   })
 
+  test.each([
+    [
+      'claude-opus-5-6',
+      'Claude Opus 5.6',
+      { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+    ],
+    [
+      'claude-sonnet-5-6',
+      'Claude Sonnet 5.6',
+      { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+    ],
+  ])(
+    'exposes %s with adaptive-only thinking levels in Pi',
+    async (id, name, cost) => {
+      const { pi, providers } = mockPi()
+      await cortexKitPiAnthropicAuth(pi)
+      const model = providers
+        .get('anthropic')
+        ?.models?.find((row) => row.id === id)
+      expect(model).toMatchObject({
+        id,
+        name,
+        cost,
+        reasoning: true,
+        contextWindow: 1_000_000,
+        maxTokens: 128_000,
+      })
+      expect(
+        getSupportedThinkingLevels(
+          model as unknown as Parameters<typeof getSupportedThinkingLevels>[0],
+        ),
+      ).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+    },
+  )
+
   test('exposes Claude Opus 5.5 in the Pi Anthropic catalog', async () => {
     const { pi, providers } = mockPi()
 
@@ -510,7 +809,7 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
         max: 'max',
       },
       input: ['text', 'image'],
-      cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 8 },
+      cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
       contextWindow: 1_000_000,
       maxTokens: 128_000,
     })
@@ -684,6 +983,7 @@ async function auditPiPrimaryHarness(
   suffix: string,
   { modelId = fableModel.id, getBranch = (): unknown[] => [] } = {},
 ) {
+  await saveNativePiFixture({ version: 1, accounts: [] })
   const runtime = await getPiNativeRuntime(getPiAccountStoragePath()).service()
   await runtime.updateSettings((settings) => ({
     ...settings,
@@ -866,14 +1166,14 @@ type EffortBranchEntry = {
   firstKeptEntryId?: string
 }
 
-async function piEffortHarness(suffix: string) {
+async function piEffortHarness(suffix: string, modelId = 'claude-opus-5-5') {
   const branch: EffortBranchEntry[] = []
   const reply = (text: string, timestamp: number): AssistantMessage => ({
     role: 'assistant',
     content: [{ type: 'text', text }],
     api: 'cortexkit-anthropic-messages',
     provider: 'anthropic',
-    model: 'claude-opus-5-5',
+    model: modelId,
     usage: {
       input: 0,
       output: 0,
@@ -898,12 +1198,12 @@ async function piEffortHarness(suffix: string) {
       thinkingLevel,
     })
   const h = await auditPiPrimaryHarness(suffix, {
-    modelId: 'claude-opus-5-5',
+    modelId,
     getBranch: () => branch,
   })
   const send = async (
     messages: Context['messages'],
-    reasoning: 'high' | 'xhigh' = 'xhigh',
+    reasoning: 'medium' | 'high' | 'xhigh' = 'xhigh',
     onPayload?: SimpleStreamOptions['onPayload'],
   ) => {
     // The full request (not a thread delta) exposes the marker's absolute index.
@@ -1039,6 +1339,116 @@ test('Pi Opus 5.5 can rebase top-level effort after compaction', async () => {
     compacted.body.messages.some((m: { role: string }) => m.role === 'system'),
   ).toBe(false)
 })
+
+/** Everything Anthropic caches, without the breakpoints that move each request. */
+function cachedPrefix(body: Record<string, any>, messages?: number) {
+  return JSON.parse(
+    JSON.stringify(
+      {
+        tools: body.tools,
+        system: body.system.slice(1),
+        effort: body.output_config,
+        messages: body.messages.slice(0, messages).map((message: any) => ({
+          ...message,
+          // A string and a lone text block are the same prompt.
+          content:
+            typeof message.content === 'string'
+              ? [{ type: 'text', text: message.content }]
+              : message.content,
+        })),
+      },
+      (key, value) => (key === 'cache_control' ? undefined : value),
+    ),
+  )
+}
+
+test.each([
+  { model: 'claude-opus-5-6', markers: true },
+  { model: 'claude-opus-5', markers: true },
+  { model: 'claude-sonnet-5', markers: false },
+])(
+  'Pi keeps the cached prefix when a compaction is recorded between two requests of a turn on $model',
+  async ({ model, markers }) => {
+    const h = await piEffortHarness('effort-mid-turn-compaction', model)
+    const second = h.user('second question', 3)
+    const secondAnswer = h.reply('answer at xhigh', 4)
+    const third = h.user('question at medium', 5)
+    h.changeLevel('xhigh')
+    for (const message of [
+      h.user('first question', 1),
+      h.reply('summarized away', 2),
+      second,
+      secondAnswer,
+    ])
+      h.append(message)
+    h.changeLevel('medium')
+    h.append(third)
+    await h.start()
+
+    // Magic Context replaces the old messages in the request first and records
+    // the compaction entry in the session afterwards.
+    const history = [h.user('summary', 3), second, { ...secondAnswer }, third]
+    h.setReply('call_1')
+    const before = await h.send(history, 'medium')
+    h.append(before.answer)
+    h.branch.push({
+      id: 'compaction',
+      type: 'compaction',
+      firstKeptEntryId: h.branch.find((entry) => entry.message === second)?.id,
+    })
+    const result: Context['messages'][number] = {
+      role: 'toolResult',
+      toolCallId: 'call_1',
+      toolName: 'read',
+      content: [{ type: 'text', text: 'file contents' }],
+      isError: false,
+      timestamp: 6,
+    }
+    h.append(result)
+    history.push(before.answer, result)
+    h.setReply('answer')
+    const after = await h.send(history, 'medium')
+
+    expect(cachedPrefix(after.body, before.body.messages.length)).toEqual(
+      cachedPrefix(before.body),
+    )
+    const marks = (body: Record<string, any>) =>
+      body.messages.flatMap((message: any, index: number) =>
+        message.role === 'system'
+          ? [[index, message.output_config.effort]]
+          : [],
+      )
+    expect(before.body.output_config).toEqual({
+      effort: markers ? 'xhigh' : 'medium',
+    })
+    expect(marks(before.body)).toEqual(markers ? [[3, 'medium']] : [])
+
+    // A later level change adds its own marker and keeps everything before it.
+    h.append(after.answer)
+    await h.settle()
+    h.changeLevel('high')
+    const fourth = h.user('question at high', 7)
+    h.append(fourth)
+    history.push(after.answer, fourth)
+    await h.start()
+    const changed = await h.send(history, 'high')
+    if (markers)
+      expect(cachedPrefix(changed.body, after.body.messages.length)).toEqual(
+        cachedPrefix(after.body),
+      )
+    expect(changed.body.output_config).toEqual({
+      effort: markers ? 'xhigh' : 'high',
+    })
+    expect(marks(changed.body)).toEqual(
+      markers
+        ? [
+            [3, 'medium'],
+            [changed.body.messages.length - 2, 'high'],
+          ]
+        : [],
+    )
+  },
+)
 
 test('Pi sends the marker when onPayload removes an older assistant', async () => {
   const h = await piEffortHarness('effort-on-payload')

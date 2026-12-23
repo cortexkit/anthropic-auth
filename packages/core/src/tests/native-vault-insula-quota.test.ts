@@ -18,10 +18,7 @@ import {
   quotaSnapshotModelScopeIsExhausted,
   quotaSnapshotPassesPolicy,
 } from '../accounts.ts'
-import {
-  mergeInsulaQuota,
-  normalizeInsulaClaudeQuota,
-} from '../insula-quota.ts'
+import { normalizeInsulaClaudeQuota } from '../insula-quota.ts'
 import {
   __setLogTestSink,
   getLogLevel,
@@ -40,6 +37,8 @@ import {
 } from '../native-vault-runtime.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
 import { createNativePoolStore } from '../pool-store.ts'
+import { normalizeQuotaHeaders } from '../quota-headers.ts'
+import { joinQuota } from '../quota-join.ts'
 import { QuotaManager, QuotaRefreshDeferred } from '../quota-manager.ts'
 import { insulaBackground } from './insula-watch-fixture.ts'
 import { initializeNativeTestAuthority } from './native-authority-fixture.ts'
@@ -62,6 +61,8 @@ const row = (credentialId: string, accountId: string): Row => ({
   refreshAdapter: 'anthropic',
   serves: ['anthropic'],
   providerIds: [],
+  chargeBasis: 'unknown',
+  chargeBasisSource: 'unknown',
   state: 'active',
   operations: ['read'],
   recordVersion: 7,
@@ -503,6 +504,28 @@ test('background sweep takes a fresh insula reading and sends no usage GET', asy
     recordVersion: 7,
   })
   expect(stored?.quotaCheckedAt).toBe(fetchedAt)
+})
+
+test('a cache-only background read uses the warmed Insula reading without refreshing it', async () => {
+  let readingAt = fetchedAt
+  const f = await fixture(() => [
+    entry(uuid2, { fetchedAt: new Date(readingAt).toISOString() }),
+  ])
+  const route = f.routeOf(uuid2)
+  await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'background')
+  f.clock.now += 61_000
+  readingAt = f.clock.now
+
+  const quota = await f.runtime.fetchQuota(
+    route,
+    f.usage,
+    undefined,
+    undefined,
+    'background-cache',
+  )
+  expect(f.counts.insula).toBe(1)
+  expect(f.counts.usage).toEqual([])
+  expect(quota.five_hour?.checkedAt).toBe(fetchedAt)
 })
 
 test('the primary account is looked up in insula by its roster row account id, not its logical id', async () => {
@@ -1126,6 +1149,74 @@ test('the source switch is logged once per change with fixed codes and no identi
     expect(text).not.toContain(secret)
 })
 
+test('the next fresh Insula reading ends unreachable fallback', async () => {
+  const records = captureLogs()
+  const recoveredAt = now + 61_000
+  let reachable = false
+  const f = await fixture(() => {
+    if (!reachable) throw new Error('insula unavailable')
+    return [entry(uuid2, { fetchedAt: new Date(recoveredAt).toISOString() })]
+  })
+  const route = f.routeOf(uuid2)
+  const sweep = () =>
+    f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'background')
+
+  expect((await sweep()).five_hour?.usedPercent).toBe(10)
+  await f.runtime.drainQuotaPublications()
+  reachable = true
+  f.clock.now = recoveredAt
+
+  const quota = await sweep()
+  await sweep()
+  expect(f.counts.insula).toBe(2)
+  expect(f.counts.usage).toEqual([bearer(workRow.id)])
+  expect(quota.five_hour).toMatchObject({
+    usedPercent: 40,
+    checkedAt: recoveredAt,
+  })
+  expect(
+    records
+      .filter((record) => record.message === 'vault quota source changed')
+      .map((record) => record.payload),
+  ).toEqual([
+    { source: 'fallback', reason: 'unreachable' },
+    { source: 'insula', reason: 'insula-reading' },
+  ])
+})
+
+test('admission logs one source change when its cached Insula reading becomes unreachable', async () => {
+  const f = await fixture(() => [entry(uuid), entry(uuid2)])
+  await f.runtime.fetchQuota(
+    f.routeOf(uuid),
+    f.usage,
+    undefined,
+    undefined,
+    'background',
+  )
+  const records = captureLogs()
+  const route = f.routeOf(uuid2)
+  const admit = () =>
+    f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'admission')
+
+  expect((await admit()).five_hour?.usedPercent).toBe(40)
+  const lookup = spyOn(f.source(), 'lookup').mockReturnValue({
+    miss: 'unreachable',
+  })
+  deferCleanup(() => lookup.mockRestore())
+  await admit()
+  await admit()
+
+  expect(f.counts.usage).toEqual([bearer(workRow.id), bearer(workRow.id)])
+  expect(
+    records
+      .filter((record) => record.message === 'vault quota source changed')
+      .map((record) => record.payload),
+  ).toEqual([
+    { source: 'insula', reason: 'insula-reading' },
+    { source: 'fallback', reason: 'unreachable' },
+  ])
+})
+
 test('miss reason transitions each log one source-change line per account', async () => {
   const records = captureLogs()
   const f = await fixture(() => [entry(uuid)])
@@ -1212,11 +1303,15 @@ test('normalizer maps the Extra usage pool only when present', () => {
 test('a newer stored window survives an older insula reading', () => {
   const reading = normalizeInsulaClaudeQuota(entry(uuid), { fetchedAt })
   if (!reading) throw new Error('expected a reading')
-  const merged = mergeInsulaQuota(reading, {
-    five_hour: { usedPercent: 80, remainingPercent: 20, checkedAt: now },
-    source: 'headers',
-    checkedAt: now,
-  })
+  const merged = joinQuota(
+    reading,
+    {
+      five_hour: { usedPercent: 80, remainingPercent: 20, checkedAt: now },
+      source: 'headers',
+      checkedAt: now,
+    },
+    Date.now(),
+  )
   expect(merged.five_hour).toMatchObject({ usedPercent: 80, checkedAt: now })
   expect(merged.seven_day).toMatchObject({
     usedPercent: 55,
@@ -1240,16 +1335,122 @@ test('an Insula poll removes unreported scoped limits and credits without revivi
     { fetchedAt: fetchedAt + 1000 },
   )
   if (!earlier || !latest) throw new Error('expected readings')
-  const stored = mergeInsulaQuota(earlier, {
-    source: 'headers',
-    checkedAt: now,
-    seven_day: { checkedAt: now, usedPercent: 22, remainingPercent: 78 },
-  })
+  const stored = joinQuota(
+    earlier,
+    {
+      source: 'headers',
+      checkedAt: now,
+      seven_day: { checkedAt: now, usedPercent: 22, remainingPercent: 78 },
+    },
+    Date.now(),
+  )
   expect(stored.scoped).toHaveLength(1)
   expect(stored.extraUsage?.used.amountMinor).toBe(40)
-  const merged = mergeInsulaQuota(latest, stored)
+  const merged = joinQuota(latest, stored, Date.now())
   expect(merged.seven_day).toEqual(stored.seven_day)
   expect(merged.scoped).toEqual([])
   expect(merged.extraUsage).toBeUndefined()
-  expect(mergeInsulaQuota(earlier, merged)).toEqual(merged)
+  expect(joinQuota(earlier, merged, Date.now())).toEqual(merged)
+})
+
+test('admission returns the cached insula reading joined with newer saved quota', async () => {
+  const f = await fixture(() => [entry(uuid2)])
+  const route = f.routeOf(uuid2)
+  await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'background')
+  await f.runtime.drainQuotaPublications()
+  f.clock.now = now + 1_000
+  await f.runtime.fetchQuota(route, f.usage)
+  await f.runtime.drainQuotaPublications()
+  const usageGets = f.counts.usage.length
+  const quota = await f.runtime.fetchQuota(
+    route,
+    f.usage,
+    undefined,
+    undefined,
+    'admission',
+  )
+  expect(f.counts.usage).toHaveLength(usageGets)
+  // The saved poll is newer than insula's cached reading on both windows.
+  expect(quota.five_hour).toMatchObject({
+    usedPercent: 10,
+    checkedAt: now + 1_000,
+  })
+  expect(quota.seven_day).toMatchObject({
+    usedPercent: 20,
+    checkedAt: now + 1_000,
+  })
+  expect(quota.checkedAt).toBe(now + 1_000)
+})
+
+test('a vault poll does not confirm exhaustion from newer saved headers', async () => {
+  const f = await fixture(() => [
+    entry(uuid2, { usage: { secondary: { usedPercent: 50 } } }),
+  ])
+  const route = f.routeOf(uuid2)
+  const receipt = await f.runtime.authorize(route)
+  const headers = normalizeQuotaHeaders(
+    new Headers({ 'anthropic-ratelimit-unified-7d-utilization': '0.996' }),
+    now,
+  )
+  expect(
+    await f.runtime.publish(receipt, {
+      quota: { ...headers, accountIdentity: uuid2 },
+    }),
+  ).toBe(true)
+
+  const view = await f.runtime.fetchQuota(
+    route,
+    f.usage,
+    undefined,
+    undefined,
+    'background',
+  )
+  const observation = f.runtime.quotaObservations.get(route)
+  expect(observation?.entry.quota.seven_day).toMatchObject({
+    remainingPercent: 50,
+    checkedAt: fetchedAt,
+  })
+  expect(view.seven_day).toMatchObject({
+    remainingPercent: 0,
+    checkedAt: now,
+  })
+  expect(observation?.generalExhausted).toBe(false)
+})
+
+test('a cached insula reading does not clear a newer quota failure', async () => {
+  const f = await fixture(() => [entry(uuid), entry(uuid2)])
+  const route = f.routeOf(uuid2)
+  f.clock.now = now + 1_000
+  const failing: typeof fetch = Object.assign(
+    async () => new Response('unavailable', { status: 500 }),
+    { preconnect: fetch.preconnect },
+  )
+  await expect(f.runtime.fetchQuota(route, failing)).rejects.toThrow()
+  await f.runtime.drainQuotaPublications()
+  const stored = async () => {
+    const state = await readNativeRuntime(
+      f.vaultPaths.runtime,
+      f.vaultPaths.storageId,
+    )
+    return state.status === 'ready' ? state.state.accounts[route] : undefined
+  }
+  const failure = (await stored())?.lastQuotaRefreshError
+  expect(failure?.checkedAt).toBeGreaterThan(fetchedAt)
+  f.clock.now = now + 2_000
+  await f.runtime.fetchQuota(
+    f.routeOf(uuid),
+    f.usage,
+    undefined,
+    undefined,
+    'background',
+  )
+  expect(f.runtime.quotaObservations.has(route)).toBe(false)
+  await f.runtime.fetchQuota(route, f.usage, undefined, undefined, 'admission')
+  expect(f.counts.usage).toEqual([])
+  expect(f.runtime.quotaObservations.get(route)).toMatchObject({
+    entry: { checkedAt: fetchedAt },
+    quotaErrorClearedAt: fetchedAt,
+  })
+  await f.runtime.drainQuotaPublications()
+  expect((await stored())?.lastQuotaRefreshError).toEqual(failure)
 })

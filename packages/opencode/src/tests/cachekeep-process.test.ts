@@ -7,6 +7,7 @@ import {
   CACHE_KEEP_PREWARM_LEAD_MS,
   CACHE_KEEP_TTL_MS,
   CacheKeepStore,
+  type CacheKeepTarget,
   cacheKeepStoreDirectory,
   StickySessionRouter,
   sessionCacheActivity,
@@ -53,6 +54,54 @@ function spawnKeeper(
     },
   }
 }
+
+test('OpenCode 1 waits before dispatching a second restored session at the same time', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'stagger-cachekeep-'))
+  const dataHome = process.env.XDG_DATA_HOME
+  process.env.XDG_DATA_HOME = root
+  const storageId = join(root, 'accounts.json')
+  const secondId = `${SESSION}_second`
+  let now = Date.now()
+  const disposals: Array<() => Promise<void>> = []
+  const start = async () => {
+    const keeper = await openKeeper('opencode1', storageId, root, () => now)
+    disposals.push(keeper.dispose)
+    return keeper
+  }
+  try {
+    const seed = await start()
+    expect(await seed.prepare()).toEqual({ tracked: true })
+    expect(await seed.prepare('Second prefix', secondId)).toEqual({
+      tracked: true,
+    })
+    await seed.dispose()
+
+    const restarted = await start()
+    const targets = Reflect.get(restarted.manager, 'targets') as Map<
+      string,
+      CacheKeepTarget
+    >
+    expect([...targets.keys()].sort()).toEqual([SESSION, secondId])
+    now = Math.max(
+      ...[...targets.values()].map(({ nextPrewarmAt }) => nextPrewarmAt),
+    )
+    const cancelled = AbortSignal.abort()
+    await restarted.stagger!(targets.get(SESSION)!, cancelled)
+    const second = await restarted.stagger!(
+      targets.get(secondId)!,
+      cancelled,
+    ).then(
+      () => 'ready',
+      (error: Error) => error.name,
+    )
+    expect(second).toBe('AbortError')
+  } finally {
+    for (const dispose of disposals.reverse()) await dispose()
+    if (dataHome === undefined) delete process.env.XDG_DATA_HOME
+    else process.env.XDG_DATA_HOME = dataHome
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 const retryCases = (['opencode1', 'opencode2'] as const).flatMap((host) =>
   (['warm', 'expired', 'live response'] as const).map(

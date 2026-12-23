@@ -127,6 +127,8 @@ for (const scenario of [
                     categories: ['anthropic-native'],
                     serves: ['anthropic'],
                     providerIds: [],
+                    chargeBasis: 'unknown',
+                    chargeBasisSource: 'unknown',
                     refreshAdapter: 'anthropic',
                     operations: ['read'],
                     state: 'active',

@@ -84,12 +84,7 @@ const result = (value: unknown): value is NativeCommandApplyResult =>
   Array.isArray(value.menu.sections)
 
 type JsonValue =
-  | null
-  | string
-  | boolean
-  | number
-  | JsonValue[]
-  | { [key: string]: JsonValue }
+  null | string | boolean | number | JsonValue[] | { [key: string]: JsonValue }
 
 let warnedInvalidSidebarField = false
 

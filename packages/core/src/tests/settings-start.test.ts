@@ -199,6 +199,12 @@ for (const host of ['opencode', 'pi'] as const) {
       expect(f.opens()).toBe(0)
       expect(calls.length).toBeGreaterThan(0)
       const allowed = new Set([...Object.values(enrollment), journal])
+      // The spies see the whole process. An earlier test's file lock can still
+      // look for its eviction marker for a few milliseconds after that test.
+      const otherTestsPath = (path: string) =>
+        path.startsWith(join(tmpdir(), '')) &&
+        !path.startsWith(f.root) &&
+        path.includes('.lock.')
       const reads = new Set([
         'access',
         'lstat',
@@ -209,7 +215,9 @@ for (const host of ['opencode', 'pi'] as const) {
       ])
       expect(
         calls.filter(
-          ({ operation, path }) => !reads.has(operation) || !allowed.has(path),
+          ({ operation, path }) =>
+            (!reads.has(operation) || !allowed.has(path)) &&
+            !otherTestsPath(path),
         ),
       ).toEqual([])
     })
@@ -459,11 +467,17 @@ test('a legacy runtime whose service failed to open notices a later move by anot
   expect(f.opens()).toBe(2)
   expect(dump()).toBe(true)
   expect(reader.file()).toBeUndefined()
+  expect(reader.modeStatus(f.target)).toContain(
+    'Settings: using the old settings;',
+  )
   // Another host publishes the file; the next tick adopts it.
   await writeFile(f.target, '{"dump_enabled":false}')
   await ticks.at(-1)!()
   expect(reader.file()).toBe(f.target)
   expect(dump()).toBe(false)
+  expect(reader.modeStatus(f.target).split('\n')[0]).toBe(
+    `Settings: shared file \`${f.target}\``,
+  )
 })
 
 for (const truth of ['legacy', 'user-file'] as const) {
@@ -1370,6 +1384,9 @@ for (const install of ['injected paths', 'a non-default Pi store'] as const) {
       await clock.tick()
     await reader.prepareAction()
     expect(reader.file()).toBeUndefined()
+    expect(reader.modeStatus(target)).toBe(
+      'Settings: using the old settings; this separate install keeps its own settings and does not move them to the shared file',
+    )
     expect(await readFile(target, 'utf8')).toBe(userFile)
     expect(
       await exists(

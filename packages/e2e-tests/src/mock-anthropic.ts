@@ -37,6 +37,7 @@ export type MockResponse =
       partialText?: string
       thinkingText?: string
       handoff?: boolean
+      includeSourceCacheInIterations?: boolean
       usage?: MockUsage
       headers?: Record<string, string>
     }
@@ -409,6 +410,11 @@ function createSseStream(
                       model: response.fromModel,
                       input_tokens: usage.input_tokens,
                       output_tokens: 0,
+                      ...(response.includeSourceCacheInIterations && {
+                        cache_read_input_tokens: usage.cache_read_input_tokens,
+                        cache_creation_input_tokens:
+                          usage.cache_creation_input_tokens,
+                      }),
                     },
                   ]),
               {

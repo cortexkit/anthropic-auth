@@ -4,11 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   type AccountStorage,
-  acquireRefreshFileLock,
+  getAccountStoragePath,
   type OAuthQuotaSnapshot,
   QuotaManager,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 
 function makeQuotaResponse(now: number) {
   return new Response(
@@ -160,6 +161,7 @@ describe('QuotaManager', () => {
     test('a confirmed main retarget cannot return the previous account cache on lock collision', async () => {
       const lock = await acquireRefreshFileLock({
         name: 'opencode-main-quota-refresh',
+        path: getAccountStoragePath(),
         ttlMs: 30_000,
       })
       expect(lock).not.toBeNull()
@@ -200,6 +202,7 @@ describe('QuotaManager', () => {
     test('fallback quota refresh does not call the API while another process holds the account lock', async () => {
       const lock = await acquireRefreshFileLock({
         name: 'opencode-fallback-quota-refresh-fallback-1',
+        path: getAccountStoragePath(),
         ttlMs: 30_000,
       })
       expect(lock).not.toBeNull()
@@ -2048,6 +2051,7 @@ describe('QuotaManager', () => {
       // its fresh header cache without sending a usage request.
       const lock = await acquireRefreshFileLock({
         name: 'opencode-main-quota-refresh',
+        path: getAccountStoragePath(),
         ttlMs: 30_000,
       })
       expect(lock).not.toBeNull()
@@ -2111,7 +2115,7 @@ describe('QuotaManager', () => {
       expect(pushed.quota.extraUsage).toBeUndefined()
     })
 
-    test('header push preserves extraUsage and poll bindingWindow', () => {
+    test('header push preserves extraUsage, and a newer header binding claim replaces the poll one', () => {
       const qm = createQM()
       const extraUsage = {
         used: { amountMinor: 10035, currency: 'USD', exponent: 2 },
@@ -2133,8 +2137,12 @@ describe('QuotaManager', () => {
       const pushed = qm.pushMainFromHeaders('token', headerSnapshot())
 
       expect(pushed.quota.extraUsage).toEqual(extraUsage)
-      expect(pushed.quota.bindingWindow).toBe('claude-weekly-scoped-fable')
-      expect(pushed.quota.bindingWindowSource).toBe('poll')
+      // The header's binding claim is newer than the poll's.
+      expect(pushed.quota.bindingWindow).toBe('five_hour')
+      expect(pushed.quota.bindingWindowSource).toBe('headers')
+      const older = qm.pushMainFromHeaders('token', headerSnapshot(50))
+      expect(older.quota.extraUsage).toEqual(extraUsage)
+      expect(older.quota.bindingWindow).toBe('five_hour')
     })
 
     test('cache seeding restores poll-owned fields before a newer header harvest', () => {
@@ -2190,8 +2198,9 @@ describe('QuotaManager', () => {
 
       expect(pushed.quota.scoped).toEqual(scoped)
       expect(pushed.quota.extraUsage).toEqual(extraUsage)
-      expect(pushed.quota.bindingWindow).toBe('claude-weekly-scoped-fable')
-      expect(pushed.quota.bindingWindowSource).toBe('poll')
+      // The newer header's binding claim replaces the seeded poll's.
+      expect(pushed.quota.bindingWindow).toBe('five_hour')
+      expect(pushed.quota.bindingWindowSource).toBe('headers')
     })
 
     test('poll completion preserves newer header windows while adding scoped limits', async () => {

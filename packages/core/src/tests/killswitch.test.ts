@@ -454,6 +454,33 @@ describe('killswitchPassesPolicy — scoped model dimension', () => {
       killswitchPassesPolicy(quota, storage, undefined, 'claude-sonnet-5'),
     ).toBe(true)
   })
+
+  test('a reset matching scope at floor zero follows the unknown-quota policy', () => {
+    const storage = baseStorage()
+    storage.killswitch = {
+      enabled: true,
+      main: { five_hour: 5, seven_day: 10, scoped: 0 },
+    }
+    const now = Date.now()
+    const modelId = 'claude-fable-5'
+    const quota = {
+      ...healthy5h7d(),
+      scoped: [
+        scopeWindow(
+          80,
+          { name: 'Claude Fable 5', id: modelId },
+          { resetsAt: new Date(now - 60_000).toISOString() },
+        ),
+      ],
+    }
+    expect(
+      killswitchPassesPolicy(quota, storage, undefined, modelId, now),
+    ).toBe(false)
+    storage.quota = { ...storage.quota, failClosedOnUnknownQuota: false }
+    expect(
+      killswitchPassesPolicy(quota, storage, undefined, modelId, now),
+    ).toBe(true)
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -727,19 +754,21 @@ describe('killswitch account floors require quota evidence', () => {
     expect(
       killswitchPassesPolicy({ seven_day: healthy5h7d().seven_day }, storage),
     ).toBe(false)
-    expect(
-      killswitchPassesPolicy(
-        {
-          ...healthy5h7d(),
-          five_hour: {
-            usedPercent: 0,
-            remainingPercent: Number.NaN,
-            checkedAt: Date.now(),
+    for (const remainingPercent of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        killswitchPassesPolicy(
+          {
+            ...healthy5h7d(),
+            five_hour: {
+              usedPercent: 0,
+              remainingPercent,
+              checkedAt: Date.now(),
+            },
           },
-        },
-        storage,
-      ),
-    ).toBe(false)
+          storage,
+        ),
+      ).toBe(false)
+    }
   })
 
   test('unknown quota can fail open only when no account floor is enabled', () => {
@@ -750,6 +779,15 @@ describe('killswitch account floors require quota evidence', () => {
     expect(killswitchPassesPolicy(undefined, storage)).toBe(false)
     storage.killswitch.enabled = false
     expect(killswitchPassesPolicy(undefined, storage)).toBe(true)
+  })
+
+  test('omitted or default unknown-quota policy fails closed without floors', () => {
+    const storage = baseStorage()
+    storage.killswitch = { enabled: true, main: { five_hour: 0, seven_day: 0 } }
+    storage.quota = { enabled: true }
+    expect(killswitchPassesPolicy(undefined, storage)).toBe(false)
+    storage.quota.failClosedOnUnknownQuota = 'default'
+    expect(killswitchPassesPolicy(undefined, storage)).toBe(false)
   })
 
   test('an account override without floors does not inherit the main floor', () => {

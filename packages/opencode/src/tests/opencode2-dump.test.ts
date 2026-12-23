@@ -15,7 +15,6 @@ import {
   createNativeAnthropicAdapter,
   type NativeAnthropicSource,
 } from '../v2/adapter'
-import { createNativeAnthropicSource } from '../v2/source'
 
 type Provenance = { readonly custody: 'local'; readonly receipt: string }
 type Data = NativeAnthropicAttemptData<Provenance>
@@ -24,6 +23,7 @@ type Quota = { readonly unified: string | null }
 const UPSTREAM = 'https://api.anthropic.com/v1/messages'
 const IDENTITY = {
   deviceId: 'd'.repeat(64),
+  accountIdentity: '6f1d1c2e-0000-4000-8000-00000000a11c',
   accountUuid: '6f1d1c2e-0000-4000-8000-00000000a11c' as never,
   sessionId: '11111111-2222-4333-8444-555555555555' as never,
 }
@@ -576,23 +576,6 @@ describe('opencode2 request dumps', () => {
     } finally {
       native.dispose()
     }
-  })
-
-  test('v2 source reads the dump switch from persisted settings', async () => {
-    const runtime = {
-      read: async () => ({
-        mode: 'local',
-        settings: { dump: { enabled: true } },
-        accounts: [],
-        policyStorage: { dump: { enabled: true } },
-      }),
-    } as unknown as Parameters<typeof createNativeAnthropicSource>[0]['runtime']
-    const source = createNativeAnthropicSource({
-      runtime,
-      paths: {} as never,
-      requestOptions: () => ({}),
-    })
-    await expect(source.isDumpEnabled?.()).resolves.toBe(true)
   })
 
   test('cachekeep prewarm writes a cachekeep-tagged dump', async () => {

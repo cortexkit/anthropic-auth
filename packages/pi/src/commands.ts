@@ -13,6 +13,7 @@ import {
 import { type ExtensionAPI, getAgentDir } from '@earendil-works/pi-coding-agent'
 import { queuePiLaneStart } from './lane-start.ts'
 import { getPiAccountStoragePath } from './paths.ts'
+import { CORTEXKIT_ANTHROPIC_MESSAGES_API } from './provider-api.ts'
 import { forgetPiRefusalRoute, piRefusalRoundStatus } from './stream.ts'
 
 /** Backend callbacks use native authority; the renderer never receives credentials. */
@@ -70,7 +71,7 @@ export function registerCommands(pi: ExtensionAPI, backend: PiNativeCommands) {
       const queueLaneStart = () => {
         if (
           ctx.model?.provider !== 'anthropic' ||
-          ctx.model.api !== 'anthropic-messages'
+          ctx.model.api !== CORTEXKIT_ANTHROPIC_MESSAGES_API
         )
           throw new Error('Lane start requires an active Claude model')
         pi.sendUserMessage(queuePiLaneStart(sessionId), {

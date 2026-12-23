@@ -41,6 +41,7 @@ export type ShowMenuStatus = (
   view: {
     readonly title: string
     readonly lines: readonly string[]
+    readonly notices?: readonly string[]
     readonly readQuota?: (signal: AbortSignal) => Promise<SidebarState>
   },
   signal: AbortSignal,
@@ -172,24 +173,51 @@ export async function setupAnthropicTui(
         })
         if (value === undefined) return undefined
         values[knob.id] = value
-      } else {
-        const value =
-          knob.kind === 'text' && knob.masked
-            ? await hiddenEntry(knob.label)
-            : await ctx.ui.dialog.prompt({
+      } else if (knob.kind === 'number') {
+        while (active) {
+          const typed = await ctx.ui.dialog.prompt({
+            title: knob.label,
+            value: knob.value === undefined ? undefined : String(knob.value),
+          })
+          if (typed === undefined || !active) return undefined
+          const text = typed.trim()
+          if (!text) {
+            if (knob.required) {
+              await ctx.ui.dialog.alert({
                 title: knob.label,
-                value:
-                  knob.value === undefined ? undefined : String(knob.value),
-                placeholder:
-                  knob.kind === 'text' ? knob.placeholder : undefined,
+                message: `${knob.label} is required.`,
               })
+              continue
+            }
+            values[knob.id] = null
+            break
+          }
+          const value = Number(text)
+          if (
+            !Number.isFinite(value) ||
+            (knob.min !== undefined && value < knob.min) ||
+            (knob.max !== undefined && value > knob.max)
+          ) {
+            await ctx.ui.dialog.alert({
+              title: knob.label,
+              message: `${knob.label} needs a number in range.`,
+            })
+            continue
+          }
+          values[knob.id] = value
+          break
+        }
+        if (!active) return undefined
+      } else {
+        const value = knob.masked
+          ? await hiddenEntry(knob.label)
+          : await ctx.ui.dialog.prompt({
+              title: knob.label,
+              value: knob.value === undefined ? undefined : String(knob.value),
+              placeholder: knob.placeholder,
+            })
         if (value === undefined) return undefined
-        values[knob.id] =
-          value === '' && !knob.required
-            ? null
-            : knob.kind === 'number'
-              ? Number(value)
-              : value
+        values[knob.id] = value === '' && !knob.required ? null : value
       }
     }
     return values
@@ -209,7 +237,10 @@ export async function setupAnthropicTui(
       message: `${SIGN_IN_FALLBACK_INSTRUCTIONS}\n\n${url}\n`,
     })
   }
-  async function showStatus(sessionId: string, section: MenuSection) {
+  async function showStatus(
+    sessionId: string,
+    section: MenuSection & { readonly notices?: unknown },
+  ) {
     const title = `${section.title} status`
     if (options.showStatus) {
       try {
@@ -219,6 +250,9 @@ export async function setupAnthropicTui(
             title,
             lines: section.lines,
             ...(section.slot === 'quota' && {
+              notices: Array.isArray(section.notices)
+                ? section.notices.filter((line) => typeof line === 'string')
+                : [],
               readQuota: (signal: AbortSignal) =>
                 rpc.sidebar({ sessionId }, { signal, location: ctx.location }),
             }),

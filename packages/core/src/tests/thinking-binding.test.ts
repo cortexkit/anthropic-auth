@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test'
+import { selectClaudeCodeBetas } from '../claude-code.ts'
 import {
   applyThinkingBindingControls,
   getThinkingPrefixMismatchBehavior,
   hasReplayableThinkingBlocks,
   hasThinkingBindingControls,
+  THINKING_BINDING_CONTROLS_BETA,
 } from '../thinking-binding.ts'
 
 const bodyWith = (model: string, block?: Record<string, unknown>) => ({
@@ -25,6 +27,38 @@ const bodyWith = (model: string, block?: Record<string, unknown>) => ({
         ]
       : []),
   ],
+})
+
+test.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
+  '%s defaults to dropping a mismatched thinking block unless error is selected',
+  (model) => {
+    const signed = { type: 'thinking', thinking: 'plan', signature: 'sig-1' }
+    const body = bodyWith(model, signed)
+    expect(applyThinkingBindingControls(body)).toBe(true)
+    expect(body.thinking.block_binding).toEqual({
+      prefix_mismatch_behavior: 'drop_block',
+    })
+    expect(selectClaudeCodeBetas(body).split(',')).toContain(
+      THINKING_BINDING_CONTROLS_BETA,
+    )
+
+    const explicitError = bodyWith(model, signed)
+    expect(applyThinkingBindingControls(explicitError, 'error')).toBe(true)
+    expect(explicitError.thinking.block_binding).toEqual({
+      prefix_mismatch_behavior: 'error',
+    })
+    expect(applyThinkingBindingControls(bodyWith(model))).toBe(false)
+  },
+)
+
+test('Opus 5.5 still leaves replay behavior to the account by default', () => {
+  const body = bodyWith('claude-opus-5-5', {
+    type: 'thinking',
+    thinking: 'plan',
+    signature: 'sig-1',
+  })
+  expect(applyThinkingBindingControls(body)).toBe(false)
+  expect(body.thinking.block_binding).toBeUndefined()
 })
 
 describe('Fable 5.1 thinking binding controls', () => {

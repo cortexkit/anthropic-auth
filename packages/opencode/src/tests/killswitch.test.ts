@@ -744,19 +744,15 @@ describe('resolveScopedDrivenBlock', () => {
         remainingPercent: 10,
         checkedAt: Date.now(),
       },
-      scoped: [
-        {
-          ...fableWindow(0),
-          remainingPercent: Number.NaN,
-        },
-      ],
     }
-    const result = resolveScopedDrivenBlock({
-      mainQuota,
-      requestModelId: 'claude-fable-5',
-      storage,
-    })
-    expect(result.isScopedDriven).toBe(false)
+    for (const remainingPercent of [Number.NaN, Number.NEGATIVE_INFINITY]) {
+      const result = resolveScopedDrivenBlock({
+        mainQuota: { ...mainQuota, scoped: [fableWindow(remainingPercent)] },
+        requestModelId: 'claude-fable-5',
+        storage,
+      })
+      expect(result.isScopedDriven).toBe(false)
+    }
   })
 
   // Regression for FINDING 2: when BOTH 5h/7d AND the Fable window are

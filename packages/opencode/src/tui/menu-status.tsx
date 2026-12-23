@@ -190,6 +190,8 @@ export function QuotaStatus(props: {
 export interface MenuStatusView {
   readonly title: string
   readonly lines: readonly string[]
+  /** Notices carried by the menu for the rich quota view; the fallback already has them. */
+  readonly notices?: readonly string[]
   /**
    * Reads the sidebar's quota state; given for the Quota section only, whose
    * view then draws account blocks instead of the text.
@@ -277,12 +279,21 @@ export function showMenuStatusDialog(
               }
             >
               {(ready: () => ReadyQuota) => (
-                <QuotaStatus
-                  state={ready().state}
-                  prefs={ready().prefs}
-                  theme={theme()}
-                  now={Date.now()}
-                />
+                <>
+                  <QuotaStatus
+                    state={ready().state}
+                    prefs={ready().prefs}
+                    theme={theme()}
+                    now={Date.now()}
+                  />
+                  <Show when={view.notices?.length}>
+                    <box flexDirection='column' marginTop={1}>
+                      <For each={view.notices}>
+                        {(notice) => <text fg={theme().text}>{notice}</text>}
+                      </For>
+                    </box>
+                  </Show>
+                </>
               )}
             </Show>
           </Show>

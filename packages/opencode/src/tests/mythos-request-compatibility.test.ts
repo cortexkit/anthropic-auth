@@ -82,7 +82,12 @@ test('existing model request bytes change only for explicit Mythos 5.1 binding',
   const before = JSON.parse(readFileSync(baselinePath, 'utf8')) as typeof after
   // Opus 4.8 was added to record fallback context limits, without changing request shaping.
   expect(
-    Object.keys(after).filter((model) => model !== 'claude-opus-4-8'),
+    Object.keys(after).filter(
+      (model) =>
+        model !== 'claude-opus-4-8' &&
+        model !== 'claude-opus-5-6' &&
+        model !== 'claude-sonnet-5-6',
+    ),
   ).toEqual(Object.keys(before))
   for (const [model, shapes] of Object.entries(before)) {
     for (const [shape, body] of Object.entries(shapes)) {

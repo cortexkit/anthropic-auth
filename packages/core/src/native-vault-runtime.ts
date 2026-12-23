@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { lstat } from 'node:fs/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 import type { ClaustrumClientOptions } from '@cortexkit/claustrum-client'
 import {
   acceptAccount,
@@ -16,17 +18,16 @@ import {
   SAFETY_POLL_MS,
 } from '@cortexkit/common-auth/claustrum'
 import { SubcClient } from '@cortexkit/subc-client'
+import { personUuidOf, sameAccount } from './account-identity.ts'
 import {
   fetchOAuthQuotaSnapshot,
   type OAuthAccountProfile,
   type OAuthQuotaSnapshot,
   type PrimeUsageDelta,
-  quotaSnapshotCheckedAt,
 } from './accounts.ts'
 import { getHostClaustrumEnrollmentPaths } from './claustrum-enrollment.ts'
 import {
   type InsulaClaudeQuota,
-  mergeInsulaQuota,
   normalizeInsulaClaudeQuota,
 } from './insula-quota.ts'
 import { logger } from './logger.ts'
@@ -36,15 +37,18 @@ import {
   captureNativePlainData,
   NATIVE_PRIMARY_CREDENTIAL_ID,
   type NativeAccountMetadataPatch,
+  type NativeVaultPrimaryPin,
   nativeAccountCanServe,
   nativeAccountReadError,
   nativeQuotaFailure,
   nativeVaultPrimaryPin,
   nativeVaultPrimaryRow,
+  rebindVaultEntry,
 } from './native-account-view.ts'
 import {
   createNativeCustody,
   type NativeCustody,
+  type NativeCustodyAuthorizeOptions,
   type NativeCustodyClient,
   NativeCustodyError,
   type NativeCustodyInventory,
@@ -63,6 +67,7 @@ import { fromNativeQuotaMap, nativeQuotaCodec } from './native-quota-codec.ts'
 import {
   NativeQuotaObservations,
   nativePollQuotaGenerallyExhausted,
+  nativeVaultQuotaLineage,
 } from './native-quota-observations.ts'
 import {
   buildNativeVaultRosterSeed,
@@ -100,10 +105,12 @@ import {
 import type { NativeVaultPaths } from './native-vault-paths.ts'
 import { nativeVaultPaths } from './native-vault-paths.ts'
 import { nativeVaultFileAbsent } from './native-vault-seed.ts'
+import { createNativeVaultUsage } from './native-vault-usage.ts'
 import { fetchOAuthAccountProfile } from './oauth-profile.ts'
 import { NativeAuthorityError } from './pool-authority.ts'
 import type { NativePoolPaths } from './pool-paths.ts'
 import { createNativePoolStore } from './pool-store.ts'
+import { joinQuota, quotaAccountsConflict } from './quota-join.ts'
 import {
   type QuotaReadingPurpose,
   QuotaRefreshDeferred,
@@ -123,8 +130,8 @@ export interface NativeVaultRuntimeOptions {
   now?: () => number
   onLockEvent?: (event: NativeLockEvent) => void
   /**
-   * Timer functions for custody probes, watch retries, Insula's minute
-   * watchdog and the roster shutdown grace. Defaults to the global ones.
+   * Timer functions for custody probes, watch and usage retries, Insula's
+   * minute watchdog and the roster shutdown grace. Defaults to the global ones.
    */
   setTimeout?: typeof globalThis.setTimeout
   clearTimeout?: typeof globalThis.clearTimeout
@@ -156,6 +163,27 @@ export interface NativeVaultRuntimeOptions {
  */
 export type NativeVaultQuotaPurpose = QuotaReadingPurpose | 'background-cache'
 
+const RUNTIME_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000
+const DEPARTED_RUNTIME_RETENTION_MS = 30 * RUNTIME_PRUNE_INTERVAL_MS
+
+function rosterAllowsRuntimePrune(
+  roster: NativeVaultRosterDocument | undefined,
+): roster is NativeVaultRosterDocument {
+  return roster?.complete === true && !roster.rows.some((row) => row.stale)
+}
+
+function departedRuntimeEntryIsOld(entry: NativeRuntimeEntry, cutoff: number) {
+  return (
+    entry.binding.kind === 'custody' &&
+    [
+      entry.lastUsed,
+      entry.quota?.anthropic.checkedAt,
+      entry.quotaErrorClearedAt,
+      entry.prime?.since,
+    ].every((timestamp) => timestamp === undefined || timestamp < cutoff)
+  )
+}
+
 export interface NativeVaultWatchOptions {
   intervalMs: number
   onRefresh?: () => void | Promise<void>
@@ -170,11 +198,7 @@ export interface NativeVaultWatch {
 
 /** Send classes that may replay once after a vault credential's 401, named in diagnostics. */
 export type NativeScoped401Site =
-  | 'model'
-  | 'model-relay'
-  | 'cachekeep'
-  | 'prime'
-  | 'quota-profile'
+  'model' | 'model-relay' | 'cachekeep' | 'prime' | 'quota-profile'
 
 export type NativeProfilePersistence = 'saved' | 'refused' | 'failed'
 
@@ -227,7 +251,9 @@ export function nativeDisplayProfile(
         (error: unknown): NativeProfilePersistence =>
           error instanceof NativeCustodyError ||
           error instanceof NativeAuthorityError ||
-          (error instanceof NativeRuntimeError && error.code !== 'runtime-io')
+          (error instanceof NativeRuntimeError &&
+            error.code !== 'runtime-io' &&
+            error.code !== 'runtime-busy')
             ? 'refused'
             : 'failed',
       ),
@@ -248,15 +274,26 @@ export interface NativeVaultRuntime {
     routeId: string,
     credentialId: string | undefined,
     accountIdentity: string | undefined,
+    roster: NativeVaultRosterDocument | undefined,
+    pin: NativeVaultPrimaryPin | undefined,
   ): string | undefined
+  pendingQuotaFailure(
+    routeId: string,
+    credentialId: string | undefined,
+    accountIdentity: string | undefined,
+  ): NativeAccountMetadataPatch['lastQuotaRefreshError']
   /** Subscribe to one discovery loop; notifications contain no credential material. */
   watch(options: NativeVaultWatchOptions): NativeVaultWatch
   initializeSettings(): Promise<void>
   read(): Promise<NativeVaultRosterDocument | undefined>
-  refresh(signal?: AbortSignal): Promise<NativeVaultRosterDocument | undefined>
+  refresh(
+    signal?: AbortSignal,
+    admission?: 'cold' | 'ready',
+  ): Promise<NativeVaultRosterDocument | undefined>
   authorize(
     routeId: string,
     signal?: AbortSignal,
+    options?: NativeCustodyAuthorizeOptions,
   ): Promise<NativeCustodyReceipt>
   reportFailure(
     receipt: NativeCustodyReceipt,
@@ -280,12 +317,14 @@ export interface NativeVaultRuntime {
     patch: NativeAccountMetadataPatch,
     signal?: AbortSignal,
   ): Promise<boolean>
+  /** `onPollReply` sees only this call's usage reading, not the joined view. */
   fetchQuota(
     routeId: string,
     fetchImpl?: typeof fetch,
     signal?: AbortSignal,
     dispatch?: QuotaRequestDispatch,
     purpose?: NativeVaultQuotaPurpose,
+    onPollReply?: (reply: OAuthQuotaSnapshot) => void,
   ): Promise<OAuthQuotaSnapshot>
   fetchProfile(
     routeId: string,
@@ -377,6 +416,7 @@ export async function publishNativeVaultRuntimeSeed(
 }
 
 const NATIVE_VAULT_CONNECT_TIMEOUT_MS = 2_000
+export const NATIVE_VAULT_REQUEST_DEADLINE_MS = 2_000
 const ROSTER_SHUTDOWN_GRACE_MS = 1_000
 
 /**
@@ -422,6 +462,10 @@ export async function discoverNativeVaultInventory(
     readToken: options.readToken,
     now: options.now,
     env,
+    logger: {
+      warn: (message, data) => logger.warn('claustrum', message, data),
+      debug: () => {},
+    },
     connect:
       options.connect ??
       (() => connectNativeVaultScopedClient(connectionFile, options.identity)),
@@ -462,8 +506,20 @@ export function createNativeVaultRuntime(
   // notice that carries it runs no discovery. Tracked here rather than left
   // to custody, because a refresh can adopt a roster a peer process listed.
   let rosterView: string | undefined
+  let foregroundDelay = 0
+  let foregroundRetryAt = 0
+  let foregroundEpoch = 0
+  let foregroundWake = new AbortController()
+  let enrollmentStamp: string | undefined
+  function resetForegroundRetry() {
+    foregroundEpoch++
+    foregroundDelay = 0
+    foregroundRetryAt = 0
+    foregroundWake.abort()
+    foregroundWake = new AbortController()
+  }
   let insulaTransportEpoch = 0
-  const newCustody = () =>
+  const newCustody = (hosted: boolean) =>
     createNativeCustody({
       host: options.host,
       readToken: options.readToken,
@@ -475,21 +531,24 @@ export function createNativeVaultRuntime(
       env,
       setTimeout: options.setTimeout,
       clearTimeout: options.clearTimeout,
-      logger: isVaultHosted()
-        ? {
-            warn: (message) => logger.warn('claustrum', message),
-            debug: (message) => logger.debug('claustrum', message),
-          }
-        : undefined,
+      logger: {
+        warn: (message, data) => logger.warn('claustrum', message, data),
+        info: (message, data) => logger.info('claustrum', message, data),
+        debug: (message) => {
+          if (hosted) logger.debug('claustrum', message)
+        },
+      },
       onConnectionChanged: () => {
+        resetForegroundRetry()
         insulaTransportEpoch++
         insula?.release()
         insula = undefined
       },
     })
-  let custody = newCustody()
   let custodyHosted = isVaultHosted()
+  let custody = newCustody(custodyHosted)
   function closeCustody() {
+    resetForegroundRetry()
     // Closing the custody also stops its roster watch.
     closeRosterWatch()
     try {
@@ -499,7 +558,12 @@ export function createNativeVaultRuntime(
       insula = undefined
     }
   }
-  function retainRoster(roster: NativeVaultRosterDocument | undefined) {
+  function retainRoster(
+    roster: NativeVaultRosterDocument | undefined,
+    published = false,
+  ) {
+    if (roster?.view && (published || roster.view !== rosterView))
+      resetForegroundRetry()
     rosterView = roster?.view
     custody.retain(
       (roster?.rows ?? []).map((row) => ({
@@ -533,7 +597,7 @@ export function createNativeVaultRuntime(
   const unwatchAuthority = watchNativeVaultAuthority({
     roster: paths.roster,
     tokenPath,
-    retain: retainRoster,
+    retain: (roster) => retainRoster(roster, true),
     close: closeCustody,
     isHosted: () => isVaultHosted(),
   })
@@ -706,8 +770,25 @@ export function createNativeVaultRuntime(
   >()
   const retryUsed = new WeakSet<NativeCustodyReceipt>()
   const versions = new Map<string, number>()
+  // Record versions count per credential, and one login can be named by its
+  // person id or by its person and organization, so both share one key.
+  const versionKey = (
+    routeId: string,
+    credentialId: string | undefined,
+    accountIdentity: string | undefined,
+  ) =>
+    JSON.stringify([
+      routeId,
+      credentialId,
+      accountIdentity && personUuidOf(accountIdentity),
+    ])
   const reservedRouteIds = new Set<string>(['main'])
-  let refreshing: Promise<NativeVaultRosterDocument | undefined> | undefined
+  let refreshing:
+    | {
+        foreground: boolean
+        work: Promise<NativeVaultRosterDocument | undefined>
+      }
+    | undefined
   const watchers = new Set<NativeVaultWatchOptions>()
   let pollReady: Promise<void> | undefined
   let polling: Promise<void> | undefined
@@ -810,8 +891,9 @@ export function createNativeVaultRuntime(
         ),
       )
       if (shutdown.signal.aborted || !allowed.some(Boolean)) return
-      const roster = await runtime.refresh(shutdown.signal)
+      const roster = await refreshDiscovery('poll')
       if (shutdown.signal.aborted) return store.close()
+      if (roster === null) return
       // Watch while vault custody is active; a refresh outside it (the host
       // left the vault) returns no roster, and the watch is closed.
       if (roster) openRosterWatch()
@@ -849,6 +931,196 @@ export function createNativeVaultRuntime(
     )
       throw new NativeCustodyError('route-unavailable')
   }
+  async function observeEnrollment(signal: AbortSignal) {
+    if (custodyHosted) return
+    // Enrollment replaces the token file atomically. Observe its identity
+    // without keeping a copy of the bearer or treating metadata as authority.
+    const stamp = await lstat(tokenPath, { bigint: true }).then(
+      (stat) => `${stat.dev}:${stat.ino}:${stat.ctimeNs}`,
+      () => undefined,
+    )
+    check(signal)
+    if (stamp !== enrollmentStamp) {
+      enrollmentStamp = stamp
+      resetForegroundRetry()
+    }
+  }
+
+  let lastPruneAt: number | undefined
+
+  function scheduleRuntimePrune(roster: NativeVaultRosterDocument | undefined) {
+    const now = clock()
+    if (
+      shutdown.signal.aborted ||
+      (lastPruneAt !== undefined &&
+        now - lastPruneAt < RUNTIME_PRUNE_INTERVAL_MS) ||
+      !rosterAllowsRuntimePrune(roster)
+    )
+      return
+
+    lastPruneAt = now
+    const present = new Set(roster.rows.map((row) => row.routeId))
+    const owner = custody
+    const generation = owner.generation ?? 0
+    const cutoff = now - DEPARTED_RUNTIME_RETENTION_MS
+    const mayRemove = (id: string, entry: NativeRuntimeEntry) =>
+      !present.has(id) && departedRuntimeEntryIsOld(entry, cutoff)
+    void quotaObservations.trackPublication((signal) =>
+      withDetachedNativeLocks(async () => {
+        // Avoid taking the runtime lock or staging a file if there is no work.
+        // Recompute the candidates from the locked document before any deletion.
+        const read = await readNativeRuntime(paths.runtime, paths.storageId)
+        if (
+          read.status !== 'ready' ||
+          !Object.entries(read.state.accounts).some(([id, entry]) =>
+            mayRemove(id, entry),
+          )
+        )
+          return
+        const removed = new Set<string>()
+        await updateNativeRuntimeOptional(
+          paths.runtime,
+          paths.storageId,
+          (current) => {
+            for (const [id, entry] of Object.entries(current.accounts)) {
+              if (!mayRemove(id, entry)) continue
+              removed.add(id)
+              delete current.accounts[id]
+            }
+            return current
+          },
+          {
+            onLockEvent: options.onLockEvent,
+            signal,
+            beforeCommit: () => assertCustodyOwner(owner, generation),
+            beforeRename: async () => {
+              if (removed.size === 0) return 'skip'
+              await requireActive()
+              await relocation.assertNotRelocated()
+              // Discovery can publish independently of runtime writers. A
+              // route that rejoined must keep its row, along with all others
+              // in this staged prune.
+              const current = await readVaultRoster(paths.roster)
+              return rosterAllowsRuntimePrune(current) &&
+                !current.rows.some((row) => removed.has(row.routeId))
+                ? 'publish'
+                : 'skip'
+            },
+          },
+        )
+      }),
+    )
+  }
+
+  function startDiscovery(foreground: boolean) {
+    const epoch = foregroundEpoch
+    let listed = false
+    observeLock?.({
+      type: 'acquiring',
+      name: 'claustrum-roster',
+      path: paths.roster,
+    })
+    const work = refreshVaultRoster({
+      path: paths.roster,
+      custody: options.discover ? { discover: options.discover } : custody,
+      signal: shutdown.signal,
+      onInventory: () => {
+        listed = true
+      },
+      // Recheck custody under the roster write lock before staging a new
+      // roster; returning false publishes nothing.
+      isActive: async () => {
+        const allowed = (await active()) && !(await relocation.isRelocated())
+        assertHostAuthorityStable()
+        return allowed
+      },
+      // The vault can start to list a login under a longer account id. Without
+      // this comparison it would lose its route id, order and off switch.
+      projection: () => ({ reservedRouteIds, sameAccount }),
+    })
+      .then(async (roster) => {
+        retainNativeVaultRoster(paths.roster, roster)
+        // Save the primary account selection once per discovery, not once per
+        // caller waiting for it.
+        await publishPrimaryPin(shutdown.signal)
+        if (listed) scheduleRuntimePrune(roster)
+        return roster
+      })
+      .catch((error) => {
+        if (
+          attempt.foreground &&
+          foregroundEpoch === epoch &&
+          !shutdown.signal.aborted
+        ) {
+          foregroundDelay = Math.min(
+            foregroundDelay ? foregroundDelay * 2 : 250,
+            5000,
+          )
+          foregroundRetryAt = clock() + foregroundDelay
+        }
+        throw error
+      })
+      .finally(() => {
+        refreshing = undefined
+      })
+    const attempt = { foreground, work }
+    return attempt
+  }
+
+  async function refreshDiscovery(
+    caller: 'cold' | 'ready' | 'authorize' | 'explicit' | 'poll',
+    signal?: AbortSignal,
+  ) {
+    const combined = signalFor(signal)
+    if (!(await waitFor(active(), combined))) return undefined
+    const foreground = caller !== 'explicit' && caller !== 'poll'
+    for (;;) {
+      await waitFor(observeEnrollment(combined), combined)
+      check(combined)
+      let attempt = refreshing
+      const coolingDown = foregroundRetryAt > clock()
+      // A skipped tick must leave the current watch and observers alone.
+      if (!attempt && caller === 'poll' && coolingDown) return null
+      if (
+        !attempt &&
+        (caller === 'cold' || caller === 'authorize' || coolingDown)
+      ) {
+        const wake = foregroundWake.signal
+        const roster = await waitFor(readVaultRoster(paths.roster), combined)
+        check(combined)
+        // A discovery that started during the read may already have written
+        // the roster, but it still needs to publish the primary pin.
+        attempt = refreshing
+        if (!attempt) {
+          retainRoster(roster)
+          if (roster?.view) return roster
+          // In-process publication wakes us immediately. Re-read occasionally
+          // for a peer process's publication or an enrollment replacement.
+          const ms = Math.min(100, foregroundRetryAt - clock())
+          if (ms > 0) {
+            await sleep(ms, undefined, {
+              signal: AbortSignal.any([wake, combined]),
+            }).catch(() => check(combined))
+            continue
+          }
+        }
+      }
+      // Abort only this caller's wait; shared discovery may still be needed by
+      // another request or the background watcher.
+      if (!attempt) {
+        attempt = startDiscovery(foreground)
+        refreshing = attempt
+      }
+      if (foreground) attempt.foreground = true
+      try {
+        return await waitFor(attempt.work, combined)
+      } catch (error) {
+        if (caller !== 'cold' || combined.aborted || !foregroundDelay)
+          throw error
+      }
+    }
+  }
+
   function signalFor(signal?: AbortSignal) {
     check(signal)
     return AbortSignal.any([shutdown.signal, ...(signal ? [signal] : [])])
@@ -863,7 +1135,7 @@ export function createNativeVaultRuntime(
     if (hosted !== custodyHosted || custody.closed) {
       closeCustody()
       custodyHosted = hosted
-      if (mode === 'claustrum') custody = newCustody()
+      if (mode === 'claustrum') custody = newCustody(hosted)
     }
     return mode === 'claustrum'
   }
@@ -890,12 +1162,13 @@ export function createNativeVaultRuntime(
           (row.credentialId === NATIVE_PRIMARY_CREDENTIAL_ID ||
             row.aliases?.includes(NATIVE_PRIMARY_CREDENTIAL_ID)) &&
           row.credentialType === 'oauth' &&
-          !row.stale &&
           !row.unclaimed &&
           typeof row.accountIdentity === 'string' &&
           row.accountIdentity.length > 0,
       )
     const primary = primaryFor(roster)
+    // A retained default is not evidence that the primary left or changed.
+    if (primary?.stale) return
     const read = await store.readSettings()
     if (read.status !== 'ready') throw new NativeCustodyError('invalid-state')
     const previous = nativeVaultPrimaryPin(read.settings)
@@ -912,6 +1185,7 @@ export function createNativeVaultRuntime(
       await requireActive(signal)
       const pinned = primaryFor(await readVaultRoster(paths.roster))
       if (
+        pinned?.stale ||
         pinned?.routeId !== primary?.routeId ||
         pinned?.accountIdentity !== primary?.accountIdentity
       )
@@ -950,6 +1224,16 @@ export function createNativeVaultRuntime(
     })
   }
 
+  function resolveRow(
+    roster: NativeVaultRosterDocument | undefined,
+    routeId: string,
+    pin: NativeVaultPrimaryPin | undefined,
+  ) {
+    return routeId === 'main' || routeId === pin?.routeId
+      ? nativeVaultPrimaryRow(roster, pin)
+      : roster?.rows.find((row) => row.routeId === routeId)
+  }
+
   async function rowFor(
     roster: NativeVaultRosterDocument | undefined,
     routeId: string,
@@ -957,10 +1241,7 @@ export function createNativeVaultRuntime(
     const settings = await readNativePoolSettings(store.readSettings())
     if (settings.status !== 'ready')
       throw new NativeCustodyError('invalid-state')
-    const pin = nativeVaultPrimaryPin(settings.settings)
-    return routeId === 'main' || routeId === pin?.routeId
-      ? nativeVaultPrimaryRow(roster, pin)
-      : roster?.rows.find((row) => row.routeId === routeId)
+    return resolveRow(roster, routeId, nativeVaultPrimaryPin(settings.settings))
   }
   function requireIssued(receipt: NativeCustodyReceipt) {
     check()
@@ -970,24 +1251,69 @@ export function createNativeVaultRuntime(
     return route
   }
   const quotaObservations = new NativeQuotaObservations()
+  const usage = createNativeVaultUsage({
+    setTimeout: options.setTimeout,
+    clearTimeout: options.clearTimeout,
+    recencyOnly,
+    write: mutateReceipt,
+    sameAuthority(a, b) {
+      const left = issued.get(a)
+      const right = issued.get(b)
+      return (
+        !!left &&
+        !!right &&
+        left.logicalId === right.logicalId &&
+        sameAccount(
+          a.assertedAccountIdentity ?? '',
+          b.assertedAccountIdentity ?? '',
+        ) &&
+        left.owner === right.owner &&
+        left.generation === right.generation
+      )
+    },
+    track: (work) => quotaObservations.trackPublication(work),
+    dropped: (count) => quotaObservations.countDroppedPublications(count),
+  })
   const runtime: NativeVaultRuntime = {
     quotaObservations,
     drainQuotaPublications: () =>
       waitForNativeUsageDrain(quotaObservations.drain()),
-    quotaLineage(routeId, credentialId, accountIdentity) {
+    quotaLineage(routeId, credentialId, accountIdentity, roster, pin) {
       if (!credentialId || !accountIdentity) return undefined
-      const key = JSON.stringify([routeId, credentialId, accountIdentity])
-      let version = versions.get(key)
-      if (version === undefined && routeId === 'main') {
-        for (const [key, candidate] of versions) {
-          const [, id, identity] = JSON.parse(key)
-          if (id === credentialId && identity === accountIdentity)
-            version = Math.max(version ?? 0, candidate)
-        }
-      }
+      const row = resolveRow(roster, routeId, pin)
+      if (
+        !row?.accountIdentity ||
+        !sameAccount(row.accountIdentity, accountIdentity) ||
+        (row.credentialId !== credentialId &&
+          !row.aliases?.includes(credentialId))
+      )
+        return undefined
+      const version =
+        versions.get(versionKey(routeId, credentialId, accountIdentity)) ??
+        (routeId !== row.routeId
+          ? versions.get(versionKey(row.routeId, credentialId, accountIdentity))
+          : undefined)
       return version === undefined
         ? undefined
-        : JSON.stringify([credentialId, accountIdentity, version])
+        : nativeVaultQuotaLineage({
+            credentialId,
+            accountIdentity,
+            recordVersion: version,
+          })
+    },
+    pendingQuotaFailure(routeId, credentialId, accountIdentity) {
+      const key = versionKey(routeId, credentialId, accountIdentity)
+      const version = versions.get(key)
+      if (version === undefined) return undefined
+      return usage.quotaFailure(JSON.stringify([key, version]), (receipt) => {
+        const route = issued.get(receipt)
+        return (
+          !!route &&
+          route.owner === custody &&
+          !custody.closed &&
+          route.generation === (custody.generation ?? 0)
+        )
+      })
     },
     watch(options) {
       check()
@@ -1021,49 +1347,31 @@ export function createNativeVaultRuntime(
       check()
       return roster
     },
-    async refresh(signal) {
-      check(signal)
-      if (!(await active())) return undefined
-      check(signal)
-      // Abort this caller's wait, not the discovery operation: another caller
-      // may still need the result of that shared operation.
-      if (!refreshing)
-        observeLock?.({
-          type: 'acquiring',
-          name: 'claustrum-roster',
-          path: paths.roster,
-        })
-      refreshing ??= refreshVaultRoster({
-        path: paths.roster,
-        custody: options.discover ? { discover: options.discover } : custody,
-        signal: shutdown.signal,
-        // Common-auth asks again under the roster write lock before it stages
-        // a new roster; false there publishes nothing.
-        isActive: async () => {
-          const allowed = (await active()) && !(await relocation.isRelocated())
-          assertHostAuthorityStable()
-          return allowed
-        },
-        projection: () => ({ reservedRouteIds }),
-      })
-        .then(async (roster) => {
-          retainNativeVaultRoster(paths.roster, roster)
-          // Publish the primary account pin once for the shared discovery refresh,
-          // rather than once for each caller waiting for that refresh.
-          await publishPrimaryPin(shutdown.signal)
-          return roster
-        })
-        .finally(() => {
-          refreshing = undefined
-        })
-      return waitFor(refreshing, signalFor(signal))
+    async refresh(signal, admission) {
+      return (
+        (await refreshDiscovery(admission ?? 'explicit', signal)) ?? undefined
+      )
     },
-    async authorize(logicalId, signal) {
+    async authorize(logicalId, signal, authorizeOptions) {
       const combined = signalFor(signal)
       await requireActive(combined)
-      const roster =
-        (await readVaultRoster(paths.roster)) ??
-        (await runtime.refresh(combined))
+      let roster: NativeVaultRosterDocument | undefined =
+        (await readVaultRoster(paths.roster)) ?? undefined
+      if (!roster) {
+        const deadline = AbortSignal.timeout(NATIVE_VAULT_REQUEST_DEADLINE_MS)
+        try {
+          roster =
+            (await refreshDiscovery(
+              'authorize',
+              AbortSignal.any([combined, deadline]),
+            )) ?? undefined
+        } catch (error) {
+          check(combined)
+          if (deadline.aborted && error === deadline.reason)
+            throw new NativeCustodyError('vault-unreachable')
+          throw error
+        }
+      }
       retainRoster(roster)
       const row = await rowFor(roster, logicalId)
       if (row?.credentialType !== 'oauth' || !row.accountIdentity)
@@ -1079,6 +1387,7 @@ export function createNativeVaultRuntime(
           accountIdentity: row.accountIdentity,
         },
         combined,
+        authorizeOptions,
       )
       await requireActive(combined)
       const currentRoster = await readVaultRoster(paths.roster)
@@ -1087,7 +1396,15 @@ export function createNativeVaultRuntime(
       if (
         !current?.enabled ||
         current.routeId !== row.routeId ||
-        current.accountIdentity !== row.accountIdentity ||
+        !current.accountIdentity ||
+        !sameAccount(row.accountIdentity, current.accountIdentity) ||
+        // The row can gain its organization while the vault answers. Then the
+        // answer has to fit that organization too, not only the person.
+        (receipt.assertedAccountIdentity !== undefined &&
+          !sameAccount(
+            current.accountIdentity,
+            receipt.assertedAccountIdentity,
+          )) ||
         (current.credentialId !== receipt.credentialId &&
           !current.aliases?.includes(receipt.credentialId))
       )
@@ -1108,11 +1425,11 @@ export function createNativeVaultRuntime(
         owner,
         generation,
       })
-      const key = JSON.stringify([
+      const key = versionKey(
         row.routeId,
         receipt.credentialId,
         receipt.assertedAccountIdentity,
-      ])
+      )
       versions.set(key, Math.max(versions.get(key) ?? 0, receipt.recordVersion))
       return receipt
     },
@@ -1123,7 +1440,9 @@ export function createNativeVaultRuntime(
     async prepareRetry(served, signal, site) {
       const route = requireIssued(served)
       if (served.fromKeptReceipt) {
-        custody.forget(served.credentialId)
+        // Handle rejection of a receipt reused during an outage even if the
+        // caller has not reported it yet. Do not reauthorize or replay the send.
+        await custody.reportFailure(served, 401, 'direct')
         return { retry: false, reason: 'reauthorize-failed' }
       }
       // Return the retry decision with any fresh receipt, including a refused
@@ -1136,7 +1455,9 @@ export function createNativeVaultRuntime(
         retryUsed.add(served)
         let next: NativeCustodyReceipt
         try {
-          next = await runtime.authorize(route.logicalId, signal)
+          next = await runtime.authorize(route.logicalId, signal, {
+            refreshRetry: false,
+          })
         } catch (error) {
           check(signal)
           const code =
@@ -1148,7 +1469,19 @@ export function createNativeVaultRuntime(
         }
         if (next.credentialId !== served.credentialId)
           return [{ retry: false, reason: 'credential-changed' }, next]
-        if (next.assertedAccountIdentity !== served.assertedAccountIdentity)
+        // A bare assertion alone cannot distinguish two organizations, and
+        // neither can a bare roster row. Check both records of the account.
+        if (
+          !served.accountIdentity ||
+          !next.accountIdentity ||
+          !sameAccount(served.accountIdentity, next.accountIdentity) ||
+          !served.assertedAccountIdentity ||
+          !next.assertedAccountIdentity ||
+          !sameAccount(
+            served.assertedAccountIdentity,
+            next.assertedAccountIdentity,
+          )
+        )
           return [{ retry: false, reason: 'account-changed' }, next]
         if (
           next.fromKeptReceipt ||
@@ -1179,20 +1512,32 @@ export function createNativeVaultRuntime(
     },
     publish(receipt, rawPatch, signal) {
       const patch = captureNativeMetadataPatch(rawPatch)
+      const route = issued.get(receipt)
+      if (route && usageOnly(patch)) {
+        const key = JSON.stringify([
+          versionKey(
+            route.routeId,
+            receipt.credentialId,
+            receipt.assertedAccountIdentity,
+          ),
+          receipt.recordVersion,
+        ])
+        const enqueue = (publicationSignal: AbortSignal) =>
+          usage.enqueue(key, receipt, patch, publicationSignal)
+        return signal
+          ? enqueue(signal)
+          : quotaObservations.trackPublication(enqueue)
+      }
       const write = (publicationSignal: AbortSignal) =>
         mutateReceipt(
           receipt,
-          (old) => {
-            if (
-              patch.quota &&
-              patch.quota.source !== 'headers' &&
-              old.quota &&
-              quotaSnapshotCheckedAt(fromNativeQuotaMap(old.quota)) >
-                quotaSnapshotCheckedAt(patch.quota)
-            )
-              throw new NativeRuntimeError('runtime-conflict')
-            return applyNativeMetadataPatch(old, patch)
-          },
+          // The quota in the patch joins the saved quota field by field, so
+          // an older reading can no longer replace newer ones and needs no
+          // refusal of its own. prime and authLineageId are applied as sent,
+          // with no order check; they rely on their callers never sending
+          // them with quota (incrementPrimeUsage and getOrCreateAuthLineage
+          // write them on their own).
+          (old) => applyNativeMetadataPatch(old, patch),
           recencyOnly(patch) ? 'skip' : 'refuse',
           publicationSignal,
         )
@@ -1247,7 +1592,14 @@ export function createNativeVaultRuntime(
         },
       }))
     },
-    async fetchQuota(routeId, fetchImpl = fetch, signal, dispatch, purpose) {
+    async fetchQuota(
+      routeId,
+      fetchImpl = fetch,
+      signal,
+      dispatch,
+      purpose,
+      onPollReply,
+    ) {
       const row = await rowFor(await runtime.read(), routeId)
       const cacheOnly = purpose === 'background-cache'
       // A background sweep asks insula about the roster row's account (its
@@ -1279,9 +1631,13 @@ export function createNativeVaultRuntime(
           binding.storageId === paths.storageId &&
           binding.routeId === route.routeId &&
           binding.credentialId === receipt.credentialId &&
-          binding.accountIdentity === receipt.assertedAccountIdentity &&
+          receipt.assertedAccountIdentity &&
+          sameAccount(
+            binding.accountIdentity,
+            receipt.assertedAccountIdentity,
+          ) &&
           binding.recordVersion <= receipt.recordVersion
-          ? before
+          ? before && rebindVaultEntry(before, receipt.assertedAccountIdentity)
           : undefined
       }
       const result = await fetchReading(
@@ -1291,7 +1647,6 @@ export function createNativeVaultRuntime(
         async (receipt, transport) => {
           // A served receipt is still needed with an insula reading: the
           // reading is published bound to this credential version.
-          let reading: InsulaClaudeQuota | undefined
           let lookup: InsulaQuotaResult<InsulaClaudeQuota> = {
             miss: 'unreachable',
           }
@@ -1302,7 +1657,8 @@ export function createNativeVaultRuntime(
             if (
               swept &&
               row?.accountIdentity &&
-              receipt.assertedAccountIdentity === row.accountIdentity
+              receipt.assertedAccountIdentity &&
+              sameAccount(row.accountIdentity, receipt.assertedAccountIdentity)
             )
               lookup = swept
             else if (swept) accountChanged = true
@@ -1312,7 +1668,7 @@ export function createNativeVaultRuntime(
           }
           // Admission polls on every miss except an upstream failure. A dated
           // reading attached to that failure avoids another GET to a refusing account.
-          reading =
+          const reading: InsulaClaudeQuota | undefined =
             !lookup.miss ||
             (purpose === 'admission' && lookup.miss === 'upstream-failed')
               ? lookup.reading
@@ -1329,13 +1685,8 @@ export function createNativeVaultRuntime(
                 ? 'account-changed'
                 : (lookup.miss ?? 'insula-reading'),
             )
-          if (reading) {
-            const stored = matchingBefore(receipt)?.quota
-            return mergeInsulaQuota(
-              reading,
-              stored ? fromNativeQuotaMap(stored) : undefined,
-            )
-          }
+          // The raw reading is published; the store joins it under its lock.
+          if (reading) return reading
           if (
             cacheOnly ||
             (purpose === 'admission' && lookup.miss === 'upstream-failed')
@@ -1347,7 +1698,7 @@ export function createNativeVaultRuntime(
             now: options.now,
           })
         },
-        async (error, receipt) => {
+        (error, receipt) => {
           const matched = matchingBefore(receipt)
           const failure = nativeQuotaFailure(
             error,
@@ -1359,7 +1710,7 @@ export function createNativeVaultRuntime(
             matched?.lastQuotaRefreshError,
           )
           if (failure)
-            await quotaObservations.trackPublication((publicationSignal) =>
+            void quotaObservations.trackPublication((publicationSignal) =>
               runtime.publish(
                 receipt,
                 { lastQuotaRefreshError: failure },
@@ -1377,20 +1728,27 @@ export function createNativeVaultRuntime(
       const accountUuid = result.receipt.assertedAccountIdentity
       if (!accountUuid) throw new NativeCustodyError('identity-unasserted')
       const matched = matchingBefore(result.receipt)
-      const checkedAt = quota.checkedAt ?? options.now?.() ?? Date.now()
+      const now = options.now?.() ?? Date.now()
+      const checkedAt = quota.checkedAt ?? now
+      // A success clears only failures up to the reading's own clock, so a
+      // cached insula reading never clears a newer failure.
       const quotaErrorClearedAt = Math.max(
         checkedAt,
         matched?.quotaErrorClearedAt ?? 0,
-        matched?.lastQuotaRefreshError?.checkedAt ?? 0,
       )
+      // Callers get the reading joined with saved quota, but exhaustion proof
+      // must come from this reply alone. A saved header may round up to 100%.
+      const stored = matched?.quota
+        ? fromNativeQuotaMap(matched.quota)
+        : undefined
+      const view =
+        stored && !quotaAccountsConflict(stored, quota)
+          ? joinQuota(stored, quota, now)
+          : quota
       void quotaObservations.publish(
         routeId,
         {
-          lineage: JSON.stringify([
-            result.receipt.credentialId,
-            result.receipt.accountIdentity,
-            result.receipt.recordVersion,
-          ]),
+          lineage: nativeVaultQuotaLineage(result.receipt),
           accountUuid,
           entry: { quota, checkedAt, refreshAfter: checkedAt },
           generalExhausted: nativePollQuotaGenerallyExhausted(quota),
@@ -1403,7 +1761,8 @@ export function createNativeVaultRuntime(
             publicationSignal,
           ),
       )
-      return quota
+      onPollReply?.(quota)
+      return view
     },
     async fetchProfile(routeId, fetchImpl = fetch, signal) {
       const result = await readProfile(routeId, fetchImpl, signal)
@@ -1486,6 +1845,7 @@ export function createNativeVaultRuntime(
       closeRosterWatch()
       schedulePoll()
       if (shutdown.signal.aborted) return
+      usage.close()
       const finish = () => {
         shutdown.abort(new NativeCustodyError('closed'))
         unwatchAuthority()
@@ -1500,7 +1860,7 @@ export function createNativeVaultRuntime(
         let timer: ReturnType<typeof setTimeout> | undefined
         try {
           await Promise.race([
-            Promise.allSettled([refreshing]),
+            Promise.allSettled([refreshing.work]),
             new Promise<void>((resolve) => {
               timer = (options.setTimeout ?? setTimeout)(
                 resolve,
@@ -1533,11 +1893,11 @@ export function createNativeVaultRuntime(
       accountIdentity: receipt.assertedAccountIdentity,
       recordVersion: receipt.recordVersion,
     }
-    const key = JSON.stringify([
+    const key = versionKey(
       routeId,
       subject.credentialId,
       subject.accountIdentity,
-    ])
+    )
     return async () => {
       await requireActive()
       const row = await rowFor(
@@ -1548,7 +1908,9 @@ export function createNativeVaultRuntime(
         !row ||
         !nativeAccountCanServe(row) ||
         row.routeId !== subject.routeId ||
-        row.accountIdentity !== subject.accountIdentity ||
+        !row.accountIdentity ||
+        !subject.accountIdentity ||
+        !sameAccount(row.accountIdentity, subject.accountIdentity) ||
         (row.credentialId !== subject.credentialId &&
           !row.aliases?.includes(subject.credentialId)) ||
         (versions.get(key) ?? 0) > subject.recordVersion
@@ -1561,7 +1923,7 @@ export function createNativeVaultRuntime(
       return (
         !binding ||
         (binding.kind === 'custody' &&
-          binding.accountIdentity === subject.accountIdentity &&
+          sameAccount(binding.accountIdentity, subject.accountIdentity) &&
           binding.credentialId === subject.credentialId &&
           binding.recordVersion <= subject.recordVersion)
       )
@@ -1577,16 +1939,15 @@ export function createNativeVaultRuntime(
   async function mutateReceipt(
     receipt: NativeCustodyReceipt,
     change: (old: NativeRuntimeEntry) => NativeRuntimeEntry,
-    onSuperseded: 'refuse' | 'skip' = 'refuse',
+    onSuperseded: 'refuse' | 'skip' | (() => 'refuse' | 'skip') = 'refuse',
     signal?: AbortSignal,
+    onLocked?: () => void,
   ): Promise<boolean> {
     const route = requireIssued(receipt)
     await requireActive()
-    const key = JSON.stringify([
-      route.routeId,
-      receipt.credentialId,
-      receipt.assertedAccountIdentity,
-    ])
+    const asserted = receipt.assertedAccountIdentity
+    if (!asserted) return false
+    const key = versionKey(route.routeId, receipt.credentialId, asserted)
     if ((versions.get(key) ?? 0) > receipt.recordVersion) return false
     const row = await rowFor(
       await readVaultRoster(paths.roster),
@@ -1595,7 +1956,7 @@ export function createNativeVaultRuntime(
     if (
       !row?.accountIdentity ||
       row.routeId !== route.routeId ||
-      row.accountIdentity !== receipt.assertedAccountIdentity ||
+      !sameAccount(row.accountIdentity, asserted) ||
       (row.credentialId !== receipt.credentialId &&
         !row.aliases?.includes(receipt.credentialId))
     )
@@ -1612,31 +1973,41 @@ export function createNativeVaultRuntime(
           if (
             binding?.kind === 'custody' &&
             binding.credentialId === receipt.credentialId &&
-            binding.accountIdentity === receipt.assertedAccountIdentity &&
+            sameAccount(binding.accountIdentity, asserted) &&
             binding.recordVersion > receipt.recordVersion
           )
             throw new NativeRuntimeError('runtime-conflict')
           const same =
             binding?.kind === 'custody' &&
-            binding.accountIdentity === receipt.assertedAccountIdentity &&
+            sameAccount(binding.accountIdentity, accountIdentity) &&
             (binding.credentialId === row.credentialId ||
               row.aliases?.includes(binding.credentialId))
-          current.accounts[route.routeId] = change({
-            ...(same ? old : {}),
-            binding: {
-              kind: 'custody',
-              storageId: paths.storageId,
-              routeId: route.routeId,
-              credentialId: receipt.credentialId,
-              accountIdentity,
-              recordVersion: receipt.recordVersion,
-            },
-          })
+          // The saved entry, this receipt and the roster row can each spell the
+          // account differently around a vault update. Save the row's spelling.
+          current.accounts[route.routeId] = rebindVaultEntry(
+            change({
+              ...(same && old ? rebindVaultEntry(old, accountIdentity) : {}),
+              binding: {
+                kind: 'custody',
+                storageId: paths.storageId,
+                routeId: route.routeId,
+                credentialId: receipt.credentialId,
+                accountIdentity,
+                recordVersion: receipt.recordVersion,
+              },
+            }),
+            accountIdentity,
+          )
           kept = true
           return current
         },
         {
-          onLockEvent: options.onLockEvent,
+          onLockEvent: onLocked
+            ? (event) => {
+                if (event.type === 'acquired') onLocked()
+                return options.onLockEvent?.(event)
+              }
+            : options.onLockEvent,
           signal,
           beforeCommit: () => assertCustodyOwner(route.owner, route.generation),
           beforeRename: async () => {
@@ -1646,15 +2017,21 @@ export function createNativeVaultRuntime(
               route.logicalId,
             )
             if (
-              !pinned ||
+              !pinned?.accountIdentity ||
               pinned.routeId !== route.routeId ||
-              pinned.accountIdentity !== receipt.assertedAccountIdentity ||
+              !sameAccount(pinned.accountIdentity, accountIdentity) ||
+              !sameAccount(pinned.accountIdentity, asserted) ||
               (pinned.credentialId !== receipt.credentialId &&
                 !pinned.aliases?.includes(receipt.credentialId))
             )
               throw new NativeRuntimeError('publication-refused')
             const superseded = (versions.get(key) ?? 0) > receipt.recordVersion
-            if (superseded && onSuperseded === 'refuse')
+            if (
+              superseded &&
+              (typeof onSuperseded === 'function'
+                ? onSuperseded()
+                : onSuperseded) === 'refuse'
+            )
               throw new NativeRuntimeError('runtime-conflict')
             assertCustodyOwner(route.owner, route.generation)
             return superseded ? 'skip' : 'publish'
@@ -1680,20 +2057,19 @@ export function createNativeVaultRuntime(
       receipt: NativeCustodyReceipt,
       transport: typeof fetch,
     ) => Promise<T>,
-    onFailure?: (
-      error: unknown,
-      receipt: NativeCustodyReceipt,
-    ) => Promise<void>,
+    onFailure?: (error: unknown, receipt: NativeCustodyReceipt) => void,
     dispatch?: QuotaRequestDispatch,
   ) {
     const combined = signalFor(signal)
-    let served = await runtime.authorize(routeId, combined)
+    let served = await runtime.authorize(routeId, combined, {
+      refreshRetry: false,
+    })
     const isSuperseded = (servedRouteId: string) => {
-      const key = JSON.stringify([
+      const key = versionKey(
         servedRouteId,
         served.credentialId,
         served.assertedAccountIdentity,
-      ])
+      )
       return (versions.get(key) ?? served.recordVersion) > served.recordVersion
     }
     const send = (
@@ -1723,7 +2099,12 @@ export function createNativeVaultRuntime(
           !current ||
           !nativeAccountCanServe(current) ||
           current.routeId !== route.routeId ||
-          current.accountIdentity !== served.assertedAccountIdentity ||
+          !current.accountIdentity ||
+          !served.assertedAccountIdentity ||
+          !sameAccount(
+            current.accountIdentity,
+            served.assertedAccountIdentity,
+          ) ||
           (current.credentialId !== served.credentialId &&
             !current.aliases?.includes(served.credentialId)) ||
           isSuperseded(route.routeId)
@@ -1792,7 +2173,7 @@ export function createNativeVaultRuntime(
         error instanceof NativeRuntimeError
           ? error
           : nativeAccountReadError(error, responseStatus)
-      await onFailure?.(safe, served)
+      onFailure?.(safe, served)
       throw safe
     }
     check(combined)
@@ -1829,6 +2210,17 @@ function recencyOnly(patch: NativeAccountMetadataPatch): boolean {
     keys.length === 1 &&
     keys[0] === 'lastUsed' &&
     typeof patch.lastUsed === 'number'
+  )
+}
+
+function usageOnly(patch: NativeAccountMetadataPatch): boolean {
+  return Object.keys(patch).every(
+    (key) =>
+      key === 'quota' ||
+      key === 'lastUsed' ||
+      key === 'lastQuotaRefreshError' ||
+      key === 'quotaErrorClearedAt' ||
+      key === 'quotaErrorGeneration',
   )
 }
 
@@ -1898,8 +2290,9 @@ export function leaseNativeVaultRuntime(
     quotaObservations,
     drainQuotaPublications: () =>
       waitForNativeUsageDrain(quotaObservations.drain()),
-    quotaLineage: (routeId, credentialId, accountIdentity) =>
-      use().quotaLineage(routeId, credentialId, accountIdentity),
+    quotaLineage: (...args) => use().quotaLineage(...args),
+    pendingQuotaFailure: (routeId, credentialId, accountIdentity) =>
+      use().pendingQuotaFailure(routeId, credentialId, accountIdentity),
     watch: (options) => {
       const watch = use().watch(options)
       watches.add(watch)
@@ -1913,15 +2306,15 @@ export function leaseNativeVaultRuntime(
     },
     initializeSettings: () => use().initializeSettings(),
     read: () => use().read(),
-    refresh: (signal) => use().refresh(signal),
-    authorize: (id, signal) => use().authorize(id, signal),
+    refresh: (signal, admission) => use().refresh(signal, admission),
+    authorize: (id, signal, options) => use().authorize(id, signal, options),
     reportFailure: (receipt, status, source) =>
       use().reportFailure(receipt, status, source),
     prepareRetry: (receipt, signal, site) =>
       use().prepareRetry(receipt, signal, site),
     publish: (receipt, patch, signal) => use().publish(receipt, patch, signal),
-    fetchQuota: (id, transport, signal, dispatch, purpose) =>
-      use().fetchQuota(id, transport, signal, dispatch, purpose),
+    fetchQuota: (id, transport, signal, dispatch, purpose, onPollReply) =>
+      use().fetchQuota(id, transport, signal, dispatch, purpose, onPollReply),
     fetchProfile: (id, transport, signal) =>
       use().fetchProfile(id, transport, signal),
     fetchProfileForDisplay: (id, transport, signal) =>

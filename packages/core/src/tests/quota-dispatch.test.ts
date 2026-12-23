@@ -1,5 +1,6 @@
 import { expect } from 'bun:test'
-import { acquireRefreshFileLock, fetchOAuthQuotaSnapshot } from '../accounts.ts'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
+import { fetchOAuthQuotaSnapshot, getAccountStoragePath } from '../accounts.ts'
 import { NativeCustodyError } from '../native-custody.ts'
 import { QuotaManager } from '../quota-manager.ts'
 import { createTestLifetimeSuite } from './test-lifetime.ts'
@@ -160,6 +161,7 @@ test('the second physical quota GET first requests the rest of the one-second ga
 test('a quota lock loser neither sends a GET nor advances physical dispatch spacing', async () => {
   const held = await acquireRefreshFileLock({
     name: 'opencode-fallback-quota-refresh-held',
+    path: getAccountStoragePath(),
     ttlMs: 30_000,
   })
   if (!held) throw new Error('Fixture failed to hold the quota lock')

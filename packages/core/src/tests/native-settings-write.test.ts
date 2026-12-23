@@ -1951,6 +1951,22 @@ test('every user-file watch callback checks authority even without a new resolve
   expect(cancelled).toBe(1)
 })
 
+test('writes a cost-zeroing opt-out to the settings file, not the store', async () => {
+  const f = await fixture()
+  expect(
+    planNativeSettingsWrite(
+      { costZeroing: { enabled: true } },
+      { costZeroing: { enabled: false } },
+      f.service.snapshot(),
+      'opencode',
+    ),
+  ).toMatchObject({
+    edits: [{ setting: 'cost_zeroing_enabled', value: false }],
+    storeChanges: [],
+    refusal: undefined,
+  })
+})
+
 test('an unreadable file refuses floor edits and removals instead of planning from an empty list', async () => {
   const f = await fixture(
     JSON.stringify({

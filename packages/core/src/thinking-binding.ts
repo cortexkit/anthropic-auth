@@ -5,9 +5,7 @@ export const THINKING_BINDING_CONTROLS_BETA =
   'thinking-binding-controls-2026-08-01'
 
 export type ThinkingPrefixMismatchBehavior =
-  | 'account-default'
-  | 'error'
-  | 'drop_block'
+  'account-default' | 'error' | 'drop_block'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -48,9 +46,13 @@ export function applyThinkingBindingControls(
   body: Record<string, unknown>,
   behavior: ThinkingPrefixMismatchBehavior = 'account-default',
 ) {
-  if (behavior === 'account-default') return false
-  if (!resolveClaudeModelCapabilities(body.model)?.thinkingBindingControls)
-    return false
+  const model = resolveClaudeModelCapabilities(body.model)
+  if (!model?.thinkingBindingControls) return false
+  const resolvedBehavior =
+    behavior === 'account-default'
+      ? model.defaultPrefixMismatchBehavior
+      : behavior
+  if (!resolvedBehavior) return false
   if (!hasReplayableThinkingBlocks(body)) return false
   // block_binding is only defined for adaptive thinking. In particular,
   // Sonnet 5.5's between_tools mode rejects this field with HTTP 400.
@@ -58,7 +60,7 @@ export function applyThinkingBindingControls(
     return false
 
   body.thinking.block_binding = {
-    prefix_mismatch_behavior: behavior,
+    prefix_mismatch_behavior: resolvedBehavior,
   }
   return true
 }

@@ -1,9 +1,17 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn } from 'bun:test'
+import * as timers from 'node:timers/promises'
 import { gunzipSync } from 'node:zlib'
 import {
+  custodyTombstoneOAuth,
+  SELECTION_WAIT_ENDED_MESSAGE,
   sessionCacheActivity,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
+import { LANE_START_REQUEST_HEADER } from '../lane-start'
+import {
+  BILLING_REQUEST_KIND_HEADER,
+  REQUEST_CLASS_REQUEST_HEADER,
+} from '../request-class'
 import { ROUTING_HOLD_LIMIT_MS } from '../routing-relay'
 import {
   refusalThinkingReply,
@@ -17,9 +25,12 @@ import {
   bindPoolAccounts,
   createFallbackStorage,
   getPlugin,
+  mainOnlyVault,
   syntheticFallbackAccountUuid,
   syntheticMainAccountUuid,
+  syntheticMainIdentity,
   useTempAccountFile,
+  useVaultAccountFile,
   withNativeAdmission,
 } from './support/opencode1-pool-fixture'
 import {
@@ -30,8 +41,11 @@ import {
 } from './support/opencode1-test-context'
 import { extractUrl, MESSAGES_URL } from './test-fetch'
 
+// Hooks have their own deadlines. Allow time for fixture I/O and for teardown
+// to join a timed-out body before the next case replaces its mocks.
+const FIXTURE_HOOK_TIMEOUT_MS = 30_000
 const ctx = createOpencode1TestContext()
-installOpencode1TestHooks(ctx)
+installOpencode1TestHooks(ctx, { teardownTimeoutMs: FIXTURE_HOOK_TIMEOUT_MS })
 const relayTest = createOpencode1Test(ctx)
 const globals = globalThis as Record<symbol, unknown>
 const key = Symbol.for('cortexkit.routing')
@@ -131,12 +145,15 @@ describe('OC1 shared routing relay', () => {
     timing.mark('setup start')
   })
   // Each case installs its own pool before loading the plugin.
-  installLoaderSetup(ctx, { migrateEmptyPool: false })
+  installLoaderSetup(ctx, {
+    migrateEmptyPool: false,
+    teardownTimeoutMs: FIXTURE_HOOK_TIMEOUT_MS,
+  })
   beforeEach(() => timing?.mark('setup complete (no empty pool migration)'))
 
   async function fixture(
     mode = 'normal',
-    responseFor?: () => Response,
+    responseFor?: () => Response | Promise<Response>,
     modelId?: string,
     routingMode:
       | 'sticky-balanced'
@@ -374,6 +391,9 @@ describe('OC1 shared routing relay', () => {
                   : {
                       five_hour: {
                         utilization: paidBackup ? 100 : 0,
+                        ...(paidBackup && {
+                          resets_at: new Date(now + 3600_000).toISOString(),
+                        }),
                       },
                       seven_day: { utilization: 0 },
                     },
@@ -409,6 +429,10 @@ describe('OC1 shared routing relay', () => {
       },
     })
     trace.mark('plugin creation end; loader start')
+    const handles = getPluginTestHandles(plugin)
+    // Disposing the plugin stops future refreshes but does not join the
+    // startup refresh. Finish it before restoring this case's fetch and pool.
+    getBodyLifetime(ctx).trackDetached(handles.fallbackRefreshReady)
     const loader = (await plugin.auth!.loader!(
       async () => ({
         type: 'oauth',
@@ -422,13 +446,14 @@ describe('OC1 shared routing relay', () => {
     let requests = 0
     const send = async (
       payload?: Record<string, unknown> | ReadableStream<Uint8Array>,
+      headers?: Record<string, string>,
     ): Promise<Response> => {
       const request = ++requests
       trace.mark(`request ${request} start`)
       try {
         return await loader.fetch(MESSAGES_URL, {
           method: 'POST',
-          headers: { 'x-session-affinity': sessionId },
+          headers: { 'x-session-affinity': sessionId, ...headers },
           body:
             payload instanceof ReadableStream
               ? payload
@@ -452,13 +477,105 @@ describe('OC1 shared routing relay', () => {
       sends,
       send,
       bodies,
-      ...getPluginTestHandles(plugin),
+      ...handles,
     }
   }
 
   const mainBearer = 'Bearer sk-ant-oat01-main-access'
   const fallbackBearer = 'Bearer sk-ant-oat01-fallback-access'
   const healthyFallbackBearer = 'Bearer sk-ant-oat01-third-access'
+
+  test('OC1 stops a selection wait that wakes after the request deadline', async () => {
+    const f = await fixture()
+    let now = Date.now()
+    let asks = 0
+    const date = spyOn(Date, 'now').mockImplementation(() => now)
+    const realSleep = timers.setTimeout
+    const sleep = spyOn(timers, 'setTimeout').mockImplementation(
+      <T>(
+        ms?: number,
+        value?: T,
+        options?: Parameters<typeof realSleep>[2],
+      ) => {
+        if (ms !== 1_000 || asks !== 1) return realSleep<T>(ms, value, options)
+        now += 240_001
+        return realSleep<T>(0, value, options)
+      },
+    )
+    setRouting(() => ({
+      accountFor: async () => {
+        if (++asks === 1)
+          return {
+            refused: {
+              code: 'account_selection_refused',
+              routing_code: 'account_selection_unavailable',
+              retry_after_secs: 1,
+            },
+          }
+        // If a second ask escapes the deadline, restore the credential clock
+        // so the test fails on the extra ask, not on token expiry.
+        date.mockRestore()
+        return { account_id: syntheticMainAccountUuid, credential_id: 'local' }
+      },
+    }))
+    try {
+      const response = await f.send()
+      expect(asks).toBe(1)
+      expect(response.status).toBe(403)
+      expect(await response.json()).toMatchObject({
+        error: { message: SELECTION_WAIT_ENDED_MESSAGE },
+      })
+      expect(f.sends).toEqual([])
+    } finally {
+      sleep.mockRestore()
+      date.mockRestore()
+    }
+  })
+
+  test('OC1 marks both initial and held-account asks for a main step', async () => {
+    const f = await fixture()
+    const asks: Record<string, unknown>[] = []
+    setRouting(() => ({
+      accountFor: async (request: Record<string, unknown>) => {
+        asks.push(request)
+        return { account_id: syntheticMainAccountUuid, credential_id: 'local' }
+      },
+    }))
+
+    expect(await (await f.send()).text()).toBe('ok')
+    expect(await (await f.send()).text()).toBe('ok')
+    expect(asks).toHaveLength(2)
+    expect(asks[0]).toMatchObject({ waits_for_selection: true, step: 'main' })
+    expect(asks[1]).toMatchObject({ step: 'main' })
+    expect(asks[1]).not.toHaveProperty('waits_for_selection')
+    expect(f.sends).toEqual([mainBearer, mainBearer])
+  })
+
+  test.each(['auxiliary', 'title', 'compaction', 'lane start'])(
+    'OC1 leaves %s asks unmarked',
+    async (kind) => {
+      const f = await fixture()
+      const asks: Record<string, unknown>[] = []
+      setRouting(() => ({
+        accountFor: async (request: Record<string, unknown>) => {
+          asks.push(request)
+          return {
+            account_id: syntheticMainAccountUuid,
+            credential_id: 'local',
+          }
+        },
+      }))
+      const headers: Record<string, string> =
+        kind === 'auxiliary'
+          ? { [REQUEST_CLASS_REQUEST_HEADER]: 'auxiliary' }
+          : kind === 'lane start'
+            ? { [LANE_START_REQUEST_HEADER]: '1' }
+            : { [BILLING_REQUEST_KIND_HEADER]: kind }
+      expect(await (await f.send(undefined, headers)).text()).toBe('ok')
+      expect(asks).toHaveLength(1)
+      expect(asks[0]).not.toHaveProperty('step')
+    },
+  )
 
   for (const mode of ['main-first', 'fallback-first'] as const) {
     test.each(['poll', 'rounded headers', 'past reset', 'stale poll'] as const)(
@@ -702,12 +819,14 @@ describe('OC1 shared routing relay', () => {
       account_id: syntheticFallbackAccountUuid(0),
       outcome: 'served',
       headers: { 'anthropic-ratelimit-future': 'all' },
+      started_at_ms: expect.any(Number),
     }
-    expect(routingReports()).toEqual([touch, served])
+    const answered = { ...served, request_id: expect.any(String) }
+    expect(routingReports()).toEqual([touch, answered])
     answer = null
     await (await f.send()).text()
     expect(f.sends.at(-1)).toBe('Bearer sk-ant-oat01-fallback-access')
-    expect(routingReports()).toEqual([touch, served, touch, served])
+    expect(routingReports()).toEqual([touch, answered, touch, served])
   })
 
   for (const [mode, accountId, token] of [
@@ -1378,11 +1497,14 @@ describe('OC1 shared routing relay', () => {
   }
 
   for (const mode of ['main-first', 'fallback-first'] as const) {
-    test.each([true, false])(
-      `${mode} allows confirmed paid fallback only after a null retry probe (%s)`,
-      async (advised) => {
+    describe(mode, () => {
+      let f: Awaited<ReturnType<typeof fixture>>
+      // Offline migration uses durable filesystem writes. Keep it out of the
+      // request test's deadline, and give each case its own migrated pool.
+      beforeEach(() => {
+        timing!.mark(`${mode} paid fallback setup`)
         let sends = 0
-        const f = await fixture(
+        const setup = fixture(
           'paid backup',
           () =>
             ++sends === 1
@@ -1390,27 +1512,40 @@ describe('OC1 shared routing relay', () => {
               : new Response('paid'),
           undefined,
           mode,
-        )
-        let asks = 0
-        setRouting(() => ({
-          accountFor: async () =>
-            ++asks === 1 || advised
-              ? { account_id: syntheticMainAccountUuid, credential_id: 'local' }
-              : null,
-        }))
-        const response = await f.send()
-        expect(asks).toBe(2)
-        expect(response.status).toBe(advised ? 429 : 200)
-        expect(await response.text()).toBe(
-          advised ? 'usage limit reached' : 'paid',
-        )
-        expect(f.sends).toEqual(
-          advised
-            ? ['Bearer sk-ant-oat01-main-access']
-            : ['Bearer sk-ant-oat01-main-access', 'Bearer paid-key'],
-        )
-      },
-    )
+        ).then((installed) => {
+          f = installed
+        })
+        getBodyLifetime(ctx).trackDetached(setup)
+        return setup
+      }, FIXTURE_HOOK_TIMEOUT_MS)
+
+      test.each([true, false])(
+        `${mode} allows confirmed paid fallback only after a null retry probe (%s)`,
+        async (advised) => {
+          let asks = 0
+          setRouting(() => ({
+            accountFor: async () =>
+              ++asks === 1 || advised
+                ? {
+                    account_id: syntheticMainAccountUuid,
+                    credential_id: 'local',
+                  }
+                : null,
+          }))
+          const response = await f.send()
+          expect(asks).toBe(2)
+          expect(response.status).toBe(advised ? 429 : 200)
+          expect(await response.text()).toBe(
+            advised ? 'usage limit reached' : 'paid',
+          )
+          expect(f.sends).toEqual(
+            advised
+              ? ['Bearer sk-ant-oat01-main-access']
+              : ['Bearer sk-ant-oat01-main-access', 'Bearer paid-key'],
+          )
+        },
+      )
+    })
   }
 
   for (const [mode, quotaMode] of [
@@ -1639,6 +1774,213 @@ describe('OC1 shared routing relay', () => {
     expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
   })
 
+  describe('sticky vault main retry', () => {
+    const main = {
+      account_id: syntheticMainIdentity,
+      credential_id: 'oauth:anthropic',
+    }
+    const rebound = { ...main, account_id: syntheticFallbackAccountUuid(0) }
+    const oldBearer = 'Bearer sk-ant-oat01-vault-main-old'
+    const newBearer = 'Bearer sk-ant-oat01-vault-main-new'
+
+    async function vaultFixture() {
+      let login = main
+      let rebindAfterFailure = false
+      const base = mainOnlyVault()
+      const vault: typeof base = {
+        ...base,
+        async listScoped() {
+          const listed = await base.listScoped()
+          return {
+            ...listed,
+            view: login.account_id,
+            rows: listed.rows.map((row) => ({
+              ...row,
+              accountId: login.account_id,
+              recordVersion: login === main ? 1 : 2,
+            })),
+          }
+        },
+        async getScoped({ credentialId }) {
+          return {
+            credentialId,
+            accountId: login.account_id,
+            material: (login === main ? oldBearer : newBearer).slice(7),
+            recordVersion: login === main ? 1 : 2,
+            expiresAtMs: Date.now() + 3600_000,
+          }
+        },
+        async reportAuthFailureScoped() {},
+      }
+      await useVaultAccountFile(
+        ctx,
+        createFallbackStorage({
+          routing: { mode: 'sticky-balanced' },
+          accounts: [],
+        }),
+        vault,
+      )
+      const sends: Array<string | null> = []
+      globalThis.fetch = mock(
+        withNativeAdmission(
+          ctx,
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const url = extractUrl(input)
+            if (url.includes('/api/oauth/usage'))
+              return Response.json({
+                five_hour: { utilization: 0 },
+                seven_day: { utilization: 0 },
+              })
+            if (url.includes('/v1/messages')) {
+              sends.push(new Headers(init?.headers).get('authorization'))
+              if (sends.length === 1) {
+                if (rebindAfterFailure) {
+                  login = rebound
+                  await getPluginTestHandles(plugin).scopedRuntime.refresh()
+                }
+                return new Response('main refused', { status: 403 })
+              }
+              return new Response('served')
+            }
+            throw new Error(`Unexpected request: ${url}`)
+          },
+        ),
+      ) as unknown as typeof fetch
+      const plugin = await getPlugin(ctx, undefined, undefined, {
+        claustrumScopedConnect: async () => vault,
+      })
+      const handles = getPluginTestHandles(plugin)
+      getBodyLifetime(ctx).trackDetached(handles.fallbackRefreshReady)
+      const loader = (await plugin.auth!.loader!(
+        async () => custodyTombstoneOAuth('anthropic'),
+        { models: {} } as any,
+      )) as any
+      await handles.fallbackRefreshReady
+      await handles.scopedRuntime.refresh()
+      const offers: unknown[] = []
+      setRouting(() => ({
+        accountFor: async (request: { candidates?: { accounts: unknown } }) => {
+          offers.push(request.candidates?.accounts)
+          return offers.length === 1 ? main : null
+        },
+      }))
+      return {
+        offers,
+        sends,
+        send: (rebind: boolean): Promise<Response> => {
+          rebindAfterFailure = rebind
+          return loader.fetch(MESSAGES_URL, {
+            method: 'POST',
+            headers: { 'x-session-affinity': 'ses_relay_oc1_vault_main_retry' },
+            body: JSON.stringify({
+              model: 'claude-sonnet-5',
+              messages: [{ role: 'user', content: 'hello' }],
+              max_tokens: 10,
+            }),
+          })
+        },
+      }
+    }
+
+    let f: Awaited<ReturnType<typeof vaultFixture>>
+    beforeEach(async () => {
+      f = await vaultFixture()
+    }, FIXTURE_HOOK_TIMEOUT_MS)
+
+    test('retries the rebound vault main login when routing gives no answer', async () => {
+      const response = await f.send(true)
+      expect(f.offers).toEqual([[main], [rebound]])
+      expect(response.status).toBe(200)
+      expect(await response.text()).toBe('served')
+      expect(f.sends).toEqual([oldBearer, newBearer])
+    })
+
+    test('does not retry the same failed vault main login', async () => {
+      const response = await f.send(false)
+      expect(f.offers).toEqual([[main], [main]])
+      expect(response.status).toBe(403)
+      expect(await response.text()).toBe('main refused')
+      expect(f.sends).toEqual([oldBearer])
+    })
+
+    for (const [name, scenario, status, body] of [
+      [
+        'honors advice for the rebound vault main login',
+        'routed',
+        200,
+        'served',
+      ],
+      [
+        'does not retry the rebound vault main login below the quota floor',
+        'low',
+        403,
+        'main refused',
+      ],
+      [
+        'does not send again when the rebound vault main login refuses',
+        'refused',
+        403,
+        'rebound refused',
+      ],
+    ] as const) {
+      test(name, async () => {
+        if (scenario === 'routed')
+          setRouting(() => ({
+            accountFor: async (request: {
+              candidates?: { accounts: unknown }
+            }) => {
+              f.offers.push(request.candidates?.accounts)
+              return f.offers.length === 1 ? main : rebound
+            },
+          }))
+
+        let reboundPolls = 0
+        const transport = globalThis.fetch
+        globalThis.fetch = Object.assign(
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const url = extractUrl(input)
+            const reboundRequest =
+              new Headers(init?.headers).get('authorization') === newBearer
+            if (
+              scenario !== 'refused' &&
+              reboundRequest &&
+              url.includes('/api/oauth/usage')
+            ) {
+              reboundPolls++
+              return Response.json({
+                five_hour: { utilization: 95 },
+                seven_day: { utilization: 0 },
+              })
+            }
+            const response = await transport(input, init)
+            if (
+              scenario === 'refused' &&
+              reboundRequest &&
+              url.includes('/v1/messages') &&
+              f.sends.length === 2
+            ) {
+              await response.body?.cancel()
+              return new Response('rebound refused', { status: 403 })
+            }
+            return response
+          },
+          { preconnect: transport.preconnect },
+        )
+
+        const response = await f.send(true)
+        const responseBody = await response.text()
+
+        expect(f.offers).toEqual([[main], [rebound]])
+        if (scenario !== 'refused') expect(reboundPolls).toBeGreaterThan(0)
+        expect(f.sends).toEqual(
+          scenario === 'low' ? [oldBearer] : [oldBearer, newBearer],
+        )
+        expect(response.status).toBe(status)
+        expect(responseBody).toBe(body)
+      })
+    }
+  })
+
   for (const [mode, token] of [
     ['main-first', 'main'],
     ['fallback-first', 'fallback'],
@@ -1773,18 +2115,23 @@ describe('OC1 shared routing relay', () => {
     'account_selection_final',
   ])('routing refusal %s stops OC1 before any Anthropic send', async (code) => {
     const f = await fixture()
-    let asks = 0
+    const asks: Record<string, unknown>[] = []
+    const report = mock(() => {})
     setRouting(() => ({
-      accountFor: async () => {
-        asks++
+      accountFor: async (request: Record<string, unknown>) => {
+        asks.push(request)
         return {
           refused: {
             code,
             retry_after_secs: 17,
-            routing_code: 'private-router-text',
+            routing_code:
+              code === 'account_selection_final'
+                ? 'spend_limit'
+                : 'private-router-text',
           },
         }
       },
+      report,
     }))
     const response = await f.send()
     expect(response.status).toBe(code === 'account_selection_final' ? 403 : 429)
@@ -1805,8 +2152,9 @@ describe('OC1 shared routing relay', () => {
             : 'Shared routing has no account for this request right now.',
       },
     })
-    expect(asks).toBe(1)
+    expect(asks).toEqual([expect.objectContaining({ step: 'main' })])
     expect(f.sends).toEqual([])
+    expect(report).not.toHaveBeenCalled()
   })
 
   test('long capacity waits return a retryable 429 and use a fresh id on host retry', async () => {
@@ -2025,8 +2373,277 @@ describe('OC1 shared routing relay', () => {
         headers: {
           'anthropic-ratelimit-unified-5h-utilization': '0.996',
         },
+        started_at_ms: expect.any(Number),
       },
     ])
+  })
+
+  describe('questions and times of each send', () => {
+    let now = 0
+    let date: { mockRestore: () => void } | undefined
+    beforeEach(() => {
+      now = Date.now()
+      date = spyOn(Date, 'now').mockImplementation(() => now)
+    })
+    afterEach(() => {
+      date?.mockRestore()
+      sessionCacheActivity.forget(sessionId)
+    })
+    // These tests move the clock, so their session is not shared with others.
+    const sessionId = 'ses_relay_oc1_questions'
+    const questionFixture = (
+      responseFor: () => Response | Promise<Response>,
+      routingMode?: 'sticky-balanced' | 'main-first',
+    ) =>
+      fixture('normal', responseFor, undefined, routingMode, false, sessionId)
+
+    type Wire = Record<string, unknown>
+    const main = {
+      account_id: syntheticMainAccountUuid,
+      credential_id: 'local',
+    }
+    const fallback = {
+      account_id: syntheticFallbackAccountUuid(0),
+      credential_id: 'local',
+    }
+    function observeRouting(answer: (ask: number) => unknown) {
+      const asks: Wire[] = []
+      const reports: Wire[] = []
+      setRouting(() => ({
+        accountFor: async (ask: Wire) => answer(asks.push(ask)),
+        report: (report: Wire) => {
+          if (report.outcome === 'served' || report.outcome === 'exhausted')
+            if (report.kind === undefined) reports.push(report)
+        },
+      }))
+      return { asks, reports }
+    }
+    const served = () => new Response('ok')
+    const limited = () =>
+      new Response('limited', {
+        status: 429,
+        headers: {
+          'anthropic-ratelimit-unified-5h-status': 'rejected',
+          'anthropic-ratelimit-unified-5h-reset': String(
+            Math.floor(now / 1000) + 3600,
+          ),
+        },
+      })
+
+    test.each(['sticky-balanced', 'main-first'] as const)(
+      'a late served names its own request, not the one that hit a limit (%s)',
+      async (routingMode) => {
+        const late = Promise.withResolvers<void>()
+        const firstSent = Promise.withResolvers<void>()
+        let sends = 0
+        const f = await questionFixture(() => {
+          sends++
+          if (sends === 1) {
+            firstSent.resolve()
+            return late.promise.then(served)
+          }
+          if (sends > 2) return served()
+          now += 250
+          return limited()
+        }, routingMode)
+        const { asks, reports } = observeRouting((ask) =>
+          ask < 3 ? main : fallback,
+        )
+        const start = now
+        const first = f.send()
+        await firstSent.promise
+        now += 1_000
+        expect((await f.send()).status).toBe(200)
+        now += 1_000
+        late.resolve()
+        expect((await first).status).toBe(200)
+        await Bun.sleep(10)
+
+        expect(f.sends).toEqual([mainBearer, mainBearer, fallbackBearer])
+        expect(asks).toHaveLength(3)
+        expect(asks[0]?.request_id).not.toBe(asks[1]?.request_id)
+        expect(reports).toHaveLength(3)
+        expect(reports[0]).toMatchObject({
+          account_id: main.account_id,
+          outcome: 'exhausted',
+          request_id: asks[1]?.request_id,
+          started_at_ms: start + 1_000,
+          observed_at_ms: start + 1_250,
+        })
+        expect(reports[1]).toMatchObject({
+          account_id: fallback.account_id,
+          outcome: 'served',
+          request_id: asks[2]?.request_id,
+          started_at_ms: start + 1_250,
+        })
+        expect(reports[2]).toMatchObject({
+          account_id: main.account_id,
+          outcome: 'served',
+          request_id: asks[0]?.request_id,
+          started_at_ms: start,
+        })
+        for (const report of reports.slice(1))
+          expect(report).not.toHaveProperty('observed_at_ms')
+      },
+    )
+
+    test('the uncompressed resend keeps the question and has its own start', async () => {
+      let sends = 0
+      const f = await questionFixture(() => {
+        if (++sends > 1) return served()
+        now += 1_000
+        return new Response('Bad Request', { status: 400 })
+      })
+      const { asks, reports } = observeRouting(() => main)
+      const start = now
+      const response = await f.send({
+        model: 'claude-sonnet-5',
+        messages: [{ role: 'user', content: 'x'.repeat(9_000) }],
+        max_tokens: 10,
+      })
+      expect(response.status).toBe(200)
+      await Bun.sleep(10)
+      expect(f.sends).toHaveLength(2)
+      expect(asks).toHaveLength(1)
+      expect(reports).toEqual([
+        expect.objectContaining({
+          outcome: 'served',
+          request_id: asks[0]?.request_id,
+          started_at_ms: start + 1_000,
+        }),
+      ])
+    })
+
+    test('a send of the fallback model reports its start without the question about another model', async () => {
+      const f = await questionFixture(() => {
+        now += 1_000
+        const { model } = JSON.parse(f.bodies.at(-1) ?? '{}')
+        return new Response(
+          [
+            {
+              type: 'message_start',
+              message: { id: 'msg_oc1', model, usage: { input_tokens: 12 } },
+            },
+            ...(model === SOURCE_MODEL
+              ? []
+              : [
+                  {
+                    type: 'content_block_start',
+                    index: 0,
+                    content_block: { type: 'text', text: 'answer' },
+                  },
+                  { type: 'content_block_stop', index: 0 },
+                ]),
+            {
+              type: 'message_delta',
+              delta:
+                model === SOURCE_MODEL
+                  ? {
+                      stop_reason: 'refusal',
+                      stop_details: {
+                        type: 'refusal',
+                        category: 'bio',
+                        fallback_credit_token: 'synthetic-credit',
+                      },
+                    }
+                  : { stop_reason: 'end_turn' },
+              usage: { output_tokens: 2 },
+            },
+            { type: 'message_stop' },
+          ]
+            .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+            .join(''),
+          { headers: { 'content-type': 'text/event-stream' } },
+        )
+      })
+      const { asks, reports } = observeRouting(() => main)
+      const start = now
+      const refused = [{ role: 'user', content: 'hello' }]
+      const nextStep = [
+        ...refused,
+        { role: 'assistant', content: 'answer' },
+        { role: 'user', content: 'continue' },
+      ]
+      for (const messages of [refused, nextStep])
+        await (
+          await f.send({
+            model: SOURCE_MODEL,
+            stream: true,
+            max_tokens: 100,
+            messages,
+          })
+        ).text()
+      await Bun.sleep(10)
+      expect(f.bodies.map((body) => JSON.parse(body).model)).toEqual([
+        SOURCE_MODEL,
+        TARGET_MODEL,
+        TARGET_MODEL,
+      ])
+      expect(reports.map((report) => report.request_id)).toEqual([
+        asks[0]?.request_id,
+        undefined,
+      ])
+      expect(reports.map((report) => report.started_at_ms)).toEqual([
+        start,
+        start + 2_000,
+      ])
+    })
+
+    test('a silent routing leaves out the question and still reports the start', async () => {
+      const f = await questionFixture(served)
+      const { reports } = observeRouting(() => null)
+      const start = now
+      expect((await f.send()).status).toBe(200)
+      await Bun.sleep(10)
+      expect(reports).toEqual([
+        expect.objectContaining({ outcome: 'served', started_at_ms: start }),
+      ])
+      expect(reports[0]).not.toHaveProperty('request_id')
+    })
+
+    test('overlapping requests of two sessions keep their own questions', async () => {
+      const f = await questionFixture(served)
+      const { asks, reports } = observeRouting(() => main)
+      await Promise.all([
+        f.send(),
+        f.send(undefined, { 'x-session-affinity': `${sessionId}_other` }),
+      ])
+      await Bun.sleep(10)
+      const ids = asks.map((ask) => String(ask.request_id)).sort()
+      expect(new Set(ids).size).toBe(2)
+      expect(reports.map((report) => String(report.request_id)).sort()).toEqual(
+        ids,
+      )
+    })
+
+    test('an in-stream limit names its send and the moment the error was read', async () => {
+      const f = await questionFixture(() => {
+        now += 250
+        return new Response(
+          'event: error\ndata: {"type":"error","error":{"type":"rate_limit_error","message":"limited"}}\n\n',
+          {
+            headers: {
+              'content-type': 'text/event-stream',
+              'anthropic-ratelimit-unified-5h-status': 'rejected',
+            },
+          },
+        )
+      })
+      const { asks, reports } = observeRouting((ask) =>
+        ask === 1 ? main : null,
+      )
+      const start = now
+      await f.send()
+      await Bun.sleep(10)
+      expect(
+        reports.find((report) => report.outcome === 'exhausted'),
+      ).toMatchObject({
+        account_id: main.account_id,
+        request_id: asks[0]?.request_id,
+        started_at_ms: start,
+        observed_at_ms: start + 250,
+      })
+    })
   })
 
   for (const streaming of [false, true]) {
@@ -2078,6 +2695,8 @@ describe('OC1 shared routing relay', () => {
           outcome: 'exhausted',
           window: '7d',
           resets_at: reset * 1000,
+          started_at_ms: expect.any(Number),
+          observed_at_ms: expect.any(Number),
         },
       ])
       await response.body?.cancel()
@@ -2120,6 +2739,8 @@ describe('OC1 shared routing relay', () => {
           outcome: 'exhausted',
           window: '7d',
           pool,
+          started_at_ms: expect.any(Number),
+          observed_at_ms: expect.any(Number),
         },
       ])
     })
@@ -2160,6 +2781,8 @@ describe('OC1 shared routing relay', () => {
         window: '7d',
         pool: 'fable',
         resets_at: 1_796_184_000_000,
+        started_at_ms: expect.any(Number),
+        observed_at_ms: expect.any(Number),
       },
     ])
   })

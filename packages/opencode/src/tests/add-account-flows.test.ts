@@ -92,6 +92,8 @@ function mainOnlyVault(): NativeCustodyClient {
             categories: ['anthropic-native'],
             serves: ['anthropic'],
             providerIds: [],
+            chargeBasis: 'unknown' as const,
+            chargeBasisSource: 'unknown' as const,
             refreshAdapter: 'anthropic',
             recordVersion: 1,
             operations: ['read', 'invalidate'],

@@ -3,24 +3,32 @@ import { resolve } from 'node:path'
 import {
   type AccountStorage,
   acquireNativeAccountRuntime,
+  backgroundExtraUsageBlocked,
   type ClaudeGateway,
+  ConfirmedRefusals,
+  confirmedRefusalLogin,
   createNativeUsagePublisher,
   decidePiStateLayout,
+  foregroundExtraUsagePolicy,
   formatNativeValidationBackoffMessage,
   getAccountStatePath,
   getHostClaustrumEnrollmentPaths,
   getPersistedLogLevel,
   getSettingsFilePath,
+  getUseExtraUsage,
   isKillswitchEnabled,
   isQuotaBearingHeaderFrame,
   isVaultHosted,
   killswitchPassesPolicy,
   LEGACY_STATE_LAYOUT,
+  localMessageThreadCredential,
   logger,
   NativeAccountRefusal,
   type NativeAccountRuntime,
   type NativeAccountRuntimeOptions,
   type NativeAccountSnapshot,
+  type NativeAccountView,
+  type NativeCustodyAuthorizeOptions,
   type NativeCustodyClient,
   type NativeCustodyReceipt,
   type NativeCustodyReporterSource,
@@ -36,6 +44,7 @@ import {
   nativeRuntimeOptionIdentity,
   nativeValidationRetryAt,
   normalizeQuotaHeaders,
+  type OAuthQuotaSnapshot,
   quotaSnapshotHasStandardWindows,
   quotaSnapshotModelScopeIsExhausted,
   quotaSnapshotPassesModelScope,
@@ -48,6 +57,8 @@ import {
   resolveNativePoolPaths,
   routingChoiceMatches,
   type SettingsService,
+  type StickyQuotaBlocker,
+  sameAccount,
   setLogLevel,
 } from '@cortexkit/anthropic-auth-core'
 import {
@@ -63,8 +74,9 @@ import {
 } from './prime.ts'
 import { formatPiQuotaTime } from './quota-wait.ts'
 import { openPiSettings, type PiSettingsOptions } from './settings.ts'
+import { fetchPiOAuth } from './transport.ts'
 
-export type PiNativeAttempt =
+export type PiNativeAttempt = (
   | {
       source: 'local'
       accountIdentity: string
@@ -75,6 +87,25 @@ export type PiNativeAttempt =
       accountIdentity: string
       receipt: NativeCustodyReceipt
     }
+) & {
+  extraUsage?: StickyQuotaBlocker
+  extraUsageEnabled?: boolean
+  extraUsageQuota?: OAuthQuotaSnapshot
+  background?: boolean
+  assertBackgroundHandoff?: () => void
+}
+
+export class PiNativeQuotaPolicyRefusal extends Error {
+  constructor(message = 'Pi native quota policy refused the OAuth route') {
+    super(message)
+  }
+}
+
+export function piCredentialId(account: NativeAccountView | undefined) {
+  return account?.source === 'vault'
+    ? account.credentialId
+    : account?.binding && localMessageThreadCredential(account.binding)
+}
 
 export function piAttemptAccessToken(attempt: PiNativeAttempt): string {
   return attempt.source === 'vault'
@@ -82,10 +113,73 @@ export function piAttemptAccessToken(attempt: PiNativeAttempt): string {
     : attempt.admission.access
 }
 
+function servingLogin(attempt: PiNativeAttempt) {
+  return attempt.source === 'vault'
+    ? attempt.receipt.credentialId
+    : localMessageThreadCredential(attempt.admission.binding)
+}
+
+function foregroundQuota(
+  confirmed: ConfirmedRefusals | undefined,
+  account: NativeAccountSnapshot['accounts'][number],
+  current: NativeAccountSnapshot,
+  modelId?: string,
+  routingChoice?: RoutingChoice,
+  quota = account.quota,
+) {
+  if (
+    !getUseExtraUsage(current.policyStorage) ||
+    !nativeAccountCanServe(account)
+  )
+    return undefined
+  return foregroundExtraUsagePolicy({
+    quota,
+    storage: current.policyStorage,
+    accountId: account.id,
+    modelId,
+    confirmed,
+    login: confirmedRefusalLogin(account),
+    routingAdmission:
+      !!routingChoice && routingChoiceMatches(routingChoice, account),
+  })
+}
+
+function backgroundQuotaBlocked(
+  confirmed: ConfirmedRefusals | undefined,
+  account: NativeAccountSnapshot['accounts'][number],
+  snapshot: NativeAccountSnapshot,
+  modelId?: string,
+  quota = account.quota,
+) {
+  return backgroundExtraUsageBlocked({
+    quota,
+    storage: snapshot.policyStorage,
+    modelId,
+    login: confirmedRefusalLogin(account),
+    confirmed,
+  })
+}
+
+function confirmedQuotaBlocked(
+  confirmed: ConfirmedRefusals | undefined,
+  account: NativeAccountView,
+  modelId?: string,
+  usage?: ReturnType<typeof foregroundQuota>,
+) {
+  return (
+    !usage?.extra &&
+    !!confirmed?.blocker(confirmedRefusalLogin(account), modelId, account.quota)
+  )
+}
+
 function requestPolicy(
   routeId: string,
   modelId?: string,
   routingChoice?: RoutingChoice,
+  confirmedRefusals?: ConfirmedRefusals,
+  heldChoice?: RoutingChoice,
+  foreground = false,
+  background = false,
 ) {
   return (
     account: NativeAccountSnapshot['accounts'][number],
@@ -95,6 +189,29 @@ function requestPolicy(
       return { status: 'blocked', reason: 'account-disabled' }
     if (account.source === 'local' && current.mode !== 'local')
       return { status: 'blocked', reason: 'local-mode-unavailable' }
+    if (heldChoice && !routingChoiceMatches(heldChoice, account))
+      return { status: 'blocked', reason: 'quota-ineligible' }
+    if (
+      background &&
+      backgroundQuotaBlocked(confirmedRefusals, account, current, modelId)
+    )
+      return { status: 'blocked', reason: 'quota-ineligible' }
+    const usage = foreground
+      ? foregroundQuota(
+          confirmedRefusals,
+          account,
+          current,
+          modelId,
+          routingChoice,
+        )
+      : undefined
+    if (usage?.blocked) return { status: 'blocked', reason: 'quota-ineligible' }
+    if (usage?.extra) return { status: 'allowed' }
+    if (
+      !heldChoice &&
+      confirmedQuotaBlocked(confirmedRefusals, account, modelId, usage)
+    )
+      return { status: 'blocked', reason: 'quota-ineligible' }
     if (routingChoice && routingChoiceMatches(routingChoice, account))
       return { status: 'allowed' }
     const storage = current.policyStorage
@@ -199,7 +316,11 @@ export interface PiVaultPollOptions {
 
 export class PiNativeRuntime {
   private publishedRuntime?: NativeAccountRuntime
+  private readonly confirmedRefusals = new ConfirmedRefusals()
   private readonly pendingReports = new Set<Promise<void>>()
+  private readonly profileShutdown = new AbortController()
+  private readonly attemptedProfiles = new Set<string>()
+  private readonly profileHydrations = new Set<Promise<void>>()
 
   /** Join started failure reports, never model sends waiting for headers. */
   async drainReports(): Promise<void> {
@@ -217,15 +338,23 @@ export class PiNativeRuntime {
   private closing: Promise<void> | undefined
   prime: PiPrimeLease | undefined
   readonly usagePublications = createNativeUsagePublisher('native-auth')
-  private readonly routingPublications = new Set<{ drain(): Promise<void> }>()
+  private readonly routingPublications = new Map<
+    { drain(): Promise<void> },
+    () => Promise<void>
+  >()
 
-  ownRoutingPublications(router: { drain(): Promise<void> }) {
-    this.routingPublications.add(router)
+  ownRoutingPublications(
+    router: { drain(): Promise<void> },
+    release: () => Promise<void>,
+  ) {
+    if (this.closed) return false
+    this.routingPublications.set(router, release)
+    return true
   }
 
   async drainRoutingPublications() {
     await Promise.all([
-      ...[...this.routingPublications].map((router) => router.drain()),
+      ...[...this.routingPublications.keys()].map((router) => router.drain()),
       this.initialization.then(
         (runtime) => runtime.drainRoutingPublications(),
         () => {},
@@ -362,6 +491,52 @@ export class PiNativeRuntime {
     return runtime
   }
 
+  /** Accounts displays stored tiers while missing profiles load in the background. */
+  hydrateMissingAccountProfiles(
+    runtime: NativeAccountRuntime,
+    snapshot: NativeAccountSnapshot,
+  ): void {
+    const { signal } = this.profileShutdown
+    if (signal.aborted) return
+    const failed = () => {
+      if (!signal.aborted)
+        logger.debug('quota', 'failed to hydrate account profile')
+    }
+    for (const account of snapshot.accounts) {
+      if (
+        account.type !== 'oauth' ||
+        account.profile ||
+        !nativeAccountCanServe(account) ||
+        account.localAuthDecline ||
+        account.state === 'unsupported-access' ||
+        (account.localRefreshBackoffUntil ?? 0) > Date.now()
+      )
+        continue
+      const identity = account.accountIdentity
+      const binding = account.binding
+      if (account.source === 'local' ? !binding : identity === undefined)
+        continue
+      const keys =
+        identity === undefined
+          ? []
+          : [JSON.stringify(['account', account.id, identity])]
+      // The local credential binding prevents a second fetch after the first
+      // attempt learns the account identity.
+      if (account.source === 'local' && binding)
+        keys.push(localMessageThreadCredential(binding))
+      if (keys.some((key) => this.attemptedProfiles.has(key))) continue
+      for (const key of keys) this.attemptedProfiles.add(key)
+      const work = runtime
+        .fetchProfileForDisplay(account.id, fetchPiOAuth, signal)
+        .then(({ persisted }) => persisted)
+        .then((outcome) => {
+          if (outcome === 'failed') failed()
+        }, failed)
+      this.profileHydrations.add(work)
+      void work.then(() => this.profileHydrations.delete(work))
+    }
+  }
+
   /** Inspect only a completed runtime read; initialization is never awaited. */
   peek(): NativeAccountSnapshot | undefined {
     return this.closed ? undefined : this.publishedRuntime?.peek?.()
@@ -381,6 +556,11 @@ export class PiNativeRuntime {
     return this.closed
       ? undefined
       : this.publishedRuntime?.getRefusalFallbackMode?.()
+  }
+
+  /** Pi's own account pool file. */
+  async poolPath(): Promise<string> {
+    return (await this.paths).config
   }
 
   async routingPath(): Promise<string> {
@@ -457,10 +637,16 @@ export class PiNativeRuntime {
     routeId: string,
     signal?: AbortSignal,
     modelId?: string,
-    intent: 'serve' | 'cachekeep' = 'serve',
+    intent: 'serve' | 'foreground' | 'cachekeep' | 'background' = 'serve',
     routingChoice?: RoutingChoice,
+    resumeRoutingHold = false,
+    vaultOptions?: NativeCustodyAuthorizeOptions,
   ): Promise<PiNativeAttempt> {
     const background = intent === 'cachekeep'
+    const heldChoice =
+      !background && resumeRoutingHold && routingChoice?.hold
+        ? routingChoice
+        : undefined
     const runtime = await this.service()
     const snapshot = await runtime.read()
     const account = snapshot.accounts.find(
@@ -470,19 +656,68 @@ export class PiNativeRuntime {
       throw background
         ? new NativeAccountRefusal('account-unavailable')
         : new Error('Pi native OAuth route is unavailable')
-    const policy = requestPolicy(routeId, modelId, routingChoice)
-    if (policy(account, snapshot).status === 'blocked')
+    const policy = requestPolicy(
+      routeId,
+      modelId,
+      routingChoice,
+      this.confirmedRefusals,
+      heldChoice,
+      intent === 'foreground',
+      background || intent === 'background',
+    )
+    const extraUsageMetadata = (
+      row: NativeAccountSnapshot['accounts'][number],
+      view: NativeAccountSnapshot,
+      login: string,
+    ) => {
+      if (intent === 'serve' || !getUseExtraUsage(view.policyStorage)) return {}
+      const sameLogin = confirmedRefusalLogin(row) === login
+      return {
+        extraUsageEnabled: true,
+        extraUsageQuota: sameLogin ? row.quota : undefined,
+        ...(intent === 'foreground' &&
+          sameLogin && {
+            extraUsage: this.foregroundQuota(row, view, modelId, routingChoice)
+              ?.extra,
+          }),
+        ...((background || intent === 'background') && {
+          assertBackgroundHandoff: () => {
+            if (
+              backgroundExtraUsageBlocked({
+                quota: sameLogin ? row.quota : undefined,
+                storage: view.policyStorage,
+                modelId,
+                login,
+                confirmed: this.confirmedRefusals,
+              })
+            )
+              throw new NativeAccountRefusal('account-policy')
+          },
+        }),
+      }
+    }
+    const admissionPolicy = policy(account, snapshot)
+    if (admissionPolicy.status === 'blocked')
       throw background
         ? new NativeAccountRefusal('account-policy')
-        : new Error('Pi native quota policy refused the OAuth route')
+        : admissionPolicy.reason === 'quota-ineligible'
+          ? new PiNativeQuotaPolicyRefusal()
+          : new Error('Pi native quota policy refused the OAuth route')
     if (snapshot.mode === 'claustrum') {
       const receipt = await runtime
-        .authorizeVault(routeId, signal)
+        .authorizeVault(
+          routeId,
+          signal,
+          background || intent === 'background'
+            ? { refreshRetry: false }
+            : vaultOptions,
+        )
         .catch((error) => {
           const refusal = background && nativeAccountRefusal(error)
           throw refusal || error
         })
-      if (!receipt.assertedAccountIdentity)
+      const { accountIdentity, assertedAccountIdentity } = receipt
+      if (!accountIdentity || !assertedAccountIdentity)
         throw background
           ? new NativeAccountRefusal('account-unavailable')
           : new Error('Pi native OAuth identity is unasserted')
@@ -492,31 +727,65 @@ export class PiNativeRuntime {
       )
       // After the vault lookup, recheck quota limits for this request’s model.
       // A policy refusal must not report the OAuth token as invalid.
+      const sameLogin =
+        !!admitted?.accountIdentity &&
+        admitted.credentialId === receipt.credentialId &&
+        sameAccount(admitted.accountIdentity, accountIdentity) &&
+        sameAccount(admitted.accountIdentity, assertedAccountIdentity)
       if (
         !admitted ||
         current.mode !== 'claustrum' ||
-        admitted.accountIdentity !== receipt.assertedAccountIdentity ||
-        policy(admitted, current).status === 'blocked'
+        !sameLogin ||
+        (heldChoice &&
+          !routingChoiceMatches(heldChoice, {
+            accountIdentity,
+            credentialId: receipt.credentialId,
+          }))
       )
         throw background
           ? new NativeAccountRefusal(
               !admitted || current.mode !== 'claustrum'
                 ? 'account-unavailable'
-                : admitted.accountIdentity !== receipt.assertedAccountIdentity
+                : !sameLogin
                   ? 'credential-changed'
                   : 'account-policy',
             )
           : new Error('Pi native quota policy refused the OAuth route')
+      const currentPolicy = policy(admitted, current)
+      if (currentPolicy.status === 'blocked')
+        throw background
+          ? new NativeAccountRefusal('account-policy')
+          : currentPolicy.reason === 'quota-ineligible'
+            ? new PiNativeQuotaPolicyRefusal()
+            : new Error('Pi native quota policy refused the OAuth route')
       return {
         source: 'vault',
-        accountIdentity: receipt.assertedAccountIdentity,
+        accountIdentity,
         receipt,
+        ...extraUsageMetadata(admitted, current, receipt.credentialId),
+        ...((background || intent === 'background') && { background: true }),
       }
     }
-    const admission = await runtime.authorizeLocal(routeId, { signal, policy })
+    let quotaRefused = false
+    const admission = await runtime.authorizeLocal(routeId, {
+      signal,
+      policy(row, current) {
+        const decision = policy(row, current)
+        // Local custody can refuse a row without consulting the request's
+        // policy. Only a veto from the quota policy lets the walk skip it.
+        quotaRefused =
+          decision.status === 'blocked' &&
+          decision.reason === 'quota-ineligible'
+        return decision
+      },
+    })
     if (admission.status !== 'usable') {
       const refusal = background && nativeLocalAccountRefusal(admission)
       if (refusal) throw refusal
+      if (admission.status === 'refused' && quotaRefused)
+        throw new PiNativeQuotaPolicyRefusal(
+          'Pi native OAuth admission refused',
+        )
       const retryAt = nativeValidationRetryAt(admission)
       if (retryAt !== undefined)
         throw new Error(
@@ -530,10 +799,18 @@ export class PiNativeRuntime {
       throw background
         ? new NativeAccountRefusal('account-unavailable')
         : new Error('Pi native OAuth admission refused')
+    if (heldChoice && admission.binding.identity !== heldChoice.account_id)
+      throw new Error('Pi native OAuth admission refused')
     return {
       source: 'local',
       accountIdentity: admission.binding.identity,
       admission,
+      ...extraUsageMetadata(
+        account,
+        snapshot,
+        localMessageThreadCredential(admission.binding),
+      ),
+      ...((background || intent === 'background') && { background: true }),
     }
   }
 
@@ -543,8 +820,31 @@ export class PiNativeRuntime {
     signal?: AbortSignal,
     modelId?: string,
     routingChoice?: RoutingChoice,
+    resumeRoutingHold = false,
   ): Promise<PiNativeAttempt | undefined> {
+    // A rotated credential for a send under an accepted routing hold is still
+    // that send's login, so it is admitted under the hold like authorize().
+    const heldChoice =
+      resumeRoutingHold && routingChoice?.hold ? routingChoice : undefined
     const runtime = await this.service()
+    const policy = requestPolicy(
+      routeId,
+      modelId,
+      routingChoice,
+      this.confirmedRefusals,
+      heldChoice,
+      !!served.extraUsageEnabled && !served.background,
+      served.background,
+    )
+    // Rotation changes the token, not the quota evidence for the login.
+    const extraUsageMetadata = served.extraUsageEnabled
+      ? {
+          extraUsage: served.extraUsage,
+          extraUsageEnabled: true,
+          extraUsageQuota: served.extraUsageQuota,
+          assertBackgroundHandoff: served.assertBackgroundHandoff,
+        }
+      : {}
     if (served.source === 'vault') {
       const current = await runtime.read()
       const account = current.accounts.find(
@@ -553,8 +853,7 @@ export class PiNativeRuntime {
       if (
         !account ||
         current.mode !== 'claustrum' ||
-        requestPolicy(routeId, modelId, routingChoice)(account, current)
-          .status === 'blocked'
+        policy(account, current).status === 'blocked'
       )
         return undefined
       const decision = await runtime.vault.prepareRetry(served.receipt, signal)
@@ -567,8 +866,10 @@ export class PiNativeRuntime {
         retry: decision.retry,
         reason: decision.retry ? 'rotated' : decision.reason,
       })
-      if (!decision.retry || !decision.receipt.assertedAccountIdentity)
-        return undefined
+      if (!decision.retry) return undefined
+      const { receipt } = decision
+      const { accountIdentity, assertedAccountIdentity } = receipt
+      if (!accountIdentity || !assertedAccountIdentity) return undefined
       const after = await runtime.read()
       const admitted = after.accounts.find(
         (candidate) => candidate.id === routeId,
@@ -576,33 +877,62 @@ export class PiNativeRuntime {
       if (
         !admitted ||
         after.mode !== 'claustrum' ||
-        admitted.accountIdentity !== decision.receipt.assertedAccountIdentity ||
-        requestPolicy(routeId, modelId, routingChoice)(admitted, after)
-          .status === 'blocked'
+        !admitted.accountIdentity ||
+        admitted.credentialId !== receipt.credentialId ||
+        !sameAccount(admitted.accountIdentity, accountIdentity) ||
+        !sameAccount(admitted.accountIdentity, assertedAccountIdentity) ||
+        (heldChoice
+          ? !routingChoiceMatches(heldChoice, {
+              accountIdentity,
+              credentialId: decision.receipt.credentialId,
+            })
+          : !(
+              !served.background &&
+              served.extraUsageEnabled &&
+              admitted.credentialId === decision.receipt.credentialId &&
+              this.foregroundQuota(admitted, after, modelId, routingChoice)
+                ?.extra
+            ) &&
+            this.confirmedRefusals.blocker(
+              decision.receipt.credentialId,
+              modelId,
+              admitted.credentialId === decision.receipt.credentialId
+                ? admitted.quota
+                : undefined,
+            )) ||
+        policy(admitted, after).status === 'blocked'
       )
         return undefined
       return {
         source: 'vault',
-        accountIdentity: decision.receipt.assertedAccountIdentity,
-        receipt: decision.receipt,
+        accountIdentity,
+        receipt,
+        ...extraUsageMetadata,
+        ...(served.background && { background: true }),
       }
     }
     const admission = await runtime.authorizeLocal(routeId, {
       intent: 'refresh',
       rejectedAccessToken: served.admission.access,
       signal,
-      policy: requestPolicy(routeId, modelId, routingChoice),
+      policy,
     })
     if (
       admission.status !== 'usable' ||
-      admission.binding.identity !== served.accountIdentity ||
+      !admission.binding.identity ||
+      !sameAccount(served.accountIdentity, admission.binding.identity) ||
+      localMessageThreadCredential(admission.binding) !==
+        localMessageThreadCredential(served.admission.binding) ||
+      (heldChoice && admission.binding.identity !== heldChoice.account_id) ||
       admission.access === served.admission.access
     )
       return undefined
     return {
       source: 'local',
-      accountIdentity: served.accountIdentity,
+      accountIdentity: admission.binding.identity,
       admission,
+      ...extraUsageMetadata,
+      ...(served.background && { background: true }),
     }
   }
 
@@ -646,6 +976,69 @@ export class PiNativeRuntime {
       )
   }
 
+  observeConfirmedResponse(
+    attempt: PiNativeAttempt,
+    model: string,
+    status: number,
+    headers: Headers,
+  ): void {
+    this.confirmedRefusals.observeSend({
+      login: servingLogin(attempt),
+      model,
+      status,
+      headers,
+      extraUsageEnabled: attempt.extraUsageEnabled,
+      quota: attempt.extraUsageQuota,
+      attemptedOverage: attempt.extraUsage,
+    })
+  }
+
+  foregroundQuota(
+    account: NativeAccountSnapshot['accounts'][number],
+    snapshot: NativeAccountSnapshot,
+    modelId?: string,
+    routingChoice?: RoutingChoice,
+    quota?: OAuthQuotaSnapshot,
+  ) {
+    return foregroundQuota(
+      this.confirmedRefusals,
+      account,
+      snapshot,
+      modelId,
+      routingChoice,
+      quota,
+    )
+  }
+
+  confirmedQuotaBlocked(
+    account: NativeAccountView,
+    snapshot: NativeAccountSnapshot,
+    modelId: string,
+    foreground: boolean,
+  ) {
+    return confirmedQuotaBlocked(
+      this.confirmedRefusals,
+      account,
+      modelId,
+      foreground ? this.foregroundQuota(account, snapshot, modelId) : undefined,
+    )
+  }
+
+  backgroundQuotaBlocked(
+    account: NativeAccountSnapshot['accounts'][number],
+    snapshot: NativeAccountSnapshot,
+    modelId?: string,
+    quota?: OAuthQuotaSnapshot,
+  ) {
+    return backgroundQuotaBlocked(
+      this.confirmedRefusals,
+      account,
+      snapshot,
+      modelId,
+      quota,
+    )
+  }
+
   observeQuotaHeaders(
     served: PiNativeAttempt,
     headers: Headers,
@@ -676,6 +1069,7 @@ export class PiNativeRuntime {
     this.prime?.stop()
     this.closed = true
     this.vaultWatch?.close()
+    this.profileShutdown.abort()
     void this.holderRegistration.then(
       (registration) => registration.close(),
       () => {},
@@ -683,12 +1077,15 @@ export class PiNativeRuntime {
     this.closing ??= (async () => {
       await Promise.all([
         this.usagePublications.close(),
+        ...this.profileHydrations,
         this.initialization.then(
           (runtime) => runtime.drainQuotaPublications(),
           () => {},
         ),
       ])
-      await this.drainRoutingPublications()
+      await Promise.all(
+        [...this.routingPublications.values()].map((release) => release()),
+      )
       this.routingPublications.clear()
       await this.initialization.then(
         async (runtime) => {

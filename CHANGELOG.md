@@ -2,7 +2,153 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
-## Unreleased
+## 2.28.1
+
+- The credential vault will soon name each Claude login by person and organization instead of by person alone. When it does, your logins keep their order, limits, saved usage, main account and switched-off state. Chats stay on their login, and saved cache warm-ups are still sent. If you have logins for two organizations under the same person, a chat on one of them can move to another login once when this happens. (#1099)
+- One person's logins in two organizations are kept apart. Each has its own limits, usage and switched-off state.
+- If you updated the credential vault before this plugin, the limits you had set per account apply again. The order of your logins and the main account are not restored in that case, so check them in `/claude`.
+- Updated common-auth to 0.76.2.
+
+## 2.28.0
+
+- When CortexKit withdraws the model list a program was started with, OpenCode and Pi send no further Claude requests, including retries and background cache warm-ups, and say why.
+- Updated common-auth to 0.76.0. Its file lock no longer lets two processes in at once after a crash left an old lock behind.
+- OpenCode 2: stopping a reply while the plugin is preparing a retry no longer leaves that retry queued for your next message.
+- With the credential vault, when a login has been replaced but can't be refreshed yet, requests wait for the new login instead of sending the old one. Stopping one chat no longer makes other chats lose the login they rely on while the vault is unreachable.
+- With the credential vault, when the vault cannot refresh a Claude login, OpenCode 1 now reports the error after about 10 seconds instead of about 20.
+- After an upgrade from an old account file, the first message in OpenCode 1 could go to the main login although a preferred fallback login had quota left. It now goes to the fallback.
+- On Pi, summarizing the old part of a chat no longer writes the prompt cache twice after you have changed the effort level in that chat. The messages that stay keep the effort they were sent with.
+- Clearing a refused vault enrollment from the menu can no longer disturb an enrollment that is running at the same moment. If another process is using the enrollment, or its folder isn't safe, the menu now says so and changes nothing.
+- When shared routing chooses the Claude login, a limit it has just recorded can no longer be cleared by the late answer of an earlier request. OpenCode and Pi now report which question chose the login and when each request was sent and refused.
+- Two OpenCode or Pi processes could, rarely, write the session-to-account file at the same time, which could move a session to another account. They now take turns.
+- Pi now checks Claude usage on machines without an OpenCode config folder. Before, no usage check was ever sent there. Pi doesn't create that folder.
+- `@cortexkit/anthropic-auth-core` no longer exports `acquireRefreshFileLock`, `ClaustrumEnrollmentManager`, `connectClaustrumEnrollmentClient` and their two client types. Use the ones in `@cortexkit/common-auth`.
+
+## 2.27.1
+
+- Claude Sonnet 5.5 and Sonnet 5.6 cache reads are priced at $0.10 per million tokens instead of $0.20. Automatic cache warming can keep an idle Sonnet chat warm for longer as a result.
+- Pi prices five-minute cache writes on Claude Opus 5.5 and Opus 5.6 at $5 per million tokens instead of $8.
+- Updated common-auth to 0.73.2.
+- `setup --enroll-only` can now run while OpenCode or Pi is open. It writes only the vault enrollment files: it no longer marks, moves or recovers OpenCode's or Pi's account files, and it stops before enrolling if an earlier move of OpenCode's files stopped partway through.
+- With the log level set to `debug`, each Claude subscription reply logs one line on how it arrived: time to the first byte, and for each part of the reply its number of pieces, its length, how long it took and the longest gap. It contains no reply text.
+
+## 2.27.0
+
+- The cache report now names an account change instead of a first request when a session moves to another Claude account after a refused continuation.
+- After a usage-limit refusal, OpenCode 2 tells routing which login hit its limit even if another response from the same chat arrives before the retry.
+- Supports Claude Opus 5.6 and Claude Sonnet 5.6, including their new refusal fallbacks.
+- Opus 5.5 now falls back to Opus 5 after a cryptanalysis or frontier-LLM refusal, as Claude Code does.
+- A Claude model id with an unrecognized minor version (for example a future Opus 5.7) no longer borrows an older model's request settings (#1080).
+
+## 2.26.1
+
+- Updated common-auth to 0.73.1 and claustrum-client to 0.27.2.
+- Pi now tries the next Claude login when Anthropic has already confirmed a usage limit on the first login, instead of ending the turn with "Pi native quota policy refused the OAuth route" (#1074).
+
+## 2.26.0
+
+- Billing reports name the model that answered after a safety fallback when known, in both client and server fallback modes.
+- On Pi, a reply recovered by a fallback retry now stores the answering response's ID.
+
+## 2.25.1
+
+- OpenCode 1 no longer adds the plugin's internal headers to requests for other providers.
+- Claude accounts whose usage check reports no limits (such as Enterprise plans with only a spend limit) are now used instead of refused. Addresses #1067.
+
+## 2.25.0
+
+- A brief vault refresh failure no longer ends a Claude turn when the vault login is still usable. Background cache warm-ups still stop immediately on a refresh failure.
+- Updated OpenTUI to 0.9.17 and the OpenCode plugin SDK to 2.5.1.
+
+## 2.24.1
+
+- On newer Pi versions, tool arguments such as file contents appear as Claude sends them instead of all at once. Addresses #1044.
+
+## 2.24.0
+
+- Under CortexKit, OpenCode 2 and Pi now show Claude model facts and thinking options from Thalamus. Standalone use is unchanged.
+- Pi no longer sends an invalid thinking budget when the reply limit is small. It shortens manual thinking to fit, or leaves it off if there is no room.
+
+## 2.23.0
+
+- A session that Claude keeps refusing with an unexplained rate limit now moves to another eligible account after the third refusal in a row, even across turns (#1032).
+- OpenCode 2 no longer marks summaries and other background-agent requests as main steps for Thalamus spending checks.
+- OpenCode 2 shows Claude plan tiers in Accounts, and Pi checks missing tiers in the background when you open Accounts.
+
+## 2.22.0
+
+- OpenCode and Pi can read Claude account IDs that include an organization as well as plain IDs, ahead of separate accounts per organization (#994). This release does not write the new form.
+
+## 2.21.0
+
+- Uses common-auth 0.68.0. Under Third-Party Harnesses (Thalamus), spending limits now apply to each of an agent's own model steps, not to background requests such as generating a title.
+
+## 2.20.0
+
+- OpenCode 2 and Pi under Thalamus: a new keep-warm mode, `tool_waits`, keeps a run's prompt cache warm only while it waits on a tool call, and stops once the run has ended.
+- OpenCode 2.4.4 and later shows a retry countdown when no Claude account has enough quota to start a turn, and retries for up to about 2.5 hours. With `wait_for_reset` on, the first reply starts the full wait until the reset. Older OpenCode versions and Thalamus keep their existing behavior. Addresses #855.
+- OpenCode and Pi can use Claude extra usage after an included limit runs out if you turn on `use_extra_usage`. It is off by default. If Claude refuses extra usage, the plugin will not try it again for that login until the included limit resets (or for one hour if no reset is known), unless you restart the plugin. Local quota errors now say when the plugin stopped without sending. Thanks to the reporter (#1025).
+- Pi: a cache warm-up no longer falls back to a paid API key when the subscription is rate limited.
+
+## 2.19.0
+
+- Pi: when a tool fails with an image in its result, Pi leaves out the image so the conversation can continue instead of failing with an HTTP 400 (#1013).
+- Pi: before using a paid API key in sticky-balanced mode, Pi can switch to a backup subscription whose latest usage check shows room, or try a new sign-in on the same account.
+- OpenCode 1: after a sign-in error, a new Claude login signed in on the same account slot is tried instead of skipped.
+- A refused Claude sign-in now logs why: the token endpoint's HTTP status and error type, or which check refused the pasted code. The log never holds the code, state or any response text (#1003).
+- Prime skips usage checks when a quota floor or killswitch still blocks an account from making requests. Plugin instances in the same process wait longer after failed checks, respect the existing usage rate-limit pause, and log a safe failure code (#1001).
+- OpenCode 2: replies from models with refusal fallback (such as Opus 5.5 and Fable) again report the warm prompt cache to Thalamus after each step. Since 2.18.0 only keep-warm reported it, so busy sessions looked cache-expired.
+- If a vault entry can't be read, the account keeps working with its saved sign-in instead of being dropped.
+- On OpenCode 2 and Pi under Thalamus, Thalamus's routing now decides when a session changes Claude account. After a confirmed usage limit, the plugin asks routing whether to move instead of moving on its own. A login that can't serve (a lasting sign-in error, a 403, a server error you configured to switch accounts, or a third unexplained rate limit) is left out of routing asks until a request succeeds again: on OpenCode 2 within that request, on Pi within that turn (or within that request, when it has no user message). When two turns in one Pi session overlap, only the newer turn's list is kept. After a temporary error (an unexplained rate limit, an overloaded server or a dropped connection), the plugin retries the same login, and routing's answer naming that login is accepted, where OpenCode 2 used to refuse it and stop reporting to routing. On OpenCode 2 the same-login retries apply in sticky-balanced mode; in the other modes an unexplained rate limit leaves the login out of the next ask at once.
+- Under Thalamus, when routing can't choose an account yet for a run that holds none, the plugin waits and asks again instead of using its own login. A run whose saved account can no longer be used (it left the vault, can't serve, or was left out of this request) counts as holding none. Each new ask offers the accounts available at that moment, and routing may choose an account that became available during the wait. Cancelling, or the end of the wait, stops it even if reading the account list stalls. OpenCode stops after 4 minutes with "No account is available yet. The wait for an account ended; send the message again to keep waiting.", even if routing answers later. Pi shows "Waiting for routing to choose an account (Esc to cancel)" and waits until routing chooses an account or you press Esc; if routing stops answering for four minutes, Pi stops with the same message as OpenCode.
+- Under Thalamus, when routing says the only usable account needs a new sign-in, the turn ends with "The account for this agent needs a new sign-in. Sign in again, then send the message again."
+- In hosted mode, a vault outage warning is followed by a "vault reachable again" line as soon as the vault first answers, even when that answer refuses the request.
+- A request that needs a fallback account no longer waits for a background quota save to finish writing to disk, including after a failed quota check in local mode, whose backoff now takes effect at once. On a slow disk that wait could take several seconds.
+- Old private copies of account state left behind by interrupted writes are removed automatically (#958).
+- In vault mode, when the vault keeps the main account in an incomplete account list (for example while one of its rows can't be read), sessions stay on main and keep-warm continues. Before, the plugin briefly stopped treating that account as main.
+- Accounts on OpenCode 1, OpenCode 2 and Pi says when the vault account list is incomplete.
+- In vault mode, account usage and quota updates are no longer lost when many requests update the account file at once. Updates for one account are written together, and an update that waited too long for the file lock is kept and written again a little later. If one account queues more than 256 updates before they can be written, redundant last-used updates are dropped first, so quota readings and backoff are kept wherever possible (#932).
+- A routing pin that could not be saved because the routing file was busy is saved again in the background, instead of only on that session's next request. A retried save is written only if the session's pin is still what it was when the save was first tried (#932).
+- After a restart, the plugin can reuse the prompt cache up to the point its last full request reached, because it saves that point to disk. During bursts of requests, that saved point is now written at most twice, so the newest one reaches disk sooner. Cleanup of old saved points no longer deletes one that another plugin process of this version has just saved, and a delayed save or delete never replaces a newer one. A deleted session's saved point no longer stays readable when a save queued after the delete fails, even if the delete was waiting for another process's write lease; thanks to @iceteaSA for the regression test in PR #950. Background writes that are still pending when shutdown stops waiting can no longer write or remove a saved point afterwards (#932).
+- In vault mode, quota bookkeeping is matched only to accounts in the current vault account list, not to accounts that have left it (#940).
+- In vault mode, saved usage data for accounts that have left the vault account list and haven't been used for 30 days is removed in the background, at most once a day. Requests never wait for it (#941).
+- On OpenCode 2, an account whose quota check was refused with a rate limit (429) is not checked again until its backoff ends, as on OpenCode 1 and Pi. A 403 still does not pause quota checks.
+- When the vault is slow to list accounts, retries are spaced out, and every account lookup goes through one cooldown, so a cold start no longer floods the vault with lookups (#923).
+- A failed log write no longer drops the lines waiting to be written (#924), and log writes run in the background, in order, so a slow disk no longer stalls requests (#936). A log file that ends in empty bytes after a crash is set aside and a fresh one started (#939).
+- Importing an old account file keeps a saved refresh pause, for up to 24 hours from when the error was recorded (#925).
+- On OpenCode 2 and Pi, a confirmed rate limit from one session is shared with the other sessions in the same process, as on OpenCode 1 (#926).
+- Prime's tiny request on OpenCode 2 and Pi gives up after 30 seconds, a failed settings read no longer skips a five-hour window, the keep-warm session list is written atomically, a thread completes when its last event ends in an unusual line ending, and the OpenCode 2 sidebar asks again when keep-warm hours are left blank (#927, #928, #929, #930).
+- Each OpenCode 2 request reads the full account list fewer times, and request dumps depend only on the dump setting and the custody check, so an unrelated broken account file no longer turns dumps off (#934).
+- OpenCode 2's Quota status shows refresh errors and settings problems beside the bars (#943).
+- A credential repair that changes nothing no longer rewrites the account state file (#945).
+- On OpenCode 2 before 2.2.0, the pricing watcher no longer re-reads the Anthropic connection on every unrelated event (#959).
+- The two rarer orderings of the protection-settings import race are fixed too: whenever a start's import is refused for any reason, it refuses changes to settings the settings file controls until you restart (#944).
+- Billing reports to Thalamus (CortexKit's runner for third-party harnesses) now say when a step was served by a fallback model: which attempt was refused, which model answered, whether a retry used a fallback credit, and how many round steps remain. These details and a shared host request ID go on the refused row, the fallback answer rows, and non-primary requests sent to a live round's serving model, so Thalamus can group them into one step. A failed fallback attempt keeps its own billing row, without fallback details.
+- OpenCode 1, OpenCode 2 and Pi now say when Claude requests fail because the vault can't be reached, including on a first start with no saved account list. Addresses #964.
+- The plugin logs one warning when the vault becomes unreachable and one recovery notice when it answers again. Addresses #964.
+- OpenCode and Pi read quota reset times without a time zone as UTC, so retry waits and displayed reset times don't shift with your local time zone.
+- Shared routing keeps the last reported time an account slot may free up, even if a later check gets no answer. Addresses #962.
+- Pi stops waiting after four minutes without a shared routing answer and asks you to resend instead of waiting indefinitely. It still waits when shared routing confirms all account slots are full, and you can cancel with Esc. Addresses #962.
+- A late sign-in error for a vault credential used during an outage no longer discards a newer credential. The failed request is not replayed, and the next request can use the newer credential if the vault is still unreachable.
+- On OpenCode 2, cancelling a request or reloading the plugin stops waiting on old request and retry work without skipping cleanup for the abandoned Claude attempt.
+- OpenCode and Pi use common-auth 0.63.2 with updated vault clients. If an OpenCode 2 reply arrives after the plugin that sent it closes, the host gets a retryable response instead of a closed-authentication error.
+- OpenCode and Pi read each set of shared preferences from one fresh snapshot, so a save during refresh can't mix values from before and after the save.
+- OpenCode 1: a quota refresh that finishes after a request has moved to another account no longer puts the older account back as the sidebar's active account.
+- In local mode, OpenCode 1, OpenCode 2 and Pi try eligible subscriptions before using a paid API key. Each paid key needs its own fresh usage check showing the main subscription has used up its five-hour or weekly limit and the reset is still ahead. Saved readings, response headers, and percentages rounded to 100% don't qualify. A later reading doesn't cancel a send already chosen, but the plugin checks usage again before trying another paid key. An OpenCode 2 relay request that falls back to a direct send is still the same attempt and doesn't need another check. A paid reply cut off mid-stream can't continue on that key.
+- OpenCode 1 sticky routing tries newly available subscriptions before using a paid API key.
+- OpenCode 1 no longer sends a local paid API key if the host switches to vault mode while preparing the request.
+- OpenCode 2 doesn't retry a paid API key that just failed in the same session and model until the session goes idle. A reply that completes on the key makes it available again.
+- Pi tries each paid key at most once per request. If the usage check can't confirm that main hit a general limit and no fallback serves, Pi returns Anthropic's original refusal rather than ending the turn with a local quota stop. Fallback replies no longer wait for the refused response to finish closing.
+- Pi sticky routing switches subscriptions without waiting for the refused response to close.
+- OpenCode 2 with request dumps turned on: when Anthropic rejects a message-thread continuation and the plugin resends the full request, the rejected request is now dumped too, with only its status in the response summary. The dump is written in the background and doesn't delay the resend. Thanks to @iceteaSA (#952).
+- Billing reports for conversation requests now always say whether the step continued a message thread, and if not, why, as `cache.chain` with a reason (`first`, `expired`, `rejected`, `account_changed`, `request_changed`, `history_changed` or `not_chained`). This lets Thalamus and the cache watcher tell an expected full request from an unexpected cache rewrite. Paid API-key reports leave it out.
+- The `opencode-anthropic-auth` command answers `--help` and `-h` for every command and subcommand (`login`, `api`, `api add`, `list`, `relay`, `relay setup`). Help no longer starts a sign-in, adds an API route or starts relay setup, which happened before when the flag was taken as a label. Unknown options and commands are refused by name.
+- OpenCode 2: if the paid-key usage check shows room that the saved usage missed, OpenCode considers the main subscription again. A new sign-in to the same Claude account counts as a new login, so it can serve after the old login refused.
+- Pi: when the vault's main account changes while a request is being placed, routing's answer is matched against the refreshed account list. The session is pinned only to the login routing chose, even if that login moved to another slot, and a failure counts against the login that actually answered.
+- Pi skips an account whose limit for the requested model is used up, even when that account reported no general limits.
+- Pi: `/claude` → Extras → Fire lane start warms the session's cache again. It showed "Action failed." whenever a Claude model from this plugin was selected.
+
+## 2.18.0
 
 - New default on OpenCode 1, OpenCode 2 and Pi: client refusal fallback. When Claude refuses a step for safety on Fable 5.x, Opus 5.5 or Opus 5, the plugin retries it on a supported fallback model (Opus 4.8 or Opus 5) inside the same reply. When Anthropic attaches a fallback credit to the refusal (a one-time token that lets the retry bill the cached prompt as a cache read), the retry uses it. The session then stays on that model for a short round (10, then 20, then 40 responses while refusals recur) and returns to the requested model. If the retry can't answer, the original refusal is shown. OpenCode 1 and 2 previously used Anthropic's server-side fallback by default (#861).
 - New `refusal_fallback` setting in the shared settings file: `client` (default), `server` (Anthropic's server-side fallback, now on Pi too) or `off`. It replaces `OPENCODE_ANTHROPIC_AUTH_FALLBACK_MODE` and `OPENCODE_ANTHROPIC_AUTH_CONTENT_FILTER_FALLBACK`, which no longer have any effect. In `server` mode a refusal the server doesn't absorb now stands; OpenCode 1 no longer adds its own recovery round on top.
@@ -25,11 +171,15 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - OpenCode 2 parses a large request body fewer times while preparing it; the bytes sent to Anthropic don't change.
 - After OpenCode or Pi restarts, the plugin's own retry again prefers the Claude login that holds the session's warm cache. That memory used to live only in the running process, so the first retry after a restart could pick a cold login and rewrite the whole conversation. It is now restored from the saved keep-warm records.
 - When shared routing names a login the plugin can't use for a retry, such as the one that just refused, the retry now prefers the login that holds the session's warm cache, if its quota allows. The warm-login hint sent to routing names that login instead of the session's stored assignment.
+- A newly added account keeps its model-specific limits and credits from its first usage check, even when newer response headers arrived first (#910).
+- Quota readings that arrive out of order no longer replace newer data from another source: each limit keeps its newest reading, and when a usage check and a response header report the same limit at the same moment, the more restrictive one counts. A vault account no longer refuses a usage check that finished after a response header, and a cached Insula reading no longer clears a newer quota error.
+- Upgrade every host that shares an account pool (OpenCode 1, OpenCode 2 and Pi) together, and if you roll back, roll all of them back together: an older host can undo quota readings this release kept, until its next usage check.
 - After a model-specific quota window (such as Fable's weekly window) resets, an old reading at 0% no longer counts as used up. The plugin rechecks the window; if no current reading arrives, it counts as unknown and follows your unknown-quota settings (#914).
 - In ordered routing (main-first and fallback-first), OpenCode 1 and Pi now skip a fallback login whose provider limit is confirmed used up, by a fresh poll or a refusal earlier in the same request, as OpenCode 2 does. When no login can serve, stop messages on every host list Claude's provider limits separately from the quota settings you can change (#915).
 - When a saved local Claude login can no longer be refreshed and no other login can serve, every host and routing mode now says to sign in again, instead of migration or quota advice, a backoff countdown, or a quota refusal. On OpenCode 1 in main-first routing, a dead main login now hands the request to your other Claude logins, as on OpenCode 2 and Pi; paid API-key routes stay closed (#916).
-- When two plugin starts race to import protection settings, the losing start refuses changes to those settings until you restart, instead of saving them to the old account store where the settings file would ignore them (#944).
+- When two plugin starts race to import protection settings, the losing start refuses changes to those settings until you restart, instead of saving them to the old account store where the settings file would ignore them. This covers the common case; two rarer orderings of the same race are still open (#944).
 - Shared routing now hears when a Claude login has used up its Fable weekly limit even though Anthropic names that window `7d_oi`, so a Fable session moves off that login instead of hitting the limit again on every step. For other models, an unrecognised limit window is logged by name but not reported to routing as a limit.
+- OpenCode 2 keeps a session's cache warm across a plugin reload. When one copy of the plugin closes while another runs in the same process, the running copy now takes over its saved sessions with their schedule and warm budget; before, nobody warmed them and their cache expired.
 
 ## 2.17.1
 

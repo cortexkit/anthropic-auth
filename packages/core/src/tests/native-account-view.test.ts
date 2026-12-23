@@ -1,4 +1,7 @@
 import { expect, test } from 'bun:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fingerprintOf, type PoolRow } from '@cortexkit/common-auth/store'
 import { nativeAccountPolicy } from '../native-account-runtime.ts'
 import {
@@ -10,10 +13,12 @@ import {
   nativeQuotaFailure,
   projectNativeAccountViews,
 } from '../native-account-view.ts'
-import { toNativeQuotaMap } from '../native-quota-codec.ts'
+import { nativeQuotaCodec, toNativeQuotaMap } from '../native-quota-codec.ts'
 import type { NativeRuntimeState } from '../native-runtime.ts'
-import type { NativePoolPaths } from '../pool-paths.ts'
-import { getWaitForReset } from '../routing.ts'
+import { type NativePoolPaths, resolveNativePoolPaths } from '../pool-paths.ts'
+import { createNativePoolStore } from '../pool-store.ts'
+import { QuotaManager } from '../quota-manager.ts'
+import { getUseExtraUsage, getWaitForReset } from '../routing.ts'
 
 const paths: NativePoolPaths = {
   storageId: 'a'.repeat(64),
@@ -65,6 +70,14 @@ test('wait_for_reset reaches request policy without entering the legacy account 
   const settings = { mainAccountId: row.id, routing: { waitForReset: true } }
   const snapshot = projectNativeAccountViews({ paths, rows: [row], settings })
   expect(getWaitForReset(snapshot.policyStorage)).toBe(true)
+  expect(nativeAccountSettings(settings).routing).toEqual({})
+  expect(snapshot.settings.routing).toEqual({})
+})
+
+test('use_extra_usage reaches request policy without entering the legacy account settings', () => {
+  const settings = { mainAccountId: row.id, routing: { useExtraUsage: true } }
+  const snapshot = projectNativeAccountViews({ paths, rows: [row], settings })
+  expect(getUseExtraUsage(snapshot.policyStorage)).toBe(true)
   expect(nativeAccountSettings(settings).routing).toEqual({})
   expect(snapshot.settings.routing).toEqual({})
 })
@@ -130,11 +143,79 @@ test('fallback quota lineage changes on replacement but survives ordinary token 
   expect(rotated).toBe(first)
   expect(rotated).not.toContain('rotated-access-secret')
   expect(rotated).not.toContain('rotated-refresh-secret')
+  expect(lineage({ ...fallback, identity: undefined })).toBe(first)
   expect(lineage({ ...fallback, credentialEpoch: 3 })).not.toBe(first)
-  expect(
-    lineage({ ...fallback, identity: '22222222-2222-4333-8444-555555555555' }),
-  ).not.toBe(first)
   expect(lineage({ ...fallback, id: 'another-fallback' })).not.toBe(first)
+})
+
+test('a usage check and its reading survive the first account UUID and are dropped when the login is replaced', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'native-account-view-'))
+  const pool = await resolveNativePoolPaths(join(root, 'anthropic-auth.json'))
+  const store = createNativePoolStore({ paths: pool, quota: nativeQuotaCodec })
+  const login = (name: string) => ({
+    type: 'oauth' as const,
+    access: `sk-ant-oat01-${name}`,
+    refresh: `refresh-${name}`,
+    expires: Date.now() + 3_600_000,
+  })
+  const fallback = async () => {
+    const read = await store.read()
+    if (read.status !== 'ready') throw new Error('Expected a ready pool')
+    const account = projectNativeAccountViews({
+      paths: pool,
+      rows: read.rows,
+      settings: {},
+    }).policyStorage.accounts[0]
+    if (account?.type !== 'oauth') throw new Error('Expected an OAuth fallback')
+    return account
+  }
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const manager = new QuotaManager({
+    storage: null,
+    fetchQuotaSnapshot: async (_request, dispatch) => {
+      started.resolve()
+      await release.promise
+      await dispatch(
+        async () => new Response('{}'),
+        async () => {},
+      )
+      const checkedAt = Date.now()
+      return {
+        checkedAt,
+        five_hour: { usedPercent: 25, remainingPercent: 75, checkedAt },
+      }
+    },
+  })
+  try {
+    await store.initialize()
+    await store.add({ id: 'fallback', credential: login('first') })
+    const unidentified = await fallback()
+    expect(unidentified.anthropicAccountUuid).toBeUndefined()
+    const check = manager.refreshFallback('fallback', '', unidentified)
+    await started.promise
+
+    // A sidebar redraw seeds the cache from the row after it learns its UUID.
+    await store.recordIdentity('fallback', uuid, { credentialEpoch: 1 })
+    const identified = await fallback()
+    expect(identified.anthropicAccountUuid).toBe(uuid)
+    manager.seedFallbacksFromAccounts([identified])
+    release.resolve()
+    expect((await check).five_hour?.usedPercent).toBe(25)
+    expect(
+      manager.getFallback('fallback', identified)?.quota.five_hour?.usedPercent,
+    ).toBe(25)
+
+    await store.replace('fallback', login('second'), {
+      identity: '22222222-2222-4333-8444-555555555555',
+    })
+    expect(manager.getFallback('fallback', await fallback())).toBeNull()
+  } finally {
+    release.resolve()
+    manager.close()
+    await store.close()
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 test('vault primary alias maps to main while runtime scopes and windowless freshness survive', () => {

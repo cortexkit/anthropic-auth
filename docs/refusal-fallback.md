@@ -13,6 +13,8 @@ Set `refusal_fallback` in your [shared user settings file](settings-file.md), `a
 }
 ```
 
+An install that keeps its accounts outside the default folders (a [separate install](settings-file.md#separate-installs)) doesn't read the shared file, so it always uses `client`. To choose another value there, set `ANTHROPIC_AUTH_SETTINGS_FILE` to the absolute path of a settings file for that install.
+
 | Value | Behavior on eligible subscription requests |
 | --- | --- |
 | `client` (default) | The plugin handles eligible refusals. It can retry the refused step in place and then continue on the serving model for a limited number of responses. It does not ask Anthropic to do server-side fallback. |
@@ -44,7 +46,7 @@ Which models can serve a refused step, tried in this order:
 
 Other models (Opus 4.8, Sonnet, Haiku and Mythos) have no client fallback, and their refusals stand.
 
-The plugin joins retry output to the current response, so the host does not start a separate step. If no retry can deliver content, the original refusal stands. For a still-current refusal after a completed tool call, the plugin instead finishes the step as `tool_use` without retrying. The completed call runs once, and its result goes with the next request. An unfinished call held from the refused attempt is not released to the host.
+The plugin joins retry output to the current response, so the host does not start a separate step. If no retry can deliver content, the original refusal stands. When the refused response has already shown some text, the plugin retries in the same response only if the refusal came with a fallback credit (described above) and Anthropic marked the refusal as one the retry may continue from the shown text. The retry then starts its answer with the text already shown. Otherwise the refusal stands for that step, and the round starts with the next request. For a still-current refusal after a completed tool call, the plugin instead finishes the step as `tool_use` without retrying. The completed call runs once, and its result goes with the next request. An unfinished call held from the refused attempt is not released to the host.
 
 A successful retry counts as the first response of a round. If the round starts after a completed tool call instead, it starts with the next request and has its full length left. Rounds last **10, 20, then 40 completed responses** if refusals keep recurring, and never grow past 40. Ten consecutive clean primary responses on the requested model reset the next round to 10. The plugin returns to the requested model when the round ends; it can return early after a settings, account or model change, history compaction, or if the serving model can no longer take the request. Host notices and Status tell you the requested and serving models, the category and the number of steps left.
 
@@ -63,3 +65,7 @@ On requests to the requested model, the plugin removes recorded fallback-model t
 For a joined response, the host sees **only the serving model's usage**, including its input, output, cache-read and cache-write counters. The plugin merges the retry's starting and final usage so tools sizing the conversation do not count both attempts as one context. The refused attempt is reported separately in billing reports and logs; the host's joined usage is not a bill for both sends. Pi prices the joined step at the serving model's rates when available.
 
 This differs from `server` mode, where Anthropic's top-level usage can include both attempts. See [server-mode per-attempt usage](request-rewriting.md#server-mode-per-attempt-usage) if you need the serving model's context size from a server-fallback step.
+
+For subscription requests that use fallback, billing reports to Thalamus (CortexKit's runner for third-party harnesses such as OpenCode and Pi) identify the refused and answering attempts, the requested model, and the refusal category when Anthropic provides one. The reports for a single host request share an ID so Thalamus can add the attempts' usage to the same step. Client retry reports say whether a credit was used, but never include the credit itself. Client round reports include the round length and the steps remaining after the answer. Ordinary billing reports are unchanged.
+
+The plugin signals Thalamus as soon as it sends a client retry or round step. Thalamus can wait briefly for the billing reports for those steps without making the plugin delay the reply. If the round model rejects a request with HTTP 400 and the plugin sends it again on the requested model, neither attempt is marked as a fallback answer.

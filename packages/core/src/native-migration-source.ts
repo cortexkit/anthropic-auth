@@ -26,6 +26,7 @@ import {
   decodeNativeRuntime,
   type NativeRuntimeState,
 } from './native-runtime.ts'
+import { isTransientNetworkError } from './network-errors.ts'
 import type { NativePoolPaths } from './pool-paths.ts'
 import { tokenFingerprint } from './token-fingerprint.ts'
 
@@ -277,6 +278,26 @@ function credential(source: Record<string, unknown>): PoolCredential {
   return refuse()
 }
 
+function hasBoundedTransientRetry(error: Record<string, unknown>): boolean {
+  const status = error.status
+  const transient =
+    status === undefined
+      ? isTransientNetworkError(error)
+      : typeof status === 'number' &&
+        (status === 429 || (status >= 500 && status < 600))
+  if (!transient || error.permanent === true) return false
+  // A resumed migration must project the same bytes. The native reader decides
+  // whether this deadline has expired; bound the delay using only source data.
+  const checkedAt = timestamp(error.checkedAt)
+  const nextRetryAt = timestamp(error.nextRetryAt)
+  return (
+    checkedAt !== undefined &&
+    nextRetryAt !== undefined &&
+    nextRetryAt > checkedAt &&
+    nextRetryAt - checkedAt <= 24 * 60 * 60 * 1000
+  )
+}
+
 function runtime(
   source: Record<string, unknown>,
   accountIdentity: string | undefined,
@@ -351,13 +372,20 @@ function runtime(
       field === 'lastRefreshError'
         ? 'Imported refresh failure'
         : 'Imported quota failure'
-    if (
-      field === 'lastRefreshError' &&
-      current?.type === 'oauth' &&
-      error.tokenHash ===
-        createHash('sha256').update(current.refresh).digest('hex')
-    )
-      safe.credentialFingerprint = fingerprintOf(current)
+    if (field === 'lastRefreshError' && current?.type === 'oauth') {
+      const short = error.refreshTokenFingerprint
+      const full = error.tokenHash
+      if (short !== undefined && short !== tokenFingerprint(current.refresh))
+        continue
+      if (full !== undefined) {
+        if (full !== createHash('sha256').update(current.refresh).digest('hex'))
+          continue
+        safe.credentialFingerprint = fingerprintOf(current)
+      } else if (short !== undefined) {
+        if (!hasBoundedTransientRetry(error)) continue
+        safe.credentialFingerprint = fingerprintOf(current)
+      }
+    }
     result[field] = safe
   }
   return result

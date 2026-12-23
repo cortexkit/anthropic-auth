@@ -175,9 +175,24 @@ export function getCacheKeepRegistryDirectories(
   }
 }
 
+type RegistryWrite = {
+  snapshot: CacheKeepTrackedSession[]
+  completion: PromiseWithResolvers<void>
+}
+
+const TEMPORARY_RECORD_NAME = /^\d+-[^/\\]+\.json\.[0-9a-f-]{36}\.(tmp|sweep)$/
+
+function recordPid(path: string): number | undefined {
+  const pid = Number(
+    /(?:^|[/\\])(\d+)-[^/\\]+\.json(?:\..+\.(?:tmp|sweep))?$/.exec(path)?.[1],
+  )
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined
+}
+
 export class CacheKeepSessionRegistry {
   private readonly filePath: string
-  private writeChain: Promise<void> = Promise.resolve()
+  private inFlightWrite?: Promise<void>
+  private pendingWrite?: RegistryWrite
   private lastSweepAt?: number
 
   constructor(
@@ -196,68 +211,93 @@ export class CacheKeepSessionRegistry {
 
   publish(sessions: readonly CacheKeepTrackedSession[]): Promise<void> {
     const snapshot = sessions.map((session) => ({ ...session }))
-    this.writeChain = this.writeChain
-      .catch(() => {})
-      .then(async () => {
-        const now = this.options.now?.() ?? Date.now()
-        const leaseMs = this.options.leaseMs ?? CACHE_KEEP_REGISTRY_LEASE_MS
-        const record: CacheKeepRegistryRecord = {
-          version: 1,
-          updatedAt: now,
-          sessions: snapshot,
-          writer: writerStamp(),
-        }
-        if (snapshot.length === 0) {
-          await rm(this.filePath, { force: true })
-        } else {
-          const directory = dirname(this.filePath)
-          if (
-            !(await ensureWindowsOwnerOnlyDirectory(
-              directory,
-              this.options.ownerOnly,
-            ))
-          ) {
-            await mkdir(directory, { recursive: true, mode: 0o700 })
-          }
-          const stat = await lstat(directory)
-          if (
-            !stat.isDirectory() ||
-            !(await isOwnerOnly(
-              directory,
-              () =>
-                stat.uid === process.getuid?.() &&
-                (stat.mode & 0o777) === 0o700,
-              this.options.ownerOnly,
-            ))
-          )
-            throw new Error('Unsafe CacheKeep registry directory')
-          const tempPath = `${this.filePath}.${randomUUID()}.tmp`
-          try {
-            const bytes = `${JSON.stringify(record)}\n`
-            if (
-              !(await createWindowsOwnerOnly(
-                tempPath,
-                bytes,
-                this.options.ownerOnly,
-              ))
-            )
-              await writeFile(tempPath, bytes, { flag: 'wx', mode: 0o600 })
-            await renameWithWindowsSharingRetry(tempPath, this.filePath, {
-              platform: this.options.ownerOnly?.platform,
-            })
-          } finally {
-            await rm(tempPath, { force: true })
-          }
-        }
-        await this.sweepExpiredRecords(now, leaseMs)
-      })
-    return this.writeChain
+    if (this.pendingWrite) {
+      this.pendingWrite.snapshot = snapshot
+      return this.pendingWrite.completion.promise
+    }
+    const write = { snapshot, completion: Promise.withResolvers<void>() }
+    if (this.inFlightWrite) this.pendingWrite = write
+    else void this.drainWrites(write)
+    return write.completion.promise
+  }
+
+  private async drainWrites(first: RegistryWrite): Promise<void> {
+    let write: RegistryWrite | undefined = first
+    while (write) {
+      this.inFlightWrite = write.completion.promise
+      try {
+        await this.writeSnapshot(write.snapshot)
+        write.completion.resolve()
+      } catch (error) {
+        write.completion.reject(error)
+      }
+      write = this.pendingWrite
+      this.pendingWrite = undefined
+    }
+    this.inFlightWrite = undefined
+  }
+
+  private async writeSnapshot(
+    snapshot: CacheKeepTrackedSession[],
+  ): Promise<void> {
+    const now = this.options.now?.() ?? Date.now()
+    const leaseMs = this.options.leaseMs ?? CACHE_KEEP_REGISTRY_LEASE_MS
+    const record: CacheKeepRegistryRecord = {
+      version: 1,
+      updatedAt: now,
+      sessions: snapshot,
+      writer: writerStamp(),
+    }
+    if (snapshot.length === 0) {
+      await rm(this.filePath, { force: true })
+    } else {
+      const directory = dirname(this.filePath)
+      if (
+        !(await ensureWindowsOwnerOnlyDirectory(
+          directory,
+          this.options.ownerOnly,
+        ))
+      ) {
+        await mkdir(directory, { recursive: true, mode: 0o700 })
+      }
+      const stat = await lstat(directory)
+      if (
+        !stat.isDirectory() ||
+        !(await isOwnerOnly(
+          directory,
+          () =>
+            stat.uid === process.getuid?.() && (stat.mode & 0o777) === 0o700,
+          this.options.ownerOnly,
+        ))
+      )
+        throw new Error('Unsafe CacheKeep registry directory')
+      const tempPath = `${this.filePath}.${randomUUID()}.tmp`
+      try {
+        const bytes = `${JSON.stringify(record)}\n`
+        if (
+          !(await createWindowsOwnerOnly(
+            tempPath,
+            bytes,
+            this.options.ownerOnly,
+          ))
+        )
+          await writeFile(tempPath, bytes, { flag: 'wx', mode: 0o600 })
+        await renameWithWindowsSharingRetry(tempPath, this.filePath, {
+          platform: this.options.ownerOnly?.platform,
+        })
+      } finally {
+        await rm(tempPath, { force: true })
+      }
+    }
+    await this.sweepExpiredRecords(now, leaseMs)
   }
 
   async list(
     localSessions: readonly CacheKeepTrackedSession[] = [],
   ): Promise<CacheKeepTrackedSession[]> {
-    await this.writeChain.catch(() => {})
+    await (this.pendingWrite?.completion.promise ?? this.inFlightWrite)?.catch(
+      () => {},
+    )
     const now = this.options.now?.() ?? Date.now()
     const leaseMs = this.options.leaseMs ?? CACHE_KEEP_REGISTRY_LEASE_MS
     await this.sweepExpiredRecords(now, leaseMs)
@@ -299,15 +339,21 @@ export class CacheKeepSessionRegistry {
   }
 
   async dispose(): Promise<void> {
-    await this.writeChain.catch(() => {})
+    await (this.pendingWrite?.completion.promise ?? this.inFlightWrite)?.catch(
+      () => {},
+    )
     await rm(this.filePath, { force: true })
   }
 
-  private async recordPaths(): Promise<string[]> {
+  private async recordPaths(includeTemporary = false): Promise<string[]> {
     const { directory } = this.options
     try {
       return (await readdir(directory))
-        .filter((name) => name.endsWith('.json'))
+        .filter(
+          (name) =>
+            name.endsWith('.json') ||
+            (includeTemporary && TEMPORARY_RECORD_NAME.test(name)),
+        )
         .map((name) => join(directory, name))
     } catch {
       return []
@@ -321,14 +367,35 @@ export class CacheKeepSessionRegistry {
     leaseMs: number,
   ) {
     if (!isExpiredRecord(record, now, leaseMs)) return false
-    const pid = Number(
-      /(?:^|[/\\])(\d+)-[^/\\]+\.json(?:\..+\.sweep)?$/.exec(recordPath)?.[1],
-    )
-    if (!Number.isSafeInteger(pid) || pid <= 0) return false
+    const pid = recordPid(recordPath)
+    if (pid === undefined) return false
     return !(await holderEntryIsLive(
       { pid, incarnation: null, registeredAt: record.updatedAt },
       this.options.liveness,
     ))
+  }
+
+  private async sweepTemporaryRecord(
+    path: string,
+    now: number,
+    leaseMs: number,
+  ) {
+    const pid = recordPid(path)
+    if (pid === undefined) return
+    try {
+      const stat = await lstat(path)
+      if (!stat.isFile() || now - stat.mtimeMs <= leaseMs) return
+      if (
+        await holderEntryIsLive(
+          { pid, incarnation: null },
+          this.options.liveness,
+        )
+      )
+        return
+      await rm(path, { force: true })
+    } catch {
+      // Temporary files can disappear while a publisher or sweeper finishes.
+    }
   }
 
   private async sweepExpiredRecords(
@@ -341,7 +408,11 @@ export class CacheKeepSessionRegistry {
     this.lastSweepAt = now
 
     await Promise.all(
-      (await this.recordPaths()).map(async (recordPath) => {
+      (await this.recordPaths(true)).map(async (recordPath) => {
+        if (!recordPath.endsWith('.json')) {
+          await this.sweepTemporaryRecord(recordPath, now, leaseMs)
+          return
+        }
         if (this.filePath === recordPath) return
 
         let initialRecord: CacheKeepRegistryRecord | undefined

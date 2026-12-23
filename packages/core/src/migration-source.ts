@@ -6,11 +6,7 @@ import { parseJsonRedacted } from './json.ts'
 import { type OwnerOnlyOptions, readWindowsOwnerOnly } from './owner-only.ts'
 
 export type NativeMigrationSourceRole =
-  | 'config'
-  | 'state'
-  | 'hostAuth'
-  | 'routing'
-  | 'journal'
+  'config' | 'state' | 'hostAuth' | 'routing' | 'journal'
 
 export interface NativeMigrationSourceSnapshot {
   readonly role: NativeMigrationSourceRole

@@ -39,7 +39,12 @@ import {
   createOpencode1TestContext,
   installOpencode1TestHooks,
 } from './support/opencode1-test-context.ts'
-import { extractUrl, MESSAGES_URL } from './test-fetch'
+import {
+  exhaustedQuotaReply,
+  extractUrl,
+  MESSAGES_URL,
+  QUOTA_URL,
+} from './test-fetch'
 
 const testContext = createOpencode1TestContext()
 installOpencode1TestHooks(testContext)
@@ -79,6 +84,40 @@ describe('OpenCode 1 OAuth and paid request shaping', () => {
     globalThis.fetch = originalFetch
     if (alias === undefined) delete process.env.ANTHROPIC_DEFAULT_OPUS_MODEL
     else process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = alias
+  })
+
+  test('chat.headers only marks Anthropic requests', async () => {
+    const plugin = await getPlugin()
+    for (const providerID of ['openai', 'anthropic-platform']) {
+      const sessionID = `ses_${providerID}`
+      const message = { id: `msg_${providerID}` }
+      await plugin['chat.message'](
+        { sessionID },
+        {
+          message,
+          parts: [{ type: 'text', text: LANE_START_TEXT, synthetic: true }],
+        },
+      )
+      const headers = { existing: 'preserved' } as Record<string, string>
+      await plugin['chat.headers'](
+        { sessionID, message, agent: 'title', model: { providerID } },
+        { headers },
+      )
+      expect(headers).toEqual({ existing: 'preserved' })
+
+      await plugin['chat.headers'](
+        {
+          sessionID,
+          message,
+          agent: 'title',
+          model: { providerID: 'anthropic' },
+        },
+        { headers },
+      )
+      expect(headers['x-cortexkit-request-class']).toBe('auxiliary')
+      expect(headers['x-cortexkit-billing-request-kind']).toBe('title')
+      expect(headers[LANE_START_REQUEST_HEADER]).toBe('1')
+    }
   })
 
   async function capture(route: 'oauth' | 'api fallback') {
@@ -124,13 +163,7 @@ describe('OpenCode 1 OAuth and paid request shaping', () => {
                 oauth_account: { account_uuid: 'service-tier-account' },
               }),
             )
-          if (url.includes('/api/oauth/usage'))
-            return Promise.resolve(
-              Response.json({
-                five_hour: { utilization: 100 },
-                seven_day: { utilization: 50 },
-              }),
-            )
+          if (url === QUOTA_URL) return exhaustedQuotaReply()
           if (url.includes('/v1/messages')) {
             const headers = new Headers(init?.headers)
             sent.push({
@@ -377,7 +410,11 @@ describe('Fable 5.1 request-scoped effort history', () => {
         .map((part) => ({ type: 'text', text: part.text }))
     const output = { headers: {} as Record<string, string> }
     await plugin['chat.headers'](
-      { sessionID: 'ses_effort', message: { id: 'msg_effort_current' } },
+      {
+        sessionID: 'ses_effort',
+        message: { id: 'msg_effort_current' },
+        model: { providerID: 'anthropic' },
+      },
       output,
     )
 
@@ -428,7 +465,11 @@ describe('Fable 5.1 request-scoped effort history', () => {
 
     const retryOutput = { headers: {} as Record<string, string> }
     await plugin['chat.headers'](
-      { sessionID: 'ses_effort', message: { id: 'msg_effort_current' } },
+      {
+        sessionID: 'ses_effort',
+        message: { id: 'msg_effort_current' },
+        model: { providerID: 'anthropic' },
+      },
       retryOutput,
     )
     expect(retryOutput.headers['x-cortexkit-effort-plan']).toBe(
@@ -593,6 +634,7 @@ describe('Fable 5.1 request-scoped effort history', () => {
       {
         sessionID: 'ses_effort_invalid',
         message: { id: 'msg_marked_high' },
+        model: { providerID: 'anthropic' },
       },
       correlatedHeaders,
     )
@@ -925,14 +967,14 @@ describe('meaningful trailing assistant history', () => {
       withNativeAdmission(
         (input: string | URL | Request, init?: RequestInit) => {
           const url = extractUrl(input)
+          if (url === QUOTA_URL) return exhaustedQuotaReply()
           if (url.includes('/v1/messages')) {
             const headers = new Headers(init?.headers)
             modelDispatches.push(
               headers.get('x-api-key') ?? headers.get('authorization') ?? '',
             )
-            // The upstream five-hour utilization header proves 100% usage.
-            // Paid API-key fallback requires confirmed OAuth exhaustion;
-            // selecting fallback-first alone does not permit paid requests.
+            // The header makes the next request check quota before considering
+            // the paid route. Only the usage poll can confirm exhaustion.
             return Promise.resolve(
               new Response('{}', {
                 status: 200,
@@ -1127,7 +1169,11 @@ describe('claude-start integration', () => {
         },
       )
       await plugin['chat.headers'](
-        { sessionID, message: { id: 'msg-start' } },
+        {
+          sessionID,
+          message: { id: 'msg-start' },
+          model: { providerID: 'anthropic' },
+        },
         { headers },
       )
       expect(headers).toEqual({ [LANE_START_REQUEST_HEADER]: '1' })
@@ -1220,11 +1266,19 @@ describe('claude-start integration', () => {
       },
     )
     await plugin['chat.headers'](
-      { sessionID: 'ses-race', message: { id: 'msg-start' } },
+      {
+        sessionID: 'ses-race',
+        message: { id: 'msg-start' },
+        model: { providerID: 'anthropic' },
+      },
       { headers: startHeaders },
     )
     await plugin['chat.headers'](
-      { sessionID: 'ses-race', message: { id: 'msg-real' } },
+      {
+        sessionID: 'ses-race',
+        message: { id: 'msg-real' },
+        model: { providerID: 'anthropic' },
+      },
       { headers: realHeaders },
     )
     expect(realHeaders).toEqual({})
@@ -1294,7 +1348,11 @@ describe('claude-start integration', () => {
         },
       )
       await plugin['chat.headers'](
-        { sessionID: 'ses-start-dump', message: { id: 'msg-start-dump' } },
+        {
+          sessionID: 'ses-start-dump',
+          message: { id: 'msg-start-dump' },
+          model: { providerID: 'anthropic' },
+        },
         { headers },
       )
       const result = await plugin.auth.loader(
@@ -1351,27 +1409,30 @@ describe('claude-start integration', () => {
       const sent: Array<{ body: Record<string, unknown>; headers: Headers }> =
         []
       globalThis.fetch = mock(
-        withNativeAdmission((_input: unknown, init?: RequestInit) => {
-          const headers = new Headers(init?.headers)
-          sent.push({ body: JSON.parse(String(init?.body)), headers })
-          return Promise.resolve(
-            new Response('{}', {
-              status: 200,
-              headers:
-                headers.get('authorization') ===
-                'Bearer sk-ant-oat01-main-access'
-                  ? {
-                      'anthropic-ratelimit-unified-representative-claim':
-                        'five_hour',
-                      'anthropic-ratelimit-unified-5h-utilization': '1',
-                      'anthropic-ratelimit-unified-5h-reset': '1784246400',
-                      'anthropic-ratelimit-unified-7d-utilization': '0.4',
-                      'anthropic-ratelimit-unified-7d-reset': '1784628000',
-                    }
-                  : undefined,
-            }),
-          )
-        }),
+        withNativeAdmission(
+          (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            if (extractUrl(input) === QUOTA_URL) return exhaustedQuotaReply()
+            const headers = new Headers(init?.headers)
+            sent.push({ body: JSON.parse(String(init?.body)), headers })
+            return Promise.resolve(
+              new Response('{}', {
+                status: 200,
+                headers:
+                  headers.get('authorization') ===
+                  'Bearer sk-ant-oat01-main-access'
+                    ? {
+                        'anthropic-ratelimit-unified-representative-claim':
+                          'five_hour',
+                        'anthropic-ratelimit-unified-5h-utilization': '1',
+                        'anthropic-ratelimit-unified-5h-reset': '1784246400',
+                        'anthropic-ratelimit-unified-7d-utilization': '0.4',
+                        'anthropic-ratelimit-unified-7d-reset': '1784628000',
+                      }
+                    : undefined,
+              }),
+            )
+          },
+        ),
       ) as unknown as typeof fetch
       const plugin = await getPlugin()
       const result = await plugin.auth.loader(
@@ -1402,7 +1463,11 @@ describe('claude-start integration', () => {
         },
       )
       await plugin['chat.headers'](
-        { sessionID: 'ses-api-start', message: { id: 'msg-api-start' } },
+        {
+          sessionID: 'ses-api-start',
+          message: { id: 'msg-api-start' },
+          model: { providerID: 'anthropic' },
+        },
         { headers },
       )
       await result.fetch(MESSAGES_URL, {
@@ -1479,30 +1544,34 @@ describe('claude-start integration', () => {
     )
     const sent: Array<{ body: Record<string, unknown>; headers: Headers }> = []
     globalThis.fetch = mock(
-      withNativeAdmission((_input: unknown, init?: RequestInit) => {
-        const headers = new Headers(init?.headers)
-        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
-        sent.push({ body, headers })
-        if (headers.get('x-api-key') === 'api-fails-key') {
-          return Promise.resolve(new Response('{}', { status: 429 }))
-        }
-        return Promise.resolve(
-          new Response('{}', {
-            status: 200,
-            headers:
-              headers.get('authorization') === 'Bearer sk-ant-oat01-main-access'
-                ? {
-                    'anthropic-ratelimit-unified-representative-claim':
-                      'five_hour',
-                    'anthropic-ratelimit-unified-5h-utilization': '1',
-                    'anthropic-ratelimit-unified-5h-reset': '1784246400',
-                    'anthropic-ratelimit-unified-7d-utilization': '0.4',
-                    'anthropic-ratelimit-unified-7d-reset': '1784628000',
-                  }
-                : undefined,
-          }),
-        )
-      }),
+      withNativeAdmission(
+        (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          if (extractUrl(input) === QUOTA_URL) return exhaustedQuotaReply()
+          const headers = new Headers(init?.headers)
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          sent.push({ body, headers })
+          if (headers.get('x-api-key') === 'api-fails-key') {
+            return Promise.resolve(new Response('{}', { status: 429 }))
+          }
+          return Promise.resolve(
+            new Response('{}', {
+              status: 200,
+              headers:
+                headers.get('authorization') ===
+                'Bearer sk-ant-oat01-main-access'
+                  ? {
+                      'anthropic-ratelimit-unified-representative-claim':
+                        'five_hour',
+                      'anthropic-ratelimit-unified-5h-utilization': '1',
+                      'anthropic-ratelimit-unified-5h-reset': '1784246400',
+                      'anthropic-ratelimit-unified-7d-utilization': '0.4',
+                      'anthropic-ratelimit-unified-7d-reset': '1784628000',
+                    }
+                  : undefined,
+            }),
+          )
+        },
+      ),
     ) as unknown as typeof fetch
     const plugin = await getPlugin()
     const result = await plugin.auth.loader(
@@ -1534,6 +1603,7 @@ describe('claude-start integration', () => {
       {
         sessionID: 'ses-api-then-oauth',
         message: { id: 'msg-api-then-oauth' },
+        model: { providerID: 'anthropic' },
       },
       { headers },
     )
@@ -1583,7 +1653,11 @@ describe('claude-start integration', () => {
       },
     })
     await plugin['chat.headers'](
-      { sessionID: 'ses-deleted', message: { id: 'reused-message' } },
+      {
+        sessionID: 'ses-deleted',
+        message: { id: 'reused-message' },
+        model: { providerID: 'anthropic' },
+      },
       { headers },
     )
     expect(headers).toEqual({})

@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import type { OAuthQuotaSnapshot } from '../accounts.ts'
+import { provedLimitWindows } from '../routing-reports.ts'
 import { SessionCacheActivity } from '../session-cache-activity.ts'
 import {
   decideStickyQuotaFailure,
   MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES,
+  StickyQuotaRefusals,
   StickyQuotaRetryCounter,
   stickyRetainRetryHeaders,
   stickyRetryAfterWithJitter,
@@ -47,7 +49,131 @@ function decide(quota: OAuthQuotaSnapshot, modelId = MODEL) {
 
 const resetIn = (ms: number) => new Date(NOW + ms).toISOString()
 
+describe('observed unconfirmed quota refusals', () => {
+  const scope = {
+    sessionId: 'session',
+    login: 'verified-login',
+    modelId: MODEL,
+  }
+  const headers = new Headers({ 'retry-after': '5' })
+  const select = (streak: StickyQuotaRefusals, target = scope) => ({
+    ...target,
+    generation: streak.select(target.sessionId, target.modelId, target.login),
+  })
+
+  test('only observed unconfirmed HTTP 429s spend the budget, not choices or proved limits', () => {
+    const streak = new StickyQuotaRefusals(() => NOW)
+    const active = select(streak)
+    streak.observe(active, 429, headers)
+    streak.observe(
+      active,
+      429,
+      headers,
+      exhausted('five-hour', resetIn(60_000)),
+    )
+    streak.observe(active, 503, headers)
+    expect(streak.attempt(scope)).toBe(1)
+    expect(streak.shouldLeave(scope)).toBe(false)
+    expect(streak.shouldLeave(scope)).toBe(false)
+    streak.observe(active, 429, headers)
+    expect(streak.shouldLeave(scope)).toBe(false)
+    streak.observe(active, 429, headers)
+    expect(streak.shouldLeave(scope)).toBe(true)
+    expect(streak.attempt({ ...scope, sessionId: 'other' })).toBeUndefined()
+    expect(streak.attempt({ ...scope, login: 'other' })).toBeUndefined()
+    expect(streak.attempt({ ...scope, modelId: 'other' })).toBeUndefined()
+    expect(streak.shouldLeave(scope)).toBe(true)
+  })
+
+  test('acceptance, login moves and requested-model changes end the streak', () => {
+    const streak = new StickyQuotaRefusals(() => NOW)
+    const active = select(streak)
+    streak.observe(active, 429, headers)
+    streak.observe({ ...active, login: 'other' }, 200, headers)
+    expect(streak.attempt(scope)).toBe(1)
+    streak.observe(active, 200, headers)
+    expect(streak.attempt(scope)).toBeUndefined()
+    streak.observe(active, 429, headers)
+    streak.select(scope.sessionId, scope.modelId, 'other')
+    expect(streak.attempt(scope)).toBeUndefined()
+    streak.observe(select(streak), 429, headers)
+    streak.select(scope.sessionId, 'other-model')
+    expect(streak.attempt(scope)).toBeUndefined()
+  })
+
+  test('audit #1032: a refusal at exactly one hour starts a new streak', () => {
+    let now = NOW
+    const streak = new StickyQuotaRefusals(() => now)
+    const active = select(streak)
+    streak.observe(active, 429, headers)
+    now += 60 * 60_000 - 1
+    streak.observe(active, 429, headers)
+    expect(streak.attempt(scope)).toBe(2)
+    now += 60 * 60_000
+    streak.observe(active, 429, headers)
+    expect(streak.attempt(scope)).toBe(1)
+  })
+
+  test('audit #1032: late replies cannot replace the selected login and model', () => {
+    const streak = new StickyQuotaRefusals(() => NOW)
+    const previous = select(streak)
+    const next = select(streak, {
+      ...scope,
+      login: 'next-login',
+      modelId: 'next-model',
+    })
+    streak.observe(next, 429, headers)
+    streak.observe(next, 429, headers)
+    streak.observe(previous, 429, headers)
+    streak.observe(previous, 200, headers)
+    streak.observe(next, 429, headers)
+    expect(streak.shouldLeave(next)).toBe(true)
+    expect(streak.attempt(scope)).toBeUndefined()
+  })
+
+  test('recheck #1032: returning to a login and model cannot revive an earlier selection', () => {
+    const streak = new StickyQuotaRefusals(() => NOW)
+    const previous = select(streak)
+    streak.select(scope.sessionId, 'other-model', 'other-login')
+    const current = select(streak)
+    streak.observe(previous, 429, headers)
+    streak.observe(current, 429, headers)
+    streak.observe(current, 429, headers)
+    expect(streak.attempt(scope)).toBe(2)
+    streak.observe(previous, 200, headers)
+    expect(streak.attempt(scope)).toBe(2)
+  })
+
+  test('recheck #1032: a full map evicts a selection without refusals first', () => {
+    const streak = new StickyQuotaRefusals(() => NOW, 2)
+    const charged = select(streak)
+    streak.observe(charged, 429, headers)
+    streak.select('idle-session', scope.modelId, scope.login)
+    streak.select('new-session', scope.modelId, scope.login)
+    expect(streak.attempt(scope)).toBe(1)
+  })
+})
+
 describe('unconfirmed sticky retry budget', () => {
+  test('the original turn budget is ready if the alternative login becomes unavailable', () => {
+    const counter = new StickyQuotaRetryCounter()
+    const unconfirmedRetry = {
+      counter,
+      sessionId: 'session',
+      turnId: 'turn',
+      accountId: 'only-login',
+    }
+    const fail = (alternateAvailable: boolean) =>
+      decideStickyQuotaFailure({
+        quota: undefined,
+        unconfirmedRetry,
+        unconfirmedRetryLimit: () => (alternateAvailable ? false : undefined),
+      }).action
+    expect(fail(true)).toBe('retain')
+    expect(fail(true)).toBe('retain')
+    expect(fail(false)).toBe('migrate')
+  })
+
   test('retains twice then migrates per session, turn and account', () => {
     expect(MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES).toBe(2)
     const counter = new StickyQuotaRetryCounter()
@@ -171,6 +297,120 @@ describe('sticky quota hold', () => {
         now: NOW,
       }).action,
     ).toBe('retain')
+  })
+
+  test('an unnamed weekly rejection proves only the Fable scoped window', () => {
+    const reset = NOW + 60_000
+    const responseHeaders = new Headers({
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-5h-status': 'allowed',
+      'anthropic-ratelimit-unified-7d-status': 'allowed',
+      'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_oi-reset': String(reset / 1000),
+    })
+    const input = { quota: undefined, responseHeaders, now: NOW }
+    const modelId = 'claude-fable-5-2'
+    expect(decideStickyQuotaFailure({ ...input, modelId })).toEqual({
+      action: 'migrate',
+      reason: 'model-scoped',
+    })
+    expect(
+      provedLimitWindows(responseHeaders, undefined, modelId, NOW),
+    ).toEqual({
+      windows: [{ window: 'scoped', pool: 'fable', resetsAtMs: reset }],
+    })
+    const stored: OAuthQuotaSnapshot = {
+      source: 'poll',
+      scoped: [
+        {
+          id: 'claude-weekly-scoped-fable-alias',
+          title: 'Fable weekly',
+          modelName: 'Fable',
+          modelId: 'claude-fable-alias',
+          usedPercent: 100,
+          remainingPercent: 0,
+          checkedAt: NOW,
+        },
+      ],
+    }
+    expect(provedLimitWindows(responseHeaders, stored, modelId, NOW)).toEqual({
+      windows: [{ window: 'scoped', pool: 'fable', resetsAtMs: reset }],
+    })
+    expect(
+      decideStickyQuotaFailure({ ...input, modelId: 'claude-sonnet-4-6' })
+        .action,
+    ).toBe('retain')
+    responseHeaders.set('anthropic-ratelimit-unified-status', 'allowed')
+    expect(decideStickyQuotaFailure({ ...input, modelId }).action).toBe(
+      'retain',
+    )
+  })
+
+  test.each(['7d_fable', '5h'] as const)(
+    'opaque Fable rejection does not override explicit %s proof',
+    (suffix) => {
+      const explicitReset = NOW + 60_000
+      const responseHeaders = new Headers({
+        'anthropic-ratelimit-unified-status': 'rejected',
+        [`anthropic-ratelimit-unified-${suffix}-status`]: 'rejected',
+        [`anthropic-ratelimit-unified-${suffix}-reset`]: String(
+          explicitReset / 1000,
+        ),
+        'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+        'anthropic-ratelimit-unified-7d_oi-reset': String(
+          (NOW + 120_000) / 1000,
+        ),
+      })
+      expect(
+        provedLimitWindows(responseHeaders, undefined, 'claude-fable-5-2', NOW),
+      ).toEqual({
+        windows: [
+          suffix === '5h'
+            ? { window: 'five_hour', resetsAtMs: explicitReset }
+            : { window: 'scoped', pool: 'fable', resetsAtMs: explicitReset },
+        ],
+      })
+    },
+  )
+
+  test('Fable quota proof ignores a named Opus rejection', () => {
+    const responseHeaders = new Headers({
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_opus-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_opus-reset': String(
+        (NOW + 120_000) / 1000,
+      ),
+    })
+    const modelId = 'claude-fable-5-2'
+    expect(
+      decideStickyQuotaFailure({
+        quota: undefined,
+        responseHeaders,
+        modelId,
+        now: NOW,
+      }).action,
+    ).toBe('retain')
+    expect(
+      provedLimitWindows(responseHeaders, undefined, modelId, NOW),
+    ).toEqual({ windows: [] })
+  })
+
+  test('Fable quota proof uses the oi reset even when Opus resets later', () => {
+    const reset = NOW + 60_000
+    const responseHeaders = new Headers({
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_oi-reset': String(reset / 1000),
+      'anthropic-ratelimit-unified-7d_opus-status': 'rejected',
+      'anthropic-ratelimit-unified-7d_opus-reset': String(
+        (NOW + 120_000) / 1000,
+      ),
+    })
+    expect(
+      provedLimitWindows(responseHeaders, undefined, 'claude-fable-5-2', NOW),
+    ).toEqual({
+      windows: [{ window: 'scoped', pool: 'fable', resetsAtMs: reset }],
+    })
   })
 
   test('429 headers override a non-exhausted probe and preserve the latest blocking reset', () => {

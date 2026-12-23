@@ -3,6 +3,7 @@ import {
   openPoolStore,
 } from '@cortexkit/common-auth/store'
 
+import { sameAccount } from './account-identity.ts'
 import {
   type NativeLockEvent,
   nativeLockObserver,
@@ -122,6 +123,7 @@ export function createNativePoolStore(options: NativePoolStoreOptions) {
 function openNativePoolStore(options: NativePoolStoreOptions) {
   const store = openPoolStore({
     provider: 'anthropic',
+    sameAccount,
     configPath: options.paths.config,
     statePath: options.paths.state,
     storeLocks: nativePoolStoreLocks(options.paths),

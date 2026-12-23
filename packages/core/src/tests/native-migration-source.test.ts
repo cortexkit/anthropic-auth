@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { projectNativeMigrationSource } from '../native-migration-source.ts'
 import { tokenFingerprint } from '../token-fingerprint.ts'
 
@@ -371,4 +371,54 @@ test('settings and imported errors exclude token fields and free-form upstream m
   expect(JSON.stringify(projected.accounts)).not.toContain(
     'synthetic-secret-in-message',
   )
+})
+
+test('legacy refresh backoff projection is stable across the retry deadline', () => {
+  const config = {
+    refresh: {
+      mainLastRefreshError: {
+        checkedAt: 1000,
+        nextRetryAt: 2000,
+        status: 503,
+        permanent: false,
+        refreshTokenFingerprint: tokenFingerprint(hostAuth.anthropic.refresh),
+      },
+    },
+  }
+  const clock = spyOn(Date, 'now').mockReturnValue(1999)
+  try {
+    const before = source(config)
+    const error = before.accounts[0]?.runtime.lastRefreshError as
+      | { credentialFingerprint?: string; nextRetryAt?: number }
+      | undefined
+    expect(typeof error?.credentialFingerprint).toBe('string')
+    expect(error?.nextRetryAt).toBe(2000)
+    clock.mockReturnValue(2001)
+    expect(JSON.stringify(source(config))).toBe(JSON.stringify(before))
+  } finally {
+    clock.mockRestore()
+  }
+})
+
+test('a legacy refresh backoff with only a short fingerprint cannot exceed one day', () => {
+  const checkedAt = 1000
+  const oneDay = 24 * 60 * 60 * 1000
+  const projectError = (delay: number) =>
+    source({
+      refresh: {
+        mainLastRefreshError: {
+          checkedAt,
+          nextRetryAt: checkedAt + delay,
+          status: 503,
+          permanent: false,
+          refreshTokenFingerprint: tokenFingerprint(hostAuth.anthropic.refresh),
+        },
+      },
+    }).accounts[0]?.runtime.lastRefreshError
+
+  expect(projectError(oneDay)).toMatchObject({
+    credentialFingerprint: expect.any(String),
+    nextRetryAt: checkedAt + oneDay,
+  })
+  expect(projectError(oneDay + 1)).toBeUndefined()
 })

@@ -67,6 +67,12 @@ test('safe error classification exposes known network, HTTP and native refusal c
   expect(
     classifySafeErrorForLog(new NativeCustodyError('invalid-order')),
   ).toEqual({ name: 'NativeCustodyError', code: 'invalid-order' })
+  const outage = new NativeCustodyError('vault-unreachable')
+  outage.message = 'private vault detail'
+  expect(classifySafeErrorForLog(outage)).toEqual({
+    name: 'NativeCustodyError',
+    code: 'vault-unreachable',
+  })
   expect(
     classifySafeErrorForLog(
       Object.assign(new Error('credential secret'), {
@@ -75,6 +81,47 @@ test('safe error classification exposes known network, HTTP and native refusal c
       }),
     ),
   ).toEqual({ name: 'unknown', code: 'unknown' })
+})
+
+test('publication logging reads the error name once and rejects proxies before inspection', async () => {
+  const publisher = createNativeUsagePublisher('quota')
+  deferCleanup(() => publisher.close())
+  const records: LogTestRecord[] = []
+  const previous = getLogLevel()
+  setLogLevel('warn')
+  __setLogTestSink((record) => records.push(record))
+  deferCleanup(() => {
+    __setLogTestSink(null)
+    setLogLevel(previous)
+  })
+  let namesRead = 0
+  const changing = Object.defineProperty(new Error(), 'name', {
+    get: () =>
+      ++namesRead === 1 ? 'NativeCustodyError' : 'private second value',
+  })
+  let prototypeReads = 0
+  const proxied = new Proxy(new TypeError(), {
+    getPrototypeOf(target) {
+      prototypeReads++
+      return Reflect.getPrototypeOf(target)
+    },
+  })
+  publisher.publish(async () => {
+    throw changing
+  })
+  publisher.publish(async () => {
+    throw proxied
+  })
+  await publisher.drain()
+  expect(records).toMatchObject([
+    {
+      level: 'error',
+      payload: { name: 'NativeCustodyError', code: 'unknown' },
+    },
+    { level: 'warn', payload: { name: 'unknown', code: 'unknown' } },
+  ])
+  expect(namesRead).toBe(1)
+  expect(prototypeReads).toBe(0)
 })
 
 test('advisory usage publication starts after handoff and drains every write', async () => {
@@ -234,6 +281,9 @@ test('every publication rejection is absorbed with one fixed closed diagnostic',
       name: 'LockContentionError',
     }),
     'credential secret',
+    Object.assign(new NativeCustodyError('vault-unreachable'), {
+      message: 'private vault detail',
+    }),
   ]
   for (const error of errors)
     publisher.publish(async () => {
@@ -251,6 +301,7 @@ test('every publication rejection is absorbed with one fixed closed diagnostic',
     'warn',
     'warn',
     'warn',
+    'error',
   ])
   for (const record of records) {
     expect(record.message).toBe('Account usage publication unavailable')
@@ -260,6 +311,10 @@ test('every publication rejection is absorbed with one fixed closed diagnostic',
   expect(records[7]?.payload).toEqual({
     name: 'LockContentionError',
     code: 'unknown',
+  })
+  expect(records.at(-1)?.payload).toEqual({
+    name: 'NativeCustodyError',
+    code: 'vault-unreachable',
   })
   expect(JSON.stringify(records)).not.toContain('private')
   expect(JSON.stringify(records)).not.toContain('secret')

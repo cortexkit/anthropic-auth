@@ -25,8 +25,8 @@ test.each([
     setSystemTime(new Date('2026-11-25T23:16:00Z'))
     const reports: unknown[] = []
     const refused = {
-      accountIdentity: '6faa4906-6648-4119-8b9b-77ccf0121ba8',
-      credentialId: 'oauth:anthropic:dogaseker',
+      accountIdentity: '11111111-1111-4111-8111-111111111111',
+      credentialId: 'oauth:anthropic:spare',
     }
     const headers = new Headers({
       'anthropic-ratelimit-unified-7d-utilization': '0.64',
@@ -40,7 +40,7 @@ test.each([
     const remainingPercent = fixture === '99 percent' ? 1 : 0
     globals[key] = () => ({ report: (report: unknown) => reports.push(report) })
     reportRoutingResponse(
-      'ses_ff62ce462ffe6w3gKG1wPcHK6N',
+      'ses_synthetic0000000000000001',
       refused,
       headers,
       429,
@@ -139,6 +139,7 @@ const unnamedFableWindowHeaders = {
 test.each([
   ['single rejected scope', 1_796_184_000_000],
   ['multiple rejected scopes', 1_796_270_400_000],
+  ['a later named Opus reset', 1_796_184_000_000],
   ['no reset header', undefined],
 ] as const)(
   'Fable 5.2 reports its weekly pool on an upstream 429 with %s',
@@ -154,6 +155,10 @@ test.each([
       headers.set('anthropic-ratelimit-unified-7d_zz-status', 'allowed')
       headers.set('anthropic-ratelimit-unified-7d_zz-utilization', '1.0')
       headers.set('anthropic-ratelimit-unified-7d_zz-reset', '1796356800')
+    }
+    if (fixture === 'a later named Opus reset') {
+      headers.set('anthropic-ratelimit-unified-7d_opus-status', 'rejected')
+      headers.set('anthropic-ratelimit-unified-7d_opus-reset', '1796270400')
     }
     if (fixture === 'no reset header')
       headers.delete('anthropic-ratelimit-unified-7d_oi-reset')

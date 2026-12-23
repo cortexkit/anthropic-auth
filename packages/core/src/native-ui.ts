@@ -72,7 +72,7 @@ export interface NativeUiOptions {
   readonly readStatus: (
     command: Exclude<NativeMenuCommandId, 'start'>,
     invocation: CommandInvocation,
-  ) => Promise<string>
+  ) => Promise<string | { text: string; notices: readonly string[] }>
   /**
    * Reads the host's current credential custody from its enrollment record,
    * never from status text. It is called each time the menu opens or applies
@@ -483,6 +483,7 @@ export function createNativeUi(options: NativeUiOptions): CommandMenu {
     const sections = []
     for (const group of offered.groups) {
       const lines: string[] = []
+      const notices: string[] = []
       if (group.id === 'Accounts' && custody === 'local') {
         try {
           if ((await options.readSeparateHostLoginNotice?.()) === true)
@@ -532,7 +533,13 @@ export function createNativeUi(options: NativeUiOptions): CommandMenu {
           continue
         }
         try {
-          lines.push(scrub(await readStatus(status.command, safeInvocation)))
+          const report = await readStatus(status.command, safeInvocation)
+          if (typeof report === 'string') lines.push(scrub(report))
+          else {
+            const safeNotices = report.notices.map(scrub)
+            lines.push(scrub(report.text))
+            notices.push(...safeNotices)
+          }
         } catch {
           // Arbitrary thrown values can quote credentials; never inspect them.
           lines.push(`${status.label}: status unavailable.`)
@@ -543,6 +550,7 @@ export function createNativeUi(options: NativeUiOptions): CommandMenu {
         slot: slots[group.id],
         title: group.id,
         lines,
+        ...(notices.length ? { notices } : {}),
         items: [],
         actions: group.actions
           .filter(

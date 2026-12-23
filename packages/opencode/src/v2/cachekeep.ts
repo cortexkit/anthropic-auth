@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   type AnthropicBillingWarming,
@@ -10,6 +10,8 @@ import {
   CacheKeepSessionRegistry,
   type CacheKeepTarget,
   CacheKeepWarmRefusal,
+  CatalogTrustRefusal,
+  cacheKeepAccountMatches,
   currentCacheKeepRealTurn,
   getCacheKeepRegistryDirectories,
   isCacheKeepActiveNow,
@@ -27,6 +29,7 @@ import {
   RefusalFallbackRoundEngine,
   readSessionCachePolicy,
   requestCacheLifetimeMs,
+  requireCatalogTrust,
   sessionCacheActivity,
 } from '@cortexkit/anthropic-auth-core'
 import type { Attempt, RequestScope } from '@cortexkit/common-auth/opencode2'
@@ -228,12 +231,29 @@ function createSharedCacheKeep(
   const restoreAfterTurn = new Map<string, Set<string>>()
   let lastRestoredSend = 0
   let retaining: Promise<void> | undefined
+  const keeperId = randomUUID()
+  const logRestoreSkip = (
+    hash: string,
+    reason:
+      | 'claimed_elsewhere'
+      | 'already_tracked'
+      | 'no_room'
+      | 'future'
+      | 'busy',
+  ) => {
+    logger.debug('cachekeep', 'cachekeep restore skipped', {
+      session: hash,
+      reason,
+      keeperId,
+    })
+  }
   const persistence = new CacheKeepStore({
     storageId,
     now: options.now,
     ...options.persistence,
     sessionClaims: true,
     restoreNewestFirst: true,
+    onRestoreSkipped: logRestoreSkip,
     onClaimLost(id) {
       restored.delete(id)
       manager.releaseTarget(id)
@@ -264,6 +284,7 @@ function createSharedCacheKeep(
       return storage
     },
     now: options.now,
+    prewarmTimingKeeperId: keeperId,
     // Return the tick's promise from the timer callback, so an injected timer
     // can await the scheduled pass; the last release also waits for it.
     setIntervalImpl: ((_callback: unknown, ms: number | undefined) =>
@@ -405,20 +426,32 @@ function createSharedCacheKeep(
         await loading
         await shared.localCleanup
         await shared.persistence.drain()
-        if (leases.size === 0 && !shared.persistence.isMemoryOnly) {
-          // Once the claim is released, only the disk record is authoritative:
-          // another server may spend its budget, replace it, or delete it.
-          const retained = new Set<string>()
-          for (const { id, cacheExpiresAt } of manager.trackedSessions()) {
-            if (!shared.persistence.isCommitted(id)) {
-              retained.add(sessionHash(id))
-              continue
+        if (leases.size === 0) {
+          let released = { count: 0, notified: false }
+          if (!shared.persistence.isMemoryOnly) {
+            // Once the claim is released, only the disk record is authoritative:
+            // another server may spend its budget, replace it, or delete it.
+            const retained = new Set<string>()
+            const committed = new Set<string>()
+            for (const { id, cacheExpiresAt } of manager.trackedSessions()) {
+              if (!shared.persistence.isCommitted(id)) {
+                retained.add(sessionHash(id))
+                continue
+              }
+              committed.add(sessionHash(id))
+              retainedUntil = Math.max(retainedUntil, cacheExpiresAt)
+              manager.releaseTarget(id)
+              restored.delete(id)
             }
-            retainedUntil = Math.max(retainedUntil, cacheExpiresAt)
-            manager.releaseTarget(id)
-            restored.delete(id)
+            released = await shared.persistence.releaseClaims(
+              (hash) => !retained.has(hash),
+              (hash) => committed.has(hash),
+            )
           }
-          await shared.persistence.releaseClaims((hash) => !retained.has(hash))
+          logger.debug('cachekeep', 'cachekeep claims released', {
+            keeperId,
+            ...released,
+          })
         }
         dropExpired()
       })().finally(() => {
@@ -448,12 +481,12 @@ function createSharedCacheKeep(
           now,
           (entry, acceptedAt) => {
             // Disposal may race startup. Leave the file for the next live lease.
-            if (
-              !leases.size ||
-              removed.has(sessionHash(entry.id)) ||
-              manager.trackedRequest(entry.id)
-            )
+            const hash = sessionHash(entry.id)
+            if (!leases.size || removed.has(hash)) return undefined
+            if (manager.trackedRequest(entry.id)) {
+              logRestoreSkip(hash, 'already_tracked')
               return undefined
+            }
             // A failed foreground turn can retire both its own target and
             // targets it owns. Retry after whichever turn prevents adoption.
             const ownerId = entry.policyState?.ownerSessionId ?? entry.id
@@ -462,6 +495,7 @@ function createSharedCacheKeep(
               const deferred = restoreAfterTurn.get(turnId) ?? new Set<string>()
               deferred.add(entry.id)
               restoreAfterTurn.set(turnId, deferred)
+              logRestoreSkip(hash, 'busy')
               return undefined
             }
             if (entry.cacheExpiresAt <= now) return 'expired'
@@ -474,8 +508,11 @@ function createSharedCacheKeep(
               )?.keep_warm === undefined
             )
               return 'invalid'
-            const account = snapshot.accounts.find(
-              (row) => accountKey(row) === entry.oauthAccountIdentity,
+            const account = snapshot.accounts.find((row) =>
+              cacheKeepAccountMatches(
+                entry.oauthAccountIdentity,
+                accountKey(row),
+              ),
             )
             if (!account)
               return missingAccountReason(
@@ -496,7 +533,10 @@ function createSharedCacheKeep(
               return 'invalid'
             // Saved sessions can fill spare capacity, but are not new user
             // turns. Leave overflow on disk for another lease to pick up.
-            if (!manager.hasRoomForRestore(entry.bodyText)) return undefined
+            if (!manager.hasRoomForRestore(entry.bodyText)) {
+              logRestoreSkip(hash, 'no_room')
+              return undefined
+            }
             const nextPrewarmAt =
               entry.nextPrewarmAt <= now
                 ? now + overdue++ * 3000
@@ -521,16 +561,27 @@ function createSharedCacheKeep(
                 policyState: entry.policyState,
               },
             })
-            if (result.tracked) restored.add(entry.id)
+            if (result.tracked) {
+              restored.add(entry.id)
+              // A claim-release rescan can adopt after the lease's startup
+              // lookups. Start this lookup before the first warm needs it.
+              if (!lease.stopped) lease.subagent?.(ownerId)
+            }
             return result.tracked ? true : 'invalid'
           },
           undefined,
-          (hash) =>
-            leases.size > 0 &&
-            !removed.has(hash) &&
-            !manager
-              .trackedSessions()
-              .some(({ id }) => sessionHash(id) === hash),
+          (hash) => {
+            if (!leases.size || removed.has(hash)) return false
+            if (
+              manager
+                .trackedSessions()
+                .some(({ id }) => sessionHash(id) === hash)
+            ) {
+              logRestoreSkip(hash, 'already_tracked')
+              return false
+            }
+            return true
+          },
         )
       })()
         .catch(() => {
@@ -588,7 +639,7 @@ export function createNativeCacheKeep(
   copies.set(cacheKeepModule, owner)
   const { manager, registry } = owner
   const realTurns = new Set<CacheKeepRealTurn>()
-  const beginRealTurn = (input: RequestScope) => {
+  const beginRealTurn = (input: RequestScope, deferPersistence = false) => {
     if (
       lease.stopped ||
       input.kind !== 'primary' ||
@@ -596,14 +647,22 @@ export function createNativeCacheKeep(
       input.agent === 'prime'
     )
       return undefined
-    owner.persistence.realTurn(input.sessionID, false)
+    let confirmed = false
+    const confirmPersistence = () => {
+      if (confirmed) return
+      confirmed = true
+      owner.persistence.realTurn(input.sessionID, false)
+    }
+    // Exclude warm reads during account selection, but an answered request
+    // should not take ownership of the saved prefix on disk.
+    if (!deferPersistence) confirmPersistence()
     try {
       for (const turn of realTurns) if (!turn.active) realTurns.delete(turn)
       const turn = manager.beginRealTurn(input.sessionID, {
         deferWarmExclusion: owner.rounds.hasRound(input.sessionID),
       })
       realTurns.add(turn)
-      return turn
+      return Object.assign(turn, { confirmPersistence })
     } catch {}
     return undefined
   }
@@ -679,7 +738,7 @@ export function createNativeCacheKeep(
     let dispatchStorage: CacheKeepPolicyStorage | undefined
     const body = JSON.parse(warmBodyText) as { model: string }
     const boundAccount = (account: NativeAccountView) =>
-      accountKey(account) === target.oauthAccountIdentity
+      cacheKeepAccountMatches(target.oauthAccountIdentity, accountKey(account))
     const scope: RequestScope = {
       providerID: 'anthropic',
       modelID: body.model,
@@ -848,6 +907,7 @@ export function createNativeCacheKeep(
         authorized.attempt.route !== 'oauth'
       )
         throw new Error('CacheKeep authorization refused')
+      const { provenance } = authorized.attempt
       attempt = {
         ...scope,
         accountId,
@@ -879,7 +939,10 @@ export function createNativeCacheKeep(
         throw new CacheKeepWarmRefusal('subagents-disabled')
       const physical = await manager.reserveWarmDispatch(
         target,
-        () => {
+        async () => {
+          await requireCatalogTrust()
+          signal.throwIfAborted()
+          source.assertBackgroundHandoff?.(provenance)
           stage = 'send'
           return (options.fetch ?? fetch)(request)
         },
@@ -927,7 +990,11 @@ export function createNativeCacheKeep(
       warmResponseLifetimes.set(completed, actualWarmTtl)
       return completed
     } catch (error) {
-      if (error instanceof CacheKeepWarmRefusal || isCacheKeepWarmWait(error))
+      if (
+        error instanceof CacheKeepWarmRefusal ||
+        error instanceof CatalogTrustRefusal ||
+        isCacheKeepWarmWait(error)
+      )
         throw error
       const refusal = nativeAccountRefusal(error)
       if (refusal) throw refusal

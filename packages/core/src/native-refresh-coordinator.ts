@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto'
-
 import {
   acquireRefreshFileLock,
   LockContentionError,
@@ -15,6 +14,7 @@ import {
   type RefreshOutcome,
   type StoredCredential,
 } from '@cortexkit/common-auth/store'
+import { sameAccount } from './account-identity.ts'
 
 import {
   ClaudeOAuthRefreshError,
@@ -113,10 +113,7 @@ export type NativeRefreshRestriction =
  * and no retry can succeed until the account is signed in again.
  */
 export type NativeIdentityBootstrap =
-  | 'resolved'
-  | 'unavailable'
-  | 'failed'
-  | 'unsupported-credential'
+  'resolved' | 'unavailable' | 'failed' | 'unsupported-credential'
 
 // Errors that reject the access value itself rather than report a failed
 // lookup. Retrying cannot help, so they must not start a refresh backoff.
@@ -1000,7 +997,10 @@ export function createNativeRefreshCoordinator(
                 reconciliationFailed,
               }
             }
-            if (validatedIdentity !== binding.identity) {
+            if (
+              !validatedIdentity ||
+              !sameAccount(binding.identity, validatedIdentity)
+            ) {
               await reconcile({
                 ...observation(),
                 status: 'refused',
@@ -1016,7 +1016,7 @@ export function createNativeRefreshCoordinator(
             await reconcile({
               ...observation(),
               status: 'validation-observed',
-              identity: binding.identity,
+              identity: validatedIdentity,
               context,
             })
           } else return admission

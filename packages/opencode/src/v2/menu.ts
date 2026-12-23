@@ -24,6 +24,7 @@ import {
   type NativeAccountSnapshot,
   type NativeMenuDispatch,
   type NativeSettingsWriteResult,
+  type NativeUiOptions,
   nativeAccountCanServe,
   nativeCacheKeepAlways,
   parseLogLevel,
@@ -63,7 +64,7 @@ async function refreshVaultForStatus(runtime: NativeAccountRuntime) {
     // wait ends at the deadline; the shared lookup can still publish later.
     return await Promise.race([
       runtime.vault.refresh(deadline.signal).then(
-        () => 'complete' as const,
+        (roster) => (roster?.complete === false ? 'incomplete' : 'complete'),
         () => 'failed' as const,
       ),
       new Promise<'pending'>((resolve) => {
@@ -92,7 +93,8 @@ const formatAccountStatus = (
   account: NativeAccountSnapshot['accounts'][number],
 ) => {
   const role = account.id === 'main' ? 'main' : 'fallback'
-  const details = `${account.enabled ? 'enabled' : 'disabled'}, ${account.type}, ${account.source}${account.state ? `, ${formatNativeAccountState(account)}` : ''}`
+  const tier = formatOAuthAccountTier(account.profile)
+  const details = `${account.enabled ? 'enabled' : 'disabled'}, ${account.type}, ${account.source}${account.state ? `, ${formatNativeAccountState(account)}` : ''}${tier ? ` — ${tier}` : ''}`
   // A label is the user's name for the account, so the route id goes on its
   // own line. Without a label the role (and a fallback's route id) is the
   // name, printed once.
@@ -109,7 +111,7 @@ export function createNativeMenuCapabilities(options: {
   readonly roundNotices?: () => SidebarState['fableRecoveries']
   readonly onAccountRemoved?: (accountId: string) => void
   readonly start: (sessionID: string, text: string) => Promise<void>
-}): NativeMenuCapabilities {
+}) {
   const { runtime, source, onAccountRemoved } = options
   let lastSidebar: SidebarState | undefined
   let sidebarReadContended = false
@@ -133,22 +135,20 @@ export function createNativeMenuCapabilities(options: {
     const status = runtime.getSettingsStatus?.()
     const modeStatus = runtime.getSettingsModeStatus?.()
     if (!status)
-      return [
-        summary,
-        ...(modeStatus ? [modeStatus] : []),
-        `Settings file: ${await runtime.getSettingsPath()}`,
-        ...(runtime.getRelayStatusNotes?.() ?? []),
-      ].join('\n')
+      return {
+        text: [
+          summary,
+          ...(modeStatus ? [modeStatus] : []),
+          `Settings file: ${await runtime.getSettingsPath()}`,
+          ...(runtime.getRelayStatusNotes?.() ?? []),
+        ].join('\n'),
+        notices: [],
+      }
     const { file } = status
-    return [
-      summary,
-      ...(modeStatus ? [modeStatus] : []),
-      `Settings file: ${file.file}`,
-      ...(file.missing
-        ? [
-            "Settings file is missing; a menu change recreates it when both hosts' protection can be read.",
-          ]
-        : [`Settings file state: ${file.state}`]),
+    const missing = file.missing
+      ? "Settings file is missing; a menu change recreates it when both hosts' protection can be read."
+      : undefined
+    const diagnostics = [
       ...(file.recreated
         ? ['Settings file was recreated by a menu write.']
         : []),
@@ -158,18 +158,31 @@ export function createNativeMenuCapabilities(options: {
       ),
       ...file.duplicateKeys.map((key) => `Duplicate setting: ${key}`),
       ...claudeGatewayStatusNotes(file.gatewayIgnored, status.values.gateway),
-      ...(runtime.getRelayStatusNotes?.() ?? []),
-      'Settings (no model):',
-      ...Object.entries(status.values).map(
-        ([key, value]) => `  ${key}: ${JSON.stringify(value)}`,
-      ),
-      ...Object.entries(status.modelOverrides).flatMap(([key, rows]) =>
-        (rows ?? []).map(
-          ({ model, value }) => `  ${key} [${model}]: ${JSON.stringify(value)}`,
+    ]
+    return {
+      text: [
+        summary,
+        ...(modeStatus ? [modeStatus] : []),
+        `Settings file: ${file.file}`,
+        missing ?? `Settings file state: ${file.state}`,
+        ...diagnostics,
+        ...(runtime.getRelayStatusNotes?.() ?? []),
+        'Settings (no model):',
+        ...Object.entries(status.values).map(
+          ([key, value]) => `  ${key}: ${JSON.stringify(value)}`,
         ),
-      ),
-    ].join('\n')
+        ...Object.entries(status.modelOverrides).flatMap(([key, rows]) =>
+          (rows ?? []).map(
+            ({ model, value }) =>
+              `  ${key} [${model}]: ${JSON.stringify(value)}`,
+          ),
+        ),
+      ].join('\n'),
+      notices: missing ? [missing, ...diagnostics] : diagnostics,
+    }
   }
+  const settingsStatusText = async (summary: string) =>
+    (await settingsStatus(summary)).text
   const dispatch: NativeMenuDispatch = async (request, options) => {
     if (
       isVaultHosted() &&
@@ -278,7 +291,9 @@ export function createNativeMenuCapabilities(options: {
           if (account.type !== 'oauth') continue
           const fence =
             account.source === 'vault'
-              ? await runtime.authorizeVault(account.id, options.signal)
+              ? await runtime.authorizeVault(account.id, options.signal, {
+                  refreshRetry: false,
+                })
               : await runtime.captureLocalSubject(account.id)
           await runtime.resetBackoff(account.id, fence)
         }
@@ -298,7 +313,11 @@ export function createNativeMenuCapabilities(options: {
                 ? // A pending state may hold a request the vault already stored
                   // under this secret; setup replays that secret to resume it.
                   'An enrollment request may still be in progress. Quit OpenCode and run setup again; it picks up the same request.'
-                : 'Only terminal enrollment state may be reset; active enrollment was left unchanged.',
+                : result === 'busy'
+                  ? 'Another process is updating the enrollment, so nothing was changed. Try again shortly.'
+                  : result === 'refused'
+                    ? 'Enrollment was not reset: its files or their folder failed a safety check. Nothing was changed. Check that they belong to you and that no other user can change them.'
+                    : 'Only terminal enrollment state may be reset; active enrollment was left unchanged.',
         }
       }
       case 'quota-refresh': {
@@ -424,9 +443,13 @@ export function createNativeMenuCapabilities(options: {
   }
   const optionsStart = (sessionID: string) =>
     options.start(sessionID, LANE_START_TEXT)
-  return {
+  const capabilities = {
     dispatch,
-    async readStatus(command) {
+    async readStatus(command): Promise<string> {
+      const status = await capabilities.readMenuStatus(command)
+      return typeof status === 'string' ? status : status.text
+    },
+    async readMenuStatus(command) {
       await runtime.prepareSettingsAction?.()
       let snapshot = await runtime.read()
       if (command === 'account') {
@@ -459,6 +482,8 @@ export function createNativeMenuCapabilities(options: {
               notices.push(
                 'Vault account lookup did not complete; reopen /claude to retry.',
               )
+            if (lookup === 'incomplete' || roster?.complete === false)
+              notices.push('The vault account list is incomplete.')
           }
         }
         const accounts = [
@@ -469,30 +494,37 @@ export function createNativeMenuCapabilities(options: {
           ? `${accounts}\n\n${POOL_CONNECTION_GUIDANCE}\nQuota refresh checks the pool; it does not check OpenCode's Anthropic connection.`
           : accounts
       }
-      if (command === 'quota')
-        return settingsStatus(
-          buildClaudeQuotaSummary({
-            accounts: snapshot.accounts
-              .filter((account) => account.type === 'oauth')
-              .map((account) => ({
-                name: account.label ?? account.id,
-                role:
-                  account.id === 'main'
-                    ? ('main' as const)
-                    : ('fallback' as const),
-                enabled: account.enabled,
-                quota: account.quota,
-                tierLabel: formatOAuthAccountTier(account.profile),
-                lastRefreshedAt: account.lastRefreshedAt,
-                error: account.lastQuotaRefreshError?.message,
-              })),
-          }).replace(
+      if (command === 'quota') {
+        const accounts = snapshot.accounts
+          .filter((account) => account.type === 'oauth')
+          .map((account) => ({
+            name: account.label ?? account.id,
+            role:
+              account.id === 'main' ? ('main' as const) : ('fallback' as const),
+            enabled: account.enabled,
+            quota: account.quota,
+            tierLabel: formatOAuthAccountTier(account.profile),
+            lastRefreshedAt: account.lastRefreshedAt,
+            error: account.lastQuotaRefreshError?.message,
+          }))
+        const status = await settingsStatus(
+          buildClaudeQuotaSummary({ accounts }).replace(
             /Usage:[^\n]*/,
             'Use /claude to refresh native quota readings.',
           ),
         )
+        return {
+          text: status.text,
+          notices: [
+            ...accounts.flatMap(({ name, error }) =>
+              error ? [`${name}: ${error}`] : [],
+            ),
+            ...status.notices,
+          ],
+        }
+      }
       if (command === 'prime')
-        return settingsStatus(
+        return settingsStatusText(
           buildPrimeStatusSummary({
             enabled: snapshot.policyStorage.prime?.enabled === true,
             accounts: buildPrimeAccountStatuses(snapshot.policyStorage),
@@ -500,7 +532,7 @@ export function createNativeMenuCapabilities(options: {
         )
       if (command === 'cachekeep') {
         const sessions = (await options.cacheKeepRegistry?.list()) ?? []
-        return settingsStatus(
+        return settingsStatusText(
           buildCacheKeepStatusSummary({
             enabled: isCacheKeepPersistentlyEnabled(snapshot.policyStorage),
             always: isCacheKeepAlways(snapshot.policyStorage),
@@ -524,8 +556,12 @@ export function createNativeMenuCapabilities(options: {
         fast: 'claudeFast',
         prime: 'prime',
       } as const
-      return settingsStatus(
-        JSON.stringify(snapshot.settings[fields[command]] ?? {}),
+      return settingsStatusText(
+        JSON.stringify(
+          (command === 'killswitch'
+            ? snapshot.policyStorage.killswitch
+            : snapshot.settings[fields[command]]) ?? {},
+        ),
       )
     },
     async readSidebar(sessionID) {
@@ -567,5 +603,8 @@ export function createNativeMenuCapabilities(options: {
       for (const login of pending.values()) login.active.abort()
       pending.clear()
     },
+  } satisfies NativeMenuCapabilities & {
+    readonly readMenuStatus: NativeUiOptions['readStatus']
   }
+  return capabilities
 }

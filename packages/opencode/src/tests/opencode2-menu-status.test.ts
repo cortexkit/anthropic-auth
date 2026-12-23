@@ -84,6 +84,28 @@ test('a labelled main account prints its label, role and route', async () => {
   expect(status).toBe('Work [main]: enabled, oauth, local\n  Route: main')
 })
 
+test('OpenCode 2 Accounts shows the stored Claude plan tier on the account line', async () => {
+  const status = await statusFor(
+    snapshotWith('local', [
+      {
+        id: 'main',
+        label: 'Work',
+        type: 'oauth',
+        source: 'local',
+        enabled: true,
+        profile: {
+          tier: 'default_claude_max_5x',
+          orgType: 'claude_max',
+          checkedAt: Date.now(),
+        },
+      },
+    ]),
+  )
+  expect(status).toBe(
+    'Work [main]: enabled, oauth, local — Max 5x\n  Route: main',
+  )
+})
+
 test('local account status shows the pool connection guidance only without a main account', async () => {
   const fallback = {
     id: 'synthetic-fallback',
@@ -222,5 +244,90 @@ test('a settings status without a settings snapshot names the settings file, not
     expect(status).not.toContain('[object Promise]')
   } finally {
     capabilities.close()
+  }
+})
+
+test('CacheKeep hours re-prompt for invalid input and accept a typed zero', async () => {
+  const action = {
+    id: 'cachekeep-window',
+    label: 'Set hours',
+    knobs: ['start', 'end'].map((id) => ({
+      id: `${id}Hour`,
+      label: `${id} hour`,
+      kind: 'number',
+      required: true,
+      min: 0,
+      max: 23,
+    })),
+  }
+  const menu = {
+    command: 'claude',
+    title: 'Claude',
+    sections: [
+      {
+        id: 'CacheKeep',
+        title: 'CacheKeep',
+        slot: 'cachekeep',
+        lines: [],
+        items: [],
+        actions: [action],
+      },
+    ],
+  }
+  const commands: Array<{ id: string; run: () => Promise<void> }> = []
+  const alerts: string[] = []
+  const applied: unknown[] = []
+  const prompts: string[] = []
+  const answers = ['', '   ', 'noon', '-1', '24', '0', '9']
+  let selections = 0
+  const cleanup = await setupAnthropicTui({
+    location: { directory: '/synthetic/project' },
+    client: {
+      rpc: () => ({
+        open: async () => ({ command: 'claude', menu }),
+        events: { on: () => () => {} },
+        apply: async ({ values }: { values: unknown }) => {
+          applied.push(values)
+          return { ok: true, command: 'claude', menu, text: 'Saved' }
+        },
+      }),
+    },
+    keymap: {
+      layer(factory: () => { commands: typeof commands }) {
+        commands.push(...factory().commands)
+      },
+    },
+    ui: {
+      router: {
+        current: () => ({ type: 'session', sessionID: 'synthetic-session' }),
+      },
+      dialog: {
+        async select(options: { options: Array<{ value: unknown }> }) {
+          return selections++ < 2 ? options.options[0]?.value : undefined
+        },
+        async prompt({ title }: { title: string }) {
+          prompts.push(title)
+          return answers.shift()
+        },
+        async alert({ message }: { message: string }) {
+          alerts.push(message)
+        },
+        set() {},
+      },
+    },
+  } as unknown as Plugin.Context)
+  try {
+    await commands.find((command) => command.id === 'cortexkit.claude')!.run()
+    expect(applied).toEqual([{ startHour: 0, endHour: 9 }])
+    expect(prompts).toEqual([
+      ...Array<string>(6).fill('start hour'),
+      'end hour',
+    ])
+    expect(alerts).toHaveLength(6)
+    expect(alerts[0]).toBe('start hour is required.')
+    expect(alerts[1]).toBe('start hour is required.')
+    expect(alerts.at(-1)).toBe('Saved')
+  } finally {
+    cleanup()
   }
 })

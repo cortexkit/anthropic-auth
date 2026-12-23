@@ -30,10 +30,7 @@ export function supportsTurnEndNote(model: unknown): boolean {
 
 type RunnerTurnNote = ReturnType<typeof turnNotes>[number]
 type SkipReason =
-  | 'anchor_missing'
-  | 'before_user_message'
-  | 'unsupported_model'
-  | 'not_oauth'
+  'anchor_missing' | 'before_user_message' | 'unsupported_model' | 'not_oauth'
 const runnerReports = new Map<
   string,
   { models: Map<string, boolean>; skipped: Set<string> }

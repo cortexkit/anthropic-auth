@@ -37,7 +37,7 @@ import {
 import { waitForLogRecord as waitForLogRecordWithCtx } from './support/opencode1-quota.ts'
 import {
   readAccountStorage as readAccountStorageWithCtx,
-  waitForAccountStorage,
+  waitForPluginAccountView,
   waitForSidebarState as waitForSidebarStateWithCtx,
 } from './support/opencode1-state-observers.ts'
 import type { PluginRuntimeOverrides } from './support/opencode1-test-context.ts'
@@ -49,7 +49,12 @@ import {
   getBodyLifetime,
   installOpencode1TestHooks,
 } from './support/opencode1-test-context.ts'
-import { extractUrl, MESSAGES_URL } from './test-fetch'
+import {
+  exhaustedQuotaReply,
+  extractUrl,
+  MESSAGES_URL,
+  QUOTA_URL,
+} from './test-fetch'
 
 const testContext = createOpencode1TestContext()
 installOpencode1TestHooks(testContext)
@@ -175,6 +180,57 @@ describe('killswitch fetch gate', () => {
     expect(await response.text()).toBe('ultra-ok')
     expect(messages).toBe(1)
   })
+
+  test.each(['fallback-first', 'sticky-balanced'] as const)(
+    'OpenCode 1 admits a no-limits OAuth fallback in %s',
+    async (mode) => {
+      await useTempAccountFile(
+        createFallbackStorage({
+          routing: { mode },
+          killswitch: { enabled: true, main: { five_hour: 5, seven_day: 10 } },
+          accounts: [
+            {
+              id: 'fallback-1',
+              type: 'oauth',
+              access: 'sk-ant-oat01-fallback-access',
+              refresh: 'fallback-refresh',
+              expires: Date.now() + 5 * 60 * 60_000,
+            },
+          ],
+        }),
+      )
+      const authorizations: string[] = []
+      globalThis.fetch = mock(
+        withNativeAdmission(
+          (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const path = new URL(extractUrl(input)).pathname
+            const auth = new Headers(init?.headers).get('authorization') ?? ''
+            if (path === '/api/oauth/usage') {
+              return Promise.resolve(
+                Response.json(
+                  auth === 'Bearer sk-ant-oat01-main-access'
+                    ? {
+                        five_hour: { utilization: 100 },
+                        seven_day: { utilization: 100 },
+                      }
+                    : {},
+                ),
+              )
+            }
+            if (path === '/v1/messages') authorizations.push(auth)
+            return Promise.resolve(new Response('fallback-ok'))
+          },
+        ),
+      ) as unknown as typeof fetch
+
+      const plugin = await getPlugin()
+      const result = await plugin.auth.loader(oauthLoader, { models: {} })
+      const response = await result.fetch(MESSAGES_URL, EMPTY_POST)
+      expect(response.status).toBe(200)
+      expect(await response.text()).toBe('fallback-ok')
+      expect(authorizations).toEqual(['Bearer sk-ant-oat01-fallback-access'])
+    },
+  )
 
   // Main below the soft routing threshold but ABOVE the killswitch threshold,
   // with no fallbacks: the killswitch must not hard-block — the request falls
@@ -722,7 +778,7 @@ describe('main account quota and identity', () => {
         }),
       { models: {} },
     )
-    const quotaManager = getPluginTestHandles(plugin).quotaManager
+    const { nativeAccounts, quotaManager } = getPluginTestHandles(plugin)
     try {
       const oldRequest = quotaManager.refreshMain(uuidA, accessA)
       priorPoll = oldRequest
@@ -753,8 +809,9 @@ describe('main account quota and identity', () => {
       const response = await modelRequest
       expect(response.status).toBe(200)
       await response.text()
-      await waitForAccountStorage(
+      await waitForPluginAccountView(
         testContext,
+        nativeAccounts,
         (storage) =>
           storage?.quota?.mainQuota?.accountIdentity === uuidB &&
           storage.quota.mainQuota.five_hour?.usedPercent === 20,
@@ -766,9 +823,15 @@ describe('main account quota and identity', () => {
         quotaManager.getMain(uuidB)?.quota.five_hour?.remainingPercent,
       ).toBe(90)
       expect(quotaManager.isBackedOff()).toBe(false)
-      expect(
-        (await readAccountStorage())?.quota?.mainLastQuotaApiError,
-      ).toBeUndefined()
+      // The final poll supersedes the header reading. Closing the plugin
+      // drains queued quota writes before the separate disk reader checks it.
+      await plugin.dispose()
+      const persisted = (await readAccountStorage())?.quota
+      expect(persisted?.mainQuota).toMatchObject({
+        accountIdentity: uuidB,
+        five_hour: { usedPercent: 10 },
+      })
+      expect(persisted?.mainLastQuotaApiError).toBeUndefined()
     } finally {
       releaseOldPoll.open()
       await Promise.allSettled([priorPoll, modelRequest])
@@ -1447,8 +1510,9 @@ describe('main account quota and identity', () => {
       const currentResponse = await result.fetch(MESSAGES_URL, EMPTY_POST)
       expect(currentResponse.status).toBe(200)
       await currentResponse.text()
-      await waitForAccountStorage(
+      await waitForPluginAccountView(
         testContext,
+        getPluginTestHandles(plugin).nativeAccounts,
         (storage) =>
           storage?.quota?.mainQuota?.accountIdentity === uuidB &&
           storage.quota.mainQuota.five_hour?.usedPercent === 60,
@@ -2153,7 +2217,7 @@ describe('auth.loader', () => {
     expect(requests[0]?.authorization).toBe('Bearer sk-ant-oat01-main-access')
   })
 
-  test('routes to API-key fallback when cached main OAuth quota is exhausted', async () => {
+  test('polls to confirm cached main OAuth exhaustion before API-key fallback', async () => {
     await useTempAccountFile(
       bindPoolAccounts(
         createFallbackStorage({
@@ -2193,10 +2257,15 @@ describe('auth.loader', () => {
     )
 
     const requests: Array<{ url: string; authorization: string | null }> = []
+    let quotaCalls = 0
     globalThis.fetch = mock(
       withNativeAdmission(
         (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
           const url = extractUrl(input)
+          if (url === QUOTA_URL) {
+            quotaCalls++
+            return exhaustedQuotaReply()
+          }
           requests.push({
             url,
             authorization: new Headers(init?.headers).get('authorization'),
@@ -2227,6 +2296,7 @@ describe('auth.loader', () => {
     })
 
     expect(requests).toHaveLength(1)
+    expect(quotaCalls).toBe(1)
     expect(requests[0]).toMatchObject({
       url: 'https://api.kie.ai/claude/v1/messages?beta=true',
       authorization: 'Bearer kie-key',
@@ -2449,14 +2519,7 @@ describe('auth.loader', () => {
     globalThis.fetch = mock(
       withNativeAdmission((input: any, init: any) => {
         if (extractUrl(input).includes('/api/oauth/usage'))
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                five_hour: { utilization: 100 },
-                seven_day: { utilization: 50 },
-              }),
-            ),
-          )
+          return exhaustedQuotaReply()
         bodies.push(JSON.parse(String(init?.body)))
         return Promise.resolve(
           new Response(null, { status: bodies.length === 1 ? 429 : 200 }),
@@ -2543,15 +2606,7 @@ describe('auth.loader', () => {
         if (url.includes('/api/oauth/usage')) {
           quotaCalls++
           expect(authorization).toBe('Bearer sk-ant-oat01-main-access')
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                five_hour: { utilization: 100 },
-                seven_day: { utilization: 50 },
-              }),
-              { status: 200 },
-            ),
-          )
+          return exhaustedQuotaReply()
         }
         requests.push({
           url,

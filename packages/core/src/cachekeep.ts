@@ -4,6 +4,7 @@ import {
   decideCacheKeep,
 } from '@cortexkit/common-auth/cachekeep'
 import type { CacheWarmStopReason } from '@cortexkit/common-auth/routing-accessor'
+import { sameAccount } from './account-identity.ts'
 import type { AccountSettingsReaderInput, AccountStorage } from './accounts.ts'
 import {
   type AnthropicBillingRequest,
@@ -20,6 +21,10 @@ import type {
   CacheKeepStopReason,
   CacheKeepTrackedSession,
 } from './cachekeep-registry.ts'
+import {
+  CatalogTrustRefusal,
+  requireCatalogTrust,
+} from './catalog-trust-guard.ts'
 import { signRequestBody, stripBillingLineageFromBody } from './cch.ts'
 import { orderClaudeCodeBody } from './claude-code.ts'
 import { dumpDirectRequest, dumpResponseArtifact } from './dump.ts'
@@ -47,6 +52,7 @@ import { sessionCacheActivity } from './session-cache-activity.ts'
 import {
   isSessionCacheWarmStopReason,
   readSessionCachePolicy,
+  readSessionToolWait,
   reportSessionCacheTouch,
   reportSessionCacheWarmStopped,
   requestCacheLifetimeMs,
@@ -620,8 +626,7 @@ export type CacheKeepPrewarmResult =
     }
 
 export type CacheKeepPrewarmValidation =
-  | { ok: true }
-  | { ok: false; reason: string }
+  { ok: true } | { ok: false; reason: string }
 
 // common-auth/cachekeep's default maxIdleWarmMs and maxSubagentIdleMs.
 const PLANNED_UNPRICED_MAIN_IDLE_MS = 60 * 60_000
@@ -637,9 +642,7 @@ export class CacheKeepWarmRefusal extends Error {
 
 /** False means the warm count could not be stored, not that a peer owns it. */
 export type CacheKeepWarmReservation =
-  | boolean
-  | 'not-owner'
-  | 'ownership-unverified'
+  boolean | 'not-owner' | 'ownership-unverified'
 
 const CACHE_KEEP_WARM_WAIT = Symbol.for(
   'cortexkit.anthropic-auth.cachekeep.wait',
@@ -677,6 +680,15 @@ export interface CacheKeepRealTurn {
   finish(options?: { retireTentative?: boolean }): void
   /** Release a host being paused without terminally ending its retained target. */
   pause(): void
+  /** Release a turn that answered locally, restoring its predecessor if still latest. */
+  withdraw(): void
+}
+
+interface CacheKeepTurnLink {
+  previous: number | undefined
+  successors: number
+  withdrawn?: boolean
+  retryExclusion?: () => void
 }
 
 const realTurnContext = new AsyncLocalStorage<CacheKeepRealTurn | undefined>()
@@ -686,6 +698,41 @@ export function withCacheKeepRealTurn<T>(
   run: () => T,
 ): T {
   return realTurnContext.run(turn, run)
+}
+
+/**
+ * Whether a warm-up kept for `saved` belongs to the login `current`. Hosts keep
+ * either the account id or a JSON key of source, account id and credential. A
+ * vault login keeps its credential when the vault starts to list its account
+ * under a longer id.
+ */
+export function cacheKeepAccountMatches(
+  saved: string | undefined,
+  current: string | undefined,
+): boolean {
+  if (saved === current) return true
+  if (!saved || !current) return false
+  const parts = (key: string): unknown[] | undefined => {
+    if (!key.startsWith('[')) return undefined
+    try {
+      const value: unknown = JSON.parse(key)
+      return Array.isArray(value) ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const left = parts(saved)
+  const right = parts(current)
+  if (!left && !right) return sameAccount(saved, current)
+  return (
+    left?.[0] === 'vault' &&
+    left.length === right?.length &&
+    typeof left[1] === 'string' &&
+    typeof right[1] === 'string' &&
+    typeof left[2] === 'string' &&
+    sameAccount(left[1], right[1]) &&
+    left.every((part, index) => index === 1 || part === right[index])
+  )
 }
 
 export class CacheKeepManager {
@@ -711,9 +758,10 @@ export class CacheKeepManager {
   private readonly realTurns = new Map<
     string,
     {
-      latest: number
+      latest: number | undefined
       pending: number
       leases: Set<{ id: number; expiresAt: number; expire: () => void }>
+      links: Map<number, CacheKeepTurnLink>
     }
   >()
   private readonly turnTimers = new Set<ReturnType<typeof setTimeout>>()
@@ -727,6 +775,10 @@ export class CacheKeepManager {
   private readonly reportedStops = new WeakSet<CacheKeepPolicyState>()
   private readonly restoredTargets = new WeakSet<object>()
   private readonly restoringPolicies = new WeakSet<CacheKeepPolicyState>()
+  private readonly toolWaitBudgetSince = new WeakMap<
+    CacheKeepPolicyState,
+    number
+  >()
   private readonly lastRoundActivityAt = new WeakMap<CacheKeepTarget, number>()
   private readonly sessionWarms = new Map<
     string,
@@ -751,12 +803,20 @@ export class CacheKeepManager {
        * The fetch for one target's warm, when it depends on the target (for
        * example the gateway of the target's own runtime). Wins over fetchImpl.
        */
-      fetchForTarget?: (target: Readonly<CacheKeepTarget>) => typeof fetch
+      fetchForTarget?: (
+        target: Readonly<CacheKeepTarget>,
+        attempt: CacheKeepPrewarmAttempt,
+      ) => typeof fetch
       billingRequest?: (
         target: CacheKeepTarget,
         attempt: CacheKeepPrewarmAttempt,
       ) => AnthropicBillingRequest | undefined
       now?: () => number
+      /**
+       * Names the keeper on each prewarm timing line, so a warm can be traced
+       * to the plugin copy that sent it when several share one process.
+       */
+      prewarmTimingKeeperId?: string
       prewarmTimeoutMs?: number
       setIntervalImpl?: typeof globalThis.setInterval
       clearIntervalImpl?: typeof globalThis.clearInterval
@@ -816,6 +876,12 @@ export class CacheKeepManager {
         target: CacheKeepTarget
         warmBodyText: string
       }) => CacheKeepPrewarmValidation | Promise<CacheKeepPrewarmValidation>
+      onResponseHeaders?: (input: {
+        bodyText: string
+        status: number
+        headers: Headers
+        attempt: CacheKeepPrewarmAttempt
+      }) => void
       onResponse?: (input: {
         target: CacheKeepTarget
         bodyText: string
@@ -877,6 +943,7 @@ export class CacheKeepManager {
       } catch {}
     }
     this.turnTimers.clear()
+    for (const turns of this.realTurns.values()) turns.links.clear()
     this.realTurns.clear()
     this.targets.clear()
     this.immediateTargets.clear()
@@ -923,10 +990,16 @@ export class CacheKeepManager {
       return Number.isFinite(ownerExpiry) ? ownerExpiry : undefined
     }
     const turns = this.realTurns.get(sessionId) ?? {
-      latest: id,
+      latest: undefined,
       pending: 0,
       leases: new Set<{ id: number; expiresAt: number; expire: () => void }>(),
+      links: new Map<number, CacheKeepTurnLink>(),
     }
+    const link: CacheKeepTurnLink = { previous: turns.latest, successors: 0 }
+    const predecessor =
+      link.previous === undefined ? undefined : turns.links.get(link.previous)
+    if (predecessor) predecessor.successors++
+    turns.links.set(id, link)
     turns.latest = id
     turns.pending++
     this.realTurns.set(sessionId, turns)
@@ -952,9 +1025,27 @@ export class CacheKeepManager {
       busy = false
       turns.leases.delete(record)
     }
+    const releaseLink = () => {
+      // Keep withdrawn links only while a successor can still follow them.
+      // A normally settled turn's ID is already a valid stopping point.
+      let cursor = id
+      let released = link
+      while (!released.withdrawn || released.successors === 0) {
+        turns.links.delete(cursor)
+        if (released.previous === undefined) break
+        cursor = released.previous
+        const predecessor = turns.links.get(cursor)
+        if (!predecessor) break
+        predecessor.successors--
+        if (!predecessor.withdrawn) break
+        released = predecessor
+      }
+    }
     const release = (silent = false, retireTentative = false) => {
       if (!active) return
       active = false
+      delete link.retryExclusion
+      releaseLink()
       releaseBusy()
       clearTimer()
       turns.pending--
@@ -1021,15 +1112,21 @@ export class CacheKeepManager {
       this.turnTimers.add(timer)
     }
     const excludeWarms = () => {
+      delete link.retryExclusion
       const now = currentTime()
       if (
         !active ||
         busy ||
         lifetime !== this.lifetime ||
-        turns.latest !== id ||
         now >= record.expiresAt + CACHE_KEEP_TTL_MS
       )
         return
+      if (turns.latest !== id) {
+        // A local reply can restore this send's authority after it has already
+        // asked to block warms. Retry only when the send becomes latest again.
+        link.retryExclusion = excludeWarms
+        return
+      }
       // A warm allowed during fallback may have renewed the same kept cache.
       // Use its current deadline without reviving a superseded or ended turn.
       const expiresAt = targetExpiry() ?? record.expiresAt
@@ -1070,6 +1167,7 @@ export class CacheKeepManager {
       },
       excludeWarms,
       allowWarms: () => {
+        delete link.retryExclusion
         if (!busy) return
         releaseBusy()
         try {
@@ -1102,6 +1200,25 @@ export class CacheKeepManager {
       finish: ({ retireTentative = false } = {}) =>
         release(false, retireTentative),
       pause: () => release(true),
+      withdraw: () => {
+        if (!active) return
+        link.withdrawn = true
+        let restored: CacheKeepTurnLink | undefined
+        if (turns.latest === id) {
+          let previous = link.previous
+          while (previous !== undefined) {
+            const predecessor = turns.links.get(previous)
+            if (!predecessor?.withdrawn) {
+              restored = predecessor
+              break
+            }
+            previous = predecessor.previous
+          }
+          turns.latest = previous
+        }
+        release(true)
+        restored?.retryExclusion?.()
+      },
     }
   }
 
@@ -1282,7 +1399,10 @@ export class CacheKeepManager {
     const now = this.options.now?.() ?? Date.now()
     if (
       target.oauthAccountId !== route.accountId ||
-      target.oauthAccountIdentity !== route.accountIdentity
+      !cacheKeepAccountMatches(
+        target.oauthAccountIdentity,
+        route.accountIdentity,
+      )
     ) {
       this.removeTarget(target, 'account-changed', now)
       this.publishTrackedSessions()
@@ -1427,7 +1547,7 @@ export class CacheKeepManager {
   private policyDecision(
     target: CacheKeepTarget,
     now: number,
-    ownReservation = false,
+    { checkToolWait = false, ownReservation = false } = {},
   ): CacheKeepDecision | undefined {
     const state = target.policyState
     if (!state) return undefined
@@ -1464,11 +1584,36 @@ export class CacheKeepManager {
         ? policy.hours && { mode, hours: policy.hours }
         : { mode }
     if (!plan) return { action: 'stop', reason: 'unsupported' }
-    const costs = this.costs(target, ownReservation)
+    if (mode === 'tool_waits' && checkToolWait) {
+      if (target.nextPrewarmAt > now)
+        return { action: 'wait', until: target.nextPrewarmAt }
+      // Fallback turns may allow ordinary warms, but a missing tool wait
+      // during generation does not mean the run ended.
+      if (this.hasRealTurn(state.ownerSessionId))
+        return { action: 'wait', until: target.nextPrewarmAt }
+      const wait = readSessionToolWait(state.ownerSessionId, true)
+      if (!wait) return { action: 'stop', reason: 'run-ended' }
+      const since = this.toolWaitBudgetSince.get(state)
+      // The wait key is not saved. Keep restored spend on the first read so a
+      // restart during a long tool wait cannot reset its cap.
+      if (since !== undefined && since !== wait.since) {
+        state.warmCostSoFar = 0
+        // A reservation already made for this dispatch belongs to the new wait.
+        state.pendingWarmCost = ownReservation
+          ? this.admittedWarmCosts.get(state)
+          : undefined
+      }
+      this.toolWaitBudgetSince.set(state, wait.since)
+    }
+    // A tool-wait budget cannot be checked until we know which wait is live.
+    const costs =
+      mode !== 'tool_waits' || checkToolWait
+        ? this.costs(target, ownReservation)
+        : undefined
     const lastRealRequestAt =
       this.lastRoundActivityAt.get(target) ?? state.lastRealRequestAt
     if (
-      mode === 'auto' &&
+      (mode === 'auto' || (mode === 'tool_waits' && checkToolWait)) &&
       !costs &&
       lastRealRequestAt <
         now -
@@ -1546,13 +1691,14 @@ export class CacheKeepManager {
       throw new CacheKeepWarmWait()
     const now = this.options.now?.() ?? Date.now()
     const decision =
-      this.policyDecision(current, now) ??
+      this.policyDecision(current, now, { checkToolWait: true }) ??
       (isCacheKeepAlways(storage) ? this.countDecision(current) : undefined)
     if (decision?.action === 'stop')
       throw new CacheKeepWarmRefusal(decision.reason)
     if (decision?.action === 'wait') throw new CacheKeepWarmWait()
     const admittedCost = this.costs(current)?.nextWarmCost ?? 0
     const pendingCost = state?.pendingWarmCost
+    const waitSince = state && this.toolWaitBudgetSince.get(state)
     if (state) {
       state.warmsSinceLastRealRequest++
       state.pendingWarmCost = (pendingCost ?? 0) + admittedCost
@@ -1560,7 +1706,10 @@ export class CacheKeepManager {
     const refund = () => {
       if (!state) return
       state.warmsSinceLastRealRequest--
-      state.pendingWarmCost = pendingCost
+      state.pendingWarmCost =
+        this.toolWaitBudgetSince.get(state) === waitSince
+          ? pendingCost
+          : undefined
       // A same-body update can copy the charge before the reservation returns.
       // Supersede that snapshot even if the warm cannot prove ownership.
       if (this.isCurrentTarget(target))
@@ -1607,13 +1756,19 @@ export class CacheKeepManager {
     if (!this.isCurrentTarget(target)) throw new CacheKeepWarmRefusal('stopped')
     const fresh = this.realTurnBusy(state?.ownerSessionId ?? target.id)
       ? { action: 'wait' as const, until: 0 }
-      : this.policyDecision(current, this.options.now?.() ?? Date.now(), true)
-    if (fresh?.action === 'stop') throw new CacheKeepWarmRefusal(fresh.reason)
-    if (fresh?.action === 'wait') {
+      : this.policyDecision(current, this.options.now?.() ?? Date.now(), {
+          checkToolWait: true,
+          ownReservation: true,
+        })
+    if (
+      fresh?.action === 'wait' ||
+      (fresh?.action === 'stop' && fresh.reason === 'run-ended')
+    ) {
       if (state) this.admittedWarmCosts.delete(state)
       await refund()
-      throw new CacheKeepWarmWait()
     }
+    if (fresh?.action === 'stop') throw new CacheKeepWarmRefusal(fresh.reason)
+    if (fresh?.action === 'wait') throw new CacheKeepWarmWait()
     // Do not yield between the cancellation check and dispatch: either the
     // cancelled reservation is refunded or the charge is for a real send.
     return dispatch?.()
@@ -1626,9 +1781,15 @@ export class CacheKeepManager {
     if (!this.timer) return
     let due = Infinity
     // Restored or near-expiry caches may not survive the next interval tick.
-    for (const target of this.targets.values())
-      if (!this.realTurnBusy(target.policyState?.ownerSessionId ?? target.id))
-        due = Math.min(due, target.nextPrewarmAt)
+    for (const target of this.targets.values()) {
+      const state = target.policyState
+      const owner = state?.ownerSessionId ?? target.id
+      if (this.realTurnBusy(owner)) continue
+      // Releasing the turn re-arms the timer; a due tool wait would spin here.
+      if (state?.policy?.keep_warm === 'tool_waits' && this.hasRealTurn(owner))
+        continue
+      due = Math.min(due, target.nextPrewarmAt)
+    }
     if (!Number.isFinite(due)) return
     this.dueTimer = (this.options.setTimeoutImpl ?? setTimeout)(
       () => {
@@ -1694,6 +1855,12 @@ export class CacheKeepManager {
     details: Record<string, unknown> = {},
   ) {
     if (this.targets.get(target.id) !== target) return
+    // A turn may have opened while a dispatch refusal was still unwinding.
+    if (
+      reason === 'run-ended' &&
+      this.hasRealTurn(target.policyState?.ownerSessionId ?? target.id)
+    )
+      return
     this.reportStop(target, reason, now)
     logger[
       now >= target.cacheExpiresAt
@@ -1748,7 +1915,8 @@ export class CacheKeepManager {
     this.setWarmingRecord(target.id, { stopReason: reportStopReason(reason) })
     if (
       !state ||
-      (!state.hasWarmed && !this.restoredTargets.has(target)) ||
+      (!state.hasWarmed &&
+        (reason === 'run-ended' || !this.restoredTargets.has(target))) ||
       this.reportedStops.has(state)
     )
       return
@@ -1882,7 +2050,10 @@ export class CacheKeepManager {
     if (
       previous &&
       (previous.oauthAccountId !== input.oauthAccountId ||
-        previous.oauthAccountIdentity !== input.oauthAccountIdentity)
+        !cacheKeepAccountMatches(
+          previous.oauthAccountIdentity,
+          input.oauthAccountIdentity,
+        ))
     ) {
       this.removeTarget(previous, 'account-changed', now)
       previous = undefined
@@ -2101,6 +2272,7 @@ export class CacheKeepManager {
     bodyText: string
     oauthAccountId?: string
     oauthAccountIdentity?: string
+    hostMetadata?: Readonly<Record<string, unknown>>
     accountStoragePath?: string
     isSubagent?: boolean
   }): Promise<CacheKeepPrewarmResult> {
@@ -2111,7 +2283,10 @@ export class CacheKeepManager {
       (current.bodyText !== bodyText ||
         current.url !== input.url ||
         current.oauthAccountId !== input.oauthAccountId ||
-        current.oauthAccountIdentity !== input.oauthAccountIdentity)
+        !cacheKeepAccountMatches(
+          current.oauthAccountIdentity,
+          input.oauthAccountIdentity,
+        ))
     )
       return { ok: false, refused: true, reason: 'stopped' }
     const headers: Record<string, string> = {}
@@ -2129,6 +2304,7 @@ export class CacheKeepManager {
       dayKey: '',
       oauthAccountId: input.oauthAccountId,
       oauthAccountIdentity: input.oauthAccountIdentity,
+      hostMetadata: input.hostMetadata,
       accountStoragePath: input.accountStoragePath,
       isSubagent: input.isSubagent ?? false,
       // Share the tracked request's warm count, admitted cost and state object.
@@ -2202,7 +2378,9 @@ export class CacheKeepManager {
       if (this.realTurnBusy(target.policyState?.ownerSessionId ?? target.id))
         return
       const attemptAt = this.options.now?.() ?? Date.now()
-      const decision = this.policyDecision(target, attemptAt)
+      const decision = this.policyDecision(target, attemptAt, {
+        checkToolWait: true,
+      })
       if (decision?.action === 'stop') {
         this.removeTarget(target, decision.reason, attemptAt)
         return
@@ -2504,8 +2682,11 @@ export class CacheKeepManager {
         }
       }
 
+      await requireCatalogTrust()
       const fetchImpl =
-        this.options.fetchForTarget?.(target) ?? this.options.fetchImpl ?? fetch
+        this.options.fetchForTarget?.(target, attempt) ??
+        this.options.fetchImpl ??
+        fetch
       const prewarmTarget = { ...preparedTarget, bodyText: prewarm.bodyText }
       ensureActive()
       let headers = this.options.prepareHeaders
@@ -2547,6 +2728,7 @@ export class CacheKeepManager {
           if (!this.options.deferWarmReservation)
             await this.reserveWarmDispatch(target)
         }
+        await requireCatalogTrust()
         ensureActive()
         const scope = createProviderErrorResponseScope(
           cacheKeepSentCredentials(attemptHeaders),
@@ -2563,6 +2745,14 @@ export class CacheKeepManager {
               body: prewarm.bodyText,
               signal: attempt.signal,
             })
+            try {
+              this.options.onResponseHeaders?.({
+                bodyText: prewarm.bodyText,
+                status: raw.status,
+                headers: raw.headers,
+                attempt,
+              })
+            } catch {}
             return protectFallbackCreditResponse(scope.redactResponse(raw), {
               requestHeaders: attemptHeaders,
               framing: 'http',
@@ -2596,6 +2786,7 @@ export class CacheKeepManager {
         } catch (error) {
           if (
             error instanceof CacheKeepWarmRefusal ||
+            error instanceof CatalogTrustRefusal ||
             isCacheKeepWarmWait(error) ||
             nativeAccountRefusal(error)
           ) {
@@ -2722,6 +2913,8 @@ export class CacheKeepManager {
         return { ok: false, skipped: true, reason: 'wait' }
       if (error instanceof CacheKeepWarmRefusal)
         return { ok: false, refused: true, reason: error.reason }
+      if (error instanceof CatalogTrustRefusal)
+        return { ok: false, refused: true, reason: `catalog-${error.reason}` }
       const failure = classifyCacheKeepFailure(error, stage, responseStatus)
       const refusal = nativeAccountRefusal(error)
       if (refusal)
@@ -2742,8 +2935,10 @@ export class CacheKeepManager {
     } finally {
       this.warmControllers.delete(controller)
       try {
+        const keeperId = this.options.prewarmTimingKeeperId
         logger.info('cachekeep', 'prewarm timing', {
           session: target.id,
+          ...(keeperId ? { keeperId } : {}),
           stage,
           headersMs,
           totalMs: (this.options.now?.() ?? Date.now()) - startedAt,

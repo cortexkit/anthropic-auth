@@ -13,11 +13,13 @@ import {
   getLogLevel,
   type LogTestRecord,
   type NativeCustodyClient,
+  NativeCustodyError,
   type NativePoolPaths,
   PrimeManager,
   resetClaudeCodeIdentityCachesForTest,
   resolveNativePoolPaths,
   runNativeMigration,
+  sessionCacheActivity,
   setLogLevel,
 } from '@cortexkit/anthropic-auth-core'
 import { ClaustrumCredentialError } from '@cortexkit/claustrum-client'
@@ -30,6 +32,7 @@ import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
 import type { TestGate } from '../../../core/src/tests/test-lifetime.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
+import { LANE_START_REQUEST_HEADER } from '../lane-start.ts'
 import {
   createStrippedStream,
   NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
@@ -46,6 +49,7 @@ type FetchArgs = Parameters<typeof fetch>
 type ProviderHandler = (url: string, init: FetchArgs[1]) => Promise<Response>
 
 const envKeys = [
+  'ANTHROPIC_AUTH_SETTINGS_FILE',
   'OPENCODE_ANTHROPIC_AUTH_FILE',
   'OPENCODE_ANTHROPIC_AUTH_STATE_FILE',
   'OPENCODE_ANTHROPIC_AUTH_SIDEBAR_STATE_FILE',
@@ -82,6 +86,7 @@ interface BodyOwner {
   controller: AbortController
   plugins: PluginHooks[]
   network: { current: ProviderHandler }
+  metadata?: (url: string, init: FetchArgs[1]) => Response | undefined
 }
 const owners = new Set<BodyOwner>()
 // Loopback relay servers owned by test bodies; closed with their plugins.
@@ -297,7 +302,11 @@ async function startBody() {
       ])
       signal.throwIfAborted()
       const url = input instanceof Request ? input.url : String(input)
-      return metadata(url) ?? owner.network.current(url, { ...init, signal })
+      return (
+        owner.metadata?.(url, init) ??
+        metadata(url) ??
+        owner.network.current(url, { ...init, signal })
+      )
     },
     { preconnect: originalFetch.preconnect },
   )
@@ -346,6 +355,8 @@ async function vaultFixture(
             categories: ['anthropic-native'],
             serves: ['anthropic'],
             providerIds: [],
+            chargeBasis: 'unknown',
+            chargeBasisSource: 'unknown',
             refreshAdapter: 'anthropic',
             recordVersion: state.version,
             operations: ['read', 'invalidate'],
@@ -466,13 +477,14 @@ async function localFixture(paid: boolean, paidKey = PAID_KEY) {
     removePiAnthropicAuth: false,
   })
   expect(journal.phase).toBe('retired')
-  return { owner }
+  return { owner, paths }
 }
 
 async function createPlugin(
   owner: BodyOwner,
   client?: NativeCustodyClient | undefined,
   quotaCallPause?: (ms: number) => Promise<void>,
+  vaultClock?: ReturnType<typeof vaultRetryClock>,
 ) {
   const creation = AnthropicAuthPlugin(
     {
@@ -496,6 +508,7 @@ async function createPlugin(
       cacheKeepAggregateRefreshIntervalMs: 0,
       ...(quotaCallPause ? { quotaCallPause } : {}),
       ...(client ? { claustrumScopedConnect: async () => client } : {}),
+      ...(vaultClock ? { vaultClock } : {}),
     },
   )
   lifetimes.trackDetached(creation)
@@ -540,6 +553,7 @@ async function sendNative(
   sessionId: string,
   toolNames?: string[],
   streaming = true,
+  laneStart = false,
 ) {
   const loader = plugin.auth?.loader
   if (!loader) throw new Error('Plugin did not install its auth loader')
@@ -557,6 +571,7 @@ async function sendNative(
       headers: {
         'content-type': 'application/json',
         'x-session-affinity': sessionId,
+        ...(laneStart && { [LANE_START_REQUEST_HEADER]: '1' }),
       },
       body: JSON.stringify({
         model: 'claude-sonnet-4-6',
@@ -580,6 +595,241 @@ async function sendNative(
     throw new Error('Plugin request handler did not return a Response')
   return response
 }
+
+test('OC1 keeps included quota ahead of a warm subscription using extra usage', async () => {
+  const { owner, paths } = await localFixture(false)
+  const settings = join(owner.directory, 'settings.jsonc')
+  await writeFile(
+    settings,
+    JSON.stringify({
+      schema_version: 1,
+      routing_mode: 'main-first',
+      quota_enabled: 'on',
+      use_extra_usage: true,
+      refresh_enabled: false,
+    }),
+  )
+  process.env.ANTHROPIC_AUTH_SETTINGS_FILE = settings
+  const runtime = createNativeAccountRuntime({ paths, host: 'opencode' })
+  lifetimes.deferCleanup(() => runtime.close())
+  const now = Date.now()
+  const reset = Math.floor(now / 1000) * 1000 + 3_600_000
+  const resetsAt = new Date(reset).toISOString()
+  const sessionId = 'warm-extra-usage-order'
+  lifetimes.deferCleanup(() => sessionCacheActivity.forget(sessionId))
+  const ids = {
+    main: MAIN_IDENTITY,
+    warm: '22222222-2222-4222-8222-222222222222',
+    included: '33333333-3333-4333-8333-333333333333',
+  }
+  const access = {
+    main: LOCAL_ROTATED,
+    warm: 'sk-ant-oat01-extra-warm',
+    included: 'sk-ant-oat01-extra-included',
+  }
+  const sent: string[] = []
+  owner.metadata = (url, init) => {
+    if (url.includes('/api/claude_cli/bootstrap')) {
+      const bearer = new Headers(init?.headers).get('authorization')
+      const id =
+        (Object.keys(access) as (keyof typeof access)[]).find(
+          (key) => bearer === `Bearer ${access[key]}`,
+        ) ?? 'main'
+      return Response.json({ oauth_account: { account_uuid: ids[id] } })
+    }
+  }
+  owner.network.current = async (url, init) => {
+    const bearer = new Headers(init?.headers).get('authorization')
+    if (url.includes('/api/oauth/usage'))
+      return Response.json({
+        five_hour: { utilization: 0, resets_at: resetsAt },
+        seven_day: { utilization: 0, resets_at: resetsAt },
+        extra_usage: { is_enabled: true, used_credits: 1, monthly_limit: 10 },
+      })
+    if (!url.includes('/v1/messages'))
+      return new Response('{}', { status: 404 })
+    sent.push(bearer ?? '')
+    if (bearer === `Bearer ${access.main}`)
+      return jsonError(403, 'permission_error', access.main)
+    const response = eventStream(healthy('fallback reply'))
+    if (bearer === `Bearer ${access.warm}`) {
+      response.headers.set('anthropic-ratelimit-unified-5h-utilization', '1')
+      response.headers.set(
+        'anthropic-ratelimit-unified-5h-reset',
+        String(reset / 1000),
+      )
+    }
+    return response
+  }
+  const addFallback = async (id: 'warm' | 'included') => {
+    await runtime.loginOAuth({
+      routeId: id,
+      credential: {
+        access: access[id],
+        refresh: `${id}-refresh`,
+        expires: now + 8 * 3_600_000,
+      },
+    })
+    const login = await runtime.authorizeLocal(id)
+    if (login.status !== 'usable') throw new Error('Missing fixture login')
+    const window = {
+      remainingPercent: 100,
+      usedPercent: 0,
+      checkedAt: now,
+      resetsAt,
+    }
+    const money = { currency: 'USD', exponent: 2 }
+    expect(
+      await runtime.publishLocal(login.subject, {
+        quota: {
+          accountIdentity: login.binding.identity,
+          source: 'poll',
+          checkedAt: now,
+          five_hour: window,
+          seven_day: window,
+          extraUsage: {
+            used: { ...money, amountMinor: 100 },
+            limit: { ...money, amountMinor: 1000 },
+            exhausted: false,
+          },
+        },
+      }),
+    ).toBe(true)
+  }
+  await addFallback('warm')
+  const { pause } = recordedQuotaPause()
+  const plugin = await createPlugin(owner, undefined, pause)
+  const first = await sendNative(owner, plugin, sessionId)
+  expect(first.status).toBe(200)
+  await first.text()
+  expect(sent).toEqual([`Bearer ${access.main}`, `Bearer ${access.warm}`])
+  await addFallback('included')
+  sessionCacheActivity.record(sessionId, 'warm', 300_000)
+  const second = await sendNative(owner, plugin, sessionId)
+  expect(second.status).toBe(200)
+  await second.text()
+  expect(sent.slice(2)).toEqual([
+    `Bearer ${access.main}`,
+    `Bearer ${access.included}`,
+  ])
+})
+
+async function overageRefusalFixture({
+  freshBudget,
+}: {
+  freshBudget: boolean
+}) {
+  const { owner } = await localFixture(false)
+  const file = join(owner.directory, 'settings.jsonc')
+  await writeFile(
+    file,
+    JSON.stringify({
+      schema_version: 1,
+      routing_mode: 'main-first',
+      quota_enabled: 'on',
+      use_extra_usage: true,
+      refresh_enabled: false,
+    }),
+  )
+  process.env.ANTHROPIC_AUTH_SETTINGS_FILE = file
+  const key = Symbol.for('cortexkit.routing')
+  const previous = Reflect.get(globalThis, key)
+  Reflect.set(globalThis, key, () => ({
+    accountFor: async () => ({
+      account_id: MAIN_IDENTITY,
+      credential_id: 'local',
+    }),
+  }))
+  lifetimes.deferCleanup(() => {
+    if (previous === undefined) Reflect.deleteProperty(globalThis, key)
+    else Reflect.set(globalThis, key, previous)
+  })
+  const resetsAt = new Date(Date.now() + 3_600_000).toISOString()
+  let sends = 0
+  owner.network.current = async (url) => {
+    if (url.includes('/api/oauth/usage'))
+      return Response.json({
+        five_hour: { utilization: 0, resets_at: resetsAt },
+        seven_day: { utilization: 0, resets_at: resetsAt },
+        ...(freshBudget && {
+          extra_usage: { is_enabled: true, used_credits: 1, monthly_limit: 10 },
+        }),
+      })
+    if (!url.includes('/v1/messages')) return Response.json({})
+    if (++sends > 1) return eventStream(healthy('request sent again'))
+    const response = jsonError(429, 'rate_limit_error', LOCAL_ACCESS)
+    response.headers.set(
+      'anthropic-ratelimit-unified-overage-status',
+      'rejected',
+    )
+    return response
+  }
+  const { pause } = recordedQuotaPause()
+  const plugin = await createPlugin(owner, undefined, pause)
+  const { nativeAccounts: runtime } = getPluginTestHandles(plugin)
+  const login = await runtime.authorizeLocal('main')
+  if (login.status !== 'usable') throw new Error('Missing fixture login')
+  expect(login.binding.identity).toBe(MAIN_IDENTITY)
+  if (freshBudget) {
+    const checkedAt = Date.now()
+    const window = {
+      remainingPercent: 100,
+      usedPercent: 0,
+      checkedAt,
+      resetsAt,
+    }
+    const money = { currency: 'USD', exponent: 2 }
+    expect(
+      await runtime.publishLocal(login.subject, {
+        quota: {
+          accountIdentity: login.binding.identity,
+          source: 'poll',
+          checkedAt,
+          five_hour: window,
+          seven_day: window,
+          extraUsage: {
+            used: { ...money, amountMinor: 100 },
+            limit: { ...money, amountMinor: 1000 },
+            exhausted: false,
+          },
+        },
+      }),
+    ).toBe(true)
+  }
+  const first = await sendNative(owner, plugin, 'overage-refusal')
+  expect(first.status).toBe(429)
+  await first.body?.cancel()
+  expect(sends).toBe(1)
+  const snapshot = await runtime.read()
+  expect(snapshot.policyStorage.routing?.useExtraUsage).toBe(true)
+  const budget = snapshot.accounts.find((account) => account.id === 'main')
+    ?.quota?.extraUsage
+  if (freshBudget) expect(budget?.exhausted).toBe(false)
+  else expect(budget).toBeUndefined()
+  return { owner, plugin, sends: () => sends }
+}
+
+test('OC1 treats extra usage as off without a budget poll and sends the next Thalamus pick after an overage-only 429', async () => {
+  const { owner, plugin, sends } = await overageRefusalFixture({
+    freshBudget: false,
+  })
+  const second = await sendNative(owner, plugin, 'overage-next-request')
+  expect(second.status).toBe(200)
+  await second.text()
+  expect(sends()).toBe(2)
+})
+
+test('OC1 vetoes the next Thalamus pick after an overage-only 429 when a fresh budget poll shows room', async () => {
+  const { owner, plugin, sends } = await overageRefusalFixture({
+    freshBudget: true,
+  })
+  await expect(
+    sendNative(owner, plugin, 'overage-next-request'),
+  ).rejects.toThrow(
+    'cannot serve the requested model under current quota policy',
+  )
+  expect(sends()).toBe(1)
+})
 
 /** Records every plugin log line, at debug level, until the body ends. */
 function captureLogs() {
@@ -610,6 +860,23 @@ async function visible(request: Promise<Response>) {
   }
 }
 
+test('OC1 shows the vault outage message without sending a request', async () => {
+  const { owner, client } = await vaultFixture()
+  const plugin = await createPlugin(owner, client)
+  const { nativeAccounts } = getPluginTestHandles(plugin)
+  const authorize = spyOn(nativeAccounts, 'authorizeVault').mockRejectedValue(
+    new NativeCustodyError('vault-unreachable'),
+  )
+  lifetimes.deferCleanup(() => authorize.mockRestore())
+
+  const seen = await visible(sendNative(owner, plugin, 'oc1-vault-outage'))
+  expect(authorize).toHaveBeenCalled()
+  expect(seen).toEqual({
+    status: undefined,
+    text: 'The vault could not be reached. Claude requests fail until it answers again.',
+  })
+})
+
 test('OC1 vault direct HTTP error omits the send credential and keeps status and type', async () => {
   const { owner, client } = await vaultFixture()
   owner.network.current = async (_url, init) =>
@@ -619,6 +886,256 @@ test('OC1 vault direct HTTP error omits the send credential and keeps status and
   expect(seen.status, seen.text).toBe(400)
   expectScrubbed(seen.text, [vaultAccess(1)])
   expect(seen.text).toContain('invalid_request_error')
+})
+
+test('refresh_failed: OC1 sends with a kept receipt', async () => {
+  const { owner, client } = await vaultFixture()
+  const plugin = await createPlugin(owner, client)
+  const sent: string[] = []
+  owner.network.current = async (_url, init) => {
+    sent.push(authorizationOf(init))
+    return Response.json({ content: [], usage: {} })
+  }
+  const turn = () =>
+    visible(sendNative(owner, plugin, 'oc1-refresh', undefined, false))
+  expect((await turn()).status).toBe(200)
+  let reads = 0
+  client.getScoped = async () => {
+    reads++
+    throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+  }
+  const result = await turn()
+  expect(result.status, result.text).toBe(200)
+  expect(sent).toEqual([`Bearer ${vaultAccess(1)}`, `Bearer ${vaultAccess(1)}`])
+  expect(reads).toBeGreaterThan(0)
+})
+
+test('refresh_failed: OC1 lane start refuses instead of sending with a kept receipt', async () => {
+  const { owner, client } = await vaultFixture()
+  const plugin = await createPlugin(owner, client)
+  let sends = 0
+  owner.network.current = async () => {
+    sends++
+    return Response.json({ content: [], usage: {} })
+  }
+  expect(
+    (await visible(sendNative(owner, plugin, 'oc1-lane', undefined, false)))
+      .status,
+  ).toBe(200)
+  const get = client.getScoped
+  let reads = 0
+  client.getScoped = async (input) => {
+    // Both main-account admissions may ask the vault; neither should wait.
+    if (++reads <= 2)
+      throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+    return get(input)
+  }
+  const result = await visible(
+    sendNative(owner, plugin, 'oc1-lane', undefined, false, true),
+  )
+  expect(result.text).toContain('Native custody refused: unavailable')
+  expect(reads).toBe(2)
+  expect(sends).toBe(1)
+})
+
+/**
+ * A vault clock on which the waits between refresh retries take no real time.
+ * A wait of up to a second, the longest gap between retries, moves the clock to
+ * its end as soon as it is requested and runs any longer timer due by then,
+ * such as the overall retry limit. Nothing else moves the clock, so its elapsed
+ * time is exactly the time a request would have spent waiting for the vault.
+ */
+function vaultRetryClock() {
+  const start = Date.now()
+  let now = start
+  const timers = new Map<object, { at: number; run: () => void }>()
+  const setTimeout = ((run: () => void, ms = 0) => {
+    const handle = { unref() {} }
+    const at = now + ms
+    timers.set(handle, { at, run })
+    if (ms <= 1_000)
+      setImmediate(() => {
+        while (timers.has(handle)) {
+          const due = [...timers].sort((a, b) => a[1].at - b[1].at)[0]
+          if (!due || due[1].at > at) break
+          timers.delete(due[0])
+          now = Math.max(now, due[1].at)
+          due[1].run()
+        }
+      })
+    return handle
+  }) as unknown as typeof globalThis.setTimeout
+  const clearTimeout = ((handle: object) => {
+    timers.delete(handle)
+  }) as unknown as typeof globalThis.clearTimeout
+  return {
+    now: () => now,
+    elapsed: () => now - start,
+    setTimeout,
+    clearTimeout,
+  }
+}
+
+const refreshFailure = () =>
+  new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+// One retry budget: the first read, one after 250 ms, one 500 ms later, then
+// one each second until the ten seconds are over.
+const FULL_BUDGET_READS = 12
+
+/** A plugin on a vault clock, whose vault answers every read with `answer`. */
+async function vaultRetryFixture(
+  answer: (input: {
+    credentialId: string
+    elapsed: number
+  }) => 'fail' | 'serve',
+  fallbackId?: string,
+) {
+  const { owner, client } = await vaultFixture()
+  if (fallbackId) {
+    const list = client.listScoped
+    client.listScoped = async (token) => {
+      const listed = await list(token)
+      return {
+        ...listed,
+        view: 'synthetic-two-account-view',
+        rows: listed.rows.flatMap((row) => [
+          row,
+          {
+            ...row,
+            id: fallbackId,
+            accountId: '22222222-2222-4222-8222-222222222222',
+          },
+        ]),
+      }
+    }
+    const runtime = createNativeAccountRuntime({
+      paths: await resolveNativePoolPaths(
+        join(owner.directory, 'anthropic-auth.json'),
+        process.env.OPENCODE_ANTHROPIC_AUTH_STATE_FILE,
+      ),
+      host: 'opencode',
+      vault: { connect: async () => client },
+    })
+    try {
+      await runtime.vault.refresh()
+    } finally {
+      runtime.close()
+    }
+  }
+  const clock = vaultRetryClock()
+  const reads: string[] = []
+  const get = client.getScoped
+  client.getScoped = async (input) => {
+    reads.push(input.credentialId)
+    if (
+      answer({
+        credentialId: input.credentialId,
+        elapsed: clock.elapsed(),
+      }) === 'fail'
+    )
+      throw refreshFailure()
+    return get(input)
+  }
+  const plugin = await createPlugin(owner, client, undefined, clock)
+  const sent: string[] = []
+  owner.network.current = async (_url, init) => {
+    sent.push(authorizationOf(init))
+    return Response.json({ content: [], usage: {} })
+  }
+  const turn = (laneStart = false) =>
+    visible(
+      sendNative(owner, plugin, 'oc1-budget', undefined, false, laneStart),
+    )
+  return { clock, reads, sent, turn }
+}
+
+test('refresh_failed: OC1 waits through one vault retry budget per request, and the next request gets its own', async () => {
+  const records = captureLogs()
+  const { clock, reads, sent, turn } = await vaultRetryFixture(() => 'fail')
+  const refused = {
+    status: undefined,
+    text: 'Native custody refused: unavailable',
+  }
+  expect(await turn()).toEqual(refused)
+  expect(clock.elapsed()).toBe(10_000)
+  // Routing spends the budget; the send still asks the vault, once.
+  expect(reads).toHaveLength(FULL_BUDGET_READS + 1)
+
+  expect(await turn()).toEqual(refused)
+  expect(clock.elapsed()).toBe(20_000)
+  expect(reads).toHaveLength(2 * (FULL_BUDGET_READS + 1))
+  expect(sent).toEqual([])
+  expect(JSON.stringify(records)).not.toContain('refreshFailed')
+})
+
+test('refresh_failed: OC1 gives a fallback account its own full vault retry budget', async () => {
+  const fallback = 'oauth:anthropic:fallback'
+  const { clock, reads, turn } = await vaultRetryFixture(() => 'fail', fallback)
+  expect((await turn()).text).toBe('Native custody refused: unavailable')
+  expect(clock.elapsed()).toBe(20_000)
+  expect(reads.filter((id) => id === fallback)).toHaveLength(FULL_BUDGET_READS)
+  expect(reads.filter((id) => id !== fallback)).toHaveLength(
+    FULL_BUDGET_READS + 1,
+  )
+})
+
+test('refresh_failed: OC1 sends when the vault recovers after the retry budget is spent', async () => {
+  const { clock, sent, turn } = await vaultRetryFixture(({ elapsed }) =>
+    elapsed < 10_000 ? 'fail' : 'serve',
+  )
+  const result = await turn()
+  expect(result.status, result.text).toBe(200)
+  expect(sent).toEqual([`Bearer ${vaultAccess(1)}`])
+  expect(clock.elapsed()).toBe(10_000)
+})
+
+test('refresh_failed: OC1 can still send with a receipt kept from a recovery in the same request', async () => {
+  let recovered = false
+  const { clock, reads, sent, turn } = await vaultRetryFixture(
+    ({ elapsed }) => {
+      if (elapsed < 10_000 || recovered) return 'fail'
+      recovered = true
+      return 'serve'
+    },
+  )
+  const result = await turn()
+  expect(result.status, result.text).toBe(200)
+  expect(sent).toEqual([`Bearer ${vaultAccess(1)}`])
+  expect(clock.elapsed()).toBe(10_000)
+  // The vault failed again for at least one authorization after the recovery.
+  expect(reads.length).toBeGreaterThan(FULL_BUDGET_READS + 1)
+})
+
+test('refresh_failed: OC1 lane start never waits for the vault', async () => {
+  const { clock, reads, sent, turn } = await vaultRetryFixture(() => 'fail')
+  expect((await turn(true)).text).toContain(
+    'Native custody refused: unavailable',
+  )
+  expect(clock.elapsed()).toBe(0)
+  expect(reads).toHaveLength(2)
+  expect(sent).toEqual([])
+})
+
+test('refresh_failed: OC1 Prime evidence refuses a usable kept receipt', async () => {
+  const { owner, client } = await vaultFixture()
+  const plugin = await createPlugin(owner, client)
+  const loader = plugin.auth?.loader
+  if (!loader) throw new Error('Plugin did not install its auth loader')
+  await loader(async () => custodyTombstoneOAuth('anthropic'), provider)
+  const { primeManager } = getPluginTestHandles(plugin)
+  if (!(primeManager instanceof PrimeManager))
+    throw new Error('Missing Prime manager')
+  const { getAccountEvidence } = primeManager.options
+  expect(await getAccountEvidence('main')).toBeDefined()
+  let reads = 0
+  client.getScoped = async () => {
+    reads++
+    throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+  }
+  await expect(getAccountEvidence('main')).rejects.toMatchObject({
+    code: 'unavailable',
+  })
+  expect(reads).toBe(1)
 })
 
 test('OC1 vault streamed error omits the send credential', async () => {
@@ -2147,7 +2664,8 @@ test('OC1 API lastUsed storage failure is detached, drained and warns without ch
       const file = await original(path, flags, mode)
       if (
         typeof path === 'string' &&
-        basename(path).includes('.native-runtime.') &&
+        (basename(path).includes('.native-runtime-metadata.') ||
+          basename(path).includes('.native-runtime.')) &&
         path.endsWith('.partial')
       ) {
         const write = file.writeFile.bind(file)

@@ -64,8 +64,7 @@ export type RequestGzipDecision =
   | { gzip: false; reason: RequestGzipSkipReason }
 
 export type GzipRejectionKind =
-  | 'non_anthropic_rejection'
-  | 'invalid_json_at_origin'
+  'non_anthropic_rejection' | 'invalid_json_at_origin'
 
 /**
  * What the caller's transport adds beyond the environment: a proxy, a custom

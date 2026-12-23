@@ -21,6 +21,12 @@ export function getWaitForReset(
   return storage?.routing?.waitForReset === true
 }
 
+export function getUseExtraUsage(
+  storage: AccountSettingsReaderInput | null,
+): boolean {
+  return storage?.routing?.useExtraUsage === true
+}
+
 export function getMaxSameAccountWait(
   storage: AccountSettingsReaderInput | null,
 ): MaxSameAccountWait {

@@ -2,7 +2,10 @@ import {
   type AccountStorage,
   CLAUDE_MODEL_CAPABILITIES,
   type ClaudeModelPricing,
+  createModelFactsEffortFilter,
   isCostZeroingEnabled,
+  type ModelFacts,
+  normalizeAdaptiveEffort,
   resolveClaudeModelCapabilities,
   type SettingsService,
 } from '@cortexkit/anthropic-auth-core'
@@ -20,6 +23,17 @@ function effortVariants(
   }))
 }
 
+function isEffortVariant(variant: Model.Info['variants'][number]): boolean {
+  const outputConfig = variant.body?.output_config
+  return (
+    normalizeAdaptiveEffort(variant.id) !== undefined ||
+    variant.settings?.effort !== undefined ||
+    (typeof outputConfig === 'object' &&
+      outputConfig !== null &&
+      'effort' in outputConfig)
+  )
+}
+
 function modelCost(
   pricing: Pick<
     ClaudeModelPricing,
@@ -34,10 +48,18 @@ function modelCost(
   } as Model.Info['cost'][number]
 }
 
-function nativeCatalogueModels(): Model.Info[] {
+// Some hosts ignore the subscription filter and deliver every event, so the
+// watcher drops anything that is not a credential event before checking the ID.
+const pricingCredentialEventTypes = [
+  'credential.updated',
+  'credential.switched',
+] as const
+
+function nativeCatalogueModels(facts?: ModelFacts): Model.Info[] {
   return CLAUDE_MODEL_CAPABILITIES.flatMap((row): Model.Info[] => {
     const catalogue = row.catalogue
     if (!catalogue) return []
+    const fact = facts?.get(`anthropic/${row.id}`)
     return [
       {
         id: row.id as Model.ID,
@@ -45,11 +67,13 @@ function nativeCatalogueModels(): Model.Info[] {
         providerID: 'anthropic' as Model.Info['providerID'],
         type: 'chat',
         family: `claude-${row.family}` as Model.Info['family'],
-        name: row.name,
+        name: fact?.name ?? row.name,
         // OC2 represents attachments as input modalities and reasoning as variants.
         capabilities: {
           tools: true,
-          input: ['text', 'image', 'pdf'],
+          input: fact?.inputModalities
+            ? [...fact.inputModalities]
+            : ['text', 'image', 'pdf'],
           output: ['text'],
           temperature: false,
         },
@@ -72,8 +96,8 @@ function nativeCatalogueModels(): Model.Info[] {
         status: 'active',
         enabled: true,
         limit: {
-          context: catalogue.contextWindow,
-          output: catalogue.maxOutputTokens,
+          context: fact?.context ?? catalogue.contextWindow,
+          output: fact?.output ?? catalogue.maxOutputTokens,
         },
       },
     ]
@@ -83,8 +107,10 @@ function nativeCatalogueModels(): Model.Info[] {
 /** Supply missing catalogue rows and adaptive-thinking effort variants. */
 export function createNativeClaudeModelRules(
   readPricingSettings: () => Pick<AccountStorage, 'costZeroing'> = () => ({}),
+  facts?: ModelFacts,
 ) {
   const ids = new Map<string, string>()
+  const filterEfforts = createModelFactsEffortFilter()
   let oauth = false
   const zeroCosts = () => oauth && isCostZeroingEnabled(readPricingSettings())
   const watchPricing = (
@@ -120,9 +146,10 @@ export function createNativeClaudeModelRules(
     const events = (async () => {
       try {
         for await (const event of ctx.event.subscribe({
-          types: ['credential.updated', 'credential.switched'],
+          types: pricingCredentialEventTypes,
           signal: abort.signal,
         })) {
+          if (!pricingCredentialEventTypes.includes(event.type)) continue
           // Older OpenCode versions publish credential.updated without an ID.
           const id = event.data.integrationID
           if (id === undefined || id === 'anthropic') void refresh()
@@ -144,7 +171,7 @@ export function createNativeClaudeModelRules(
     ctx.provider.transform((editor) => {
       const provider = editor.get('anthropic')
       if (!provider) return
-      const additions = nativeCatalogueModels().filter(
+      const additions = nativeCatalogueModels(facts).filter(
         (model) => !provider.models.has(String(model.id)),
       )
       if (!additions.length) return
@@ -164,8 +191,21 @@ export function createNativeClaudeModelRules(
       const zeroing = zeroCosts()
       for (const candidate of editor.list('anthropic')) {
         ids.set(String(candidate.id), String(candidate.modelID))
-        const efforts = resolveClaudeModelCapabilities(candidate.modelID)
+        const catalogOptions = facts?.get(
+          `anthropic/${candidate.modelID}`,
+        )?.reasoningOptions
+        const tableEfforts = resolveClaudeModelCapabilities(candidate.modelID)
           ?.efforts.variants
+        const catalogEfforts = catalogOptions
+          ? filterEfforts(
+              catalogOptions,
+              (effort) => tableEfforts?.includes(effort) ?? false,
+            )
+          : undefined
+        // The catalogue can narrow adaptive variants, but cannot enable
+        // adaptive thinking on models for which we do not already offer it.
+        const hostedEfforts = tableEfforts?.length ? catalogEfforts : undefined
+        const efforts = hostedEfforts ?? tableEfforts
         if (!efforts && !zeroing) continue
         editor.update('anthropic', String(candidate.id), (model) => {
           if (zeroing)
@@ -173,6 +213,13 @@ export function createNativeClaudeModelRules(
               modelCost({ input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0 }),
             ]
           if (!efforts) return
+          if (hostedEfforts) {
+            model.variants = [
+              ...model.variants.filter((variant) => !isEffortVariant(variant)),
+              ...effortVariants(hostedEfforts),
+            ]
+            return
+          }
           const retained = model.variants.filter(
             (variant) =>
               !efforts.some((effort) => effort === String(variant.id)),

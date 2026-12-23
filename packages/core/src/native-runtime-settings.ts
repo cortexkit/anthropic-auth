@@ -27,7 +27,6 @@ import {
 } from './settings-definition.ts'
 import {
   getSettingsAdoptionCheck,
-  hasSettingsImportRecord,
   isSettingsImportPending,
   resolveSettingsMode,
   type SettingsMode,
@@ -390,6 +389,17 @@ export function createNativeRuntimeSettings(
   void ready.catch(() => {
     ready = Promise.resolve()
   })
+
+  function legacyImportRefused() {
+    // Several plugin instances can share this runtime, and the status
+    // diagnostic may come from a later instance's start. The refusal follows
+    // the import result for the store and settings service this runtime serves.
+    return (
+      options.settingsDiagnostic?.importRefused === true &&
+      (!userAuthority || fallback !== undefined)
+    )
+  }
+
   return {
     resolve,
     status,
@@ -454,41 +464,16 @@ export function createNativeRuntimeSettings(
     async legacyAuthorityLost() {
       if (!service || mode() === 'separate') return false
       if (userAuthority) return true
-      return (
-        (await resolveSettingsMode(
-          { target: service.file, records: service.records, separate: false },
-          options.settingsAuthority?.options,
-        )) === 'user-file'
+      // The file can't take the write after a refused import. The legacy
+      // path will check whether the edit touches only account-store fields.
+      if (legacyImportRefused()) return false
+      const found = await resolveSettingsMode(
+        { target: service.file, records: service.records, separate: false },
+        options.settingsAuthority?.options,
       )
+      return userAuthority || (!legacyImportRefused() && found === 'user-file')
     },
-    /** Under the store lock: would restart ignore a file-held edit saved to the legacy store? */
-    async racedImportBlocksFileWrite() {
-      const startup = options.settingsDiagnostic
-      if (!startup?.importRaceLost) return false
-      const target = options.settingsFile
-      const records = startup.records
-      if (!target || !records) return false
-      const authority = options.settingsAuthority?.options
-      try {
-        // Before the import is recorded, a restart imports only stricter
-        // protection values the file does not set for this host. Once the
-        // record exists and the file is in charge, a restart ignores all
-        // legacy edits to file-held settings.
-        return (
-          (await hasSettingsImportRecord(
-            { records },
-            options.host,
-            authority,
-          )) &&
-          (await resolveSettingsMode(
-            { target, records, separate: false },
-            authority,
-          )) === 'user-file'
-        )
-      } catch {
-        return false
-      }
-    },
+    legacyImportRefused,
     /** Recheck authority on the menu path before choosing a write target. */
     async prepareWrite() {
       if (mode() === 'separate') return undefined

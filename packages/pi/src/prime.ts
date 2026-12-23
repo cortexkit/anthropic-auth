@@ -7,6 +7,7 @@ import {
   primeAccountEvidence,
   primeAccountMatches,
   primeStorageFingerprint,
+  raceWithSignal,
 } from '@cortexkit/anthropic-auth-core'
 import type { PiNativeAttempt, PiNativeRuntime } from './native.ts'
 
@@ -17,7 +18,7 @@ export type PiPrimeSendOptions = {
   signal: AbortSignal
   checkAccount: (attempt: PiNativeAttempt) => Promise<void>
   beforeSend: () => Promise<void>
-  onDispatched?: () => void
+  onDispatched?: (signal: AbortSignal) => void
   onServed: (attempt: PiNativeAttempt) => void
   fetch?: typeof fetch
 }
@@ -72,7 +73,9 @@ class PiPrime {
         if (account?.type !== 'oauth') return undefined
         const fence =
           account.source === 'vault'
-            ? await runtime.authorizeVault(accountId, signal)
+            ? await runtime.authorizeVault(accountId, signal, {
+                refreshRetry: false,
+              })
             : await runtime
                 .authorizeLocal(accountId, { signal })
                 .then((credential) =>
@@ -157,6 +160,7 @@ class PiPrime {
     const signal = this.abort.signal
     const started = performance.now()
     let response: Response | undefined
+    let responseSignal = signal
     const binding = { changed: false, dispatched: false }
     try {
       const send = sendPrimeRequest
@@ -193,8 +197,9 @@ class PiPrime {
         onServed: (attempt) => {
           served = attempt
         },
-        onDispatched: () => {
+        onDispatched: (attemptSignal) => {
           binding.dispatched = true
+          responseSignal = attemptSignal
         },
       })
       if (!response.ok || !served)
@@ -205,7 +210,10 @@ class PiPrime {
           status: response.status,
           error: 'Pi Prime upstream refused the request',
         }
-      const data = (await response.json()) as {
+      const received = response
+      const data = (await raceWithSignal(responseSignal, () =>
+        received.json(),
+      )) as {
         usage?: { input_tokens?: number; output_tokens?: number }
       }
       const usage = {

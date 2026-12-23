@@ -80,6 +80,7 @@ export type DumpTag = 'cachekeep' | 'start'
 export type DumpHandle = {
   responsePath: string
   tag?: DumpTag
+  signals?: readonly AbortSignal[]
 }
 
 export function isDumpEnabled() {
@@ -138,11 +139,25 @@ function isDumpPartialFileName(name: string) {
 }
 
 export async function writeDumpFile(path: string, contents: string) {
+  return writeDumpArtifact(path, contents)
+}
+
+function dumpAborted(signals?: readonly AbortSignal[]) {
+  return signals?.some((signal) => signal.aborted) ?? false
+}
+
+async function writeDumpArtifact(
+  path: string,
+  contents: string,
+  signals?: readonly AbortSignal[],
+) {
+  if (dumpAborted(signals)) return false
   const directory = dirname(path)
   const isDefault = resolve(directory) === resolve(defaultDumpDirectory())
   if (isDefault && !(await ensureDefaultDumpDirectory(directory, false)))
     return false
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (dumpAborted(signals)) return false
     const nonce = randomBytes(12).toString('hex')
     const partialPath = `${path}.${nonce}.partial`
     let created = false
@@ -154,7 +169,16 @@ export async function writeDumpFile(path: string, contents: string) {
           mode: 0o600,
         })
       created = true
+      if (dumpAborted(signals)) {
+        await unlink(partialPath).catch(() => {})
+        return false
+      }
       await rename(partialPath, path)
+      // An abort cannot stop a rename that has already started.
+      if (dumpAborted(signals)) {
+        await unlink(path).catch(() => {})
+        return false
+      }
       return true
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue
@@ -512,10 +536,12 @@ async function loadLatestDumpBody(input: {
       const metadataPath = path.replace(/\.body\.json$/, '.meta.json')
       if (!(await lstat(path)).isFile()) continue
       const metadata = JSON.parse(await readFile(metadataPath, 'utf8')) as {
+        diffBaseline?: boolean
         session?: unknown
         tag?: unknown
       }
       if (
+        metadata.diffBaseline === false ||
         metadata.session !== shortAffinity(affinity) ||
         (candidate.tag === null
           ? metadata.tag != null
@@ -674,6 +700,8 @@ async function dumpRequest(input: {
   status?: number
   error?: string
   bodyText: string
+  diffBaseline?: false
+  signals?: readonly AbortSignal[]
   previousBodyText?: string
   directPreviousKey?: string
   payload?: unknown
@@ -685,7 +713,8 @@ async function dumpRequest(input: {
     headers?: DumpHeaders
   }
 }) {
-  if (!dumpEnabled) return null
+  const { signals } = input
+  if (!dumpEnabled || dumpAborted(signals)) return null
   nextDumpId += 1
   const affinity = input.affinity?.trim() || 'session-unknown'
   const tagSegment = dumpTagSegment(input.tag)
@@ -706,6 +735,14 @@ async function dumpRequest(input: {
   if (input.payload !== undefined) files.relay = `${prefix}.relay.json`
   if (input.request !== undefined) files.request = `${prefix}.request.json`
 
+  const published: string[] = []
+  const write = signals
+    ? async (path: string, contents: string) => {
+        const written = await writeDumpArtifact(path, contents, signals)
+        if (written) published.push(path)
+        return written
+      }
+    : writeDumpFile
   try {
     const view = fallbackCreditRequestDumpView(input.bodyText)
     const bodyText = view?.bodyText ?? input.bodyText
@@ -719,7 +756,9 @@ async function dumpRequest(input: {
       await mkdir(dumpDir, { recursive: true })
     }
     const previousBodyText =
-      input.previousBodyText ?? (await loadLatestDumpBody(input))
+      input.diffBaseline === false
+        ? undefined
+        : (input.previousBodyText ?? (await loadLatestDumpBody(input)))
     const bodySummary = bodyStructureSummary(bodyText)
     const metadata = {
       thread: 'thread' in bodySummary ? bodySummary.thread : undefined,
@@ -736,25 +775,24 @@ async function dumpRequest(input: {
       bodyBytes: bodyText.length,
       relayBytes: input.relayBytes,
       bodyHash: hashText(bodyText),
+      diffBaseline: input.diffBaseline,
       diff: diffSummary(previousBodyText, bodyText),
       body: bodySummary,
       files,
     }
 
     const writes = [
-      writeDumpFile(files.body, bodyText),
-      writeDumpFile(files.metadata, json(metadata)),
+      write(files.body, bodyText),
+      write(files.metadata, json(metadata)),
     ]
 
     if (input.payload !== undefined && files.relay) {
-      writes.push(
-        writeDumpFile(files.relay, json(redactForDump(input.payload))),
-      )
+      writes.push(write(files.relay, json(redactForDump(input.payload))))
     }
 
     if (input.request !== undefined && files.request) {
       writes.push(
-        writeDumpFile(
+        write(
           files.request,
           json(
             redactForDump({
@@ -766,7 +804,17 @@ async function dumpRequest(input: {
       )
     }
 
-    await Promise.all(writes)
+    if (signals) {
+      const results = await Promise.allSettled(writes)
+      if (dumpAborted(signals)) {
+        await Promise.all(published.map((path) => unlink(path).catch(() => {})))
+        return null
+      }
+      if (results.some((result) => result.status === 'rejected'))
+        throw new Error('Dump write failed')
+    } else {
+      await Promise.all(writes)
+    }
     if (input.directPreviousKey !== undefined)
       rememberDirectDumpBody(input.directPreviousKey, bodyText)
     scheduleDumpSweep(dumpDir, Object.values(files))
@@ -783,6 +831,7 @@ async function dumpRequest(input: {
   return {
     responsePath: files.response,
     ...(input.tag ? { tag: input.tag } : {}),
+    ...(signals ? { signals } : {}),
   }
 }
 
@@ -792,14 +841,20 @@ export async function dumpDirectRequest(input: {
   status?: number
   error?: string
   bodyText: string
+  diffBaseline?: false
+  signals?: readonly AbortSignal[]
   url?: string
   method?: string
   headers?: DumpHeaders
   tag?: DumpTag
 }): Promise<DumpHandle | null> {
   if (!dumpEnabled) return null
-  const previousKey = directDumpPreviousKey(input)
-  const previousBodyText = directDumpPreviousBodies.get(previousKey)
+  const previousKey =
+    input.diffBaseline === false ? undefined : directDumpPreviousKey(input)
+  const previousBodyText =
+    previousKey === undefined
+      ? undefined
+      : directDumpPreviousBodies.get(previousKey)
   return dumpRequest({
     affinity: input.affinity,
     transport: 'direct',
@@ -807,6 +862,8 @@ export async function dumpDirectRequest(input: {
     status: input.status,
     error: input.error,
     bodyText: input.bodyText,
+    diffBaseline: input.diffBaseline,
+    signals: input.signals,
     previousBodyText,
     directPreviousKey: previousKey,
     request: {
@@ -825,6 +882,8 @@ export async function dumpRelayRequest(input: {
   mode: 'full_sync' | 'patch'
   status?: number
   bodyText: string
+  diffBaseline?: false
+  signals?: readonly AbortSignal[]
   previousBodyText?: string
   payload: unknown
   relayBytes: number
@@ -837,6 +896,8 @@ export async function dumpRelayRequest(input: {
     mode: input.mode,
     status: input.status,
     bodyText: input.bodyText,
+    diffBaseline: input.diffBaseline,
+    signals: input.signals,
     previousBodyText: input.previousBodyText,
     payload: input.payload,
     relayBytes: input.relayBytes,
@@ -1016,9 +1077,10 @@ export async function dumpResponseArtifact(
       }),
     )
   try {
-    await writeDumpFile(
+    await writeDumpArtifact(
       handle.responsePath,
       `${JSON.stringify(artifact, null, 2)}\n`,
+      handle.signals,
     )
   } catch {
     relayLog(`dump response failed status=${input.status}`)

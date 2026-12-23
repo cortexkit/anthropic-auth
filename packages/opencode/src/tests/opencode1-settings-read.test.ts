@@ -185,8 +185,12 @@ async function fixture(
       ctx,
       (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         if (String(_input).includes('/api/oauth/usage'))
+          // A paid key opens only on a poll whose used-up window resets later.
           return Response.json({
-            five_hour: { utilization: 100 },
+            five_hour: {
+              utilization: 100,
+              resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+            },
             seven_day: { utilization: 50 },
           })
         sent.push({

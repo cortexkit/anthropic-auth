@@ -24,6 +24,7 @@ import {
   nativeAccountPolicy,
   nativeVaultRuntimeKey,
   openCodeHolderKind,
+  readModelFacts,
   readNativeEnrollmentMode,
   readPeerLegacySettingsProtection,
   registerNativePoolHolder,
@@ -31,6 +32,7 @@ import {
   setDumpEnabled,
   setLogLevel,
   signRequestBody,
+  startCatalogTrust,
   startSettings,
   stateLayoutIoFailure,
   stateLayoutOfPaths,
@@ -460,8 +462,10 @@ export async function setupAnthropicAuth(
     setDumpEnabled(isDumpPersistentlyEnabled(initial.policyStorage))
   } catch {}
   let active = true
+  startCatalogTrust()
   const models = createNativeClaudeModelRules(
     () => runtime.resolveSettings?.(initialStorage) ?? initialStorage,
+    await readModelFacts(),
   )
   let lifecycle: ReturnType<typeof startNativeAnthropicLifecycle> | undefined
   let prime: ReturnType<typeof createNativePrime> | undefined
@@ -503,6 +507,7 @@ export async function setupAnthropicAuth(
     runtime,
     paths,
     fetch: options.fetch,
+    isLaneStart: wire.isLaneStart,
     requestOptions: (input, snapshot) => {
       if (input.agent !== 'cachekeep' && input.agent !== 'prime')
         subagent(input.sessionID)
@@ -569,7 +574,8 @@ export async function setupAnthropicAuth(
     onOwnedRequest: () => {
       lifecycle ??= startNativeAnthropicLifecycle(runtime, options.fetch)
     },
-    beginRealTurn: (input) => cacheKeep?.beginRealTurn(input),
+    beginRealTurn: (input, deferPersistence) =>
+      cacheKeep?.beginRealTurn(input, deferPersistence),
   })
   cacheKeep = createNativeCacheKeep({
     ...options.cacheKeep,
@@ -672,7 +678,10 @@ export async function setupAnthropicAuth(
       },
       onSessionDeleted: (sessionID) => cacheKeep?.sessionDeleted(sessionID),
       now: options.cacheKeep?.now,
-      log: { warn: (message, data) => logger.warn('opencode2', message, data) },
+      log: {
+        warn: (message, data) => logger.warn('opencode2', message, data),
+        debug: (message, data) => logger.debug('opencode2', message, data),
+      },
     },
     { credential: preparedAnthropicCredential },
   ).catch(async (error: unknown) => {
@@ -731,7 +740,7 @@ export async function setupAnthropicAuth(
     const ui: NativeUiOptions = {
       host: 'opencode',
       dispatch: capabilities.dispatch,
-      readStatus: (command) => capabilities.readStatus(command),
+      readStatus: capabilities.readMenuStatus,
       readAccounts: async () => {
         await runtime.prepareSettingsAction?.()
         return runtime.read()

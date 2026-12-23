@@ -322,6 +322,18 @@ export function isTerminatedSseFrame(frame: Uint8Array): boolean {
   return previous === LF || previous === CR
 }
 
+/** A final CR blank line is complete even though the framer waits for a possible LF. */
+export function finishSseFrame(
+  framer: SseFramer,
+  onUnterminated?: () => void,
+): Uint8Array | undefined {
+  const tail = framer.finish()
+  if (!tail) return undefined
+  if (isTerminatedSseFrame(tail)) return tail
+  onUnterminated?.()
+  return undefined
+}
+
 const ERROR_NEEDLE = Buffer.from('error')
 const UNICODE_ESCAPE_NEEDLE = Buffer.from('\\u')
 

@@ -622,13 +622,13 @@ describe('CLI login', () => {
       })
       try {
         await concurrent.putAccount({
-          routeId: 'umut',
-          label: 'umut',
+          routeId: 'home',
+          label: 'home',
           accountIdentity: '00000000-0000-4000-8000-000000000112',
           credential: {
             type: 'oauth',
-            access: 'sk-ant-oat01-umut-access',
-            refresh: 'umut-refresh',
+            access: 'sk-ant-oat01-home-access',
+            refresh: 'home-refresh',
             expires: now + 3_600_000,
           },
         })
@@ -637,27 +637,27 @@ describe('CLI login', () => {
       }
       return {
         type: 'success' as const,
-        access: 'sk-ant-oat01-yiyi-access',
-        refresh: 'yiyi-refresh',
+        access: 'sk-ant-oat01-work-access',
+        refresh: 'work-refresh',
         expires: now + 3_600_000,
       }
     }
     await withAccountEnv(accountPath, fixture.env, () =>
-      login('yiyi', { prompt: async () => 'cli-code', exchange }),
+      login('work', { prompt: async () => 'cli-code', exchange }),
     )
     const rows = await readNativeRows(fixture)
-    expect(rows.map((row) => row.id)).toEqual(['umut', 'yiyi'])
+    expect(rows.map((row) => row.id)).toEqual(['home', 'work'])
     expect(rows[0]?.credential).toMatchObject({
       type: 'oauth',
-      refresh: 'umut-refresh',
+      refresh: 'home-refresh',
     })
     expect(rows[1]?.credential).toMatchObject({
       type: 'oauth',
-      refresh: 'yiyi-refresh',
+      refresh: 'work-refresh',
     })
     const metadata = JSON.parse(await readFile(fixture.paths.runtime, 'utf8'))
-    expect(Object.keys(metadata.accounts)).toEqual(['umut', 'yiyi'])
-    expect(bootstraps).toEqual(['Bearer sk-ant-oat01-yiyi-access'])
+    expect(Object.keys(metadata.accounts)).toEqual(['home', 'work'])
+    expect(bootstraps).toEqual(['Bearer sk-ant-oat01-work-access'])
     await expect(readFile(accountPath, 'utf8')).rejects.toThrow()
   })
 
@@ -920,4 +920,223 @@ describe('CLI relay setup', () => {
       'GET https://api.cloudflare.com/client/v4/accounts/account-id/workers/subdomain',
     ])
   })
+})
+describe('CLI help', () => {
+  // Run the CLI entry point in a child because main() is not exported.
+  async function runCliChild(args: string[], { vault = false } = {}) {
+    const root = await createRoot()
+    // Keep Bun's cache and temporary files outside HOME so only the CLI can
+    // add files to the account fixture.
+    const scratch = await mkdtemp(join(tmpdir(), 'cli-help-scratch-'))
+    lifetime.deferCleanup(() => rm(scratch, { recursive: true, force: true }))
+    const env = {
+      PATH: process.env.PATH ?? '',
+      HOME: root,
+      TMPDIR: scratch,
+      TMP: scratch,
+      TEMP: scratch,
+      BUN_INSTALL_CACHE_DIR: join(scratch, 'bun-cache'),
+      XDG_CACHE_HOME: join(scratch, 'cache'),
+      XDG_CONFIG_HOME: join(root, '.config'),
+      XDG_DATA_HOME: join(root, '.local', 'share'),
+      XDG_STATE_HOME: join(root, '.local', 'state'),
+      OPENCODE_ANTHROPIC_AUTH_FILE: join(root, 'anthropic-auth.json'),
+      OPENCODE_ANTHROPIC_AUTH_STATE_FILE: join(
+        root,
+        'anthropic-auth-state.json',
+      ),
+      OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE: join(
+        root,
+        'opencode-enrollment.json',
+      ),
+      NODE_ENV: 'production',
+    }
+    if (vault) await enrollVault(env, 'approved-without-token')
+    const before = await rootFiles(root)
+    const entry = join(import.meta.dir, '..', 'cli.ts')
+    const child = Bun.spawn([process.execPath, entry, ...args], {
+      env,
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const exit = child.exited
+    const stdoutText = new Response(child.stdout).text()
+    const stderrText = new Response(child.stderr).text()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      child.kill('SIGKILL')
+    }, 10_000)
+    try {
+      const [exitCode, stdout, stderr] = await Promise.all([
+        exit,
+        stdoutText,
+        stderrText,
+      ])
+      if (timedOut)
+        throw new Error(
+          `CLI child timed out after 10 seconds: ${args.join(' ')}`,
+        )
+      return { exitCode, stdout, stderr, root, before }
+    } finally {
+      clearTimeout(timer)
+      if (child.exitCode === null) child.kill('SIGKILL')
+      await Promise.allSettled([exit, stdoutText, stderrText])
+    }
+  }
+
+  test('every command answers --help/-h and refuses unknown options by name without touching the store', async () => {
+    const table: Array<{
+      path: string[]
+      usage: string
+      extra: string[]
+      unknownError: string
+    }> = [
+      {
+        path: [],
+        usage: 'opencode-anthropic-auth setup',
+        extra: ['Commands:', 'setup', 'login', 'api', 'list', 'relay'],
+        unknownError: 'Unknown option: --foo',
+      },
+      {
+        path: ['login'],
+        usage: 'opencode-anthropic-auth login',
+        extra: ['[label]', '--help, -h'],
+        unknownError: 'Unknown login option: --foo',
+      },
+      {
+        path: ['api'],
+        usage: 'opencode-anthropic-auth api',
+        extra: ['add', '--help, -h'],
+        unknownError: 'Unknown api option: --foo',
+      },
+      {
+        path: ['api', 'add'],
+        usage: 'opencode-anthropic-auth api add',
+        extra: ['[label]', '--help, -h'],
+        unknownError: 'Unknown api add option: --foo',
+      },
+      {
+        path: ['list'],
+        usage: 'opencode-anthropic-auth list',
+        extra: ['--help, -h'],
+        unknownError: 'Unknown list option: --foo',
+      },
+      {
+        path: ['relay'],
+        usage: 'opencode-anthropic-auth relay <subcommand> [--help]',
+        extra: ['Commands:\n  setup', '--help, -h'],
+        unknownError: 'Unknown relay option: --foo',
+      },
+      {
+        path: ['relay', 'setup'],
+        usage: 'opencode-anthropic-auth relay setup',
+        extra: ['--help, -h'],
+        unknownError: 'Unknown relay setup option: --foo',
+      },
+    ]
+
+    for (const entry of table) {
+      for (const flag of ['--help', '-h']) {
+        const result = await runCliChild([...entry.path, flag])
+        expect(result.exitCode).toBe(0)
+        expect(result.stderr).toBe('')
+        expect(result.stdout).toContain('Usage:')
+        expect(result.stdout).toContain(entry.usage)
+        for (const marker of entry.extra)
+          expect(result.stdout).toContain(marker)
+        if (entry.path.length === 1 && entry.path[0] === 'relay')
+          expect(result.stdout).not.toContain(
+            'opencode-anthropic-auth relay setup',
+          )
+        expect(await rootFiles(result.root)).toEqual({})
+      }
+      const bad = await runCliChild([...entry.path, '--foo'])
+      expect(bad.exitCode).toBe(1)
+      expect(bad.stderr).toContain(entry.unknownError)
+      expect(bad.stderr).toContain('--help')
+      expect(await rootFiles(bad.root)).toEqual({})
+    }
+
+    const unknown = await runCliChild(['bogus'])
+    expect(unknown.exitCode).toBe(1)
+    expect(unknown.stderr).toContain('Unknown command: bogus')
+    expect(unknown.stderr).toContain('--help')
+    expect(await rootFiles(unknown.root)).toEqual({})
+
+    const unknownHelp = await runCliChild(['bogus', '--help'])
+    expect(unknownHelp.exitCode).toBe(1)
+    expect(unknownHelp.stderr).toContain('Unknown command: bogus')
+    expect(await rootFiles(unknownHelp.root)).toEqual({})
+
+    const unknownSub = await runCliChild(['api', 'bogus'])
+    expect(unknownSub.exitCode).toBe(1)
+    expect(unknownSub.stderr).toContain('Unknown api subcommand: bogus')
+    expect(await rootFiles(unknownSub.root)).toEqual({})
+  }, 60_000)
+
+  test('bare help prints top-level usage without touching the store', async () => {
+    const result = await runCliChild(['help'])
+    expect(result.exitCode).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toContain('Usage:\n  opencode-anthropic-auth setup')
+    expect(result.stdout).toContain('Commands:\n  setup')
+    expect(await rootFiles(result.root)).toEqual(result.before)
+  }, 15_000)
+
+  test('setup help prints setup options without touching the store', async () => {
+    for (const flag of ['--help', '-h']) {
+      const result = await runCliChild(['setup', flag])
+      expect(result.exitCode).toBe(0)
+      expect(result.stderr).toBe('')
+      expect(result.stdout).toContain('Usage:')
+      expect(result.stdout).toContain(
+        'npx @cortexkit/opencode-anthropic-auth setup',
+      )
+      expect(result.stdout).toContain('Also accepted by this command:')
+      expect(result.stdout).toContain('--remove-pi-auth')
+      expect(await rootFiles(result.root)).toEqual(result.before)
+    }
+  }, 15_000)
+
+  test('login and API add answer help flags after a label without checking custody', async () => {
+    for (const path of [['login'], ['api', 'add']]) {
+      for (const flag of ['--help', '-h']) {
+        const result = await runCliChild([...path, 'fallback', flag], {
+          vault: true,
+        })
+        expect(result.exitCode).toBe(0)
+        expect(result.stderr).toBe('')
+        expect(result.stdout).toContain(
+          `Usage:\n  opencode-anthropic-auth ${path.join(' ')} [label] [--help]`,
+        )
+        expect(await rootFiles(result.root)).toEqual(result.before)
+      }
+    }
+  }, 30_000)
+
+  test('help flags do not make unknown API or relay subcommands succeed', async () => {
+    for (const command of ['api', 'relay']) {
+      for (const flag of ['--help', '-h']) {
+        const result = await runCliChild([command, 'bogus', flag])
+        expect(result.exitCode).toBe(1)
+        expect(result.stderr).toContain(`Unknown ${command} subcommand: bogus`)
+        expect(result.stdout).toContain(
+          `Usage:\n  opencode-anthropic-auth ${command} <subcommand> [--help]`,
+        )
+        expect(await rootFiles(result.root)).toEqual(result.before)
+      }
+    }
+  }, 30_000)
+
+  test('login and API add treat bare help as a label, not a flag', async () => {
+    for (const path of [['login'], ['api', 'add']]) {
+      const result = await runCliChild([...path, 'help'], { vault: true })
+      expect(result.exitCode).toBe(1)
+      expect(result.stderr).toContain('Disconnect from the vault first.')
+      expect(result.stdout).toBe('')
+      expect(await rootFiles(result.root)).toEqual(result.before)
+    }
+  }, 15_000)
 })

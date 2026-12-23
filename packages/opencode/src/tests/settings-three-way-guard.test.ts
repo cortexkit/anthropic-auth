@@ -81,7 +81,7 @@ async function readSites() {
     const path = relative(repoRoot, file)
     const ast = parse(await readFile(file, 'utf8'), {
       sourceType: 'module',
-      plugins: ['typescript', 'jsx'],
+      plugins: path.endsWith('.ts') ? ['typescript'] : ['typescript', 'jsx'],
     })
     function checkRead(
       access: string[] | undefined,

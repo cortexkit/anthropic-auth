@@ -41,6 +41,12 @@ const ALLOWED_HOST_RUNTIME_IMPORTS: Record<string, readonly string[]> = {
   ],
 }
 
+// The streaming JSON helper is a pure parser: it needs no host object identity
+// or accounting. Older Pi and Oh My Pi may not provide it. Permit only a
+// dynamic import that catches failure at the call site and returns undefined,
+// so the extension can keep its existing parsing on those hosts.
+const OPTIONAL_STREAMING_JSON = '@earendil-works/pi-ai/utils/streaming-json'
+
 type AstNode = { type: string; [key: string]: unknown }
 
 function isNode(value: unknown): value is AstNode {
@@ -85,6 +91,30 @@ function dynamicImportArgument(node: AstNode): unknown {
         node.callee.type === 'Import'
       ? (node.arguments as unknown[])[0]
       : undefined
+}
+
+function caughtStreamingJsonImport(node: AstNode): AstNode | undefined {
+  if (
+    node.type !== 'CallExpression' ||
+    !isNode(node.callee) ||
+    node.callee.type !== 'MemberExpression' ||
+    node.callee.computed !== false ||
+    moduleExportName(node.callee.property) !== 'catch' ||
+    !isNode(node.callee.object) ||
+    stringValue(dynamicImportArgument(node.callee.object)) !==
+      OPTIONAL_STREAMING_JSON
+  )
+    return undefined
+
+  const [handler] = node.arguments as unknown[]
+  if (
+    isNode(handler) &&
+    handler.type === 'ArrowFunctionExpression' &&
+    isNode(handler.body) &&
+    handler.body.type === 'Identifier' &&
+    handler.body.name === 'undefined'
+  )
+    return node.callee.object
 }
 
 /** Every node in the program, for dynamic imports that can appear anywhere. */
@@ -201,7 +231,13 @@ export function findHostImportViolations(
     }
   }
 
+  const caughtImports = new Set<AstNode>()
   for (const node of walk(program)) {
+    if (runtime === 'pi-extension') {
+      const caught = caughtStreamingJsonImport(node)
+      if (caught) caughtImports.add(caught)
+      if (caughtImports.has(node)) continue
+    }
     const argument = dynamicImportArgument(node)
     if (argument === undefined) continue
     const specifier = stringValue(argument)

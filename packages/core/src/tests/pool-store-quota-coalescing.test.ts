@@ -4,8 +4,8 @@
 // The shared rules run twice: with `nativeQuotaCodec`, which production uses, and
 // with common-auth's own `quotaCodec` as a control, to tell a failure of the
 // coalescer apart from a mismatch between the coalescer and Core's codec.
-// Native snapshots keep legacy whole-snapshot precedence. A late older poll
-// may therefore lose poll-only fields; the library codec is a per-field control.
+// The native codec joins readings field by field, including poll-only fields
+// that can arrive after newer response headers.
 import { afterEach, describe, expect, test } from 'bun:test'
 import {
   mkdir,
@@ -47,12 +47,16 @@ const holderCleanup: Array<() => void | Promise<void>> = []
 const BINDING_CHANGED = /binding changed/
 
 afterEach(async () => {
-  await Promise.allSettled(holderCleanup.splice(0).map((cleanup) => cleanup()))
+  // A timed-out hook can resume after the next test creates its fixtures.
+  const holders = holderCleanup.splice(0)
+  const stores = open.splice(0)
+  const directories = roots.splice(0)
+  await Promise.allSettled(holders.map((cleanup) => cleanup()))
   // A failed test can leave a coalescing store with queued readings and a
   // retry timer; stop it before its directory goes away.
-  await Promise.allSettled(open.splice(0).map((store) => closeStore(store)))
+  await Promise.allSettled(stores.map((store) => closeStore(store)))
   await Promise.all(
-    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+    directories.map((root) => rm(root, { recursive: true, force: true })),
   )
 })
 
@@ -167,7 +171,7 @@ function lockHolder(paths: NativePoolStorePaths, lane: Lane) {
 const epoch1 = (identity: string) => ({ credentialEpoch: 1, identity })
 
 coalescing(
-  'a first poll older than held headers waits for the next poll',
+  'a first poll older than held headers is still written (#910)',
   async () => {
     const paths = await fixture()
     const account = 'acct-a'
@@ -190,7 +194,8 @@ coalescing(
     })
     const observations = new NativeQuotaObservations()
     try {
-      // The header save has not reached the store; the held reading alone supersedes the poll.
+      // The header save has not reached the store. The held header reading
+      // lacks the poll's model limits and credits, so the poll is written.
       expect(observations.hold('a', observation(headers, 2_000))).toBe(true)
       await observations.publish('a', observation(poll, 1_000), async () => {
         await store.recordQuota('a', epoch1(account), nativeLane.observe(poll))
@@ -201,6 +206,8 @@ coalescing(
       expect(await onDisk(paths, nativeLane, 'a')).toEqual({
         five_hour: { usedPercent: 12, checkedAt: 2_000 },
         seven_day: { usedPercent: 41, checkedAt: 2_000 },
+        fable: { usedPercent: 51, checkedAt: 1_000 },
+        extraUsagePercent: 19.225,
       })
 
       const next = coalesced(paths, nativeLane)
@@ -263,11 +270,8 @@ for (const lane of lanes) {
           const expected: Facts = {
             five_hour: { usedPercent: 12, checkedAt: 2_000 },
             seven_day: { usedPercent: 41, checkedAt: 2_000 },
-            ...((lane.name === 'library' ||
-              order === 'poll, then newer header') && {
-              fable: { usedPercent: 51, checkedAt: 1_000 },
-              extraUsagePercent: 19.225,
-            }),
+            fable: { usedPercent: 51, checkedAt: 1_000 },
+            extraUsagePercent: 19.225,
           }
           expect(await facts(store, lane, 'a')).toEqual(expected)
           await closeStore(store)
@@ -277,7 +281,7 @@ for (const lane of lanes) {
     }
 
     coalescing(
-      'a first poll older than persisted headers follows codec precedence until the next poll',
+      'a first poll older than persisted headers keeps its model limits and credits (#910)',
       async () => {
         const paths = await fixture()
         await seed(paths, lane, [['a', 'acct-a']])
@@ -309,14 +313,11 @@ for (const lane of lanes) {
             }),
           ),
         )
-        const expected: Facts =
-          lane.name === 'native'
-            ? windows
-            : {
-                ...windows,
-                fable: { usedPercent: 51, checkedAt: 1_000 },
-                extraUsagePercent: 19.225,
-              }
+        const expected: Facts = {
+          ...windows,
+          fable: { usedPercent: 51, checkedAt: 1_000 },
+          extraUsagePercent: 19.225,
+        }
         expect(await facts(store, lane, 'a')).toEqual(expected)
         await closeStore(store)
         expect(await onDisk(paths, lane, 'a')).toEqual(expected)
@@ -579,44 +580,33 @@ for (const lane of lanes) {
           deferCleanup: (cleanup) => holderCleanup.push(cleanup),
         })
         await holder.ready
-        let contended!: () => void
-        const flushing = new Promise<void>((resolve) => {
-          contended = resolve
-        })
-        let preflight129!: () => void
-        const waitingForRoom = new Promise<void>((resolve) => {
-          preflight129 = resolve
-        })
+        const retryScheduled = Promise.withResolvers<void>()
+        const retryContended = Promise.withResolvers<void>()
         let scheduledCommits = 0
+        let initialCommitCanceled = false
+        let contended = false
         // Leave ordinary scheduled commits pending so only the queue cap can
         // start the flush while the holder keeps the pool locks contended.
         const quotaCommitTimer: QuotaCommitTimer = {
           now: () => 0,
           schedule: () => {
-            scheduledCommits++
-            return { cancel() {} }
+            const commit = ++scheduledCommits
+            if (commit === 2) retryScheduled.resolve()
+            return {
+              cancel() {
+                if (commit === 1) initialCommitCanceled = true
+              },
+            }
           },
         }
         const store = coalesced(
           paths,
           lane,
           {
-            quota: {
-              validate: (value) => lane.codec.validate(value),
-              merge(stored, observation) {
-                const merged = lane.codec.merge(stored, observation)
-                if (
-                  isQuotaMap(merged) &&
-                  merged.limits.some(
-                    (entry) => entry.label === 'seven_day:marker-128',
-                  )
-                )
-                  preflight129()
-                return merged
-              },
-            },
             onLockEvent: (event) => {
-              if (event.type === 'contended') contended()
+              if (event.type !== 'contended') return
+              if (scheduledCommits === 1) contended = true
+              if (scheduledCommits === 2) retryContended.resolve()
             },
           },
           5_000,
@@ -630,49 +620,59 @@ for (const lane of lanes) {
             fable: index % 100,
           }).scoped?.[0]
           if (!scoped) throw new Error('Missing marker window')
+          const { modelId: _modelId, ...window } = scoped
+          // Each marker is a header-confirmed limit for its own model, so the
+          // join keeps every one of them.
           return lane.observe({
             accountIdentity: 'acct-a',
             source: 'headers',
             checkedAt,
-            scoped: [{ ...scoped, id: `marker-${index}` }],
+            scoped: [
+              {
+                ...window,
+                id: `7d_m${index}`,
+                title: `m${index}`,
+                modelName: `m${index}`,
+              },
+            ],
           })
         }
-        let publishing: Promise<void> | undefined
         try {
           for (let index = 0; index < 128; index++)
             await store.recordQuota('a', epoch1('acct-a'), observation(index))
-          expect(scheduledCommits).toBeGreaterThan(0)
-          // No 129th recordQuota call has started, so its capacity check cannot
-          // have triggered the flush.
-          expect(
-            await Promise.race([
-              flushing.then(() => true),
-              sleep(5_000).then(() => false),
-            ]),
-          ).toBe(true)
-          let accepted = 128
-          // Start all remaining calls while the lock is still held. The full
-          // queue must make them wait for room rather than discard readings.
-          publishing = Promise.all(
-            Array.from({ length: 72 }, (_, offset) =>
-              store
-                .recordQuota('a', epoch1('acct-a'), observation(128 + offset))
-                .then(() => {
-                  accepted++
-                }),
-            ),
-          ).then(() => {})
-          await waitingForRoom
-          expect(accepted).toBe(128)
+          // Only reaching the cap can cancel the first scheduled commit and
+          // start the flush. No call is waiting for room yet.
+          expect(initialCommitCanceled).toBe(true)
+          await retryScheduled.promise
+          expect(contended).toBe(true)
           const pending = await store.read()
           const quota =
             pending.status === 'ready'
               ? pending.rows.find((row) => row.id === 'a')?.quota
               : undefined
           expect(isQuotaMap(quota) ? quota.limits.length : undefined).toBe(128)
+
+          // The timer never runs the retry: only a caller waiting for room can
+          // restart it. Release on contention before publishing the rest.
+          // Each later publication first replays the whole queued batch
+          // through the codec, which is slow for the native codec; dozens of
+          // those while the lock is still held can outlast the waiter's 15 s
+          // lock budget and fail it as lock contention.
+          const waiting = store.recordQuota(
+            'a',
+            epoch1('acct-a'),
+            observation(128),
+          )
+          expect(
+            await Promise.race([
+              retryContended.promise.then(() => 'waiting for room'),
+              waiting.then(() => 'accepted without waiting'),
+            ]),
+          ).toBe('waiting for room')
           await holder.release()
-          await publishing
-          expect(accepted).toBe(200)
+          await waiting
+          for (let index = 129; index < 200; index++)
+            await store.recordQuota('a', epoch1('acct-a'), observation(index))
           await closeStore(store)
           const fresh = await plain(paths, lane).read()
           const written =
@@ -680,8 +680,8 @@ for (const lane of lanes) {
               ? fresh.rows.find((row) => row.id === 'a')?.quota
               : undefined
           const expected = Array.from({ length: 200 }, (_, index) => ({
-            scope: 'fable',
-            label: `seven_day:marker-${index}`,
+            scope: lane.name === 'native' ? `model:m${index}` : 'fable',
+            label: `seven_day:7d_m${index}`,
             kind: 'reading' as const,
             usedPercent: index % 100,
             checkedAt: 1_000 + index,
@@ -695,7 +695,6 @@ for (const lane of lanes) {
           ).toEqual(expected.sort(byLabel))
         } finally {
           await holder.release()
-          await publishing
         }
       },
       60_000,

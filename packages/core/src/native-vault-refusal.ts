@@ -21,7 +21,10 @@ export function createNativeVaultNoRouteResponse(input: {
   snapshot: NativeAccountSnapshot
   modelId?: string
   policies?: ReadonlyMap<string, NativeAccountPolicy>
-  providerBlockers?: readonly StickyQuotaBlocker[]
+  providerBlockers?: readonly Pick<
+    StickyQuotaBlocker,
+    'resetAt' | 'limitName'
+  >[]
   /** Use the provider-exhaustion response when the caller has ruled out every route. */
   fallbackToProviderExhaustion?: boolean
   sticky?: boolean

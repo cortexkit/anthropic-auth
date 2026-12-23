@@ -10,10 +10,15 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { readVaultRoster } from '@cortexkit/common-auth/claustrum'
 import {
-  type AccountStorage,
   acquireRefreshFileLock,
+  isChangingLockRecord,
+} from '@cortexkit/common-auth/fs'
+import { sameAccount, savedAccountIs } from './account-identity.ts'
+import {
+  type AccountStorage,
   failClosedOnUnknownQuota,
   getKillswitchThresholdsForAccount,
   getQuotaCheckIntervalMs,
@@ -43,9 +48,10 @@ import {
   nativeVaultLegacyRoutes,
   readNativeVaultLegacyJson,
 } from './native-vault-seed.ts'
-import { quotaExhaustionFromHeaders } from './quota-headers.ts'
+import { classifyQuotaExhaustionFromHeaders } from './quota-headers.ts'
 import { createQuotaRefusalResponse } from './quota-refusal.ts'
 import { commitRequestChange, requestSignal } from './request-abort.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 import { sessionCacheActivity } from './session-cache-activity.ts'
 
 export const STICKY_ROUTING_MAIN_ACCOUNT_ID = 'main'
@@ -56,23 +62,24 @@ const STICKY_ROUTING_DISK_PRUNE_MARGIN_MS = 30 * 24 * 60 * 60_000
 const STICKY_ROUTING_LOCK_TTL_MS = 10_000
 const STICKY_ROUTING_LOCK_WAIT_MS = 5_000
 const STICKY_ROUTING_LOCK_POLL_MS = 10
+const STICKY_ROUTING_RETRY_DELAYS = [2_000, 8_000, 30_000] as const
+const STICKY_ROUTING_CLOSE_GRACE_MS = 1_000
 const STICKY_ROUTING_MAX_ASSIGNMENTS = 4_096
 const MIN_WEIGHT = 0.000_001
 
 export type StickyRouteFamily = 'fable' | 'opus' | 'general'
 
 export type IdentityState =
-  | { kind: 'known'; accountId: string }
-  | { kind: 'unknown' }
+  { kind: 'known'; accountId: string } | { kind: 'unknown' }
 
 export type QuotaState =
-  | { kind: 'known'; quota: OAuthQuotaSnapshot }
-  | { kind: 'unknown' }
+  { kind: 'known'; quota: OAuthQuotaSnapshot } | { kind: 'unknown' }
 
 export type StickyRouteCandidate = {
   accountId: string
   quota: OAuthQuotaSnapshot | QuotaState
   order: number
+  extraUsage?: boolean
 }
 
 export type StickyRouteAssignment = {
@@ -92,6 +99,16 @@ type StickyRouteState = {
   updatedAt: number
   assignments: Record<string, StickyRouteAssignment>
   vaultLegacySeed?: 'pending' | 'complete'
+}
+
+type StickyRouteChange = {
+  assignment?: StickyRouteAssignment
+  operation: 'touch' | 'assign' | 'delete'
+  base?: { assignment: StickyRouteAssignment | undefined }
+  attempted: boolean
+  queued: boolean
+  retries: number
+  timer?: ReturnType<typeof setTimeout>
 }
 
 export type StickyRouteResolution = {
@@ -156,6 +173,161 @@ export class StickyQuotaRetryCounter {
   }
 }
 
+const UNCONFIRMED_REFUSAL_MAX_AGE_MS = 60 * 60 * 1000
+
+export type StickyQuotaRefusalScope<Login = string> = {
+  sessionId: string
+  login: Login
+  modelId?: string
+}
+
+export type StickyQuotaRefusalObservation<Login = string> =
+  StickyQuotaRefusalScope<Login> & {
+    generation: number | undefined
+  }
+
+type StickyQuotaRefusalSelection<Login> = {
+  generation: number
+  login?: Login
+  modelId?: string
+  streak?: { count: number; at: number }
+}
+
+/** Observed upstream refusals, bounded in memory and separate from turn retries. */
+export class StickyQuotaRefusals<Login = string> {
+  private readonly sessions = new Map<
+    string,
+    StickyQuotaRefusalSelection<Login>
+  >()
+  private nextGeneration = 0
+
+  constructor(
+    private readonly now: () => number = Date.now,
+    private readonly maxSessions = STICKY_ROUTING_MAX_ASSIGNMENTS,
+    private readonly sameLogin: (a: Login, b: Login) => boolean = Object.is,
+  ) {}
+
+  private isLogin(entry: { login?: Login }, login: Login) {
+    return entry.login !== undefined && this.sameLogin(entry.login, login)
+  }
+
+  clear(sessionId: string): void {
+    this.sessions.delete(sessionId)
+  }
+
+  /** Retries on the same login and model keep the selection's generation. */
+  select(sessionId: string, modelId?: string, login?: Login): number {
+    const entry = this.sessions.get(sessionId)
+    if (
+      entry &&
+      entry.modelId === modelId &&
+      (login === undefined || this.isLogin(entry, login))
+    )
+      return entry.generation
+    const generation = ++this.nextGeneration
+    this.remember(sessionId, { login, modelId, generation })
+    return generation
+  }
+
+  private remember(
+    sessionId: string,
+    entry: StickyQuotaRefusalSelection<Login>,
+  ) {
+    this.clear(sessionId)
+    if (this.sessions.size >= this.maxSessions) {
+      let oldest = this.sessions.keys().next().value
+      const now = this.now()
+      for (const [id, selection] of this.sessions) {
+        if (
+          !selection.streak ||
+          now - selection.streak.at >= UNCONFIRMED_REFUSAL_MAX_AGE_MS
+        ) {
+          oldest = id
+          break
+        }
+      }
+      if (oldest !== undefined) this.clear(oldest)
+    }
+    this.sessions.set(sessionId, entry)
+  }
+
+  private current(scope: StickyQuotaRefusalScope<Login>, now: number) {
+    const entry = this.sessions.get(scope.sessionId)
+    if (
+      !entry ||
+      !this.isLogin(entry, scope.login) ||
+      entry.modelId !== scope.modelId
+    )
+      return undefined
+    if (entry.streak && now - entry.streak.at >= UNCONFIRMED_REFUSAL_MAX_AGE_MS)
+      delete entry.streak
+    return entry
+  }
+
+  attempt(
+    scope: StickyQuotaRefusalScope<Login>,
+    now = this.now(),
+  ): number | undefined {
+    return this.current(scope, now)?.streak?.count
+  }
+
+  shouldLeave(
+    scope: StickyQuotaRefusalScope<Login>,
+    now = this.now(),
+  ): boolean {
+    return (
+      (this.attempt(scope, now) ?? 0) > MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES
+    )
+  }
+
+  isCurrentSelection(scope: StickyQuotaRefusalObservation<Login>): boolean {
+    const entry = this.sessions.get(scope.sessionId)
+    return (
+      entry !== undefined &&
+      entry.generation === scope.generation &&
+      this.isLogin(entry, scope.login) &&
+      entry.modelId === scope.modelId
+    )
+  }
+
+  observe(
+    scope: StickyQuotaRefusalObservation<Login>,
+    status: number,
+    responseHeaders: Headers,
+    quota?: OAuthQuotaSnapshot | QuotaState,
+    responseModelId = scope.modelId,
+    now = this.now(),
+  ): boolean {
+    if (!this.isCurrentSelection(scope)) return false
+    const current = this.current(scope, now)
+    if (!current) return false
+    if (status >= 200 && status < 300) {
+      delete current.streak
+      return false
+    }
+    if (
+      status !== 429 ||
+      decideStickyQuotaFailure({
+        quota,
+        responseHeaders,
+        modelId: responseModelId,
+        now,
+      }).action !== 'retain'
+    )
+      return false
+
+    current.streak = {
+      count: Math.min(
+        (current.streak?.count ?? 0) + 1,
+        MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES + 1,
+      ),
+      at: Math.max(now, current.streak?.at ?? now),
+    }
+    this.remember(scope.sessionId, current)
+    return true
+  }
+}
+
 /** A terminal local OAuth refusal; account selection cannot always return HTTP. */
 export class NativeLocalReauthError extends Error {
   readonly kind = 'local-oauth-reauth'
@@ -211,6 +383,7 @@ export function createStickyNoRouteResponse(input: {
   sessionId?: string | null
   vaultPolicyLimits?: readonly NativeQuotaPolicyLimit[]
   providerLimitNames?: readonly string[]
+  routingMode?: 'main-first' | 'fallback-first' | 'sticky-balanced'
   waitForReset?: boolean
   modelId?: string
   now?: number
@@ -257,7 +430,7 @@ export function createStickyNoRouteResponse(input: {
     ? `${input.providerLimitNames?.length ? 'Quota policy blocks some vault accounts' : 'No vault account currently satisfies quota policy'}: ${limitNames.join(', ')}. Open /claude → Killswitch / Quota to change these limits.`
     : scopedBlocked && modelName
       ? `${modelName} weekly limit reached, no routable OAuth accounts.`
-      : 'No OAuth account currently satisfies sticky-balanced quota policy.'
+      : `No OAuth account currently satisfies ${input.routingMode ?? 'sticky-balanced'} quota policy.`
   return createQuotaRefusalResponse(reason, timing, now, {
     providerLimitNames: input.providerLimitNames,
   })
@@ -525,7 +698,7 @@ function sustainableWindowWeight(
   const spendable = Math.max(0, remainingPercent - reservePercent)
   if (spendable <= 0) return 0
   if (!resetsAt) return spendable
-  const resetAt = Date.parse(resetsAt)
+  const resetAt = parseQuotaResetTime(resetsAt)
   if (!Number.isFinite(resetAt) || resetAt <= now) return spendable
   const hoursUntilReset = Math.max((resetAt - now) / 3_600_000, 1 / 60)
   return spendable / hoursUntilReset
@@ -564,6 +737,7 @@ export function stickyRouteCandidateWeight(input: {
   ) {
     return 0
   }
+  if (candidate.extraUsage) return MIN_WEIGHT
   if (
     scopedExpired &&
     (!quotaSnapshotPassesModelScope(quota, input.modelId, storage, now) ||
@@ -636,6 +810,7 @@ export function decideStickyQuotaFailure(input: {
   now?: number
   sessionId?: string
   holdUntil?: number
+  unconfirmedRetryLimit?: (turnLimit: boolean) => boolean | undefined
   unconfirmedRetry?: {
     counter: StickyQuotaRetryCounter
     sessionId: string
@@ -648,8 +823,12 @@ export function decideStickyQuotaFailure(input: {
     reason: 'unknown' | 'not-exhausted',
   ): StickyQuotaFailureDecision => {
     const scope = input.unconfirmedRetry
-    return scope &&
+    // Count the turn's unconfirmed refusals even when routing uses the
+    // cross-turn count. Losing the last alternate restores the turn budget.
+    const turnLimit =
+      !!scope &&
       !scope.counter.retain(scope.sessionId, scope.turnId, scope.accountId)
+    return (input.unconfirmedRetryLimit?.(turnLimit) ?? turnLimit)
       ? { action: 'migrate', reason: 'unconfirmed-retry-limit' }
       : { action: 'retain', reason }
   }
@@ -675,7 +854,7 @@ export function decideStickyQuotaFailure(input: {
       window.remainingPercent > 0
     )
       continue
-    const resetAt = window.resetsAt ? Date.parse(window.resetsAt) : NaN
+    const resetAt = window.resetsAt ? parseQuotaResetTime(window.resetsAt) : NaN
     if (!Number.isFinite(resetAt) || resetAt <= now)
       return { action: 'migrate', reason }
     // A request can resume only after every exhausted window blocking its model resets.
@@ -717,11 +896,11 @@ function stickyQuotaEvidence(input: {
 }): OAuthQuotaSnapshot | undefined {
   let reading = knownQuota(input.quota)
   const confirmed = input.responseHeaders
-    ? quotaExhaustionFromHeaders(
+    ? classifyQuotaExhaustionFromHeaders(
         input.responseHeaders,
         input.modelId,
         input.now,
-      )
+      ).quota
     : undefined
   if (reading && (input.responseHeaders || !input.storedHeaderReadings)) {
     reading = { ...reading }
@@ -814,7 +993,7 @@ function quotaBlockerInForce(
       window.remainingPercent > 0
     )
       continue
-    const resetAt = window.resetsAt ? Date.parse(window.resetsAt) : NaN
+    const resetAt = window.resetsAt ? parseQuotaResetTime(window.resetsAt) : NaN
     if (!Number.isFinite(resetAt)) {
       if (includeUnknown) unknown = { reason, limitName }
       continue
@@ -832,7 +1011,8 @@ function quotaBlockerInForce(
  * It names the window that resets first across those accounts.
  */
 export function createExhaustedNoRouteResponse(input: {
-  exhausted: readonly StickyQuotaBlocker[]
+  exhausted: readonly Pick<StickyQuotaBlocker, 'resetAt' | 'limitName'>[]
+  providerRefused?: boolean
   providerLimitNames?: readonly string[]
   storage?: AccountStorage | null
   sessionId?: string | null
@@ -840,10 +1020,15 @@ export function createExhaustedNoRouteResponse(input: {
 }): Response {
   const now = input.now ?? Date.now()
   const earliest = input.exhausted
-    .filter((row): row is StickyQuotaExhaustion => row.resetAt !== undefined)
+    .filter(
+      (row): row is Pick<StickyQuotaExhaustion, 'resetAt' | 'limitName'> =>
+        row.resetAt !== undefined,
+    )
     .sort((a, b) => a.resetAt - b.resetAt)[0]
   return createQuotaRefusalResponse(
-    'Claude reports every account that could take this request as out of quota.',
+    input.providerRefused
+      ? 'Claude refused this request because its quota limit was reached.'
+      : 'The plugin’s last usage check found the included limit used up.',
     {
       resetAt: earliest?.resetAt,
       limitName: earliest?.limitName ?? input.exhausted[0]?.limitName,
@@ -885,7 +1070,7 @@ export function stickyRetainRetryHeaders(upstream: Headers, now = Date.now()) {
     shorten(
       (Number.isFinite(Number(value))
         ? Number(value) * 1000
-        : Date.parse(value)) /
+        : parseQuotaResetTime(value)) /
         1000 -
         now / 1000,
     )
@@ -1019,26 +1204,94 @@ export function logRetryAccountChoice(input: {
   })
 }
 
+export function stickyRouteMatchesAffinity(
+  assignment: StickyRouteAssignment,
+  family: StickyRouteFamily,
+  affinityModelId?: string,
+) {
+  return affinityModelId !== undefined
+    ? assignment.affinityModelId === affinityModelId
+    : assignment.family === family
+}
+
+function verifiedStickyRouteIdentity(identity: string | undefined) {
+  return typeof identity === 'string' &&
+    identity.length > 0 &&
+    identity.trim() === identity
+    ? identity
+    : undefined
+}
+
+/**
+ * Whether a pin still names the account now at its route. `present` lists every
+ * account the vault shows. A vault route id belongs to one login, so there the
+ * ids only have to fit each other. The main slot can move to another login: a
+ * pin on it that saved only the person must not follow it to another
+ * organization of that person.
+ */
+export function stickyRouteMatchesIdentity(
+  assignment: Pick<StickyRouteAssignment, 'accountId' | 'accountIdentity'>,
+  accountIdentity: string | undefined,
+  present: Iterable<string | undefined>,
+) {
+  const identity = verifiedStickyRouteIdentity(accountIdentity)
+  if (identity === undefined || !assignment.accountIdentity) return false
+  return assignment.accountId === STICKY_ROUTING_MAIN_ACCOUNT_ID
+    ? savedAccountIs(assignment.accountIdentity, identity, present)
+    : sameAccount(assignment.accountIdentity, identity)
+}
+
+type SavedPin = StickyRouteAssignment | undefined
+
+/** Whether two copies of a pin name one account, in either form of its id. */
+function samePinAccount(a: StickyRouteAssignment, b: StickyRouteAssignment) {
+  return (
+    a.accountIdentity === b.accountIdentity ||
+    (a.accountIdentity !== undefined &&
+      b.accountIdentity !== undefined &&
+      sameAccount(a.accountIdentity, b.accountIdentity))
+  )
+}
+
+function samePin(a: SavedPin, b: SavedPin) {
+  if (!a || !b) return a === b
+  return (
+    samePinAccount(a, b) &&
+    isDeepStrictEqual(
+      { ...a, accountIdentity: undefined },
+      { ...b, accountIdentity: undefined },
+    )
+  )
+}
+
 export class StickySessionRouter {
   private loaded = false
   private state: StickyRouteState
   private stateMtimeNs: bigint | undefined
   private publicationChain: Promise<void> = Promise.resolve()
   private seedPublication: Promise<void> | undefined
-  private readonly changes = new Map<
+  private readonly changes = new Map<string, StickyRouteChange>()
+  /**
+   * Longer account ids learned for pins saved with a shorter one. They wait in
+   * memory for the next write of this file, by any session.
+   */
+  private readonly learnedIdentities = new Map<
     string,
-    {
-      assignment?: StickyRouteAssignment
-      operation: 'touch' | 'assign' | 'delete'
-      queued: boolean
-    }
+    { accountId: string; accountIdentity: string }
   >()
+  private readonly retryShutdown = new AbortController()
+  private closing: Promise<void> | undefined
   private seedFinalized = false
+  private readonly setTimeout: typeof globalThis.setTimeout
+  private readonly clearTimeout: typeof globalThis.clearTimeout
 
   constructor(
     private readonly options: {
       path: string
       now?: () => number
+      /** Supply both timer functions to control this router's waits independently of other routers. */
+      setTimeout?: typeof globalThis.setTimeout
+      clearTimeout?: typeof globalThis.clearTimeout
       assignmentTtlMs?: number
       vaultSeed?: NativeVaultRoutingSeed
       localRecoveryPath?: string
@@ -1051,6 +1304,8 @@ export class StickySessionRouter {
       relocationGuard?: { assertNotRelocated(): Promise<void> }
     },
   ) {
+    this.setTimeout = options.setTimeout ?? globalThis.setTimeout
+    this.clearTimeout = options.clearTimeout ?? globalThis.clearTimeout
     this.state = emptyState(this.now())
   }
 
@@ -1143,18 +1398,28 @@ export class StickySessionRouter {
     this.loaded = true
   }
 
-  private async acquireLock(wait = true, detached = false) {
+  private async acquireLock(
+    wait = true,
+    detached = false,
+    signal?: AbortSignal,
+  ) {
     const observer = nativeLockObserver(this.options.onLockEvent)
     const event = { name: 'write', path: this.options.path, detached }
     observer?.({ ...event, type: 'acquiring' })
     await mkdir(dirname(this.options.path), { recursive: true, mode: 0o700 })
     const deadline = performance.now() + STICKY_ROUTING_LOCK_WAIT_MS
     while (true) {
+      signal?.throwIfAborted()
       const lock = await acquireRefreshFileLock({
         name: 'write',
         path: this.options.path,
         ttlMs: STICKY_ROUTING_LOCK_TTL_MS,
         renew: true,
+      }).catch((error) => {
+        // On Windows, a lock that another process is creating or removing at
+        // this moment can refuse to be read. That is a busy lock.
+        if (isChangingLockRecord(error, this.options.path, 'write')) return null
+        throw error
       })
       if (lock) {
         observer?.({ ...event, type: 'acquired' })
@@ -1163,6 +1428,9 @@ export class StickySessionRouter {
           release: async () => {
             try {
               await lock.release()
+            } catch {
+              // The state is already written, and a lock that can't be removed
+              // expires by itself.
             } finally {
               observer?.({ ...event, type: 'released' })
             }
@@ -1174,7 +1442,7 @@ export class StickySessionRouter {
         throw new Error('Timed out acquiring sticky routing state lock')
       }
       await new Promise((resolve) =>
-        setTimeout(resolve, STICKY_ROUTING_LOCK_POLL_MS),
+        this.setTimeout(resolve, STICKY_ROUTING_LOCK_POLL_MS),
       )
     }
   }
@@ -1293,14 +1561,14 @@ export class StickySessionRouter {
           throw error
         }
       })
-      return true
+      return 'saved'
     } catch {
       // A failed publication keeps its session change pending for a later retry.
       logger.warn('sticky-routing', 'assignment write refused', {
         operation,
         reason: ownershipLost ? 'ownership-lost' : 'storage-unavailable',
       })
-      return false
+      return ownershipLost ? 'ownership-lost' : 'storage-unavailable'
     }
   }
 
@@ -1371,16 +1639,48 @@ export class StickySessionRouter {
     this.options.vaultSeed = seed
   }
 
-  private scheduleTouch(key: string) {
-    const assignment = this.state.assignments[key]
-    if (assignment) this.scheduleChange(key, assignment, 'touch')
-  }
-
   private overlayChanges() {
     for (const [key, change] of this.changes) {
       if (change.assignment)
         this.state.assignments[key] = { ...change.assignment }
       else delete this.state.assignments[key]
+    }
+    this.applyLearnedIdentities(this.state)
+  }
+
+  /**
+   * A used pin that saved only the person takes the organization of the account
+   * it matched. Otherwise a second organization of that person, added later,
+   * would leave it unclear which of the two the pin means.
+   */
+  private learnIdentity(
+    key: string,
+    assignment: StickyRouteAssignment,
+    identity: string | undefined,
+  ) {
+    if (
+      !identity ||
+      !assignment.accountIdentity ||
+      identity.length <= assignment.accountIdentity.length
+    )
+      return
+    assignment.accountIdentity = identity
+    this.learnedIdentities.set(key, {
+      accountId: assignment.accountId,
+      accountIdentity: identity,
+    })
+  }
+
+  private applyLearnedIdentities(state: StickyRouteState) {
+    for (const [key, learned] of this.learnedIdentities) {
+      const pin = state.assignments[key]
+      if (
+        pin?.accountId === learned.accountId &&
+        pin.accountIdentity &&
+        sameAccount(pin.accountIdentity, learned.accountIdentity)
+      )
+        pin.accountIdentity = learned.accountIdentity
+      else this.learnedIdentities.delete(key)
     }
   }
 
@@ -1406,69 +1706,143 @@ export class StickySessionRouter {
     key: string,
     assignment: StickyRouteAssignment | undefined,
     operation: 'touch' | 'assign' | 'delete',
+    basedOn?: { assignment: StickyRouteAssignment | undefined },
   ) {
-    const change = {
+    if (this.closing) return
+    const previous = this.changes.get(key)
+    this.clearTimeout(previous?.timer)
+    const change: StickyRouteChange = {
       assignment: assignment ? { ...assignment } : undefined,
       operation,
+      // Replacing an optimistic change doesn't make it the last saved pin.
+      base: previous ? previous.base : basedOn,
+      attempted: false,
       queued: false,
+      retries: 0,
     }
     this.changes.set(key, change)
     this.overlayChanges()
     this.retryChange(key)
   }
 
-  private retryChange(key: string) {
+  private retryChange(key: string, delayed = false) {
     const change = this.changes.get(key)
-    if (!change || change.queued) return
+    if (!change || change.queued || this.closing) return
+    this.clearTimeout(change.timer)
+    change.timer = undefined
     change.queued = true
+    const replay = change.attempted
+    change.attempted = true
+    let unavailable = false
     void this.enqueuePublication(change.operation, async () => {
-      if (this.changes.get(key) !== change) return
-      const lock = await this.acquireLock(true, true)
+      if (this.changes.get(key) !== change || (delayed && this.closing)) return
+      const signal = delayed ? this.retryShutdown.signal : undefined
       try {
-        const state = await this.readState(lock)
-        // A reset or reassignment may supersede a change while publication waits.
-        if (this.changes.get(key) !== change) return
-        // Re-read under the publication lease and merge only this session, so
-        // another project's pins cannot be overwritten by a request snapshot.
-        if (change.assignment) {
-          if (change.operation === 'touch') {
-            const current = state.assignments[key]
-            if (
-              current?.accountId !== change.assignment.accountId ||
-              current.accountIdentity !== change.assignment.accountIdentity ||
-              current.affinityModelId !== change.assignment.affinityModelId ||
-              current.family !== change.assignment.family
-            ) {
-              if (this.changes.get(key) === change) this.changes.delete(key)
-              return
-            }
-            current.lastSeenAt = Math.max(
-              current.lastSeenAt,
-              change.assignment.lastSeenAt,
-            )
-          } else state.assignments[key] = { ...change.assignment }
-        } else delete state.assignments[key]
-        const saved = await this.writeResolutionState(
-          state,
-          () => lock.assertOwned(),
-          change.operation,
-        )
-        if (saved && this.changes.get(key) === change) this.changes.delete(key)
-      } finally {
-        await lock.release().catch(() => {})
+        // A clear can be queued before this router has read the file. Capture
+        // its starting pin once, without making the caller wait for disk.
+        if (!replay && !change.base)
+          change.base = {
+            assignment: (await this.readState()).assignments[key],
+          }
+        const lock = await this.acquireLock(true, true, signal)
+        try {
+          const state = await this.readState(lock)
+          // A reset or reassignment may supersede a change while publication waits.
+          if (this.changes.get(key) !== change) return
+          const current = state.assignments[key]
+          // Another router may clear or reassign a pin without advancing its timestamp.
+          // Replays only apply to the exact pin (or absence) seen by the decision.
+          if (
+            replay &&
+            (!change.base || !samePin(current, change.base.assignment))
+          ) {
+            this.changes.delete(key)
+            this.loaded = false
+            return
+          }
+          // Re-read under the publication lease and merge only this session, so
+          // another project's pins cannot be overwritten by a request snapshot.
+          if (change.assignment) {
+            if (change.operation === 'touch') {
+              if (
+                current?.accountId !== change.assignment.accountId ||
+                !samePinAccount(current, change.assignment) ||
+                current.affinityModelId !== change.assignment.affinityModelId ||
+                current.family !== change.assignment.family
+              ) {
+                if (this.changes.get(key) === change) this.changes.delete(key)
+                return
+              }
+              current.lastSeenAt = Math.max(
+                current.lastSeenAt,
+                change.assignment.lastSeenAt,
+              )
+            } else state.assignments[key] = { ...change.assignment }
+          } else delete state.assignments[key]
+          this.applyLearnedIdentities(state)
+          const outcome = await this.writeResolutionState(
+            state,
+            () => lock.assertOwned(),
+            change.operation,
+          )
+          if (outcome === 'saved') {
+            for (const [id, { accountIdentity }] of this.learnedIdentities)
+              if (state.assignments[id]?.accountIdentity === accountIdentity)
+                this.learnedIdentities.delete(id)
+            const latest = this.changes.get(key)
+            if (latest === change) this.changes.delete(key)
+            else if (latest && latest.base === change.base)
+              latest.base = { assignment: state.assignments[key] }
+          }
+          unavailable = outcome === 'storage-unavailable'
+        } finally {
+          await lock.release().catch(() => {})
+        }
+      } catch (error) {
+        if (signal?.aborted && error === signal.reason) return
+        unavailable = !(error instanceof InvalidStateRepairError)
+        throw error
       }
     }).finally(() => {
       change.queued = false
+      const delay = STICKY_ROUTING_RETRY_DELAYS[change.retries]
+      if (
+        !unavailable ||
+        delay === undefined ||
+        this.closing ||
+        this.changes.get(key) !== change
+      )
+        return
+      const timer = this.setTimeout(() => {
+        if (change.timer !== timer) return
+        change.timer = undefined
+        if (this.changes.get(key) !== change || this.closing) return
+        change.retries++
+        this.retryChange(key, true)
+      }, delay)
+      change.timer = timer
+      timer.unref()
     })
   }
 
-  /** Wait for owned background publications during host disposal or fixture cleanup. */
+  /** Wait for queued publications, but not a future retry timer. */
   async drain() {
     let pending: Promise<void>
     do {
       pending = this.publicationChain
       await pending
     } while (pending !== this.publicationChain)
+  }
+
+  close(): Promise<void> {
+    if (this.closing) return this.closing
+    for (const change of this.changes.values()) this.clearTimeout(change.timer)
+    const timer = this.setTimeout(
+      () => this.retryShutdown.abort(),
+      STICKY_ROUTING_CLOSE_GRACE_MS,
+    )
+    this.closing = this.drain().finally(() => this.clearTimeout(timer))
+    return this.closing
   }
 
   private selectCandidate(input: {
@@ -1599,21 +1973,16 @@ export class StickySessionRouter {
     const key = sessionKey(input.sessionId)
     const affinityModelId = input.affinityModelId ?? input.modelId
     const matchesAffinity = (assignment: StickyRouteAssignment) =>
-      affinityModelId !== undefined
-        ? assignment.affinityModelId === affinityModelId
-        : assignment.family === input.family
-    const identityForAccount = (accountId: string) => {
-      const identity = input.accountIdentities?.get(accountId)
-      return typeof identity === 'string' &&
-        identity.length > 0 &&
-        identity.trim() === identity
-        ? identity
-        : undefined
-    }
+      stickyRouteMatchesAffinity(assignment, input.family, affinityModelId)
+    const identityForAccount = (accountId: string) =>
+      verifiedStickyRouteIdentity(input.accountIdentities?.get(accountId))
     const matchesAccountIdentity = (assignment: StickyRouteAssignment) => {
       if (!input.accountIdentities) return true
-      const identity = identityForAccount(this.logicalAccountId(assignment))
-      return identity !== undefined && assignment.accountIdentity === identity
+      return stickyRouteMatchesIdentity(
+        assignment,
+        input.accountIdentities.get(this.logicalAccountId(assignment)),
+        input.accountIdentities.values(),
+      )
     }
     const canSelect = (candidate: StickyRouteCandidate) =>
       !input.excludeAccountIds?.has(candidate.accountId) &&
@@ -1643,6 +2012,7 @@ export class StickySessionRouter {
         return undefined
       }
       if (
+        warm.extraUsage ||
         stickyQuotaBlockerInForce({
           quota: warm.quota,
           modelId: input.modelId,
@@ -1731,10 +2101,19 @@ export class StickySessionRouter {
       input.retainAccountIds.has(this.logicalAccountId(cached)) &&
       !input.excludeAccountIds?.has(this.logicalAccountId(cached))
     ) {
-      if (this.now() - cached.lastSeenAt >= STICKY_ROUTING_TOUCH_INTERVAL_MS) {
+      this.learnIdentity(
+        key,
+        cached,
+        identityForAccount(this.logicalAccountId(cached)),
+      )
+      if (
+        !this.changes.has(key) &&
+        this.now() - cached.lastSeenAt >= STICKY_ROUTING_TOUCH_INTERVAL_MS
+      ) {
         commitRequestChange(() => {
+          const base = { assignment: { ...cached } }
           cached.lastSeenAt = this.now()
-          this.scheduleTouch(key)
+          this.scheduleChange(key, cached, 'touch', base)
         })
       }
       commitRequestChange(() => this.retryChange(key))
@@ -1751,7 +2130,9 @@ export class StickySessionRouter {
     const state = structuredClone(this.state)
     const save = (operation: 'touch' | 'delete' | 'assign') => {
       commitRequestChange(() =>
-        this.scheduleChange(key, state.assignments[key], operation),
+        this.scheduleChange(key, state.assignments[key], operation, {
+          assignment: cached && { ...cached },
+        }),
       )
     }
     this.prune(state)
@@ -1764,6 +2145,11 @@ export class StickySessionRouter {
       input.retainAccountIds.has(this.logicalAccountId(current)) &&
       !input.excludeAccountIds?.has(this.logicalAccountId(current))
     ) {
+      this.learnIdentity(
+        key,
+        current,
+        identityForAccount(this.logicalAccountId(current)),
+      )
       current.lastSeenAt = this.now()
       save('touch')
       logChoice(this.logicalAccountId(current))
@@ -1779,9 +2165,21 @@ export class StickySessionRouter {
     if (affinityChanged || identityChanged) {
       delete state.assignments[key]
     }
+    // Keep an eligible pin above, but never let a positive extra-usage weight
+    // compete with included quota for a new placement, even a preferred one.
+    const placementCandidates =
+      candidates.some((candidate) => candidate.extraUsage) &&
+      candidates.some(
+        (candidate) =>
+          !candidate.extraUsage &&
+          stickyRouteCandidateWeight({ ...input, candidate, now: retryNow }) >
+            0,
+      )
+        ? candidates.filter((candidate) => !candidate.extraUsage)
+        : candidates
     const preferred =
       !affinityChanged && !identityChanged && input.preferredAccountId
-        ? candidates.find(
+        ? placementCandidates.find(
             (candidate) =>
               candidate.accountId === input.preferredAccountId &&
               stickyRouteCandidateWeight({
@@ -1798,7 +2196,11 @@ export class StickySessionRouter {
         ? routed
         : (retryPick ??
           preferred ??
-          this.selectCandidate({ ...input, candidates, state }))
+          this.selectCandidate({
+            ...input,
+            candidates: placementCandidates,
+            state,
+          }))
     if (!selected) {
       if (current && !input.preserveOnNoCandidate) {
         delete state.assignments[key]

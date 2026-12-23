@@ -6,20 +6,24 @@ import {
   CLAUDE_HAIKU_5_5_MAX_OUTPUT_TOKENS,
   CLAUDE_HAIKU_5_5_MODEL_ID,
   CLAUDE_HAIKU_5_5_PRICING,
+  CLAUDE_OPUS_SONNET_5_6_MODEL_IDS,
   CLAUDE_SONNET_5_5_CONTEXT_WINDOW,
   CLAUDE_SONNET_5_5_MAX_OUTPUT_TOKENS,
   CLAUDE_SONNET_5_5_MODEL_ID,
   CLAUDE_SONNET_5_5_PRICING,
   defaultAdaptiveEffort,
+  getClaudeModelCapabilities,
   getClaudeModelCatalogue,
   isVaultHosted,
   logger,
   type NativeAccountSnapshot,
   type NativeCustodyClient,
   nativeAccountCanServe,
+  readModelFacts,
   readNativeEnrollmentMode,
   resolveClaudeModelCapabilities,
   sessionCacheActivity,
+  startCatalogTrust,
 } from '@cortexkit/anthropic-auth-core'
 import type {
   Api,
@@ -42,6 +46,7 @@ import {
   isPiLaneStartMessage,
   stripPiLaneStartNonce,
 } from './lane-start.ts'
+import { applyPiModelFacts } from './model-facts.ts'
 import {
   closePiNativeRuntime,
   getPiNativeRuntime,
@@ -53,9 +58,11 @@ import {
   PI_HOSTED_LOGIN_REFUSAL,
   requirePiNativeHostAuth,
 } from './paths.ts'
+import { CORTEXKIT_ANTHROPIC_MESSAGES_API } from './provider-api.ts'
 import type { PiQuotaWaitOptions } from './quota-wait.ts'
 import {
   beginPiPrimaryTurn,
+  clearPiStickyQuotaRefusals,
   clearPiStickyQuotaRetries,
   endPiPrimaryTurn,
   forgetPiMessageThread,
@@ -128,6 +135,8 @@ export default async function cortexKitPiAnthropicAuth(
     quotaWait?: PiQuotaWaitOptions
   } = {},
 ) {
+  startCatalogTrust()
+  const modelFacts = await readModelFacts()
   const storagePath = getPiAccountStoragePath()
   const quotaWait = options.quotaWait
   const native = getPiNativeRuntime(storagePath, {
@@ -248,6 +257,7 @@ export default async function cortexKitPiAnthropicAuth(
     endPiPrimaryTurn(storagePath, sessionId, true)
     if (sessionId) {
       clearPiStickyQuotaRetries(storagePath, sessionId)
+      clearPiStickyQuotaRefusals(storagePath, sessionId)
       effortSessionManagers.delete(sessionId)
       piForkEffortSnapshots.forget(sessionId)
       forgetPiLaneStarts(sessionId)
@@ -263,7 +273,7 @@ export default async function cortexKitPiAnthropicAuth(
   const configuration = {
     name: 'Anthropic (CortexKit OAuth)',
     baseUrl: 'https://api.anthropic.com',
-    api: 'cortexkit-anthropic-messages',
+    api: CORTEXKIT_ANTHROPIC_MESSAGES_API,
     models: [
       ...Object.values(CLAUDE_FABLE_MYTHOS_5_MODEL_SPECS).map((model) => {
         const catalogue = getClaudeModelCatalogue(model.id)
@@ -277,6 +287,31 @@ export default async function cortexKitPiAnthropicAuth(
             input: pricing.input,
             output: pricing.output,
             cacheRead: pricing.cacheRead,
+            cacheWrite: pricing.cacheWrite5m,
+          },
+          contextWindow: catalogue.contextWindow,
+          maxTokens: catalogue.maxOutputTokens,
+        }
+      }),
+      ...CLAUDE_OPUS_SONNET_5_6_MODEL_IDS.map((id) => {
+        const catalogue = getClaudeModelCatalogue(id)
+        const pricing = catalogue.pricing
+        return {
+          id,
+          name: getClaudeModelCapabilities(id).name,
+          reasoning: true,
+          thinkingLevelMap: {
+            off: null,
+            minimal: null,
+            xhigh: 'xhigh',
+            max: 'max',
+          } as const,
+          input: textImageInput(),
+          cost: {
+            input: pricing.input,
+            output: pricing.output,
+            cacheRead: pricing.cacheRead,
+            // Pi bills one-hour cache writes separately, from the input price.
             cacheWrite: pricing.cacheWrite5m,
           },
           contextWindow: catalogue.contextWindow,
@@ -297,7 +332,7 @@ export default async function cortexKitPiAnthropicAuth(
           max: 'max',
         },
         input: textImageInput(),
-        cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 8 },
+        cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
         contextWindow: 1_000_000,
         maxTokens: 128_000,
       },
@@ -419,6 +454,7 @@ export default async function cortexKitPiAnthropicAuth(
         origin,
         (id): Model<Api>['cost'] | undefined =>
           configuration.models.find((candidate) => candidate.id === id)?.cost,
+        modelFacts?.get(`anthropic/${model.id}`)?.output,
       ),
   } satisfies ProviderConfig
 
@@ -465,6 +501,7 @@ export default async function cortexKitPiAnthropicAuth(
         (account) => account.type === 'oauth' && nativeAccountCanServe(account),
       )
     }
+    const models = applyPiModelFacts(configuration.models, modelFacts)
     const provider: Provider = {
       id: 'anthropic',
       name: 'Anthropic (CortexKit Native)',
@@ -486,7 +523,7 @@ export default async function cortexKitPiAnthropicAuth(
         },
       },
       getModels: () =>
-        (configuration.models ?? []).map((model) => ({
+        models.map((model) => ({
           ...model,
           provider: 'anthropic',
           api: configuration.api,

@@ -46,13 +46,15 @@ export async function setUserRefusalFallbackMode(
  * notifications and sidebar hooks, configure the profile/fallback
  * environment, and create an empty migrated fixture unless the caller
  * installs its own. Register once per describe block or test file. Teardown
- * drains the test body's lifetime,
- * or the context's test lifetime when no body lifetime exists, before
- * restoring fetch, Math.random and Date.now.
+ * drains the current case's lifetime before restoring fetch, Math.random and
+ * Date.now.
  */
 export function installLoaderSetup(
   ctx: Opencode1TestContext,
-  { migrateEmptyPool = true } = {},
+  {
+    migrateEmptyPool = true,
+    teardownTimeoutMs,
+  }: { migrateEmptyPool?: boolean; teardownTimeoutMs?: number } = {},
 ) {
   const originalFetch = globalThis.fetch
   const originalRandom = Math.random
@@ -78,25 +80,22 @@ export function installLoaderSetup(
   })
 
   afterEach(async () => {
-    await drainBeforeReset(
-      getBodyLifetime(ctx) ?? ctx.testLifetime,
-      async () => {
-        globalThis.fetch = originalFetch
-        ctx.pluginRuntimeOverrides = {}
-        Math.random = originalRandom
-        Date.now = originalDateNow
-        resetNotificationsForTest()
-        __setInitialSidebarRoutingTestHooks(null)
-        installSidebarStateWriteHooks(null)
-        ctx.testSidebarWriteHooks.clear()
-        ctx.sidebarWriteListeners.clear()
-        delete process.env.OPENCODE_ANTHROPIC_AUTH_DISABLE_PROFILE_HYDRATION
-        await drainSidebarWrites()
-        restoreProcessTestFiles()
-        ctx.tempConfigDir = undefined
-      },
-    )
-  })
+    await drainBeforeReset(ctx.testLifetime, async () => {
+      globalThis.fetch = originalFetch
+      ctx.pluginRuntimeOverrides = {}
+      Math.random = originalRandom
+      Date.now = originalDateNow
+      resetNotificationsForTest()
+      __setInitialSidebarRoutingTestHooks(null)
+      installSidebarStateWriteHooks(null)
+      ctx.testSidebarWriteHooks.clear()
+      ctx.sidebarWriteListeners.clear()
+      delete process.env.OPENCODE_ANTHROPIC_AUTH_DISABLE_PROFILE_HYDRATION
+      await drainSidebarWrites()
+      restoreProcessTestFiles()
+      ctx.tempConfigDir = undefined
+    })
+  }, teardownTimeoutMs)
 
   beforeEach(() => {
     resetClaudeCodeIdentityCachesForTest()

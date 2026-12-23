@@ -2,6 +2,7 @@ import { describe, expect, mock, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import * as filesystem from 'node:fs/promises'
 import { readFile } from 'node:fs/promises'
+import { basename } from 'node:path'
 import * as Core from '@cortexkit/anthropic-auth-core'
 import {
   __setLogTestSink,
@@ -10,9 +11,11 @@ import {
   type LogTestRecord,
   type OAuthAccount,
   type OAuthQuotaSnapshot,
+  RefusalFallbackRoundEngine,
   setLogLevel,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
+import { updateNativeRuntime } from '../../../core/src/native-runtime.ts'
 import type { TestLifetime } from '../../../core/src/tests/test-lifetime.ts'
 import { getSidebarState, getSidebarStateFile } from '../sidebar-state'
 import { getPluginTestHandles } from './plugin-test-handles'
@@ -52,6 +55,14 @@ import {
   setSidebarWriteTestHooks as setSidebarWriteTestHooksWithCtx,
 } from './support/opencode1-test-context.ts'
 import { extractUrl, MESSAGES_URL, QUOTA_URL } from './test-fetch'
+
+// Quota metadata stages beside the runtime file as
+// "<runtime>.native-runtime-metadata.*"; other runtime writes use
+// "<runtime>.native-runtime.*". Compare names, since the metadata writer
+// resolves the folder's canonical path first.
+function isRuntimeStage(path: string, runtime: string) {
+  return basename(path).startsWith(`${basename(runtime)}.native-runtime`)
+}
 
 const testContext = createOpencode1TestContext()
 installOpencode1TestHooks(testContext)
@@ -195,6 +206,643 @@ describe('auth.loader', () => {
       authHeader: 'authorization-bearer' as const,
     }
 
+    for (const scenario of [
+      'backoff with cached zero',
+      'omitted window after reset',
+      'zero with expired reset',
+      'another caller’s poll is the only proof',
+      'a decision’s own poll after joining proves exhaustion',
+      'zero with future reset',
+    ] as const) {
+      test(`OC1 paid poll proof: ${scenario}`, async () => {
+        await useTempAccountFile(harvestStorage([apiFallbackForHeaderTests]))
+        const plugin = await getPlugin()
+        const { quotaManager } = getPluginTestHandles(plugin)
+        const mainId = poolMainIdentity()
+        const lifetime = bodyLifetime()
+        const entered = lifetime.gate()
+        const release = lifetime.gate()
+        const sends: Array<string | null> = []
+        const polls: string[] = []
+        const futureReset = new Date(Date.now() + 3600_000).toISOString()
+        const pastReset = new Date(Date.now() - 60_000).toISOString()
+        let reading = 'seed'
+        let unrelatedPoll: Promise<unknown> | undefined
+        let joinedRemaining: number | undefined
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              const url = extractUrl(input)
+              if (url === QUOTA_URL) {
+                polls.push(reading)
+                if (unrelatedPoll && polls.length === 2)
+                  joinedRemaining =
+                    quotaManager.getMain(mainId)?.quota.five_hour
+                      ?.remainingPercent
+                if (reading === 'backoff')
+                  return new Response('usage refused', { status: 429 })
+                if (reading === 'unrelated') {
+                  entered.open()
+                  await release.wait
+                  reading = 'decision'
+                  return Response.json({
+                    five_hour: { utilization: 100, resets_at: futureReset },
+                  })
+                }
+                if (scenario === 'omitted window after reset')
+                  return Response.json({
+                    five_hour: { utilization: 20, resets_at: futureReset },
+                    ...(reading === 'seed' && {
+                      seven_day: { utilization: 100, resets_at: pastReset },
+                    }),
+                  })
+                return Response.json({
+                  five_hour: {
+                    utilization:
+                      scenario === 'another caller’s poll is the only proof'
+                        ? 20
+                        : 100,
+                    resets_at:
+                      scenario === 'zero with expired reset'
+                        ? pastReset
+                        : futureReset,
+                  },
+                  seven_day: { utilization: 20, resets_at: futureReset },
+                })
+              }
+              const authorization = new Headers(init?.headers).get(
+                'authorization',
+              )
+              sends.push(authorization)
+              if (authorization === 'Bearer header-key')
+                return new Response('ok')
+              if (
+                scenario === 'another caller’s poll is the only proof' ||
+                scenario ===
+                  'a decision’s own poll after joining proves exhaustion'
+              ) {
+                reading = 'unrelated'
+                unrelatedPoll = quotaManager.refreshMain(
+                  mainId,
+                  'sk-ant-oat01-main-access',
+                  undefined,
+                  'admission',
+                )
+                lifetime.trackDetached(unrelatedPoll)
+                await entered.wait
+              }
+              return new Response('primary refused', { status: 429 })
+            },
+          ),
+        ) as unknown as typeof fetch
+        const loader = await plugin.auth.loader(
+          async () => ({ type: 'oauth' as const, ...syntheticMainHostAuth() }),
+          { models: {} },
+        )
+        if (
+          scenario === 'backoff with cached zero' ||
+          scenario === 'omitted window after reset'
+        ) {
+          await quotaManager.refreshMain(mainId, '')
+          const key =
+            scenario === 'omitted window after reset'
+              ? 'seven_day'
+              : 'five_hour'
+          expect(
+            quotaManager.getMain(mainId)?.quota[key]?.remainingPercent,
+          ).toBe(0)
+        }
+        if (scenario === 'backoff with cached zero') {
+          reading = 'backoff'
+          await expect(
+            quotaManager.refreshMain(mainId, ''),
+          ).rejects.toMatchObject({ status: 429 })
+          expect(quotaManager.isBackedOff()).toBe(true)
+        }
+        reading = 'decision'
+        const refresh = quotaManager.refreshMain.bind(quotaManager)
+        const spy = spyOn(quotaManager, 'refreshMain').mockImplementation(
+          (...args) => {
+            const pending = refresh(...args)
+            if (unrelatedPoll && args[4]) release.open()
+            return pending
+          },
+        )
+        lifetime.deferCleanup(() => spy.mockRestore())
+        try {
+          const response = await loader.fetch(MESSAGES_URL, EMPTY_POST)
+          expect(polls).toEqual(
+            scenario === 'backoff with cached zero'
+              ? ['seed', 'backoff']
+              : scenario === 'omitted window after reset'
+                ? ['seed', 'decision']
+                : unrelatedPoll
+                  ? ['unrelated', 'decision']
+                  : ['decision'],
+          )
+          const paid =
+            scenario === 'zero with future reset' ||
+            scenario === 'a decision’s own poll after joining proves exhaustion'
+          if (unrelatedPoll) expect(joinedRemaining).toBe(0)
+          expect(sends).toEqual([
+            'Bearer sk-ant-oat01-main-access',
+            ...(paid ? ['Bearer header-key'] : []),
+          ])
+          expect(response.status).toBe(paid ? 200 : 429)
+          expect(await response.text()).toBe(paid ? 'ok' : 'primary refused')
+        } finally {
+          release.open()
+        }
+      })
+    }
+
+    for (const scenario of [
+      'an ordinary caller shares the first poll',
+      'the account generation changes during the first poll',
+      'a shared 401 does not prevent a proof poll',
+    ] as const) {
+      test(`OC1 quota retry guard: ${scenario}`, async () => {
+        const entered = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const starts: number[] = []
+        const proofReplies: Array<number | undefined> = []
+        const start = 1_800_000_000_000
+        const resetsAt = new Date(start + 3_600_000).toISOString()
+        let now = start
+        const manager = new Core.QuotaManager({
+          storage: null,
+          now: () => now,
+          pauseBetweenQuotaCalls: async (ms) => {
+            now += ms
+          },
+          fetchImpl: Object.assign(
+            async () => {
+              starts.push(now)
+              const first = starts.length === 1
+              if (first) {
+                entered.resolve()
+                await release.promise
+                if (scenario === 'a shared 401 does not prevent a proof poll')
+                  return new Response('quota request refused', { status: 401 })
+              }
+              return Response.json({
+                five_hour: {
+                  utilization: first ? 10 : 80,
+                  resets_at: resetsAt,
+                },
+              })
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        })
+        const account = 'proof-main'
+        const credential = 'synthetic-quota-credential'
+        manager.setMainQuotaAccountIdentity(account)
+        const first = manager.refreshMainWithMetadata(account, credential)
+        const calls: Promise<unknown>[] = [first]
+        try {
+          expect(
+            await Promise.race([
+              entered.promise.then(() => 'fetching'),
+              first.then(() => 'settled'),
+            ]),
+          ).toBe('fetching')
+          const proof = manager.refreshMainWithMetadata(
+            account,
+            credential,
+            manager.getMainQuotaIdentityGeneration(),
+            'admission',
+            (reply) => proofReplies.push(reply.five_hour?.remainingPercent),
+          )
+          calls.push(proof)
+          const ordinary =
+            scenario === 'an ordinary caller shares the first poll'
+              ? manager.refreshMainWithMetadata(account, credential)
+              : undefined
+          if (ordinary) calls.push(ordinary)
+          const settled = Promise.allSettled(calls)
+          if (
+            scenario === 'the account generation changes during the first poll'
+          )
+            manager.setMainQuotaAccountIdentity(account, true, true)
+          release.resolve()
+          await settled
+
+          if (
+            scenario === 'the account generation changes during the first poll'
+          ) {
+            await expect(first).resolves.toBeDefined()
+            await expect(proof).rejects.toThrow(
+              'Main quota identity changed before refresh',
+            )
+            expect(starts).toEqual([start])
+            expect(proofReplies).toEqual([])
+          } else {
+            if (ordinary) {
+              const firstReading = {
+                quota: { five_hour: { remainingPercent: 90 } },
+              }
+              await expect(first).resolves.toMatchObject(firstReading)
+              await expect(ordinary).resolves.toMatchObject(firstReading)
+            } else {
+              await expect(first).rejects.toThrow()
+              await expect(first).rejects.toMatchObject({ status: 401 })
+            }
+            await expect(proof).resolves.toMatchObject({ fetched: true })
+            expect(starts).toEqual([start, start + 1_000])
+            expect(proofReplies).toEqual([20])
+          }
+        } finally {
+          release.resolve()
+          await Promise.allSettled(calls)
+          manager.close()
+        }
+      })
+    }
+
+    for (const secondUtilization of [100, 20]) {
+      test(`OC1 polls again after the first paid key refuses (second utilization ${secondUtilization}%)`, async () => {
+        await useTempAccountFile(
+          harvestStorage([
+            apiFallbackForHeaderTests,
+            {
+              ...apiFallbackForHeaderTests,
+              id: 'second-api',
+              apiKey: 'second-key',
+            },
+          ]),
+        )
+        const events: string[] = []
+        const reset = new Date(Date.now() + 3600_000).toISOString()
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              if (extractUrl(input) === QUOTA_URL) {
+                const utilization = events.includes('first paid key')
+                  ? secondUtilization
+                  : 100
+                events.push(`poll: ${utilization}%`)
+                return Response.json({
+                  five_hour: { utilization, resets_at: reset },
+                })
+              }
+              switch (new Headers(init?.headers).get('authorization')) {
+                case 'Bearer header-key':
+                  events.push('first paid key')
+                  return new Response('first key refused', { status: 429 })
+                case 'Bearer second-key':
+                  events.push('second paid key')
+                  return new Response('second key served')
+                default:
+                  events.push('main')
+                  return new Response('main refused', { status: 429 })
+              }
+            },
+          ),
+        ) as unknown as typeof fetch
+        const plugin = await getPlugin()
+        const loader = await plugin.auth.loader(
+          async () => ({ type: 'oauth' as const, ...syntheticMainHostAuth() }),
+          { models: {} },
+        )
+        const response = await loader.fetch(MESSAGES_URL, EMPTY_POST)
+        expect(events).toEqual([
+          'main',
+          'poll: 100%',
+          'first paid key',
+          `poll: ${secondUtilization}%`,
+          ...(secondUtilization === 100 ? ['second paid key'] : []),
+        ])
+        expect(response.status).toBe(secondUtilization === 100 ? 200 : 429)
+        expect(await response.text()).toBe(
+          secondUtilization === 100 ? 'second key served' : 'first key refused',
+        )
+      })
+    }
+
+    for (const paidConfigured of [true, false]) {
+      test(`OC1 sticky migration handles a newly usable subscription (paid configured: ${paidConfigured})`, async () => {
+        const lifetime = bodyLifetime()
+        let now = Date.now()
+        const clock = spyOn(Date, 'now').mockImplementation(() => now)
+        lifetime.deferCleanup(() => clock.mockRestore())
+        const reset = new Date(now + 3600_000).toISOString()
+        const quota = (remainingPercent: number) => ({
+          source: 'poll' as const,
+          checkedAt: now,
+          five_hour: {
+            checkedAt: now,
+            resetsAt: reset,
+            usedPercent: 100 - remainingPercent,
+            remainingPercent,
+          },
+          seven_day: { checkedAt: now, usedPercent: 0, remainingPercent: 100 },
+        })
+        const storage = createFallbackStorage({
+          routing: { mode: 'sticky-balanced' },
+        })
+        storage.accounts = storage.accounts.map((account) =>
+          account.type === 'oauth' ? { ...account, quota: quota(0) } : account,
+        )
+        if (paidConfigured) storage.accounts.push(apiFallbackForHeaderTests)
+        Object.assign(storage.quota!, {
+          mainQuota: quota(80),
+          mainQuotaCheckedAt: now,
+        })
+        await useTempAccountFile(bindPoolAccounts(storage))
+
+        const sends: Array<string | null> = []
+        let refreshedBackup = false
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              const authorization = new Headers(init?.headers).get(
+                'authorization',
+              )
+              if (extractUrl(input) === QUOTA_URL) {
+                const backup =
+                  authorization === 'Bearer sk-ant-oat01-fallback-access'
+                if (backup && sends.length) refreshedBackup = true
+                const hasRoom = backup ? sends.length > 0 : sends.length === 0
+                return Response.json({
+                  five_hour: {
+                    utilization: hasRoom ? 20 : 100,
+                    resets_at: reset,
+                  },
+                  seven_day: { utilization: 0 },
+                })
+              }
+              sends.push(authorization)
+              if (authorization === 'Bearer sk-ant-oat01-main-access') {
+                // The backup's old reading no longer counts as fresh on migration.
+                now += 6 * 60_000
+                return new Response('main refused', { status: 429 })
+              }
+              return new Response('fallback served')
+            },
+          ),
+        ) as unknown as typeof fetch
+        const plugin = await getPlugin()
+        const { quotaManager } = getPluginTestHandles(plugin)
+        const proofPoll = spyOn(quotaManager, 'refreshMain')
+        lifetime.deferCleanup(() => proofPoll.mockRestore())
+        const loader = await plugin.auth.loader(
+          async () => ({ type: 'oauth' as const, ...syntheticMainHostAuth() }),
+          { models: {} },
+        )
+        const response = await loader.fetch(MESSAGES_URL, {
+          ...EMPTY_POST,
+          headers: { 'x-session-affinity': 'ses_sticky_paid_migration' },
+        })
+        await response.text()
+        expect(refreshedBackup).toBe(true)
+        expect(sends).toEqual([
+          'Bearer sk-ant-oat01-main-access',
+          ...(paidConfigured ? ['Bearer sk-ant-oat01-fallback-access'] : []),
+        ])
+        expect(proofPoll.mock.calls.filter((args) => args[4])).toHaveLength(0)
+        if (paidConfigured) expect(response.status).toBe(200)
+      })
+    }
+
+    for (const change of [
+      'newer room',
+      'discarded save',
+      'vault enrollment',
+    ] as const) {
+      const name =
+        change === 'vault enrollment'
+          ? 'OC1 blocks a paid send if custody changes during request preparation'
+          : `OC1 sends on its paid poll despite ${change}`
+      test(name, async () => {
+        await useTempAccountFile(harvestStorage([apiFallbackForHeaderTests]))
+        const lifetime = bodyLifetime()
+        let discardedSave = false
+        if (change === 'discarded save') {
+          const factory = Core.createNativeAccountRuntime
+          const factorySpy = spyOn(
+            Core,
+            'createNativeAccountRuntime',
+          ).mockImplementation((options) => {
+            const runtime = factory(options)
+            const publish = runtime.publishLocal.bind(runtime)
+            runtime.publishLocal = (subject, patch, signal) => {
+              if (patch.quota?.source !== 'poll')
+                return publish(subject, patch, signal)
+              discardedSave = true
+              return Promise.resolve(false)
+            }
+            const authorize = runtime.authorizeApi.bind(runtime)
+            runtime.authorizeApi = async (...args) => {
+              await runtime.drainQuotaPublications()
+              quotaManager.clearMain()
+              return authorize(...args)
+            }
+            return runtime
+          })
+          lifetime.deferCleanup(() => factorySpy.mockRestore())
+        }
+        const plugin = await getPlugin()
+        const { quotaManager } = getPluginTestHandles(plugin)
+        const entered = lifetime.gate()
+        const release = lifetime.gate()
+        const events: string[] = []
+        let now = Date.now()
+        const clock = spyOn(Date, 'now').mockImplementation(() => now)
+        lifetime.deferCleanup(() => clock.mockRestore())
+        const reset = new Date(now + 3600_000).toISOString()
+        let room = false
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              if (extractUrl(input) === QUOTA_URL) {
+                events.push(room ? 'poll: room' : 'poll: exhausted')
+                return Response.json({
+                  five_hour: {
+                    utilization: room ? 20 : 100,
+                    resets_at: reset,
+                  },
+                })
+              }
+              if (
+                new Headers(init?.headers).get('authorization') ===
+                'Bearer header-key'
+              ) {
+                events.push('paid')
+                return new Response('paid')
+              }
+              events.push('main')
+              return new Response('primary refused', { status: 429 })
+            },
+          ),
+        ) as unknown as typeof fetch
+        const loader = await plugin.auth.loader(
+          async () => ({
+            type: 'oauth' as const,
+            ...syntheticMainHostAuth(),
+          }),
+          { models: {} },
+        )
+        if (change !== 'discarded save') {
+          const loadThinking = RefusalFallbackRoundEngine.prototype.loadThinking
+          const hold = spyOn(
+            RefusalFallbackRoundEngine.prototype,
+            'loadThinking',
+          ).mockImplementation(async function (
+            this: RefusalFallbackRoundEngine,
+            sessionId,
+          ) {
+            if (events.at(-1) === 'poll: exhausted') {
+              entered.open()
+              await release.wait
+            }
+            return loadThinking.call(this, sessionId)
+          })
+          lifetime.deferCleanup(() => hold.mockRestore())
+        }
+        const send = (): Promise<Response> =>
+          loader.fetch(MESSAGES_URL, {
+            method: 'POST',
+            headers: {
+              'x-session-affinity': 'ses_paid_decision',
+              'x-cortexkit-request-class': 'main',
+            },
+            body: JSON.stringify({
+              model: 'claude-opus-4-8',
+              max_tokens: 64,
+              messages: [{ role: 'user', content: 'new question' }],
+            }),
+          })
+        const pending = send()
+        lifetime.trackDetached(Promise.allSettled([pending]))
+        if (change !== 'discarded save') {
+          try {
+            await entered.wait
+            expect(events).toEqual(['main', 'poll: exhausted'])
+            if (change === 'vault enrollment') {
+              const pool = testContext.migratedPool
+              if (!pool) throw new Error('Missing serving pool')
+              await filesystem.writeFile(
+                pool.enrollmentPath,
+                JSON.stringify({
+                  token: 'ab'.repeat(32),
+                  token_generation: 1,
+                }),
+                { mode: 0o600 },
+              )
+            } else {
+              room = true
+              now += 1_000
+              await quotaManager.refreshMain(poolMainIdentity(), '')
+              expect(
+                quotaManager.getMain(poolMainIdentity())?.quota.five_hour
+                  ?.remainingPercent,
+              ).toBe(80)
+            }
+          } finally {
+            release.open()
+          }
+        }
+        if (change === 'vault enrollment') {
+          await expect(pending).rejects.toMatchObject({
+            code: 'route-unavailable',
+          })
+          expect(events).toEqual(['main', 'poll: exhausted'])
+          return
+        }
+        expect(await (await pending).text()).toBe('paid')
+        if (change === 'discarded save') {
+          expect(discardedSave).toBe(true)
+          expect(events).toEqual(['main', 'poll: exhausted', 'paid'])
+        } else {
+          expect(events).toEqual([
+            'main',
+            'poll: exhausted',
+            'poll: room',
+            'paid',
+          ])
+          const second = await send()
+          expect(second.status).toBe(429)
+          expect(await second.text()).toBe('primary refused')
+          expect(events.slice(4)).toEqual(['main', 'poll: room'])
+        }
+      })
+    }
+
+    for (const restriction of [
+      'refresh backoff',
+      'permanent refresh refusal',
+    ]) {
+      test(`OC1 replacement main clears ${restriction}`, async () => {
+        await useTempAccountFile(harvestStorage())
+        const paths = testContext.migratedPool?.paths
+        if (!paths) throw new Error('Missing serving pool')
+        const replacement = {
+          ...syntheticMainHostAuth(),
+          access: ['sk', 'ant', 'oat01', 'replacement-main'].join('-'),
+          refresh: 'replacement-main-refresh',
+        }
+        const sends: Array<string | null> = []
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              if (new URL(extractUrl(input)).pathname === '/v1/messages')
+                sends.push(new Headers(init?.headers).get('authorization'))
+              return new Response('served')
+            },
+          ),
+        ) as unknown as typeof fetch
+        const runtime = createNativeAccountRuntime({ paths, host: 'opencode' })
+        try {
+          const loader = await loadFetch()
+          expect((await runtime.authorizeLocal('main')).status).toBe('usable')
+          const old = requireKnownPoolSubject(
+            await runtime.captureLocalSubject('main'),
+          )
+          const permanent = restriction === 'permanent refresh refusal'
+          const checkedAt = Date.now()
+          const nextRetryAt = checkedAt + 60_000
+          await updateNativeRuntime(paths.runtime, paths.storageId, (state) => {
+            const entry = state.accounts[old.binding.rowId]
+            if (!entry) throw new Error('Missing main runtime entry')
+            entry.lastRefreshError = {
+              message: 'Local refresh failed',
+              credentialFingerprint: old.credentialFingerprint,
+              accountIdentity: old.binding.identity,
+              permanent,
+              status: permanent ? 400 : 429,
+              checkedAt,
+              ...(permanent ? {} : { nextRetryAt, retryCount: 1 }),
+            }
+            return state
+          })
+          const prior = (await runtime.read()).accounts.find(
+            ({ id }) => id === 'main',
+          )
+          if (permanent) expect(prior?.localAuthDecline).toBe('invalid-grant')
+          else expect(prior?.localRefreshBackoffUntil).toBe(nextRetryAt)
+
+          await replacePoolMainLogin(replacement, { sameAccount: true })
+          const current = await runtime.captureLocalSubject('main')
+          expect(current.binding.identity).toBe(old.binding.identity)
+          expect(current.binding.credentialEpoch).toBeGreaterThan(
+            old.binding.credentialEpoch,
+          )
+          const admitted = (await runtime.read()).accounts.find(
+            ({ id }) => id === 'main',
+          )
+          expect(admitted?.localAuthDecline).toBeUndefined()
+          expect(admitted?.localRefreshBackoffUntil).toBeUndefined()
+          const response = await loader.fetch(MESSAGES_URL, EMPTY_POST)
+          expect(response.status).toBe(200)
+          expect(await response.text()).toBe('served')
+          expect(sends).toEqual([`Bearer ${replacement.access}`])
+        } finally {
+          await runtime.close()
+        }
+      })
+    }
+
     for (const exhausted of [true, false]) {
       test(`pending seven-day poll ${exhausted ? 'confirms general exhaustion for paid fallback' : 'with quota left cannot license paid fallback'} while runtime sync is held`, async () => {
         await useTempAccountFile(
@@ -219,16 +867,22 @@ describe('auth.loader', () => {
         })
         lifetime.deferCleanup(() => factorySpy.mockRestore())
         const authorizations: Array<string | null> = []
+        let polls = 0
         globalThis.fetch = mock(
           withNativeAdmission(
             (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-              if (extractUrl(input) === QUOTA_URL)
+              if (extractUrl(input) === QUOTA_URL) {
+                polls++
                 return Promise.resolve(
                   Response.json({
                     five_hour: { utilization: 20 },
-                    seven_day: { utilization: exhausted ? 100 : 20 },
+                    seven_day: {
+                      utilization: exhausted ? 100 : 20,
+                      resets_at: new Date(Date.now() + 3600_000).toISOString(),
+                    },
                   }),
                 )
+              }
               authorizations.push(
                 new Headers(init?.headers).get('authorization'),
               )
@@ -246,7 +900,7 @@ describe('auth.loader', () => {
         const openSpy = spyOn(filesystem, 'open').mockImplementation(
           async (path, flags, mode) => {
             const file = await realOpen(path, flags, mode)
-            if (String(path).startsWith(`${runtimePath}.native-runtime.`)) {
+            if (isRuntimeStage(String(path), runtimePath)) {
               const sync = file.sync.bind(file)
               file.sync = async () => {
                 const staged: {
@@ -275,6 +929,7 @@ describe('auth.loader', () => {
         expect(authorizations).toEqual([
           exhausted ? 'Bearer header-key' : 'Bearer sk-ant-oat01-main-access',
         ])
+        expect(polls).toBe(exhausted ? 2 : 1)
         // Polls replace the per-account entry also used by response headers.
         // Its exhaustion flag must mean no five-hour or seven-day quota remains;
         // rounding a display to 100% is not permission to spend on an API key.
@@ -294,9 +949,19 @@ describe('auth.loader', () => {
       )
       const pause = pauseHeaderPublication()
       const authorizations: Array<string | null> = []
+      let polls = 0
       globalThis.fetch = mock(
         withNativeAdmission(
           (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            if (extractUrl(input) === QUOTA_URL) {
+              polls++
+              return Response.json({
+                five_hour: {
+                  utilization: 100,
+                  resets_at: new Date(Date.now() + 3600_000).toISOString(),
+                },
+              })
+            }
             if (extractUrl(input).includes('/claude_cli/bootstrap'))
               return Promise.resolve(
                 Response.json({
@@ -343,7 +1008,11 @@ describe('auth.loader', () => {
           'Bearer sk-ant-oat01-main-access',
           'Bearer header-key',
         ])
-        expect((await readAccountStorage())?.quota?.mainQuota).toBeUndefined()
+        expect(polls).toBe(1)
+        expect(
+          getPluginTestHandles(plugin).quotaManager.getMain(poolMainIdentity())
+            ?.quota.source,
+        ).toBe('poll')
       } finally {
         pause.release.open()
         await Promise.allSettled(pause.operations)
@@ -671,60 +1340,73 @@ describe('auth.loader', () => {
       expect(state.main.quota.accountIdentity).toBe(poolMainIdentity())
     })
 
-    test('fresh header exhaustion licenses API-key fallback on the next request', async () => {
-      await useTempAccountFile(
-        createFallbackStorage({
-          routing: { mode: 'fallback-first' },
-          accounts: [
-            {
-              id: 'kie-opus',
-              type: 'api',
-              apiKey: 'kie-key',
-              baseURL: 'https://api.kie.ai/claude',
-              authHeader: 'authorization-bearer',
-            },
-          ],
-          quota: { enabled: false },
-        }),
-      )
-      const authorizations: Array<string | null> = []
-      globalThis.fetch = mock(
-        withNativeAdmission(
-          (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-            if (extractUrl(input).includes('/claude_cli/bootstrap'))
+    for (const exhausted of [true, false]) {
+      test(`fresh header exhaustion needs poll proof for API-key fallback (confirmed: ${exhausted})`, async () => {
+        await useTempAccountFile(
+          createFallbackStorage({
+            routing: { mode: 'fallback-first' },
+            accounts: [
+              {
+                id: 'kie-opus',
+                type: 'api',
+                apiKey: 'kie-key',
+                baseURL: 'https://api.kie.ai/claude',
+                authHeader: 'authorization-bearer',
+              },
+            ],
+            quota: { enabled: false },
+          }),
+        )
+        const authorizations: Array<string | null> = []
+        let polls = 0
+        globalThis.fetch = mock(
+          withNativeAdmission(
+            (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              if (extractUrl(input) === QUOTA_URL) {
+                polls++
+                return Response.json({
+                  five_hour: {
+                    utilization: exhausted ? 100 : 20,
+                    resets_at: new Date(Date.now() + 3600_000).toISOString(),
+                  },
+                })
+              }
+              if (extractUrl(input).includes('/claude_cli/bootstrap'))
+                return Promise.resolve(
+                  Response.json({
+                    oauth_account: { account_uuid: poolMainIdentity() },
+                  }),
+                )
+              const authorization = new Headers(init?.headers).get(
+                'authorization',
+              )
+              authorizations.push(authorization)
               return Promise.resolve(
-                Response.json({
-                  oauth_account: { account_uuid: poolMainIdentity() },
+                new Response('ok', {
+                  headers:
+                    authorization === 'Bearer sk-ant-oat01-main-access'
+                      ? {
+                          ...quotaHeaders,
+                          'anthropic-ratelimit-unified-5h-utilization': '1',
+                        }
+                      : undefined,
                 }),
               )
-            const authorization = new Headers(init?.headers).get(
-              'authorization',
-            )
-            authorizations.push(authorization)
-            return Promise.resolve(
-              new Response('ok', {
-                headers:
-                  authorization === 'Bearer sk-ant-oat01-main-access'
-                    ? {
-                        ...quotaHeaders,
-                        'anthropic-ratelimit-unified-5h-utilization': '1',
-                      }
-                    : undefined,
-              }),
-            )
-          },
-        ),
-      ) as unknown as typeof fetch
-      const result = await loadFetch()
+            },
+          ),
+        ) as unknown as typeof fetch
+        const result = await loadFetch()
 
-      await result.fetch(MESSAGES_URL, EMPTY_POST)
-      await result.fetch(MESSAGES_URL, EMPTY_POST)
+        await result.fetch(MESSAGES_URL, EMPTY_POST)
+        await result.fetch(MESSAGES_URL, EMPTY_POST)
 
-      expect(authorizations).toEqual([
-        'Bearer sk-ant-oat01-main-access',
-        'Bearer kie-key',
-      ])
-    })
+        expect(authorizations).toEqual([
+          'Bearer sk-ant-oat01-main-access',
+          exhausted ? 'Bearer kie-key' : 'Bearer sk-ant-oat01-main-access',
+        ])
+        expect(polls).toBe(1)
+      })
+    }
 
     test('stale header exhaustion does not license API-key fallback', async () => {
       const checkedAt = Date.now() - 60 * 60 * 1000
@@ -1046,15 +1728,38 @@ describe('auth.loader', () => {
           },
         ),
       ) as unknown as typeof fetch
-      const result = await loadFetch(() => liveAccessToken)
-      const records: LogTestRecord[] = []
-      __setLogTestSink((record) => records.push(record))
-      setLogLevel('debug')
-      const responsePromise = result.fetch(MESSAGES_URL, EMPTY_POST)
+      const plugin = await getPlugin()
+      let responsePromise: Promise<Response> | undefined
       try {
+        const result = await plugin.auth.loader(
+          () =>
+            Promise.resolve({
+              type: 'oauth' as const,
+              access: liveAccessToken,
+              refresh: 'main-refresh',
+              expires: Date.now() + 100000,
+            }),
+          { models: {} },
+        )
+        const published = Promise.withResolvers<LogTestRecord>()
+        __setLogTestSink((record) => {
+          if (
+            record.channel === 'quota' &&
+            (record.message === 'harvested response quota' ||
+              record.message === 'native quota publication refused' ||
+              record.message === 'discarded pending response quota')
+          )
+            published.resolve(record)
+        })
+        setLogLevel('debug')
+        const pending: Promise<Response> = result.fetch(
+          MESSAGES_URL,
+          EMPTY_POST,
+        )
+        responsePromise = pending
         await Promise.race([
           requestStarted.wait,
-          responsePromise.then(() => {
+          pending.then(() => {
             throw new Error('Expected a held main model request')
           }),
         ])
@@ -1104,45 +1809,42 @@ describe('auth.loader', () => {
           reader.close()
         }
         releaseResponse.open()
-        await responsePromise
-        const state = await waitForState(
-          (value) => value.main?.quota?.source === 'headers',
+        await pending
+        expect((await published.promise).message).toBe(
+          'harvested response quota',
         )
-        const reloaded = await readAccountStorage()
-        await waitForLogRecord(
-          records,
-          (record) =>
-            record.channel === 'quota' &&
-            record.message === 'harvested response quota',
-          'published refreshed-main quota log',
-        )
-        expect(
-          records.some(
-            (record) =>
-              record.channel === 'quota' &&
-              record.message === 'harvested response quota',
-          ),
-        ).toBe(true)
-        expect(requestAuthorizations[0]).toBe(
-          'Bearer sk-ant-oat01-old-main-access',
-        )
-        expect(state.main.quota.five_hour.usedPercent).toBe(78)
-        expect(state.main.quota.accountIdentity).toBe(syntheticMainAccountUuid)
-        expect(state.main.quotaToken).toBeUndefined()
-        expect(reloaded?.quota?.mainQuota?.five_hour?.usedPercent).toBe(78)
-        expect(reloaded?.quota?.mainQuota?.accountIdentity).toBe(
-          syntheticMainAccountUuid,
-        )
-        // In the policy view, mainQuotaToken is an account UUID, not a token.
-        expect(reloaded?.quota?.mainQuotaToken).toBe(syntheticMainAccountUuid)
-        expect(JSON.stringify(reloaded)).not.toContain(initialAuth.access)
-        expect(JSON.stringify(reloaded)).not.toContain(liveAccessToken)
       } finally {
         releaseResponse.open()
-        await Promise.allSettled([responsePromise])
-        __setLogTestSink(null)
-        setLogLevel('info')
+        try {
+          if (responsePromise) await Promise.allSettled([responsePromise])
+          // Flush accepted publications before reading disk. Teardown must not
+          // dispose this plugin again.
+          testContext.livePlugins.delete(plugin)
+          await plugin.dispose()
+        } finally {
+          __setLogTestSink(null)
+          setLogLevel('info')
+        }
       }
+      const state = await readNativeRuntimeState()
+      const reloaded = await readAccountStorage()
+      expect(requestAuthorizations[0]).toBe(
+        'Bearer sk-ant-oat01-old-main-access',
+      )
+      expect(state.main?.quota).toMatchObject({
+        source: 'headers',
+        five_hour: { usedPercent: 78 },
+        accountIdentity: syntheticMainAccountUuid,
+      })
+      expect(state.main).not.toHaveProperty('quotaToken')
+      expect(reloaded?.quota?.mainQuota?.five_hour?.usedPercent).toBe(78)
+      expect(reloaded?.quota?.mainQuota?.accountIdentity).toBe(
+        syntheticMainAccountUuid,
+      )
+      // Despite its name, mainQuotaToken stores the account UUID.
+      expect(reloaded?.quota?.mainQuotaToken).toBe(syntheticMainAccountUuid)
+      expect(JSON.stringify(reloaded)).not.toContain(initialAuth.access)
+      expect(JSON.stringify(reloaded)).not.toContain(liveAccessToken)
     })
 
     test('fallback header push persists after access-token rotation for the same account', async () => {

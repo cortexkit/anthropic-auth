@@ -11,6 +11,16 @@ const messagesURL = new URL(MESSAGES_URL)
 
 export type TestFetchInput = Parameters<typeof globalThis.fetch>[0]
 
+export function exhaustedQuotaReply() {
+  return Response.json({
+    five_hour: {
+      utilization: 100,
+      resets_at: new Date(Date.now() + 3600_000).toISOString(),
+    },
+    seven_day: { utilization: 50 },
+  })
+}
+
 export function extractUrl(input: TestFetchInput): string {
   const parsed = fetchUrl(input)
   if (parsed) return parsed.href

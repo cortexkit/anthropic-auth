@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import { chmod, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -6,16 +8,52 @@ import {
   packedHostNpmCache,
 } from '../../opencode/src/tests/support/packed-host-install'
 import { fixtureSource, toolChunkTimeoutMs } from './mock-refusal'
-import { spawnOpencode } from './opencode-runner'
+import { hostPlatformEnv, spawnOpencode } from './opencode-runner'
 import { fixturePolicy } from './refusal-fixture-policy'
 import { newerPrimaryControl } from './refusal-newer-primary'
 
 export const repo = resolve(import.meta.dir, '../../..')
 export const hosts = {
   oc1: { pkg: 'opencode-ai', version: '1.19.6', bin: 'opencode' },
-  oc2: { pkg: '@opencode/cli', version: '2.3.2', bin: 'opencode' },
+  oc2: { pkg: '@opencode/cli', version: '2.6.6', bin: 'opencode' },
   pi: { pkg: '@earendil-works/pi-coding-agent', version: '1.6.0', bin: 'pi' },
 } as const
+const oc2PlatformPackages = {
+  '2.6.6': {
+    x64: {
+      integrity:
+        'sha512-Hf7kfkEGVWB4DVRNYoVuGv6kGZXOeRmyeQQEoRJC1Y8ucGrxjlrdIg5TH8ovSnjq1v/y3PBG3lQolvMNbyVjwA==',
+      sha256:
+        '5328c4344c275168580a3c44657079ecfa4edd5d63602cf98acd3aec76463134',
+    },
+    arm64: {
+      integrity:
+        'sha512-fRVjNMeXr2wWKay90Zb31FAZQmTawM3Izwd3jOMA/FB2cF1zqfHd9ScaC6udfoay2drUxFhXqHGzj4y7P7OcrQ==',
+      sha256:
+        'd5eb9afd279ce040003a899e31dbd872a8cd8c48af4310d259f771623f461712',
+    },
+  },
+  '2.4.3': {
+    x64: {
+      integrity:
+        'sha512-omqmwxOaacxdw7hsHRZ2d7MX6ivX0iUUBX3WxUIrCXwcliFW9xcnkj86Mn+Cd4PMnc1ACqMKDcOJKjVEIO8NaA==',
+      sha256:
+        'a96b460eb050b92ae49ab6598d6652790870c8e211c325ad907f89ebd54ea184',
+    },
+    arm64: {
+      integrity:
+        'sha512-oDzDRdet9y+pKrhpKpbLxBgijo21QmnrXyj5FpkZYCrnCa/vU1Jq9dVDJDpX1iggM4vn0TRbwUvE4CzlxwgcgA==',
+      sha256:
+        'fc5b7d0be9244aa524cc462a9680206199ee1495f86f697c755168af7b9f48c9',
+    },
+  },
+} as const
+
+// npm resolves each host's dependencies from packages published before this
+// time. Without it, a dependency published minutes before a run can be picked
+// while its tarball is not yet downloadable, and the install fails with a 404.
+// Move it forward when a host version above is raised past it.
+const RESOLVE_BEFORE = '2026-11-21T00:00:00Z'
 export type Host = keyof typeof hosts
 export type Env = Record<string, string>
 
@@ -25,12 +63,19 @@ export function requireHostEnv(env: Env, key: string) {
   return value
 }
 
-export function hostEnv(root: string) {
-  return isolatedPackedHostEnv(root, {
+export async function hostEnv(root: string) {
+  const env = await isolatedPackedHostEnv(root, {
     path: process.env.PATH ?? '/usr/bin:/bin',
     password: 'refusal-local-server-only',
     npmCache: packedHostNpmCache(repo),
   })
+  return {
+    ...env,
+    ...hostPlatformEnv(
+      requireHostEnv(env, 'HOME'),
+      requireHostEnv(env, 'TMPDIR'),
+    ),
+  }
 }
 
 export async function run(
@@ -68,18 +113,78 @@ export async function mustRun(
   return result.stdout
 }
 
-export async function installHost(host: Host, root: string) {
-  const { pkg, version, bin } = hosts[host]
-  const dir = join(root, host)
-  const env = await hostEnv(dir)
-  await writeFile(join(dir, 'package.json'), JSON.stringify({ private: true }))
+async function installOc2(
+  dir: string,
+  env: Env,
+  version: keyof typeof oc2PlatformPackages,
+) {
+  const { platform, arch } = process
+  if (platform !== 'linux' || (arch !== 'x64' && arch !== 'arm64'))
+    throw new Error(
+      `OpenCode 2 refusal fixture does not support ${platform}/${arch}`,
+    )
+  const { integrity, sha256 } = oc2PlatformPackages[version][arch]
+  const pkg = `@opencode/cli-linux-${arch}`
+  // npm verifies the tarball against the lockfile integrity. Install the
+  // platform binary directly so no wrapper postinstall can select another one.
   await mustRun(
-    ['npm', 'install', '--no-audit', '--no-fund', `${pkg}@${version}`],
+    [
+      'npm',
+      'install',
+      '--no-audit',
+      '--no-fund',
+      '--ignore-scripts',
+      `${pkg}@${version}`,
+    ],
     dir,
     env,
     120_000,
   )
-  const executable = join(dir, 'node_modules/.bin', bin)
+  const lock = JSON.parse(
+    await readFile(join(dir, 'package-lock.json'), 'utf8'),
+  )
+  const path = `node_modules/${pkg}`
+  if (lock.packages?.[path]?.integrity !== integrity)
+    throw new Error(`Tarball integrity mismatch for ${pkg}@${version}`)
+  const executable = join(dir, path, 'bin', hosts.oc2.bin)
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(executable)) hash.update(chunk)
+  if (hash.digest('hex') !== sha256)
+    throw new Error(`Binary SHA-256 mismatch for ${pkg}@${version}`)
+  return executable
+}
+
+export async function installHost(host: Host | 'oc2-legacy', root: string) {
+  const { pkg, version, bin } =
+    host === 'oc2-legacy'
+      ? { ...hosts.oc2, version: '2.4.3' as const }
+      : hosts[host]
+  const dir = join(root, host)
+  const env = await hostEnv(dir)
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ private: true }))
+  let executable: string
+  if (host === 'oc2' || host === 'oc2-legacy') {
+    executable = await installOc2(
+      dir,
+      env,
+      host === 'oc2' ? hosts.oc2.version : '2.4.3',
+    )
+  } else {
+    await mustRun(
+      [
+        'npm',
+        'install',
+        '--no-audit',
+        '--no-fund',
+        `--before=${RESOLVE_BEFORE}`,
+        `${pkg}@${version}`,
+      ],
+      dir,
+      env,
+      120_000,
+    )
+    executable = join(dir, 'node_modules/.bin', bin)
+  }
   const reported = (await mustRun([executable, '--version'], dir, env))
     .trim()
     .replace(/^opencode v/, '')
@@ -97,7 +202,14 @@ export async function installHost(host: Host, root: string) {
       }),
     )
     await mustRun(
-      ['npm', 'install', '--no-audit', '--no-fund', '--ignore-scripts'],
+      [
+        'npm',
+        'install',
+        '--no-audit',
+        '--no-fund',
+        '--ignore-scripts',
+        `--before=${RESOLVE_BEFORE}`,
+      ],
       configDependencies,
       env,
     )
@@ -182,15 +294,47 @@ export type HostFixture = {
   persistent?: boolean
   mode?: 'client' | 'server' | 'off'
   model?: string
+  oc2ModelCost?: {
+    input: number
+    output: number
+    cache: { read: number; write: number }
+  }
   hybridCache?: boolean
   overlap?: boolean
   relay?: { url: string; token: string; port: number }
   dump?: boolean
+  routingCapture?: string
+  retryCapture?: string
+}
+
+export function routingCaptureSource(file: string | undefined) {
+  if (!file) return ''
+  return `
+import { appendFileSync as recordRouting } from 'node:fs';
+globalThis[Symbol.for('cortexkit.routing')] = (sessionId) => ({
+  accountFor(ask) {
+    recordRouting(${JSON.stringify(file)}, JSON.stringify({ sessionId, ask }) + '\\n');
+  },
+  report(report) {
+    recordRouting(${JSON.stringify(file)}, JSON.stringify({ sessionId, report }) + '\\n');
+    return new Promise(() => {});
+  },
+});
+`
+}
+
+export function parseCompleteJsonLines<T = unknown>(contents: string): T[] {
+  // The writer may still be appending the last record. Only parse lines it ended.
+  return contents
+    .split('\n')
+    .slice(0, -1)
+    .map((line) => JSON.parse(line))
 }
 
 export type Outcome = {
   raw: unknown
   stored: unknown[]
+  sessionCost?: number
   diagnostics: string
 }
 
@@ -253,15 +397,19 @@ export async function startOc1(fixture: HostFixture): Promise<HostSession> {
       }
       if (shortTimeout)
         config.provider.anthropic.options = { chunkTimeout: toolChunkTimeoutMs }
-      if (newer) {
+      if (newer || fixture.routingCapture) {
         const addon = join(configDir, 'fixture-overlap.mjs')
         await writeFile(
           addon,
-          `${newer.source}
+          `${newer?.source ?? ''}
+${routingCaptureSource(fixture.routingCapture)}
 import { AnthropicAuthPlugin } from ${JSON.stringify(config.plugin[1])};
-export const FixtureAnthropicPlugin = async (input) => {
-  const plugin = await AnthropicAuthPlugin(input);
-  const loader = plugin.auth.loader;
+ export const FixtureAnthropicPlugin = async (input) => {
+   const plugin = await AnthropicAuthPlugin(input);
+   ${
+     newer
+       ? `
+   const loader = plugin.auth.loader;
   plugin.auth.loader = async (...args) => {
     const auth = await loader(...args);
     if (!auth.fetch) return auth;
@@ -280,8 +428,11 @@ export const FixtureAnthropicPlugin = async (input) => {
       }
       return auth.fetch(url, init);
     } };
-  };
-  return plugin;
+   };
+   `
+       : ''
+   }
+   return plugin;
 };
 `,
         )

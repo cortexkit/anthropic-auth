@@ -2,6 +2,7 @@ import { expect } from 'bun:test'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   createTestLifetimeSuite,
   TestLifetime,
@@ -29,7 +30,7 @@ async function outerCleanupHook(): Promise<
   if (start < 0 || source.indexOf(marker, start + marker.length) >= 0)
     throw new Error('Expected one outer fixture cleanup hook')
   const bodyStart = start + '  afterEach(async () => {'.length
-  const end = source.indexOf('\n  })', bodyStart)
+  const end = source.indexOf('\n  }, teardownTimeoutMs)', bodyStart)
   if (end < 0) throw new Error('Missing outer fixture cleanup hook terminator')
   const body = source.slice(bodyStart, end)
   const captured = new Function(
@@ -76,6 +77,76 @@ suite.test(
     } finally {
       closing.open()
       await Promise.allSettled([writer, completion, lifetime.finish()])
+    }
+  },
+)
+
+suite.test(
+  'a timed-out case drains its work before the next case starts',
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'index-lifetime-timeout-'))
+    suite.deferCleanup(() => rm(directory, { recursive: true, force: true }))
+    const context = new URL(
+      './support/opencode1-test-context.ts',
+      import.meta.url,
+    )
+    const loader = new URL(
+      './support/opencode1-loader-setup.ts',
+      import.meta.url,
+    )
+    // The child deliberately times out one body. Use a short default deadline so
+    // an unconfigured teardown would expire while the first case holds work.
+    await writeFile(
+      join(directory, 'handoff.test.ts'),
+      `import { describe, expect } from 'bun:test'
+    import { createOpencode1Test, createOpencode1TestContext, getBodyLifetime, installOpencode1TestHooks } from ${JSON.stringify(fileURLToPath(context))}
+    import { installLoaderSetup } from ${JSON.stringify(fileURLToPath(loader))}
+
+    const events = []
+    const ctx = createOpencode1TestContext()
+    const teardownTimeoutMs = 2_000
+    installOpencode1TestHooks(ctx, { teardownTimeoutMs })
+    const test = createOpencode1Test(ctx)
+
+    describe('handoff', () => {
+      installLoaderSetup(ctx, { migrateEmptyPool: false, teardownTimeoutMs })
+      test('times out with held work', async () => {
+        const lifetime = getBodyLifetime(ctx)
+        const closing = lifetime.gate()
+        const work = closing.wait.then(async () => {
+          await Bun.sleep(800)
+          events.push('work finished')
+        })
+        lifetime.trackDetached(work)
+        ctx.livePlugins.add({ dispose: () => { events.push('plugin disposed') } })
+        await closing.wait
+      }, 20)
+      test('starts after the old case drains', () => {
+        expect(events).toEqual(['work finished', 'plugin disposed'])
+      })
+    })
+    `,
+    )
+    const child = Bun.spawn(
+      [process.execPath, 'test', '--timeout', '500', './handoff.test.ts'],
+      { cwd: directory, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+    )
+    try {
+      const [stdout, stderr, status] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ])
+      const output = `${stdout}${stderr}`
+      expect(output).toContain(
+        '(pass) handoff > starts after the old case drains',
+      )
+      expect(output).toContain('this test timed out after 20ms')
+      expect(output).not.toContain('a beforeEach/afterEach hook timed out')
+      expect(status).toBe(1)
+    } finally {
+      child.kill()
+      await child.exited
     }
   },
 )

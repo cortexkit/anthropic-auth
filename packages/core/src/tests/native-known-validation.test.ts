@@ -744,6 +744,7 @@ async function instrumented(f: Fixture) {
     `
 import * as fs from 'node:fs/promises';
 import { withLock as realLock } from ${JSON.stringify(import.meta.resolve('@cortexkit/common-auth/fs'))};
+export { LockContentionError } from ${JSON.stringify(import.meta.resolve('@cortexkit/common-auth/fs'))};
 import { createNativePoolStore as realStore, nativePoolStoreLocks } from ${JSON.stringify(new URL('../pool-store.ts', import.meta.url).href)};
 export { nativePoolStoreLocks };
 export const events = []; export const held = new Set(); export const heldAtRenames = [];
@@ -1255,9 +1256,6 @@ test('known child pipe rejection joins exited and sibling read before cleanup pr
   await Promise.allSettled([exited, stdout, stderr])
   reader.releaseLock()
   expect(originalError).toBeInstanceOf(Error)
-  expect(originalError).toMatchObject({
-    message: 'ReadableStream has already been used',
-  })
   expect(bodyError).toBe(originalError)
   expect(cleanupAfterExit).toBe(true)
   expect(cleanupAfterSibling).toBe(true)

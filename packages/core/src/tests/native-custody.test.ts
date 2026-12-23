@@ -9,6 +9,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { inspect } from 'node:util'
 import {
   ClaustrumConsumerError,
   type ClaustrumConsumerFailureKind,
@@ -34,6 +35,7 @@ import {
   type NativeCustodyOptions,
   type NativeCustodyReceipt,
 } from '../native-custody.ts'
+import { vaultOutageClock } from './vault-outage-clock.ts'
 
 type Assert<T extends true> = T
 type CommonAuthClient = Pick<
@@ -45,7 +47,10 @@ type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
 // Keep these dependencies in tests, outside Core's public type declarations.
 export type ClientParity = Assert<Same<NativeCustodyClient, CommonAuthClient>>
 export type ErrorParity = Assert<
-  Same<NativeCustodyErrorCode, ClaustrumConsumerFailureKind>
+  Same<
+    NativeCustodyErrorCode,
+    ClaustrumConsumerFailureKind | 'vault-unreachable'
+  >
 >
 export type InventoryParity = Assert<
   Same<NativeCustodyInventory, VaultInventory>
@@ -73,6 +78,8 @@ const row: Row = {
   refreshAdapter: 'anthropic',
   serves: ['anthropic'],
   providerIds: [],
+  chargeBasis: 'unknown',
+  chargeBasisSource: 'unknown',
   operations: ['read'],
   state: 'active',
   recordVersion: 7,
@@ -238,6 +245,110 @@ describe('historical custody controls (12 B1 + 1 migration)', () => {
         minTtlMs: 300_000,
       },
     ])
+  })
+
+  test('refresh_failed: aborting one waiter leaves the shared vault retry running', async () => {
+    const clock = vaultOutageClock(1_000)
+    const f = fixture({
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+    })
+    const read = f.client.getScoped
+    const release = deferred<void>()
+    const controller = new AbortController()
+    const reason = new Error('request ended')
+    let recover = false
+    let recoveryReads = 0
+    f.client.getScoped = async (input) => {
+      if (!recover)
+        throw new ClaustrumCredentialError(
+          'refresh_failed',
+          'transient',
+          'retry',
+        )
+      recoveryReads++
+      await release.promise
+      return read(input)
+    }
+
+    const cancelled = f.custody.authorize(identity, controller.signal)
+    const survivor = f.custody.authorize(identity)
+    const both = Promise.allSettled([cancelled, survivor])
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      recover = true
+      clock.run(250)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(recoveryReads).toBe(1)
+      controller.abort(reason)
+      await expect(cancelled).rejects.toBe(reason)
+      release.resolve()
+      expect((await survivor).accessToken).toBe(bearer)
+      expect(recoveryReads).toBe(1)
+    } finally {
+      release.resolve()
+      f.custody.close()
+      await both
+    }
+  })
+
+  test('refresh_failed: the refusal is marked without changing how it reads or serializes', async () => {
+    const refusal = async (error: ClaustrumCredentialError) => {
+      const f = fixture()
+      f.client.getScoped = async () => {
+        throw error
+      }
+      try {
+        return await f.custody
+          .authorize(identity, undefined, { refreshRetry: false })
+          .then(
+            () => undefined,
+            (reason: unknown) => reason,
+          )
+      } finally {
+        f.custody.close()
+      }
+    }
+    const marked = await refusal(
+      new ClaustrumCredentialError('refresh_failed', 'transient', 'retry'),
+    )
+    const plain = await refusal(
+      new ClaustrumCredentialError('not_found', 'permanent', 'reauth'),
+    )
+    if (!(marked instanceof NativeCustodyError)) throw new Error('No refusal')
+    if (!(plain instanceof NativeCustodyError)) throw new Error('No refusal')
+    expect(marked.refreshFailed).toBe(true)
+    expect(plain.refreshFailed).toBeUndefined()
+    expect(marked.code).toBe('unavailable')
+    expect(marked.message).toBe(plain.message)
+    expect(JSON.stringify(marked)).toBe(JSON.stringify(plain))
+    expect({ ...marked }).toEqual({ ...plain })
+    expect(inspect(marked)).not.toContain('refreshFailed')
+  })
+
+  test('refresh_failed: custody 401 re-authorization refuses a usable kept receipt', async () => {
+    const f = fixture()
+    try {
+      const served = await f.custody.authorize(identity)
+      let reads = 0
+      f.client.getScoped = async () => {
+        reads++
+        throw new ClaustrumCredentialError(
+          'refresh_failed',
+          'transient',
+          'retry',
+        )
+      }
+      expect(await f.custody.prepareRetry(served)).toEqual({
+        retry: false,
+        reason: 'reauthorize-failed',
+        code: 'unavailable',
+      })
+      expect(reads).toBe(1)
+    } finally {
+      f.custody.close()
+    }
   })
 
   test('bearer hidden from receipt JSON and spread', async () => {
@@ -487,6 +598,40 @@ describe('authorization and receipt ownership', () => {
 })
 
 describe('bounded non-reporting retry', () => {
+  test('a qualified vault identity can retry when a newer token asserts only the person', async () => {
+    const f = fixture()
+    const qualified = `${identity.accountIdentity}:org-a`
+    f.material({ accountId: qualified })
+    const served = await f.custody.authorize({
+      ...identity,
+      accountIdentity: qualified,
+    })
+    f.material({ accountId: identity.accountIdentity, recordVersion: 8 })
+    expect(await f.custody.prepareRetry(served)).toMatchObject({
+      retry: true,
+      receipt: {
+        recordVersion: 8,
+        accountIdentity: qualified,
+        assertedAccountIdentity: identity.accountIdentity,
+      },
+    })
+  })
+
+  test('a newer vault token from another organization of the same person cannot retry', async () => {
+    const f = fixture()
+    f.material({ accountId: `${identity.accountIdentity}:org-a` })
+    const served = await f.custody.authorize(identity)
+    // Both vault assertions match the bare account identity, but the organizations differ.
+    f.material({
+      accountId: `${identity.accountIdentity}:org-b`,
+      recordVersion: 8,
+    })
+    expect(await f.custody.prepareRetry(served)).toEqual({
+      retry: false,
+      reason: 'account-changed',
+    })
+  })
+
   test.each([7, 6])(
     'rejects equal or older version %i with version-not-newer',
     async (version) => {
@@ -528,6 +673,28 @@ describe('bounded non-reporting retry', () => {
     expect(foreign.counts.connects).toBe(0)
     expect(foreign.counts.reads).toBe(0)
     expect(f.reports).toHaveLength(0)
+  })
+
+  test('kept receipt retry retires the served version without a separate report', async () => {
+    const clock = vaultOutageClock(1_000)
+    const f = fixture(clock)
+    try {
+      await f.custody.authorize(identity)
+      f.client.getScoped = async () => {
+        throw Object.assign(new Error('outage'), { code: 'ECONNREFUSED' })
+      }
+      const kept = await f.custody.authorize(identity)
+      expect(kept.fromKeptReceipt).toBe(true)
+      const retry = await f.custody.prepareRetry(kept)
+      expect(retry).toEqual({ retry: false, reason: 'reauthorize-failed' })
+      expect(f.reports).toHaveLength(0)
+      expect(f.custody.keptReceiptState()).toEqual({
+        active: false,
+        since: null,
+      })
+    } finally {
+      f.custody.close()
+    }
   })
 
   test('reauthorize-failed retains only the refusal code', async () => {
@@ -662,7 +829,7 @@ const consumerKinds = [
 ] as const satisfies readonly ClaustrumConsumerFailureKind[]
 
 export type ErrorTestCoverage = Assert<
-  Same<(typeof consumerKinds)[number], NativeCustodyErrorCode>
+  Same<(typeof consumerKinds)[number], ClaustrumConsumerFailureKind>
 >
 
 describe('closed redacted error and logger boundary', () => {
@@ -734,6 +901,194 @@ describe('closed redacted error and logger boundary', () => {
       expect(error).not.toHaveProperty('class')
       expect(JSON.stringify(error)).not.toContain(enrollmentToken)
       expect(String(error)).not.toContain(bearer)
+    }
+  })
+
+  test('logs vault loss at warn and recovery at info once across several failed turns', async () => {
+    const clock = vaultOutageClock(1_000)
+    const records: unknown[][] = []
+    const recovered = deferred<void>()
+    const f = fixture({
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      logger: {
+        warn: (...args) => records.push(['warn', ...args]),
+        info: (...args) => {
+          records.push(['info', ...args])
+          recovered.resolve()
+        },
+        debug: () => {},
+      },
+    })
+    const getScoped = f.client.getScoped
+    const listScoped = f.client.listScoped
+    const unreachable = async () => {
+      throw Object.assign(new Error(`Vault detail ${enrollmentToken}`), {
+        code: 'ECONNREFUSED',
+      })
+    }
+    f.client.getScoped = unreachable
+    f.client.listScoped = unreachable
+    const loss = [
+      'warn',
+      'vault unreachable; Claude requests fail until it answers',
+      { class: 'vault-unreachable' },
+    ]
+    try {
+      for (let turn = 0; turn < 3; turn++) {
+        await expect(
+          clock.finish(f.custody.authorize(identity)),
+        ).rejects.toMatchObject({
+          code: 'vault-unreachable',
+        })
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(records).toEqual([loss])
+
+      clock.set(21_000)
+      f.client.getScoped = getScoped
+      f.client.listScoped = listScoped
+      // The vault becoming healthy does not end custody's rest until a probe
+      // observes an answer. Advance only the idle timers before authorizing.
+      await clock.finish(recovered.promise)
+      expect(records).toEqual([
+        loss,
+        ['info', 'vault reachable again', { downMs: 20_000 }],
+      ])
+      await clock.finish(f.custody.authorize(identity))
+      await clock.finish(f.custody.authorize(identity))
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(records).toEqual([
+        loss,
+        ['info', 'vault reachable again', { downMs: 20_000 }],
+      ])
+    } finally {
+      f.custody.close()
+    }
+  })
+
+  test('a stale authorization refusal does not reopen a recovered outage', async () => {
+    const clock = vaultOutageClock(1_000)
+    const records: unknown[][] = []
+    const f = fixture({
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      logger: {
+        warn: (...args) => records.push(['warn', ...args]),
+        info: (...args) => records.push(['info', ...args]),
+        debug: () => {},
+      },
+    })
+    let gets = 0
+    f.client.getScoped = async () => {
+      if (++gets === 1)
+        throw Object.assign(new Error(), { code: 'ECONNREFUSED' })
+      // The authorize retry never answers, but the probe's listScoped does.
+      return new Promise(() => {})
+    }
+    try {
+      await expect(
+        clock.finish(f.custody.authorize(identity)),
+      ).rejects.toMatchObject({ code: 'vault-unreachable' })
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(gets).toBe(2)
+      expect(records).toEqual([
+        [
+          'warn',
+          'vault unreachable; Claude requests fail until it answers',
+          { class: 'vault-unreachable' },
+        ],
+        ['info', 'vault reachable again', { downMs: 2_000 }],
+      ])
+    } finally {
+      f.custody.close()
+    }
+  })
+
+  test('forwards one shared outage and recovery notice without vault details', async () => {
+    const clock = vaultOutageClock(1_000)
+    const notices: unknown[][] = []
+    const lateGet = deferred<void>()
+    const listEntered = deferred<void>()
+    const idleList = deferred<void>()
+    const recovered = deferred<void>()
+    const f = fixture({
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      logger: {
+        warn: (...args) => notices.push(['warn', ...args]),
+        info: (...args) => {
+          notices.push(['info', ...args])
+          recovered.resolve()
+        },
+        debug: () => {},
+      },
+    })
+    const getScoped = f.client.getScoped
+    let gets = 0
+    f.client.getScoped = async (input) => {
+      if (++gets === 1) await lateGet.promise
+      return getScoped(input)
+    }
+    f.client.listScoped = async () => {
+      listEntered.resolve()
+      await idleList.promise
+      throw new Error(`Vault detail ${enrollmentToken}`)
+    }
+    const loss = [
+      'warn',
+      'vault unreachable; Claude requests fail until it answers',
+      { class: 'vault-unreachable' },
+    ]
+    try {
+      await expect(
+        clock.finish(f.custody.authorize(identity)),
+      ).rejects.toMatchObject({
+        code: 'vault-unreachable',
+        message:
+          'The vault could not be reached. Claude requests fail until it answers again.',
+      })
+      expect(clock.now()).toBe(11_000)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(notices).toEqual([loss])
+
+      clock.set(13_000)
+      clock.run(0)
+      await listEntered.promise
+      lateGet.resolve()
+      await recovered.promise
+      await f.custody.authorize(identity)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(gets).toBe(2)
+      expect(notices).toEqual([
+        loss,
+        ['info', 'vault reachable again', { downMs: 2_000 }],
+      ])
+    } finally {
+      f.custody.close()
+      lateGet.resolve()
+      idleList.resolve()
+    }
+  })
+
+  test('native client adapter maps its custody outage code to unavailable', async () => {
+    const f = fixture()
+    const reject = () => {
+      throw new NativeCustodyError('vault-unreachable')
+    }
+    f.client.listScoped = async () => reject()
+    Object.defineProperty(f.client, 'insula', { get: reject })
+    try {
+      await refusal(f.custody.discover(), 'unavailable')
+      await expect(f.custody.insulaTransport()).rejects.toMatchObject({
+        name: 'ClaustrumConsumerError',
+        kind: 'unavailable',
+      })
+    } finally {
+      f.custody.close()
     }
   })
 

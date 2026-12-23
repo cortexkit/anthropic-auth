@@ -39,6 +39,7 @@ import {
 import {
   getMaxSameAccountWait,
   getRoutingMode,
+  getUseExtraUsage,
   getWaitForReset,
 } from '../routing.ts'
 import {
@@ -78,6 +79,7 @@ test('all shared settings are flat, user-only and have exactly the allowed overr
       'routing_mode',
       'max_same_account_wait',
       'wait_for_reset',
+      'use_extra_usage',
       'refusal_fallback',
       'fallback_on',
       'refresh_enabled',
@@ -322,6 +324,7 @@ function readTurnEndTools(storage: AccountStorage) {
 const defaultReaders = {
   routing_mode: getRoutingMode,
   wait_for_reset: getWaitForReset,
+  use_extra_usage: getUseExtraUsage,
   max_same_account_wait: (s: AccountStorage) =>
     ({ '0': 'off', '15': '15m', max: 'cache' })[getMaxSameAccountWait(s)],
   fallback_on: (s: AccountStorage) =>

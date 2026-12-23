@@ -44,6 +44,7 @@ export const settingsDefinition = defineSettings({
       default: '15m',
     },
     wait_for_reset: { ...host, value: boolean(), default: false },
+    use_extra_usage: { ...host, value: boolean(), default: false },
     refusal_fallback: {
       ...user,
       value: oneOf(refusalFallbackModes),
@@ -146,6 +147,7 @@ export type SettingsKey = keyof typeof settingsDefinition.settings
  */
 export const SETTINGS_FILE_ONLY_KEYS = [
   'wait_for_reset',
+  'use_extra_usage',
   'refusal_fallback',
   'gateway_url',
   'gateway_headers',
@@ -160,6 +162,7 @@ export const SETTINGS_DEFAULT_READERS = {
   routing_mode: 'packages/core/src/routing.ts:getRoutingMode',
   max_same_account_wait: 'packages/core/src/routing.ts:getMaxSameAccountWait',
   wait_for_reset: 'packages/core/src/routing.ts:getWaitForReset',
+  use_extra_usage: 'packages/core/src/routing.ts:getUseExtraUsage',
   refusal_fallback:
     'packages/core/src/native-runtime-settings.ts:refusalFallbackMode',
   fallback_on: 'packages/core/src/accounts.ts:shouldFallbackStatus',

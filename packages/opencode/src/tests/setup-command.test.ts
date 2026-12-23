@@ -51,12 +51,15 @@ import * as commonAuthSetup from '@cortexkit/common-auth/setup'
 import type { IntegrationOAuthMethodRegistration } from '@opencode/plugin/promise/integration'
 import { createOpencodeClient } from '@opencode-ai/sdk'
 import { $ } from 'bun'
+import { resetNativeHolderRegistryForTests } from '../../../core/src/holder-registry.ts'
 import { NativeCustodyError } from '../../../core/src/native-custody.ts'
 import { NativePrivateFilesUnavailableError } from '../../../core/src/native-enrollment-authority.ts'
 import {
   nativeQuotaCodec,
   toNativeQuotaMap,
 } from '../../../core/src/native-quota-codec.ts'
+import { decideOpenCodeStateLayout } from '../../../core/src/state-layout-decision.ts'
+import { StateLayoutCrash } from '../../../core/src/state-layout-move.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { cliDiagnosticsDirectory } from '../cli-failure.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
@@ -3294,6 +3297,120 @@ lifetimes.test(
   },
 )
 
+async function setupTree(directory: string): Promise<Array<[string, string]>> {
+  const tree: Array<[string, string]> = []
+  const entries = await readdir(directory, { withFileTypes: true })
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const path = join(directory, entry.name)
+    if (entry.isDirectory()) {
+      tree.push([path, 'directory'], ...(await setupTree(path)))
+    } else tree.push([path, await readFile(path, 'base64')])
+  }
+  return tree
+}
+
+for (const layout of [
+  'legacy',
+  'moved',
+  'interrupted',
+  'explicit',
+  'pi',
+] as const) {
+  lifetimes.test(
+    `--enroll-only leaves ${layout} host state untouched`,
+    async () => {
+      const host = layout === 'pi' ? 'pi' : 'opencode'
+      const hosts = {
+        opencode: host === 'opencode',
+        pi: host === 'pi',
+        claustrum: true,
+      }
+      const f = await callbackFixture(hosts)
+      const root = f.env.HOME!
+      f.env.OPENCODE_CONFIG_DIR = join(root, 'custom-opencode')
+      // Let OpenCode's dataset move. A custom enrollment path pins its layout.
+      delete f.env.OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE
+      const { statePath, tokenPath } = getHostClaustrumEnrollmentPaths(
+        host,
+        f.env,
+      )
+      await mkdir(dirname(tokenPath), { recursive: true, mode: 0o700 })
+      const legacy = await resolveNativeSetupPaths(host, f.env)
+      await core.publishNativeEmptyInit({
+        ...legacy,
+        env: f.env,
+        processFence: async () => {},
+      })
+
+      const target = core.resolveStateHomeTarget({ env: f.env })
+      if (layout !== 'pi') expect(target).toBeDefined()
+      if (
+        layout === 'moved' ||
+        layout === 'interrupted' ||
+        layout === 'explicit'
+      ) {
+        lifetimes.deferCleanup(resetNativeHolderRegistryForTests)
+        const move = decideOpenCodeStateLayout({
+          role: 'opencode1',
+          env: f.env,
+          onStep: (step) => {
+            if (layout === 'interrupted' && step === 'journal-set-aside')
+              throw new StateLayoutCrash(step)
+          },
+        })
+        if (layout === 'interrupted') {
+          await expect(move).rejects.toBeInstanceOf(StateLayoutCrash)
+          expect(existsSync(legacy.paths.journal)).toBe(false)
+        } else {
+          expect(await move).toMatchObject({ kind: 'state-home', moved: true })
+        }
+        expect(await core.readStateLayoutMarker(target!.dir)).toMatchObject({
+          phase: layout === 'interrupted' ? 'preparing' : 'committed',
+        })
+      }
+      if (layout === 'explicit')
+        f.env.OPENCODE_ANTHROPIC_AUTH_STATE_FILE = join(
+          root,
+          'explicit-state.json',
+        )
+
+      const before = await setupTree(root)
+      const seenRuntimes: Array<string | undefined> = []
+      const code = await runSetupCommand(['--yes', '--enroll-only'], {
+        ...f.io,
+        ...detectionIO(f.env, hosts),
+        fence: createTestFence([{ pid: process.pid, command: host }]),
+        vaultPreflight: async (selected, options) => {
+          seenRuntimes.push(options.paths?.paths.runtime)
+          return preflightNativeVaultForHost(selected, options)
+        },
+        vaultActivate: async () => {
+          throw new Error('Enroll-only must not activate vault custody')
+        },
+      })
+      if (layout === 'interrupted') {
+        expect(code).toBe(1)
+        expect(f.screen()).toContain('Start OpenCode once')
+        expect(seenRuntimes).toEqual([])
+        expect(await setupTree(root)).toEqual(before)
+        return
+      }
+
+      const enrolledFiles = new Set([statePath, tokenPath])
+      const after = await setupTree(root)
+      expect(after.filter(([path]) => !enrolledFiles.has(path))).toEqual(before)
+      expect(after.filter(([path]) => enrolledFiles.has(path))).toHaveLength(2)
+      expect(code).toBe(0)
+      expect(await readNativeEnrollmentMode(host, f.env)).toBe('claustrum')
+      const expectedRuntime =
+        layout === 'moved'
+          ? join(await realpath(target!.dir), basename(legacy.paths.runtime))
+          : (await resolveNativeSetupPaths(host, f.env)).paths.runtime
+      expect(seenRuntimes).toEqual([expectedRuntime])
+    },
+  )
+}
+
 lifetimes.test(
   'shared legacy-vault ceremony enrolls once per host between preflight and fallback activation, without local classification',
   async () => {
@@ -4317,6 +4434,8 @@ const GRANT_SETUP_ROW: ScopedInventoryRow = {
   refreshAdapter: 'anthropic',
   serves: ['anthropic'],
   providerIds: [],
+  chargeBasis: 'unknown',
+  chargeBasisSource: 'unknown',
   state: 'active',
   operations: ['read'],
   recordVersion: 1,

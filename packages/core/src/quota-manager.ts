@@ -6,6 +6,14 @@
  * Handles deduplication, rate-limiting (429 backoff), and staleness.
  */
 
+import { stat } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import {
+  acquireRefreshFileLock,
+  isChangingLockRecord,
+  LockOwnershipError,
+} from '@cortexkit/common-auth/fs'
+import { sameAccount } from './account-identity.ts'
 import type {
   AccountOperationError,
   AccountStorage,
@@ -13,9 +21,9 @@ import type {
   OAuthQuotaSnapshot,
 } from './accounts.ts'
 import {
-  acquireRefreshFileLock,
   buildQuotaOperationError,
   fetchOAuthQuotaSnapshot,
+  getAccountStoragePath,
   getPersistedMainQuota,
   getQuotaCheckIntervalMs,
   getQuotaNextRefreshAt,
@@ -24,13 +32,22 @@ import {
   isQuotaPolicyAuthError,
   mergeMainQuotaErrorClearedAt,
   quotaBackoffActive,
+  quotaFieldSource,
   quotaSnapshotCheckedAt,
-  quotaSnapshotOmitsFiveHour,
   quotaWindowHasReset,
 } from './accounts.ts'
+import { isLockFolderRefusal } from './lock-folder.ts'
 import { logger } from './logger.ts'
-import { nativeAccountCanServe } from './native-account-view.ts'
-import { mergeHeaderQuotaSnapshot } from './quota-headers.ts'
+import {
+  nativeAccountCanServe,
+  sameAuthLineage,
+} from './native-account-view.ts'
+import {
+  headerOnlyQuota,
+  joinQuota,
+  quotaAccountsConflict,
+} from './quota-join.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 
 export { tokenFingerprint } from './token-fingerprint.ts'
 
@@ -49,6 +66,84 @@ function pauseOnRealTimer(ms: number): Promise<void> {
     const id = nativeSetTimeout(resolve, ms)
     if (typeof id === 'object' && 'unref' in id) id.unref()
   })
+}
+
+const QUOTA_POLL_LOCK_TTL_MS = 30_000
+let warnedUnlockedPoll = false
+
+type QuotaPollLock = {
+  assertOwned(): Promise<void>
+  release(): Promise<void>
+}
+
+/**
+ * Both hosts lock polls beside OpenCode's account file. On a machine with only
+ * Pi that folder doesn't exist, and creating it would make setup report
+ * OpenCode as installed, so the lock goes beside the host's own pool file.
+ */
+async function quotaPollLockTarget(hostPoolPath?: () => Promise<string>) {
+  const shared = getAccountStoragePath()
+  if (!hostPoolPath) return shared
+  try {
+    await stat(dirname(shared))
+    return shared
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    return hostPoolPath()
+  }
+}
+
+/**
+ * Take the lock that keeps other processes from polling the same usage, or
+ * return null while one of them holds it. The lock only prevents duplicate
+ * requests: the account store saves readings under its own lock and joins them
+ * by their timestamps. So when the folder isn't private and no lock can be
+ * created there, the poll goes ahead without one. Any other failure throws.
+ */
+async function acquireQuotaPollLock(
+  name: string,
+  hostPoolPath?: () => Promise<string>,
+): Promise<QuotaPollLock | null> {
+  const path = await quotaPollLockTarget(hostPoolPath)
+  try {
+    const lock = await acquireRefreshFileLock({
+      name,
+      path,
+      ttlMs: QUOTA_POLL_LOCK_TTL_MS,
+    })
+    if (!lock) return null
+    return {
+      assertOwned: () =>
+        lock.assertOwned().catch((cause) => {
+          // A sign-in refresh before the poll can outlast the lease. That is
+          // harmless until another process takes the lock over, and refusing
+          // here would put the account into quota backoff.
+          if (
+            cause instanceof LockOwnershipError &&
+            cause.details.expectedOwnerId !== undefined &&
+            cause.details.expectedOwnerId === cause.details.observedOwnerId
+          )
+            return
+          // common-auth's message names the file, and this error can be shown
+          // as the account's quota error.
+          throw new Error('Quota refresh lock ownership was lost', { cause })
+        }),
+      // A lock that can't be removed expires by itself. Reporting that would
+      // turn a finished poll into a failed one.
+      release: () => lock.release().catch(() => {}),
+    }
+  } catch (error) {
+    if (isChangingLockRecord(error, path, name)) return null
+    if (!isLockFolderRefusal(error)) throw error
+    if (!warnedUnlockedPoll) {
+      warnedUnlockedPoll = true
+      logger.warn(
+        'quota',
+        'usage checks run without a lock because its folder is not private',
+      )
+    }
+    return { assertOwned: async () => {}, release: async () => {} }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -77,6 +172,25 @@ export type QuotaRefreshResult = {
  */
 export type QuotaReadingPurpose = 'background' | 'admission'
 
+type QuotaPollReply = (quota: OAuthQuotaSnapshot) => void
+
+/** Use the raw reply: merging with older quota can retain an omitted zero. */
+export function quotaPollProvesGeneralExhaustion(
+  quota: OAuthQuotaSnapshot,
+  now = Date.now(),
+): boolean {
+  return (['five_hour', 'seven_day'] as const).some((key) => {
+    const window = quota[key]
+    return (
+      quotaFieldSource(quota, key) === 'poll' &&
+      window !== undefined &&
+      window.remainingPercent <= 0 &&
+      typeof window.resetsAt === 'string' &&
+      parseQuotaResetTime(window.resetsAt) > now
+    )
+  })
+}
+
 /** Insula is still fetching or its upstream failed; preserve quota without recording a poll. */
 export class QuotaRefreshDeferred extends Error {}
 
@@ -103,9 +217,15 @@ export type QuotaManagerOptions = {
       accountId: string | undefined
       accessToken: string
       purpose?: QuotaReadingPurpose
+      onPollReply?: QuotaPollReply
     },
     dispatch: QuotaRequestDispatch,
   ) => Promise<OAuthQuotaSnapshot>
+  /**
+   * This host's own account pool file. Usage polls lock beside it when
+   * OpenCode's config folder doesn't exist.
+   */
+  hostPoolPath?: () => Promise<string>
   now?: () => number
   /**
    * Waits before a physical usage GET until the minimum gap since the previous
@@ -136,42 +256,30 @@ export type QuotaManagerOptions = {
   onFallbackApiError?: (accountId: string, error: AccountOperationError) => void
 }
 
-function mergePollCompletionWithNewerHeaders(
-  current: OAuthQuotaSnapshot | undefined,
-  polled: OAuthQuotaSnapshot,
+/**
+ * Join a reading into what this manager already holds for the same account.
+ * A held reading for a different account is replaced, not joined.
+ */
+function joinHeldQuota(
+  held: OAuthQuotaSnapshot | undefined,
+  incoming: OAuthQuotaSnapshot,
+  now: number,
 ): OAuthQuotaSnapshot {
-  // A late poll must not undo a newer successful read that removed the limit.
-  if (
-    quotaSnapshotOmitsFiveHour(current) &&
-    (polled.checkedAt ?? quotaSnapshotCheckedAt(polled)) < current.checkedAt
+  return joinQuota(
+    held && !quotaAccountsConflict(held, incoming) ? held : undefined,
+    incoming,
+    now,
   )
-    return current
-  if (current?.source !== 'headers') return polled
-  const fiveHourIsNewer = Boolean(
-    current.five_hour &&
-      current.five_hour.checkedAt >
-        (polled.five_hour?.checkedAt ?? polled.checkedAt ?? 0),
-  )
-  const sevenDayIsNewer = Boolean(
-    current.seven_day &&
-      current.seven_day.checkedAt > (polled.seven_day?.checkedAt ?? 0),
-  )
-  if (!fiveHourIsNewer && !sevenDayIsNewer) return polled
+}
 
-  return mergeHeaderQuotaSnapshot(polled, {
-    ...(fiveHourIsNewer && { five_hour: current.five_hour }),
-    ...(sevenDayIsNewer && { seven_day: current.seven_day }),
-    fallbackAdvised: current.fallbackAdvised,
-    ...(current.bindingWindowSource === 'headers' && {
-      bindingWindow: current.bindingWindow,
-      bindingWindowSource: current.bindingWindowSource,
-    }),
-    source: 'headers',
-    checkedAt: Math.max(
-      fiveHourIsNewer ? (current.five_hour?.checkedAt ?? 0) : 0,
-      sevenDayIsNewer ? (current.seven_day?.checkedAt ?? 0) : 0,
-    ),
-  })
+/** Whether two known or unknown main accounts are the same one. */
+function sameMain(a: string | undefined, b: string | undefined): boolean {
+  return a === b || (a !== undefined && b !== undefined && sameAccount(a, b))
+}
+
+/** Of two ids of one account, the one that also names its organization. */
+function fullerId(a: string | undefined, b: string | undefined) {
+  return (a?.length ?? 0) > (b?.length ?? 0) ? a : b
 }
 
 // ---------------------------------------------------------------------------
@@ -220,6 +328,7 @@ export class QuotaManager {
   private storage: AccountStorage | null
   private readonly fetchImpl: typeof fetch
   private readonly fetchQuotaSnapshot: QuotaManagerOptions['fetchQuotaSnapshot']
+  private readonly hostPoolPath: QuotaManagerOptions['hostPoolPath']
   private readonly now: () => number
   private readonly pauseBetweenQuotaCalls: (ms: number) => Promise<void>
   private readonly onMainQuotaFetched: QuotaManagerOptions['onMainQuotaFetched']
@@ -231,6 +340,7 @@ export class QuotaManager {
     this.storage = opts.storage
     this.fetchImpl = opts.fetchImpl ?? fetch
     this.fetchQuotaSnapshot = opts.fetchQuotaSnapshot
+    this.hostPoolPath = opts.hostPoolPath
     this.now = opts.now ?? Date.now
     this.pauseBetweenQuotaCalls =
       opts.pauseBetweenQuotaCalls ?? pauseOnRealTimer
@@ -252,12 +362,12 @@ export class QuotaManager {
    * An unresolved identity keeps a retained cache unverified rather than exposing it.
    */
   getMain(mainAccountId?: string): QuotaEntry | null {
-    if (this.mainAccountId !== mainAccountId) return null
+    if (!sameMain(this.mainAccountId, mainAccountId)) return null
     if (
       this.mainQuotaIdentityKnown &&
       this.mainQuotaIdentityStrict &&
       (mainAccountId === undefined ||
-        this.main?.quota.accountIdentity !== mainAccountId)
+        !sameMain(this.main?.quota.accountIdentity, mainAccountId))
     ) {
       return null
     }
@@ -306,6 +416,36 @@ export class QuotaManager {
   ): number | undefined {
     const previousIdentityKnown = this.mainQuotaIdentityKnown
     const previousAccountIdentity = this.mainAccountId
+    // A late answer can still name only the person. That is no reason to forget
+    // the organization.
+    if (
+      !force &&
+      accountIdentity &&
+      previousAccountIdentity &&
+      sameAccount(previousAccountIdentity, accountIdentity)
+    )
+      accountIdentity = fullerId(previousAccountIdentity, accountIdentity)
+    if (
+      !force &&
+      previousIdentityKnown &&
+      this.mainQuotaIdentityStrict === strict &&
+      accountIdentity !== undefined &&
+      previousAccountIdentity !== undefined &&
+      previousAccountIdentity !== accountIdentity &&
+      sameAccount(previousAccountIdentity, accountIdentity)
+    ) {
+      // The same login under a longer id. Its usage, its backoff and
+      // a poll already on its way all still belong to it.
+      this.mainAccountId = accountIdentity
+      if (this.main?.quota.accountIdentity !== undefined)
+        this.main = {
+          ...this.main,
+          quota: { ...this.main.quota, accountIdentity },
+        }
+      if (this.mainLastApiError?.accountIdentity !== undefined)
+        this.mainLastApiError = { ...this.mainLastApiError, accountIdentity }
+      return undefined
+    }
     const changed =
       force ||
       !previousIdentityKnown ||
@@ -327,7 +467,7 @@ export class QuotaManager {
       )
     } else if (
       accountIdentity !== undefined &&
-      this.main?.quota.accountIdentity !== accountIdentity
+      !sameMain(this.main?.quota.accountIdentity, accountIdentity)
     ) {
       this.main = null
     }
@@ -335,10 +475,10 @@ export class QuotaManager {
       accountIdentity !== undefined &&
       this.mainLastApiError &&
       (this.mainLastApiError.accountIdentity !== undefined
-        ? this.mainLastApiError.accountIdentity !== accountIdentity
+        ? !sameAccount(this.mainLastApiError.accountIdentity, accountIdentity)
         : previousIdentityKnown &&
           previousAccountIdentity !== undefined &&
-          previousAccountIdentity !== accountIdentity)
+          !sameAccount(previousAccountIdentity, accountIdentity))
     ) {
       this.mainLastApiError = undefined
       this.mainQuotaErrorGeneration += 1
@@ -375,24 +515,30 @@ export class QuotaManager {
     incoming: OAuthQuotaSnapshot,
   ): QuotaEntry {
     const checkedAt = incoming.checkedAt ?? this.now()
-    const quota = mergeHeaderQuotaSnapshot(
-      this.mainAccountId === mainAccountId &&
+    const quota = joinHeldQuota(
+      sameMain(this.mainAccountId, mainAccountId) &&
         (!this.mainQuotaIdentityKnown ||
           !this.mainQuotaIdentityStrict ||
-          this.main?.quota.accountIdentity === mainAccountId)
+          sameMain(this.main?.quota.accountIdentity, mainAccountId))
         ? this.main?.quota
         : undefined,
-      {
+      headerOnlyQuota({
         ...incoming,
         ...(mainAccountId !== undefined && { accountIdentity: mainAccountId }),
-      },
+      }),
+      this.now(),
     )
     const entry = {
       quota,
       checkedAt,
       refreshAfter: getQuotaNextRefreshAt(quota, this.storage, checkedAt),
     }
-    this.setMain(mainAccountId, entry)
+    this.setMain(
+      sameMain(this.mainAccountId, mainAccountId)
+        ? fullerId(this.mainAccountId, mainAccountId)
+        : mainAccountId,
+      entry,
+    )
     return entry
   }
 
@@ -403,12 +549,13 @@ export class QuotaManager {
   ): QuotaEntry | null {
     if (!this.acceptFallbackQuotaObservation(accountId, account)) return null
     const checkedAt = incoming.checkedAt ?? this.now()
-    const quota = mergeHeaderQuotaSnapshot(
+    const quota = joinHeldQuota(
       this.fallbacks.get(accountId)?.quota,
-      {
+      headerOnlyQuota({
         ...incoming,
         accountIdentity: accountId,
-      },
+      }),
+      this.now(),
     )
     const entry = {
       quota,
@@ -428,6 +575,7 @@ export class QuotaManager {
     accessToken?: string,
     expectedIdentityGeneration?: number,
     purpose?: QuotaReadingPurpose,
+    onPollReply?: QuotaPollReply,
   ): Promise<OAuthQuotaSnapshot> {
     const mainAccountId = mainAccountIdOrAccessToken
     const credential = accessToken ?? mainAccountIdOrAccessToken
@@ -439,6 +587,7 @@ export class QuotaManager {
         credential,
         expectedIdentityGeneration,
         purpose,
+        onPollReply,
       )
     ).quota
   }
@@ -448,6 +597,8 @@ export class QuotaManager {
     accessToken?: string,
     expectedIdentityGeneration?: number,
     purpose?: QuotaReadingPurpose,
+    // Called only for a raw reply from a poll dispatched for this caller.
+    onPollReply?: QuotaPollReply,
   ): Promise<QuotaRefreshResult> {
     const effectiveAccountId = mainAccountIdOrAccessToken
     const credential = accessToken ?? mainAccountIdOrAccessToken
@@ -456,26 +607,36 @@ export class QuotaManager {
     if (
       expectedIdentityGeneration !== undefined &&
       (this.mainGeneration !== expectedIdentityGeneration ||
-        this.mainAccountId !== effectiveAccountId)
+        !sameMain(this.mainAccountId, effectiveAccountId))
     ) {
       throw new Error('Main quota identity changed before refresh')
     }
-    if (this.mainAccountId !== effectiveAccountId) {
+    if (!sameMain(this.mainAccountId, effectiveAccountId)) {
       this.main = null
       this.mainAccountId = effectiveAccountId
       if (this.mainQuotaIdentityKnown) this.mainGeneration += 1
     }
 
+    const generation = this.mainGeneration
     if (
       this.inflightMain &&
-      this.inflightMainAccountId === effectiveAccountId &&
+      sameMain(this.inflightMainAccountId, effectiveAccountId) &&
       this.inflightMainAccessToken === credential
-    )
-      return this.inflightMain
+    ) {
+      if (!onPollReply) return this.inflightMain
+      // The joined reply is not proof for this caller. Queue one of its own
+      // after the shared work settles so any backoff it set still applies.
+      await this.inflightMain.catch(() => {})
+      if (
+        this.mainGeneration !== generation ||
+        !sameMain(this.mainAccountId, effectiveAccountId)
+      )
+        throw new Error('Main quota identity changed before refresh')
+    }
 
     // Rate-limit — if API recently 429'd, return stale or throw
     if (this.isBackedOff()) {
-      if (this.main && this.mainAccountId === effectiveAccountId) {
+      if (this.main && sameMain(this.mainAccountId, effectiveAccountId)) {
         return { quota: this.main.quota, fetched: false }
       }
       throw new Error('Quota API rate-limited — try again later')
@@ -483,7 +644,6 @@ export class QuotaManager {
 
     this.inflightMainAccountId = effectiveAccountId
     this.inflightMainAccessToken = credential
-    const generation = this.mainGeneration
     const inflightToken = ++this.inflightMainToken
     this.inflightMain = this._fetchMain(
       effectiveAccountId,
@@ -491,6 +651,7 @@ export class QuotaManager {
       generation,
       inflightToken,
       purpose,
+      onPollReply,
     )
     return this.inflightMain
   }
@@ -615,7 +776,7 @@ export class QuotaManager {
       this.mainQuotaIdentityKnown &&
       this.mainQuotaIdentityStrict &&
       (this.mainAccountId === undefined ||
-        this.main.quota.accountIdentity !== this.mainAccountId)
+        !sameMain(this.main.quota.accountIdentity, this.mainAccountId))
     ) {
       return true
     }
@@ -630,7 +791,7 @@ export class QuotaManager {
       (this.main.quota.source === 'headers' &&
         this.main.quota.scoped === undefined &&
         (this.lastMainPollAttempt === undefined ||
-          this.lastMainPollAttempt.accountId !== this.mainAccountId ||
+          !sameMain(this.lastMainPollAttempt.accountId, this.mainAccountId) ||
           this.now() - this.lastMainPollAttempt.at >=
             getQuotaCheckIntervalMs(this.storage)))
     )
@@ -713,27 +874,21 @@ export class QuotaManager {
     }
     const current =
       this.main &&
-      this.mainAccountId === mainAccountId &&
+      sameMain(this.mainAccountId, mainAccountId) &&
       (!this.mainQuotaIdentityKnown ||
         !this.mainQuotaIdentityStrict ||
-        this.main.quota.accountIdentity === mainAccountId)
+        sameMain(this.main.quota.accountIdentity, mainAccountId))
         ? this.main
         : undefined
-    if (
-      current &&
-      current.checkedAt >= entry.checkedAt &&
-      current.quota.source === 'headers' &&
-      entry.quota.source === 'poll'
-    ) {
-      const mergedQuota = mergeHeaderQuotaSnapshot(entry.quota, current.quota)
+    if (current) {
+      // Another process's saved reading and this process's held one join
+      // field by field; neither replaces the other whole.
+      const quota = joinHeldQuota(current.quota, entry.quota, this.now())
+      const checkedAt = Math.max(current.checkedAt, entry.checkedAt)
       this.main = {
-        quota: mergedQuota,
-        refreshAfter: getQuotaNextRefreshAt(
-          mergedQuota,
-          storage,
-          current.checkedAt,
-        ),
-        checkedAt: current.checkedAt,
+        quota,
+        refreshAfter: getQuotaNextRefreshAt(quota, storage, checkedAt),
+        checkedAt,
       }
       return
     }
@@ -801,7 +956,7 @@ export class QuotaManager {
       persistedError &&
       (!this.mainQuotaIdentityKnown ||
         persistedIdentity === undefined ||
-        persistedIdentity === this.mainAccountId) &&
+        sameMain(persistedIdentity, this.mainAccountId)) &&
       (this.mainQuotaErrorClearedAt === undefined ||
         typeof persistedError.checkedAt !== 'number' ||
         persistedError.checkedAt > this.mainQuotaErrorClearedAt) &&
@@ -818,7 +973,7 @@ export class QuotaManager {
     if (
       this.mainAccountId !== undefined &&
       this.mainLastApiError?.accountIdentity !== undefined &&
-      this.mainLastApiError.accountIdentity !== this.mainAccountId
+      !sameAccount(this.mainLastApiError.accountIdentity, this.mainAccountId)
     ) {
       this.mainLastApiError = undefined
     }
@@ -943,7 +1098,7 @@ export class QuotaManager {
     const lineageChanged =
       hadLineage &&
       account.authLineageId !== undefined &&
-      previousLineage !== account.authLineageId
+      !sameAuthLineage(previousLineage, account.authLineageId)
     if (lineageChanged) this.clearFallback(accountId)
     this.fallbackAuthLineages.set(accountId, account.authLineageId)
     return lineageChanged
@@ -956,7 +1111,7 @@ export class QuotaManager {
     const hasLineage = this.fallbackAuthLineages.has(accountId)
     const currentLineage = this.fallbackAuthLineages.get(accountId)
     const observedLineage = account?.authLineageId
-    if (hasLineage && currentLineage !== observedLineage) {
+    if (hasLineage && !sameAuthLineage(currentLineage, observedLineage)) {
       logger.trace(
         'quota',
         'skipped stale fallback quota observation after lineage change',
@@ -1044,13 +1199,14 @@ export class QuotaManager {
     generation: number,
     inflightToken: number,
     purpose?: QuotaReadingPurpose,
+    onPollReply?: QuotaPollReply,
   ): Promise<QuotaRefreshResult> {
     return this._enqueueApiFetch(async () => {
       try {
         // Re-check backoff inside gate — may have been set by
         // a preceding queued call while we waited
         if (this.isBackedOff()) {
-          if (this.main && this.mainAccountId === mainAccountId) {
+          if (this.main && sameMain(this.mainAccountId, mainAccountId)) {
             return { quota: this.main.quota, fetched: false }
           }
           throw new Error('Quota API rate-limited — try again later')
@@ -1065,15 +1221,15 @@ export class QuotaManager {
             fetched: false,
           }
         }
-        const fileLock = await acquireRefreshFileLock({
-          name: 'opencode-main-quota-refresh',
-          ttlMs: 30_000,
-        })
+        const fileLock = await acquireQuotaPollLock(
+          'opencode-main-quota-refresh',
+          this.hostPoolPath,
+        )
         if (!fileLock) {
           const cached = this.main
           if (
             cached &&
-            this.mainAccountId === mainAccountId &&
+            sameMain(this.mainAccountId, mainAccountId) &&
             this.now() < cached.refreshAfter
           ) {
             return { quota: cached.quota, fetched: false }
@@ -1098,6 +1254,7 @@ export class QuotaManager {
                 throw new Error('Main quota identity changed before dispatch')
             },
           )
+          let rawReply: OAuthQuotaSnapshot | undefined
           const quota = this.fetchQuotaSnapshot
             ? await this.fetchQuotaSnapshot(
                 {
@@ -1105,6 +1262,11 @@ export class QuotaManager {
                   accountId: mainAccountId,
                   accessToken,
                   ...(purpose && { purpose }),
+                  ...(onPollReply && {
+                    onPollReply: (reply) => {
+                      rawReply = reply
+                    },
+                  }),
                 },
                 dispatch,
               )
@@ -1113,6 +1275,7 @@ export class QuotaManager {
                 fetchImpl: this._quotaFetch(dispatch),
                 now: this.now,
               })
+          if (!this.fetchQuotaSnapshot) rawReply = quota
           try {
             await fileLock.assertOwned()
           } catch {
@@ -1143,11 +1306,11 @@ export class QuotaManager {
               fetched: true,
             }
           }
-          const completedQuota = mergePollCompletionWithNewerHeaders(
-            this.mainAccountId === mainAccountId &&
+          const completedQuota = joinHeldQuota(
+            sameMain(this.mainAccountId, mainAccountId) &&
               (!this.mainQuotaIdentityKnown ||
                 !this.mainQuotaIdentityStrict ||
-                this.main?.quota.accountIdentity === mainAccountId)
+                sameMain(this.main?.quota.accountIdentity, mainAccountId))
               ? this.main?.quota
               : undefined,
             {
@@ -1156,8 +1319,11 @@ export class QuotaManager {
                 accountIdentity: mainAccountId,
               }),
             },
+            now,
           )
-          this.mainAccountId = mainAccountId
+          this.mainAccountId = sameMain(this.mainAccountId, mainAccountId)
+            ? fullerId(this.mainAccountId, mainAccountId)
+            : mainAccountId
           this.main = {
             quota: completedQuota,
             refreshAfter: getQuotaNextRefreshAt(
@@ -1183,6 +1349,10 @@ export class QuotaManager {
             this.mainQuotaErrorGeneration,
             this.mainQuotaErrorClearedAt,
           )
+          // A native fetch can answer from cache or merge its reply with past
+          // readings. Paid fallback needs the reply from a GET we dispatched.
+          if (dispatched && rawReply && this.mainGeneration === generation)
+            onPollReply?.(rawReply)
           return { quota: completedQuota, fetched: true }
         } catch (error) {
           if (error instanceof QuotaRefreshDeferred) {
@@ -1225,10 +1395,10 @@ export class QuotaManager {
           if (cached) return { quota: cached.quota, fetched: false }
           throw new Error('Quota API rate-limited — try again later')
         }
-        const fileLock = await acquireRefreshFileLock({
-          name: QuotaManager.quotaLockName(accountId),
-          ttlMs: 30_000,
-        })
+        const fileLock = await acquireQuotaPollLock(
+          QuotaManager.quotaLockName(accountId),
+          this.hostPoolPath,
+        )
         if (!fileLock) {
           const cached = this.getFallback(accountId, account)
           if (cached && this.now() < cached.refreshAfter) {
@@ -1285,9 +1455,10 @@ export class QuotaManager {
               fetched: true,
             }
           }
-          const completedQuota = mergePollCompletionWithNewerHeaders(
+          const completedQuota = joinHeldQuota(
             this.getFallback(accountId, account)?.quota,
             { ...quota, accountIdentity: accountId },
+            now,
           )
           this.setFallback(
             accountId,

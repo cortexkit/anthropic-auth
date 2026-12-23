@@ -522,7 +522,7 @@ test('rejects a leftover lowering marker when no branch floor is lowered', async
   )
 })
 
-test('CI and release each measure unit suites once and keep UNCHECKED blocking', async () => {
+test('CI runs every suite and release requires that result, keeping UNCHECKED blocking', async () => {
   const root = resolve(import.meta.dir, '..')
   const ci = await readFile(join(root, '.github/workflows/ci.yml'), 'utf8')
   const release = await readFile(
@@ -530,20 +530,31 @@ test('CI and release each measure unit suites once and keep UNCHECKED blocking',
     'utf8',
   )
   for (const workflow of [ci, release]) {
-    expect(workflow).toContain('bun run check:workspace-lock')
-    expect(workflow).toContain('bun run check:claustrum-golden')
     expect(workflow).not.toMatch(/--counts(?:\s|=)/)
     expect(workflow).not.toContain('--floor-file')
     expect(workflow).not.toMatch(/run: bun run test\s*\n/)
-    expect(workflow).toContain('bun run test:e2e')
     expect(workflow).not.toMatch(
       /check-test-count-floors\.ts[^\n]*\n\s*continue-on-error:/,
     )
-    expect(workflow).toContain('bun run test:pi-host')
+    expect(workflow).toContain('--counts-dir unit-counts')
   }
+  // Release relies on CI for these, so CI must keep running them on main.
+  expect((Bun.YAML.parse(ci) as any).on.push.branches).toContain('main')
+  for (const command of [
+    'bun run check:workspace-lock',
+    'bun run check:claustrum-golden',
+    'bun run types',
+    'bun run format:check',
+    'bun run lint',
+    'bun run test:e2e',
+    'bun run test:pi-host',
+    'bun run --cwd packages/opencode smoke:tui',
+    'bun test scripts/windows packages/opencode/scripts/runtime-packaging.test.ts',
+    'bun test scripts/check-test-count-floors.test.ts',
+    'bun scripts/ci-unit-tests.ts --suite',
+  ])
+    expect(ci).toContain(command)
   expect(ci).toContain('bun scripts/check-test-count-floors.ts --base-ref')
-  expect(ci).toContain('--counts-dir unit-counts')
-  expect(release).not.toContain('--counts-dir')
   expect(release).toContain(
     'bun scripts/check-test-count-floors.ts --release-ref',
   )
@@ -561,6 +572,75 @@ test('CI and release each measure unit suites once and keep UNCHECKED blocking',
   )
   expect(ci).toContain('fetch-depth: 0')
   expect(release).toContain('fetch-depth: 0')
+})
+
+test('release publishes only a commit whose CI run on main succeeded', async () => {
+  const root = resolve(import.meta.dir, '..')
+  const { jobs } = Bun.YAML.parse(
+    await readFile(join(root, '.github/workflows/release.yaml'), 'utf8'),
+  ) as any
+  const job = jobs['verify-ci']
+  expect(job.if).toBeUndefined()
+  expect(job['continue-on-error']).toBeUndefined()
+  expect(jobs['publish-npm'].needs).toContain('verify-ci')
+  expect(jobs['github-release'].needs).toContain('verify-ci')
+  expect(job.steps[0].with.ref).toBe(
+    '$' + '{{ github.event.inputs.ref || github.ref }}',
+  )
+  const find = job.steps.find((step: any) => step.id === 'ci')
+  const download = job.steps.find((step: any) =>
+    step.uses?.startsWith('actions/download-artifact@'),
+  )
+  expect(download.with['run-id']).toBe('$' + '{{ steps.ci.outputs.run-id }}')
+
+  const dir = await mkdtemp(join(tmpdir(), 'release-ci-proof-'))
+  try {
+    const sha = 'a'.repeat(40)
+    const lookUp = async (reply: string) => {
+      const output = join(dir, 'output')
+      const request = join(dir, 'request')
+      await writeFile(output, '')
+      // The stubs replace git and gh; the step's own script runs unchanged.
+      const result = Bun.spawnSync(
+        [
+          'bash',
+          '-c',
+          `git() { echo ${sha}; }; gh() { printf '%s' "$2" > "$REQUEST"; ${reply}; }; ${find.run}`,
+        ],
+        {
+          env: {
+            ...process.env,
+            GITHUB_OUTPUT: output,
+            REPOSITORY: 'owner/repo',
+            REQUEST: request,
+          },
+        },
+      )
+      return {
+        exitCode: result.exitCode,
+        output: await readFile(output, 'utf8'),
+        request: await readFile(request, 'utf8'),
+      }
+    }
+    const passed = await lookUp('echo 123')
+    expect(passed.exitCode).toBe(0)
+    expect(passed.output).toBe('run-id=123\n')
+    const [path, query] = passed.request.split('?')
+    expect(path).toBe('repos/owner/repo/actions/workflows/ci.yml/runs')
+    expect(Object.fromEntries(new URLSearchParams(query))).toMatchObject({
+      head_sha: sha,
+      event: 'push',
+      branch: 'main',
+      status: 'success',
+    })
+    for (const reply of [':', 'echo null', 'return 1']) {
+      const refused = await lookUp(reply)
+      expect(refused.exitCode).not.toBe(0)
+      expect(refused.output).toBe('')
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 function runReleaseGate(cwd: string, counts: Floors, version = '1.24.0') {
@@ -976,9 +1056,10 @@ test('CI fans out suites and E2E and makes every job required by the final check
         needs?: string[]
         strategy?: {
           'fail-fast': boolean
-          matrix: { include: typeof unitJobs }
+          matrix: { runtime: string[]; lane: typeof unitJobs }
         }
         steps: {
+          if?: string
           name?: string
           run?: string
           uses?: string
@@ -995,7 +1076,10 @@ test('CI fans out suites and E2E and makes every job required by the final check
       .sort(),
   )
   expect(ci.jobs.unit?.strategy?.['fail-fast']).toBe(false)
-  expect(ci.jobs.unit?.strategy?.matrix.include).toEqual(unitJobs)
+  expect(ci.jobs.unit?.strategy?.matrix).toEqual({
+    runtime: ['pinned', 'opencode-embedded'],
+    lane: unitJobs,
+  })
   for (const name of ['unit', 'e2e', 'fast-checks']) {
     expect(ci.jobs[name]?.needs).toBeUndefined()
     expect(
@@ -1020,10 +1104,29 @@ test('CI fans out suites and E2E and makes every job required by the final check
   expect(
     unitSteps.filter((step) => step.run?.includes('scripts/ci-unit-tests.ts')),
   ).toHaveLength(1)
-  expect(
-    unitSteps.find((step) => step.uses?.startsWith('actions/upload-artifact@'))
-      ?.with?.['if-no-files-found'],
-  ).toBe('error')
+  const upload = unitSteps.find((step) =>
+    step.uses?.startsWith('actions/upload-artifact@'),
+  )
+  expect(upload?.if).toBe("matrix.runtime == 'pinned'")
+  expect(upload?.with?.['if-no-files-found']).toBe('error')
+  const countGuard = unitSteps.find(
+    (step) => step.name === 'Require a nonzero test count on the embedded Bun',
+  )
+  expect(countGuard?.if).toBe("matrix.runtime == 'opencode-embedded'")
+  const countCheck = countGuard?.run
+  if (!countCheck) throw new Error('Missing embedded Bun test count check')
+  const cwd = await mkdtemp(join(tmpdir(), 'ci-unit-counts-'))
+  workspaces.push(cwd)
+  const countDirectory = join(cwd, 'unit-counts')
+  await mkdir(countDirectory)
+  for (const count of [0, 1]) {
+    await writeFile(
+      join(countDirectory, reportName(unitJobs[0])),
+      JSON.stringify({ ...unitJobs[0], count }),
+    )
+    const result = Bun.spawnSync(['bash', '-c', countCheck], { cwd })
+    expect(result.exitCode).toBe(count === 0 ? 1 : 0)
+  }
   const finalSteps = ci.jobs.check?.steps ?? []
   expect(
     finalSteps.find((step) =>

@@ -306,7 +306,7 @@ export function waitForOpencodeListening(
   })
 }
 
-export function createIsolatedEnv(root = tmpdir()): IsolatedEnv {
+export function createIsolatedEnv(root = tmpdir()) {
   const base = join(
     root,
     `${E2E_TEMP_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -316,7 +316,9 @@ export function createIsolatedEnv(root = tmpdir()): IsolatedEnv {
     homeDir: join(base, 'home'),
     configDir: join(base, 'config'),
     dataDir: join(base, 'data'),
+    stateDir: join(base, 'state'),
     cacheDir: join(base, 'cache'),
+    childTmpDir: join(base, 'tmp'),
     workdir: join(base, 'work'),
   }
   try {
@@ -332,6 +334,22 @@ export function createIsolatedEnv(root = tmpdir()): IsolatedEnv {
     }
     throw error
   }
+}
+
+export function hostPlatformEnv(home: string, temp: string) {
+  // Windows resolves TEMP or TMP before TMPDIR and uses its own home aliases.
+  const env: Record<string, string> = {
+    USERPROFILE: home,
+    TEMP: temp,
+    TMP: temp,
+  }
+  if (process.platform === 'win32') {
+    env.APPDATA = join(home, 'AppData', 'Roaming')
+    env.LOCALAPPDATA = join(home, 'AppData', 'Local')
+    mkdirSync(env.APPDATA, { recursive: true })
+    mkdirSync(env.LOCALAPPDATA, { recursive: true })
+  }
+  return env
 }
 
 /**
@@ -549,10 +567,23 @@ export async function terminateChildProcess(
       if (termTimer) clearTimeout(termTimer)
       if (killExitTimer) clearTimeout(killExitTimer)
       child.off('exit', onExit)
+      child.off('error', onSpawnFailure)
+      child.off('close', onSpawnFailure)
       resolve(exitConfirmed)
     }
     const onExit = () => finish(true)
+    // A failed spawn reports 'error' (and then 'close') but never 'exit',
+    // and kill() on it always fails. Without these listeners the wait below
+    // would run out both timeouts for a process that never existed, so end
+    // it at once: there is nothing to terminate and cleanup may proceed.
+    // A process that did start has a pid; for it only 'exit' counts, since
+    // 'error' can also mean a kill() that failed while it still runs.
+    const onSpawnFailure = () => {
+      if (child.pid === undefined) finish(true)
+    }
     child.once('exit', onExit)
+    child.once('error', onSpawnFailure)
+    child.once('close', onSpawnFailure)
     termTimer = setTimeout(() => {
       killExitTimer = setTimeout(() => {
         console.warn(
@@ -1029,6 +1060,11 @@ export async function spawnOpencode(
       'opencode-anthropic-auth.log',
     )
     childEnv.OPENCODE_ANTHROPIC_AUTH_DISABLE_PROFILE_HYDRATION = '1'
+    // Use the model catalog built into the pinned OpenCode binary, not the
+    // live one. The live catalog can drop the harness's default model, and
+    // OpenCode then lowers an image part to text because the bare model
+    // declares no image input.
+    childEnv.OPENCODE_DISABLE_MODELS_FETCH = '1'
     if (options.refusalFallbackMode) {
       const settingsFile = join(env.configDir, 'anthropic-auth-settings.jsonc')
       writeFileSync(
@@ -1045,22 +1081,6 @@ export async function spawnOpencode(
         }),
       )
       childEnv.ANTHROPIC_AUTH_SETTINGS_FILE = settingsFile
-    }
-    // XDG isolation alone is insufficient: OpenCode also reads ~/.opencode
-    // and ~/.claude/skills during lazy project bootstrap. Keep those reads
-    // inside the test run, away from the operator's live configuration.
-    childEnv.HOME = env.homeDir
-    childEnv.USERPROFILE = env.homeDir
-    childEnv.XDG_CONFIG_HOME = env.configDir
-    childEnv.XDG_DATA_HOME = env.dataDir
-    childEnv.XDG_CACHE_HOME = env.cacheDir
-    if (options.childTmpDir) {
-      // Cover all platform temp-dir aliases: POSIX reads TMPDIR; Windows
-      // resolves TEMP/TMP first, so leaving them inherited would let the
-      // child escape the fake temp root there.
-      childEnv.TMPDIR = options.childTmpDir
-      childEnv.TEMP = options.childTmpDir
-      childEnv.TMP = options.childTmpDir
     }
     childEnv.OPENCODE_AUTH_CONTENT = JSON.stringify({
       anthropic: {
@@ -1101,6 +1121,18 @@ export async function spawnOpencode(
       if (value === undefined) delete childEnv[key]
       else childEnv[key] = value
     }
+    // Apply the sandbox after inheriting environment and fixture overrides.
+    // OpenCode also reads ~/.opencode and ~/.claude/skills at project startup.
+    const childTmpDir = options.childTmpDir ?? env.childTmpDir
+    Object.assign(childEnv, {
+      HOME: env.homeDir,
+      XDG_CONFIG_HOME: env.configDir,
+      XDG_DATA_HOME: env.dataDir,
+      XDG_STATE_HOME: env.stateDir,
+      XDG_CACHE_HOME: env.cacheDir,
+      TMPDIR: childTmpDir,
+      ...hostPlatformEnv(env.homeDir, childTmpDir),
+    })
     // Prepare the local OAuth pool or discover the enrolled vault accounts before
     // starting the child. Use its final environment to resolve the same paths.
     // Only local OAuth fixtures migrate; vault discovery leaves local files alone.
@@ -1188,8 +1220,11 @@ export async function spawnOpencode(
       },
     }
   } catch (error) {
+    // A failed spawn leaves a child object with no pid behind. Terminating
+    // it would wait out both timeouts for an 'exit' event that never comes,
+    // so skip straight to removing the temp directory.
     await cleanupE2ERun({
-      child: spawnError ? undefined : child,
+      child: spawnError || child?.pid === undefined ? undefined : child,
       tempDir: env.tempDir,
       keep: process.env.ANTHROPIC_AUTH_E2E_KEEP_TMP === '1',
     })

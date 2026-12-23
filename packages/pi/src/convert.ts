@@ -16,8 +16,11 @@ import {
   CLAUDE_FABLE_MYTHOS_5_SUMMARIZED_THINKING,
   CLAUDE_HAIKU_5_5_ADAPTIVE_THINKING,
   CLAUDE_OPUS_5_5_ADAPTIVE_THINKING,
+  CLAUDE_OPUS_5_5_MODEL_ID,
+  CLAUDE_OPUS_5_6_MODEL_ID,
   CLAUDE_OPUS_5_ADAPTIVE_THINKING,
   CLAUDE_SONNET_5_5_ADAPTIVE_THINKING,
+  CLAUDE_SONNET_5_6_MODEL_ID,
   CLAUDE_SONNET_5_ADAPTIVE_THINKING,
   ClaudeCodeFirstUserTextTracker,
   type ClaudeCodeIdentity,
@@ -25,7 +28,6 @@ import {
   isClaudeFableOrMythos5Model,
   isClaudeHaiku55Model,
   isClaudeOpus5Model,
-  isClaudeOpus55Model,
   isClaudeSonnet5Model,
   isClaudeSonnet55Model,
   isFastModeSupportedModel,
@@ -39,6 +41,7 @@ import {
   selectClaudeCodeBetas,
   signRequestBody,
   stripEmptyTrailingAssistantMessages,
+  stripUnsupportedClaude56Options,
   type ThinkingPrefixMismatchBehavior,
 } from '@cortexkit/anthropic-auth-core'
 import type {
@@ -391,18 +394,29 @@ function convertMessages(
       const appendToolResult = (toolResult: ToolResultMessage) => {
         const toolUseId = sanitizeToolId(toolResult.toolCallId)
         if (!expectedToolCallIds.delete(toolUseId)) return
-        let content = convertTextAndImages(toolResult.content)
-        // Anthropic rejects tool_result with is_error=true but empty content
+        let content: ReturnType<typeof convertTextAndImages>
+        // Anthropic requires non-empty, text-only error results. Drop images
+        // before conversion so an image-only error doesn't promise an attachment.
         if (
           toolResult.isError &&
-          (!content || (Array.isArray(content) && content.length === 0))
+          toolResult.content.some((item) => item.type !== 'text')
         ) {
-          content = [{ type: 'text', text: 'Error' }]
+          content = toolResult.content
+            .filter((item) => item.type === 'text')
+            .map(({ text }) => ({ type: 'text', text: sanitize(text) }))
+          content.push({
+            type: 'text',
+            text: '[non-text content omitted from error result]',
+          })
+        } else {
+          content = convertTextAndImages(toolResult.content)
+          if (toolResult.isError && !content)
+            content = [{ type: 'text', text: 'Error' }]
         }
         toolResults.push({
           type: 'tool_result',
           tool_use_id: toolUseId,
-          content: content,
+          content,
           is_error: toolResult.isError,
         })
       }
@@ -801,12 +815,21 @@ export function piThreadCacheSlot(
     : undefined
 }
 
-function fitManualThinking(body: AnthropicRequestBody): void {
+function fitManualThinking(
+  body: AnthropicRequestBody,
+  reserveReply = false,
+): void {
   if (body.thinking?.type !== 'enabled') return
-  // As in Pi's Anthropic provider, reserve 1,024 tokens for the reply.
-  // Omit manual thinking if its remaining budget is below Anthropic's minimum.
-  const budget = Math.min(body.thinking.budget_tokens, body.max_tokens - 1_024)
-  if (budget < 1_024) delete body.thinking
+  const current = body.thinking.budget_tokens
+  if (!reserveReply && current >= 1_024 && current < body.max_tokens) return
+  // Leave 1,024 tokens for the reply when possible, but preserve the minimum
+  // thinking budget if there is still room for at least one reply token.
+  const maxBudget = Math.min(
+    body.max_tokens - 1,
+    Math.max(1_024, body.max_tokens - 1_024),
+  )
+  const budget = Math.min(current, maxBudget)
+  if (!(budget >= 1_024)) delete body.thinking
   else body.thinking = { ...body.thinking, budget_tokens: budget }
 }
 
@@ -821,6 +844,7 @@ export async function buildAnthropicRequest(
     modelLimits?: Partial<
       Pick<Model<'anthropic-messages'>, 'maxTokens' | 'contextWindow'>
     >
+    hostedOutputLimit?: number
     /** Convert Pi's typed context without adding Claude Code wire shaping. */
     apiKey?: boolean
     apiKeyModelCompat?: Model<'anthropic-messages'>['compat']
@@ -869,12 +893,19 @@ export async function buildAnthropicRequest(
   // messages can change the prompt, its named sections and the tool set. Resolve
   // them through the local replay port; raw host prompts (including ordered OMP
   // blocks) still enter through normalization.
-  const catalogue = resolveClaudeModelCapabilities(modelId)?.catalogue
+  const capabilities = resolveClaudeModelCapabilities(modelId)
+  const catalogue = capabilities?.catalogue
+  const hostedOutputLimit = controls.hostedOutputLimit
   const requestedMaxTokens =
     options?.maxTokens ??
+    hostedOutputLimit ??
     catalogue?.maxOutputTokens ??
     controls.modelLimits?.maxTokens ??
     16_384
+  const outputLimit =
+    hostedOutputLimit === undefined
+      ? requestedMaxTokens
+      : Math.min(requestedMaxTokens, hostedOutputLimit)
   const normalized = normalizeContext({
     ...context,
     systemPrompt: systemPromptText(context.systemPrompt),
@@ -882,7 +913,7 @@ export async function buildAnthropicRequest(
   const maxTokens = clampPiMaxTokensToContext(
     normalized.messages,
     controls.modelLimits?.contextWindow ?? catalogue?.contextWindow,
-    requestedMaxTokens,
+    outputLimit,
   )
   const transcript = collapseSystemMessages(normalized)
   context = {
@@ -1018,7 +1049,11 @@ export async function buildAnthropicRequest(
   const isSonnet55 = isClaudeSonnet55Model(modelId)
   const isHaiku55 = isClaudeHaiku55Model(modelId)
   const isOpus5 = isClaudeOpus5Model(modelId)
-  const isOpus55 = isClaudeOpus55Model(modelId)
+  const isClaude56 =
+    capabilities?.id === CLAUDE_OPUS_5_6_MODEL_ID ||
+    capabilities?.id === CLAUDE_SONNET_5_6_MODEL_ID
+  const hasAlwaysOnThinking =
+    capabilities?.id === CLAUDE_OPUS_5_5_MODEL_ID || isClaude56
   // Request summaries so the host can display adaptive reasoning.
   // Pi's typed options cannot express the disabled-thinking setting;
   // OpenCode handles it by transforming the raw request body. Separate model
@@ -1031,7 +1066,7 @@ export async function buildAnthropicRequest(
     body.thinking = { ...CLAUDE_SONNET_5_5_ADAPTIVE_THINKING }
   } else if (isSonnet5) {
     body.thinking = { ...CLAUDE_SONNET_5_ADAPTIVE_THINKING }
-  } else if (isOpus55) {
+  } else if (hasAlwaysOnThinking) {
     body.thinking = { ...CLAUDE_OPUS_5_5_ADAPTIVE_THINKING }
   } else if (isOpus5) {
     body.thinking = { ...CLAUDE_OPUS_5_ADAPTIVE_THINKING }
@@ -1049,7 +1084,7 @@ export async function buildAnthropicRequest(
       isSonnet55 ||
       isHaiku55 ||
       isOpus5 ||
-      isOpus55
+      hasAlwaysOnThinking
     ) {
       body.output_config = { effort: options.reasoning }
     } else {
@@ -1073,7 +1108,9 @@ export async function buildAnthropicRequest(
       }
     }
   }
-  if (maxTokens < requestedMaxTokens) fitManualThinking(body)
+  // Keep the context clamp's reply reserve before the hook. Otherwise, leave
+  // the budget intact so a hook that raises max_tokens can still use it.
+  if (maxTokens < outputLimit) fitManualThinking(body, true)
 
   const forkEffortApplied = apiKey
     ? undefined
@@ -1142,6 +1179,20 @@ export async function buildAnthropicRequest(
     : undefined
   if (replaced !== undefined)
     body = { ...(replaced as AnthropicRequestBody), stream: true }
+  if (!apiKey && isClaude56) {
+    // Payload hooks can supply raw settings that Pi's typed options cannot.
+    stripUnsupportedClaude56Options(body)
+    body.thinking = {
+      ...(body.thinking?.type === 'adaptive' && body.thinking),
+      ...CLAUDE_OPUS_5_5_ADAPTIVE_THINKING,
+    }
+    if (identity) {
+      applyThinkingBindingControls(
+        body,
+        controls.thinkingPrefixMismatchBehavior,
+      )
+    }
+  }
   if (controls.laneStart) {
     body.max_tokens = 1
     delete body.thinking
@@ -1160,13 +1211,21 @@ export async function buildAnthropicRequest(
     throw new Error(
       `Anthropic accepts at most 4 cache breakpoints; the onPayload hook left ${breakpoints}`,
     )
-  // Apply the cap after the payload hook and lane-start override so neither can
-  // bypass it. Use the request's own session, not the head that supplied fork history.
-  const cap = readRunOutputCap(options?.sessionId)
-  if (cap !== null && cap < body.max_tokens) {
-    body.max_tokens = cap
-    fitManualThinking(body)
-  }
+  // Apply output caps and fit thinking after any edits from the payload hook.
+  // The hosted cap also binds if it lowered the initial allowance and the
+  // body still uses that limit after the hook.
+  const hostedCapBinds =
+    hostedOutputLimit !== undefined &&
+    (hostedOutputLimit < body.max_tokens ||
+      (hostedOutputLimit === body.max_tokens &&
+        outputLimit < requestedMaxTokens))
+  if (hostedOutputLimit !== undefined)
+    body.max_tokens = Math.min(body.max_tokens, hostedOutputLimit)
+  // Use the request's own session, not the head that supplied fork history.
+  const runCap = readRunOutputCap(options?.sessionId)
+  const runCapBinds = runCap !== null && runCap < body.max_tokens
+  if (runCapBinds) body.max_tokens = runCap
+  fitManualThinking(body, hostedCapBinds || runCapBinds)
   if (
     controls.cacheDiagnosticsPreviousMessageId !== undefined &&
     selectClaudeCodeBetas(body).split(',').includes(CACHE_DIAGNOSTICS_BETA)

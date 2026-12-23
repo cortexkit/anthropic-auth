@@ -1,8 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
 
+import { sameAccount } from './account-identity.ts'
 import { isInvalidGrantResponse, parseRetryAfterHeader } from './auth.ts'
 import type { ProviderAccountUuid } from './claude-code.ts'
 import { assertNotCustodyTombstone } from './claustrum.ts'
@@ -20,6 +19,7 @@ import {
   resolvePathOptions,
 } from './path-options.ts'
 import { auxiliaryRequestSignal, raceWithSignal } from './request-abort.ts'
+import { parseQuotaResetTime } from './reset-time.ts'
 import { getMaxSameAccountWait, getWaitForReset } from './routing.ts'
 import {
   readThreeWayBoolean,
@@ -27,9 +27,6 @@ import {
 } from './settings-three-way.ts'
 
 export type { ProviderAccountUuid } from './claude-code.ts'
-
-const setRefreshLockRenewalTimeout = globalThis.setTimeout.bind(globalThis)
-const clearRefreshLockRenewalTimeout = globalThis.clearTimeout.bind(globalThis)
 
 export const ACCOUNT_FILE_NAME = 'anthropic-auth.json'
 export const ACCOUNT_STATE_FILE_NAME = 'anthropic-auth-state.json'
@@ -62,7 +59,7 @@ export type OAuthAccount = AccountBase & {
   type: 'oauth'
   authLineageId?: string
   // Keep the stored field name so older releases can still read the account identity.
-  anthropicAccountUuid?: ProviderAccountUuid
+  anthropicAccountUuid?: string
   /** Non-secret scoped identity; never a capability handle or bearer token. */
   claustrumScopedCredentialId?: string
   claustrumScopedState?: string
@@ -281,6 +278,7 @@ export type AccountStorage = {
     mode?: RoutingMode
     maxSameAccountWait?: import('./routing.ts').MaxSameAccountWait
     waitForReset?: boolean
+    useExtraUsage?: boolean
   }
   fallbackOn?: number[]
   refresh?: {
@@ -597,58 +595,6 @@ export function quotaSnapshotCheckedAt(quota: OAuthQuotaSnapshot | undefined) {
   )
 }
 
-function quotaSourcePrecedence(quota: OAuthQuotaSnapshot | undefined) {
-  if (quota?.source === 'poll') return 2
-  if (quota?.source === 'headers') return 1
-  return 0
-}
-
-function mergeHeaderScopedQuota(
-  existing: OAuthQuotaSnapshot,
-  incoming: OAuthQuotaSnapshot,
-) {
-  if (!('scoped' in existing)) return incoming.scoped
-  if (!Array.isArray(existing.scoped) || existing.scoped.length === 0) {
-    return existing.scoped
-  }
-  if (!Array.isArray(incoming.scoped) || incoming.scoped.length === 0) {
-    return existing.scoped
-  }
-  const merged = new Map(incoming.scoped.map((window) => [window.id, window]))
-  for (const window of existing.scoped) {
-    const candidate = merged.get(window.id)
-    if (!candidate || window.checkedAt >= candidate.checkedAt) {
-      merged.set(window.id, window)
-    }
-  }
-  return [...merged.values()]
-}
-
-function mergeHeaderOwnedWindow(
-  existingSnapshot: OAuthQuotaSnapshot,
-  incomingSnapshot: OAuthQuotaSnapshot,
-  key: QuotaWindowName,
-) {
-  const existing = existingSnapshot[key]
-  const incoming = incomingSnapshot[key]
-  if (!incoming) return existing
-  // A successful poll can remove the session limit. Older headers must not
-  // resurrect a window that the provider no longer reports for this account.
-  if (
-    key === 'five_hour' &&
-    quotaSnapshotOmitsFiveHour(existingSnapshot) &&
-    incoming.checkedAt <= (existingSnapshot.checkedAt ?? 0)
-  )
-    return undefined
-  if (!existing) return incoming
-  if (incoming.checkedAt > existing.checkedAt) return incoming
-  if (incoming.checkedAt < existing.checkedAt) return existing
-  return quotaSourcePrecedence(existingSnapshot) >
-    quotaSourcePrecedence(incomingSnapshot)
-    ? existing
-    : incoming
-}
-
 export function quotaFieldSource(
   snapshot: OAuthQuotaSnapshot | undefined,
   field: QuotaFieldName,
@@ -691,341 +637,10 @@ export function quotaPollCheckedAt(quota: OAuthQuotaSnapshot | undefined) {
   )
 }
 
-function fieldSourcesForMergedQuota(
-  existing: OAuthQuotaSnapshot,
-  incoming: OAuthQuotaSnapshot,
-  merged: OAuthQuotaSnapshot,
-): QuotaFieldSources | undefined {
-  const fieldSources: QuotaFieldSources = {}
-  for (const field of QUOTA_FIELD_NAMES) {
-    if (merged[field] === undefined) continue
-    if (field === 'scoped' || field === 'extraUsage') {
-      fieldSources[field] = 'poll'
-      continue
-    }
-    if (
-      field === 'bindingWindow' &&
-      existing.bindingWindowSource === 'poll' &&
-      existing.bindingWindow === merged.bindingWindow
-    ) {
-      fieldSources[field] = 'poll'
-      continue
-    }
-    if (
-      field === 'fallbackAdvised' &&
-      incoming.fieldSources?.fallbackAdvised === undefined
-    ) {
-      const source = quotaFieldSource(existing, field)
-      if (source) fieldSources[field] = source
-      continue
-    }
-    const source =
-      incoming[field] === merged[field]
-        ? quotaFieldSource(incoming, field)
-        : existing[field] === merged[field]
-          ? quotaFieldSource(existing, field)
-          : (quotaFieldSource(existing, field) ??
-            quotaFieldSource(incoming, field))
-    if (source) fieldSources[field] = source
-  }
-  // The existing provenance field can describe a poll-owned absence too.
-  if (!merged.five_hour && quotaSnapshotOmitsFiveHour(existing))
-    fieldSources.five_hour = 'poll'
-  return Object.keys(fieldSources).length > 0 ? fieldSources : undefined
-}
-
-export function mergeHeaderQuotaForPersistence(
-  existing: OAuthQuotaSnapshot | undefined,
-  incoming: OAuthQuotaSnapshot,
-) {
-  if (!existing || incoming.source !== 'headers') return incoming
-  const preservePollBinding = existing.bindingWindowSource === 'poll'
-  const pollCheckedAt = quotaPollCheckedAt(existing)
-  const preservePollFields =
-    pollCheckedAt > 0 && quotaPollCheckedAt(incoming) <= pollCheckedAt
-  const merged = {
-    ...existing,
-    ...incoming,
-    five_hour: mergeHeaderOwnedWindow(existing, incoming, 'five_hour'),
-    seven_day: mergeHeaderOwnedWindow(existing, incoming, 'seven_day'),
-    // A response may carry the poll fields seen at dispatch. Do not let it
-    // restore fields that a newer stored poll removed. Independently timed
-    // scoped observations still merge by window.
-    scoped:
-      preservePollFields && quotaFieldSource(incoming, 'scoped') !== 'headers'
-        ? existing.scoped
-        : mergeHeaderScopedQuota(existing, incoming),
-    extraUsage: preservePollFields
-      ? existing.extraUsage
-      : (existing.extraUsage ?? incoming.extraUsage),
-    fallbackAdvised:
-      incoming.fieldSources?.fallbackAdvised !== undefined
-        ? incoming.fallbackAdvised
-        : (existing.fallbackAdvised ?? incoming.fallbackAdvised),
-    bindingWindow: preservePollBinding
-      ? existing.bindingWindow
-      : (incoming.bindingWindow ?? existing.bindingWindow),
-    bindingWindowSource: preservePollBinding
-      ? 'poll'
-      : (incoming.bindingWindowSource ?? existing.bindingWindowSource),
-    // Headers advance their own windows, not the age of the scoped limits or
-    // credits. The poll clock also dates evidence that the 5h limit is absent.
-    ...(pollCheckedAt > 0 && {
-      checkedAt: pollCheckedAt,
-    }),
-  } satisfies OAuthQuotaSnapshot
-  const fieldSources = fieldSourcesForMergedQuota(existing, incoming, merged)
-  return {
-    ...merged,
-    ...(fieldSources && { fieldSources }),
-  }
-}
-
 export function getClaustrumMode(
   storage: AccountStorage | null,
 ): ClaustrumMode {
   return storage?.claustrum?.mode === 'claustrum' ? 'claustrum' : 'local'
-}
-
-export async function acquireRefreshFileLock(options: {
-  name: string
-  ttlMs: number
-  path?: string
-  renew?: boolean
-  renewIntervalMs?: number
-  onStep?: (
-    step:
-      | 'stale-marker-stat'
-      | 'stale-marker-claimed'
-      | 'stale-lock-confirmed'
-      | 'eviction-marker-acquired',
-  ) => void | Promise<void>
-}): Promise<{
-  release: () => Promise<void>
-  assertOwned: () => Promise<void>
-} | null> {
-  const accountPath = options.path ?? getAccountStoragePath()
-  const lockPath = `${accountPath}.${options.name}.lock`
-  const legacyOwnerPath = join(lockPath, 'owner.json')
-  const ownerId = randomUUID()
-  const now = Date.now
-  let renewTimer: ReturnType<typeof setTimeout> | null = null
-  let released = false
-
-  async function readOwner() {
-    try {
-      return JSON.parse(await readFile(lockPath, 'utf8'))
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code !== 'EISDIR') throw error
-      return JSON.parse(await readFile(legacyOwnerPath, 'utf8'))
-    }
-  }
-
-  async function writeOwner() {
-    await writeFile(
-      lockPath,
-      `${JSON.stringify({ ownerId, expiresAt: now() + options.ttlMs })}\n`,
-      { encoding: 'utf8', mode: 0o600 },
-    )
-  }
-
-  async function tryAcquire() {
-    try {
-      await writeFile(
-        lockPath,
-        `${JSON.stringify({ ownerId, expiresAt: now() + options.ttlMs })}\n`,
-        { encoding: 'utf8', mode: 0o600, flag: 'wx' },
-      )
-      return true
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'EEXIST' || code === 'EISDIR') return false
-      throw error
-    }
-  }
-
-  function scheduleRenewal() {
-    if (!options.renew || released) return
-    const intervalMs =
-      options.renewIntervalMs ?? Math.max(1_000, Math.floor(options.ttlMs / 3))
-    renewTimer = setRefreshLockRenewalTimeout(() => {
-      void (async () => {
-        try {
-          const owner = await readOwner()
-          const currentNow = now()
-          if (
-            released ||
-            owner?.ownerId !== ownerId ||
-            Number(owner?.expiresAt) <= currentNow
-          ) {
-            return
-          }
-          await writeOwner()
-          scheduleRenewal()
-        } catch {
-          // If renewal fails, contenders will wait until the last written expiry.
-        }
-      })()
-    }, intervalMs)
-    if ('unref' in renewTimer) renewTimer.unref()
-  }
-
-  let acquired = await tryAcquire()
-  if (!acquired) {
-    const evictPath = `${lockPath}.evicting`
-    const evictOwnerPath = join(evictPath, 'owner.json')
-    const evictOwnerId = randomUUID()
-    const EVICT_TTL = 5_000
-    const MAX_STEAL_ATTEMPTS = 8
-
-    async function backoff() {
-      await new Promise((resolve) =>
-        setTimeout(resolve, Math.floor(Math.random() * 4)),
-      )
-    }
-
-    async function lockIsLive() {
-      try {
-        const currentOwner = await readOwner()
-        return Number(currentOwner?.expiresAt) > now()
-      } catch {
-        try {
-          const current = await stat(lockPath)
-          return current.mtimeMs + options.ttlMs > now()
-        } catch {
-          // Lock doesn't exist — safe to acquire.
-          return false
-        }
-      }
-    }
-
-    async function ownsEvictionMarker() {
-      try {
-        const owner = JSON.parse(await readFile(evictOwnerPath, 'utf8'))
-        return owner?.ownerId === evictOwnerId
-      } catch {
-        return false
-      }
-    }
-
-    async function tryAcquireEvictionMarker() {
-      await mkdir(evictPath)
-      try {
-        await writeFile(
-          evictOwnerPath,
-          `${JSON.stringify({ ownerId: evictOwnerId, createdAt: now() })}\n`,
-          { encoding: 'utf8', mode: 0o600, flag: 'wx' },
-        )
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code
-        // Another contender can rename the marker directory between mkdir and
-        // this exclusive create. Darwin/Bun reports that lost-parent race as
-        // either ENOENT or EINVAL; both mean this contender lost the marker.
-        if (code === 'ENOENT' || code === 'EINVAL') return false
-        await releaseEvictionMarker()
-        throw error
-      }
-      await options.onStep?.('eviction-marker-acquired')
-      return true
-    }
-
-    async function releaseEvictionMarker() {
-      if (await ownsEvictionMarker()) {
-        await rm(evictPath, { recursive: true, force: true }).catch(() => {})
-      }
-    }
-
-    for (let attempt = 0; attempt < MAX_STEAL_ATTEMPTS; attempt++) {
-      acquired = await tryAcquire()
-      if (acquired) break
-      if (await lockIsLive()) return null
-
-      try {
-        if (!(await tryAcquireEvictionMarker())) {
-          await backoff()
-          continue
-        }
-      } catch (evictError) {
-        const code = (evictError as NodeJS.ErrnoException).code
-        if (code !== 'EEXIST') throw evictError
-
-        let evictStat: Awaited<ReturnType<typeof stat>>
-        try {
-          evictStat = await stat(evictPath)
-        } catch (statError) {
-          if ((statError as NodeJS.ErrnoException).code === 'ENOENT') {
-            await backoff()
-            continue
-          }
-          throw statError
-        }
-        if (evictStat.mtimeMs + EVICT_TTL > now()) return null
-
-        await options.onStep?.('stale-marker-stat')
-        const claimedPath = `${evictPath}.${randomUUID()}`
-        try {
-          await rename(evictPath, claimedPath)
-        } catch (renameError) {
-          if ((renameError as NodeJS.ErrnoException).code === 'ENOENT') {
-            await backoff()
-            continue
-          }
-          throw renameError
-        }
-        await options.onStep?.('stale-marker-claimed')
-        await rm(claimedPath, { recursive: true, force: true }).catch(() => {})
-        await backoff()
-        continue
-      }
-
-      try {
-        if (await lockIsLive()) return null
-        if (!(await ownsEvictionMarker())) return null
-        await options.onStep?.('stale-lock-confirmed')
-        if (!(await ownsEvictionMarker())) return null
-        await rm(lockPath, { recursive: true, force: true }).catch(() => {})
-        if (!(await ownsEvictionMarker())) return null
-        acquired = await tryAcquire()
-        if (!acquired) return null
-        if (!(await ownsEvictionMarker())) {
-          await rm(lockPath, { recursive: true, force: true }).catch(() => {})
-          acquired = false
-          return null
-        }
-        break
-      } finally {
-        await releaseEvictionMarker()
-      }
-    }
-  }
-
-  if (!acquired) return null
-
-  scheduleRenewal()
-
-  return {
-    assertOwned: async () => {
-      const owner = await readOwner().catch(() => undefined)
-      if (released || owner?.ownerId !== ownerId) {
-        throw new Error('Account file lock ownership was lost')
-      }
-    },
-    release: async () => {
-      released = true
-      if (renewTimer) {
-        clearRefreshLockRenewalTimeout(renewTimer)
-        renewTimer = null
-      }
-      try {
-        const owner = await readOwner()
-        if (owner?.ownerId !== ownerId) return
-      } catch {
-        return
-      }
-      await rm(lockPath, { recursive: true, force: true }).catch(() => {})
-    },
-  }
 }
 
 export function isCache1hPersistentlyEnabled(
@@ -1416,7 +1031,7 @@ export function quotaWindowHasReset(
   window: AccountQuotaWindow | undefined,
   now = Date.now(),
 ) {
-  return Date.parse(window?.resetsAt ?? '') <= now
+  return parseQuotaResetTime(window?.resetsAt ?? '') <= now
 }
 
 export function quotaSnapshotPassesModelScope(
@@ -1439,13 +1054,15 @@ export function quotaSnapshotPassesModelScope(
 export function quotaSnapshotPassesPolicy(
   quota: OAuthQuotaSnapshot | undefined,
   storage: AccountSettingsReaderInput | null,
+  includeWindow?: (window: AccountQuotaWindow | undefined) => boolean,
 ) {
   if (!quotaEnabled(storage)) return true
   const thresholds = getQuotaMinimumRemainingThresholds(storage)
   let sawUnknownWindow = false
   for (const key of ['five_hour', 'seven_day'] as const) {
-    if (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota)) continue
+    if (quotaPollOmitsWindow(quota, key)) continue
     const window = quota?.[key]
+    if (includeWindow && !includeWindow(window)) continue
     if (!window || !Number.isFinite(window.remainingPercent)) {
       sawUnknownWindow = true
       continue
@@ -1455,7 +1072,17 @@ export function quotaSnapshotPassesPolicy(
   return !sawUnknownWindow || !failClosedOnUnknownQuota(storage)
 }
 
-/** A poll's omitted session window is evidence, unlike a partial header harvest. */
+function quotaSnapshotHasPollClock(
+  quota: OAuthQuotaSnapshot | undefined,
+): quota is OAuthQuotaSnapshot & { checkedAt: number } {
+  return Boolean(
+    (quota?.source === 'poll' || quota?.fieldSources?.five_hour === 'poll') &&
+      Number.isFinite(quota.checkedAt) &&
+      (quota.checkedAt ?? 0) > 0,
+  )
+}
+
+/** A weekly-only poll proves there's no separate session window. */
 export function quotaSnapshotOmitsFiveHour(
   quota: OAuthQuotaSnapshot | undefined,
 ): quota is OAuthQuotaSnapshot & {
@@ -1464,12 +1091,30 @@ export function quotaSnapshotOmitsFiveHour(
   seven_day: AccountQuotaWindow
 } {
   return Boolean(
-    (quota?.source === 'poll' || quota?.fieldSources?.five_hour === 'poll') &&
-      quota &&
-      !quota.five_hour &&
-      quota.seven_day &&
-      Number.isFinite(quota.checkedAt) &&
-      (quota.checkedAt ?? 0) > 0,
+    quotaSnapshotHasPollClock(quota) && !quota.five_hour && quota.seven_day,
+  )
+}
+
+/** Only a successful poll can show that the plan has no quota windows. */
+export function quotaSnapshotHasNoLimits(
+  quota: OAuthQuotaSnapshot | undefined,
+) {
+  return (
+    quotaSnapshotHasPollClock(quota) &&
+    !quota.five_hour &&
+    !quota.seven_day &&
+    !quota.scoped?.length &&
+    !quota.extraUsage
+  )
+}
+
+function quotaPollOmitsWindow(
+  quota: OAuthQuotaSnapshot | undefined,
+  key: QuotaWindowName,
+) {
+  return (
+    quotaSnapshotHasNoLimits(quota) ||
+    (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota))
   )
 }
 
@@ -1548,13 +1193,15 @@ export function killswitchPassesPolicy(
   accountId?: string,
   modelId?: string,
   now = Date.now(),
+  includeWindow?: (window: AccountQuotaWindow | undefined) => boolean,
 ) {
   if (!isKillswitchEnabled(storage)) return true
   const thresholds = getKillswitchThresholdsForAccount(storage, accountId)
   let sawUnknownWindow = false
   for (const key of ['five_hour', 'seven_day'] as const) {
-    if (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota)) continue
+    if (quotaPollOmitsWindow(quota, key)) continue
     const window = quota?.[key]
+    if (includeWindow && !includeWindow(window)) continue
     // Each configured floor needs its own reading. A present window below
     // its floor blocks even when the other window has no enabled floor.
     if (!window || !Number.isFinite(window.remainingPercent)) {
@@ -1572,9 +1219,10 @@ export function killswitchPassesPolicy(
   if (modelId) {
     // An explicit empty scope list proves there is no model carve-out;
     // absent scope metadata cannot prove a configured model floor is met.
-    if (thresholds.scoped > 0 && quota?.scoped === undefined) return false
+    if (!includeWindow && thresholds.scoped > 0 && quota?.scoped === undefined)
+      return false
     const scopedWindow = getScopedQuotaWindowForModel(quota, modelId)
-    if (scopedWindow) {
+    if (scopedWindow && (!includeWindow || includeWindow(scopedWindow))) {
       if (quotaWindowHasReset(scopedWindow, now)) {
         if (thresholds.scoped > 0) return false
         sawUnknownWindow = true
@@ -1604,6 +1252,8 @@ export function quotaRefusalTiming(input: {
   scopedModelId?: string
   modelId?: string
   sessionTtlMs?: number
+  /** New sticky placements need quota strictly above the floor; retained logins do not. */
+  includePlacementFloorEquality?: boolean
   /** The caller found no other route and this host supports reset-sized waits. */
   waitForReset?: boolean
   sessionId?: string | null
@@ -1626,11 +1276,17 @@ export function quotaRefusalTiming(input: {
   const resetTimes: { resetAt: number; limitName: string }[] = []
   const storage = input.storage ?? null
   const modelId = input.modelId ?? input.scopedModelId
-  const floors = quotaEnabled(storage)
-    ? getQuotaMinimumRemainingThresholds(storage)
-    : { five_hour: 0, seven_day: 0 }
+  const floors =
+    quotaEnabled(storage) || input.includePlacementFloorEquality
+      ? getQuotaMinimumRemainingThresholds(storage)
+      : { five_hour: 0, seven_day: 0 }
   for (const { quota, accountIdentity, accountId } of input.readings) {
-    if (!accountIdentity || quota?.accountIdentity !== accountIdentity) continue
+    if (
+      !accountIdentity ||
+      quota?.accountIdentity === undefined ||
+      !sameAccount(quota.accountIdentity, accountIdentity)
+    )
+      continue
     const killswitch = isKillswitchEnabled(storage)
       ? getKillswitchThresholdsForAccount(
           storage,
@@ -1655,9 +1311,12 @@ export function quotaRefusalTiming(input: {
         unknown = true
         break
       }
+      const floor = Math.max(floors[key], killswitch[key])
       if (
         window.remainingPercent <= 0 ||
-        window.remainingPercent < Math.max(floors[key], killswitch[key])
+        window.remainingPercent < floor ||
+        (input.includePlacementFloorEquality &&
+          window.remainingPercent === floor)
       )
         blockers.push({
           window,
@@ -1676,7 +1335,7 @@ export function quotaRefusalTiming(input: {
     let usableAt: number | undefined
     let limitName = ''
     for (const { window, name } of blockers) {
-      const resetAt = Date.parse(window?.resetsAt ?? '')
+      const resetAt = parseQuotaResetTime(window?.resetsAt ?? '')
       if (!Number.isFinite(resetAt) || resetAt <= now) {
         unknown = true
         break
@@ -1817,7 +1476,9 @@ export function getQuotaNextRefreshAt(
     const window = quota?.[key]
     if (!window) return capAtOldestWindow(now + intervalMs)
     if (window.remainingPercent >= thresholds[key]) continue
-    const resetTime = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN
+    const resetTime = window.resetsAt
+      ? parseQuotaResetTime(window.resetsAt)
+      : Number.NaN
     if (!Number.isFinite(resetTime) || resetTime <= now) {
       return capAtOldestWindow(now + intervalMs)
     }

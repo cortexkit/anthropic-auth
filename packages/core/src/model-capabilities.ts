@@ -152,16 +152,18 @@ export type ClaudeModelCatalogue = ClaudeModelTokenLimits & {
   longContext?: { inputTokensAbove: number; pricing: ClaudeModelPricing }
 }
 
-/** Source-model keys for content-filter recovery to Opus 4.8 in OpenCode. */
+/** Source-model keys for tracking content-filter recovery. */
 export type ClaudeRefusalRecoveryFamily =
   | 'fable-5'
   | 'fable-5-1'
   | 'fable-5-2'
   | 'opus-5'
   | 'opus-5-5'
+  | 'opus-5-6'
+  | 'sonnet-5-6'
 
 export type ClaudeRefusalFallbackRoute = {
-  readonly category: 'bio' | 'cyber'
+  readonly category: 'bio' | 'cyber' | 'cryptanalysis' | 'frontier_llm'
   readonly targets: readonly string[]
   readonly source: string
 }
@@ -173,8 +175,8 @@ export type ClaudeModelCapabilities = {
   name: string
   family: ClaudeModelFamily
   /**
-   * Longer ids that also resolve to this row: `any` accepts the id followed by
-   * `-` and anything (a date, `-fast`); `dated` accepts only `-YYYYMMDD`.
+   * Longer ids that also resolve to this row: `any` accepts a suffix such as
+   * a date or `-fast`, but not a bare minor version; `dated` accepts only `-YYYYMMDD`.
    */
   idSuffixes: 'any' | 'dated'
   /** Shown as limited availability. */
@@ -211,11 +213,13 @@ export type ClaudeModelCapabilities = {
   turnEndNote: boolean
   /** `thinking.block_binding` may be set. Unknown models: no. */
   thinkingBindingControls: boolean
+  /** Override the account default on models that reject edited replay history. */
+  defaultPrefixMismatchBehavior?: 'drop_block'
   /** Unknown models: `CLAUDE_CODE_DEFAULT_BETAS`. */
   claudeCodeBetas: ClaudeCodeBetaLists
   /** OpenCode may ask Anthropic for its server-side safety fallback. */
   serverSideFallback: boolean
-  /** OpenCode recovers from a content-filter refusal on Opus 4.8 under this key. */
+  /** Content-filter recovery state is kept separately for each source model. */
   refusalRecoveryFamily?: ClaudeRefusalRecoveryFamily
   /** Client fallback routes, keyed by the exact API refusal category. */
   refusalFallbacks?: readonly ClaudeRefusalFallbackRoute[]
@@ -242,6 +246,11 @@ const MODELS_API_1M_LIMITS: ClaudeModelTokenLimits = {
 
 const FALLBACK_CAPTURE =
   'Anthropic Models API allowed_fallback_models (23 Nov 2026); head capture 24 Nov 2026'
+const CLAUDE_CODE_FALLBACK_SOURCE =
+  'https://code.claude.com/docs/en/model-config#automatic-model-fallback'
+const MODEL_56_FALLBACK_SOURCE =
+  'https://www.anthropic.com/claude-opus-5-6-and-sonnet-5-6; https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/fallback-models'
+const OPUS_56_FALLBACK_SOURCE = `${MODEL_56_FALLBACK_SOURCE}; ${CLAUDE_CODE_FALLBACK_SOURCE}`
 const OPUS_48_THEN_OPUS_5 = ['claude-opus-4-8', 'claude-opus-5'] as const
 const FABLE_REFUSAL_FALLBACKS: readonly ClaudeRefusalFallbackRoute[] = [
   {
@@ -494,8 +503,70 @@ export const CLAUDE_MODEL_CAPABILITIES: readonly ClaudeModelCapabilities[] = [
         targets: OPUS_48_THEN_OPUS_5,
         source: FALLBACK_CAPTURE,
       },
+      {
+        category: 'cryptanalysis',
+        targets: ['claude-opus-5'],
+        source: CLAUDE_CODE_FALLBACK_SOURCE,
+      },
+      {
+        category: 'frontier_llm',
+        targets: ['claude-opus-5'],
+        source: CLAUDE_CODE_FALLBACK_SOURCE,
+      },
     ],
     fastMode: true,
+  },
+  {
+    id: 'claude-opus-5-6',
+    name: 'Claude Opus 5.6',
+    family: 'opus',
+    idSuffixes: 'any',
+    catalogue: {
+      releaseDate: '2026-12-21',
+      ...MODELS_API_1M_LIMITS,
+      pricing: {
+        input: 4,
+        output: 20,
+        cacheRead: 0.2,
+        cacheWrite5m: 5,
+        cacheWrite1h: 8,
+      },
+    },
+    // Thinking is always on, and replay checks the original conversation prefix.
+    // https://platform.claude.com/docs/en/models/opus-5-6/migration-guide
+    thinkingModes: ['adaptive'],
+    rejectsForcedToolChoice: true,
+    efforts: { variants: ALL_ADAPTIVE_EFFORTS, default: 'medium' },
+    effortMarkers: 'with-adaptive-thinking',
+    turnEndNote: true,
+    thinkingBindingControls: true,
+    defaultPrefixMismatchBehavior: 'drop_block',
+    claudeCodeBetas: claudeCodeBetaLists({ perTurnControl: true }),
+    serverSideFallback: true,
+    refusalRecoveryFamily: 'opus-5-6',
+    refusalFallbacks: [
+      {
+        category: 'bio',
+        targets: ['claude-opus-5', 'claude-opus-4-8'],
+        source: OPUS_56_FALLBACK_SOURCE,
+      },
+      {
+        category: 'cyber',
+        targets: OPUS_48_THEN_OPUS_5,
+        source: OPUS_56_FALLBACK_SOURCE,
+      },
+      {
+        category: 'cryptanalysis',
+        targets: ['claude-opus-5-5'],
+        source: OPUS_56_FALLBACK_SOURCE,
+      },
+      {
+        category: 'frontier_llm',
+        targets: ['claude-opus-5-5'],
+        source: OPUS_56_FALLBACK_SOURCE,
+      },
+    ],
+    fastMode: false,
   },
   {
     id: 'claude-sonnet-5',
@@ -524,7 +595,7 @@ export const CLAUDE_MODEL_CAPABILITIES: readonly ClaudeModelCapabilities[] = [
       pricing: {
         input: 2,
         output: 10,
-        cacheRead: 0.2,
+        cacheRead: 0.1,
         cacheWrite5m: 2.5,
         cacheWrite1h: 4,
       },
@@ -539,6 +610,49 @@ export const CLAUDE_MODEL_CAPABILITIES: readonly ClaudeModelCapabilities[] = [
     thinkingBindingControls: true,
     claudeCodeBetas: claudeCodeBetaLists({ perTurnControl: true }),
     serverSideFallback: false,
+    fastMode: false,
+  },
+  {
+    id: 'claude-sonnet-5-6',
+    name: 'Claude Sonnet 5.6',
+    family: 'sonnet',
+    idSuffixes: 'any',
+    catalogue: {
+      releaseDate: '2026-12-21',
+      ...MODELS_API_1M_LIMITS,
+      pricing: {
+        input: 2,
+        output: 10,
+        cacheRead: 0.1,
+        cacheWrite5m: 2.5,
+        cacheWrite1h: 4,
+      },
+    },
+    // Sonnet 5.6 follows the same thinking and replay rules as Opus 5.6.
+    // https://platform.claude.com/docs/en/models/opus-5-6/migration-guide
+    thinkingModes: ['adaptive'],
+    rejectsForcedToolChoice: true,
+    efforts: { variants: ALL_ADAPTIVE_EFFORTS, default: 'medium' },
+    effortMarkers: 'with-adaptive-thinking',
+    turnEndNote: true,
+    thinkingBindingControls: true,
+    defaultPrefixMismatchBehavior: 'drop_block',
+    claudeCodeBetas: claudeCodeBetaLists({ perTurnControl: true }),
+    serverSideFallback: true,
+    refusalRecoveryFamily: 'sonnet-5-6',
+    // The cyber and frontier_llm target, Sonnet 5, does not take system messages or per-message effort.
+    refusalFallbacks: [
+      {
+        category: 'bio',
+        targets: ['claude-sonnet-5-5'],
+        source: MODEL_56_FALLBACK_SOURCE,
+      },
+      {
+        category: 'cryptanalysis',
+        targets: ['claude-sonnet-5-5'],
+        source: MODEL_56_FALLBACK_SOURCE,
+      },
+    ],
     fastMode: false,
   },
   {
@@ -593,8 +707,9 @@ export function normalizeAnthropicModelId(model: string): string {
 function matchesRow(row: ClaudeModelCapabilities, normalized: string) {
   if (normalized === row.id) return true
   if (!normalized.startsWith(`${row.id}-`)) return false
-  if (row.idSuffixes === 'any') return true
-  return /^\d{8}$/.test(normalized.slice(row.id.length + 1))
+  const suffix = normalized.slice(row.id.length + 1)
+  if (row.idSuffixes === 'any') return !/^\d{1,2}$/.test(suffix)
+  return /^\d{8}$/.test(suffix)
 }
 
 /**

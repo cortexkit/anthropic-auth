@@ -88,9 +88,9 @@ export async function openKeeper(
     return {
       manager,
       sent: () => sent,
-      prepare: async (prompt = 'Hello') =>
+      prepare: async (prompt = 'Hello', sessionId = SESSION) =>
         manager.track({
-          sessionId: SESSION,
+          sessionId,
           url,
           headers: new Headers(),
           bodyText: bodyText.replace('Hello', prompt),
@@ -101,6 +101,7 @@ export async function openKeeper(
         }),
       dispose: lease.dispose,
       forget: () => lease.forget(SESSION, true),
+      stagger: lease.stagger,
     }
   }
   const source: Pick<NativeSource, 'chooseAccount' | 'authorizeAccount'> = {

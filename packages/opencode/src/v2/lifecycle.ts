@@ -5,6 +5,7 @@ import {
   type NativeAccountRuntime,
   nativeAccountCanServe,
   oauthProfileIsFresh,
+  quotaBackoffActive,
   quotaPollCheckedAt,
   quotaSnapshotCheckedAt,
   readThreeWayBoolean,
@@ -37,7 +38,10 @@ export function startNativeAnthropicLifecycle(
     for (const account of current.accounts) {
       if (abort.signal.aborted) return
       if (!nativeAccountCanServe(account) || account.type !== 'oauth') continue
-      if (readThreeWayBoolean(current.policyStorage.quota?.enabled, true)) {
+      if (
+        readThreeWayBoolean(current.policyStorage.quota?.enabled, true) &&
+        !quotaBackoffActive(account.lastQuotaRefreshError, Date.now())
+      ) {
         const vault = current.mode === 'claustrum'
         const quota = account.quota
         const pollCheckedAt = quotaPollCheckedAt(quota)

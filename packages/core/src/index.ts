@@ -7,6 +7,8 @@ export {
   askRouting,
   type ReportRoutingInput,
   reportRouting,
+  SELECTION_WAIT_ENDED_MESSAGE,
+  SIGN_IN_REQUIRED_MESSAGE,
 } from '@cortexkit/common-auth/routing-accessor'
 export type {
   CommandResult,
@@ -34,22 +36,30 @@ export {
   setupEnrollment,
   setupUsage,
 } from '@cortexkit/common-auth/setup'
+export {
+  personUuidOf,
+  sameAccount,
+  savedAccountIs,
+} from './account-identity.ts'
 export * from './accounts.ts'
 export * from './api-key-request.ts'
 export { applyAnthropicApiBaseUrl } from './api-route-url.ts'
 export * from './auth.ts'
 export * from './billing.ts'
+export * from './cache-chain.ts'
 export * from './cache-diagnostics.ts'
 export * from './cache1h.ts'
 export * from './cachekeep.ts'
 export * from './cachekeep-failure.ts'
 export * from './cachekeep-registry.ts'
 export * from './cachekeep-store.ts'
+export * from './catalog-trust-guard.ts'
 export * from './cch.ts'
 export * from './claude-code.ts'
 export * from './claustrum.ts'
 export * from './claustrum-enrollment.ts'
 export * from './commands/account.ts'
+export * from './confirmed-refusals.ts'
 export * from './constants.ts'
 export * from './custom-headers.ts'
 export * from './dump.ts'
@@ -86,6 +96,7 @@ export {
   resolveClaudeModelCapabilities,
   resolveClaudeModelTokenLimits,
 } from './model-capabilities.ts'
+export * from './model-facts.ts'
 export * from './model-remap.ts'
 export * from './models.ts'
 export * from './native-account-refusal.ts'
@@ -117,6 +128,7 @@ export {
 export * from './native-credential-validation.ts'
 export type {
   NativeCustody,
+  NativeCustodyAuthorizeOptions,
   NativeCustodyClient,
   NativeCustodyErrorCode,
   NativeCustodyIdentity,
@@ -365,10 +377,13 @@ export {
   summarizePrewarmProviderError,
 } from './provider-error.ts'
 export { renameWithWindowsSharingRetry } from './publication-rename.ts'
+export * from './quota-extra-usage.ts'
 export * from './quota-headers.ts'
+export * from './quota-join.ts'
 export * from './quota-manager.ts'
 export * from './quota-refusal.ts'
 export * from './quotas.ts'
+export { createRefusalBillingFacts } from './refusal-fallback-billing.ts'
 export * from './refusal-fallback-dispatch.ts'
 export * from './refusal-fallback-round.ts'
 export * from './refusal-fallback-stream.ts'
@@ -383,6 +398,7 @@ export * from './relocation-guard.ts'
 export * from './request-abort.ts'
 export * from './request-gzip.ts'
 export * from './request-history.ts'
+export { parseQuotaResetTime } from './reset-time.ts'
 export * from './routing.ts'
 export * from './routing-peek.ts'
 export * from './routing-relay.ts'

@@ -7,7 +7,9 @@ import {
   reportCacheWarmStopped,
   type SessionCachePolicy,
   type SessionCacheTtl,
+  type SessionToolWait,
   sessionCachePolicy,
+  sessionToolWait,
 } from '@cortexkit/common-auth/routing-accessor'
 import {
   PROMPT_CACHE_1H_TTL_MS,
@@ -26,6 +28,14 @@ export function readSessionCachePolicy(
   isOAuth: boolean,
 ): SessionCachePolicy | null {
   return isOAuth && sessionId ? sessionCachePolicy(sessionId) : null
+}
+
+/** Read the current tool wait only for requests that use OAuth routing. */
+export function readSessionToolWait(
+  sessionId: string | null | undefined,
+  isOAuth: boolean,
+): SessionToolWait | null {
+  return isOAuth && sessionId ? sessionToolWait(sessionId) : null
 }
 
 const reportHandoffs = new AsyncLocalStorage<{

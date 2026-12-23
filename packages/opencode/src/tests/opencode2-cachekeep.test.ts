@@ -47,6 +47,7 @@ import {
   sessionCacheActivity,
   setLogLevel,
   signRequestBody,
+  startCatalogTrust,
 } from '@cortexkit/anthropic-auth-core'
 import {
   type Attempt,
@@ -60,6 +61,7 @@ import {
   toNativeQuotaMap,
 } from '../../../core/src/native-quota-codec'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
+import { catalogTrustFixture } from '../../../core/src/tests/catalog-trust-fixture.ts'
 import * as wireTransform from '../transform'
 import * as nativeAdapters from '../v2/adapter'
 import {
@@ -442,6 +444,7 @@ async function fixture(
     if (waitForRestore) {
       await keeperFor(paths.storageId)?.loading
     }
+    let supportsLocalReply = false
     const prepare = async (
       url = 'https://api.anthropic.com/v1/messages',
       extra: Record<string, unknown> = {},
@@ -459,6 +462,7 @@ async function fixture(
             typeof extra.model === 'string' ? extra.model : 'claude-sonnet-4-6',
         },
         kind: 'primary',
+        ...(supportsLocalReply && { response: undefined }),
         request: new Request(url, {
           method: 'POST',
           signal,
@@ -521,6 +525,9 @@ async function fixture(
       respond,
       sent,
       dispose,
+      enableLocalReplies: () => {
+        supportsLocalReply = true
+      },
       setSend: (callback: typeof send) => {
         send = callback
       },
@@ -943,7 +950,7 @@ test('OpenCode 2 aborted attempt ends its old target even if late 2xx headers ar
   await f.live()
 
   const manager = keeperFor(f.paths.storageId).manager
-  const before = manager.trackedRequest('ses_oc2_keep')
+  expect(manager.trackedRequest('ses_oc2_keep')).toBeDefined()
   const abort = new AbortController()
   const draft = await f.prepare(
     undefined,
@@ -952,8 +959,8 @@ test('OpenCode 2 aborted attempt ends its old target even if late 2xx headers ar
     abort.signal,
   )
   abort.abort()
-  await f.respond(draft)
-  expect(before).toBeDefined()
+  expect(manager.trackedRequest('ses_oc2_keep')).toBeUndefined()
+  await expect(f.respond(draft)).rejects.toBe(abort.signal.reason)
   expect(manager.trackedRequest('ses_oc2_keep')).toBeUndefined()
 })
 
@@ -975,53 +982,138 @@ test('an OC2 API-key real turn ends a live warmed prefix through the request bou
   })
 })
 
-test('OC2 skips a due warm while the real request is still choosing its account', async () => {
+function stallAccountChoice(agent: string) {
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
-  let blocked = false
   const create = sourceFactory.createNativeAnthropicSource
   const creating = spyOn(
     sourceFactory,
     'createNativeAnthropicSource',
   ).mockImplementation((options) => {
     const source = create(options)
-    const choose = source.chooseAccount.bind(source)
     return {
       ...source,
-      chooseAccount: async (input) => {
-        if (blocked && input.agent !== 'cachekeep' && input.agent !== 'prime') {
+      chooseAccount: async (...args) => {
+        if (args[0].agent === agent) {
           entered.resolve()
           await release.promise
         }
-        return choose(input)
+        return source.chooseAccount(...args)
       },
     }
   })
   cleanups.push(() => creating.mockRestore())
+  return { entered: entered.promise, release: release.resolve }
+}
+
+test.each(['stock', 'local-reply-capable'] as const)(
+  'OC2 skips a due warm while a %s host request is still choosing its account',
+  async (host) => {
+    const choice = stallAccountChoice('plan')
+    const f = await fixture()
+    if (host === 'local-reply-capable') f.enableLocalReplies()
+    await f.live()
+    f.due()
+    const abort = new AbortController()
+    const preparing = f
+      .prepare(
+        undefined,
+        { system: 'new in-flight turn' },
+        undefined,
+        abort.signal,
+        'plan',
+      )
+      .catch((error: unknown) => error)
+    try {
+      await choice.entered
+      await f.timers.fire()
+      expect(f.sent).toHaveLength(0)
+    } finally {
+      abort.abort()
+      choice.release()
+      await preparing
+    }
+
+    expect(keeperFor(f.paths.storageId).manager.trackedCount()).toBe(0)
+  },
+)
+
+test('OC2 tool_waits keeps its target without reading the tool wait during account selection', async () => {
+  const choice = stallAccountChoice('plan')
   const f = await fixture()
+  f.enableLocalReplies()
+  const key = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const original = globals[key]
+  let wait: { since: number } | null = { since: f.now() }
+  let reads = 0
+  globals[key] = () => ({
+    cache: () => ({ ttl: 'short', keep_warm: 'tool_waits' }),
+    tool_wait: () => {
+      reads++
+      return wait
+    },
+  })
+  cleanups.push(() => {
+    if (original === undefined) delete globals[key]
+    else globals[key] = original
+  })
+  await f.store.updateSettings((settings) => ({
+    ...settings,
+    cacheKeep: { enabled: false },
+  }))
   await f.live()
-  f.due()
-  blocked = true
+  const manager = keeperFor(f.paths.storageId).manager
+  f.advance(150_000)
+  await manager.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(reads).toBeGreaterThan(0)
+  const readsBeforeSelection = reads
+
+  wait = null
   const abort = new AbortController()
   const preparing = f
-    .prepare(
-      undefined,
-      { system: 'new in-flight turn' },
-      undefined,
-      abort.signal,
-    )
-    .catch((error) => error)
-  await entered.promise
+    .prepare(undefined, {}, undefined, abort.signal, 'plan')
+    .catch((error: unknown) => error)
   try {
-    await f.timers.fire()
-    expect(f.sent).toHaveLength(0)
+    await choice.entered
+    f.advance(150_000)
+    await manager.tick()
+    expect(reads).toBe(readsBeforeSelection)
+    expect(f.sent).toHaveLength(1)
+    expect(manager.warming('ses_oc2_keep')).toEqual({ on: true })
   } finally {
     abort.abort()
-    release.resolve()
+    choice.release()
     await preparing
   }
+})
 
-  expect(keeperFor(f.paths.storageId).manager.trackedCount()).toBe(0)
+test('OC2 abort before rewrite leaves a newer accepted target in place', async () => {
+  const choice = stallAccountChoice('plan')
+  const f = await fixture()
+  f.enableLocalReplies()
+  const manager = keeperFor(f.paths.storageId).manager
+  const abort = new AbortController()
+  const preparing = f
+    .prepare(undefined, {}, undefined, abort.signal, 'plan')
+    .catch((error: unknown) => error)
+  try {
+    await choice.entered
+    await f.live(undefined, { system: 'newer accepted turn' })
+    const body = () => manager.trackedRequest('ses_oc2_keep')?.bodyText
+    const acceptedBody = body()
+    expect(acceptedBody).toContain('newer accepted turn')
+
+    abort.abort()
+    choice.release()
+    expect(await preparing).toBe(abort.signal.reason)
+    expect(body()).toBe(acceptedBody)
+  } finally {
+    abort.abort()
+    choice.release()
+    await preparing
+  }
 })
 
 test('an older OC2 abort cannot unblock or replace a newer in-flight real turn', async () => {
@@ -1040,7 +1132,7 @@ test('an older OC2 abort cannot unblock or replace a newer in-flight real turn',
   await f.timers.fire()
   expect(f.sent).toHaveLength(0)
   await f.respond(newer)
-  await f.respond(older)
+  await expect(f.respond(older)).rejects.toBe(abort.signal.reason)
 
   const manager = keeperFor(f.paths.storageId).manager
   expect(manager.trackedRequest('ses_oc2_keep')?.bodyText).toContain(
@@ -1204,6 +1296,41 @@ test.each([200, 429])(
     expect(quota?.five_hour?.remainingPercent).toBe(status === 200 ? 75 : 0)
   },
 )
+
+test('OpenCode 2 keep-warm stops finally when the model catalog is withdrawn', async () => {
+  const trust = await catalogTrustFixture(startCatalogTrust)
+  cleanups.push(() => trust.dispose())
+  await trust.publish('verified')
+  const f = await fixture()
+  await (await f.live()).text()
+  f.due()
+  await f.timers.fire()
+  expect(f.sent).toHaveLength(1)
+  await (await f.live()).text()
+  // The catalog is withdrawn after the scheduler's own check, while the warm
+  // reserves its slot.
+  const { reserveWarmDispatch } = CacheKeepManager.prototype
+  const reserve = spyOn(
+    CacheKeepManager.prototype,
+    'reserveWarmDispatch',
+  ).mockImplementation(async function (
+    this: CacheKeepManager,
+    ...args: unknown[]
+  ) {
+    await trust.publish('withdrawn')
+    return Reflect.apply(reserveWarmDispatch, this, args)
+  })
+  cleanups.push(() => reserve.mockRestore())
+  f.due()
+  await f.timers.fire()
+  expect(reserve).toHaveBeenCalledTimes(1)
+  expect(f.sent).toHaveLength(1)
+  // The target is gone, so nothing tries it again.
+  f.due()
+  await f.timers.fire()
+  expect(reserve).toHaveBeenCalledTimes(1)
+  expect(f.sent).toHaveLength(1)
+})
 
 test('OpenCode 2 refuses a reserved warm before dispatch without billing it', async () => {
   const reports: unknown[] = []
@@ -1725,10 +1852,10 @@ test.each(['delete', 'turn'])(
     const releasing = spyOn(
       owner.persistence,
       'releaseClaims',
-    ).mockImplementation(async (filter) => {
+    ).mockImplementation(async (...args) => {
       entered.resolve()
       await resume.promise
-      await release(filter)
+      return release(...args)
     })
     const create = cacheKeepFactory.createNativeCacheKeep
     let next: ReturnType<typeof create> | undefined
@@ -2048,7 +2175,14 @@ test('OpenCode 2 saves pending recovery thinking before server disposal returns'
 })
 
 async function exerciseRoundKeepWarm(
-  end: 'restart' | 'idle' | 'account' | 'concurrent',
+  end:
+    | 'restart'
+    | 'idle'
+    | 'account'
+    | 'concurrent'
+    | 'target-400-touch'
+    | 'round-touch'
+    | 'regenerate-usage',
 ) {
   const f = await fixture()
   await f.setQuota('first')
@@ -2069,9 +2203,12 @@ async function exerciseRoundKeepWarm(
   const sessionID = 'ses_oc2_round_warm'
   const credit = 'credit-sentinel-oc2-warm'
   const usage = { input_tokens: 20, cache_read_input_tokens: 300 }
-  const reply = (model: string, refused = false) => {
+  const reply = (model: string, refused = false, responseUsage = usage) => {
     const frames = [
-      { type: 'message_start', message: { id: `msg_${model}`, model, usage } },
+      {
+        type: 'message_start',
+        message: { id: `msg_${model}`, model, usage: responseUsage },
+      },
       ...(!refused
         ? [
             {
@@ -2107,8 +2244,13 @@ async function exerciseRoundKeepWarm(
   }
   const warmStarted = Promise.withResolvers<AbortSignal>()
   const warmRelease = Promise.withResolvers<void>()
+  let resendAcceptedAt: number | undefined
   const send = async (request: Request) => {
     const body = (await request.json()) as { model: string; max_tokens: number }
+    if (end === 'target-400-touch' && body.model === source) {
+      f.advance(1_000)
+      resendAcceptedAt = f.now()
+    }
     if (end === 'concurrent' && body.max_tokens === 0) {
       warmStarted.resolve(request.signal)
       await warmRelease.promise
@@ -2121,7 +2263,13 @@ async function exerciseRoundKeepWarm(
           content: [],
           stop_reason: 'end_turn',
         })
-      : reply(body.model)
+      : reply(
+          body.model,
+          false,
+          end === 'regenerate-usage'
+            ? { input_tokens: 47, cache_read_input_tokens: 911 }
+            : usage,
+        )
   }
   f.setSend(send)
   // The native adapter's extra physical sends use the host fetch. Warm sends
@@ -2152,8 +2300,45 @@ async function exerciseRoundKeepWarm(
     { role: 'assistant', content: 'answer' },
     { role: 'user', content },
   ]
+  if (end === 'regenerate-usage') {
+    const rewrite = wireTransform.rewriteRequestBody
+    // Omit the previous reply ID so regenerating can send the same signed body.
+    const spy = spyOn(wireTransform, 'rewriteRequestBody').mockImplementation(
+      (body, options) =>
+        rewrite(body, {
+          ...options,
+          cacheDiagnosticsPreviousMessageId: undefined,
+        }),
+    )
+    cleanups.push(() => spy.mockRestore())
+  }
   const original = await prepare(first)
   await f.respond(original, reply(source))
+  if (end === 'regenerate-usage') {
+    const { manager } = keeperFor(f.paths.storageId)
+    for (let i = 0; i < 100 && !manager.trackedRequest(sessionID); i++)
+      await Bun.sleep(10)
+    const tracked = manager.trackedRequest(sessionID)
+    expect(tracked).toBeDefined()
+    const record = spyOn(manager, 'recordAcceptedUsage')
+    cleanups.push(() => record.mockRestore())
+    const regenerated = await prepare(first)
+    const joined = await f.respond(regenerated, reply(source, true), false)
+    expect(await joined.text()).toContain('answer')
+    const retry = await f.sent.at(-1)?.clone().json()
+    expect(retry).toMatchObject({ model: target })
+    expect(record.mock.calls).toContainEqual([
+      sessionID,
+      tracked?.bodyText,
+      expect.objectContaining(usage),
+    ])
+    expect(manager.trackedRequest(sessionID)?.bodyText).toBe(tracked?.bodyText)
+    expect(manager.trackedPolicyState(sessionID)).toMatchObject({
+      prefixTokens: 300,
+      inputTokens: 320,
+    })
+    return
+  }
   const refused = append(first, 'refused suffix')
   const refusedSend = await prepare(refused)
   const joined = await f.respond(refusedSend, reply(source, true), false)
@@ -2180,6 +2365,14 @@ async function exerciseRoundKeepWarm(
     }
     return
   }
+  const reports: Array<Record<string, unknown>> = []
+  if (end === 'target-400-touch' || end === 'round-touch') {
+    const policies = runnerPolicies(reports)
+    policies.set(sessionID, {
+      ttl: 'long',
+      ...(end === 'target-400-touch' && { keep_warm: 'off' }),
+    })
+  }
   const round = await prepare(append(refused, 'new primary on round'))
   const roundBody = await round.request.clone().text()
   expect(JSON.parse(roundBody)).toMatchObject({
@@ -2187,9 +2380,48 @@ async function exerciseRoundKeepWarm(
     thread: { type: 'create' },
   })
   expect(await hasValidRequestBodySignature(roundBody)).toBe(true)
-  await f.respond(round, reply(target))
-
+  if (end === 'target-400-touch') {
+    sessionCacheActivity.forget(sessionID)
+    cleanups.push(() => sessionCacheActivity.forget(sessionID))
+    reports.length = 0
+    const recovered = await f.respond(
+      round,
+      new Response('bad request', { status: 400 }),
+      false,
+    )
+    expect(recovered.status).toBe(200)
+    expect(resendAcceptedAt).toBeDefined()
+    f.advance(1_000)
+    expect(await recovered.text()).toContain('answer')
+    await Bun.sleep(10)
+    expect(reports.filter((row) => row.kind === 'billing')).toContainEqual(
+      expect.objectContaining({
+        outcome: 'completed',
+        status: 200,
+        model: source,
+      }),
+    )
+    expect(reports.filter((row) => row.kind === 'cache_touch')).toEqual([
+      {
+        kind: 'cache_touch',
+        at: resendAcceptedAt,
+        ttl_ms: 3_600_000,
+        source: 'response',
+      },
+    ])
+    expect(sessionCacheActivity.lastAcceptedAccount(sessionID)).toMatchObject({
+      accountId: 'main',
+      expiresAt: (resendAcceptedAt ?? 0) + 3_600_000,
+    })
+    return
+  }
+  reports.length = 0
   const owner = keeperFor(f.paths.storageId)
+  const requestedModelState = owner.manager.trackedPolicyState(sessionID)
+  await f.respond(
+    round,
+    reply(target, false, { input_tokens: 47, cache_read_input_tokens: 911 }),
+  )
   expect(owner.roundNotices.snapshot()).toContainEqual(
     expect.objectContaining({
       sessionId: sessionID,
@@ -2205,6 +2437,23 @@ async function exerciseRoundKeepWarm(
   expect(owner.manager.trackedRequest(sessionID)?.bodyText).not.toContain(
     'refused suffix',
   )
+  if (end === 'round-touch') {
+    await Bun.sleep(10)
+    expect(reports.filter((row) => row.kind === 'cache_touch')).toEqual([
+      {
+        kind: 'cache_touch',
+        at: expect.any(Number),
+        ttl_ms: 3_600_000,
+        source: 'response',
+      },
+    ])
+    expect(requestedModelState?.prefixTokens).toBe(300)
+    expect(owner.manager.trackedPolicyState(sessionID)).toMatchObject({
+      prefixTokens: 300,
+      inputTokens: 320,
+      lastRealRequestAt: requestedModelState?.lastRealRequestAt,
+    })
+  }
   f.due()
   await f.timers.fire()
   const warmByModel = new Map<string, { wire: string; headers: Headers }>()
@@ -2220,6 +2469,7 @@ async function exerciseRoundKeepWarm(
   expect(warmByModel.get(source)?.wire).toContain('clean source prefix only')
   expect(warmByModel.get(source)?.wire).not.toContain('refused suffix')
   expect([...warmByModel.keys()]).toEqual([source])
+  if (end === 'round-touch') return
   if (end === 'account') {
     const before = f.sent.length
     await f.store.remove('first')
@@ -2324,6 +2574,12 @@ test('OpenCode 2 stops warming the requested-model prefix if the account disappe
   exerciseRoundKeepWarm('account'))
 test('OpenCode 2 does not abort an in-flight requested-model warm when a round step starts', () =>
   exerciseRoundKeepWarm('concurrent'))
+test('OC2 target 400 recovered to a completed 200 reports a touch', () =>
+  exerciseRoundKeepWarm('target-400-touch'))
+test('OC2 a live round response touch leaves keep-warm on the requested-model prefix', () =>
+  exerciseRoundKeepWarm('round-touch'))
+test('OC2 a regenerated request does not apply the in-stream retry usage to the source template', () =>
+  exerciseRoundKeepWarm('regenerate-usage'))
 
 const CACHE_KEEP_SLOT = Symbol.for(
   'cortexkit.anthropic-auth.opencode2.cachekeep.v3',
@@ -3344,6 +3600,46 @@ test('planned short warms override local off and child opt-out while preserving 
   })
 })
 
+test('OpenCode 2 tool_waits reads the running tool for the captured session', async () => {
+  const f = await fixture()
+  const key = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const original = globals[key]
+  let wait: { since: number } | null = { since: f.now() }
+  const reads: string[] = []
+  globals[key] = (session: string) => {
+    if (session !== 'ses_oc2_keep') return null
+    return {
+      cache: () => ({ ttl: 'short', keep_warm: 'tool_waits' }),
+      tool_wait: () => {
+        reads.push(session)
+        return wait
+      },
+    }
+  }
+  cleanups.push(() => {
+    if (original === undefined) delete globals[key]
+    else globals[key] = original
+  })
+  await f.store.updateSettings((settings) => ({
+    ...settings,
+    cacheKeep: { enabled: false },
+  }))
+
+  await (await f.live()).text()
+  expect(reads).toEqual([])
+  f.advance(150_000)
+  await f.timers.fireTimeouts()
+  expect(reads).toContain('ses_oc2_keep')
+  expect(f.sent).toHaveLength(1)
+
+  wait = null
+  f.advance(150_000)
+  await f.timers.fireTimeouts()
+  expect(f.sent).toHaveLength(1)
+  expect(keeperFor(f.paths.storageId).manager.trackedCount()).toBe(0)
+})
+
 test('OC2 accepted OAuth reports the final no-cache body even with warming refused', async () => {
   const f = await fixture()
   const usage = spyOn(CacheKeepManager.prototype, 'recordAcceptedUsage')
@@ -4339,6 +4635,132 @@ function runnerPolicies(reports: Array<Record<string, unknown>>) {
   return policies
 }
 
+async function prepareClientModeOpus() {
+  const reports: Array<Record<string, unknown>> = []
+  const policies = runnerPolicies(reports)
+  const sessionID = 'ses_oc2_keep'
+  const model = 'claude-opus-5-5'
+  policies.set(sessionID, { ttl: 'long', keep_warm: 'off' })
+  const f = await fixture()
+  await f.setQuota('first')
+  const draft = await f.prepare(undefined, { model, stream: true }, sessionID)
+  expect(draft.request.headers.get('x-client-request-id')).toBeTruthy()
+  expect(draft.request.headers.get('anthropic-beta')).toContain(
+    SERVER_SIDE_FALLBACK_BETA,
+  )
+  const wireBody = await draft.request.clone().json()
+  expect(wireBody).toMatchObject({ model, stream: true })
+  expect(wireBody).not.toHaveProperty('fallbacks')
+  return { f, draft, model, reports }
+}
+
+function clientModeOpusReply(
+  model: string,
+  stopReason: 'end_turn' | 'refusal',
+) {
+  const frames = [
+    {
+      type: 'message_start',
+      message: {
+        id: 'msg_ordinary',
+        model,
+        usage: { input_tokens: 2, cache_read_input_tokens: 128 },
+      },
+    },
+    {
+      type: 'content_block_start',
+      index: 0,
+      content_block: { type: 'text', text: 'answer' },
+    },
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'message_delta',
+      delta: { stop_reason: stopReason },
+      usage: { output_tokens: 2 },
+    },
+    { type: 'message_stop' },
+  ]
+  return new Response(
+    frames
+      .map(
+        (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+      )
+      .join(''),
+    { headers: { 'content-type': 'text/event-stream' } },
+  )
+}
+
+test('OC2 ordinary client-mode Opus 5.5 acceptance reports a response touch', async () => {
+  const { f, draft, model, reports } = await prepareClientModeOpus()
+  const accepted = await f.respond(
+    draft,
+    clientModeOpusReply(model, 'end_turn'),
+    false,
+  )
+  expect(accepted.status).toBe(200)
+  expect(await accepted.text()).toContain('answer')
+  expect(f.sent).toHaveLength(0)
+  for (
+    let i = 0;
+    i < 100 && !reports.some((row) => row.kind === 'billing');
+    i++
+  )
+    await Bun.sleep(10)
+  expect(reports.filter((row) => row.kind === 'billing')).toContainEqual(
+    expect.objectContaining({
+      kind: 'billing',
+      outcome: 'completed',
+      status: 200,
+    }),
+  )
+  expect(reports.filter((row) => row.kind === 'cache_touch')).toEqual([
+    {
+      kind: 'cache_touch',
+      at: expect.any(Number),
+      ttl_ms: 3_600_000,
+      source: 'response',
+    },
+  ])
+})
+
+test('OC2 an upstream 200 refusal that serves no retry still reports a response touch', async () => {
+  const { f, draft, model, reports } = await prepareClientModeOpus()
+  const fetch = spyOn(globalThis, 'fetch')
+  cleanups.push(() => fetch.mockRestore())
+  const accepted = await f.respond(
+    draft,
+    clientModeOpusReply(model, 'refusal'),
+    false,
+  )
+  expect(accepted.status).toBe(200)
+  const body = await accepted.text()
+  expect(body).toContain('answer')
+  expect(body).toContain('"stop_reason":"refusal"')
+  expect(
+    fetch.mock.calls.filter(([url]) => String(url).endsWith('/v1/messages')),
+  ).toHaveLength(0)
+  await Bun.sleep(10)
+  expect(reports.filter((row) => row.kind === 'cache_touch')).toEqual([
+    {
+      kind: 'cache_touch',
+      at: expect.any(Number),
+      ttl_ms: 3_600_000,
+      source: 'response',
+    },
+  ])
+})
+
+test('OC2 a client-mode request that returns an upstream non-2xx reports no response touch', async () => {
+  const { f, draft, reports } = await prepareClientModeOpus()
+  const rejected = await f.respond(
+    draft,
+    new Response('bad request', { status: 400 }),
+  )
+  expect(rejected.status).toBe(400)
+  await Bun.sleep(10)
+  expect(reports.filter((row) => row.kind === 'cache_touch')).toEqual([])
+})
+
 /** A runner hours window six hours from now, so no warm can fall inside it. */
 function hoursAway() {
   const hhmm = (at: number) => new Date(at).toISOString().slice(11, 16)
@@ -4427,14 +4849,15 @@ test('OC2 model-request billing carries the keep-warm state each step leaves', a
     cache: { ttl_ms: 3_600_000, warming: { on: true } },
   })
 
-  // A failed attempt still carries no cache facts, warming included.
+  // A failed attempt carries no cache lifetime or warming facts. Its only
+  // cache fact is the thread decision for the request it tried to send.
   const failed = await f.prepare()
   await f
     .respond(failed, Response.json({ type: 'error' }, { status: 500 }))
     .catch(() => {})
   const [refused] = await modelBilling(reports)
   expect(refused).toMatchObject({ outcome: 'failed' })
-  expect(refused?.cache).toBeUndefined()
+  expect(Object.keys(refused?.cache ?? {})).toEqual(['chain'])
 
   policies.set('ses_oc2_keep', { keep_warm: 'hours', hours: hoursAway() })
   await f.live()
@@ -4766,6 +5189,103 @@ test('OC2 reload keeps a live old folder working and rescans when its replacemen
   expect(replacement.sent).toHaveLength(2)
 })
 
+test.each(['before due', 'overdue'] as const)(
+  'OC2 hands off a committed target on normal last-lease close (%s)',
+  async (when) => {
+    const lines = captureStartupLogs()
+    const f = await fixture(false, false, 'debug')
+    const first = await f.start()
+    const previous = sharedKeeper(f)
+    const id = 'ses_normal_handoff'
+    await first.live(undefined, {}, id)
+    await previous.persistence.drain()
+    expect(previous.persistence.isCommitted(id)).toBe(true)
+    const targetFor = (manager: CacheKeepManager) =>
+      (Reflect.get(manager, 'targets') as Map<string, CacheKeepTarget>).get(id)
+    const target = targetFor(previous.manager)!
+    const { nextPrewarmAt, cacheExpiresAt } = target
+    expect(target.ttlMs).toBe(CACHE_KEEP_TTL_MS)
+    const budget = {
+      lastRealRequestAt: target.policyState!.lastRealRequestAt,
+      warmsSinceLastRealRequest: 2,
+      warmCostSoFar: 1,
+      hasWarmed: true,
+    }
+    Object.assign(target.policyState!, budget)
+    expect(await previous.persistence.reserveWarm(target)).toBe(true)
+
+    const next = await f.reload()
+    const current = sharedKeeper(f)
+    expect(current.manager).not.toBe(previous.manager)
+    expect(current.manager.trackedCount()).toBe(0)
+    expect(next.sent).toHaveLength(0)
+    if (when === 'overdue') f.advance(nextPrewarmAt - f.now() + 1000)
+    const scanning = spyOn(current.persistence, 'load')
+    cleanups.push(() => scanning.mockRestore())
+    await first.dispose()
+    await keeperFor(f.paths.storageId)?.loading
+    expect(current.manager.trackedSessions()).toEqual([
+      {
+        id,
+        cacheExpiresAt,
+        nextPrewarmAt: when === 'overdue' ? f.now() : nextPrewarmAt,
+      },
+    ])
+    expect(targetFor(current.manager)?.policyState).toMatchObject(budget)
+    expect(previous.manager.trackedCount()).toBe(0)
+    expect(next.sent).toHaveLength(0)
+
+    if (when === 'before due') {
+      await f.timers.advanceTo(nextPrewarmAt - 1, f.advance)
+      expect(next.sent).toHaveLength(0)
+    }
+    let sentAt: number | undefined
+    next.setSend(async () => {
+      sentAt = f.now()
+      return Response.json({ usage: { cache_read_input_tokens: 1 } })
+    })
+    await f.timers.advanceTo(Math.max(nextPrewarmAt, f.now() + 1), f.advance)
+    expect(next.sent).toHaveLength(1)
+    if (when === 'before due') expect(sentAt).toBe(nextPrewarmAt)
+    expect(sentAt!).toBeLessThan(cacheExpiresAt)
+    expect(first.sent).toHaveLength(0)
+    expect(f.sent).toHaveLength(0)
+    expect(targetFor(current.manager)?.policyState).toMatchObject({
+      lastRealRequestAt: budget.lastRealRequestAt,
+      warmsSinceLastRealRequest: budget.warmsSinceLastRealRequest + 1,
+    })
+    expect(scanning).toHaveBeenCalledTimes(1)
+    expect(
+      lines.filter((line) => line.includes('stopped warming session')),
+    ).toEqual([])
+
+    const [skipped] = lines.filter((line) =>
+      line.includes('cachekeep restore skipped'),
+    )
+    const [released] = lines.filter((line) =>
+      line.includes('cachekeep claims released'),
+    )
+    const timing = lines.filter((line) => line.includes('prewarm timing'))
+    const hash = createHash('sha256').update(id).digest('hex')
+    const currentKeeper = skipped?.match(/"keeperId":"([^"]+)"/)?.[1]
+    const previousKeeper = released?.match(/"keeperId":"([^"]+)"/)?.[1]
+    expect(skipped).toContain('DEBUG')
+    expect(skipped).toContain(`"session":"${hash}"`)
+    expect(skipped).toContain('"reason":"claimed_elsewhere"')
+    expect(released).toContain('DEBUG')
+    expect(released).toContain('"count":1')
+    expect(released).toContain('"notified":true')
+    expect(previousKeeper).toBeTruthy()
+    expect(currentKeeper).toBeTruthy()
+    expect(previousKeeper).not.toBe(currentKeeper)
+    expect(timing).toHaveLength(1)
+    expect(timing[0]).toContain('INFO')
+    expect(timing[0]).toContain(`"keeperId":"${currentKeeper}"`)
+    expect(timing[0]).toContain(`"session":"${id}"`)
+    expect([skipped, released].join('\n')).not.toContain(id)
+  },
+)
+
 test('a retried claim release prompts one rescan by a live OC2 keeper', async () => {
   const f = await fixture()
   await f.live()
@@ -4779,8 +5299,9 @@ test('a retried claim release prompts one rescan by a live OC2 keeper', async ()
     .mockRejectedValueOnce(new Error('Temporary claim release failure'))
     .mockImplementationOnce(async function (this: CacheKeepClaim) {
       await resume.promise
-      await release.call(this)
+      const result = await release.call(this)
       released.resolve()
+      return result
     })
   try {
     await f.reload()
@@ -4802,7 +5323,9 @@ test('a retried claim release prompts one rescan by a live OC2 keeper', async ()
       await previous.persistence.drain()
       expect(previous.persistence.isCommitted(normal)).toBe(true)
       await peer.dispose()
-      expect(scanning).toHaveBeenCalledTimes(1)
+      await keeperFor(f.paths.storageId)?.loading
+      expect(current.manager.trackedRequest(normal)).toBeDefined()
+      expect(scanning).toHaveBeenCalledTimes(2)
     } finally {
       scanning.mockRestore()
     }
@@ -5586,7 +6109,9 @@ async function seedPeer(f: Awaited<ReturnType<typeof fixture>>) {
   await f.dispose()
   peer.changed(tracked)
   await peer.drain()
-  cleanups.push(() => peer.releaseClaims(() => true))
+  cleanups.push(async () => {
+    await peer.releaseClaims(() => true)
+  })
   expect(peer.isCommitted(id)).toBe(true)
   return { id, peer, record, claim, tracked }
 }
@@ -5816,7 +6341,7 @@ test('OpenCode 2 persists a successor acceptance during release of an earlier cl
       entered.resolve()
       await resume.promise
     }
-    await release.call(this)
+    return release.call(this)
   })
   const stopping = f.dispose()
   try {

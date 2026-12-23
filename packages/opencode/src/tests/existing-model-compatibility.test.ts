@@ -22,7 +22,9 @@ test('existing model request bodies stay byte-identical with only the expected c
     if (
       row.id === 'claude-fable-5-2' ||
       row.id === 'claude-mythos-5-2' ||
-      row.id === 'claude-opus-4-8'
+      row.id === 'claude-opus-4-8' ||
+      row.id === 'claude-opus-5-6' ||
+      row.id === 'claude-sonnet-5-6'
     )
       continue
     const requests: Record<string, unknown> = {}
@@ -89,6 +91,8 @@ test('existing model request bodies stay byte-identical with only the expected c
   }
   recorded['claude-haiku-5-5'].capabilities.effortMarkers =
     'with-adaptive-thinking'
+  // The fixture recorded Sonnet 5's cache-read price for Sonnet 5.5.
+  recorded['claude-sonnet-5-5'].capabilities.catalogue.pricing.cacheRead = 0.1
   const serialized = `${JSON.stringify(rendered, null, 2)}\n`
   expect(serialized).toBe(`${JSON.stringify(recorded, null, 2)}\n`)
 })

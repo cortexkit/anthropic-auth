@@ -2,7 +2,7 @@
 # Nothing under .cortexkit/ may be tracked except the allowed folders and files.
 #
 # The fleet layout keeps internal material (design notes, investigations, tool state)
-# under .cortexkit/, ignored by git. Git tracks only release-notes/, skills/, rules/,
+# under .cortexkit/, ignored by git. Git tracks only release-notes/, rules/,
 # WORKER.md and top-level project settings files (.cortexkit/<module>.jsonc, which the
 # daemon reads) there. So every tracked path under .cortexkit/ must be on that list.
 # Listing only tracked files that are also ignored (`git ls-files -ci`) is not enough:
@@ -32,7 +32,7 @@ if ! all="$(git ls-files -- .cortexkit)"; then
   echo "BLIND: git ls-files failed" >&2
   exit 2
 fi
-bad="$(printf '%s\n' "$all" | grep -vE '^\.cortexkit/(release-notes/|skills/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$)' | grep -v '^$')"
+bad="$(printf '%s\n' "$all" | grep -vE '^\.cortexkit/(release-notes/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$)' | grep -v '^$')"
 if [ -n "$bad" ]; then
   echo "tracked files under .cortexkit/ outside the allowed list:" >&2
   printf '  %s\n' $bad >&2

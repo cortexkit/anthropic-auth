@@ -11,6 +11,7 @@ import {
   CACHE_KEEP_MAX_BODY_BYTES,
   type CacheKeepTarget,
   type CacheKeepWarmReservation,
+  cacheKeepAccountMatches,
 } from './cachekeep.ts'
 import {
   hasFallbackCreditInRequest,
@@ -456,10 +457,11 @@ export class CacheKeepClaim {
   }
 
   async release() {
-    if (!this.held) return
-    await withNativeLock(this.path, CLAIM_LOCK, async (lease) => {
+    if (!this.held) return false
+    return withNativeLock(this.path, CLAIM_LOCK, async (lease) => {
       const current = await this.read()
-      if (current?.token === this.token) {
+      const owned = current?.token === this.token
+      if (owned) {
         if (current.deleted === true)
           await this.unlink(() => lease.assertOwned())
         else {
@@ -468,6 +470,7 @@ export class CacheKeepClaim {
         }
       }
       this.held = false
+      return owned
     })
   }
 
@@ -617,9 +620,13 @@ function validSavedPolicy(value: unknown): boolean {
     !['none', 'short', 'long'].includes(String(policy.ttl))
   )
     return false
+  // Plugin releases before tool_waits support treat these records as invalid
+  // and drop them. A rollback loses only that session's warm restore.
   if (
     policy.keep_warm !== undefined &&
-    !['off', 'auto', 'always', 'hours'].includes(String(policy.keep_warm))
+    !['off', 'auto', 'always', 'hours', 'tool_waits'].includes(
+      String(policy.keep_warm),
+    )
   )
     return false
   if (policy.keep_warm !== 'hours') return policy.hours === undefined
@@ -661,6 +668,10 @@ export interface CacheKeepStoreOptions {
   onClaimLost?: (id: string) => void
   /** Prefer the saved sessions with the most remaining cache lifetime. */
   restoreNewestFirst?: boolean
+  onRestoreSkipped?: (
+    hash: string,
+    reason: 'claimed_elsewhere' | 'future',
+  ) => void
 }
 
 type UnverifiedClaim = 'ownership-unverified'
@@ -670,9 +681,10 @@ type StoreClaim = {
   acquired: Promise<boolean | UnverifiedClaim>
   retained: boolean
   restoreOnly: boolean
+  scanOnly: boolean
   adopted?: { entry: SavedCacheKeepTarget; acceptedAt: number }
   retiring?: boolean
-  closing?: Promise<void>
+  closing?: Promise<boolean>
   releaseRetry?: ReturnType<typeof setTimeout>
 }
 
@@ -689,7 +701,10 @@ function claimCoversEntry(
     acceptedAt(entry) === adopted.acceptedAt &&
     entry.bodyText === adopted.entry.bodyText &&
     entry.url === adopted.entry.url &&
-    entry.oauthAccountIdentity === adopted.entry.oauthAccountIdentity
+    cacheKeepAccountMatches(
+      adopted.entry.oauthAccountIdentity,
+      entry.oauthAccountIdentity,
+    )
   )
 }
 
@@ -772,6 +787,7 @@ export class CacheKeepStore {
       claim,
       retained: false,
       restoreOnly,
+      scanOnly: purpose === 'sweep' || restoreOnly,
       acquired: claim.acquire(restoreOnly, acceptedAt).catch(() => {
         this.writeFailed()
         return 'ownership-unverified' as const
@@ -781,18 +797,28 @@ export class CacheKeepStore {
     return item
   }
 
-  private closeClaim(key: string, item: StoreClaim, newerRecord = false) {
+  private closeClaim(
+    key: string,
+    item: StoreClaim,
+    newerRecord = false,
+    announce?: () => void,
+  ) {
     const retrying = item.releaseRetry !== undefined
     if (retrying) clearTimeout(item.releaseRetry)
     item.releaseRetry = undefined
     item.retained = false
     item.closing ??= (async () => {
-      if ((await item.acquired) === true) await item.claim.release()
+      const released =
+        (await item.acquired) === true && (await item.claim.release())
       if (this.claims?.get(key) === item) this.claims.delete(key)
       // A keeper may have skipped this record because another keeper held
       // its claim or because it still tracked an older request for the session.
       // A scan's own releases must not trigger scans.
-      if (retrying || newerRecord) process.emit(this.claimAvailableEvent())
+      if (newerRecord || (retrying && !item.scanOnly)) {
+        if (announce) announce()
+        else process.emit(this.claimAvailableEvent())
+      }
+      return released
     })().catch((error) => {
       item.closing = undefined
       // A failed unlink leaves a live PID in the file. Keep retrying even if
@@ -832,10 +858,10 @@ export class CacheKeepStore {
       return undefined
     }
     return Object.assign(
-      () =>
-        item.retained
-          ? Promise.resolve()
-          : this.closeClaim(key, item).catch(() => this.writeFailed()),
+      async () => {
+        if (!item.retained)
+          await this.closeClaim(key, item).catch(() => this.writeFailed())
+      },
       {
         item,
         canRemove: async () => (await item.claim.isCurrent()) && !item.retained,
@@ -938,20 +964,42 @@ export class CacheKeepStore {
     return !!entry && this.committed.get(id) === entry
   }
 
-  async releaseClaims(shouldRelease: (hash: string) => boolean) {
+  async releaseClaims(
+    shouldRelease: (hash: string) => boolean,
+    handoff?: (hash: string) => boolean,
+  ) {
     const claims = new Map(this.claims)
+    let count = 0
+    let notified = false
+    const announce = () => {
+      notified = true
+    }
     this.claimReleases++
     this.chain = this.chain
       .then(async () => {
         for (const [key, item] of claims) {
           if (this.claims?.get(key) !== item || !shouldRelease(key)) continue
-          await this.closeClaim(key, item).catch(() => this.writeFailed())
+          const released = await this.closeClaim(
+            key,
+            item,
+            false,
+            announce,
+          ).catch(() => {
+            this.writeFailed()
+            return false
+          })
+          if (!released) continue
+          count++
+          if (handoff?.(key)) announce()
         }
+        // Other live keepers can pick up all released targets in one scan.
+        if (notified) process.emit(this.claimAvailableEvent())
       })
       .finally(() => {
         this.claimReleases--
       })
     await this.chain
+    return { count, notified }
   }
 
   private refuse(memoryOnly = false) {
@@ -1105,7 +1153,11 @@ export class CacheKeepStore {
             )
           : undefined
         const release = claim ? await claim(key) : ownRelease
-        if ((claim || this.claims) && !release) continue
+        if ((claim || this.claims) && !release) {
+          if (mode === 'restore' && !temp)
+            this.options.onRestoreSkipped?.(key, 'claimed_elsewhere')
+          continue
+        }
         let reason: DropReason | undefined
         let entry: SavedCacheKeepTarget | undefined
         const permitted = async () => {
@@ -1137,6 +1189,8 @@ export class CacheKeepStore {
           if (status === 'future') {
             // After a clock rollback, leave the record unclaimed for the next
             // scan (on a new lease or claim release) or for expiry.
+            if (mode === 'restore')
+              this.options.onRestoreSkipped?.(key, 'future')
             continue
           }
           if (status) {
@@ -1192,6 +1246,7 @@ export class CacheKeepStore {
           if (accepted === true) {
             if (owned) {
               owned.retained = true
+              owned.scanOnly = false
               owned.adopted = { entry, acceptedAt: restoredAcceptedAt }
             }
             // Replace a credited file with its signed, replayable body. Retire

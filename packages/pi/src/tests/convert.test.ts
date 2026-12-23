@@ -15,6 +15,7 @@ import type {
   Message,
   Model,
   SimpleStreamOptions,
+  ToolResultMessage,
 } from '@earendil-works/pi-ai'
 import { buildAnthropicRequest, piThreadCacheSlot } from '../convert'
 import { collectPiEffortHistory } from '../effort-history.ts'
@@ -150,6 +151,120 @@ describe('Pi request output limits', () => {
     )
     expect(body.max_tokens).toBe(5_901)
     expect(body.thinking).toEqual({ type: 'enabled', budget_tokens: 4_877 })
+  })
+
+  test.each([
+    [4097, { type: 'enabled', budget_tokens: 4096 }],
+    [4096, { type: 'enabled', budget_tokens: 3072 }],
+    [1025, { type: 'enabled', budget_tokens: 1024 }],
+    [1024, undefined],
+  ])(
+    'fits manual thinking with a standalone maxTokens of %i',
+    async (maxTokens, thinking) => {
+      const { bodyText } = await buildAnthropicRequest(
+        'claude-sonnet-4-5',
+        context,
+        { maxTokens, reasoning: 'low' },
+        defaultCache,
+      )
+      const sent = JSON.parse(bodyText)
+      expect(sent.max_tokens).toBe(maxTokens)
+      expect(sent.thinking).toEqual(thinking)
+    },
+  )
+
+  test('fits manual thinking against the final output allowance after a payload hook', async () => {
+    const { bodyText } = await buildAnthropicRequest(
+      'claude-sonnet-4-5',
+      context,
+      { reasoning: 'low' },
+      defaultCache,
+      false,
+      undefined,
+      { onPayload: (body) => ({ ...body, max_tokens: 4096 }) },
+    )
+    expect(JSON.parse(bodyText)).toMatchObject({
+      max_tokens: 4096,
+      thinking: { type: 'enabled', budget_tokens: 3072 },
+    })
+  })
+
+  test.each([
+    ['lowers the initial allowance', 4097, 8192, undefined, 4097, 3073],
+    ['lowers the hook allowance', 4097, 1024, 8192, 4097, 3073],
+    ['is above the hook allowance', 4098, 8192, 4097, 4097, 4096],
+    ['sets the default allowance', 4097, undefined, undefined, 4097, 4096],
+  ] as const)(
+    'fits manual thinking when the hosted limit %s',
+    async (_, hostedOutputLimit, maxTokens, hookLimit, expectedLimit, budget) => {
+      const { bodyText } = await buildAnthropicRequest(
+        'claude-sonnet-4-5',
+        context,
+        { maxTokens, reasoning: 'low' },
+        defaultCache,
+        false,
+        undefined,
+        {
+          hostedOutputLimit,
+          onPayload:
+            hookLimit === undefined
+              ? undefined
+              : (body) => ({ ...body, max_tokens: hookLimit }),
+        },
+      )
+      expect(JSON.parse(bodyText)).toMatchObject({
+        max_tokens: expectedLimit,
+        thinking: { type: 'enabled', budget_tokens: budget },
+      })
+    },
+  )
+
+  test.each([
+    { route: 'OAuth', apiKey: false },
+    { route: 'paid API key', apiKey: true },
+  ])(
+    'keeps manual thinking when the $route payload hook raises max_tokens',
+    async ({ apiKey }) => {
+      const { bodyText } = await buildAnthropicRequest(
+        'claude-sonnet-4-5',
+        context,
+        { maxTokens: 1024, reasoning: 'low' },
+        defaultCache,
+        false,
+        apiKey
+          ? undefined
+          : {
+              deviceId: 'd'.repeat(64),
+              accountUuid:
+                '00000000-0000-4000-8000-000000000001' as ProviderAccountUuid,
+              sessionId: 'pi-output-limit',
+            },
+        { apiKey, onPayload: (body) => ({ ...body, max_tokens: 8192 }) },
+      )
+      expect(JSON.parse(bodyText)).toMatchObject({
+        max_tokens: 8192,
+        thinking: { type: 'enabled', budget_tokens: 4096 },
+      })
+    },
+  )
+
+  test('keeps the context clamp reply reserve when the payload hook raises max_tokens', async () => {
+    const { bodyText } = await buildAnthropicRequest(
+      'claude-sonnet-4-5',
+      { messages: [userMsg('Continue')] },
+      { maxTokens: 25_000, reasoning: 'low', thinkingBudgets: { low: 5000 } },
+      defaultCache,
+      false,
+      undefined,
+      {
+        modelLimits: { contextWindow: 10_000 },
+        onPayload: (body) => ({ ...body, max_tokens: 25_000 }),
+      },
+    )
+    expect(JSON.parse(bodyText)).toMatchObject({
+      max_tokens: 25_000,
+      thinking: { type: 'enabled', budget_tokens: 4877 },
+    })
   })
 })
 
@@ -1366,7 +1481,7 @@ describe('buildAnthropicRequest — Fable/Mythos thinking', () => {
     const { body } = await buildAnthropicRequest(
       'claude-opus-4-8',
       { messages: [userMsg('hello')], systemPrompt: 'test', tools: [] } as any,
-      { reasoning: 'high' } as any,
+      { reasoning: 'high', maxTokens: 25_000 },
       defaultCache,
     )
 
@@ -1512,7 +1627,7 @@ describe('buildAnthropicRequest — Opus 5 thinking', () => {
     const { body } = await buildAnthropicRequest(
       'claude-opus-4-8',
       { messages: [userMsg('hello')], systemPrompt: 'test', tools: [] } as any,
-      { reasoning: 'high' } as any,
+      { reasoning: 'high', maxTokens: 25_000 },
       defaultCache,
     )
 
@@ -1521,7 +1636,7 @@ describe('buildAnthropicRequest — Opus 5 thinking', () => {
   })
 })
 
-describe('convertMessages — empty error tool_result guard', () => {
+describe('convertMessages — tool_result content', () => {
   test('injects Error placeholder when is_error=true and content is empty', async () => {
     const messages = await buildMessages([
       userMsg('run it'),
@@ -1543,23 +1658,85 @@ describe('convertMessages — empty error tool_result guard', () => {
     expect(innerContent).toEqual([{ type: 'text', text: 'Error' }])
   })
 
-  test('keeps content when is_error=true but content is non-empty', async () => {
-    const messages = await buildMessages([
-      userMsg('run it'),
-      toolCallMsg('tool_1', 'Bash'),
-      {
-        role: 'toolResult',
-        toolCallId: 'tool_1',
-        content: [{ type: 'text', text: 'command failed: exit 1' }],
-        isError: true,
-        timestamp: 0,
-      } as unknown as Message,
-      userMsg('ok'),
-    ])
-    const toolContent = messages[2]?.content as Array<Record<string, unknown>>
-    // Non-empty content should be preserved even with is_error=true
-    expect(toolContent[0]?.is_error).toBe(true)
-    expect(toolContent[0]?.content).toBe('command failed: exit 1')
+  const image = {
+    type: 'image',
+    mimeType: 'image/png',
+    data: 'aGVsbG8=',
+  } as const
+  const firstText = { type: 'text', text: 'command failed: exit 1' } as const
+  const lastText = { type: 'text', text: 'see log for details' } as const
+  const omission = {
+    type: 'text',
+    text: '[non-text content omitted from error result]',
+  }
+
+  test.each([
+    {
+      name: 'replaces images in a mixed error result with one trailing notice',
+      content: [firstText, image, lastText, image],
+      isError: true,
+      expected: [firstText, lastText, omission],
+    },
+    {
+      name: 'sends only the notice for an image-only error result',
+      content: [image],
+      isError: true,
+      expected: [omission],
+    },
+    {
+      name: 'keeps text-only error content unchanged',
+      content: [firstText, lastText],
+      isError: true,
+      expected: 'command failed: exit 1\nsee log for details',
+    },
+    {
+      name: 'keeps the image in a successful result',
+      content: [image],
+      isError: false,
+      expected: [
+        { type: 'text', text: '(see attached image)' },
+        {
+          type: 'image',
+          source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' },
+        },
+      ],
+    },
+  ])('$name', async ({ content, isError, expected }) => {
+    const result: ToolResultMessage = {
+      role: 'toolResult',
+      toolCallId: 'tool_1',
+      toolName: 'Bash',
+      content: [...content],
+      isError,
+      timestamp: 0,
+    }
+    const context: Context = {
+      messages: [userMsg('run it'), toolCallMsg('tool_1', 'Bash'), result],
+      tools: [],
+    }
+    for (const apiKey of [false, true]) {
+      const build = () =>
+        buildAnthropicRequest(
+          TEST_MODEL_ID,
+          context,
+          undefined,
+          defaultCache,
+          false,
+          undefined,
+          { apiKey },
+        )
+      const { body, bodyText } = await build()
+      const toolContent = body.messages[2]?.content as Array<
+        Record<string, unknown>
+      >
+      expect(toolContent[0]).toMatchObject({
+        type: 'tool_result',
+        tool_use_id: 'tool_1',
+        is_error: isError,
+      })
+      expect(toolContent[0]?.content).toEqual(expected)
+      expect((await build()).bodyText).toBe(bodyText)
+    }
   })
 
   test('injects Error placeholder for consecutive error tool_results', async () => {
@@ -1905,7 +2082,7 @@ describe('convertMessages — signed thinking blocks', () => {
       { id: '3', type: 'thinking_level_change', thinkingLevel: 'low' },
       { id: '4', type: 'message', message: history[2] },
     ]
-    const effortTransitions = collectPiEffortHistory(entries, entries)
+    const effortTransitions = collectPiEffortHistory(entries)
     expect(effortTransitions).toEqual([
       { afterAssistantMessages: 0, effort: 'high' },
       { afterAssistantMessages: 1, effort: 'low' },
@@ -2594,6 +2771,60 @@ describe('Pi normalized transcripts', () => {
     ).toBe(true)
   })
 })
+
+test.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
+  'keeps %s thinking adaptive when reasoning is off or given a manual budget',
+  async (model) => {
+    const context = normalizeContext({ messages: [userMsg('hello')] })
+    const off = await buildAnthropicRequest(model, context, {}, defaultCache)
+    expect(off.body.thinking).toEqual({
+      type: 'adaptive',
+      display: 'summarized',
+    })
+    expect(off.body.output_config).toBeUndefined()
+    const manual = await buildAnthropicRequest(
+      model,
+      context,
+      { reasoning: 'medium', thinkingBudgets: { medium: 4096 } },
+      defaultCache,
+    )
+    expect(manual.body.thinking).toEqual({
+      type: 'adaptive',
+      display: 'summarized',
+    })
+    expect(manual.body.output_config).toEqual({ effort: 'medium' })
+  },
+)
+
+test.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
+  'removes unsupported %s wire settings supplied by a Pi payload hook',
+  async (model) => {
+    const { bodyText } = await buildAnthropicRequest(
+      model,
+      normalizeContext({ messages: [userMsg('hello')] }),
+      {},
+      defaultCache,
+      false,
+      undefined,
+      {
+        onPayload: (body) => ({
+          ...body,
+          temperature: 0.3,
+          top_p: 0.8,
+          top_k: 25,
+          tool_choice: { type: 'tool', name: 'example' },
+          thinking: { type: 'between_tools' },
+        }),
+      },
+    )
+    const sent = JSON.parse(bodyText)
+    expect(sent.temperature).toBeUndefined()
+    expect(sent.top_p).toBeUndefined()
+    expect(sent.top_k).toBeUndefined()
+    expect(sent.tool_choice).toBeUndefined()
+    expect(sent.thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+  },
+)
 
 describe('buildAnthropicRequest — Opus 5.5 thinking', () => {
   test('requests summarized adaptive thinking for Opus 5.5 without reasoning', async () => {

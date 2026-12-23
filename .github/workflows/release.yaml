@@ -33,56 +33,49 @@ jobs:
       version: ${{ github.event.inputs.version || github.ref_name }}
     permissions:
       contents: read
-  test:
-    name: Test
+  # CI runs every suite on each push to main. The release commit is pushed there
+  # and must pass before it is tagged, so this job checks that result instead of
+  # running the suites again.
+  verify-ci:
+    name: Verify CI passed on this commit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.ref || github.ref }}
           fetch-depth: 0
 
-      - uses: actions/setup-node@v6
+      - name: Find the successful main CI run for this commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          RUN_ID="$(gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id // empty')"
+          if [[ ! "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::CI has not passed on main for $SHA. Push the release commit to main, wait for CI to pass, then re-run this job."
+            exit 1
+          fi
+          echo "CI run $RUN_ID passed on main for $SHA"
+          echo "run-id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Download that run's unit-test counts
+        uses: actions/download-artifact@v8
         with:
-          node-version: "24"
+          pattern: unit-count-*
+          path: unit-counts
+          merge-multiple: true
+          run-id: ${{ steps.ci.outputs.run-id }}
+          github-token: ${{ github.token }}
 
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.14
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Verify workspace lockfile
-        run: bun run check:workspace-lock
-
-      - name: TypeScript typecheck
-        run: bun run typecheck
-
-      - name: Build
-        run: bun run build
-
-      - name: Pi host-import guard tests
-        run: bun test scripts/check-pi-dist-imports.test.ts
-
-      - name: Windows receipt and runtime packaging tests
-        run: bun test scripts/windows packages/opencode/scripts/runtime-packaging.test.ts
-
-      - name: Pi host-import guard
-        run: bun run check:pi-dist-imports
-
-      - name: Packed TUI smoke test
-        run: bun run --cwd packages/opencode smoke:tui
-        env:
-          TUI_SMOKE_SKIP_BUILD: "1"
-
-      - name: Claustrum golden provenance
-        run: bun run check:claustrum-golden
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-
-      - name: Test floor gate tests
-        run: bun test scripts/check-test-count-floors.test.ts
 
       - name: Test and release floor ratchet
         # HEAD^ may already carry a lowered floor from an earlier direct push.
@@ -92,27 +85,12 @@ jobs:
           CANDIDATE_VERSION: ${{ github.event.inputs.version || github.ref_name }}
         run: |
           VERSION="${CANDIDATE_VERSION#v}"
-          bun scripts/check-test-count-floors.ts --release-ref "$CANDIDATE_REF" --release-version "$VERSION"
-
-      - name: Pi host tool round-trip
-        run: bun run test:pi-host
-
-      - name: Install OpenCode CLI for e2e
-        run: npm install -g opencode-ai@1.19.5
-
-      - name: E2E tests
-        run: bun run test:e2e
-
-      - name: Format check
-        run: bun run format:check
-
-      - name: Lint
-        run: bun run lint
+          bun scripts/check-test-count-floors.ts --release-ref "$CANDIDATE_REF" --release-version "$VERSION" --counts-dir unit-counts
 
   publish-npm:
     name: Publish ${{ matrix.package }} to npm
     runs-on: ubuntu-latest
-    needs: [test, windows]
+    needs: [verify-ci, windows]
     strategy:
       fail-fast: false
       matrix:
@@ -176,7 +154,7 @@ jobs:
   github-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: [test, windows]
+    needs: [verify-ci, windows]
     if: github.event_name == 'push'
     steps:
       - uses: actions/checkout@v7

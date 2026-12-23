@@ -1,14 +1,5 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import {
-  chmod,
-  mkdir,
-  open,
-  realpath,
-  rename,
-  stat,
-  unlink,
-} from 'node:fs/promises'
+import { open, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import {
   basename,
@@ -18,18 +9,16 @@ import {
   join,
   resolve,
 } from 'node:path'
+import type { EnrollmentTokenFile } from '@cortexkit/claustrum-client'
 import {
-  ClaustrumCredentialError,
-  type ClaustrumClientOptions as ClaustrumEnrollmentClientOptions,
-  ClaustrumClient as ClaustrumWireClient,
-  type EnrollmentPollOutcome,
-  type EnrollmentTokenFile,
-  writeEnrollmentTokenFile,
-} from '@cortexkit/claustrum-client'
-import { acquireRefreshFileLock } from './accounts.js'
+  ClaustrumConsumerError,
+  type ClaustrumEnrollmentResetResult as CommonAuthEnrollmentResetResult,
+  resetClaustrumEnrollmentState as resetCommonAuthEnrollmentState,
+} from '@cortexkit/common-auth/claustrum'
 import { parseJsonRedacted } from './json.js'
+import { isLockFolderRefusal } from './lock-folder.ts'
+import { logger } from './logger.ts'
 import {
-  createWindowsOwnerOnly,
   isSafeWindowsParent,
   type OwnerOnlyOptions,
   readWindowsOwnerOnly,
@@ -40,42 +29,7 @@ export const CLAUSTRUM_OPENCODE_ENROLLMENT_NAME = 'anthropic-auth-opencode'
 export const CLAUSTRUM_PI_ENROLLMENT_NAME = 'anthropic-auth-pi'
 const ENROLLMENT_SCHEMA = 1
 const ENROLLMENT_FILE_MAX_BYTES = 16 * 1024
-const ENROLLMENT_LOCK_TTL_MS = 30_000
 const TOKEN_RE = /^[0-9a-f]{64}$/
-// Claustrum's closed EnrollmentRefusal vocabulary marks every code here
-// permanent. claustrum#69: the client currently relabels module Error frames
-// transient/retry, so the producer's code must take precedence over action.
-// pending_queue_full, store_error and transport_error remain retryable.
-const TERMINAL_ENROLLMENT_CODES = new Set([
-  'invalid_params',
-  'pending_exists',
-  'not_found',
-  'already_consumed',
-  'superseded',
-  'stale_generation',
-])
-
-export interface ClaustrumEnrollmentClient {
-  enrollPropose(input: {
-    name: string
-    requestSecretHash: string
-  }): Promise<{ requestId: string }>
-  enrollPoll(input: {
-    requestId: string
-    requestSecret: string
-  }): Promise<EnrollmentPollOutcome>
-}
-
-export interface ClaustrumEnrollmentConnection
-  extends ClaustrumEnrollmentClient {
-  close(): void
-}
-
-export function connectClaustrumEnrollmentClient(
-  options: ClaustrumEnrollmentClientOptions = {},
-): Promise<ClaustrumEnrollmentConnection> {
-  return ClaustrumWireClient.connect(options)
-}
 
 interface PendingEnrollmentState {
   version: 1
@@ -105,9 +59,7 @@ interface TerminalEnrollmentState {
 }
 
 type EnrollmentState =
-  | PendingEnrollmentState
-  | ApprovedEnrollmentState
-  | TerminalEnrollmentState
+  PendingEnrollmentState | ApprovedEnrollmentState | TerminalEnrollmentState
 
 export type ClaustrumEnrollmentStatus =
   | { state: 'idle' }
@@ -361,65 +313,6 @@ export async function refuseWritableAncestor(
   }
 }
 
-async function writeStateAtomic(
-  path: string,
-  state: EnrollmentState,
-  beforeRename: () => Promise<void>,
-): Promise<void> {
-  const parent = dirname(path)
-  await mkdir(parent, { recursive: true, mode: 0o700 })
-  await refuseWritableAncestor(parent)
-  const bytes = `${JSON.stringify(state)}\n`
-  if (Buffer.byteLength(bytes) > ENROLLMENT_FILE_MAX_BYTES) {
-    throw new Error('Claustrum enrollment state is too large')
-  }
-  const temporary = join(
-    parent,
-    `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`,
-  )
-  let descriptor: Awaited<ReturnType<typeof open>> | undefined
-  try {
-    const nativeCreated = await createWindowsOwnerOnly(temporary, bytes)
-    descriptor = await open(
-      temporary,
-      nativeCreated ? fsConstants.O_RDWR : 'wx',
-      0o600,
-    )
-    if (!nativeCreated) await descriptor.writeFile(bytes, 'utf8')
-    await descriptor.sync()
-    await descriptor.close()
-    descriptor = undefined
-    await chmod(temporary, 0o600)
-    await beforeRename()
-    await rename(temporary, path)
-  } finally {
-    await descriptor?.close().catch(() => {})
-    await unlink(temporary).catch(() => {})
-  }
-}
-
-async function writeTokenAtomic(
-  path: string,
-  value: EnrollmentTokenFile,
-  writeTokenFile: typeof writeEnrollmentTokenFile,
-  beforeRename: () => Promise<void>,
-): Promise<void> {
-  const staged = join(
-    dirname(path),
-    `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`,
-  )
-  try {
-    // The client writes token bytes with owner-only permissions or Windows ACLs
-    // but cannot check the ceremony lock before replacing the token. Stage through
-    // the client, then check ownership immediately before renaming into place.
-    await writeTokenFile(staged, value)
-    await beforeRename()
-    await rename(staged, path)
-  } finally {
-    await unlink(staged).catch(() => {})
-  }
-}
-
 export async function readClaustrumEnrollmentStatus(
   paths: ClaustrumEnrollmentPaths,
   proposedName = CLAUSTRUM_OPENCODE_ENROLLMENT_NAME,
@@ -478,297 +371,34 @@ export async function readClaustrumEnrollmentToken(
   return decodeTokenFile(value)
 }
 
-function statusFromState(state: EnrollmentState): ClaustrumEnrollmentStatus {
-  if (state.phase === 'pending') {
-    return {
-      state: 'pending',
-      proposedName: state.proposedName,
-      ...(state.requestId !== undefined && { requestId: state.requestId }),
-    }
-  }
-  if (state.phase === 'approved') {
-    return {
-      state: 'approved',
-      proposedName: state.proposedName,
-      ...(state.approvedName !== undefined && {
-        approvedName: state.approvedName,
-      }),
-      tokenGeneration: state.tokenGeneration,
-    }
-  }
-  if (state.phase === 'denied')
-    return { state: 'denied', proposedName: state.proposedName }
-  return {
-    state: 'blocked',
-    proposedName: state.proposedName,
-    code: state.errorCode ?? 'unknown',
-  }
-}
-
-export class ClaustrumEnrollmentManager {
-  readonly #client: ClaustrumEnrollmentClient
-  readonly #paths: ClaustrumEnrollmentPaths
-  readonly #proposedName: string
-  readonly #now: () => number
-  readonly #mintSecret: () => string
-  readonly #writeTokenFile: typeof writeEnrollmentTokenFile
-
-  constructor(options: {
-    client: ClaustrumEnrollmentClient
-    paths: ClaustrumEnrollmentPaths
-    proposedName: string
-    now?: () => number
-    mintSecret?: () => string
-    writeTokenFile?: typeof writeEnrollmentTokenFile
-  }) {
-    this.#client = options.client
-    this.#paths = options.paths
-    this.#proposedName = options.proposedName
-    this.#now = options.now ?? Date.now
-    this.#mintSecret =
-      options.mintSecret ?? (() => randomBytes(32).toString('hex'))
-    this.#writeTokenFile = options.writeTokenFile ?? writeEnrollmentTokenFile
-  }
-
-  async status(): Promise<ClaustrumEnrollmentStatus> {
-    return readClaustrumEnrollmentStatus(this.#paths, this.#proposedName)
-  }
-
-  async resetTerminal(): Promise<ClaustrumEnrollmentResetResult> {
-    return resetClaustrumEnrollmentState(this.#paths, this.#proposedName)
-  }
-
-  async reconcile(): Promise<ClaustrumEnrollmentStatus> {
-    await mkdir(dirname(this.#paths.statePath), {
-      recursive: true,
-      mode: 0o700,
-    })
-    const lock = await acquireRefreshFileLock({
-      name: 'ceremony',
-      path: this.#paths.statePath,
-      ttlMs: ENROLLMENT_LOCK_TTL_MS,
-      renew: true,
-    })
-    if (!lock) return { state: 'busy' }
-    try {
-      const existingToken = await readBoundedJson(this.#paths.tokenPath)
-      const token =
-        existingToken === undefined ? undefined : decodeTokenFile(existingToken)
-      const stateValue = await readBoundedJson(this.#paths.statePath)
-      let state =
-        stateValue === undefined ? undefined : decodeEnrollmentState(stateValue)
-      if (state && state.proposedName !== this.#proposedName) {
-        throw new Error(
-          'Claustrum enrollment state belongs to a different consumer',
-        )
-      }
-      if (token) {
-        if (!state || state.phase === 'pending') {
-          const approved: ApprovedEnrollmentState = {
-            version: 1,
-            phase: 'approved',
-            proposedName: state?.proposedName ?? this.#proposedName,
-            tokenGeneration: token.token_generation,
-            updatedAt: this.#now(),
-          }
-          await writeStateAtomic(this.#paths.statePath, approved, () =>
-            lock.assertOwned(),
-          )
-          state = approved
-        }
-        return {
-          state: 'approved',
-          proposedName: state.proposedName,
-          ...(state.phase === 'approved' &&
-            state.approvedName !== undefined && {
-              approvedName: state.approvedName,
-            }),
-          tokenGeneration: token.token_generation,
-        }
-      }
-      if (state?.phase === 'approved') {
-        const blocked: TerminalEnrollmentState = {
-          version: 1,
-          phase: 'blocked',
-          proposedName: state.proposedName,
-          errorCode: 'missing_token',
-          updatedAt: this.#now(),
-        }
-        await writeStateAtomic(this.#paths.statePath, blocked, () =>
-          lock.assertOwned(),
-        )
-        return statusFromState(blocked)
-      }
-      if (state && state.phase !== 'pending') return statusFromState(state)
-      if (!state) {
-        const now = this.#now()
-        state = {
-          version: 1,
-          phase: 'pending',
-          proposedName: this.#proposedName,
-          requestSecret: this.#mintSecret(),
-          createdAt: now,
-          updatedAt: now,
-        }
-        if (!TOKEN_RE.test(state.requestSecret))
-          throw new Error('invalid minted Claustrum enrollment secret')
-        await writeStateAtomic(this.#paths.statePath, state, () =>
-          lock.assertOwned(),
-        )
-      }
-
-      if (!state.requestId) {
-        try {
-          const requestSecretHash = createHash('sha256')
-            .update(Buffer.from(state.requestSecret, 'hex'))
-            .digest('hex')
-          const proposed = await this.#client.enrollPropose({
-            name: state.proposedName,
-            requestSecretHash,
-          })
-          state = {
-            ...state,
-            requestId: proposed.requestId,
-            updatedAt: this.#now(),
-          }
-          await writeStateAtomic(this.#paths.statePath, state, () =>
-            lock.assertOwned(),
-          )
-        } catch (error) {
-          if (error instanceof ClaustrumCredentialError) {
-            if (
-              !TERMINAL_ENROLLMENT_CODES.has(error.code) &&
-              (error.code === 'pending_queue_full' || error.action === 'retry')
-            ) {
-              return {
-                state: 'pending',
-                proposedName: state.proposedName,
-                retryCode: error.code,
-              }
-            }
-            const blocked: TerminalEnrollmentState = {
-              version: 1,
-              phase: 'blocked',
-              proposedName: state.proposedName,
-              errorCode: error.code,
-              updatedAt: this.#now(),
-            }
-            await writeStateAtomic(this.#paths.statePath, blocked, () =>
-              lock.assertOwned(),
-            )
-            return statusFromState(blocked)
-          }
-          throw error
-        }
-      }
-
-      const requestId = state.requestId
-      if (!requestId) return statusFromState(state)
-      try {
-        const outcome = await this.#client.enrollPoll({
-          requestId,
-          requestSecret: state.requestSecret,
-        })
-        if (outcome.status === 'pending') return statusFromState(state)
-        if (outcome.status === 'denied') {
-          const denied: TerminalEnrollmentState = {
-            version: 1,
-            phase: 'denied',
-            proposedName: state.proposedName,
-            updatedAt: this.#now(),
-          }
-          await writeStateAtomic(this.#paths.statePath, denied, () =>
-            lock.assertOwned(),
-          )
-          return statusFromState(denied)
-        }
-        await writeTokenAtomic(
-          this.#paths.tokenPath,
-          {
-            token: outcome.token,
-            token_generation: outcome.tokenGeneration,
-          },
-          this.#writeTokenFile,
-          () => lock.assertOwned(),
-        )
-        const approved: ApprovedEnrollmentState = {
-          version: 1,
-          phase: 'approved',
-          proposedName: state.proposedName,
-          approvedName: outcome.name,
-          tokenGeneration: outcome.tokenGeneration,
-          updatedAt: this.#now(),
-        }
-        await writeStateAtomic(this.#paths.statePath, approved, () =>
-          lock.assertOwned(),
-        )
-        return statusFromState(approved)
-      } catch (error) {
-        if (!(error instanceof ClaustrumCredentialError)) throw error
-        if (
-          !TERMINAL_ENROLLMENT_CODES.has(error.code) &&
-          error.action === 'retry'
-        ) {
-          return {
-            state: 'pending',
-            proposedName: state.proposedName,
-            requestId,
-            retryCode: error.code,
-          }
-        }
-        const blocked: TerminalEnrollmentState = {
-          version: 1,
-          phase: 'blocked',
-          proposedName: state.proposedName,
-          errorCode: error.code,
-          updatedAt: this.#now(),
-        }
-        await writeStateAtomic(this.#paths.statePath, blocked, () =>
-          lock.assertOwned(),
-        )
-        return statusFromState(blocked)
-      }
-    } finally {
-      await lock.release()
-    }
-  }
-}
-
+/** `refused`: a safety check on the folder or files failed; nothing changed. */
 export type ClaustrumEnrollmentResetResult =
-  | 'reset'
-  | 'idle'
-  | 'refused-pending'
-  | 'refused-approved'
-  | 'busy'
+  CommonAuthEnrollmentResetResult | 'refused'
 
-/** Reset local terminal metadata without connecting to the credential daemon. */
+/**
+ * Reset local terminal metadata without connecting to the credential daemon.
+ * common-auth's enrollment takes the same lock, so both sides must use its
+ * implementation. Without the lock nothing is read or removed.
+ */
 export async function resetClaustrumEnrollmentState(
   paths: ClaustrumEnrollmentPaths,
   proposedName: string,
 ): Promise<ClaustrumEnrollmentResetResult> {
-  await mkdir(dirname(paths.statePath), { recursive: true, mode: 0o700 })
-  const lock = await acquireRefreshFileLock({
-    name: 'ceremony',
-    path: paths.statePath,
-    ttlMs: ENROLLMENT_LOCK_TTL_MS,
-    renew: true,
-  })
-  if (!lock) return 'busy'
   try {
-    if ((await readBoundedJson(paths.tokenPath)) !== undefined)
-      return 'refused-approved'
-    const value = await readBoundedJson(paths.statePath)
-    if (value === undefined) return 'idle'
-    const state = decodeEnrollmentState(value)
-    if (state.proposedName !== proposedName)
-      throw new Error(
-        'Claustrum enrollment state belongs to a different consumer',
-      )
-    if (state.phase === 'pending') return 'refused-pending'
-    await lock.assertOwned()
-    await unlink(paths.statePath)
-    return 'reset'
-  } finally {
-    await lock.release()
+    return await resetCommonAuthEnrollmentState(paths, proposedName)
+  } catch (error) {
+    // These checks all run before the state file is removed. Any other error
+    // can come from releasing the lock afterwards, so it must not be reported
+    // as a reset that changed nothing.
+    if (
+      !(error instanceof ClaustrumConsumerError) &&
+      !isLockFolderRefusal(error)
+    )
+      throw error
+    logger.warn('claustrum', 'enrollment reset refused', {
+      reason:
+        error instanceof ClaustrumConsumerError ? error.kind : 'unsafe-folder',
+    })
+    return 'refused'
   }
 }

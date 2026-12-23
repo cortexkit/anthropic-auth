@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from 'bun:test'
+import { expect, spyOn } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -12,13 +12,11 @@ import { listNativeMenuActions } from '../../../core/src/native-menu-model'
 import { nativeQuotaCodec } from '../../../core/src/native-quota-codec'
 import { initializeNativeTestAuthority } from '../../../core/src/tests/native-authority-fixture'
 import { settingsTestPaths } from '../../../core/src/tests/settings-record-paths-fixture.ts'
+import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { createNativeMenuCapabilities } from '../v2/menu'
 import type { NativeSource } from '../v2/source'
 
-const cleanups: (() => unknown | Promise<unknown>)[] = []
-afterEach(async () => {
-  for (const close of cleanups.splice(0).reverse()) await close()
-})
+const { test, deferCleanup, gate } = createTestLifetimeSuite()
 
 const commented =
   '{\n  // keep the user comment\n  "schema_version": 1,\n  "unknown": { "kept": 42 } // keep the tail\n}\n'
@@ -31,8 +29,13 @@ async function fixture(
     failWrite?: boolean
     unavailableProtection?: boolean
     diagnostic?: core.SettingsMoveDiagnostic
+    onLockEvent?: (event: core.NativeLockEvent) => void
   } = {},
 ) {
+  const cleanups: (() => void | Promise<void>)[] = []
+  deferCleanup(async () => {
+    for (const close of cleanups.reverse()) await close()
+  })
   const root = await mkdtemp(join(tmpdir(), 'oc2-settings-menu-'))
   cleanups.push(() => rm(root, { recursive: true, force: true }))
   const env = { HOME: root }
@@ -43,8 +46,8 @@ async function fixture(
   const paths = await core.resolveNativePoolPaths(join(root, 'accounts.json'))
   await initializeNativeTestAuthority(paths)
   const store = core.createNativePoolStore({ paths, quota: nativeQuotaCodec })
-  await store.initialize()
   cleanups.push(() => store.close())
+  await store.initialize()
   const mode = options.mode ?? 'user-file'
   if (mode !== 'user-file')
     await store.updateSettings((settings) => ({
@@ -99,6 +102,9 @@ async function fixture(
   const runtime = core.createNativeAccountRuntime({
     paths,
     host: 'opencode',
+    local: options.onLockEvent
+      ? { onLockEvent: options.onLockEvent }
+      : undefined,
     settingsService: service,
     settingsMode: () => mode,
     settingsDiagnostic: options.diagnostic,
@@ -120,6 +126,9 @@ async function fixture(
   })
   cleanups.push(() => menu.close())
   return {
+    deferCleanup: (close: () => void) => {
+      cleanups.push(close)
+    },
     file,
     paths,
     runtime,
@@ -141,6 +150,105 @@ async function fixture(
       const result = await store.readSettings()
       if (result.status !== 'ready') throw new Error('Store unavailable')
       return result.settings
+    },
+  }
+}
+
+const lifetimeProbe = 'OC2 settings fixture timeout probe'
+if (process.env.OC2_SETTINGS_MENU_LIFETIME_CHILD === '1') {
+  const resumed = Promise.withResolvers<void>()
+  const observed = Promise.withResolvers<{
+    cacheKeep: unknown
+    nextAction: unknown
+  }>()
+  const cleaned = Promise.withResolvers<void>()
+
+  test(`${lifetimeProbe}: held after a separate-install write`, async () => {
+    const f = await fixture({ mode: 'separate' })
+    deferCleanup(cleaned.resolve)
+    expect(await f.apply('cachekeep-off')).toMatchObject({ ok: true })
+
+    // Bun advances after an afterEach timeout. Resume in the following case
+    // to check that the timed-out teardown left this fixture intact.
+    await resumed.promise
+    const { cacheKeep } = await f.saved()
+    const nextAction = await f
+      .apply('cachekeep-subagents', { enabled: 'on' })
+      .catch((error: Error) => error.message)
+    observed.resolve({ cacheKeep, nextAction })
+  })
+
+  test(`${lifetimeProbe}: the following case releases the held body`, async () => {
+    resumed.resolve()
+    expect(await observed.promise).toMatchObject({
+      cacheKeep: { enabled: false },
+      nextAction: { ok: true, text: 'Native Claude settings updated.' },
+    })
+    await cleaned.promise
+  })
+} else {
+  test('OC2 a timed-out settings body keeps its separate store and menu until it settles', async () => {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        'test',
+        import.meta.path,
+        '--test-name-pattern',
+        `^${lifetimeProbe}:`,
+        '--timeout',
+        '1000',
+      ],
+      {
+        cwd: join(import.meta.dir, '../..'),
+        env: { ...process.env, OC2_SETTINGS_MENU_LIFETIME_CHILD: '1' },
+        stderr: 'pipe',
+        stdout: 'pipe',
+        timeout: 4_000,
+        killSignal: 'SIGKILL',
+      },
+    )
+    const [exit, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ])
+    const output = `${stdout}\n${stderr}`
+    expect(exit, output).toBe(1)
+    expect(output).toContain(
+      `(fail) ${lifetimeProbe}: held after a separate-install write`,
+    )
+    expect(output).toContain('a beforeEach/afterEach hook timed out')
+    expect(output).toContain(
+      `(pass) ${lifetimeProbe}: the following case releases the held body`,
+    )
+    expect(output).not.toContain('Unhandled error')
+  })
+}
+
+function traceSettingsSteps(testName: string) {
+  let pending: string | undefined
+  const locks = new Map<string, core.NativeLockEvent['type']>()
+  // The lifetime opens this gate at teardown, before it joins the body. Report
+  // the awaited body step if it is still pending when teardown starts.
+  void gate().wait.then(() => {
+    if (!pending) return
+    const state = Array.from(locks, ([name, type]) => `${name} ${type}`)
+    console.error(
+      `${testName}: still awaiting ${pending}${state.length ? ` (${state.join(', ')})` : ''}`,
+    )
+  })
+  return {
+    onLockEvent: ({ name, type }: core.NativeLockEvent) => {
+      locks.set(name, type)
+    },
+    async step<T>(name: string, work: () => Promise<T>) {
+      pending = name
+      locks.clear()
+      try {
+        return await work()
+      } finally {
+        pending = undefined
+      }
     },
   }
 }
@@ -271,26 +379,42 @@ for (const mode of ['user-file', 'legacy', 'separate'] as const) {
     'claudeFast',
     'prime',
   ]) {
-    test(`OC2 ${section} actions write only their ${mode} destination, preserve JSONC and never project into legacy storage`, async () => {
-      const f = await fixture({
-        mode,
-        source: mode === 'legacy' ? null : commented,
-      })
+    const name = `OC2 ${section} actions write only their ${mode} destination, preserve JSONC and never project into legacy storage`
+    test(name, async () => {
+      const { step, onLockEvent } = traceSettingsSteps(name)
+      const f = await step('fixture setup', () =>
+        fixture({
+          mode,
+          source: mode === 'legacy' ? null : commented,
+          onLockEvent,
+        }),
+      )
       for (const { action, values, file, legacy } of actions) {
         if (!(section in legacy)) continue
-        expect(await f.apply(action, values)).toEqual({
-          ok: true,
-          text: 'Native Claude settings updated.',
-        })
+        expect(
+          await step(`${action} dispatch`, () => f.apply(action, values)),
+        ).toEqual({ ok: true, text: 'Native Claude settings updated.' })
         if (mode === 'user-file') {
-          expect(parse(await f.text())).toMatchObject(file)
-          expect(await readFile(f.paths.config, 'utf8')).toBe(f.originalStore)
+          const text = await step(`${action} user file read`, f.text)
+          expect(parse(text)).toMatchObject(file)
+          expect(
+            await step(`${action} pool config read`, () =>
+              readFile(f.paths.config, 'utf8'),
+            ),
+          ).toBe(f.originalStore)
+          expect(text).toContain('// keep the user comment')
+          expect(text).toContain('// keep the tail')
+          expect(parse(text).unknown).toEqual({ kept: 42 })
         } else {
-          expect(await f.saved()).toMatchObject(legacy)
-          if (mode === 'separate') expect(await f.text()).toBe(commented)
-          else
-            expect(await readFile(f.file, 'utf8').catch(() => null)).toBeNull()
-          const saved = (await f.saved()) as unknown as core.AccountStorage
+          const saved = (await step(
+            `${action} pool settings read`,
+            f.saved,
+          )) as unknown as core.AccountStorage
+          expect(saved).toMatchObject(legacy)
+          const text = await step(`${action} user file read`, () =>
+            mode === 'separate' ? f.text() : f.text().catch(() => null),
+          )
+          expect(text).toBe(mode === 'separate' ? commented : null)
           expect(saved.quota).toEqual({
             enabled: false,
             failClosedOnUnknownQuota: false,
@@ -301,12 +425,6 @@ for (const mode of ['user-file', 'legacy', 'separate'] as const) {
             saved.quota?.failClosedOnUnknownQuota,
           ])
             expect(typeof value).toBe('boolean')
-        }
-        if (mode === 'user-file') {
-          const text = await f.text()
-          expect(text).toContain('// keep the user comment')
-          expect(text).toContain('// keep the tail')
-          expect(parse(text).unknown).toEqual({ kept: 42 })
         }
       }
     })
@@ -327,7 +445,7 @@ for (const outcome of [
     const logging = spyOn(f.runtime, 'setLoggingLevel').mockResolvedValue(
       result,
     )
-    cleanups.push(() => {
+    f.deferCleanup(() => {
       update.mockRestore()
       logging.mockRestore()
     })
@@ -416,7 +534,7 @@ for (const [refusal, reason] of refusals) {
       outcome: failure.outcome,
       reason: failure.text(f.file),
     })
-    cleanups.push(() => update.mockRestore())
+    f.deferCleanup(() => update.mockRestore())
     expect(await f.apply('dump-on')).toEqual({
       ok: false,
       text: reason(f.file),

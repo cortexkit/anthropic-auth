@@ -81,8 +81,8 @@ export interface SettingsProtectionFallback {
 }
 
 interface SettingsStartupDiagnostic extends SettingsMoveDiagnostic {
-  /** This start refused a stale import plan and must keep serving legacy settings. */
-  importRaceLost?: true
+  /** Latched after a refused import so the runtime can guard legacy writes. */
+  importRefused?: true
 }
 
 export interface StartedSettings {
@@ -244,6 +244,8 @@ export async function startSettings(
       warnOnce,
       'at its next settings check',
     )
+    // Keep the refusal latched even if the file disappears: only adoption or restart makes file-managed edits safe again.
+    if (outcome === 'refused') diagnostic.importRefused = true
     if (outcome !== 'adopt' && outcome !== 'pending') {
       diagnostic.outcome =
         outcome === 'refused'
@@ -283,7 +285,7 @@ export async function startSettings(
       diagnostic.outcome = started.outcome
       diagnostic.blockers = started.blockers
       diagnostic.sourceReason = started.sourceReason
-      if (started.importRaceLost) diagnostic.importRaceLost = true
+      if (started.importRefused) diagnostic.importRefused = true
       moved = started.mode === 'user-file'
       // The startup move already ran the import check before choosing the
       // file, unless the file is missing and this host's import is pending.

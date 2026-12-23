@@ -1288,7 +1288,7 @@ test('later-host import refuses a stale protection plan without writing or adopt
     mode: 'legacy',
     outcome: 'import-refused',
     mayOpenService: false,
-    importRaceLost: true,
+    importRefused: true,
   })
   expect(raced).toBe(true)
   expect(await io.readFile(moved.paths.target, 'utf8')).toBe(tightened)
@@ -1340,7 +1340,7 @@ test('stale import remains refused when the recorded winner’s file disappears'
     mode: 'legacy',
     outcome: 'import-refused',
     mayOpenService: false,
-    importRaceLost: true,
+    importRefused: true,
   })
   expect(removed).toBe(true)
   // A deletion grace period keeps the winner's snapshot ready while the

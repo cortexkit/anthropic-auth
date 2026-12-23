@@ -4,11 +4,21 @@ import { applyEdits, modify } from 'jsonc-parser'
 import {
   type AnthropicBillingReport,
   type AnthropicBillingRequest,
+  type AnthropicStreamTimingOptions,
   observeAnthropicBillingResponse,
   reportAnthropicBillingFailure,
 } from './billing.ts'
+import type { CacheChain } from './cache-chain.ts'
+import { CatalogTrustRefusal } from './catalog-trust-guard.ts'
 import { signRequestBody } from './cch.ts'
 import { protectFallbackCreditResponse } from './fallback-credit.ts'
+import {
+  clientRefusalBilling,
+  clientRetryBilling,
+  createRefusalBillingFacts,
+  refusalFallbackCacheChain,
+  reportClientFallbackAttempt,
+} from './refusal-fallback-billing.ts'
 import {
   joinRefusalFallbackStream,
   type RefusalFallbackCompletion,
@@ -56,6 +66,7 @@ export type RefusalFallbackPhysicalAttempt = Readonly<{
 
 export type RefusalFallbackDispatchLifecycle = RefusalFallbackLifecycle & {
   cacheKeepTemplateSettled?: Promise<void>
+  refusalDeferred?: () => boolean
   onRetryCompleted?: (
     completion: RefusalFallbackCompletion,
     target: Readonly<{ model: string; folded: boolean; cacheTtlMs?: number }>,
@@ -65,6 +76,8 @@ export type RefusalFallbackDispatchLifecycle = RefusalFallbackLifecycle & {
 }
 
 export type RefusalFallbackDispatchOptions = {
+  hostRequestId?: string
+  streamTiming?: Pick<AnthropicStreamTimingOptions, 'requestId' | 'sessionId'>
   /** The host-requested model, even if its wire spelling differs. */
   sourceModel: string
   origin: RefusalFallbackBinding & {
@@ -96,6 +109,12 @@ export type RefusalFallbackDispatchOptions = {
     bodyText: string
     signal: AbortSignal
   }) => Promise<Response>
+  /**
+   * Whether a rejected `send` had started its physical send. A send rejected
+   * by a local check before that point sent nothing, so it records no failed
+   * billing row. Without this, every rejection counts as a failed send.
+   */
+  wasSent?: (error: unknown) => boolean
   /** Report context of the original request. Core sets the sent model and identity. */
   billing: Omit<
     AnthropicBillingRequest,
@@ -109,6 +128,7 @@ export type RefusalFallbackDispatchOptions = {
   onRetryCommitted?: (info: {
     model: string
     attempt: RefusalFallbackPhysicalAttempt
+    responseId: string | undefined
   }) => void
   lifecycle?: RefusalFallbackDispatchLifecycle
   /** The relay already guarded and billed the origin; this takes the token that credits the retry for the refused work. */
@@ -194,6 +214,17 @@ export function dispatchRefusalFallback(
     typeof sourceBody?.model === 'string'
       ? sourceBody.model
       : options.sourceModel
+  const billingContext = options.hostRequestId && {
+    hostRequestId: options.hostRequestId,
+    requestedModel: options.sourceModel,
+  }
+  // A relay starts collecting billing before dispatch streams the retry into the refused reply.
+  const sourceFacts =
+    options.billing.refusalBilling ?? createRefusalBillingFacts(true)
+  const markRefused = (category: string | undefined) => {
+    if (billingContext)
+      sourceFacts.resolve(clientRefusalBilling(billingContext, category))
+  }
   const billingInput = (
     attempt: RefusalFallbackPhysicalAttempt,
   ): AnthropicBillingRequest => ({
@@ -242,9 +273,13 @@ export function dispatchRefusalFallback(
   const source = options.protectedOrigin
     ? observedSource
     : observeAnthropicBillingResponse(
-        billingInput(sourceAttempt),
+        {
+          ...billingInput(sourceAttempt),
+          ...(billingContext && { refusalBilling: sourceFacts }),
+        },
         observedSource,
         eventStream(guardedSource),
+        options.streamTiming && { ...options.streamTiming, model: sentModel },
       )
   if (!eventStream(guardedSource)) return source
 
@@ -278,6 +313,7 @@ export function dispatchRefusalFallback(
         }
         return choice
       }
+      markRefused(refusal.category)
 
       const folded = phase === 'folded'
       const token = folded ? undefined : refusal.creditToken
@@ -340,11 +376,25 @@ export function dispatchRefusalFallback(
         paysCacheWrite: !token,
         folded,
       })
-      const billing = billingInput(attempt)
+      const retryFacts = createRefusalBillingFacts()
+      const billing = {
+        ...billingInput(attempt),
+        cacheChain: refusalFallbackCacheChain(
+          options.billing,
+          thread === 'continue' ? 'request_changed' : undefined,
+        ),
+        refusalBilling: billingContext ? retryFacts : undefined,
+      }
       if (!isFresh()) break
       triedTargets.add(choice.model)
       let raw: Response
       try {
+        if (billingContext)
+          reportClientFallbackAttempt(
+            billing.sessionId,
+            billingContext.hostRequestId,
+            'refused_here',
+          )
         raw = await options.send({
           url: origin.url,
           headers,
@@ -352,8 +402,12 @@ export function dispatchRefusalFallback(
           bodyText: retryBody,
           signal,
         })
-      } catch {
-        reportAnthropicBillingFailure(billing)
+      } catch (error) {
+        if (
+          !(error instanceof CatalogTrustRefusal) &&
+          (options.wasSent?.(error) ?? true)
+        )
+          reportAnthropicBillingFailure(billing)
         return { kind: 'none', reason: 'send-failed' }
       }
       let guarded: Response
@@ -367,22 +421,47 @@ export function dispatchRefusalFallback(
       const sse = eventStream(guarded)
       const observed =
         options.observePhysicalResponse?.(guarded, attempt) ?? guarded
-      const billed = observeAnthropicBillingResponse(billing, observed, sse)
+      const billed = observeAnthropicBillingResponse(
+        billing,
+        observed,
+        sse,
+        options.streamTiming && {
+          ...options.streamTiming,
+          model: attempt.model,
+        },
+      )
       if (billed.ok && sse && billed.body)
         return {
           kind: 'retry',
           response: billed,
-          onCommitted: () =>
-            options.onRetryCommitted?.({ model: attempt.model, attempt }),
+          onCommitted: (responseId) =>
+            options.onRetryCommitted?.({
+              model: attempt.model,
+              attempt,
+              responseId,
+            }),
           onThinkingDigest: options.lifecycle?.onRetryThinkingDigest,
-          onFinished: options.lifecycle?.onRetryFinished,
-          ...(options.lifecycle?.onRetryCompleted && {
-            onCompleted: (completion: RefusalFallbackCompletion) =>
+          onFinished: () => {
+            retryFacts.resolve(undefined)
+            options.lifecycle?.onRetryFinished?.()
+          },
+          ...((billingContext || options.lifecycle?.onRetryCompleted) && {
+            onCompleted: (completion: RefusalFallbackCompletion) => {
+              if (billingContext)
+                retryFacts.resolve(
+                  clientRetryBilling(
+                    billingContext,
+                    attempt.model,
+                    refusal.category,
+                    !!token,
+                  ),
+                )
               options.lifecycle?.onRetryCompleted?.(completion, {
                 model: attempt.model,
                 folded,
                 cacheTtlMs: requestCacheLifetimeMs(retryBody),
-              }),
+              })
+            },
           }),
         }
       try {
@@ -406,7 +485,18 @@ export function dispatchRefusalFallback(
       return token
     },
     retry,
-    lifecycle: options.lifecycle,
+    lifecycle: {
+      ...options.lifecycle,
+      onRefusal(refusal) {
+        options.lifecycle?.onRefusal?.(refusal)
+        if (refusal.releasedTool && options.lifecycle?.refusalDeferred?.())
+          markRefused(refusal.category)
+      },
+      onFinished() {
+        sourceFacts.resolve(undefined)
+        options.lifecycle?.onFinished?.()
+      },
+    },
     signal: options.signal,
     maxPendingBytes: options.maxPendingBytes,
   })
@@ -414,12 +504,23 @@ export function dispatchRefusalFallback(
 
 export type RefusalFallbackResendOptions = Pick<
   RefusalFallbackDispatchOptions,
-  'sourceModel' | 'authorize' | 'send' | 'signal' | 'maxPendingBytes'
+  | 'sourceModel'
+  | 'authorize'
+  | 'send'
+  | 'wasSent'
+  | 'signal'
+  | 'maxPendingBytes'
 > & {
   origin: RefusalFallbackBinding & { headers: Headers }
+  billing?: Pick<AnthropicBillingRequest, 'chargeBasis' | 'cacheChain'>
   /** Attach billing and diagnostics to guarded source bytes, without a thread anchor. */
-  observeResendResponse?: (response: Response, model: string) => Response
-  onResendFailure?: (model: string) => void
+  observeResendResponse?: (
+    response: Response,
+    model: string,
+    cacheChain: CacheChain | undefined,
+  ) => Response
+  /** The resend failed before any response, and `wasSent` doesn't rule out a send. */
+  onResendFailure?: (model: string, cacheChain: CacheChain | undefined) => void
 }
 
 /** Send the original source shape, not the target's folded or threaded body. */
@@ -482,11 +583,16 @@ export async function resendRefusalFallbackSource(
   settle400()
   if (!prepared || typeof model !== 'string' || signal.aborted || !isNewest())
     return response
+  const cacheChain = refusalFallbackCacheChain(options.billing, 'not_chained')
   let resent: Response
   try {
     resent = await options.send({ url, headers, ...prepared, signal })
-  } catch {
-    options.onResendFailure?.(model)
+  } catch (error) {
+    if (
+      !(error instanceof CatalogTrustRefusal) &&
+      (options.wasSent?.(error) ?? true)
+    )
+      options.onResendFailure?.(model, cacheChain)
     return response
   }
   void response.body?.cancel().catch(() => {})
@@ -496,7 +602,8 @@ export async function resendRefusalFallbackSource(
     framing: 'event-stream',
     maxPendingBytes: options.maxPendingBytes,
   })
-  const observed = options.observeResendResponse?.(guarded, model) ?? guarded
+  const observed =
+    options.observeResendResponse?.(guarded, model, cacheChain) ?? guarded
   const bodyText = prepared.bodyText
   const accepted = guarded.ok ? onSourceAccepted : undefined
   if (!eventStream(guarded)) {

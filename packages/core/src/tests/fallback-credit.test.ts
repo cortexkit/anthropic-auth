@@ -82,6 +82,31 @@ test('a split refusal frame gives a credit only to the splice, not to host bytes
   expect(JSON.stringify(captured)).not.toContain(content)
 })
 
+test('EOF delivers the credit from a complete CR-final refusal frame', async () => {
+  const captured: string[] = []
+  const refusal = frame({
+    type: 'message_delta',
+    delta: {
+      stop_reason: 'refusal',
+      stop_details: { fallback_credit_token: credit },
+    },
+  }).replaceAll('\n', '\r')
+  const output = protectFallbackCreditResponse(
+    stream(refusal.slice(0, -1), refusal.slice(-1)),
+    {
+      requestHeaders: headers,
+      onRefusalCredit: (value) => captured.push(value),
+    },
+  )
+
+  const host = await output.text()
+  expect(host).toContain(
+    `"fallback_credit_token":"${FALLBACK_CREDIT_PLACEHOLDER}"`,
+  )
+  expect(host).not.toContain(credit)
+  expect(captured).toEqual([credit])
+})
+
 test.each([200, 400])(
   'JSON status %i redacts an escaped nested property and echoes',
   async (status) => {

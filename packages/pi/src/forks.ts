@@ -25,12 +25,12 @@ export function piForkHeadSession(
     : undefined
 }
 
-/** Effort levels Agent Runner may ask a fork to answer at. It can only lower effort. */
+/** Effort levels Thalamus may ask a fork to answer at. It can only lower effort. */
 export type PiForkEffortHint = 'low' | 'medium' | 'high'
 
 /**
  * The fork's requested answer effort, or undefined when the request is not a
- * valid fork or the value is not one of the levels Agent Runner defines.
+ * valid fork or the value is not one of the levels Thalamus defines.
  */
 export function piForkEffortHint(
   options?: SimpleStreamOptions,

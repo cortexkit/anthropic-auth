@@ -3,10 +3,12 @@ import { createHash, randomBytes } from 'node:crypto'
 import type { AccountStorage } from './accounts.ts'
 import {
   type AnthropicBillingRequest,
+  type AnthropicStreamTimingOptions,
   createAnthropicBillingObserver,
   observeAnthropicBillingResponse,
   reportAnthropicBillingFailure,
 } from './billing.ts'
+import { requireCatalogTrust } from './catalog-trust-guard.ts'
 import { dumpRelayRequest } from './dump.ts'
 import {
   hasFallbackCreditInRequest,
@@ -27,6 +29,8 @@ import {
 import { raceWithSignal } from './request-abort.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from './server-fallback-usage.ts'
 import { SseFrameTooLargeError } from './sse.ts'
+import { copyStreamResponseTiming } from './stream-completion.ts'
+import type { StreamTimingOutcome } from './stream-timing.ts'
 
 export type RelayConfig = {
   enabled: boolean
@@ -168,12 +172,17 @@ type RelaySendResult = {
 export type RelayAttemptAuthorization = {
   headers: Headers
   billing?: AnthropicBillingRequest
+  streamTiming?: AnthropicStreamTimingOptions
+  /** Refuse a physical send if its admission changed after authorization. */
+  beforeDispatch?: () => void
   /** Receives the single-use token that credits a retry for this refusal; the returned response never contains it. */
   onRefusalCredit?: (credit: string) => void
   /** Observe the guarded upstream body before billing, without reading ahead. */
   observePhysicalResponse?: (response: Response) => Response
   /** Called only for a genuine upstream response, never optimistic/transport status. */
   onUpstreamStatus?: (status: number) => void
+  /** Observes the status and headers of this physical upstream response. */
+  onUpstreamResponse?: (status: number, headers: Headers) => void
   /**
    * Additional exact credentials this physical attempt sends upstream, used
    * only to scrub provider error material echoed back for this attempt. The
@@ -187,6 +196,16 @@ export type AuthorizeRelayAttempt = () => Promise<RelayAttemptAuthorization>
 class RelayAuthorizationError extends Error {
   constructor(readonly failure: unknown) {
     super('Relay request authorization failed')
+  }
+}
+
+function admitRelayDispatch(
+  authorization: RelayAttemptAuthorization | undefined,
+) {
+  try {
+    authorization?.beforeDispatch?.()
+  } catch (error) {
+    throw new RelayAuthorizationError(error)
   }
 }
 
@@ -225,7 +244,11 @@ async function authorizePhysicalAttempt<Scope>(
   createScope: (secrets: readonly string[]) => Scope,
 ): Promise<PhysicalAttempt<Scope>> {
   try {
+    // Checked before the credential is used and again after the wait for it:
+    // each attempt, on a reused WebSocket too, is its own model send.
+    await requireCatalogTrust()
     const authorization = authorize ? await authorize() : undefined
+    await requireCatalogTrust()
     if (authorization)
       payload.upstream = {
         ...payload.upstream,
@@ -500,6 +523,7 @@ async function postRelay(
   config: RelayConfig,
   payload: RelayPayload,
   signal?: AbortSignal | null,
+  timeStream?: boolean,
 ): Promise<Response> {
   signal?.throwIfAborted()
   // The proxy settings can change while an attempt waits or is authorized,
@@ -517,7 +541,8 @@ async function postRelay(
   // The envelope carries the upstream credential, so a relay that answers
   // with a redirect must not have it re-posted somewhere else. A WebSocket
   // relay's HTTP rescue posts to the same host over http or https.
-  return fetch(relayHttpUrl(config.url), {
+  const sentAt = timeStream ? perfNowMs() : undefined
+  const pending = fetch(relayHttpUrl(config.url), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -527,6 +552,9 @@ async function postRelay(
     redirect: 'error',
     signal: signal ?? undefined,
   })
+  if (sentAt === undefined) return pending
+  const response = await pending
+  return copyStreamResponseTiming(response, response, sentAt)
 }
 
 function shortAffinity(affinity: string) {
@@ -647,8 +675,18 @@ async function postRelayAttempt(
   )
   let raw: Response
   try {
-    raw = await postRelay(config, payload, signal)
+    admitRelayDispatch(authorization)
+    raw = await postRelay(
+      config,
+      payload,
+      signal,
+      !!authorization?.streamTiming,
+    )
   } catch (error) {
+    if (error instanceof RelayAuthorizationError) {
+      scope.dispose()
+      throw error
+    }
     const safe = scope.redactError(error)
     scope.dispose()
     throw safe
@@ -668,8 +706,13 @@ async function postRelayAttempt(
       ? (authorization?.observePhysicalResponse?.(clean) ?? clean)
       : clean
     const observed =
-      authorization?.billing && upstream
-        ? observeAnthropicBillingResponse(authorization.billing, response)
+      upstream && (authorization?.billing || authorization?.streamTiming)
+        ? observeAnthropicBillingResponse(
+            authorization.billing,
+            response,
+            undefined,
+            authorization.streamTiming,
+          )
         : response
     return { authorization, scope, response: observed }
   } catch (error) {
@@ -776,6 +819,9 @@ async function sendRelayHttp(options: {
   if (upstreamProvenance) {
     try {
       authorization?.onUpstreamStatus?.(response.status)
+    } catch {}
+    try {
+      authorization?.onUpstreamResponse?.(response.status, response.headers)
     } catch {}
   }
   if (!response.ok && response.status >= 500 && config.fallbackToDirect) {
@@ -1289,7 +1335,7 @@ class PersistentRelaySession {
         const abort = () => {
           if (this.pending !== pending) return
           // Keep the caller's timeout reason unchanged when failing the request.
-          this.failPending(signal.reason, false)
+          this.failPending(signal.reason, false, 'aborted')
           const socket = this.socket
           this.socket = undefined
           this.serverState = undefined
@@ -1304,6 +1350,12 @@ class PersistentRelaySession {
         }
       }
       this.resetPendingTimeout(pending)
+      try {
+        admitRelayDispatch(pending.authorization)
+      } catch (error) {
+        this.failPending(error, false)
+        return
+      }
       socket.send(JSON.stringify(payload))
       if (optimisticResponse) {
         this.resolvePendingResponse(pending, 200, 'OK', {
@@ -1408,6 +1460,7 @@ class PersistentRelaySession {
         relayLog(
           `perf websocket retry_send session=${shortAffinity(this.affinity)} request=${retryPayload.id} previous=${originalId} mode=full_sync retry=${attempt} bodyBytes=${pending.bodyText.length} relayBytes=${JSON.stringify(retryPayload).length}`,
         )
+        admitRelayDispatch(pending.authorization)
         socket.send(JSON.stringify(retryPayload))
       } catch (error) {
         pending.retryingBeforeResponse = false
@@ -1443,7 +1496,7 @@ class PersistentRelaySession {
       pending.authorization?.billing
     )
       reportAnthropicBillingFailure(pending.authorization.billing)
-    pending.billingObserver?.finish()
+    pending.billingObserver?.finish('error')
     pending.billingObserver = undefined
     pending.scope?.dispose()
     pending.responseScope?.dispose()
@@ -1458,7 +1511,10 @@ class PersistentRelaySession {
    * Drop the attempt's credentials: its scopes and the authorization holding
    * the headers it sent. Byte counters and the retry guard are kept.
    */
-  private retireAttempt(pending: PendingWebSocketRequest) {
+  private retireAttempt(
+    pending: PendingWebSocketRequest,
+    outcome: StreamTimingOutcome = 'complete',
+  ) {
     if (
       !pending.billingObserver &&
       !pending.physicalResponseObserved &&
@@ -1466,7 +1522,7 @@ class PersistentRelaySession {
       pending.authorization?.billing
     )
       reportAnthropicBillingFailure(pending.authorization.billing)
-    pending.billingObserver?.finish()
+    pending.billingObserver?.finish(outcome)
     pending.billingObserver = undefined
     pending.retired = true
     pending.abortCleanup?.()
@@ -1541,8 +1597,18 @@ class PersistentRelaySession {
     pending.physicalResponseObserved = true
     const observed =
       pending.authorization?.observePhysicalResponse?.(guarded) ?? guarded
-    return pending.authorization?.billing
-      ? observeAnthropicBillingResponse(pending.authorization.billing, observed)
+    const timing = pending.authorization?.streamTiming
+    return pending.authorization?.billing || timing
+      ? observeAnthropicBillingResponse(
+          pending.authorization?.billing,
+          observed,
+          undefined,
+          timing && {
+            ...timing,
+            sentAt: pending.sentAt,
+            headersAt: pending.responseStartedAt,
+          },
+        )
       : observed
   }
 
@@ -1722,7 +1788,7 @@ class PersistentRelaySession {
             controller = streamController
           },
           cancel: () => {
-            this.retireAttempt(pending)
+            this.retireAttempt(pending, 'aborted')
             this.socket?.close()
           },
         })
@@ -1877,23 +1943,35 @@ class PersistentRelaySession {
     }
     if (message.type === 'response_start') {
       if (pending.responseStartedAt != null) return
+      const responseStartedAt = perfNowMs()
       try {
+        const timing = pending.authorization?.streamTiming
         if (
-          pending.authorization?.billing &&
+          (pending.authorization?.billing || timing) &&
           (!pending.wrapPhysicalResponse ||
             (pending.optimisticResponse && message.status >= 400))
         )
           pending.billingObserver = createAnthropicBillingObserver(
-            pending.authorization.billing,
+            pending.authorization?.billing,
             message.status,
             new Headers(message.headers),
             pending.responseMode === 'event-stream',
+            timing && {
+              ...timing,
+              sentAt: pending.sentAt,
+              headersAt: responseStartedAt,
+            },
           )
       } catch {}
-      const responseStartedAt = perfNowMs()
       pending.responseStartedAt = responseStartedAt
       try {
         pending.authorization?.onUpstreamStatus?.(message.status)
+      } catch {}
+      try {
+        pending.authorization?.onUpstreamResponse?.(
+          message.status,
+          new Headers(message.headers),
+        )
       } catch {}
       relayLog(
         `perf websocket response_start session=${shortAffinity(this.affinity)} request=${pending.payload.id} sentMs=${formatMs(responseStartedAt - pending.sentAt)} upstreamMs=${pending.acceptedAt == null ? 'unknown' : formatMs(responseStartedAt - pending.acceptedAt)} status=${logNumber(message.status)}`,
@@ -2014,13 +2092,17 @@ class PersistentRelaySession {
    * `authorizeAttempt` threw (returned to the host unchanged), and errors
    * this class builds from fixed messages.
    */
-  private failPending(error: unknown, redact = true) {
+  private failPending(
+    error: unknown,
+    redact = true,
+    outcome: StreamTimingOutcome = 'error',
+  ) {
     const pending = this.pending
     if (!pending) return
     const safe = redact ? this.redactAttemptError(pending, error) : error
     this.timers.clearTimeout(pending.timeout)
     this.pending = undefined
-    this.retireAttempt(pending)
+    this.retireAttempt(pending, outcome)
     pending.authorizeAttempt = undefined
     pending.onResponseHeaders = undefined
     if (pending.responseStarted) {
