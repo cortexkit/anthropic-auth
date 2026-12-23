@@ -152,14 +152,10 @@ export async function withPiQuotaWait(input: {
   void response.body?.cancel().catch(() => {})
   input.signal?.throwIfAborted()
   // An unknown reset's retry hint is not evidence that waiting can help this request.
-  if (
-    !hold &&
-    refusal &&
-    refusal.timing.resetAt === undefined &&
-    refusal.timing.unread?.nextCheckAt === undefined
-  )
+  if (!hold && refusal && refusal.timing.resetAt === undefined)
     return createQuotaRefusalResponse(refusal.reason, {
       resetAt: undefined,
+      unread: refusal.timing.unread,
       retryAfterSeconds: undefined,
     })
   const endWait = startRoutingWait({
