@@ -2,6 +2,13 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- With extra usage off, a Claude login gets no more requests once a reply or a usage check shows that one of its included limits is used up: the 5-hour, the weekly, or a model's own weekly limit. Requests move to another login. If there is none, they are refused with the limit's name and its reset time. This holds in every routing mode, for cache warm-ups and Prime too, and the login is used again after the reset. An account chosen by shared routing is still used. (#1098)
+- If you reset a used-up limit at Claude, the plugin notices with your next message, at most one check interval later. This also works with periodic usage checks turned off. (#1098)
+- Usage checks run on time while you are chatting. A login in steady use could go unchecked for hours before. (#1098)
+- Pi: with extra usage off, main-first and fallback-first no longer send to a main login whose limit is used up before they try the next one. (#1098)
+
 ## 2.28.1
 
 - The credential vault will soon name each Claude login by person and organization instead of by person alone. When it does, your logins keep their order, limits, saved usage, main account and switched-off state. Chats stay on their login, and saved cache warm-ups are still sent. If you have logins for two organizations under the same person, a chat on one of them can move to another login once when this happens. (#1099)
