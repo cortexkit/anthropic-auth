@@ -2153,16 +2153,22 @@ test('OpenCode 1 messages share one check during a backoff, and its failure ends
     f.host.send('ses_first_message_a'),
     f.host.send('ses_first_message_b'),
   ])
-  refusals.push(await f.host.send('ses_first_message_c'))
-  expect(refusals.map(({ status }) => status)).toEqual([429, 429, 429])
+  const waitSeconds = (refusal: Response) =>
+    Number(refusal.headers.get('retry-after'))
+  // The failure is saved in the background, so a refusal can still name the
+  // first backoff of one minute. Soon every refusal names the second one, two
+  // minutes, and no further message checks again.
+  const deadline = Date.now() + 3_000
+  do refusals.push(await f.host.send('ses_first_message_c'))
+  while (waitSeconds(refusals.at(-1)!) <= 60 && Date.now() < deadline)
+  expect(new Set(refusals.map(({ status }) => status))).toEqual(new Set([429]))
   expect(f.checks).toHaveLength(2)
   expect(f.sent).toEqual([])
   for (const refusal of refusals) {
-    // The second failure in a row blocks the check for two minutes.
-    const seconds = Number(refusal.headers.get('retry-after'))
-    expect(seconds).toBeGreaterThan(100)
-    expect(seconds).toBeLessThanOrEqual(120)
+    expect(waitSeconds(refusal)).toBeGreaterThan(40)
+    expect(waitSeconds(refusal)).toBeLessThanOrEqual(120)
   }
+  expect(waitSeconds(refusals.at(-1)!)).toBeGreaterThan(100)
 })
 
 test('OpenCode 1 leaves a rate-limited usage check alone and says when it checks again', async () => {
