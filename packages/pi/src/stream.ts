@@ -6202,6 +6202,7 @@ export function streamCortexKitAnthropic(
       const ArgumentsStream = (await streamingJson)?.ToolCallArgumentsStream
       const toolArguments = new Map<ToolCall, ToolCallArgumentsStream>()
       const completion = createAnthropicStreamCompletion(response)
+      let eventError: Error | undefined
       for await (const event of parseSse(response, completion)) {
         if (event.type === 'message_start') {
           // Keep the requested model in the transcript so Pi replays signed
@@ -6412,8 +6413,15 @@ export function streamCortexKitAnthropic(
             failThread?.()
           }
         } else if (event.type === 'error') {
-          throw new Error(JSON.stringify(event))
+          eventError = new Error(JSON.stringify(event))
+          break
         }
+      }
+      if (eventError) {
+        // Claude can leave the connection open after its error event. The body
+        // can be cancelled only now, because the parser held its reader lock.
+        void response.body?.cancel(eventError).catch(() => {})
+        throw eventError
       }
 
       if (options?.signal?.aborted) throw new Error('Request was aborted')
