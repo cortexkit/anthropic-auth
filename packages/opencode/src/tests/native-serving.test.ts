@@ -21,6 +21,7 @@ import {
   ANTHROPIC_OAUTH_ORIGIN_REFUSAL,
   type authorize,
   CacheKeepManager,
+  CLAUDE_PLAN_NOTICE,
   createNativeAccountRuntime,
   createNativePoolStore,
   custodyTombstoneOAuth,
@@ -2967,6 +2968,44 @@ test('an unenrolled host with a leftover vault mode setting still starts Pro/Max
   expect(started.url).toBe('https://example.test/oauth')
   expect(authorizeImpl).toHaveBeenCalledTimes(1)
   expect(network).not.toHaveBeenCalled()
+})
+
+test('Pro/Max sign-in asks first and creates a URL only after "Sign in anyway"', async () => {
+  const fixture = await migrateServingFixture('local')
+  const authorizeImpl = syntheticAuthorize()
+  const plugin = await createPlugin({ authorize: authorizeImpl })
+  network.mockClear()
+  const method = proMaxMethod(plugin)
+  expect(method.prompts).toMatchObject([
+    {
+      type: 'select',
+      key: 'claudePlan',
+      message: CLAUDE_PLAN_NOTICE,
+      options: [
+        { value: 'api-key', label: 'Use an API key instead' },
+        { value: 'sign-in', label: 'Sign in anyway' },
+      ],
+    },
+  ])
+  const stored = await readFile(fixture.paths.config, 'utf8')
+
+  const declined = await method.authorize({ claudePlan: 'api-key' })
+  expect(declined.url).toBe('')
+  expect(declined.instructions).toContain('"Manually enter API Key"')
+  expect(authorizeImpl).not.toHaveBeenCalled()
+
+  const accepted = await method.authorize({ claudePlan: 'sign-in' })
+  expect(accepted.url).toBe('https://example.test/oauth')
+  expect(accepted.instructions).toBe('Paste the authorization code here:')
+
+  const unanswered = await method.authorize()
+  expect(unanswered.url).toBe('https://example.test/oauth')
+  expect(unanswered.instructions).toBe(
+    `${CLAUDE_PLAN_NOTICE}\n\nPaste the authorization code here:`,
+  )
+  expect(authorizeImpl).toHaveBeenCalledTimes(2)
+  expect(network).not.toHaveBeenCalled()
+  expect(await readFile(fixture.paths.config, 'utf8')).toBe(stored)
 })
 
 test('OAuth SDK callback commits native credentials and returns only inert activation', async () => {

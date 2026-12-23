@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  CLAUDE_PLAN_NOTICE,
   getHostClaustrumEnrollmentPaths,
   readNativeEnrollmentMode,
 } from '@cortexkit/anthropic-auth-core'
@@ -410,6 +411,8 @@ test('a successful OAuth start shows its link in a lasting dialog, whole at a na
   h.choose('Accounts')
   await h.draw()
   h.choose('action:add-oauth-start')
+  await h.draw()
+  h.choose('sign-in')
   await h.settle()
   // No toast: the link stays on screen in the dialog until Back.
   expect(h.toasts).toEqual([])
@@ -420,6 +423,31 @@ test('a successful OAuth start shows its link in a lasting dialog, whole at a na
   h.choose('__back')
   await h.draw()
   expect(h.select?.title).toBe('Accounts')
+})
+
+test('adding a Claude login shows the warning, and the API-key choice opens the API-key entry', async () => {
+  const h = await harness()
+  await h.draw()
+  h.choose('Accounts')
+  await h.draw()
+  h.choose('action:add-oauth-start')
+  await h.draw()
+  expect(h.select?.title).toBe(CLAUDE_PLAN_NOTICE)
+  expect(h.select?.options.map((option) => option.title)).toEqual([
+    'Use an API key instead',
+    'Sign in anyway',
+    'Cancel',
+  ])
+  expect(h.requests).toEqual([])
+  h.choose('api-key')
+  await h.settle()
+  expect(h.requests.map((request) => request.values)).toEqual([
+    { claudePlan: 'api-key' },
+  ])
+  // The entry's first input, without a message in between.
+  await h.draw()
+  expect(h.prompt?.title).toBe('apiKey')
+  expect(h.toasts).toEqual([])
 })
 
 test('an ordinary result still toasts', async () => {

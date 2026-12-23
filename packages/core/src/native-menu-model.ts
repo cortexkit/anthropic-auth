@@ -1,3 +1,8 @@
+import {
+  CLAUDE_PLAN_CHOICES,
+  type ClaudePlanChoice,
+} from './claude-plan-warning.ts'
+
 /** Public menu metadata only; host adapters collect input and apply commands. */
 export const NATIVE_MENU_GROUP_IDS = Object.freeze([
   'Accounts',
@@ -38,6 +43,7 @@ export type NativeMenuParameterId =
   | 'baseURL'
   | 'authHeader'
   | 'code'
+  | 'claudePlan'
   | 'mode'
   | 'maxSameAccountWait'
   | 'entries'
@@ -69,6 +75,7 @@ export type NativeMenuParameter =
       readonly required: boolean
       readonly protectedEntry: boolean
     }
+  | NativeMenuChoiceParameter<'claudePlan', ClaudePlanChoice>
   | NativeMenuChoiceParameter<'mode', NativeMenuCustodyMode>
   | NativeMenuChoiceParameter<'mode', NativeMenuRoutingMode>
   | NativeMenuChoiceParameter<
@@ -319,7 +326,17 @@ const actions: readonly NativeMenuAction[] = Object.freeze(
         command: 'account',
         group: 'Accounts',
         label: 'Start OAuth sign-in',
-        parameters: [],
+        // Not required: a menu opened from an older version submits this
+        // action without an answer, and its sign-in must still work. The
+        // result then starts with the warning instead.
+        parameters: [
+          {
+            id: 'claudePlan',
+            kind: 'choice',
+            required: false,
+            choices: CLAUDE_PLAN_CHOICES.map((choice) => choice.value),
+          },
+        ],
         interactive: true,
         headlessRefusal: 'interactive-required',
       },

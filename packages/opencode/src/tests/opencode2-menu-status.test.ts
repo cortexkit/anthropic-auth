@@ -1,7 +1,10 @@
 import { expect, test } from 'bun:test'
-import type {
-  NativeAccountRuntime,
-  NativeAccountSnapshot,
+import {
+  CLAUDE_PLAN_NOTICE,
+  type CommandApplyRequest,
+  createNativeUi,
+  type NativeAccountRuntime,
+  type NativeAccountSnapshot,
 } from '@cortexkit/anthropic-auth-core'
 import type { Plugin } from '@opencode/plugin/tui'
 import { createNativeMenuCapabilities } from '../v2/menu'
@@ -221,6 +224,84 @@ test('View status opens all section lines without dispatching an account action'
     ])
     expect(applications).toBe(0)
     expect(selections).toBe(3)
+  } finally {
+    cleanup()
+  }
+})
+
+test('the API-key choice opens the API-key entry instead of the menu lists', async () => {
+  const claude = createNativeUi({
+    host: 'opencode',
+    interactive: true,
+    readMode: async () => 'local',
+    disconnectVault: async () => 'idle',
+    dispatch: async () => {
+      throw new Error('No sign-in may start')
+    },
+    readStatus: async () => 'status',
+  })
+  const invocation = { sessionId: 'synthetic-session', notify() {} }
+  const commands: Array<{ id: string; run: () => Promise<void> }> = []
+  const titles: string[] = []
+  const prompts: string[] = []
+  const picks = ['Accounts', 'Start OAuth sign-in', 'Use an API key instead']
+  const cleanup = await setupAnthropicTui({
+    location: { directory: '/synthetic/project' },
+    client: {
+      rpc: () => ({
+        open: () => claude.open(invocation),
+        events: { on: () => () => {} },
+        apply: (request: CommandApplyRequest) =>
+          claude.apply(request, invocation),
+      }),
+    },
+    keymap: {
+      mode: { push: () => () => {} },
+      layer(factory: () => { commands: typeof commands }) {
+        commands.push(...factory().commands)
+      },
+    },
+    renderer: {
+      keyInput: {
+        // The key is typed over an alert; Escape leaves the entry.
+        prependListener(name: string, listener: (event: unknown) => void) {
+          if (name === 'keypress')
+            queueMicrotask(() =>
+              listener({
+                name: 'escape',
+                preventDefault() {},
+                stopPropagation() {},
+              }),
+            )
+        },
+        off() {},
+      },
+    },
+    ui: {
+      router: {
+        current: () => ({ type: 'session', sessionID: 'synthetic-session' }),
+      },
+      dialog: {
+        async select(options: {
+          title: string
+          options: Array<{ title: string; value: unknown }>
+        }) {
+          titles.push(options.title)
+          const pick = picks.shift()
+          return options.options.find((option) => option.title === pick)?.value
+        },
+        async alert({ title }: { title: string }) {
+          prompts.push(title)
+        },
+        set() {},
+        clear() {},
+      },
+    },
+  } as unknown as Plugin.Context)
+  try {
+    await commands.find((command) => command.id === 'cortexkit.claude')!.run()
+    expect(titles).toEqual(['Claude', 'Accounts', CLAUDE_PLAN_NOTICE])
+    expect(prompts).toEqual(['apiKey'])
   } finally {
     cleanup()
   }

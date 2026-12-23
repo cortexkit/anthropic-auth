@@ -16,6 +16,11 @@ import {
   resolveNativePoolPaths,
   WORKER_SCRIPT,
 } from '@cortexkit/anthropic-auth-core'
+import {
+  type MenuTerminal,
+  processTerminal,
+} from '@cortexkit/common-auth/auth-menu'
+import { askClaudePlan } from './claude-plan-prompt.ts'
 import { type CliFailureStage, reportThrownFailure } from './cli-failure.ts'
 
 async function withNativeAccounts<T>(
@@ -406,6 +411,8 @@ function closePromptInterface() {
  * the account identity. It never writes OpenCode's auth.json or old sidecars.
  */
 export interface LoginDeps {
+  /** Where the Claude plan warning is shown and answered. */
+  terminal?: MenuTerminal
   prompt?: (message: string) => Promise<string>
   authorize?: typeof authorize
   exchange?: typeof exchange
@@ -423,6 +430,14 @@ export async function login(labelArg?: string, deps: LoginDeps = {}) {
   const authorizeImpl = deps.authorize ?? authorize
   const exchangeImpl = deps.exchange ?? exchange
   await requireLocalCustody()
+  // Asked before the account store is opened: opening it records this command
+  // as a user of the store, and the API-key choice must leave no trace.
+  if ((await askClaudePlan(deps.terminal ?? processTerminal())) === 'api-key') {
+    console.log(
+      '\nNo sign-in was started. To add an API key, run: opencode-anthropic-auth api add',
+    )
+    return
+  }
   await withNativeAccounts(async (runtime) => {
     const snapshot = await runtime.read()
     const label =

@@ -19,6 +19,7 @@ import { basename, dirname, join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import * as core from '@cortexkit/anthropic-auth-core'
 import {
+  CLAUDE_PLAN_NOTICE,
   createNativeAccountRuntime,
   createNativePoolStore,
   custodyTombstoneOAuth,
@@ -2947,6 +2948,54 @@ lifetimes.test(
     await expect(stat(f.plan.hostAuthPath)).rejects.toThrow()
   },
 )
+
+for (const [choice, keys] of [
+  ['Use an API key instead', '\r'],
+  ['Sign in anyway', '\x1b[B\r'],
+] as const) {
+  lifetimes.test(
+    `setup --login asks about the Claude plan before it signs in: ${choice}`,
+    async () => {
+      const f = await callbackFixture()
+      const before = await setupBytes(f.plan)
+      const session = scriptedSetupTerminal(f.output, [
+        ['Up/Down to select', keys],
+      ])
+      const localLogin = async () => {
+        throw new Error('Fixture sign-in started')
+      }
+      const migrations: Array<{ signsIn: boolean; unchanged: boolean }> = []
+      try {
+        expect(
+          await runSetupCommand(['--yes', '--login', '--opencode=1'], {
+            ...f.io,
+            terminal: session.terminal,
+            localLogin,
+            migrateLocal: async (_host, options) => {
+              migrations.push({
+                signsIn: options.login === localLogin,
+                unchanged:
+                  JSON.stringify(await setupBytes(f.plan)) ===
+                  JSON.stringify(before),
+              })
+            },
+          }),
+        ).toBe(0)
+      } finally {
+        session.close()
+      }
+      expect(session.remaining).toEqual([])
+      expect(f.screen()).toContain(CLAUDE_PLAN_NOTICE)
+      // Declining runs the migration that setup does without --login.
+      expect(migrations).toEqual([
+        { signsIn: choice === 'Sign in anyway', unchanged: true },
+      ])
+      expect(f.screen().includes('Add API-key fallback')).toBe(
+        choice === 'Use an API key instead',
+      )
+    },
+  )
+}
 
 lifetimes.test(
   'dry setup with overlapping storage and running hosts remains a write-free preview',

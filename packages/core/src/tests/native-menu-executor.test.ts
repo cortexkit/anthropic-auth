@@ -583,6 +583,38 @@ test('interactive-only actions are refused in headless contexts', async () => {
   ).toBe('executed')
 })
 
+test('only "Sign in anyway", or no answer from an older menu, starts an OAuth sign-in', async () => {
+  const { calls, executor } = harness()
+  expect(
+    await executor.execute(
+      { action: 'add-oauth-start', values: { claudePlan: 'api-key' } },
+      full,
+    ),
+  ).toEqual({ status: 'use-api-key', action: 'add-oauth-start' })
+  expect(
+    await executeRaw(
+      executor,
+      { action: 'add-oauth-start', values: { claudePlan: 'yes' } },
+      full,
+    ),
+  ).toEqual({
+    status: 'refused',
+    code: 'invalid-parameter',
+    action: 'add-oauth-start',
+    parameter: 'claudePlan',
+  })
+  expect(calls).toHaveLength(0)
+  for (const claudePlan of ['sign-in', null] as const)
+    expect(
+      await executor.execute(
+        { action: 'add-oauth-start', values: { claudePlan } },
+        full,
+      ),
+    ).toMatchObject({ status: 'executed', action: 'add-oauth-start' })
+  // The host capability receives the same request as before the question.
+  expect(calls.map(([request]) => request.values)).toEqual([{}, {}])
+})
+
 test('destructive actions require explicit confirmation', async () => {
   const { calls, executor } = harness()
   for (const id of ['remove', 'enrollment-reset'] as const) {
@@ -1485,7 +1517,10 @@ test('the emitted declaration carries no common-auth reference', async () => {
   const specifiers = moduleReferences(declaration).map(
     ({ specifier }) => specifier,
   )
-  expect(specifiers.sort()).toEqual(['./native-menu-model.ts'])
+  expect(specifiers.sort()).toEqual([
+    './claude-plan-warning.ts',
+    './native-menu-model.ts',
+  ])
 })
 
 test('claustrum custody refuses local-custody actions before checking or dispatching them', async () => {

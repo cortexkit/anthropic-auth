@@ -19,6 +19,12 @@ This project is not affiliated with or endorsed by Anthropic. Using Claude subsc
 npx @cortexkit/opencode-anthropic-auth setup
 ```
 
+Before you sign in with a Claude plan:
+
+> Anthropic doesn't allow using a Claude plan in other companies' apps, and it can block your Claude account without notice. This also counts for reading your usage limits. With an API key you're on the safe side.
+>
+> [Anthropic's rules](https://code.claude.com/docs/en/legal-and-compliance)
+
 After setup:
 
 OpenCode 1: open `/claude` → **Accounts** to sign in.

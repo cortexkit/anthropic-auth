@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   CacheKeepSessionRegistry,
+  CLAUDE_PLAN_NOTICE,
   createNativeMenuExecutor,
   createNativePoolStore,
   getHostClaustrumEnrollmentPaths,
@@ -240,6 +241,64 @@ describe('native account command persistence', () => {
     expect(text).not.toContain('sk-ant-oat01-fixture-fallback-access')
     expect(text).not.toContain('fixture-fallback-refresh')
     expect(await bytes()).toEqual(before)
+  })
+})
+
+describe('adding a Claude login', () => {
+  /** Walks Accounts, Start OAuth sign-in, then answers with `choice`. */
+  function menuUi(choice: string, authHeader?: string) {
+    const titles: string[] = []
+    const picks = ['Accounts', 'Start OAuth sign-in', choice, authHeader]
+    return {
+      titles,
+      ui: {
+        async select(title: string, choices: string[]) {
+          titles.push(title)
+          const pick = picks.shift()
+          return choices.find((entry) => pick && entry.startsWith(pick))
+        },
+        input: async (title: string) =>
+          title === 'apiKey' ? 'synthetic-pi-key' : '',
+      },
+    }
+  }
+
+  test('shows the warning, and the API-key choice asks for the key without a sign-in URL', async () => {
+    const { titles, ui } = menuUi('Use an API key instead', 'x-api-key')
+    const { commands, ctx, notified } = registration(undefined, ui)
+    await commands.get('claude')?.handler('', ctx)
+    expect(titles[2]).toBe(CLAUDE_PLAN_NOTICE)
+    expect(notified.join('\n')).not.toContain('https://claude')
+    expect(notified).toEqual([
+      expect.stringContaining('API-key fallback saved in the native pool.'),
+    ])
+    expect((await readNativePiFixture(storagePath)).accounts).toContainEqual(
+      expect.objectContaining({ type: 'api' }),
+    )
+    expect((await bytes()).join('\n')).toContain('synthetic-pi-key')
+  })
+
+  test('leaving the API-key entry changes nothing and names it', async () => {
+    const before = await bytes()
+    const { ui } = menuUi('Use an API key instead')
+    const { commands, ctx, notified } = registration(undefined, {
+      ...ui,
+      input: async () => undefined,
+    })
+    await commands.get('claude')?.handler('', ctx)
+    expect(notified).toEqual([
+      'No sign-in was started. To add an API key, choose "Add API-key fallback" in Accounts.',
+    ])
+    expect(await bytes()).toEqual(before)
+  })
+
+  test('"Sign in anyway" shows the sign-in URL', async () => {
+    const { ui } = menuUi('Sign in anyway')
+    const { commands, ctx, notified } = registration(undefined, ui)
+    await commands.get('claude')?.handler('', ctx)
+    expect(notified).toEqual([
+      expect.stringMatching(/^Open this OAuth URL.*\nhttps:\/\//),
+    ])
   })
 })
 

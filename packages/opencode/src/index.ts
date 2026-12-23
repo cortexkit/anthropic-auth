@@ -46,6 +46,7 @@ import {
   CLAUDE_OPUS_5_5_PRICING,
   CLAUDE_OPUS_5_5_RELEASE_DATE,
   CLAUDE_OPUS_SONNET_5_6_MODEL_IDS,
+  CLAUDE_PLAN_NOTICE,
   CLAUDE_SONNET_5_5_CONTEXT_WINDOW,
   CLAUDE_SONNET_5_5_MAX_OUTPUT_TOKENS,
   CLAUDE_SONNET_5_5_MODEL_ID,
@@ -251,6 +252,7 @@ import {
   RefusalFallbackRoundEngine,
   type RefusalFallbackRoundInput,
   type RefusalFallbackRoundPlan,
+  readClaudePlanChoice,
   readClaustrumEnrollmentStatus,
   readNativeAccountsForRequest,
   readNativeEnrollmentMode,
@@ -342,6 +344,10 @@ import {
   adoptCacheKeepRestart,
   cacheKeepRestartCredential,
 } from './cachekeep-restart.ts'
+import {
+  API_KEY_METHOD_LABEL,
+  createClaudePlanPrompt,
+} from './claude-plan-method.js'
 import {
   custodyStateFor,
   fallbackCustodyDimensions,
@@ -4167,6 +4173,7 @@ const anthropicAuthPlugin = async (
         throw new Error('Vault authority changed; retry the vault login.')
     }
   }
+  const claudePlanPrompt = createClaudePlanPrompt()
   const vaultLoginMethod = {
     label: 'Claude via credential vault',
     type: 'oauth' as const,
@@ -14091,7 +14098,11 @@ const anthropicAuthPlugin = async (
           {
             label: 'Claude Pro/Max',
             type: 'oauth',
-            authorize: async () => {
+            prompts: [claudePlanPrompt.prompt],
+            authorize: async (inputs?: Record<string, string>) => {
+              const choice = readClaudePlanChoice(inputs)
+              if (choice === 'api-key')
+                return claudePlanPrompt.useApiKey(inputs)
               // Enrollment alone decides whether this host signs in locally;
               // check it before the browser sign-in starts. Saving the new
               // login is refused again by the native runtime if the host
@@ -14114,7 +14125,10 @@ const anthropicAuthPlugin = async (
               const result = await authorizeImpl('max')
               return {
                 url: result.url,
-                instructions: 'Paste the authorization code here:',
+                // A host that can't show the prompt passes no answer. Its
+                // sign-in goes on, with the warning first in the text it does
+                // show.
+                instructions: `${choice === undefined ? `${CLAUDE_PLAN_NOTICE}\n\n` : ''}Paste the authorization code here:`,
                 method: 'code',
                 callback: async (code: string) => {
                   const exchanged = await exchange(
@@ -14180,7 +14194,7 @@ const anthropicAuthPlugin = async (
           },
           {
             provider: 'anthropic',
-            label: 'Manually enter API Key',
+            label: API_KEY_METHOD_LABEL,
             type: 'api',
           },
         ]
