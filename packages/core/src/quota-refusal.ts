@@ -34,15 +34,22 @@ function formatReset(resetAt: number, now: number) {
   }
 }
 
+/** For a refusal that can't name the earliest reset; see `hasUnreadAccount`. */
+export const UNREAD_ACCOUNT_NOTE =
+  'The usage of another account could not be read, so it is not known when that one can serve.'
+
 /** For a refusal about another login's sign-in: why the rest can't serve either. */
 export function describeUsedUpAccounts(
   exhausted: readonly { resetAt?: number; limitName: string }[],
+  unreadAccount = false,
   now = Date.now(),
 ): string | undefined {
   const [first] = [...exhausted].sort(
     (a, b) => (a.resetAt ?? Infinity) - (b.resetAt ?? Infinity),
   )
   if (!first) return undefined
+  if (unreadAccount)
+    return `No other Claude account can serve this request now: the ${first.limitName} limit is used up on one, and the usage of another could not be read.`
   const used = `No other Claude account has room for this request: the ${first.limitName} limit is used up`
   if (first.resetAt === undefined) return `${used}.`
   const { time, duration } = formatReset(first.resetAt, now)

@@ -173,6 +173,7 @@ export class ConfirmedRefusals {
       model: string | undefined
       signal?: AbortSignal | null
       skip?: (account: NativeAccountView) => boolean
+      wait?: boolean
     },
   ) {
     const { snapshot, fetchQuota, now = Date.now, skip, ...rest } = input
@@ -192,9 +193,9 @@ export class ConfirmedRefusals {
 
   /**
    * For hosts that choose and refuse in several places: check used-up logins
-   * that are due before choosing. With periodic checks on, each one is due by
-   * itself. With them off, check only when no login could serve, so that the
-   * request would be refused.
+   * that are due before choosing. The request waits only when no login could
+   * serve it. Otherwise the check runs beside the request, and not at all with
+   * periodic checks off.
    */
   async recheckBeforeChoice(
     input: Parameters<ConfirmedRefusals['recheckIncludedLimits']>[0],
@@ -203,25 +204,24 @@ export class ConfirmedRefusals {
     const storage = snapshot.policyStorage
     if (getUseExtraUsage(storage)) return false
     const at = now()
-    if (
-      !quotaEnabled(storage) &&
-      checkableAccounts(snapshot, at).some(
-        (account) =>
-          account.state !== 'needs_reauth' &&
-          !account.localAuthDecline &&
-          (account.localRefreshBackoffUntil ?? 0) <= at &&
-          !this.includedLimitBlocker(account, { model, storage, now: at }) &&
-          !this.blocker(
-            confirmedRefusalLogin(account),
-            model,
-            account.quota,
-            at,
-          ) &&
-          nativeAccountPolicy(account, snapshot, model).status === 'allowed',
-      )
+    const canServe = snapshot.accounts.some(
+      (account) =>
+        account.type === 'oauth' &&
+        nativeAccountCanServe(account) &&
+        account.state !== 'needs_reauth' &&
+        !account.localAuthDecline &&
+        (account.localRefreshBackoffUntil ?? 0) <= at &&
+        !this.includedLimitBlocker(account, { model, storage, now: at }) &&
+        !this.blocker(
+          confirmedRefusalLogin(account),
+          model,
+          account.quota,
+          at,
+        ) &&
+        nativeAccountPolicy(account, snapshot, model).status === 'allowed',
     )
-      return false
-    return this.recheckIncludedLimits(input)
+    if (canServe && !quotaEnabled(storage)) return false
+    return this.recheckIncludedLimits({ ...input, wait: !canServe })
   }
 
   /**

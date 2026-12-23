@@ -1256,6 +1256,8 @@ export function quotaRefusalTiming(input: {
   includePlacementFloorEquality?: boolean
   /** The caller found no other route and this host supports reset-sized waits. */
   waitForReset?: boolean
+  /** Another login only lacks a reading, so no known reset is the earliest. */
+  unreadAccount?: boolean
   sessionId?: string | null
   now?: number
 }): {
@@ -1349,7 +1351,7 @@ export function quotaRefusalTiming(input: {
       resetTimes.push({ resetAt: usableAt, limitName })
   }
   const earliest = resetTimes.sort((a, b) => a.resetAt - b.resetAt)[0]
-  const resetAt = earliest?.resetAt
+  const resetAt = input.unreadAccount ? undefined : earliest?.resetAt
   // Each account must have current evidence for every blocker; an earlier
   // known reset from only part of the pool cannot justify a reset-sized wait.
   const resetWaitMs =

@@ -49,7 +49,10 @@ import {
   readNativeVaultLegacyJson,
 } from './native-vault-seed.ts'
 import { classifyQuotaExhaustionFromHeaders } from './quota-headers.ts'
-import { createQuotaRefusalResponse } from './quota-refusal.ts'
+import {
+  createQuotaRefusalResponse,
+  UNREAD_ACCOUNT_NOTE,
+} from './quota-refusal.ts'
 import { commitRequestChange, requestSignal } from './request-abort.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
 import { sessionCacheActivity } from './session-cache-activity.ts'
@@ -385,6 +388,8 @@ export function createStickyNoRouteResponse(input: {
   providerLimitNames?: readonly string[]
   routingMode?: 'main-first' | 'fallback-first' | 'sticky-balanced'
   waitForReset?: boolean
+  /** See `hasUnreadAccount`. */
+  unreadAccount?: boolean
   modelId?: string
   now?: number
 }): Response {
@@ -417,6 +422,7 @@ export function createStickyNoRouteResponse(input: {
     now,
     sessionTtlMs: sessionCacheActivity.ttlMs(input.sessionId),
     waitForReset: input.waitForReset,
+    unreadAccount: input.unreadAccount,
     sessionId: input.sessionId,
   })
   const limitNames = input.vaultPolicyLimits?.map((limit) =>
@@ -431,9 +437,12 @@ export function createStickyNoRouteResponse(input: {
     : scopedBlocked && modelName
       ? `${modelName} weekly limit reached, no routable OAuth accounts.`
       : `No OAuth account currently satisfies ${input.routingMode ?? 'sticky-balanced'} quota policy.`
-  return createQuotaRefusalResponse(reason, timing, now, {
-    providerLimitNames: input.providerLimitNames,
-  })
+  return createQuotaRefusalResponse(
+    input.unreadAccount ? `${reason} ${UNREAD_ACCOUNT_NOTE}` : reason,
+    timing,
+    now,
+    { providerLimitNames: input.providerLimitNames },
+  )
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -718,6 +727,8 @@ export function stickyRouteCandidateWeight(input: {
   storage: AccountStorage | null
   now?: number
   onPolicyBlock?: (limit: NativeQuotaPolicyLimit) => void
+  /** Use the last reading even when it is older than the check interval. */
+  acceptStale?: boolean
 }) {
   const now = input.now ?? Date.now()
   const { candidate, storage } = input
@@ -728,6 +739,7 @@ export function stickyRouteCandidateWeight(input: {
   // Expiry makes a scope due for polling, but a failed poll must not make the
   // router use the expired percentage or discard otherwise usable evidence.
   if (
+    !input.acceptStale &&
     !stickyQuotaWindowsAreFresh(
       quota,
       storage,
@@ -1023,6 +1035,8 @@ export function createExhaustedNoRouteResponse(input: {
   sessionId?: string | null
   /** The host supports waits as long as the reset, and nothing else can serve. */
   waitForReset?: boolean
+  /** See `hasUnreadAccount`. */
+  unreadAccount?: boolean
   /** One more sentence for the person, after the reason. */
   note?: string
   now?: number
@@ -1043,12 +1057,16 @@ export function createExhaustedNoRouteResponse(input: {
     : (earliest ?? input.exhausted[0])?.provedBy === 'reply'
       ? 'Claude’s last reply showed the included limit used up.'
       : 'The plugin’s last usage check found the included limit used up.'
+  const resetAt = input.unreadAccount ? undefined : earliest?.resetAt
   return createQuotaRefusalResponse(
-    input.note ? `${reason} ${input.note}` : reason,
+    [reason, input.unreadAccount && UNREAD_ACCOUNT_NOTE, input.note]
+      .filter(Boolean)
+      .join(' '),
     {
-      resetAt: earliest?.resetAt,
+      resetAt,
       limitName: earliest?.limitName ?? input.exhausted[0]?.limitName,
       ...(input.waitForReset &&
+        !input.unreadAccount &&
         earliest &&
         input.exhausted.every((row) => row.resetAt !== undefined) && {
           resetWaitMs:
@@ -1058,7 +1076,7 @@ export function createExhaustedNoRouteResponse(input: {
             ) * 1000,
         }),
       retryAfterSeconds: quotaRefusalRetryAfterSeconds({
-        resetAt: earliest?.resetAt,
+        resetAt,
         storage: input.storage,
         sessionTtlMs: sessionCacheActivity.ttlMs(input.sessionId),
         now,
@@ -1877,6 +1895,7 @@ export class StickySessionRouter {
     modelId?: string
     storage: AccountStorage | null
     inputBytes: number
+    usedUpAccountIds?: ReadonlySet<string>
   }) {
     const { candidates } = input
     const now = this.now()
@@ -1897,6 +1916,28 @@ export class StickySessionRouter {
         stickyRouteKnownFableExhausted(candidate, input.storage, now),
       )
       if (depleted.length > 0) weighted = depleted
+    }
+    const usedUp = input.usedUpAccountIds
+    if (weighted.length === 0 && usedUp?.size) {
+      return candidates
+        .filter(
+          (candidate) =>
+            !usedUp.has(candidate.accountId) &&
+            (!knownQuota(candidate.quota) ||
+              stickyRouteCandidateWeight({
+                candidate,
+                family: input.family,
+                modelId: input.modelId,
+                storage: input.storage,
+                now,
+                acceptStale: true,
+              }) > 0),
+        )
+        .sort(
+          (left, right) =>
+            left.order - right.order ||
+            left.accountId.localeCompare(right.accountId),
+        )[0]
     }
     if (
       weighted.length === 0 &&
@@ -1986,6 +2027,12 @@ export class StickySessionRouter {
     excludeAccountIds?: ReadonlySet<string>
     /** Leave the current pin intact when selection cannot offer an account. */
     preserveOnNoCandidate?: boolean
+    /**
+     * Logins with a used-up included limit. When they leave no login with a
+     * current reading above its floor, the next one in roster order serves with
+     * its last reading, as in the ordered modes.
+     */
+    usedUpAccountIds?: ReadonlySet<string>
     /** Routing already applied the quota reserve; select its admitted candidate without local quota weighting. */
     routingAccountId?: string
   }): Promise<StickyRouteResolution | null> {

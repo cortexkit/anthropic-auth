@@ -1,6 +1,7 @@
 import { sameAccount } from './account-identity.ts'
 import {
   type AccountQuotaWindow,
+  type AccountScopedQuotaWindow,
   type AccountStorage,
   getQuotaCheckIntervalMs,
   getScopedQuotaWindowForModel,
@@ -8,8 +9,6 @@ import {
   quotaFieldSource,
   quotaPollCheckedAt,
   quotaSnapshotCheckedAt,
-  quotaSnapshotHasNoLimits,
-  quotaSnapshotOmitsFiveHour,
 } from './accounts.ts'
 import {
   type ClaudeModelFamily,
@@ -27,9 +26,15 @@ import { getUseExtraUsage } from './routing.ts'
 const MAX_LOGINS = 256
 const MODEL_FAMILY =
   /(?:^|[-_.\s])(fable|mythos|opus|sonnet|haiku)(?=$|[-_.\s])/
+// Fable and Mythos limits always cover every version of the model.
+const MODEL_VERSION =
+  /(?:^|[-_.\s])(opus|sonnet|haiku)[-_.\s](\d{1,2}(?:[-_.]\d{1,2})?)(?=$|[-_.\s])/
 
 /** An included limit: the 5-hour, the weekly, or one model family's weekly limit. */
 export type IncludedLimitWindow = '5h' | '7d' | ClaudeModelFamily
+
+/** A usage check can also name the weekly limit of one version, `opus-4-1`. */
+type LimitWindow = IncludedLimitWindow | `${ClaudeModelFamily}-${string}`
 
 /**
  * The login a record belongs to. A vault credential keeps its id when someone
@@ -69,6 +74,34 @@ export function includedLimitCovers(
   return window === '5h' || window === '7d' || window === family
 }
 
+function modelVersion(model: string | undefined): LimitWindow | undefined {
+  if (model === undefined) return undefined
+  const [, family, version] =
+    MODEL_VERSION.exec(normalizeAnthropicModelId(model.toLowerCase())) ?? []
+  return family && version
+    ? `${family as ClaudeModelFamily}-${version.replace(/[_.]/g, '-')}`
+    : undefined
+}
+
+/** One version's limit only when every name of the row says which version. */
+function modelLimitWindow(
+  row: AccountScopedQuotaWindow,
+): LimitWindow | undefined {
+  const names = [row.modelId, row.modelName].filter(
+    (name) => name !== undefined,
+  )
+  return names.every(modelVersion)
+    ? modelVersion(names[0])
+    : includedLimitFamily(names[0])
+}
+
+/** `sonnet` as "Sonnet", `opus-4-1` as "Opus 4.1". */
+function modelLimitName(window: LimitWindow) {
+  const [family = '', ...version] = window.split('-')
+  const name = `${family[0]?.toUpperCase()}${family.slice(1)}`
+  return version.length ? `${name} ${version.join('.')}` : name
+}
+
 /** A model limit read from reply headers keeps its header name as its id. */
 const readFromReply = (row: { id: string }) => /^7d[_-]/.test(row.id)
 
@@ -90,7 +123,7 @@ export function savedUsageCheckAt(quota: OAuthQuotaSnapshot | undefined) {
 
 /** Windows of a reading that came from a usage check, never from a reply. */
 function checkedWindows(quota: OAuthQuotaSnapshot) {
-  const windows: [IncludedLimitWindow, AccountQuotaWindow][] = []
+  const windows: [LimitWindow, AccountQuotaWindow][] = []
   if (quota.five_hour && quotaFieldSource(quota, 'five_hour') === 'poll')
     windows.push(['5h', quota.five_hour])
   if (quota.seven_day && quotaFieldSource(quota, 'seven_day') === 'poll')
@@ -98,8 +131,8 @@ function checkedWindows(quota: OAuthQuotaSnapshot) {
   if (quotaFieldSource(quota, 'scoped') === 'poll')
     for (const row of quota.scoped ?? []) {
       if (readFromReply(row)) continue
-      const family = includedLimitFamily(row.modelId ?? row.modelName)
-      if (family) windows.push([family, row])
+      const window = modelLimitWindow(row)
+      if (window) windows.push([window, row])
     }
   return windows
 }
@@ -115,15 +148,15 @@ function forgetOldest(entries: Map<string, unknown>) {
  * usage. Proof is a successful reply whose own number is 100% or more, or a
  * usage check that says so. Display percentages from replies are rounded and
  * never count. An entry ends at its reset, or when a later usage check shows
- * room. A later successful reply does not end it.
+ * room or no longer lists the limit. A later successful reply does not end it.
  *
  * The record lives in memory: the stored quota format has no field for it, and
  * the last published release must still read that format.
  */
 export class IncludedLimits {
-  private readonly proofs = new Map<string, Map<IncludedLimitWindow, Proof>>()
+  private readonly proofs = new Map<string, Map<LimitWindow, Proof>>()
   /** The newest check that showed room, so an older saved reading can't undo it. */
-  private readonly room = new Map<string, Map<IncludedLimitWindow, number>>()
+  private readonly room = new Map<string, Map<LimitWindow, number>>()
   private readonly checkedAt = new Map<string, number>()
   /** Which accounts each credential has served, each with its own record key. */
   private readonly accounts = new Map<
@@ -160,9 +193,8 @@ export class IncludedLimits {
     return account.key
   }
 
-  private record(login: string, window: IncludedLimitWindow, proof: Proof) {
-    const windows =
-      this.proofs.get(login) ?? new Map<IncludedLimitWindow, Proof>()
+  private record(login: string, window: LimitWindow, proof: Proof) {
+    const windows = this.proofs.get(login) ?? new Map<LimitWindow, Proof>()
     const current = windows.get(window)
     if (current && current.recordedAt > proof.recordedAt) return
     windows.set(window, proof)
@@ -206,16 +238,19 @@ export class IncludedLimits {
     this.checkedAt.set(login, Math.max(last, at))
     forgetOldest(this.checkedAt)
     this.readWindows(login, quota, now, true)
-    // A plan without a 5-hour limit reports only its weekly limit, and a plan
-    // without limits reports none.
-    if (quotaSnapshotOmitsFiveHour(quota)) this.showRoom(login, '5h', at)
-    else if (quotaSnapshotHasNoLimits(quota))
-      for (const window of this.proofs.get(login)?.keys() ?? [])
+    // A check lists every limit the account has. One that it leaves out no
+    // longer exists, for example after a change of plan.
+    const listed = new Set(checkedWindows(quota).map(([window]) => window))
+    for (const window of this.proofs.get(login)?.keys() ?? [])
+      if (
+        !listed.has(window) &&
+        (window === '5h' || window === '7d' || quota.scoped !== undefined)
+      )
         this.showRoom(login, window, at)
   }
 
-  private showRoom(login: string, window: IncludedLimitWindow, at: number) {
-    const room = this.room.get(login) ?? new Map<IncludedLimitWindow, number>()
+  private showRoom(login: string, window: LimitWindow, at: number) {
+    const room = this.room.get(login) ?? new Map<LimitWindow, number>()
     room.set(window, Math.max(room.get(window) ?? 0, at))
     this.room.delete(login)
     this.room.set(login, room)
@@ -258,14 +293,19 @@ export class IncludedLimits {
     login: string,
     model: string | undefined,
     now: number,
-  ): [IncludedLimitWindow, Proof][] {
+  ): [LimitWindow, Proof][] {
     const windows = this.proofs.get(login)
     if (!windows) return []
-    const family = includedLimitFamily(model)
-    const found: [IncludedLimitWindow, Proof][] = []
+    const covering = new Set<LimitWindow | undefined>([
+      '5h',
+      '7d',
+      includedLimitFamily(model),
+      modelVersion(model),
+    ])
+    const found: [LimitWindow, Proof][] = []
     for (const [window, proof] of windows)
       if (proof.resetAt <= now) windows.delete(window)
-      else if (includedLimitCovers(window, family)) found.push([window, proof])
+      else if (covering.has(window)) found.push([window, proof])
     if (!windows.size) this.proofs.delete(login)
     return found
   }
@@ -289,7 +329,7 @@ export class IncludedLimits {
       return undefined
     const login = this.key(input.login)
     this.readWindows(login, quota, now)
-    let latest: [IncludedLimitWindow, Proof] | undefined
+    let latest: [LimitWindow, Proof] | undefined
     for (const entry of this.inForce(login, model, now))
       if (!latest || entry[1].resetAt > latest[1].resetAt) latest = entry
     if (!latest) return undefined
@@ -308,7 +348,7 @@ export class IncludedLimits {
           ? '5-hour'
           : window === '7d'
             ? 'weekly'
-            : `${window[0]?.toUpperCase()}${window.slice(1)} weekly`,
+            : `${modelLimitName(window)} weekly`,
     }
   }
 
@@ -363,15 +403,19 @@ export class IncludedLimits {
       if (window === '5h') result.five_hour = usedUp
       else if (window === '7d') result.seven_day = usedUp
       else {
-        const known = getScopedQuotaWindowForModel(quota, model)
-        const name = `${window[0]?.toUpperCase()}${window.slice(1)}`
+        const known =
+          getScopedQuotaWindowForModel(quota, model) ??
+          quota?.scoped?.find((row) => modelLimitWindow(row) === window)
+        const name = modelLimitName(window)
         result.scoped = [
           ...(result.scoped ?? []).filter((row) => row.id !== known?.id),
           {
             id: known?.id ?? `claude-weekly-scoped-${window}`,
             title: known?.title ?? `${name} only`,
             modelName: known?.modelName ?? name,
-            ...(known?.modelId && { modelId: known.modelId }),
+            // Routing finds a row by the full model id, which a check that
+            // says only "Sonnet" lacks.
+            modelId: model,
             ...usedUp,
           },
         ]
@@ -451,7 +495,8 @@ export class IncludedLimits {
    * the logins whose last check is older than the interval. True when a login
    * can serve again, so the host should choose once more. This runs even when
    * periodic checks are off; otherwise a reset the person used at Claude could
-   * stay unnoticed until the limit's own reset.
+   * stay unnoticed until the limit's own reset. With `wait: false` the checks
+   * only start, for a request that another login can serve meanwhile.
    */
   async recheck(input: {
     accounts: readonly {
@@ -463,6 +508,7 @@ export class IncludedLimits {
     storage: AccountStorage | null
     now?: () => number
     signal?: AbortSignal | null
+    wait?: boolean
   }): Promise<boolean> {
     const clock = input.now ?? Date.now
     const { model, storage, signal } = input
@@ -492,11 +538,12 @@ export class IncludedLimits {
       )
         due.set(login, check)
     if (!due.size) return false
-    await Promise.all(
-      [...due].map(([login, check]) =>
-        this.check(login, check, { now: clock(), signal }),
-      ),
+    const wait = input.wait !== false
+    const checks = [...due].map(([login, check]) =>
+      this.check(login, check, { now: clock(), ...(wait && { signal }) }),
     )
+    if (!wait) return false
+    await Promise.all(checks)
     return [...due.keys()].some((login) => !blocked(login))
   }
 }

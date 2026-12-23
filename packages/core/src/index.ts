@@ -184,6 +184,7 @@ export { createNativeLocalCredentialService } from './native-local-credential-se
 export {
   createNativeLocalNoRouteError,
   createNativeLocalUsedUpResponse,
+  hasUnreadAccount,
 } from './native-local-refusal.ts'
 export type { NativeLocalExternalPolicy } from './native-local-runtime-readers.ts'
 export type { NativeLockEvent } from './native-lock-observer.ts'

@@ -1,6 +1,12 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { AccountStorage, OAuthQuotaSnapshot } from '../accounts.ts'
-import { quotaRefusalTiming } from '../accounts.ts'
+import {
+  quotaRefusalTiming,
+  quotaSnapshotPassesModelScope,
+} from '../accounts.ts'
 import { ConfirmedRefusals } from '../confirmed-refusals.ts'
 import { IncludedLimits, savedUsageCheckAt } from '../included-limits.ts'
 import { NativeQuotaObservations } from '../native-quota-observations.ts'
@@ -8,10 +14,15 @@ import { NativeVaultNoAccountError } from '../native-vault-admission.ts'
 import { createNativeVaultNoRouteResponse } from '../native-vault-refusal.ts'
 import { backgroundExtraUsageBlocked } from '../quota-extra-usage.ts'
 import { usedUpWindowsFromReply } from '../quota-headers.ts'
-import { quotaRefusalDetails } from '../quota-refusal.ts'
+import {
+  describeUsedUpAccounts,
+  quotaRefusalDetails,
+  UNREAD_ACCOUNT_NOTE,
+} from '../quota-refusal.ts'
 import {
   createExhaustedNoRouteResponse,
   decideStickyQuotaFailure,
+  StickySessionRouter,
 } from '../sticky-routing.ts'
 
 const now = Date.parse('2026-12-22T12:00:00Z')
@@ -212,6 +223,76 @@ describe('usage checks', () => {
     expect(blocked(limits, opus)).toBeDefined()
   })
 
+  test('a newer check that no longer lists the limit ends the block', () => {
+    const at = now + 5 * minute
+    const listed = check(50, at)
+    const extraUsage = {
+      used: { amountMinor: 1, currency: 'USD', exponent: 2 },
+      limit: { amountMinor: 100, currency: 'USD', exponent: 2 },
+      exhausted: false,
+    }
+    for (const [window, model, quota] of [
+      ['7d_oi', fable, { ...listed, scoped: [] }],
+      ['5h', opus, { ...listed, five_hour: undefined }],
+      ['7d', opus, { source: 'poll', checkedAt: at, scoped: [], extraUsage }],
+    ] as [string, string, OAuthQuotaSnapshot][]) {
+      const limits = new IncludedLimits()
+      const send = (sentAt: number) =>
+        limits.observeReply({
+          login,
+          model,
+          status: 200,
+          headers: reply(window),
+          now: sentAt,
+        })
+      send(now)
+      limits.observeCheck(login, { ...quota, checkedAt: now - 1 }, now)
+      limits.observeCheck(login, quota, at)
+      expect(blocked(limits, model, at + 1)).toBeUndefined()
+      // A later reply at the limit is new proof.
+      send(at + 2)
+      expect(blocked(limits, model, at + 3)?.provedBy).toBe('reply')
+    }
+  })
+
+  test('a check that names one version stops only that version', () => {
+    const named = (modelName: string, modelId?: string) => {
+      const quota = check(50, now)
+      const { resetsAt } = check(0, now).seven_day ?? {}
+      quota.scoped = [
+        {
+          id: 'claude-weekly-scoped-opus',
+          title: `${modelName} only`,
+          modelName,
+          ...(modelId && { modelId }),
+          usedPercent: 100,
+          remainingPercent: 0,
+          checkedAt: now,
+          resetsAt,
+        },
+      ]
+      const limits = new IncludedLimits()
+      limits.observeCheck(login, quota, now)
+      return ['claude-opus-4-1-20250805', opus, 'claude-haiku-5-5'].map(
+        (model) => blocked(limits, model)?.limitName,
+      )
+    }
+    for (const id of [undefined, 'claude-opus-4-1'])
+      expect(named('Opus 4.1', id)).toEqual([
+        'Opus 4.1 weekly',
+        undefined,
+        undefined,
+      ])
+    expect(named('claude-opus-4-1', 'claude-opus-4-1')[1]).toBeUndefined()
+    // A family name covers the family, whatever version its id mentions.
+    for (const id of [undefined, 'claude-opus-4-1'])
+      expect(named('Opus', id)).toEqual([
+        'Opus weekly',
+        'Opus weekly',
+        undefined,
+      ])
+  })
+
   test('the age counts from the last check, not from replies', () => {
     const limits = new IncludedLimits()
     limits.observeCheck(login, check(50, now), now)
@@ -332,6 +413,62 @@ describe('check before refusing', () => {
     expect(calls()).toBe(2)
   })
 
+  test('a request that another login can serve does not wait for the check', async () => {
+    const account = (id: string, quota?: OAuthQuotaSnapshot) => ({
+      id,
+      type: 'oauth',
+      source: 'vault',
+      credentialId: id,
+      enabled: true,
+      state: 'active',
+      accountIdentity: id,
+      quota,
+    })
+    for (const [backup, enabled, waits, checks] of [
+      [check(50, now), true, false, 1],
+      // With periodic checks off, nothing asks for one here.
+      [check(50, now), false, false, 0],
+      // An unread login can't serve, so this request would be refused.
+      [undefined, true, true, 1],
+    ] as const) {
+      const refusals = new ConfirmedRefusals()
+      refusals.includedLimits.observeReply({
+        login: 'main',
+        model: opus,
+        status: 200,
+        headers: reply('7d'),
+        now,
+      })
+      let calls = 0
+      let finish = () => {}
+      const hanging = new Promise<void>((resolve) => {
+        finish = resolve
+      })
+      const settled = refusals
+        .recheckBeforeChoice({
+          snapshot: {
+            mode: 'claustrum',
+            policyStorage: { ...off, quota: { enabled } },
+            accounts: [account('main', check(50, now)), account('b', backup)],
+          } as never,
+          model: opus,
+          now: () => now + 6 * minute,
+          fetchQuota: () => {
+            calls++
+            return hanging
+          },
+        })
+        .then(() => 'chose')
+      const first = await Promise.race([
+        settled,
+        Bun.sleep(20).then(() => 'waits'),
+      ])
+      expect([first, calls]).toEqual([waits ? 'waits' : 'chose', checks])
+      finish()
+      expect(await settled).toBe('chose')
+    }
+  })
+
   test('concurrent requests share one check and abort on their own', async () => {
     const { limits, recheck, calls } = usedUp()
     const at = now + 5 * minute
@@ -405,6 +542,139 @@ describe('decisions and texts', () => {
         now: at,
       }),
     ).toBe(untouched)
+  })
+
+  test('routing finds the used-up limit of every model family', () => {
+    const at = now + minute
+    for (const family of ['fable', 'opus', 'sonnet', 'haiku']) {
+      const model = `claude-${family}-5-5`
+      const name = `${family[0]?.toUpperCase()}${family.slice(1)}`
+      const checked = check(50, now)
+      checked.scoped = [
+        {
+          id: `claude-weekly-scoped-${family}`,
+          title: `${name} only`,
+          modelName: name,
+          usedPercent: 100,
+          remainingPercent: 0,
+          checkedAt: now,
+          resetsAt: new Date(resetAt).toISOString(),
+        },
+      ]
+      const byCheck = new IncludedLimits()
+      byCheck.observeCheck(login, checked, now)
+      const byReply = new IncludedLimits()
+      byReply.observeReply({
+        login,
+        model,
+        status: 200,
+        headers: reply(`7d_${family}`),
+        now,
+      })
+      const cases: [IncludedLimits, OAuthQuotaSnapshot | undefined][] = [
+        [byCheck, checked],
+        [byReply, { ...checked, scoped: [] }],
+        [byReply, undefined],
+      ]
+      for (const [limits, quota] of cases) {
+        const decision = limits.decisionQuota({
+          login,
+          model,
+          quota,
+          storage: off,
+          now: at,
+        })
+        expect(quotaSnapshotPassesModelScope(decision, model, off, at)).toBe(
+          false,
+        )
+        expect(decision?.scoped).toHaveLength(1)
+        expect(decision?.scoped?.[0]?.modelName).toBe(name)
+      }
+    }
+  })
+
+  test('sticky routing takes the next login when only used-up limits are in the way', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'included-limit-'))
+    const router = new StickySessionRouter({
+      path: join(directory, 'routing.json'),
+      now: () => now,
+    })
+    try {
+      const old = now - 60 * minute
+      const choose = async (
+        sessionId: string,
+        rest: OAuthQuotaSnapshot[],
+        storage = off,
+        usedUp = ['main'],
+      ) =>
+        (
+          await router.resolve({
+            sessionId,
+            family: 'opus',
+            modelId: opus,
+            candidates: [check(0, now), ...rest].map((quota, order) => ({
+              accountId: order ? `login-${order}` : 'main',
+              order,
+              quota,
+            })),
+            retainAccountIds: new Set(),
+            usedUpAccountIds: new Set(usedUp),
+            storage,
+            inputBytes: 1,
+          })
+        )?.accountId
+      const stale = check(50, old)
+      expect(await choose('a', [stale, stale])).toBe('login-1')
+      // A login with a current reading still goes first.
+      expect(await choose('b', [stale, check(30, now)])).toBe('login-2')
+      // The person's own floor stays in force for an old reading.
+      const floor = { ...off, quota: { minimumRemaining: { seven_day: 60 } } }
+      expect(await choose('c', [stale], floor)).toBeUndefined()
+      expect(await choose('d', [check(0, old)])).toBeUndefined()
+      // Without a used-up login, old readings wait for a check as before.
+      expect(await choose('e', [stale], off, [])).toBeUndefined()
+    } finally {
+      await router.close()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('a refusal does not name a reset when another login only lacks a reading', async () => {
+    const account = (id: string, quota?: OAuthQuotaSnapshot) => ({
+      id,
+      type: 'oauth',
+      source: 'vault',
+      credentialId: id,
+      enabled: true,
+      state: 'active',
+      accountIdentity: 'account-a',
+      quota,
+    })
+    const at = Date.now()
+    const refuse = () =>
+      createNativeVaultNoRouteResponse({
+        snapshot: {
+          mode: 'claustrum',
+          policyStorage: { ...off, routing: { waitForReset: true } },
+          accounts: [account('main', check(0, at)), account('b')],
+        } as never,
+        modelId: opus,
+        providerBlockers: [
+          { resetAt: at + 90 * minute, limitName: 'weekly', provedBy: 'reply' },
+        ],
+        exhaustedIds: new Set(['main']),
+        fallbackToProviderExhaustion: true,
+        waitForReset: true,
+      })
+    const { error } = (await refuse().json()) as { error: { message: string } }
+    expect(error.message).toContain('Reset time is unknown.')
+    expect(error.message).toContain(UNREAD_ACCOUNT_NOTE)
+    expect(error.message).not.toContain('UTC')
+    expect(
+      describeUsedUpAccounts([{ resetAt: at, limitName: 'weekly' }], true),
+    ).toBe(
+      'No other Claude account can serve this request now: the weekly limit is used up on one, and the usage of another could not be read.',
+    )
   })
 
   test('the refusal says whether a reply or a check proved it', () => {
