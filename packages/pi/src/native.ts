@@ -846,6 +846,36 @@ export class PiNativeRuntime {
     }
   }
 
+  /**
+   * Whether `authorize` would accept this login for a request that shared
+   * routing did not place. Uses the same policy and current account reading,
+   * without asking for a token.
+   */
+  async admits(
+    routeId: string,
+    modelId: string,
+    intent: 'foreground' | 'background',
+  ): Promise<boolean> {
+    const runtime = await this.service()
+    const snapshot = await runtime.read()
+    const account = snapshot.accounts.find(
+      (candidate) => candidate.id === routeId,
+    )
+    const policy = requestPolicy(
+      routeId,
+      modelId,
+      undefined,
+      this.confirmedRefusals,
+      undefined,
+      intent === 'foreground',
+      intent === 'background',
+    )
+    return (
+      account?.type === 'oauth' &&
+      policy(account, snapshot).status === 'allowed'
+    )
+  }
+
   async retry(
     routeId: string,
     served: PiNativeAttempt,

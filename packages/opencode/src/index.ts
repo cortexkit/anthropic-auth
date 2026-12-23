@@ -20,6 +20,7 @@ import {
   assertNotCustodyTombstone,
   assignedRoutingAccount,
   authorize,
+  auxiliaryRequestSignal,
   backgroundExtraUsageBlocked,
   buildAccountList,
   buildClaudeQuotaSummary,
@@ -254,6 +255,7 @@ import {
   RefusalFallbackRoundEngine,
   type RefusalFallbackRoundInput,
   type RefusalFallbackRoundPlan,
+  raceWithSignal,
   readClaudePlanChoice,
   readClaustrumEnrollmentStatus,
   readNativeAccountsForRequest,
@@ -1546,7 +1548,10 @@ const anthropicAuthPlugin = async (
     string,
     { cache: number; primary: number }
   >()
+  /** Requests of which at least one OAuth send has left for Claude. */
+  const sentRequests = new WeakSet<PerfTrace>()
   function noteSessionRequestSent(trace: PerfTrace | undefined) {
+    if (trace) sentRequests.add(trace)
     const request = trace && cacheRequestByTrace.get(trace)
     if (!request) return
     const latest = latestSessionSends.get(request.sessionId)
@@ -9760,9 +9765,12 @@ const anthropicAuthPlugin = async (
                 )
                   trackAcceptedRequest(relayCacheAcceptance)
                 // Local order chose this login. Later choices and cache
-                // warm-ups must follow it.
+                // warm-ups must follow it. A title or another side request
+                // doesn't hold the conversation's cache.
                 if (
                   relayAffinity &&
+                  requestClass === 'main' &&
+                  billingRequestKind === 'primary' &&
                   !routingChoice &&
                   !init?.signal?.aborted &&
                   hasSharedRouting() &&
@@ -11224,6 +11232,32 @@ const anthropicAuthPlugin = async (
                     credentialModelId,
                     runtimeNow(),
                   )
+                /** Read logins whose usage is unknown, or only the one named. */
+                const readUnread = (onlyId?: string) =>
+                  readUnreadLogins({
+                    read: async () => {
+                      const snapshot =
+                        await nativeAccounts.read(credentialModelId)
+                      return onlyId === undefined
+                        ? snapshot
+                        : {
+                            ...snapshot,
+                            accounts: snapshot.accounts.filter(
+                              ({ id }) => id === onlyId,
+                            ),
+                          }
+                    },
+                    usedUp: (snapshot) =>
+                      confirmedForegroundRefusals.usedUpAccounts(
+                        snapshot,
+                        credentialModelId,
+                        runtimeNow(),
+                      ),
+                    quotaManager,
+                    model: credentialModelId,
+                    signal: init?.signal,
+                    now: runtimeNow,
+                  })
                 /**
                  * Before a refusal, at most once per request: choose again when
                  * a used-up login is free, or when the usage of a login has
@@ -11239,23 +11273,7 @@ const anthropicAuthPlugin = async (
                     ))
                   )
                     throw new ChooseLoginAgain()
-                  if (
-                    !choseAgain &&
-                    !laneStartRequest &&
-                    (await readUnreadLogins({
-                      read: () => nativeAccounts.read(credentialModelId),
-                      usedUp: (snapshot) =>
-                        confirmedForegroundRefusals.usedUpAccounts(
-                          snapshot,
-                          credentialModelId,
-                          runtimeNow(),
-                        ),
-                      quotaManager,
-                      model: credentialModelId,
-                      signal: init?.signal,
-                      now: runtimeNow,
-                    }))
-                  )
+                  if (!choseAgain && !laneStartRequest && (await readUnread()))
                     throw new ChooseLoginAgain()
                 }
                 const auth = await getAuth(
@@ -11614,9 +11632,7 @@ const anthropicAuthPlugin = async (
                 }
 
                 let sharedRoutingFailed = false
-                let mainSharedCredentialError:
-                  | AdvisedCredentialFailure
-                  | undefined
+                let mainSharedCredentialError: unknown
                 if (
                   sessionId &&
                   getRoutingMode(storage) !== 'sticky-balanced' &&
@@ -11709,7 +11725,7 @@ const anthropicAuthPlugin = async (
                    * the session's whole cache again, so its own login comes
                    * before the local order when it can serve.
                    */
-                  function keptAccount(
+                  function storedAccount(
                     snapshot: NativeAccountSnapshot,
                     assignment: StickyRouteAssignment | undefined,
                   ) {
@@ -11727,21 +11743,67 @@ const anthropicAuthPlugin = async (
                       !usage?.blocked &&
                       !usage?.extra &&
                       !blockedOnRetry(account, snapshot) &&
-                      !includedBlocker(
-                        account,
-                        policyStorage,
+                      !includedBlocker(account, policyStorage, routingModelId)
+                      ? account
+                      : undefined
+                  }
+                  async function checkStoredUsage(
+                    id: string,
+                    { policyStorage }: NativeAccountSnapshot,
+                  ) {
+                    const deadline = auxiliaryRequestSignal(init?.signal)
+                    try {
+                      await raceWithSignal(deadline, () =>
+                        id === 'main'
+                          ? quotaManager.refreshMain(
+                              requestMainQuotaIdentity?.quotaKey,
+                              auth.access,
+                              requestMainQuotaIdentity?.generation,
+                              'admission',
+                            )
+                          : quotaManager.refreshFallback(
+                              id,
+                              '',
+                              policyStorage.accounts.find(
+                                (row): row is OAuthAccount =>
+                                  row.id === id && isOAuthAccount(row),
+                              ),
+                              'admission',
+                            ),
+                      )
+                    } catch {
+                      init?.signal?.throwIfAborted()
+                      // Another process may be checking this login; wait for
+                      // it. After a failed check, this sends no second one.
+                      await readUnread(id)
+                    }
+                  }
+                  async function keepAccount(
+                    snapshot: NativeAccountSnapshot,
+                    assignment: StickyRouteAssignment | undefined,
+                  ) {
+                    let account = storedAccount(snapshot, assignment)
+                    const current = () =>
+                      !isKillswitchEnabled(snapshot.policyStorage) ||
+                      stickyQuotaSnapshotIsFresh(
+                        account?.quota,
+                        snapshot.policyStorage,
+                        runtimeNow(),
                         routingModelId,
-                      ) &&
-                      (!isKillswitchEnabled(policyStorage) ||
-                        stickyQuotaSnapshotIsFresh(
-                          account.quota,
-                          policyStorage,
-                          runtimeNow(),
-                          routingModelId,
-                        )) &&
+                      )
+                    // The killswitch needs a current reading, which an idle
+                    // session's login may lack. One usage check costs less
+                    // than writing the whole cache on another login.
+                    if (account && requestClass === 'main' && !current()) {
+                      await checkStoredUsage(account.id, snapshot)
+                      snapshot = await nativeAccounts.read(routingModelId)
+                      account = storedAccount(snapshot, assignment)
+                    }
+                    return account &&
+                      current() &&
                       nativeAccountPolicy(account, snapshot, routingModelId)
                         .status === 'allowed'
-                      ? account
+                      ? { account, snapshot }
                       : undefined
                   }
                   async function consult(
@@ -11759,14 +11821,15 @@ const anthropicAuthPlugin = async (
                           return error.response()
                         throw error
                       }
-                      const { advice, snapshot, routing, probed } = pick
+                      const { advice, routing, probed } = pick
                       // A missing shared-routing hook is not a routing probe that returned no advice.
                       allowPaidFallback = probed && !advice
-                      const account =
+                      const kept =
                         advice || lastRefuser !== undefined
-                          ? pick.account
-                          : keptAccount(snapshot, pick.assignment)
-                      if (!advice && !account) return
+                          ? undefined
+                          : await keepAccount(pick.snapshot, pick.assignment)
+                      if (!advice && !kept) return
+                      const { account, snapshot } = kept ?? pick
                       const advisedUsage = foregroundQuota(
                         account,
                         snapshot.policyStorage,
@@ -11896,9 +11959,13 @@ const anthropicAuthPlugin = async (
                           advice,
                         )
                       } catch (error) {
+                        // The plugin itself kept the session's stored login.
+                        // While nothing has reached Claude, any failure of it
+                        // leaves the message to the local order.
+                        const unsentKept = !!kept && !sentRequests.has(trace)
                         if (
                           init?.signal?.aborted ||
-                          !isAdvisedCredentialFailure(error)
+                          (!unsentKept && !isAdvisedCredentialFailure(error))
                         ) {
                           init?.signal?.throwIfAborted()
                           throw error
@@ -11908,7 +11975,9 @@ const anthropicAuthPlugin = async (
                           mainSharedCredentialError = error
                         routingRelay.override(
                           routingSessionId,
-                          'advised credential could not serve',
+                          unsentKept
+                            ? 'stored login could not send'
+                            : 'advised credential could not serve',
                         )
                         return
                       }

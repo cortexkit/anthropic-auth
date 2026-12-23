@@ -16607,6 +16607,84 @@ describe('OC2 shared routing with no routing mode set', () => {
     expect(await serve(host)).toBe(main)
   })
 
+  test('a silent answer does not keep a login that refused another chat', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    const other = { ...scope, sessionID: 'ses_other_chat' }
+    const refused = await host.send(other)
+    expect(refused.headers.get('authorization')).toBe(work)
+    await host.response(refused, 429, other, {
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-5h-status': 'rejected',
+      'anthropic-ratelimit-unified-5h-reset': String(
+        Math.ceil(Date.now() / 1000) + 3600,
+      ),
+    })
+    silent = true
+    expect(await serve(host)).toBe(main)
+  })
+
+  /** The vault keeps listing `work` but refuses to give out its credential. */
+  const withholdWork = (
+    fixture: Awaited<ReturnType<typeof vaultWithFallback>>,
+    onRefusal?: () => void,
+  ) => {
+    const get = fixture.client.getScoped
+    fixture.client.getScoped = async (input) => {
+      if (input.credentialId !== workLogin.credential_id) return get(input)
+      onRefusal?.()
+      throw new core.NativeCustodyError('unavailable')
+    }
+    return () => {
+      fixture.client.getScoped = get
+    }
+  }
+
+  test("every message is answered from local order while the vault can't give out the stored login", async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    silent = true
+    withholdWork(fixture)
+    for (let message = 0; message < 3; message++)
+      expect(await serve(host)).toBe(main)
+  })
+
+  test('a message cancelled while the vault is asked for the stored login ends', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    silent = true
+    const abort = new AbortController()
+    withholdWork(fixture, () => abort.abort())
+    await expect(
+      host.send(scope, undefined, undefined, abort.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' })
+  })
+
+  test('a title answered on another login does not move the stored login', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    silent = true
+    const restore = withholdWork(fixture)
+    const title = { ...scope, kind: 'title', agent: 'title' }
+    expect(await serve(host, title as unknown as typeof scope)).toBe(main)
+    // Storing a login runs beside the request.
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    restore()
+    expect(await serve(host)).toBe(work)
+  })
+
   test('a silent answer does not bring back a login this request removed', async () => {
     const fixture = await vaultWithFallback(false, { mode: 'unset' })
     let silent = false

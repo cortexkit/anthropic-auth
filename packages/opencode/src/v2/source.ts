@@ -1002,6 +1002,8 @@ export function createNativeAnthropicSource(
     string,
     {
       sessionID: string
+      /** The conversation's own request, not a title or another side request. */
+      conversation: boolean
       accountId: string
       requestedModelID: string
       signal?: AbortSignal
@@ -1913,6 +1915,27 @@ export function createNativeAnthropicSource(
       oauth.push(account)
     }
     return { oauth, policies, validationWaits, declines }
+  }
+  const vaultCanServe = async (
+    account: NativeAccountView,
+    input: RequestScope,
+    signal: AbortSignal,
+  ) => {
+    try {
+      const receipt = await raceWithSignal(signal, () =>
+        runtime.authorizeVault(
+          account.id,
+          signal,
+          options.isLaneStart?.(input.sessionID)
+            ? { refreshRetry: false }
+            : undefined,
+        ),
+      )
+      return !!receipt.accountIdentity && !!receipt.assertedAccountIdentity
+    } catch {
+      signal.throwIfAborted()
+      return false
+    }
   }
   const primaryOAuth = (snapshot: NativeAccountSnapshot) =>
     snapshot.accounts.find((row) => row.id === 'main' && row.type === 'oauth')
@@ -3698,10 +3721,13 @@ export function createNativeAnthropicSource(
                   ...routes.filter((account) => account.id === 'main'),
                   ...routes.filter((account) => account.id !== 'main'),
                 ]
-          const included = ordered.filter(
-            (account) => !extraUsageFor(input, account, snapshot, modelID),
-          )
-          const tier = included.length ? included : ordered
+          const cheapestTier = (accounts: NativeAccountView[]) => {
+            const included = accounts.filter(
+              (account) => !extraUsageFor(input, account, snapshot, modelID),
+            )
+            return included.length ? included : accounts
+          }
+          let tier = cheapestTier(ordered)
           const warm =
             input.phase === 'retry'
               ? sessionCacheActivity.warmRetryAccount(
@@ -3712,7 +3738,7 @@ export function createNativeAnthropicSource(
               : undefined
           // Routing gave no usable answer. Another login would write the
           // session's whole cache again, so its own login comes first.
-          const kept = sharedRouting
+          let kept = sharedRouting
             ? assignedRoutingAccount(
                 assignment,
                 tier,
@@ -3720,6 +3746,22 @@ export function createNativeAnthropicSource(
                 snapshot.accounts,
               )
             : undefined
+          // Once a login is chosen, a vault that can't give out its credential
+          // ends the message. Find that out while another login can still serve.
+          if (
+            kept?.source === 'vault' &&
+            input.phase === 'request' &&
+            ordered.length > 1 &&
+            !(await vaultCanServe(kept, input, signal))
+          ) {
+            const { id } = kept
+            routingRelay.override(
+              input.sessionID,
+              'stored login could not be authorized',
+            )
+            kept = undefined
+            tier = cheapestTier(ordered.filter((account) => account.id !== id))
+          }
           const selected = kept ?? warm ?? tier[0]
           if (selected) {
             selectLogin(selected)
@@ -4583,6 +4625,7 @@ export function createNativeAnthropicSource(
       ) {
         cacheAttempts.set(input.attemptId, {
           sessionID: input.sessionID,
+          conversation: isMainAnthropicStep(input, false),
           accountId: input.accountId,
           requestedModelID:
             states.get(input.provenance)?.requestedModelID ?? input.modelID,
@@ -4661,7 +4704,10 @@ export function createNativeAnthropicSource(
             : cached.finalWire.ttlMs,
           accepted.at,
         )
-        const snapshot = hasSharedRouting() ? runtime.peek?.() : undefined
+        const snapshot =
+          cached.conversation && hasSharedRouting()
+            ? runtime.peek?.()
+            : undefined
         if (snapshot?.routingPath)
           void routerFor(snapshot).recordServed({
             sessionId: cached.sessionID,

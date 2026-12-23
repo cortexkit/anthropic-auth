@@ -3768,6 +3768,8 @@ type PiRoutingState = {
   // key for subscription-only retries.
   attemptedOAuth?: Map<string, string>
   overageRefused?: Set<string>
+  /** The session's stored login, when it failed before anything was sent. */
+  unsentKeptLogin?: string
   attemptedPaid?: Set<string>
   askedInStream?: boolean
   // Logins this request took back after a wait for an account. A second
@@ -3803,6 +3805,8 @@ type PiFallbackOptions = {
   requestRemovedLogins?: Set<string>
   /** The request already chose a login a second time. */
   choseAgain?: boolean
+  /** The session's stored login refused, so this choice leaves it out. */
+  refusedKeptLogin?: string
 }
 
 async function executeWithFallback(
@@ -3903,6 +3907,8 @@ async function executeWithFallback(
     piRemovedLoginKeys(retryKey, removalTurn, options.requestRemovedLogins)
   const wasRemoved = (account: PiRoutingLogin) =>
     routingState.overageRefused?.has(piTriedLoginKey(account)) ||
+    routingState.unsentKeptLogin === piTriedLoginKey(account) ||
+    options.refusedKeptLogin === piTriedLoginKey(account) ||
     (sharedRouting && removedLogins()?.has(piRoutingLoginKey(account)))
   /**
    * Whether routing let this request wait and then named the login from a newer
@@ -4394,6 +4400,18 @@ async function executeWithFallback(
     orderedQuotaRefusal ??= new PiNativeQuotaPolicyRefusal()
     return true
   }
+
+  /**
+   * Whether the send's own policy accepts a login that shared routing did not
+   * name. A sticky send doesn't try the next login when that policy refuses, so
+   * check before placing the session.
+   */
+  const sendAdmits = (id: string) =>
+    native.admits(
+      id,
+      options.model.id,
+      sdkWarm || options.laneStart ? 'background' : 'foreground',
+    )
 
   /** Later choices and cache warm-ups then follow the login local order chose. */
   function recordServedLogin(sessionId: string, accountId: string) {
@@ -4901,7 +4919,7 @@ async function executeWithFallback(
    * whole cache again, so its own login comes before the local order, unless it
    * can't serve now or would spend extra usage that another login would not.
    */
-  const keptAccountId = (() => {
+  const keptAccountId = await (async () => {
     if (!assignment || !stickyRoutes || advisedAccountId) return undefined
     const { allRoutes, candidates, retainAccountIds } = stickyRoutes
     const included = candidates.filter((candidate) => !candidate.extraUsage)
@@ -4919,7 +4937,7 @@ async function executeWithFallback(
     const limited =
       included.length &&
       proactiveQuotaDecision(account.id, quota)?.action === 'hold'
-    return limited ? undefined : account.id
+    return !limited && (await sendAdmits(account.id)) ? account.id : undefined
   })()
   const placedAccountId = advisedAccountId ?? keptAccountId
   if (
@@ -5396,9 +5414,33 @@ async function executeWithFallback(
         return holdResponse(proactiveHold.retryAfterSeconds)
 
       const routeChoice = route.id === advisedAccountId ? advice : undefined
-      const { response, preflight } = await firstStreamingError(
-        await sendRoute(route, routeChoice),
-      )
+      let sent: Response
+      try {
+        sent = await sendRoute(route, routeChoice)
+      } catch (error) {
+        const kept = accountView(route.id)
+        if (
+          route.id !== keptAccountId ||
+          !kept ||
+          sdkWarm ||
+          options.streamOptions?.signal?.aborted ||
+          attemptedOAuth.size > 0 ||
+          !snapshot.accounts.some(
+            (account) => account.id !== route?.id && routeReady(account.id),
+          )
+        )
+          throw error
+        // This plugin chose the login only to keep the session's cache, and
+        // nothing reached Claude, so the local order serves without it.
+        logger.warn('pi', 'Stored login could not send; using local order', {
+          accountId: route.id,
+          error: error instanceof Error ? error.message : String(error),
+        })
+        routingState.unsentKeptLogin = piTriedLoginKey(kept)
+        routingState.trackStickyRefusals = false
+        return executeWithFallback(options)
+      }
+      const { response, preflight } = await firstStreamingError(sent)
       if (preflight instanceof Response && preflight.ok) {
         return hostRetryResponse(preflight)
       }
@@ -5694,11 +5736,24 @@ async function executeWithFallback(
           }),
         )
         const migrate = async () => {
+          const unusableRouteIds = new Set(excludedRouteIds)
+          for (const { accountId } of routes.candidates)
+            if (!(await sendAdmits(accountId))) unusableRouteIds.add(accountId)
           if (
             routes.candidates.some(
-              (candidate) => !excludedRouteIds.has(candidate.accountId),
+              (candidate) => !unusableRouteIds.has(candidate.accountId),
             )
           ) {
+            if (failed && failedRouteId === keptAccountId) {
+              commitRemoval?.()
+              void pending.body?.cancel().catch(() => {})
+              clearPiStickyQuotaRetries(options.storagePath, sessionId)
+              routingState.trackStickyRefusals = false
+              return executeWithFallback({
+                ...options,
+                refusedKeptLogin: piTriedLoginKey(failed),
+              })
+            }
             resolution = await router.resolve({
               sessionId,
               family: stickyRouteFamilyForModel(options.model.id),
@@ -5709,7 +5764,7 @@ async function executeWithFallback(
               accountIdentities: vaultAccountIdentities(),
               storage,
               inputBytes: initialInputBytes,
-              excludeAccountIds: excludedRouteIds,
+              excludeAccountIds: unusableRouteIds,
               preferWarmRetryAccount: true,
             })
             const migrated = routes.allRoutes.find(

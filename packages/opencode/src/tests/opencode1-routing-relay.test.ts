@@ -3,6 +3,7 @@ import * as timers from 'node:timers/promises'
 import { gunzipSync } from 'node:zlib'
 import {
   custodyTombstoneOAuth,
+  NativeCustodyError,
   SELECTION_WAIT_ENDED_MESSAGE,
   sessionCacheActivity,
   tokenFingerprint,
@@ -890,6 +891,46 @@ describe('OC1 shared routing relay', () => {
     while (warmsOn() !== 'main') await timers.setTimeout(5)
     await (await f.send()).text()
     expect(f.sends.at(-1)).toBe(mainBearer)
+  })
+
+  test('OC1 leaves a login that refused another chat when routing is silent', async () => {
+    let limited = false
+    const f = await fixture(
+      'normal',
+      () =>
+        limited
+          ? new Response('limited', {
+              status: 429,
+              headers: {
+                'anthropic-ratelimit-unified-status': 'rejected',
+                'anthropic-ratelimit-unified-5h-status': 'rejected',
+                'anthropic-ratelimit-unified-5h-reset': String(
+                  Math.ceil(Date.now() / 1000) + 3600,
+                ),
+              },
+            })
+          : new Response('ok'),
+      undefined,
+      'main-first',
+    )
+    const fallback = {
+      account_id: syntheticFallbackAccountUuid(0),
+      credential_id: 'local',
+    }
+    let answer: unknown = fallback
+    setRouting(() => ({ accountFor: async () => answer }))
+    await (await f.send()).text()
+    limited = true
+    const other = f.send(undefined, { 'x-session-affinity': 'ses_other' })
+    while (f.sends.length < 2) await timers.setTimeout(5)
+    limited = false
+    answer = null
+    expect(await (await other).text()).toBe('ok')
+    expect(f.sends).toEqual([fallbackBearer, fallbackBearer, mainBearer])
+    const reply = await f.send()
+    expect(reply.status).toBe(200)
+    expect(await reply.text()).toBe('ok')
+    expect(f.sends.slice(3)).toEqual([mainBearer])
   })
 
   test('ordered routing overrides main advice before acquiring its bearer during a provider wait', async () => {
@@ -1817,6 +1858,211 @@ describe('OC1 shared routing relay', () => {
       error: { code: 'account_selection_final' },
     })
     expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
+  })
+
+  describe('the stored vault login of a chat', () => {
+    const work = {
+      account_id: syntheticFallbackAccountUuid(0),
+      credential_id: 'oauth:anthropic:work',
+    }
+    const bearer = (credentialId: string) =>
+      `Bearer sk-ant-oat01-${credentialId}`
+
+    /** One message already served by the work login; routing is silent after it. */
+    async function servedByWork(
+      settings: Parameters<typeof createFallbackStorage>[0] = {},
+    ) {
+      let withheld = false
+      let usageFails = false
+      const usageChecks: Array<string | null> = []
+      // Installed first, so that every part of the plugin reads this clock.
+      const clock = Date.now.bind(Date)
+      let idleMs = 0
+      const now = spyOn(Date, 'now').mockImplementation(() => clock() + idleMs)
+      getBodyLifetime(ctx).deferCleanup(() => now.mockRestore())
+      let refused = 0
+      let onRefusal: (() => void) | undefined
+      const base = mainOnlyVault()
+      const vault: typeof base = {
+        ...base,
+        async listScoped() {
+          const listed = await base.listScoped()
+          return {
+            ...listed,
+            rows: listed.rows.flatMap((row) => [
+              row,
+              { ...row, id: work.credential_id, accountId: work.account_id },
+            ]),
+          }
+        },
+        async getScoped({ credentialId }) {
+          if (withheld && credentialId === work.credential_id) {
+            refused++
+            onRefusal?.()
+            throw new NativeCustodyError('unavailable')
+          }
+          return {
+            credentialId,
+            accountId:
+              credentialId === work.credential_id
+                ? work.account_id
+                : syntheticMainIdentity,
+            material: bearer(credentialId).slice(7),
+            recordVersion: 1,
+            expiresAtMs: Date.now() + 3600_000,
+          }
+        },
+        async reportAuthFailureScoped() {},
+      }
+      await useVaultAccountFile(
+        ctx,
+        createFallbackStorage({
+          routing: { mode: 'main-first' },
+          ...settings,
+          accounts: [],
+        }),
+        vault,
+      )
+      const sends: Array<string | null> = []
+      globalThis.fetch = mock(
+        withNativeAdmission(
+          ctx,
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const url = extractUrl(input)
+            if (url.includes('/api/oauth/usage')) {
+              const login = new Headers(init?.headers).get('authorization')
+              usageChecks.push(login)
+              return usageFails && login === bearer(work.credential_id)
+                ? new Response('usage check failed', { status: 500 })
+                : Response.json({
+                    five_hour: { utilization: 0 },
+                    seven_day: { utilization: 0 },
+                  })
+            }
+            if (!url.includes('/v1/messages'))
+              throw new Error(`Unexpected request: ${url}`)
+            sends.push(new Headers(init?.headers).get('authorization'))
+            return new Response('served')
+          },
+        ),
+      ) as unknown as typeof fetch
+      const plugin = await getPlugin(ctx, undefined, undefined, {
+        claustrumScopedConnect: async () => vault,
+      })
+      const handles = getPluginTestHandles(plugin)
+      getBodyLifetime(ctx).trackDetached(handles.fallbackRefreshReady)
+      const loader = (await plugin.auth!.loader!(
+        async () => custodyTombstoneOAuth('anthropic'),
+        { models: {} } as any,
+      )) as any
+      await handles.fallbackRefreshReady
+      await handles.scopedRuntime.refresh()
+      let answer: unknown = work
+      setRouting(() => ({ accountFor: async () => answer }))
+      const send = (
+        signal?: AbortSignal,
+        headers: Record<string, string> = {},
+      ): Promise<Response> =>
+        loader.fetch(MESSAGES_URL, {
+          method: 'POST',
+          signal,
+          headers: {
+            'x-session-affinity': 'ses_relay_oc1_vault_kept',
+            ...headers,
+          },
+          body: JSON.stringify({
+            model: 'claude-sonnet-5',
+            messages: [{ role: 'user', content: 'hello' }],
+            max_tokens: 10,
+          }),
+        })
+      expect(await (await send()).text()).toBe('served')
+      expect(sends).toEqual([bearer(work.credential_id)])
+      answer = null
+      return {
+        sends,
+        send,
+        withhold: (next: boolean) => {
+          withheld = next
+        },
+        idle: (ms: number) => {
+          idleMs = ms
+        },
+        failUsage: () => {
+          usageFails = true
+        },
+        workChecks: () =>
+          usageChecks.filter((login) => login === bearer(work.credential_id))
+            .length,
+        warmsOn: () =>
+          Reflect.get(handles.cacheKeepManager, 'options').peekRoutingAccount(
+            {},
+            {
+              sessionId: 'ses_relay_oc1_vault_kept',
+              modelId: 'claude-sonnet-5',
+            },
+          ),
+        refused: () => refused,
+        onRefusal: (run: () => void) => {
+          onRefusal = run
+        },
+      }
+    }
+
+    test("OC1 answers every message from local order while the vault can't give out the stored login", async () => {
+      const f = await servedByWork()
+      f.withhold(true)
+      for (let message = 0; message < 3; message++)
+        expect(await (await f.send()).text()).toBe('served')
+      expect(f.refused()).toBeGreaterThan(0)
+      expect(f.sends.slice(1)).toEqual(Array(3).fill(bearer('oauth:anthropic')))
+    })
+
+    test('OC1 keeps the stored login when a title is answered on another one', async () => {
+      const f = await servedByWork()
+      const chatLogin = f.warmsOn()
+      f.withhold(true)
+      const title = await f.send(undefined, {
+        [REQUEST_CLASS_REQUEST_HEADER]: 'auxiliary',
+        [BILLING_REQUEST_KIND_HEADER]: 'title',
+      })
+      expect(await title.text()).toBe('served')
+      expect(f.sends.at(-1)).toBe(bearer('oauth:anthropic'))
+      // Storing a login runs beside the request.
+      await timers.setTimeout(200)
+      expect(f.warmsOn()).toBe(chatLogin)
+      f.withhold(false)
+      expect(await (await f.send()).text()).toBe('served')
+      expect(f.sends.at(-1)).toBe(bearer(work.credential_id))
+    })
+
+    test.each(['works', 'fails'])(
+      'OC1 reads the usage of the stored login once after an idle hour with the killswitch on, and the check %s',
+      async (check) => {
+        const f = await servedByWork({
+          killswitch: { enabled: true, main: { five_hour: 5, seven_day: 5 } },
+        })
+        f.idle(3600_000)
+        if (check === 'fails') f.failUsage()
+        const before = f.workChecks()
+        expect(await (await f.send()).text()).toBe('served')
+        expect(f.sends.slice(1)).toEqual([
+          bearer(check === 'works' ? work.credential_id : 'oauth:anthropic'),
+        ])
+        expect(f.workChecks()).toBe(before + 1)
+      },
+    )
+
+    test('OC1 ends a message that is cancelled while the vault is asked for the stored login', async () => {
+      const f = await servedByWork()
+      f.withhold(true)
+      const abort = new AbortController()
+      f.onRefusal(() => abort.abort())
+      await expect(f.send(abort.signal)).rejects.toMatchObject({
+        name: 'AbortError',
+      })
+      expect(f.sends).toHaveLength(1)
+    })
   })
 
   describe('sticky vault main retry', () => {
