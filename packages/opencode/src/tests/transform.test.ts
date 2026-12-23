@@ -2492,6 +2492,39 @@ describe('createStrippedStream', () => {
     ).toBe(true)
   })
 
+  test('cancels the provider stream after a retryable error without waiting for it', async () => {
+    const reasons: unknown[] = []
+    const stripped = createStrippedStream(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                sse('error', {
+                  type: 'error',
+                  error: { type: 'overloaded_error', message: 'Overloaded' },
+                }),
+              ),
+            )
+            // The provider leaves the connection open after its error.
+          },
+          cancel(reason) {
+            reasons.push(reason)
+            return new Promise<void>(() => {})
+          },
+        }),
+      ),
+    )
+
+    const caught = await stripped.text().catch((error: unknown) => error)
+
+    expect(caught).toMatchObject({
+      code: 'ECONNRESET',
+      providerErrorType: 'overloaded_error',
+    })
+    expect(reasons).toEqual([caught])
+  })
+
   test.each([
     ['LF', '\n\n', 1],
     ['CRLF', '\r\n\r\n', 2],

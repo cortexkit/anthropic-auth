@@ -3367,6 +3367,59 @@ describe('Pi stream stop reasons', () => {
     })
   }
 
+  test('an error event cancels a response body that Claude leaves open', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'pi-error-event-'))
+    const storagePath = join(tempDir, 'anthropic-auth.json')
+    process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
+    await saveNativePiFixture(
+      {
+        version: 1,
+        main: { type: 'opencode', provider: 'anthropic' },
+        accounts: [],
+      },
+      storagePath,
+    )
+    const providerError = {
+      type: 'error',
+      error: { type: 'api_error', message: 'Internal server error' },
+    }
+    let cancels = 0
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      if (input.toString().includes('/api/claude_cli/bootstrap'))
+        return new Response(
+          JSON.stringify({ oauth_account: { account_uuid: 'pi-error-uuid' } }),
+        )
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const event of [
+              { type: 'message_start', message: { usage: {} } },
+              providerError,
+            ])
+              controller.enqueue(
+                new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`),
+              )
+          },
+          cancel() {
+            cancels++
+            return new Promise<void>(() => {})
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      )
+    }) as unknown as typeof fetch
+
+    const result = await streamCortexKitAnthropic(
+      anthropicModel,
+      anthropicContext,
+      { apiKey: 'test-api-key', sessionId: 'ses_pi_error_event' },
+    ).result()
+
+    expect(result.stopReason).toBe('error')
+    expect(result.errorMessage).toBe(JSON.stringify(providerError))
+    expect(cancels).toBe(1)
+  })
+
   test('one-hour cache writes reach Pi usage and are priced at the one-hour rate', async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'pi-cache-write-1h-'))
     const storagePath = join(tempDir, 'anthropic-auth.json')
