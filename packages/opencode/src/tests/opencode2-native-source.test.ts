@@ -948,7 +948,7 @@ describe('OC2 shared routing relay', () => {
       [529],
       'sticky-balanced',
     ],
-    ['row B main-first unconfirmed 429', 429, undefined, 'main-first'],
+    ['row B #3 main-first unconfirmed 429', 429, undefined, 'main-first'],
   ] as const
 
   for (const [label, status, fallbackOn, mode] of removalRows) {
@@ -960,7 +960,7 @@ describe('OC2 shared routing relay', () => {
           spare: !single,
           fallbackOn: fallbackOn && [...fallbackOn],
         })
-        const third = status === 429 && mode === 'sticky-balanced'
+        const third = status === 429
         const request = third ? await thirdUnconfirmed(f) : f.first
         f.warm()
         const before = f.asks.length
@@ -16242,6 +16242,31 @@ describe('OC2 shared routing with no routing mode set', () => {
       'Shared routing has no account for this request right now.',
     )
   })
+
+  test.each(['answers', 'is silent'] as const)(
+    'two 429s that name no limit stay on the login while routing %s, and the third leaves it',
+    async (routing) => {
+      const fixture = await vaultWithFallback(false, { mode: 'unset' })
+      let silent = false
+      const asked = answering(() => (silent ? null : workLogin))
+      const host = await retryHost(source(fixture.runtime, fixture.paths))
+      expect(await serve(host)).toBe(work)
+      silent = routing === 'is silent'
+      for (const delay of [60_000, 60_000]) {
+        const refused = await host.send()
+        expect(refused.headers.get('authorization')).toBe(work)
+        await host.response(refused, 429)
+        expect(await host.retry(false)).toEqual({ retry: true, delay })
+      }
+      const third = await host.send()
+      expect(third.headers.get('authorization')).toBe(work)
+      await host.response(third, 429)
+      silent = true
+      expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
+      expect(JSON.stringify(asked.at(-1))).not.toContain(fallbackIdentity)
+      expect(await serve(host)).toBe(main)
+    },
+  )
 
   test('without shared routing the local order and the immediate move stay', async () => {
     const fixture = await vaultWithFallback(false, { mode: 'unset' })

@@ -1343,9 +1343,7 @@ export function createNativeAnthropicSource(
       ? currentRefusalHeaders(refusal, account, modelID, Date.now())
       : undefined
     const unconfirmedRetry =
-      chooseUnconfirmedRetry &&
-      getRoutingMode(snapshot.policyStorage) === 'sticky-balanced' &&
-      eligible(account, snapshot, modelID, input)
+      chooseUnconfirmedRetry && eligible(account, snapshot, modelID, input)
     const legacy = unconfirmedRetry ? turnRetryScope(input, account) : undefined
     const useStreak =
       unconfirmedRetry &&
@@ -2733,7 +2731,6 @@ export function createNativeAnthropicSource(
         input.phase === 'retry' &&
         input.rerouteFrom?.limit.status === 429 &&
         input.rerouteFrom.limit.reason !== 'provider-rate-limit' &&
-        getRoutingMode(snapshot.policyStorage) === 'sticky-balanced' &&
         refusedAccount &&
         stickyQuotaRefusals.shouldLeave(refusalScope(input, refusedAccount)) &&
         mayLeave(refusedAccount) &&
@@ -4588,11 +4585,7 @@ export function createNativeAnthropicSource(
       const proved = failure?.kind === 'proved' ? failure : undefined
       if (proved?.holdUntilMs !== undefined) return undefined
       // Only the retry hook acts on the unconfirmed refusal streak.
-      if (
-        failure?.kind === 'unconfirmed' &&
-        getRoutingMode(snapshot.policyStorage) === 'sticky-balanced'
-      )
-        return undefined
+      if (failure?.kind === 'unconfirmed') return undefined
       // Only the retry chooser sends a continue or asks with the login removed.
       // A response-text ask would clear the admission before either operation.
       const advice = sharedRouting

@@ -14,6 +14,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - When CortexKit chooses the Claude login, idle chats on your second or a later login are now kept warm without setting a routing mode, also after a restart. Before, the next message after an idle hour paid for the whole conversation again.
 - Without CortexKit, a chat is also kept warm on the login that serves it while the login before it in your order has used up its 5-hour, weekly or model limit.
 - When CortexKit doesn't say in time which Claude login to use, a chat stays on the login it is on. Before, with main-first or fallback-first it could switch to another login for one message and back again, and paid for the whole conversation both times.
+- OpenCode 2: when CortexKit chooses the login and Claude refuses a message once without naming a limit, the chat now retries on the same login up to two times in every routing mode, instead of moving to another login at once.
 
 ## 2.29.0
 
