@@ -3404,13 +3404,17 @@ test('Pi never sends a hand-padded stored paid key', async () => {
     const resetsAt = new Date(resetSeconds * 1000).toISOString()
     const quota = (
       left: Partial<Record<LimitWindow, number>> = {},
+      fiveHourReset?: number,
     ): OAuthQuotaSnapshot => {
       const checkedAt = Date.now()
       const row = (name: LimitWindow) => ({
         checkedAt,
         remainingPercent: left[name] ?? 50,
         usedPercent: 100 - (left[name] ?? 50),
-        resetsAt,
+        resetsAt:
+          name === '5h' && fiveHourReset
+            ? new Date(fiveHourReset).toISOString()
+            : resetsAt,
       })
       return {
         source: 'poll',
@@ -3499,6 +3503,8 @@ test('Pi never sends a hand-padded stored paid key', async () => {
     let pollStatus: number | undefined
     let hangs: string | undefined
     let pollLeft: Partial<Record<LimitWindow, number>> = {}
+    let otherLeft: Partial<Record<LimitWindow, number>> = {}
+    let mainDelay = 0
     let fullLogin: string | undefined
     useFetch(async (url, init) => {
       const bearer = authorizationOf(init)
@@ -3515,7 +3521,8 @@ test('Pi never sends a hand-padded stored paid key', async () => {
           )
         if (pollStatus)
           return new Response('unavailable', { status: pollStatus })
-        const left = login === 'main' ? pollLeft : {}
+        if (login === 'main' && mainDelay) await Bun.sleep(mainDelay)
+        const left = login === 'main' ? pollLeft : otherLeft
         return Response.json({
           five_hour: {
             utilization: 100 - (left['5h'] ?? 50),
@@ -3603,6 +3610,7 @@ test('Pi never sends a hand-padded stored paid key', async () => {
     const publishPoll = async (
       login: string | undefined,
       left: Partial<Record<LimitWindow, number>>,
+      fiveHourReset?: number,
     ) => {
       const runtime = await native.service()
       if (options.vault) {
@@ -3613,7 +3621,10 @@ test('Pi never sends a hand-padded stored paid key', async () => {
         const receipt = await runtime.authorizeVault(account.id)
         expect(
           await runtime.vault.publish(receipt, {
-            quota: { ...quota(left), accountIdentity: receipt.accountIdentity },
+            quota: {
+              ...quota(left, fiveHourReset),
+              accountIdentity: receipt.accountIdentity,
+            },
           }),
         ).toBe(true)
         return
@@ -3623,7 +3634,7 @@ test('Pi never sends a hand-padded stored paid key', async () => {
       expect(
         await runtime.publishLocal(admitted.subject, {
           quota: {
-            ...quota(left),
+            ...quota(left, fiveHourReset),
             accountIdentity: admitted.binding.identity,
           },
         }),
@@ -3643,6 +3654,10 @@ test('Pi never sends a hand-padded stored paid key', async () => {
       },
       failPolls: (status: number) => {
         pollStatus = status
+      },
+      fillOther: (delay: number) => {
+        otherLeft = { '7d': 0 }
+        mainDelay = delay
       },
       useUpMain: () => publishPoll('main', { '7d': 0 }),
       hangPolls: (login: string) => {
@@ -3828,6 +3843,75 @@ test('Pi never sends a hand-padded stored paid key', async () => {
         offsetMs = minute * 60_000
         expect((await f.attempt(SESSION)).show).toBe('fallback')
       }
+    })
+
+  for (const vault of [false, true])
+    for (const [name, settings, serves] of [
+      ['an old zero that has reset', {}, true],
+      ['a floor', { quota_minimum_remaining_seven_day: 5 }, true],
+      ['the killswitch', { killswitch_enabled: true }, false],
+    ] as const)
+      test(`Pi sticky-balanced and failing checks: ${name} (${vault ? 'vault' : 'local'})`, async () => {
+        movableClock()
+        const f = await limitSetup('sticky-balanced', {
+          window: '7d',
+          value: '1.0',
+          vault,
+          settings,
+        })
+        expect((await f.attempt(SESSION)).show).toBe('main')
+        if (name === 'an old zero that has reset') {
+          offsetMs = 60_000
+          await f.publishPoll('fallback', { '5h': 0 }, Date.now() + 30 * 60_000)
+        }
+        f.failPolls(403)
+        offsetMs = 45 * 60_000
+        const { show } = await f.attempt(SESSION)
+        if (serves) expect(show).toBe('fallback')
+        else expect(show).toStartWith('refused: ')
+      })
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    for (const delay of [0, 60])
+      test(`Pi waits for main's check when the other login turns out full (${mode}, ${delay} ms)`, async () => {
+        movableClock()
+        const f = await limitSetup(mode, { window: '7d', value: '1.0' })
+        expect((await f.attempt(SESSION)).show).toBe('main')
+        f.setPollLeft({ '7d': 95 })
+        f.fillOther(delay)
+        offsetMs = 6 * 60_000
+        expect((await f.attempt(SESSION)).show).toBe('main')
+        expect(f.polls.filter((login) => login === 'main')).toHaveLength(1)
+      })
+
+  for (const [minutes, wait, expected] of [
+    [60, true, 60 * 60_000],
+    [10, false, 10 * 60_000],
+    [60, false, undefined],
+  ] as const)
+    test(`Pi an unread login does not end the wait for main's reset (${minutes} minutes, wait_for_reset ${wait})`, async () => {
+      const f = await limitSetup('main-first', {
+        window: '7d',
+        value: '1.0',
+        unread: true,
+        resetInMs: minutes * 60_000,
+        settings: { killswitch_enabled: true, wait_for_reset: wait },
+      })
+      f.failPolls(403)
+      expect((await f.attempt(SESSION)).show).toBe('main')
+      const { show } = await f.attempt(SESSION)
+      const waited = Number(/waits (\d+) ms/.exec(show)?.[1] ?? 0)
+      if (expected) {
+        // The reset plus at most 21 s, so that sessions don't return at once.
+        expect(waited).toBeGreaterThan(expected - 10_000)
+        expect(waited).toBeLessThan(expected + 25_000)
+      } else {
+        expect(waited).toBe(0)
+        expect(show).toContain('This turn has stopped. Reset time is unknown.')
+      }
+      // The text doesn't call main's reset the earliest one.
+      expect(show).not.toContain('reset at')
+      expect(show).not.toContain('earliest reset')
     })
 
   for (const mode of ['main-first', 'sticky-balanced'] as const)

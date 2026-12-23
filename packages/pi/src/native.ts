@@ -1064,12 +1064,35 @@ export class PiNativeRuntime {
     model: string,
     signal?: AbortSignal,
   ) {
+    return this.confirmedRefusals.recheckBeforeChoice(
+      await this.usageCheck(snapshot, model, signal),
+    )
+  }
+
+  /** Before a refusal: whether a login that was used up can serve now. */
+  async freedSince(
+    usedUp: ReadonlyMap<string, unknown>,
+    snapshot: NativeAccountSnapshot,
+    model: string,
+    signal?: AbortSignal,
+  ) {
+    return this.confirmedRefusals.freedSince(
+      usedUp,
+      await this.usageCheck(snapshot, model, signal),
+    )
+  }
+
+  private async usageCheck(
+    snapshot: NativeAccountSnapshot,
+    model: string,
+    signal?: AbortSignal,
+  ) {
     const runtime = await this.service()
-    return this.confirmedRefusals.recheckBeforeChoice({
+    return {
       snapshot,
       model,
       signal,
-      fetchQuota: (accountId, checkSignal) =>
+      fetchQuota: (accountId: string, checkSignal: AbortSignal) =>
         runtime.fetchQuota(
           accountId,
           fetchPiOAuth,
@@ -1077,7 +1100,7 @@ export class PiNativeRuntime {
           undefined,
           'admission',
         ),
-    })
+    }
   }
 
   /** The included limit, proven used up, that keeps a login from serving. */

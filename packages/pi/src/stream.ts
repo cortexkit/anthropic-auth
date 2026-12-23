@@ -3794,6 +3794,8 @@ type PiFallbackOptions = {
   routingState?: PiRoutingState
   now?: () => number
   requestRemovedLogins?: Set<string>
+  /** The request already chose a login a second time. */
+  choseAgain?: boolean
 }
 
 async function executeWithFallback(
@@ -3829,6 +3831,22 @@ async function executeWithFallback(
       options.streamOptions?.signal,
       options.model.id,
     )
+  const chosenFrom = snapshot
+  const usedUpAtStart =
+    options.choseAgain || options.laneStart || sdkWarm
+      ? undefined
+      : native.usedUpAccounts(chosenFrom, options.model.id)
+  /** Before a refusal: start over once if a check freed a used-up login. */
+  const chooseAgainIfFreed = async () =>
+    usedUpAtStart &&
+    (await native.freedSince(
+      usedUpAtStart,
+      chosenFrom,
+      options.model.id,
+      options.streamOptions?.signal,
+    ))
+      ? executeWithFallback({ ...options, choseAgain: true })
+      : undefined
   let storage = snapshot.policyStorage
   const routingRelay = routingState.relay
   const routingSessionId = options.streamOptions?.sessionId
@@ -4875,6 +4893,8 @@ async function executeWithFallback(
     if (resolution?.migrated) {
       clearPiStickyQuotaRetries(options.storagePath, sessionId)
     }
+    const again = resolution ? undefined : await chooseAgainIfFreed()
+    if (again) return again
     if (!resolution && incompleteQuotaPool) {
       const error = new Error(
         'Sticky-balanced routing is waiting for current OAuth quota snapshots',
@@ -5697,6 +5717,8 @@ async function executeWithFallback(
         if (!(main instanceof PiNativeQuotaPolicyRefusal)) return main
       }
     }
+    const again = await chooseAgainIfFreed()
+    if (again) return again
     const current =
       snapshot.mode === 'claustrum' ? await vaultRefusalSnapshot() : snapshot
     const usedUp = native.usedUpAccounts(current, options.model.id)

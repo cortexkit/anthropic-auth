@@ -1079,6 +1079,10 @@ test.each([
           ...(paid ? ['Bearer synthetic-native-paid-key'] : []),
         ])
         expect(result.stopReason).toBe(paid ? 'stop' : 'error')
+        if (provedBefore)
+          expect(result.errorMessage).toMatch(
+            /This turn has stopped\. The earliest reset is .*The plugin’s last usage check found the included limit used up\./,
+          )
       } finally {
         spy.mockRestore()
         await lifetime.finish()

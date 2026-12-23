@@ -62,6 +62,7 @@ async function waitForReset(
   resetAt: number | undefined,
   signal: AbortSignal | undefined,
   options: PiQuotaWaitOptions,
+  showReset: boolean,
 ) {
   signal?.throwIfAborted()
   const set = options.setTimeout ?? globalThis.setTimeout
@@ -70,7 +71,7 @@ async function waitForReset(
   const time = formatPiQuotaTime(when)
   try {
     options.setWorkingMessage?.(
-      `Checking account availability in ${Math.max(1, Math.ceil(delayMs / 60_000))} min (reset at ${time} UTC) · Esc to cancel`,
+      `Checking account availability in ${Math.max(1, Math.ceil(delayMs / 60_000))} min${showReset ? ` (reset at ${time} UTC)` : ''} · Esc to cancel`,
     )
     await new Promise<void>((resolve, reject) => {
       const abort = () => {
@@ -164,6 +165,7 @@ export async function withPiQuotaWait(input: {
         hold?.resetAt ?? refusal?.timing.resetAt,
         input.signal,
         options,
+        !refusal?.timing.unreadAccount,
       )
     input.signal?.throwIfAborted()
     let next: Response | undefined
@@ -194,6 +196,7 @@ export async function withPiQuotaWait(input: {
       {
         resetAt:
           latest?.timing.resetAt ?? refusal?.timing.resetAt ?? hold?.resetAt,
+        unreadAccount: (latest ?? refusal)?.timing.unreadAccount,
         limitName: latest?.timing.limitName ?? refusal?.timing.limitName,
         retryAfterSeconds: undefined,
       },
