@@ -1070,7 +1070,13 @@ export class PiNativeRuntime {
       model,
       signal,
       fetchQuota: (accountId, checkSignal) =>
-        runtime.fetchQuota(accountId, fetchPiOAuth, checkSignal),
+        runtime.fetchQuota(
+          accountId,
+          fetchPiOAuth,
+          checkSignal,
+          undefined,
+          'admission',
+        ),
     })
   }
 

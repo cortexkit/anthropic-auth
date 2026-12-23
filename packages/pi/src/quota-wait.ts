@@ -3,6 +3,7 @@ import {
   clampHostRetryMs,
   createQuotaRefusalResponse,
   hostRetryResponse,
+  MAX_HOST_RETRY_MS,
   quotaRefusalDetails,
   type RoutingChoice,
   resetWaitDelayMs,
@@ -86,6 +87,23 @@ async function waitForReset(
   } finally {
     options.setWorkingMessage?.()
   }
+}
+
+/**
+ * A refusal whose earliest reset lies beyond the longest ordinary wait: stop
+ * the turn at once, because checking again after that wait can't help.
+ */
+export function refuseDistantReset(response: Response, now = Date.now()) {
+  const refusal = quotaRefusalDetails(response)
+  const resetAt = refusal?.timing.resetAt
+  if (!refusal || resetAt === undefined || resetAt - now <= MAX_HOST_RETRY_MS)
+    return response
+  return createQuotaRefusalResponse(
+    refusal.reason,
+    { ...refusal.timing, retryAfterSeconds: undefined },
+    now,
+    { retry: 'manual', providerLimitNames: refusal.providerLimitNames },
+  )
 }
 
 /**

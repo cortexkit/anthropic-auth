@@ -802,11 +802,14 @@ for (const mode of ['main-first', 'fallback-first'] as const) {
     deferCleanup(() => {
       setSystemTime()
     })
-    // The saved reading is stale now, and the window has not reset yet.
+    // The saved reading is stale now, and the window has not reset yet. The
+    // other login serves meanwhile, so the check runs beside a request.
     setSystemTime(new Date(Date.now() + 15 * 60_000))
     expect((await send()).status).toBe(200)
-    expect(sent).toHaveLength(3)
-    expect(sent[2]).toBe(sent[0])
+    await Bun.sleep(50)
+    expect((await send()).status).toBe(200)
+    expect(sent).toHaveLength(4)
+    expect(sent[3]).toBe(sent[0])
   })
 }
 
@@ -3331,10 +3334,15 @@ test('Pi never sends a hand-padded stored paid key', async () => {
     contextWindow: 1_000_000,
     maxTokens: 128_000,
   }
+  const SONNET_MODEL: Model<Api> = {
+    ...FABLE,
+    id: 'claude-sonnet-5-5',
+    name: 'Sonnet',
+  }
   const OPUS: Model<Api> = { ...FABLE, id: 'claude-opus-5-5', name: 'Opus' }
   const MODES = ['main-first', 'fallback-first', 'sticky-balanced'] as const
   type LimitMode = (typeof MODES)[number]
-  type LimitWindow = '5h' | '7d' | '7d_fable' | '7d_oi'
+  type LimitWindow = '5h' | '7d' | '7d_fable' | '7d_oi' | '7d_sonnet'
   const BACKUP = 'sk-ant-oat01-limit-backup'
 
   // The same two logins held by the credential vault.
@@ -3382,12 +3390,17 @@ test('Pi never sends a hand-padded stored paid key', async () => {
       vault?: boolean
       window: LimitWindow
       value: string
+      /** The second login has no reading. */
+      unread?: boolean
+      resetInMs?: number
       settings?: Record<string, unknown>
     },
   ) {
     recordQuotaPauses()
     const { directory, storagePath } = await ownDirectory('pi-included-limit-')
-    const resetSeconds = Math.ceil(Date.now() / 1000) + 3 * 24 * 3600
+    const resetSeconds =
+      Math.ceil(Date.now() / 1000) +
+      (options.resetInMs ?? 3 * 24 * 3_600_000) / 1000
     const resetsAt = new Date(resetSeconds * 1000).toISOString()
     const quota = (
       left: Partial<Record<LimitWindow, number>> = {},
@@ -3411,6 +3424,16 @@ test('Pi never sends a hand-padded stored paid key', async () => {
             title: 'Fable',
             modelName: 'Fable',
           },
+          ...(left['7d_sonnet'] === undefined
+            ? []
+            : [
+                {
+                  ...row('7d_sonnet'),
+                  id: 'claude-weekly-scoped-sonnet',
+                  title: 'Sonnet only',
+                  modelName: 'Sonnet',
+                },
+              ]),
         ],
       }
     }
@@ -3427,7 +3450,7 @@ test('Pi never sends a hand-padded stored paid key', async () => {
                 access: BACKUP,
                 refresh: 'backup-refresh',
                 expires: Date.now() + 3_600_000,
-                quota: quota(),
+                ...(!options.unread && { quota: quota() }),
               },
             ],
       },
@@ -3456,6 +3479,7 @@ test('Pi never sends a hand-padded stored paid key', async () => {
       const service = await native.service()
       await service.vault.refresh()
       for (const { id } of (await service.read()).accounts) {
+        if (options.unread && id !== 'main') continue
         const receipt = await service.authorizeVault(id)
         expect(
           await service.vault.publish(receipt, {
@@ -3467,6 +3491,7 @@ test('Pi never sends a hand-padded stored paid key', async () => {
     const served: string[] = []
     const polls: string[] = []
     let pollStatus: number | undefined
+    let hangs: string | undefined
     let pollLeft: Partial<Record<LimitWindow, number>> = {}
     let fullLogin: string | undefined
     useFetch(async (url, init) => {
@@ -3474,6 +3499,14 @@ test('Pi never sends a hand-padded stored paid key', async () => {
       const login = bearer.includes(BACKUP) ? 'fallback' : 'main'
       if (url.includes('/api/oauth/usage')) {
         polls.push(login)
+        if (hangs === login)
+          return new Promise<Response>((_, reject) =>
+            init?.signal?.addEventListener(
+              'abort',
+              () => reject(init.signal?.reason),
+              { once: true },
+            ),
+          )
         if (pollStatus)
           return new Response('unavailable', { status: pollStatus })
         const left = login === 'main' ? pollLeft : {}
@@ -3605,6 +3638,10 @@ test('Pi never sends a hand-padded stored paid key', async () => {
       failPolls: (status: number) => {
         pollStatus = status
       },
+      useUpMain: () => publishPoll('main', { '7d': 0 }),
+      hangPolls: (login: string) => {
+        hangs = login
+      },
     }
   }
 
@@ -3666,12 +3703,17 @@ test('Pi never sends a hand-padded stored paid key', async () => {
           storagePath: f.storagePath,
           streamOptions: { sessionId: SESSION },
         })
-        expect(response.status).toBe(429)
         const { error } = (await response.json()) as {
           error: { message: string }
         }
+        // The ordered modes stop at once, because no 15-minute wait can reach
+        // this reset. Sticky-balanced still checks again after one.
+        const waits = mode === 'sticky-balanced'
+        expect(response.status).toBe(waits ? 429 : 412)
         expect(error.message).toMatch(
-          /^No Claude account has room for this request( \(weekly limit or your quota floor\))?\. The earliest reset is \d\d:\d\d UTC \(in 7[23] h\)\. Retrying every 15 minutes\. Claude’s last reply showed the included limit used up\./,
+          waits
+            ? /^No Claude account has room for this request( \(weekly limit or your quota floor\))?\. The earliest reset is \d\d:\d\d UTC \(in 7[23] h\)\. Retrying every 15 minutes\. Claude’s last reply showed the included limit used up\./
+            : /^No Claude account has room for this request( \(weekly limit or your quota floor\))?\. This turn has stopped\. The earliest reset is \d\d:\d\d UTC \(in 7[23] h\)\. Send the message again after \d\d:\d\d UTC\. Claude’s last reply showed the included limit used up\./,
         )
         expect(error.message).toContain('weekly')
         expect(f.served).toEqual(['main'])
@@ -3679,6 +3721,26 @@ test('Pi never sends a hand-padded stored paid key', async () => {
         await Bun.sleep(5)
         await f.publishPoll('main', { '7d': 80 })
         expect((await f.attempt(SESSION)).logins).toEqual(['main'])
+      })
+
+  for (const mode of MODES)
+    for (const minutes of [14, 60])
+      test(`Pi waits in the turn only for a reset that the wait can reach (${mode}, ${minutes} minutes)`, async () => {
+        const f = await limitSetup(mode, {
+          window: '5h',
+          value: '1.0',
+          single: true,
+          resetInMs: minutes * 60_000,
+        })
+        await f.attempt(SESSION)
+        const { logins, show } = await f.attempt(SESSION)
+        expect(logins).toEqual([])
+        if (minutes === 14 || mode === 'sticky-balanced')
+          expect(show).toMatch(/waits \d+ ms/)
+        else {
+          expect(show).not.toContain('waits')
+          expect(show).toContain('This turn has stopped. The earliest reset is')
+        }
       })
 
   for (const mode of MODES)
@@ -3728,6 +3790,93 @@ test('Pi never sends a hand-padded stored paid key', async () => {
         expect(log).toEqual(['1: refused', '4: refused', '6: main'])
       })
 
+  for (const proof of ['reply', 'check'] as const)
+    for (const vault of [false, true])
+      test(`Pi a Sonnet limit shown used up by a ${proof} moves the chat for good (${vault ? 'vault' : 'local'})`, async () => {
+        const f = await limitSetup('sticky-balanced', {
+          window: proof === 'reply' ? '7d_sonnet' : '5h',
+          value: proof === 'reply' ? '1.0' : '0.5',
+          vault,
+        })
+        const first = await f.attempt(SESSION, SONNET_MODEL)
+        if (proof === 'check') {
+          await Bun.sleep(5)
+          await f.publishPoll(first.logins[0], { '7d_sonnet': 0 })
+        }
+        const other = first.logins[0] === 'main' ? 'fallback' : 'main'
+        for (let i = 0; i < 2; i++)
+          expect((await f.attempt(SESSION, SONNET_MODEL)).show).toBe(other)
+      })
+
+  for (const vault of [false, true])
+    test(`Pi sticky-balanced takes the free login while usage checks fail (${vault ? 'vault' : 'local'})`, async () => {
+      movableClock()
+      const f = await limitSetup('sticky-balanced', {
+        window: '7d',
+        value: '1.0',
+        vault,
+      })
+      await f.attempt(SESSION)
+      f.failPolls(403)
+      for (const minute of [6, 7]) {
+        offsetMs = minute * 60_000
+        expect((await f.attempt(SESSION)).show).toBe('fallback')
+      }
+    })
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    for (const setting of ['default', 'on'])
+      test(`Pi a login without a reading takes over unless sticky-balanced must not guess (${mode}, ${setting})`, async () => {
+        const f = await limitSetup(mode, {
+          window: '7d',
+          value: '1.0',
+          unread: true,
+          settings: { quota_fail_closed_on_unknown_quota: setting },
+        })
+        f.failPolls(403)
+        // Until every login has a reading, sticky-balanced places no chat.
+        if (mode === 'sticky-balanced') await f.useUpMain()
+        else expect((await f.attempt(SESSION)).show).toBe('main')
+        const { show } = await f.attempt(SESSION)
+        if (mode === 'sticky-balanced' && setting === 'on')
+          expect(show).toContain('waiting for current OAuth quota snapshots')
+        else expect(show).toBe('fallback')
+      })
+
+  for (const vault of [false, true])
+    test(`Pi a refusal names no reset when the other login only lacks a reading (${vault ? 'vault' : 'local'})`, async () => {
+      const f = await limitSetup('main-first', {
+        window: '7d',
+        value: '1.0',
+        unread: true,
+        vault,
+        settings: { killswitch_enabled: true },
+      })
+      f.failPolls(403)
+      expect((await f.attempt(SESSION)).show).toBe('main')
+      const { show } = await f.attempt(SESSION)
+      expect(show).toStartWith('refused: ')
+      expect(show).toContain(
+        'The usage of another account could not be read, so it is not known when that one can serve.',
+      )
+      expect(show).toContain('Reset time is unknown.')
+      expect(show).not.toContain('earliest reset')
+    })
+
+  for (const mode of MODES)
+    test(`Pi a hanging check does not delay a request that another login can serve (${mode})`, async () => {
+      movableClock()
+      const f = await limitSetup(mode, { window: '7d', value: '1.0' })
+      const [usedUp = ''] = (await f.attempt(SESSION)).logins
+      const other = usedUp === 'main' ? 'fallback' : 'main'
+      offsetMs = 6 * 60_000
+      f.hangPolls(usedUp)
+      const start = performance.now()
+      expect((await f.attempt(SESSION)).show).toBe(other)
+      expect(performance.now() - start).toBeLessThan(5_000)
+      expect(f.polls.filter((login) => login === usedUp)).toHaveLength(1)
+    })
+
   test('Pi a failed check leaves the login blocked', async () => {
     movableClock()
     const f = await limitSetup('main-first', {
@@ -3738,6 +3887,8 @@ test('Pi never sends a hand-padded stored paid key', async () => {
     })
     await f.attempt(SESSION)
     f.failPolls(403)
+    const fetchQuota = spyOn(await f.native.service(), 'fetchQuota')
+    deferCleanup(() => fetchQuota.mockRestore())
     for (const [minute, checks] of [
       [6, 1],
       [9, 1],
@@ -3747,6 +3898,9 @@ test('Pi never sends a hand-padded stored paid key', async () => {
       expect((await f.attempt(SESSION)).logins).toEqual([])
       expect(f.polls).toHaveLength(checks)
     }
+    // As a request's own check, it may be answered by the vault's quota monitor.
+    expect(fetchQuota).toHaveBeenCalled()
+    for (const args of fetchQuota.mock.calls) expect(args[4]).toBe('admission')
   })
 
   for (const mode of ['main-first', 'sticky-balanced'] as const)

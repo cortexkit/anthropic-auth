@@ -1047,21 +1047,9 @@ test.each([
         },
       )
       try {
-        const cancel = new AbortController()
-        const result = await streamCortexKitAnthropic(
-          model,
-          context,
-          { apiKey: 'synthetic-host-access', signal: cancel.signal },
-          undefined,
-          {
-            // A refusal with a known reset waits. End that wait at once.
-            setTimeout: (() => {
-              queueMicrotask(() => cancel.abort())
-              return 0
-            }) as unknown as typeof setTimeout,
-            clearTimeout: () => {},
-          },
-        ).result()
+        const result = await streamCortexKitAnthropic(model, context, {
+          apiKey: 'synthetic-host-access',
+        }).result()
         // The cached zero proves main used up, and backoff keeps the key's own
         // check from running, so neither is sent.
         const provedBefore = scenario === 'backoff with cached zero'
@@ -1090,9 +1078,7 @@ test.each([
             : ['Bearer sk-ant-oat01-synthetic-native-main-access']),
           ...(paid ? ['Bearer synthetic-native-paid-key'] : []),
         ])
-        expect(result.stopReason).toBe(
-          paid ? 'stop' : provedBefore ? 'aborted' : 'error',
-        )
+        expect(result.stopReason).toBe(paid ? 'stop' : 'error')
       } finally {
         spy.mockRestore()
         await lifetime.finish()

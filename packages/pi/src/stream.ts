@@ -71,6 +71,7 @@ import {
   getUseExtraUsage,
   getWaitForReset,
   hasCacheDiagnosticsBeta,
+  hasUnreadAccount,
   hostRetryHeaders,
   hostRetryResponse,
   isCache1hPersistentlyEnabled,
@@ -134,6 +135,7 @@ import {
   RoutingRefusalError,
   raceWithSignal,
   readSessionCachePolicy,
+  readThreeWayBoolean,
   reportAnthropicBillingFailure,
   reportRoutingResponse,
   reportSessionCacheTouch,
@@ -229,6 +231,7 @@ import {
   markPiAccountHold,
   markPiSendFailure,
   type PiQuotaWaitOptions,
+  refuseDistantReset,
   withPiQuotaWait,
 } from './quota-wait.ts'
 import {
@@ -717,7 +720,7 @@ function getPiRoutingServices(
   const quotas = quotaManager
   const getUsableFallbackAccounts = async (
     current: AccountStorage,
-    options: { modelId?: string } = {},
+    options: { modelId?: string; afterRefusal?: boolean } = {},
   ) => {
     const snapshot = await native.view()
     const accounts = new Map(
@@ -747,6 +750,10 @@ function getPiRoutingServices(
         )
       if (
         needsProbe &&
+        // The check of a used-up login ran before or runs beside this request.
+        // After a refusal, that login may be the last one left.
+        (options.afterRefusal ||
+          !native.includedLimitBlocker(view, snapshot, options.modelId)) &&
         quotas.isFallbackStale(
           account.id,
           undefined,
@@ -4001,8 +4008,19 @@ async function executeWithFallback(
     await refreshRoutingSnapshot()
     const mainEntry = quotaManager.getMain(mainAccountId)
     let mainQuota = mainEntry?.quota
+    // The check of a used-up login ran before or runs beside this request.
+    // After a refusal, that login may be the last one left.
+    const usedUp = (id: string) => {
+      const account = accountView(id)
+      return (
+        !migrating &&
+        !!account &&
+        !!native.includedLimitBlocker(account, snapshot, modelId)
+      )
+    }
     if (
       primaryAvailable() &&
+      !usedUp(STICKY_ROUTING_MAIN_ACCOUNT_ID) &&
       !stickyQuotaAdmissionIsFresh(
         mainEntry?.quota,
         storage,
@@ -4021,6 +4039,7 @@ async function executeWithFallback(
     }
     const usableFallbacks = await getUsableFallbackAccounts(storage, {
       modelId,
+      afterRefusal: migrating,
     })
     const usableById = new Map(
       usableFallbacks.map((account) => [account.id, account]),
@@ -4043,6 +4062,7 @@ async function executeWithFallback(
       let accountQuota =
         quotaManager.getFallback(account.id, account)?.quota ?? account.quota
       if (
+        !usedUp(account.id) &&
         !stickyQuotaAdmissionIsFresh(accountQuota, storage, Date.now(), modelId)
       ) {
         try {
@@ -4073,15 +4093,18 @@ async function executeWithFallback(
     const availableRoutes = allRoutes.filter((route) => routeReady(route.id))
     // Used-up limits stand at 0% here, so holds, moves and refusals treat them
     // like any other exhausted window.
+    const usedUpAccountIds = new Set<string>()
     for (const route of availableRoutes) {
       const account = accountView(route.id)
-      if (account)
-        route.quota = native.decisionQuota(
-          account,
-          snapshot,
-          modelId,
-          route.quota,
-        )
+      if (!account) continue
+      if (native.includedLimitBlocker(account, snapshot, modelId, route.quota))
+        usedUpAccountIds.add(route.id)
+      route.quota = native.decisionQuota(
+        account,
+        snapshot,
+        modelId,
+        route.quota,
+      )
     }
     const retainAccountIds = new Set(
       availableRoutes.flatMap((route) => {
@@ -4170,10 +4193,18 @@ async function executeWithFallback(
           killswitchPassesPolicy(policyQuota, storage, accountId, modelId)
         const passes =
           passesKillswitch &&
-          (quotaState.kind === 'unknown' ||
-            (quotaSnapshotPassesPolicy(quotaState.quota, storage) &&
+          (quotaState.kind === 'unknown'
+            ? // As in the ordered modes, a login without a reading may take
+              // over from a used-up one unless the person forbids it.
+              !usedUpAccountIds.size ||
+              quotaObservationIsFresh(route.quota, modelId) ||
+              !readThreeWayBoolean(
+                storage.quota?.failClosedOnUnknownQuota,
+                false,
+              )
+            : quotaSnapshotPassesPolicy(quotaState.quota, storage) &&
               (route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID ||
-                usableIds.has(route.id))))
+                usableIds.has(route.id)))
         return passes
           ? [
               {
@@ -4185,7 +4216,12 @@ async function executeWithFallback(
           : []
       },
     )
-    return { allRoutes: availableRoutes, candidates, retainAccountIds }
+    return {
+      allRoutes: availableRoutes,
+      candidates,
+      retainAccountIds,
+      usedUpAccountIds,
+    }
   }
 
   async function pollPrimaryQuota(afterRefusal: boolean) {
@@ -4350,6 +4386,7 @@ async function executeWithFallback(
     const useExtraUsage = getUseExtraUsage(storage)
     const usableOAuth = await getUsableFallbackAccounts(storage, {
       modelId: options.model.id,
+      afterRefusal: refusedOAuth.size > 0,
     })
     const usableOAuthById = new Map(
       usableOAuth.map((account) => [account.id, account]),
@@ -4817,6 +4854,7 @@ async function executeWithFallback(
       affinityModelId: options.model.id,
       // Keep an existing route after a temporary quota poll failure, but do not
       // choose a new balanced route until the account pool has current quota data.
+      // A used-up login can't keep the route, so then the choice doesn't wait.
       candidates: advisedAccountId
         ? routes.allRoutes
             .filter((route) => route.id === advisedAccountId)
@@ -4825,12 +4863,13 @@ async function executeWithFallback(
               order: route.order,
               quota: route.quota ?? { kind: 'unknown' as const },
             }))
-        : incompleteQuotaPool
+        : incompleteQuotaPool && !routes.usedUpAccountIds.size
           ? []
           : routes.candidates,
       retainAccountIds: advisedAccountId
         ? new Set([advisedAccountId])
         : routes.retainAccountIds,
+      usedUpAccountIds: routes.usedUpAccountIds,
       ...(advisedAccountId && { routingAccountId: advisedAccountId }),
       ...(!advisedAccountId && { excludeAccountIds }),
       accountIdentities: vaultAccountIdentities(),
@@ -4872,7 +4911,11 @@ async function executeWithFallback(
         })
       }
       const usedUp = native.usedUpAccounts(snapshot, options.model.id)
-      const usedUpReason = describeUsedUpAccounts([...usedUp.values()])
+      const unreadAccount = hasUnreadAccount(snapshot, usedUp)
+      const usedUpReason = describeUsedUpAccounts(
+        [...usedUp.values()],
+        unreadAccount,
+      )
       const reauth = createNativeLocalNoRouteError({
         snapshot: {
           ...snapshot,
@@ -4908,6 +4951,7 @@ async function executeWithFallback(
         storage,
         sessionId,
         modelId: options.model.id,
+        unreadAccount,
         waitForReset,
       })
     }
@@ -5475,6 +5519,7 @@ async function executeWithFallback(
               modelId: options.model.id,
               candidates: routes.candidates,
               retainAccountIds: routes.retainAccountIds,
+              usedUpAccountIds: routes.usedUpAccountIds,
               accountIdentities: vaultAccountIdentities(),
               storage,
               inputBytes: initialInputBytes,
@@ -5664,22 +5709,32 @@ async function executeWithFallback(
     if (usedUp.size && (options.laneStart || sdkWarm))
       throw orderedQuotaRefusal ?? new PiNativeQuotaPolicyRefusal()
     const waitForReset = getWaitForReset(storage) && !advice
+    const refuse = (response: Response) =>
+      usedUp.size && !getWaitForReset(storage)
+        ? refuseDistantReset(response)
+        : response
     if (snapshot.mode === 'claustrum') {
       const exhausted = new Map<string, StickyQuotaBlocker>([
         ...providerBlockers,
         ...usedUp,
       ])
-      return createNativeVaultNoRouteResponse({
-        snapshot: current,
-        modelId: options.model.id,
-        sessionId: options.streamOptions?.sessionId,
-        providerBlockers: [...exhausted.values()],
-        exhaustedIds: new Set(usedUp.keys()),
-        fallbackToProviderExhaustion: true,
-        waitForReset,
-      })
+      return refuse(
+        createNativeVaultNoRouteResponse({
+          snapshot: current,
+          modelId: options.model.id,
+          sessionId: options.streamOptions?.sessionId,
+          providerBlockers: [...exhausted.values()],
+          exhaustedIds: new Set(usedUp.keys()),
+          fallbackToProviderExhaustion: true,
+          waitForReset,
+        }),
+      )
     }
-    const usedUpReason = describeUsedUpAccounts([...usedUp.values()])
+    const unreadAccount = hasUnreadAccount(snapshot, usedUp)
+    const usedUpReason = describeUsedUpAccounts(
+      [...usedUp.values()],
+      unreadAccount,
+    )
     const reauth = createNativeLocalNoRouteError({
       snapshot,
       modelId: options.model.id,
@@ -5692,7 +5747,7 @@ async function executeWithFallback(
       sessionId: options.streamOptions?.sessionId,
       waitForReset,
     })
-    if (usedUpResponse) return usedUpResponse
+    if (usedUpResponse) return refuse(usedUpResponse)
     const readings = snapshot.accounts.flatMap((account) => {
       if (account.type !== 'oauth' || !nativeAccountCanServe(account)) return []
       // Main's reading explains the refusal only when its included limit does.
@@ -5701,20 +5756,23 @@ async function executeWithFallback(
       const quota = native.decisionQuota(account, snapshot, options.model.id)
       return quota ? [{ account, quota }] : []
     })
-    return createStickyNoRouteResponse({
-      routeQuotas: readings.map(({ quota }) => quota),
-      routeIdentities: readings.map(({ account }) => account.accountIdentity),
-      routeAccountIds: readings.map(({ account }) => account.id),
-      storage,
-      routingMode: primaryBlocked ? routingMode : undefined,
-      sessionId: options.streamOptions?.sessionId,
-      modelId: options.model.id,
-      providerLimitNames: Array.from(
-        providerBlockers.values(),
-        (blocker) => blocker.limitName,
-      ),
-      waitForReset,
-    })
+    return refuse(
+      createStickyNoRouteResponse({
+        routeQuotas: readings.map(({ quota }) => quota),
+        routeIdentities: readings.map(({ account }) => account.accountIdentity),
+        routeAccountIds: readings.map(({ account }) => account.id),
+        storage,
+        routingMode: primaryBlocked ? routingMode : undefined,
+        sessionId: options.streamOptions?.sessionId,
+        modelId: options.model.id,
+        providerLimitNames: Array.from(
+          providerBlockers.values(),
+          (blocker) => blocker.limitName,
+        ),
+        unreadAccount,
+        waitForReset,
+      }),
+    )
   }
   if (!primaryAvailable() || primaryUsage?.blocked || primaryConfirmedBlocked)
     return withoutPrimary()
