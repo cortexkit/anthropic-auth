@@ -1001,7 +1001,7 @@ for (const kind of ['Prime', 'keep-warm', 'lane start'] as const) {
 }
 
 for (const mode of ['main-first', 'fallback-first'] as const) {
-  test(`Pi ${mode} with extra usage off lets main refuse before a positive-floor paid fallback`, async () => {
+  test(`Pi ${mode} with extra usage off sends no request to a used-up main before the paid key`, async () => {
     const { run, poll } = await orderedExtraFixture({
       mode,
       paid: true,
@@ -1023,11 +1023,8 @@ for (const mode of ['main-first', 'fallback-first'] as const) {
     const response = await run()
     expect(response.status).toBe(200)
     await response.body?.cancel()
-    expect(trace).toEqual([
-      `Bearer ${MAIN_ACCESS}`,
-      'poll',
-      `Bearer ${PAID_KEY}`,
-    ])
+    // The key opens on its own fresh check. Main stays unsent.
+    expect(trace).toEqual(['poll', `Bearer ${PAID_KEY}`])
   })
   for (const blockedBy of ['overage refusal', 'positive floor'] as const) {
     test(`Pi ${mode} uses the paid key with fresh proof when main is blocked by ${blockedBy}`, async () => {
@@ -3320,3 +3317,478 @@ test('Pi never sends a hand-padded stored paid key', async () => {
   expect(paidRequests).toEqual([])
   expectQuotaPollGaps(quotaPauses)
 })
+
+/**
+ * With extra usage off, proof that an included limit is used up keeps later
+ * requests off that login, wherever the proof came from. The cases for the
+ * plain local logins with the 5-hour and weekly limits stand further up.
+ */
+{
+  const FABLE: Model<Api> = {
+    ...model,
+    id: 'claude-fable-5-1',
+    name: 'Fable',
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
+  }
+  const OPUS: Model<Api> = { ...FABLE, id: 'claude-opus-5-5', name: 'Opus' }
+  const MODES = ['main-first', 'fallback-first', 'sticky-balanced'] as const
+  type LimitMode = (typeof MODES)[number]
+  type LimitWindow = '5h' | '7d' | '7d_fable' | '7d_oi'
+  const BACKUP = 'sk-ant-oat01-limit-backup'
+
+  // The same two logins held by the credential vault.
+  async function enrollVault(directory: string) {
+    const tokenPath = join(directory, 'pi-enrollment.json')
+    process.env.PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE = tokenPath
+    await writeFile(
+      tokenPath,
+      JSON.stringify({ token: '01'.repeat(32), token_generation: 1 }),
+      { mode: 0o600 },
+    )
+  }
+  function vaultClient(single?: boolean): NativeCustodyClient {
+    const rows = [
+      row('oauth:anthropic', fixtureAccountIdentity('main')),
+      ...(single
+        ? []
+        : [row('oauth:anthropic:backup', fixtureAccountIdentity('backup'))]),
+    ]
+    return {
+      listScoped: async () => ({
+        rows,
+        view: `view-limit-${rows.length}`,
+        grants: undefined,
+        grantTuples: undefined,
+      }),
+      getScoped: async ({ credentialId }) => ({
+        credentialId,
+        accountId: fixtureAccountIdentity(
+          credentialId.endsWith('backup') ? 'backup' : 'main',
+        ),
+        material: credentialId.endsWith('backup') ? BACKUP : MAIN_ACCESS,
+        recordVersion: 1,
+        expiresAtMs: Date.now() + 3_600_000,
+      }),
+      reportAuthFailureScoped: async () => {},
+      close: () => {},
+    }
+  }
+
+  async function limitSetup(
+    mode: LimitMode,
+    options: {
+      single?: boolean
+      vault?: boolean
+      window: LimitWindow
+      value: string
+      settings?: Record<string, unknown>
+    },
+  ) {
+    recordQuotaPauses()
+    const { directory, storagePath } = await ownDirectory('pi-included-limit-')
+    const resetSeconds = Math.ceil(Date.now() / 1000) + 3 * 24 * 3600
+    const resetsAt = new Date(resetSeconds * 1000).toISOString()
+    const quota = (
+      left: Partial<Record<LimitWindow, number>> = {},
+    ): OAuthQuotaSnapshot => {
+      const checkedAt = Date.now()
+      const row = (name: LimitWindow) => ({
+        checkedAt,
+        remainingPercent: left[name] ?? 50,
+        usedPercent: 100 - (left[name] ?? 50),
+        resetsAt,
+      })
+      return {
+        source: 'poll',
+        checkedAt,
+        five_hour: row('5h'),
+        seven_day: row('7d'),
+        scoped: [
+          {
+            ...row('7d_fable'),
+            id: 'fable',
+            title: 'Fable',
+            modelName: 'Fable',
+          },
+        ],
+      }
+    }
+    await saveNativePiFixture(
+      {
+        version: 1,
+        quota: { mainQuota: quota() },
+        accounts: options.single
+          ? []
+          : [
+              {
+                id: 'backup',
+                type: 'oauth',
+                access: BACKUP,
+                refresh: 'backup-refresh',
+                expires: Date.now() + 3_600_000,
+                quota: quota(),
+              },
+            ],
+      },
+      storagePath,
+      { mainAccess: MAIN_ACCESS },
+    )
+    const settings = join(directory, 'settings.jsonc')
+    // use_extra_usage is left out, as in the report.
+    await writeFile(
+      settings,
+      JSON.stringify({
+        schema_version: 1,
+        routing_mode: mode,
+        quota_enabled: 'on',
+        refresh_enabled: false,
+        ...options.settings,
+      }),
+    )
+    process.env.ANTHROPIC_AUTH_SETTINGS_FILE = settings
+    if (options.vault) await enrollVault(directory)
+    const native = getPiNativeRuntime(
+      storagePath,
+      options.vault ? { connect: async () => vaultClient(options.single) } : {},
+    )
+    if (options.vault) {
+      const service = await native.service()
+      await service.vault.refresh()
+      for (const { id } of (await service.read()).accounts) {
+        const receipt = await service.authorizeVault(id)
+        expect(
+          await service.vault.publish(receipt, {
+            quota: { ...quota(), accountIdentity: receipt.accountIdentity },
+          }),
+        ).toBe(true)
+      }
+    }
+    const served: string[] = []
+    const polls: string[] = []
+    let pollStatus: number | undefined
+    let pollLeft: Partial<Record<LimitWindow, number>> = {}
+    let fullLogin: string | undefined
+    useFetch(async (url, init) => {
+      const bearer = authorizationOf(init)
+      const login = bearer.includes(BACKUP) ? 'fallback' : 'main'
+      if (url.includes('/api/oauth/usage')) {
+        polls.push(login)
+        if (pollStatus)
+          return new Response('unavailable', { status: pollStatus })
+        const left = login === 'main' ? pollLeft : {}
+        return Response.json({
+          five_hour: {
+            utilization: 100 - (left['5h'] ?? 50),
+            resets_at: resetsAt,
+          },
+          seven_day: {
+            utilization: 100 - (left['7d'] ?? 50),
+            resets_at: resetsAt,
+          },
+        })
+      }
+      if (!url.includes('/v1/messages'))
+        return new Response(null, { status: 503 })
+      served.push(login)
+      // Only the login that served first has used up its window.
+      fullLogin ??= login
+      const body = JSON.parse(String(init?.body))
+      const response = body.stream
+        ? eventStream(healthy('ok'))
+        : Response.json({
+            type: 'message',
+            content: [{ type: 'text', text: '1' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          })
+      response.headers.set('anthropic-ratelimit-unified-status', 'allowed')
+      const ids = [
+        '5h',
+        '7d',
+        ...(options.window.startsWith('7d_') ? [options.window] : []),
+      ]
+      for (const id of ids) {
+        const prefix = `anthropic-ratelimit-unified-${id}`
+        response.headers.set(`${prefix}-status`, 'allowed')
+        response.headers.set(
+          `${prefix}-utilization`,
+          login === fullLogin && id === options.window ? options.value : '0.5',
+        )
+        response.headers.set(`${prefix}-reset`, String(resetSeconds))
+      }
+      return response
+    })
+    let turn = 0
+    const attempt = async (sessionId: string, use = FABLE) => {
+      deferCleanup(() => sessionCacheActivity.forget(sessionId))
+      const before = served.length
+      const waits: string[] = []
+      const abort = new AbortController()
+      const result = await streamCortexKitAnthropic(
+        use,
+        {
+          ...context,
+          messages: [{ role: 'user', content: 'hello', timestamp: ++turn }],
+        },
+        { sessionId, signal: abort.signal },
+        undefined,
+        {
+          setWorkingMessage: (message) => {
+            if (message) waits.push(message)
+          },
+          // Pi waits for a reset inside the turn. Record it, then press Esc.
+          setTimeout: ((_run: () => void, ms: number) => {
+            waits.push(`waits ${ms} ms`)
+            queueMicrotask(() => abort.abort())
+            return 0
+          }) as unknown as typeof setTimeout,
+          clearTimeout: (() => {}) as unknown as typeof clearTimeout,
+        },
+        'agent-loop',
+      ).result()
+      await native.usagePublications.drain()
+      const logins = served.slice(before)
+      return {
+        logins,
+        show: logins.length
+          ? logins.join('>')
+          : `refused: ${[...waits, result.errorMessage].join(' | ')}`,
+      }
+    }
+    const idOf = (login?: string) => (login === 'main' ? 'main' : 'backup')
+    const stored = async (login?: string) =>
+      (await native.view()).accounts.find(
+        ({ id }) => (id === 'main') === (login === 'main'),
+      )?.quota
+    const publishPoll = async (
+      login: string | undefined,
+      left: Partial<Record<LimitWindow, number>>,
+    ) => {
+      const runtime = await native.service()
+      if (options.vault) {
+        const account = (await runtime.read()).accounts.find(
+          ({ id }) => (id === 'main') === (login === 'main'),
+        )
+        if (!account) throw new Error('no fixture login')
+        const receipt = await runtime.authorizeVault(account.id)
+        expect(
+          await runtime.vault.publish(receipt, {
+            quota: { ...quota(left), accountIdentity: receipt.accountIdentity },
+          }),
+        ).toBe(true)
+        return
+      }
+      const admitted = await runtime.authorizeLocal(idOf(login))
+      if (admitted.status !== 'usable') throw new Error('no fixture login')
+      expect(
+        await runtime.publishLocal(admitted.subject, {
+          quota: {
+            ...quota(left),
+            accountIdentity: admitted.binding.identity,
+          },
+        }),
+      ).toBe(true)
+    }
+    return {
+      native,
+      storagePath,
+      attempt,
+      stored,
+      publishPoll,
+      polls,
+      served,
+      resetSeconds,
+      setPollLeft: (left: typeof pollLeft) => {
+        pollLeft = left
+      },
+      failPolls: (status: number) => {
+        pollStatus = status
+      },
+    }
+  }
+
+  const SESSION = 'session-included-limit'
+
+  for (const vault of [false, true])
+    for (const mode of MODES)
+      for (const window of ['5h', '7d', '7d_fable', '7d_oi'] as const) {
+        if (!vault && !window.startsWith('7d_')) continue
+        test(`Pi a reply at the limit moves the next request (${vault ? 'vault' : 'local'}, ${mode}, ${window})`, async () => {
+          const f = await limitSetup(mode, { window, value: '1.0', vault })
+          const first = await f.attempt(SESSION)
+          expect(first.logins).toHaveLength(1)
+          const second = await f.attempt(SESSION)
+          expect(second.logins).toHaveLength(1)
+          expect(second.logins).not.toEqual(first.logins)
+          // A model limit stops only its model.
+          const opus = await f.attempt('session-other-model', OPUS)
+          if (!window.startsWith('7d_'))
+            expect(opus.logins).toEqual(second.logins)
+          else if (mode !== 'sticky-balanced')
+            expect(opus.logins).toEqual(first.logins)
+          expect(f.polls).toEqual([])
+        })
+      }
+
+  test('Pi 0.996 on an unnamed model limit does not move the session', async () => {
+    const f = await limitSetup('main-first', {
+      window: '7d_oi',
+      value: '0.996',
+    })
+    await f.attempt(SESSION)
+    expect((await f.attempt(SESSION)).logins).toEqual(['main'])
+  })
+
+  test('Pi with extra usage on, a reply at the limit changes nothing', async () => {
+    const f = await limitSetup('main-first', {
+      window: '7d',
+      value: '1.0',
+      settings: { use_extra_usage: true },
+    })
+    await f.attempt(SESSION)
+    expect((await f.attempt(SESSION)).logins).toEqual(['main'])
+  })
+
+  for (const vault of [false, true])
+    for (const mode of MODES)
+      test(`Pi one login: the refusal names the limit, its reset and the reply (${vault ? 'vault' : 'local'}, ${mode})`, async () => {
+        const f = await limitSetup(mode, {
+          window: '7d',
+          value: '1.0',
+          single: true,
+          vault,
+        })
+        await f.attempt(SESSION)
+        const response = await __executePiWithFallbackForTest({
+          model: FABLE,
+          context,
+          storagePath: f.storagePath,
+          streamOptions: { sessionId: SESSION },
+        })
+        expect(response.status).toBe(429)
+        const { error } = (await response.json()) as {
+          error: { message: string }
+        }
+        expect(error.message).toMatch(
+          /^No Claude account has room for this request( \(weekly limit or your quota floor\))?\. The earliest reset is \d\d:\d\d UTC \(in 7[23] h\)\. Retrying every 15 minutes\. Claude’s last reply showed the included limit used up\./,
+        )
+        expect(error.message).toContain('weekly')
+        expect(f.served).toEqual(['main'])
+        // A newer check with room ends it at once.
+        await Bun.sleep(5)
+        await f.publishPoll('main', { '7d': 80 })
+        expect((await f.attempt(SESSION)).logins).toEqual(['main'])
+      })
+
+  for (const mode of MODES)
+    test(`Pi wait_for_reset waits until the used-up limit resets (${mode})`, async () => {
+      const f = await limitSetup(mode, {
+        window: '7d',
+        value: '1.0',
+        single: true,
+        settings: { wait_for_reset: true },
+      })
+      await f.attempt(SESSION)
+      const second = await f.attempt(SESSION)
+      expect(second.logins).toEqual([])
+      const waited = Number(/waits (\d+) ms/.exec(second.show)?.[1])
+      expect(waited).toBeGreaterThan(71 * 3_600_000)
+    })
+
+  const realNow = Date.now.bind(Date)
+  // Installed before the runtime is built: it keeps a reference to Date.now.
+  let offsetMs = 0
+  const movableClock = () => {
+    offsetMs = 0
+    const clock = spyOn(Date, 'now').mockImplementation(
+      () => realNow() + offsetMs,
+    )
+    deferCleanup(() => clock.mockRestore())
+  }
+
+  for (const checks of ['on', 'off'] as const)
+    for (const mode of MODES)
+      test(`Pi a saved reset counts at the first message after the interval (${mode}, periodic checks ${checks})`, async () => {
+        movableClock()
+        const f = await limitSetup(mode, {
+          window: '7d',
+          value: '1.0',
+          single: true,
+          settings: { quota_enabled: checks },
+        })
+        await f.attempt(SESSION)
+        f.setPollLeft({ '7d': 100 })
+        const log: string[] = []
+        for (const minute of [1, 4, 6]) {
+          offsetMs = minute * 60_000
+          const { logins } = await f.attempt(SESSION)
+          log.push(`${minute}: ${logins[0] ?? 'refused'}`)
+        }
+        expect(log).toEqual(['1: refused', '4: refused', '6: main'])
+      })
+
+  test('Pi a failed check leaves the login blocked', async () => {
+    movableClock()
+    const f = await limitSetup('main-first', {
+      window: '7d',
+      value: '1.0',
+      single: true,
+      settings: { quota_enabled: 'off' },
+    })
+    await f.attempt(SESSION)
+    f.failPolls(403)
+    for (const [minute, checks] of [
+      [6, 1],
+      [9, 1],
+      [12, 2],
+    ] as const) {
+      offsetMs = minute * 60_000
+      expect((await f.attempt(SESSION)).logins).toEqual([])
+      expect(f.polls).toHaveLength(checks)
+    }
+  })
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    test(`Pi steady traffic does not postpone the usage check (${mode})`, async () => {
+      movableClock()
+      // The replies stay just below the limit, so only a check can prove it.
+      const f = await limitSetup(mode, { window: '7d_oi', value: '0.5' })
+      f.setPollLeft({ '7d': 0 })
+      const log: (string | undefined)[] = []
+      for (let minute = 0; minute <= 20; minute += 4) {
+        offsetMs = minute * 60_000
+        log.push((await f.attempt(SESSION, OPUS)).logins[0])
+        // Let a check that the reply started be recorded.
+        await Bun.sleep(100)
+      }
+      expect(log[0]).toBe('main')
+      expect(log.slice(3)).toEqual(['fallback', 'fallback', 'fallback'])
+    }, 20_000)
+
+  test('Pi shared routing may still name the login after a reply at the limit', async () => {
+    const f = await limitSetup('main-first', { window: '7d', value: '1.0' })
+    const globals = globalThis as Record<symbol, unknown>
+    const key = Symbol.for('cortexkit.routing')
+    const prior = globals[key]
+    deferCleanup(() => {
+      if (prior === undefined) delete globals[key]
+      else globals[key] = prior
+    })
+    await f.attempt(SESSION)
+    let answers = true
+    globals[key] = () => ({
+      accountFor: async () =>
+        answers
+          ? {
+              account_id: fixtureAccountIdentity('main'),
+              credential_id: 'local',
+            }
+          : null,
+      report: () => {},
+    })
+    expect((await f.attempt('session-routed')).logins).toEqual(['main'])
+    answers = false
+    expect((await f.attempt('session-unrouted')).logins).toEqual(['fallback'])
+  })
+}

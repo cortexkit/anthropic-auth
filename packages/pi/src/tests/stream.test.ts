@@ -5734,7 +5734,8 @@ describe('Pi API fallback routing helpers', () => {
         for await (const _event of stream) {
           // Drain the response before counting sends.
         }
-        const sends = warm ? !enabled : enabled || mode !== 'sticky-balanced'
+        // Without extra usage, a used-up included limit stops every request.
+        const sends = enabled && !warm
         expect(messages).toBe(sends ? 1 : 0)
         expect((await stream.result()).errorMessage === undefined).toBe(sends)
       } finally {

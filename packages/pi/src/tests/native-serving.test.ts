@@ -1047,9 +1047,24 @@ test.each([
         },
       )
       try {
-        const result = await streamCortexKitAnthropic(model, context, {
-          apiKey: 'synthetic-host-access',
-        }).result()
+        const cancel = new AbortController()
+        const result = await streamCortexKitAnthropic(
+          model,
+          context,
+          { apiKey: 'synthetic-host-access', signal: cancel.signal },
+          undefined,
+          {
+            // A refusal with a known reset waits. End that wait at once.
+            setTimeout: (() => {
+              queueMicrotask(() => cancel.abort())
+              return 0
+            }) as unknown as typeof setTimeout,
+            clearTimeout: () => {},
+          },
+        ).result()
+        // The cached zero proves main used up, and backoff keeps the key's own
+        // check from running, so neither is sent.
+        const provedBefore = scenario === 'backoff with cached zero'
         const paid =
           scenario === 'zero with future reset' ||
           scenario === 'a decision’s own poll after joining proves exhaustion'
@@ -1070,10 +1085,14 @@ test.each([
           )
         }
         expect(sends).toEqual([
-          'Bearer sk-ant-oat01-synthetic-native-main-access',
+          ...(provedBefore
+            ? []
+            : ['Bearer sk-ant-oat01-synthetic-native-main-access']),
           ...(paid ? ['Bearer synthetic-native-paid-key'] : []),
         ])
-        expect(result.stopReason).toBe(paid ? 'stop' : 'error')
+        expect(result.stopReason).toBe(
+          paid ? 'stop' : provedBefore ? 'aborted' : 'error',
+        )
       } finally {
         spy.mockRestore()
         await lifetime.finish()
@@ -1222,7 +1241,8 @@ for (const mode of ['main-first', 'fallback-first'] as const) {
       await response.text()
       expect(f.sends).toEqual([
         ...(mode === 'main-first' ? ['Bearer sk-ant-oat01-main-access'] : []),
-        `Bearer sk-ant-oat01-${evidence === 'poll' ? 'second' : 'first'}-ordered-fallback`,
+        // An old check still counts until its reset or a newer check.
+        `Bearer sk-ant-oat01-${evidence === 'poll' || evidence === 'stale poll' ? 'second' : 'first'}-ordered-fallback`,
       ])
     },
   )
