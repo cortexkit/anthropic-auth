@@ -11,6 +11,8 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - OpenCode 2.6.6 and later: when Claude's reply to a lane start from `/claude` has no text, OpenCode no longer sends up to two more full, paid requests and adds a stray message to the chat. The chat then shows "Cache warm-up finished.", which is not sent to Claude.
 - OpenCode: streamed replies use less computing time, because text and thinking no longer go through the check for tool names. (#935, thanks to @iceteaSA)
 - With the killswitch or a strict quota floor on, OpenCode 1 and Pi no longer refuse a message for 15 minutes just because the usage check of a free login had failed or was still running, for example right after the start. The message waits for that check or makes one itself. If the usage stays unknown, the refusal says so and names the time of the next check.
+- When CortexKit chooses the Claude login, idle chats on your second or a later login are now kept warm without setting a routing mode, also after a restart. Before, the next message after an idle hour paid for the whole conversation again.
+- Without CortexKit, a chat is also kept warm on the login that serves it while the login before it in your order has used up its 5-hour, weekly or model limit.
 
 ## 2.29.0
 

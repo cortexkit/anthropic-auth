@@ -60,6 +60,7 @@ import {
   claudeGatewayHeaderValues,
   claudeGatewayModelUrl,
   claudeGatewayStatusNotes,
+  commitRequestChange,
   confirmedRefusalLogin,
   createDumpResponseObserver,
   createEmptyStorage,
@@ -2557,6 +2558,17 @@ const anthropicAuthPlugin = async (
     router.setVaultSeed(snapshot.routingSeed)
     return { router, ...(accountIdentities && { accountIdentities }) }
   }
+  async function recordServedLogin(
+    sessionId: string,
+    accountId: string,
+    modelId: string | undefined,
+  ) {
+    try {
+      const { router } = await currentStickyRouting()
+      const snapshot = await nativeAccounts.read()
+      await router.recordServed({ sessionId, accountId, modelId, snapshot })
+    } catch {}
+  }
   // The runtime stores quota readings for the account and tokens used to fetch
   // them. QuotaManager caches those readings and when they were checked.
   // A failed poll supplies no exhaustion evidence and cannot prove that a
@@ -4210,6 +4222,13 @@ const anthropicAuthPlugin = async (
           : undefined,
         sessionId,
         modelId: modelId ? remapModelId(modelId) : undefined,
+        usedUpAccountIds:
+          snapshot &&
+          confirmedForegroundRefusals.usedUpAccounts(
+            snapshot,
+            modelId ? remapModelId(modelId) : undefined,
+            runtimeNow(),
+          ),
       })
     },
     // Prewarms carry an OAuth bearer: recheck the destination, no redirects.
@@ -9706,6 +9725,24 @@ const anthropicAuthPlugin = async (
                     'true'
                 )
                   trackAcceptedRequest(relayCacheAcceptance)
+                // Local order chose this login. Later choices and cache
+                // warm-ups must follow it.
+                if (
+                  relayAffinity &&
+                  !routingChoice &&
+                  !init?.signal?.aborted &&
+                  hasSharedRouting() &&
+                  getRoutingMode(currentStorage ?? null) !== 'sticky-balanced'
+                ) {
+                  const sessionId = relayAffinity
+                  commitRequestChange(() => {
+                    void recordServedLogin(
+                      sessionId,
+                      oauthAccountId,
+                      modelForIdentity,
+                    )
+                  })
+                }
                 usagePublications.publish(async (signal) => {
                   if (served.scopedAttempt)
                     await nativeAccounts.vault.publish(

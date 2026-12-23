@@ -75,9 +75,13 @@ export class PiCacheKeep {
     private readonly options: {
       storageId: (storagePath: string) => Promise<string>
       read: (storagePath: string) => Promise<NativeAccountSnapshot>
-      routing?: (storagePath: string) => {
+      routing?: (
+        storagePath: string,
+        modelId: string | undefined,
+      ) => {
         snapshot: NativeAccountSnapshot | undefined
         router?: StickySessionRouter
+        usedUpAccountIds?: { has(id: string): boolean }
       }
       persistence?: Partial<Pick<CacheKeepStoreOptions, 'root' | 'ownerOnly'>>
       liveness?: HolderLiveness
@@ -104,15 +108,13 @@ export class PiCacheKeep {
       ...managerOptions,
       peekRoutingAccount: (target, route) => {
         const session = this.sessions.get(route.sessionId)
+        const modelId = route.modelId ? remapModelId(route.modelId) : undefined
         const routing = this.options.routing?.(
           session?.storagePath ?? target.accountStoragePath ?? '',
+          modelId,
         )
         return routing
-          ? peekRoutingAccount({
-              ...routing,
-              ...route,
-              modelId: route.modelId ? remapModelId(route.modelId) : undefined,
-            })
+          ? peekRoutingAccount({ ...routing, ...route, modelId })
           : managerOptions.peekRoutingAccount?.(target, route)
       },
       onTargetChanged: (target) => {

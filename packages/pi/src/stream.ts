@@ -71,6 +71,7 @@ import {
   getUseExtraUsage,
   getWaitForReset,
   hasCacheDiagnosticsBeta,
+  hasSharedRouting,
   hostRetryHeaders,
   hostRetryResponse,
   isCache1hPersistentlyEnabled,
@@ -579,9 +580,6 @@ function piRoutingChoiceWasRemoved(
   )
 }
 
-const piHasRoutingAccessor = () =>
-  typeof Reflect.get(globalThis, Symbol.for('cortexkit.routing')) === 'function'
-
 // Bound a map by dropping its earliest-inserted keys.
 function setBoundedPiRemovals<V>(map: Map<string, V>, key: string, value: V) {
   map.delete(key)
@@ -1054,10 +1052,13 @@ const piCacheKeep = new PiCacheKeep(
         )
       ).storageId,
     read: (storagePath) => getPiNativeRuntime(storagePath).view(),
-    routing: (storagePath) => {
+    routing: (storagePath, modelId) => {
       const snapshot = peekPiNativeSnapshot(storagePath)
       return {
         snapshot,
+        usedUpAccountIds:
+          snapshot &&
+          getPiNativeRuntime(storagePath).usedUpAccounts(snapshot, modelId),
         router: snapshot?.routingPath
           ? stickyRouters.get(snapshot.routingPath)?.router
           : undefined,
@@ -1563,7 +1564,7 @@ async function sendAnthropicRequestAttempt(
   const removedLogin = (account: PiRoutingLogin) =>
     options.routingState?.overageRefused?.has(piTriedLoginKey(account)) ||
     (retryKey &&
-      piHasRoutingAccessor() &&
+      hasSharedRouting() &&
       piRemovedLoginKeys(
         retryKey,
         removalTurn,
@@ -3882,7 +3883,7 @@ async function executeWithFallback(
   if (
     routingSessionId &&
     step &&
-    (getRoutingMode(storage) === 'sticky-balanced' || piHasRoutingAccessor())
+    (getRoutingMode(storage) === 'sticky-balanced' || hasSharedRouting())
   )
     stickyQuotaRefusals.select(retryKey, options.model.id)
   const refusalScope = (account: PiRoutingLogin) =>
@@ -3892,7 +3893,7 @@ async function executeWithFallback(
     stickyQuotaRefusals.shouldLeave(refusalScope(account), options.now?.())
   // The turn whose removals this request shares.
   const removalTurn = piRemovalTurn(options.context)
-  const sharedRouting = !!routingSessionId && piHasRoutingAccessor()
+  const sharedRouting = !!routingSessionId && hasSharedRouting()
   const removedLogins = () =>
     piRemovedLoginKeys(retryKey, removalTurn, options.requestRemovedLogins)
   const wasRemoved = (account: PiRoutingLogin) =>
@@ -4350,16 +4351,33 @@ async function executeWithFallback(
     return true
   }
 
+  /** Later choices and cache warm-ups then follow the login local order chose. */
+  function recordServedLogin(sessionId: string, accountId: string) {
+    void getPiStickyRouter(options.storagePath)
+      .then((router) =>
+        router.recordServed({
+          sessionId,
+          accountId,
+          modelId: options.model.id,
+          snapshot,
+        }),
+      )
+      .catch(() => {})
+  }
+
   async function sendOrderedOAuth(
     id: string,
     onResponseLogin?: (login: PiRoutingLogin) => void,
   ) {
     try {
-      return await sendAnthropicRequest({
+      const response = await sendAnthropicRequest({
         ...options,
         oauthAccountId: id,
         onResponseLogin,
       })
+      if (response.ok && sharedRouting && routingSessionId)
+        recordServedLogin(routingSessionId, id)
+      return response
     } catch (error) {
       if (!(error instanceof PiNativeQuotaPolicyRefusal)) throw error
       orderedQuotaRefusal ??= error
@@ -6157,7 +6175,7 @@ export function streamCortexKitAnthropic(
             if (!hold) return executeWithFallback(request)
             const advice = await routingState.advice
             const sessionId = options?.sessionId
-            if (sessionId && piHasRoutingAccessor()) {
+            if (sessionId && hasSharedRouting()) {
               const retryKey = piQuotaRetryKey(storagePath, sessionId)
               const turn = piRemovalTurn(context)
               if (
@@ -6455,7 +6473,7 @@ export function streamCortexKitAnthropic(
       }
       if (output.errorMessage) throw new Error(output.errorMessage)
       const sessionId = options?.sessionId
-      if (sessionId && !piForkHeadSession(options) && piHasRoutingAccessor()) {
+      if (sessionId && !piForkHeadSession(options) && hasSharedRouting()) {
         const key = piQuotaRetryKey(storagePath, sessionId)
         clearPiRemovedLogins(key, piRemovalTurn(context))
       }

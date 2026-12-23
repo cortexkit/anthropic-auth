@@ -27,6 +27,7 @@ import {
   getScopedQuotaWindowForModel,
   getUseExtraUsage,
   getWaitForReset,
+  hasSharedRouting,
   hasUnreadAccount,
   isDumpPersistentlyEnabled,
   isKillswitchEnabled,
@@ -371,17 +372,6 @@ function startRateLimitHold(
     attempt,
   })
   return { hold: { delayMs } }
-}
-
-function hasSharedRouting() {
-  try {
-    return (
-      typeof Reflect.get(globalThis, Symbol.for('cortexkit.routing')) ===
-      'function'
-    )
-  } catch {
-    return false
-  }
 }
 
 function isRemovalStatus(
@@ -975,6 +965,7 @@ export function createNativeAnthropicSource(
     {
       sessionID: string
       accountId: string
+      requestedModelID: string
       signal?: AbortSignal
       cacheTtlMs: number
       ttlOverridden: boolean
@@ -4452,6 +4443,8 @@ export function createNativeAnthropicSource(
         cacheAttempts.set(input.attemptId, {
           sessionID: input.sessionID,
           accountId: input.accountId,
+          requestedModelID:
+            states.get(input.provenance)?.requestedModelID ?? input.modelID,
           signal: input.signal,
           cacheTtlMs: requestCacheLifetimeMs(bodyText),
           ttlOverridden:
@@ -4527,6 +4520,14 @@ export function createNativeAnthropicSource(
             : cached.finalWire.ttlMs,
           accepted.at,
         )
+        const snapshot = hasSharedRouting() ? runtime.peek?.() : undefined
+        if (snapshot?.routingPath)
+          void routerFor(snapshot).recordServed({
+            sessionId: cached.sessionID,
+            accountId: cached.accountId,
+            modelId: cached.requestedModelID,
+            snapshot,
+          })
         if (cached.usage)
           options.onCacheUsage?.(
             cached.sessionID,
@@ -5217,6 +5218,10 @@ export function createNativeAnthropicSource(
           : undefined,
         sessionId,
         modelId: modelId ? remapModelId(modelId) : undefined,
+        usedUpAccountIds: confirmedRefusals.usedUpAccounts(
+          snapshot,
+          modelId ? remapModelId(modelId) : undefined,
+        ),
       }),
     servedAccount: (sessionID) => servedBy.get(sessionID),
     resetRouting: async (sessionID) => {

@@ -1131,7 +1131,7 @@ export class PiNativeRuntime {
     })
   }
 
-  usedUpAccounts(snapshot: NativeAccountSnapshot, model: string) {
+  usedUpAccounts(snapshot: NativeAccountSnapshot, model: string | undefined) {
     return this.confirmedRefusals.usedUpAccounts(snapshot, model)
   }
 

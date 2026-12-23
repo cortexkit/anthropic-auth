@@ -38,6 +38,7 @@ import {
 import { logger, shouldEmit } from './logger.ts'
 import { isClaudeFableOrMythos5Model } from './models.ts'
 import type { NativeQuotaPolicyLimit } from './native-account-runtime.ts'
+import type { NativeAccountSnapshot } from './native-account-view.ts'
 import {
   type NativeLockEvent,
   nativeLockObserver,
@@ -53,7 +54,11 @@ import {
   createQuotaRefusalResponse,
   UNREAD_ACCOUNT_NOTE,
 } from './quota-refusal.ts'
-import { commitRequestChange, requestSignal } from './request-abort.ts'
+import {
+  commitRequestChange,
+  requestSignal,
+  runWithRequestSignal,
+} from './request-abort.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
 import { sessionCacheActivity } from './session-cache-activity.ts'
 import type { UnreadUsage } from './unread-logins.ts'
@@ -2314,6 +2319,61 @@ export class StickySessionRouter {
         current &&
           (identityChanged || current.accountId !== selected.accountId),
       ),
+    }
+  }
+
+  /**
+   * Store the login that just served a session, unless its assignment already
+   * names that login. Shared routing's answers are stored when they are taken,
+   * but a login chosen by local order after routing gave no answer is not. The
+   * next choice and the keep-warm check would otherwise still see the old one.
+   * This never rejects, and runs apart from the request that calls it.
+   */
+  async recordServed(input: {
+    sessionId: string
+    accountId: string
+    modelId?: string
+    snapshot: Pick<NativeAccountSnapshot, 'mode' | 'accounts'>
+  }) {
+    const { accountId, sessionId, modelId, snapshot } = input
+    const accountIdentities =
+      snapshot.mode === 'claustrum'
+        ? new Map(
+            snapshot.accounts.flatMap((account) =>
+              account.accountIdentity
+                ? [[account.id, account.accountIdentity] as const]
+                : [],
+            ),
+          )
+        : undefined
+    try {
+      await runWithRequestSignal(undefined, async () => {
+        const pin = await this.readAssignment(sessionId)
+        if (
+          pin?.accountId === accountId &&
+          (!accountIdentities ||
+            stickyRouteMatchesIdentity(
+              pin,
+              accountIdentities.get(accountId),
+              accountIdentities.values(),
+            ))
+        )
+          return
+        await this.resolve({
+          sessionId,
+          modelId,
+          accountIdentities,
+          family: stickyRouteFamilyForModel(modelId),
+          candidates: [{ accountId, order: 0, quota: { kind: 'unknown' } }],
+          retainAccountIds: new Set([accountId]),
+          routingAccountId: accountId,
+          storage: null,
+          inputBytes: 1,
+          preserveOnNoCandidate: true,
+        })
+      })
+    } catch {
+      logger.warn('sticky-routing', 'served login could not be stored')
     }
   }
 

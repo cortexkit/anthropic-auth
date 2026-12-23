@@ -206,6 +206,18 @@ export function chooseExhaustedWindow(
   }
 }
 
+/** Whether a runner such as Thalamus provides shared routing to this process. */
+export function hasSharedRouting(): boolean {
+  try {
+    return (
+      typeof Reflect.get(globalThis, Symbol.for('cortexkit.routing')) ===
+      'function'
+    )
+  } catch {
+    return false
+  }
+}
+
 /** Routing owns quota reserves, including unknown readings and the minimum remaining quota set by the killswitch. Offer only subscription credentials the host may use. */
 export function routingCandidates(accounts: readonly NativeAccountView[]) {
   return accounts.filter(

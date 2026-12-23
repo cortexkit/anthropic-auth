@@ -552,11 +552,12 @@ async function fixture(
   }
   return {
     ...original,
-    setQuota: (id: string, remainingPercent = 80) => {
+    setQuota: (id: string, remainingPercent = 80, resetsAt?: string) => {
       const window = {
         remainingPercent,
         usedPercent: 100 - remainingPercent,
         checkedAt: now,
+        ...(resetsAt && { resetsAt }),
       }
       return store.recordQuota(
         id,
@@ -566,6 +567,7 @@ async function fixture(
             id === 'first' ? identity : '99999999-2222-4333-8444-555555555555',
         },
         toNativeQuotaMap({
+          source: 'poll',
           five_hour: window,
           seven_day: window,
           accountIdentity:
@@ -754,6 +756,81 @@ test.each([false, true])(
     )
   },
 )
+
+/** Shared routing that places every session on the second login. */
+function routeToSecondLogin() {
+  const key = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const original = globals[key]
+  const stops: Record<string, unknown>[] = []
+  globals[key] = () => ({
+    accountFor: async () => ({
+      account_id: '99999999-2222-4333-8444-555555555555',
+      credential_id: 'local',
+    }),
+    cache: () => ({ ttl: 'long', keep_warm: 'auto' }),
+    report: (payload: Record<string, unknown>) => {
+      if (payload.kind === 'cache_warm_stopped') stops.push(payload)
+    },
+  })
+  cleanups.push(() => {
+    if (original === undefined) delete globals[key]
+    else globals[key] = original
+  })
+  return stops
+}
+
+for (const restored of [false, true])
+  for (const usedUp of [false, true])
+    test(`OC2 with no settings warms the second login that shared routing chose (restored=${restored}, first login used up=${usedUp})`, async () => {
+      const stops = routeToSecondLogin()
+      const f = await fixture()
+      const reset = new Date(Date.now() + 3 * 24 * 3600_000).toISOString()
+      await f.setQuota('first', usedUp ? 0 : 80, reset)
+      await f.setQuota('second', 80, reset)
+      await f.store.close()
+      await f.store.updateSettings(() => ({ mainAccountId: 'first' }))
+      // In the default explicit mode only the host's own markers are cached.
+      const system = [
+        {
+          type: 'text',
+          text: 'Cache me',
+          cache_control: { type: 'ephemeral' },
+        },
+      ]
+      const request = await f.live(undefined, { system })
+      expect(request.headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-second',
+      )
+      if (restored) {
+        await f.dispose()
+        forgetCacheKeepProcess(f.paths.storageId)
+      }
+      const active = restored ? await f.start() : f
+      f.advance(CACHE_KEEP_TTL_MS - 30_000)
+      await f.timers.fire()
+      expect(
+        active.sent.map((request) => request.headers.get('authorization')),
+      ).toEqual(['Bearer sk-ant-oat01-second'])
+      expect((await f.registry.list())[0]?.warmStopped).toBeUndefined()
+      expect(stops).toEqual([])
+    })
+
+test('OC2 without shared routing warms the login that serves while the first is used up', async () => {
+  const f = await fixture()
+  const reset = new Date(Date.now() + 3 * 24 * 3600_000).toISOString()
+  await f.setQuota('first', 0, reset)
+  await f.setQuota('second', 80, reset)
+  await f.store.close()
+  expect((await f.live()).headers.get('authorization')).toBe(
+    'Bearer sk-ant-oat01-second',
+  )
+  f.due()
+  await f.timers.fire()
+  expect(f.sent.map((request) => request.headers.get('authorization'))).toEqual(
+    ['Bearer sk-ant-oat01-second'],
+  )
+})
 
 test.each(['unchanged', 'sticky-pin', 'unknown-reading'] as const)(
   'OC2 routing peek keeps warming on A: %s',
