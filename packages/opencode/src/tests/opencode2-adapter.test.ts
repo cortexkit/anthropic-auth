@@ -3832,6 +3832,47 @@ describe('OpenCode 2 native Anthropic adapter: refusals', () => {
 })
 
 describe('OpenCode 2 native Anthropic adapter: responses', () => {
+  test('a retryable stream error cancels the provider body through every response stage', async () => {
+    const { source } = makeSource()
+    const native = createNativeAnthropicAdapter({ source })
+    const host = new Host(native.adapter)
+    const payload = sonnetPayload()
+    payload.stream = true
+    const { attempt, final } = await host.run(scopeOf(), hostRequest(payload))
+    let cancels = 0
+    const response = await native.adapter.rewriteResponse?.({
+      ...attempt,
+      request: final,
+      response: new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                sse('error', {
+                  type: 'error',
+                  error: { type: 'overloaded_error', message: 'Overloaded' },
+                }),
+              ),
+            )
+            // The provider leaves the connection open after its error.
+          },
+          cancel() {
+            cancels++
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      ),
+      attempt,
+    })
+
+    const failure = await (response as Response)
+      .text()
+      .catch((error: unknown) => error)
+
+    expect(failure).toMatchObject({ code: 'ECONNRESET' })
+    expect(cancels).toBe(1)
+  })
+
   for (const streaming of [false, true]) {
     for (const kind of ['ambiguous', 'overflow', 'parse']) {
       test(`${streaming ? 'SSE' : 'JSON'} ${kind} mapping refusal stays fixed and never becomes an account limit`, async () => {

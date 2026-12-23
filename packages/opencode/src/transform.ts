@@ -2850,6 +2850,9 @@ export function createStrippedStream(
               readMs,
               lastChunkBytes: value.byteLength,
             })
+            // The provider can leave the connection open after its error. Its
+            // cancel may never settle, so the host gets the error first.
+            void reader.cancel(retryableStreamError).catch(() => {})
             releaseReader()
             throw retryableStreamError
           }
