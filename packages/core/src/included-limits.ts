@@ -26,7 +26,7 @@ import { getUseExtraUsage } from './routing.ts'
 const MAX_LOGINS = 256
 const MODEL_FAMILY =
   /(?:^|[-_.\s])(fable|mythos|opus|sonnet|haiku)(?=$|[-_.\s])/
-// Fable and Mythos limits always cover every version of the model.
+// The Fable and Mythos model families always share one limit per family.
 const MODEL_VERSION =
   /(?:^|[-_.\s])(opus|sonnet|haiku)[-_.\s](\d{1,2}(?:[-_.]\d{1,2})?)(?=$|[-_.\s])/
 
