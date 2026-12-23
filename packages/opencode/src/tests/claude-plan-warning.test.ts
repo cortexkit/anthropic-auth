@@ -129,15 +129,14 @@ async function openCode2Method(gate = warningOn) {
   return { method, start, loginOAuth }
 }
 
-test('OpenCode 2 asks in the method form, with the API key selected', async () => {
+test('OpenCode 2 asks in the method form, with the API key first and no answer required', async () => {
   const { method } = await openCode2Method()
   expect(method.method.form).toEqual([
     {
       key: 'claudePlan',
       type: 'string',
       title: CLAUDE_PLAN_NOTICE,
-      required: true,
-      default: 'api-key',
+      required: false,
       options: [
         { value: 'api-key', label: 'Use an API key instead' },
         { value: 'sign-in', label: 'Sign in anyway' },
@@ -174,7 +173,8 @@ test('OpenCode 2 without the warning offers no form and signs in at once', async
   const { method, start } = await openCode2Method(warningOff)
   expect(Object.keys(method.method)).toEqual(['id', 'type', 'label'])
   // Even an answer that would stop the sign-in is not read.
-  for (const answer of [{}, { claudePlan: 'api-key' }]) {
+  const answers: Record<string, string>[] = [{}, { claudePlan: 'api-key' }]
+  for (const answer of answers) {
     const started = await method.authorize(answer)
     expect(started.url).toBe(SIGN_IN_URL)
     expect(started.instructions).toBe(

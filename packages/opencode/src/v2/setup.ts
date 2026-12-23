@@ -171,8 +171,10 @@ export function claudeLoginMethods(
               // The whole warning is the title: OpenCode's dialog shows only
               // the title of a field with options, not its description.
               title: CLAUDE_PLAN_NOTICE,
-              required: true,
-              default: CLAUDE_PLAN_CHOICES[0].value,
+              // Not required: OpenCode refuses a web API sign-in that leaves
+              // out a required answer. Without an answer the sign-in goes on
+              // and its instructions start with the warning.
+              required: false,
               options: CLAUDE_PLAN_CHOICES.map((choice) => ({ ...choice })),
             },
           ],
@@ -190,8 +192,9 @@ export function claudeLoginMethods(
           mode: 'code',
           url: auth.url,
           instructions: `${
-            // A host that can't show the form passes no answer. Its sign-in
-            // goes on, with the warning first in the text it does show.
+            // A host that can't show the form, or a web API client that
+            // skips it, passes no answer. The sign-in goes on, with the
+            // warning first in the text that is shown.
             choice === undefined ? `${CLAUDE_PLAN_NOTICE}\n\n` : ''
           }Paste the authorization code returned by Claude.`,
           callback: async (code) => {
