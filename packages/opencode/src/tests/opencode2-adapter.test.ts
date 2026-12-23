@@ -5603,128 +5603,168 @@ describe.each(['direct', 'http'] as const)(
       native.dispose()
     })
 
-    test('full replay after a thread restores the full-render tail on the signed final body', async () => {
-      const { source } = makeSource({
-        authorize,
-        options: { cache1hEnabled: true, cache1hMode: 'hybrid' },
-      })
-      const native = createNativeAnthropicAdapter({ source })
-      try {
-        const host = new Host(native.adapter)
-        const text = (value: string) => ({ type: 'text', text: value })
-        const reply = { role: 'assistant', content: [text('Answer')] }
-        const payload = {
-          ...sonnetPayload(),
-          messages: [
-            {
-              role: 'user',
-              content: [text('stable prefix'), text('stable history')],
-            },
-            reply,
-            {
-              role: 'user',
-              content: [text('old full tail'), text('old tail block')],
-            },
-          ],
-        }
-        const complete = async (
-          run: Awaited<ReturnType<Host['run']>>,
-          id: string,
-        ) => {
-          const response = await native.adapter.rewriteResponse?.({
-            ...run.attempt,
-            request: run.final,
-            attempt: run.attempt,
-            response: new Response(
-              sse('message_start', {
-                type: 'message_start',
-                message: { id, content: reply.content },
-              }) +
-                sse('message_delta', {
-                  type: 'message_delta',
-                  delta: { stop_reason: 'end_turn' },
-                }) +
-                sse('message_stop', { type: 'message_stop' }),
-              {
-                headers: {
-                  'content-type': 'text/event-stream',
-                  'request-id': 'req_thread_tail_success',
-                },
-              },
-            ),
-          } as never)
-          await response?.text()
-        }
-        const first = await host.run(scopeOf(), hostRequest(payload))
-        await complete(first, 'msg_full_tail')
-        const secondPayload = {
-          ...payload,
-          messages: [
-            ...payload.messages,
-            reply,
-            { role: 'user', content: [text('Next')] },
-          ],
-        }
-        const second = await host.run(scopeOf(), hostRequest(secondPayload))
-        expect(
-          JSON.parse(upstreamText(await second.final.clone().text())).thread
-            .type,
-        ).toBe('continue')
-        await complete(second, 'msg_continue_tail')
-        const thirdPayload = {
-          ...payload,
-          messages: [
-            ...secondPayload.messages,
-            reply,
-            { role: 'user', content: [text('Third')] },
-            reply,
-            { role: 'user', content: [text('Fourth')] },
-          ],
-        }
-        const third = await host.run(scopeOf(), hostRequest(thirdPayload))
-        const wire = upstreamText(await third.final.clone().text())
-        const body = JSON.parse(wire)
-        expect(body.thread.type).toBe('create')
-        expect(body.messages[2].content[1].cache_control).toEqual({
-          type: 'ephemeral',
-          ttl: '1h',
+    test.each(['hybrid', 'explicit'] as const)(
+      'full replay after a thread restores the full-render tail on the signed final body: %s',
+      async (cache1hMode) => {
+        const { source } = makeSource({
+          authorize,
+          options: { cache1hEnabled: true, cache1hMode },
         })
-        expect(body.messages.at(-1).content.at(-1).cache_control).toEqual({
-          type: 'ephemeral',
-          ttl: '1h',
-        })
-        expect(body.system.every((block: any) => !block.cache_control)).toBe(
-          true,
-        )
-        expect(wire.match(/"cache_control"/g)).toHaveLength(4)
-        expect(wire).toBe(await signRequestBody(wire))
-        await complete(third, 'msg_tail_replay')
-        const fourth = await host.run(
-          scopeOf(),
-          hostRequest({
-            ...thirdPayload,
+        const native = createNativeAnthropicAdapter({ source })
+        try {
+          const host = new Host(native.adapter)
+          const text = (value: string) => ({ type: 'text', text: value })
+          const reply = { role: 'assistant', content: [text('Answer')] }
+          const mark = { cache_control: { type: 'ephemeral' } }
+          // In explicit mode the host's own markers stand: the last tool, two
+          // system blocks and the last user block.
+          const marked = <T extends { messages: any[] }>(body: T) =>
+            cache1hMode === 'hybrid'
+              ? body
+              : {
+                  ...body,
+                  tools: [{ name: 'read', input_schema: {}, ...mark }],
+                  system: [
+                    { ...text('prompt'), ...mark },
+                    { ...text('instructions'), ...mark },
+                  ],
+                  messages: body.messages.map((message, index) =>
+                    index < body.messages.length - 1
+                      ? message
+                      : {
+                          ...message,
+                          content: message.content.map(
+                            (block: object, at: number) =>
+                              at < message.content.length - 1
+                                ? block
+                                : { ...block, ...mark },
+                          ),
+                        },
+                  ),
+                }
+          const payload = {
+            ...sonnetPayload(),
             messages: [
-              ...thirdPayload.messages,
+              {
+                role: 'user',
+                content: [text('stable prefix'), text('stable history')],
+              },
               reply,
-              { role: 'user', content: [text('After full replay')] },
+              {
+                role: 'user',
+                content: [text('old full tail'), text('old tail block')],
+              },
             ],
-          }),
-        )
-        const afterTailText = upstreamText(await fourth.final.text())
-        const afterTail = JSON.parse(afterTailText)
-        expect(afterTail.thread).toEqual({
-          type: 'continue',
-          previous_message_id: 'msg_tail_replay',
-        })
-        expect(JSON.stringify(afterTail.system.slice(1))).toBe(
-          JSON.stringify(body.system.slice(1)),
-        )
-        expect(JSON.stringify(afterTail.tools)).toBe(JSON.stringify(body.tools))
-        expect(afterTailText).toBe(await signRequestBody(afterTailText))
-      } finally {
-        native.dispose()
-      }
-    })
+          }
+          const complete = async (
+            run: Awaited<ReturnType<Host['run']>>,
+            id: string,
+          ) => {
+            const response = await native.adapter.rewriteResponse?.({
+              ...run.attempt,
+              request: run.final,
+              attempt: run.attempt,
+              response: new Response(
+                sse('message_start', {
+                  type: 'message_start',
+                  message: { id, content: reply.content },
+                }) +
+                  sse('message_delta', {
+                    type: 'message_delta',
+                    delta: { stop_reason: 'end_turn' },
+                  }) +
+                  sse('message_stop', { type: 'message_stop' }),
+                {
+                  headers: {
+                    'content-type': 'text/event-stream',
+                    'request-id': 'req_thread_tail_success',
+                  },
+                },
+              ),
+            } as never)
+            await response?.text()
+          }
+          const first = await host.run(scopeOf(), hostRequest(marked(payload)))
+          await complete(first, 'msg_full_tail')
+          const secondPayload = {
+            ...payload,
+            messages: [
+              ...payload.messages,
+              reply,
+              { role: 'user', content: [text('Next')] },
+            ],
+          }
+          const second = await host.run(
+            scopeOf(),
+            hostRequest(marked(secondPayload)),
+          )
+          expect(
+            JSON.parse(upstreamText(await second.final.clone().text())).thread
+              .type,
+          ).toBe('continue')
+          await complete(second, 'msg_continue_tail')
+          const thirdPayload = {
+            ...payload,
+            messages: [
+              ...secondPayload.messages,
+              reply,
+              { role: 'user', content: [text('Third')] },
+              reply,
+              { role: 'user', content: [text('Fourth')] },
+            ],
+          }
+          const third = await host.run(
+            scopeOf(),
+            hostRequest(marked(thirdPayload)),
+          )
+          const wire = upstreamText(await third.final.clone().text())
+          const body = JSON.parse(wire)
+          expect(body.thread.type).toBe('create')
+          expect(body.messages[2].content[1].cache_control).toEqual({
+            type: 'ephemeral',
+            ttl: '1h',
+          })
+          expect(body.messages.at(-1).content.at(-1).cache_control).toEqual({
+            type: 'ephemeral',
+            ttl: '1h',
+          })
+          expect(
+            body.system.map((block: any) => !!block.cache_control).slice(-2),
+          ).toEqual([false, cache1hMode === 'explicit'])
+          expect(wire.match(/"cache_control"/g)).toHaveLength(4)
+          expect(wire).toBe(await signRequestBody(wire))
+          await complete(third, 'msg_tail_replay')
+          const fourth = await host.run(
+            scopeOf(),
+            hostRequest(
+              marked({
+                ...thirdPayload,
+                messages: [
+                  ...thirdPayload.messages,
+                  reply,
+                  { role: 'user', content: [text('After full replay')] },
+                ],
+              }),
+            ),
+          )
+          const afterTailText = upstreamText(await fourth.final.text())
+          const afterTail = JSON.parse(afterTailText)
+          expect(afterTail.thread).toEqual({
+            type: 'continue',
+            previous_message_id: 'msg_tail_replay',
+          })
+          expect(JSON.stringify(afterTail.system.slice(1))).toBe(
+            JSON.stringify(body.system.slice(1)),
+          )
+          expect(JSON.stringify(afterTail.tools)).toBe(
+            JSON.stringify(body.tools),
+          )
+          expect(afterTailText).toBe(await signRequestBody(afterTailText))
+        } finally {
+          native.dispose()
+        }
+      },
+    )
 
     test.each([
       ['thread_not_found', undefined],

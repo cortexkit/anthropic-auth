@@ -1219,6 +1219,22 @@ export function hybridThreadCacheSlot(
       : undefined
 }
 
+/**
+ * The marker an explicit-mode full request after a thread may give up for the
+ * previous full request's cache boundary: the first marked system block. Hosts
+ * usually mark a later system block as well, whose cache entry covers this one,
+ * so losing it costs a write only when that later block changes and this one
+ * doesn't. The tools marker is worth more, because it survives any change of
+ * the system prompt.
+ */
+export function explicitThreadCacheSlot(
+  body: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  return Array.isArray(body.system)
+    ? body.system.find((block) => isRecord(block) && getCacheControl(block))
+    : undefined
+}
+
 function stripNonAnthropicThinkingBlocks(parsed: Record<string, unknown>) {
   if (!Array.isArray(parsed.messages)) return 0
 
@@ -1753,10 +1769,14 @@ export async function rewriteRequestBody(
     const toolNameMap = responseToolNames(parsed.tools, parsed.messages)
     const prefixed = prefixToolNames(parsed, { isOAuth: options.isOAuth })
     const standbyAnchor = options.hybridStandbyAnchor
+    // Without one-hour caching the host's own markers stand, whatever the mode.
+    const layout = cacheEnabled ? options.cache1hMode : 'explicit'
     options.onThreadCacheSlot?.(
-      cacheEnabled && options.cache1hMode === 'hybrid'
+      layout === 'hybrid'
         ? (body) => hybridThreadCacheSlot(body, standbyAnchor)
-        : undefined,
+        : layout === 'automatic'
+          ? undefined
+          : explicitThreadCacheSlot,
     )
     options.perf?.('prefix_tools_stringify', {
       ms: rewriteRoundMs(rewriteNowMs() - prefixStart),

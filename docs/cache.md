@@ -7,7 +7,7 @@ Prompt caching, cache keepalive and quota-window priming do different jobs. Enab
 OpenCode 1, OpenCode 2 and Pi use the five-minute prompt cache by default. Use
 `/claude` → **Cache** to enable one-hour caching and choose `claudeCache.mode`:
 
-- `explicit`: use explicit prompt-cache placement.
+- `explicit`: use explicit prompt-cache placement. When a full request follows message-thread continuations, one system cache marker moves to the end of the previous full request, so Anthropic can still read that part of the conversation from its cache. OpenCode gives up the first of its system markers; the later one covers the same text.
 - `automatic`: use automatic cache behavior.
 - `hybrid`: combine placement strategies and let CacheKeep keep recently used sessions warm. After the fixed prompt prefix, OpenCode 1, OpenCode 2 and Pi move the system cache marker to the previous user or tool-result boundary when the latest boundary cannot reach it within Anthropic's 20-block cache lookback.
 
