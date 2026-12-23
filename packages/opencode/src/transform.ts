@@ -2083,21 +2083,81 @@ function updateSseFinishState(
 type SseLaneStartFinishRewriteState = {
   pending: string
   disabled: boolean
+  /** Text to add when the reply has none; unset leaves an empty reply empty. */
+  emptyReplyText: string | undefined
+  hasVisibleOutput: boolean
+  nextBlockIndex: number
 }
 
-function createSseLaneStartFinishRewriteState(): SseLaneStartFinishRewriteState {
-  return { pending: '', disabled: false }
-}
-
-function rewriteLaneStartFinishEvent(rawEvent: string) {
-  const summary = summarizeSseEvent(rawEvent)
-  if (
-    summary?.type !== 'message_delta' ||
-    summary.stopReason !== 'max_tokens'
-  ) {
-    return rawEvent
+function createSseLaneStartFinishRewriteState(
+  emptyReplyText: string | undefined,
+): SseLaneStartFinishRewriteState {
+  return {
+    pending: '',
+    disabled: false,
+    emptyReplyText,
+    hasVisibleOutput: false,
+    nextBlockIndex: 0,
   }
-  return rawEvent.replace(/("stop_reason"\s*:\s*)"max_tokens"/, '$1"end_turn"')
+}
+
+// Finishes OpenCode 2 treats as a normal end of the reply. A lane start's
+// `max_tokens` is one of them because it is rewritten to `end_turn`.
+const LANE_START_NORMAL_FINISHES = new Set([
+  'end_turn',
+  'max_tokens',
+  'pause_turn',
+  'stop_sequence',
+])
+
+function rewriteLaneStartFinishEvent(
+  state: SseLaneStartFinishRewriteState,
+  rawEvent: string,
+) {
+  const summary = summarizeSseEvent(rawEvent, (event) => {
+    const block = asDiagnosticRecord(event.content_block)
+    const delta = asDiagnosticRecord(event.delta)
+    if (
+      stringField(block, 'type')?.endsWith('tool_use') ||
+      stringField(block, 'text')?.trim() ||
+      stringField(delta, 'text')?.trim()
+    )
+      state.hasVisibleOutput = true
+  })
+  if (summary?.type === 'content_block_start' && summary.index !== undefined)
+    state.nextBlockIndex = Math.max(state.nextBlockIndex, summary.index + 1)
+  if (summary?.type !== 'message_delta' || !summary.stopReason) return rawEvent
+  const finish =
+    summary.stopReason === 'max_tokens'
+      ? rawEvent.replace(/("stop_reason"\s*:\s*)"max_tokens"/, '$1"end_turn"')
+      : rawEvent
+  if (
+    !state.emptyReplyText ||
+    state.hasVisibleOutput ||
+    !LANE_START_NORMAL_FINISHES.has(summary.stopReason)
+  )
+    return finish
+  state.hasVisibleOutput = true
+  const index = state.nextBlockIndex
+  return (
+    [
+      {
+        type: 'content_block_start',
+        index,
+        content_block: { type: 'text', text: '' },
+      },
+      {
+        type: 'content_block_delta',
+        index,
+        delta: { type: 'text_delta', text: state.emptyReplyText },
+      },
+      { type: 'content_block_stop', index },
+    ]
+      .map(
+        (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+      )
+      .join('') + finish
+  )
 }
 
 function updateSseLaneStartFinishRewriteState(
@@ -2127,11 +2187,11 @@ function updateSseLaneStartFinishRewriteState(
       boundary.index + boundary.length,
     )
     state.pending = state.pending.slice(boundary.index + boundary.length)
-    rewritten += rewriteLaneStartFinishEvent(rawEvent)
+    rewritten += rewriteLaneStartFinishEvent(state, rawEvent)
     rewritten += separator
   }
   if (flush && state.pending) {
-    rewritten += rewriteLaneStartFinishEvent(state.pending)
+    rewritten += rewriteLaneStartFinishEvent(state, state.pending)
     state.pending = ''
   }
   return rewritten
@@ -2456,6 +2516,8 @@ export function createStrippedStream(
     ) => void | Promise<void>
     laneStart?: boolean
     laneStartOAuthServed?: boolean
+    /** Text the host gets when a lane start's reply has no text of its own. */
+    laneStartEmptyReplyText?: string
   } = {},
 ): Response {
   const completion =
@@ -2507,7 +2569,7 @@ export function createStrippedStream(
   const sseFinish = options.onComplete ? createSseFinishState() : undefined
   const laneStartFinish =
     options.laneStart && options.laneStartOAuthServed !== false
-      ? createSseLaneStartFinishRewriteState()
+      ? createSseLaneStartFinishRewriteState(options.laneStartEmptyReplyText)
       : undefined
   const serverSideFallback = options.serverSideFallbackModel
     ? createServerSideFallbackStreamRewriter({

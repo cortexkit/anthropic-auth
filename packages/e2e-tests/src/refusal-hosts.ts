@@ -340,6 +340,10 @@ export type Outcome = {
 
 export type HostSession = {
   prompt: (text: string) => Promise<Outcome>
+  /** Queue what the /claude menu's lane start queues, and wait for the session. */
+  laneStart?: () => Promise<Outcome>
+  /** Summarize the chat's history, as /compact does. */
+  compact?: () => Promise<Outcome>
   close: () => Promise<void>
   restart?: () => Promise<void>
   policy?: ReturnType<typeof fixturePolicy>

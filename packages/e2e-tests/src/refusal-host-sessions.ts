@@ -9,6 +9,7 @@ import {
   cacheKeepStoreDirectory,
   createNativeAccountRuntime,
   getStickyRoutingStatePath,
+  LANE_START_TEXT,
   type ProviderAccountUuid,
   resolveNativePoolPaths,
   runNativeMigration,
@@ -357,12 +358,89 @@ ${newer?.source ?? ''}
         requireHostEnv(env, 'OPENCODE_ANTHROPIC_AUTH_LOG_FILE'),
         'utf8',
       ).catch(() => '')
+    const readOutcome = async (raw: unknown) => {
+      if (!id)
+        throw new Error(`OC2 did not create a session: ${JSON.stringify(raw)}`)
+      const db = new Database(requireHostEnv(env, 'OPENCODE_DB'), {
+        readonly: true,
+      })
+      try {
+        return {
+          raw,
+          stored: db
+            .query<Oc2Row, [string]>(
+              `SELECT message.type, message.data, (
+                   SELECT json_group_array(json(part.data) ORDER BY part.ordinal)
+                   FROM session_part AS part WHERE part.message_id = message.id
+                 ) AS parts
+                 FROM session_message AS message
+                 WHERE message.session_id = ? ORDER BY message.seq`,
+            )
+            .all(id),
+          sessionCost: db
+            .query<{ cost: number }, [string]>(
+              'SELECT cost FROM session_v2 WHERE id = ?',
+            )
+            .get(id)?.cost,
+          diagnostics: await readDiagnostics(),
+        }
+      } finally {
+        db.close()
+      }
+    }
+    const post = async (path: string, body?: unknown) => {
+      const response = await fetch(`${hostUrl}${path}`, {
+        method: 'POST',
+        headers: { authorization, 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(30_000),
+      })
+      if (!response.ok)
+        throw new Error(
+          `OC2 ${response.status} ${path}: ${await response.text()}`,
+        )
+    }
+    // Queue work in the session, then wait until OpenCode has stored its first
+    // finished `type` message and stopped running, continuations included.
+    const queue = async (path: string, body: unknown, type: string) => {
+      const count = async () =>
+        (await readOutcome(undefined)).stored.filter((row) => {
+          const data = JSON.parse(row.data)
+          return (
+            row.type === type &&
+            (data.finish || data.error || data.status === 'completed')
+          )
+        }).length
+      const before = await count()
+      await post(`/api/session/${id}/${path}`, body)
+      const deadline = Date.now() + 20_000
+      while ((await count()) === before) {
+        if (Date.now() >= deadline)
+          throw new Error(
+            `OC2 did not finish ${path}: ${JSON.stringify(await readOutcome(undefined))}`,
+          )
+        await Bun.sleep(50)
+      }
+      await post(`/api/experimental/session/${id}/wait`)
+      return readOutcome(undefined)
+    }
     return {
       readDiagnostics,
       readDumps: () =>
         readFixtureDumps(
           requireHostEnv(env, 'OPENCODE_ANTHROPIC_AUTH_DUMP_DIR'),
         ),
+      laneStart: () =>
+        queue(
+          'synthetic',
+          {
+            text: LANE_START_TEXT,
+            description: 'Claude lane start',
+            resume: true,
+          },
+          'assistant',
+        ),
+      compact: () => queue('compact', {}, 'compaction'),
       newerPrimary: newer?.send,
       policy,
       async prompt(text) {
@@ -384,37 +462,8 @@ ${newer?.source ?? ''}
           env,
           55_000,
         )
-        const db = new Database(requireHostEnv(env, 'OPENCODE_DB'), {
-          readonly: true,
-        })
-        try {
-          id ??= raw.stdout.match(/"sessionID":"(ses_[^"]+)"/)?.[1]
-          if (!id)
-            throw new Error(
-              `OC2 did not create a session: ${JSON.stringify(raw)}`,
-            )
-          return {
-            raw,
-            stored: db
-              .query<Oc2Row, [string]>(
-                `SELECT message.type, message.data, (
-                   SELECT json_group_array(json(part.data) ORDER BY part.ordinal)
-                   FROM session_part AS part WHERE part.message_id = message.id
-                 ) AS parts
-                 FROM session_message AS message
-                 WHERE message.session_id = ? ORDER BY message.seq`,
-              )
-              .all(id),
-            sessionCost: db
-              .query<{ cost: number }, [string]>(
-                'SELECT cost FROM session_v2 WHERE id = ?',
-              )
-              .get(id)?.cost,
-            diagnostics: await readDiagnostics(),
-          }
-        } finally {
-          db.close()
-        }
+        id ??= raw.stdout.match(/"sessionID":"(ses_[^"]+)"/)?.[1]
+        return readOutcome(raw)
       },
       async editReply(from, to) {
         if (!id) throw new Error('OpenCode 2 fixture has no session yet')

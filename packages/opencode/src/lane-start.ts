@@ -4,7 +4,47 @@ import { resolvePromptContext } from './prompt-context'
 export { LANE_START_TEXT }
 export const LANE_START_REQUEST_HEADER = 'x-cortexkit-lane-start'
 
+/**
+ * OpenCode 2.6.6 and later answer a reply without text or tool calls with up to
+ * two more full requests. When Claude's one-token lane-start reply has no text,
+ * OpenCode 2 gets this sentence instead. The chat shows it; Claude never gets it.
+ */
+export const LANE_START_EMPTY_REPLY_TEXT = 'Cache warm-up finished.'
+
 const MAX_PENDING_MESSAGE_IDS = 1_000
+
+type ReplyMessage = {
+  readonly role: string
+  readonly content: ReadonlyArray<{
+    readonly type: string
+    readonly text?: unknown
+  }>
+}
+
+/**
+ * Remove the sentence shown for an empty lane-start reply from the history of a
+ * later request, so that Claude gets the history it would have got without it.
+ */
+export function withoutLaneStartEmptyReplies<T extends ReplyMessage>(
+  messages: T[],
+): T[] {
+  let afterLaneStart = false
+  return messages.flatMap((message) => {
+    if (message.role === 'user') {
+      afterLaneStart = message.content.some(
+        (part) => part.type === 'text' && part.text === LANE_START_TEXT,
+      )
+      return [message]
+    }
+    if (!afterLaneStart || message.role !== 'assistant') return [message]
+    const content = message.content.filter(
+      (part) =>
+        part.type !== 'text' || part.text !== LANE_START_EMPTY_REPLY_TEXT,
+    )
+    if (content.length === message.content.length) return [message]
+    return content.length ? [{ ...message, content }] : []
+  })
+}
 
 type PluginSessionClient = {
   promptAsync?: (request: unknown) => Promise<unknown> | unknown

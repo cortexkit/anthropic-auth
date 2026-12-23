@@ -1881,6 +1881,72 @@ describe('createStrippedStream', () => {
     expect(finishReasons).toEqual(['end_turn'])
   })
 
+  describe('lane-start reply without text', () => {
+    const start = (index: number, block: Record<string, unknown>) =>
+      sse('content_block_start', {
+        type: 'content_block_start',
+        index,
+        content_block: block,
+      })
+    const delta = (index: number, value: Record<string, unknown>) =>
+      sse('content_block_delta', {
+        type: 'content_block_delta',
+        index,
+        delta: value,
+      })
+    const stop = (index: number) =>
+      sse('content_block_stop', { type: 'content_block_stop', index })
+    const finish = (stopReason: string) =>
+      sse('message_delta', {
+        type: 'message_delta',
+        delta: { stop_reason: stopReason },
+        usage: { output_tokens: 1 },
+      })
+    const text = (index: number, value: string) =>
+      start(index, { type: 'text', text: '' }) +
+      delta(index, { type: 'text_delta', text: value }) +
+      stop(index)
+    const thinking =
+      start(0, { type: 'thinking', thinking: '' }) +
+      delta(0, { type: 'thinking_delta', thinking: 'The' }) +
+      stop(0)
+    const rewrite = (body: string, options = {}) =>
+      createStrippedStream(new Response(body), {
+        laneStart: true,
+        laneStartEmptyReplyText: 'Done.',
+        ...options,
+      }).text()
+
+    test.each([
+      ['no blocks', '', 0],
+      ['only thinking', thinking, 1],
+      ['only whitespace', text(0, ' \n'), 1],
+    ])('adds the text after %s', async (_label, blocks, index) => {
+      expect(await rewrite(blocks + finish('max_tokens'))).toBe(
+        blocks + text(index, 'Done.') + finish('end_turn'),
+      )
+    })
+
+    test.each([
+      ['text', text(0, 'O'), 'end_turn'],
+      [
+        'a tool call',
+        start(0, { type: 'tool_use', id: 't', name: 'read', input: {} }) +
+          stop(0),
+        'end_turn',
+      ],
+      ['a refusal', '', 'refusal'],
+    ])('leaves %s as it is', async (_label, blocks, stopReason) => {
+      const body = blocks + finish(stopReason)
+      expect(await rewrite(body)).toBe(body)
+    })
+
+    test('leaves an ordinary reply without text as it is', async () => {
+      const body = finish('end_turn')
+      expect(await rewrite(body, { laneStart: false })).toBe(body)
+    })
+  })
+
   test('leaves API-key-served lane-start max_tokens finish unchanged', async () => {
     const body = sse('message_delta', {
       type: 'message_delta',

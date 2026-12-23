@@ -379,6 +379,7 @@ export type NativeAnthropicResponseOptions = Pick<
   | 'onMessageResponse'
   | 'onStreamEnd'
   | 'laneStart'
+  | 'laneStartEmptyReplyText'
 >
 
 /** What `requestOptions` receives for an OAuth send, before its body is rewritten. */
