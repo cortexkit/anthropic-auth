@@ -43,6 +43,6 @@
     "miniflare": "^5.20261208.1",
     "opencode-ai": "1.19.6",
     "pi-coding-agent-1": "npm:@earendil-works/pi-coding-agent@1.0.4",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   }
 }
