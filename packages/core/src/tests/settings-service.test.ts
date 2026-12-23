@@ -1389,46 +1389,46 @@ function extraUsage(generation: SettingsGeneration, model?: string) {
   return { opencode: read('opencode'), pi: read('pi') }
 }
 
-for (const [label, before, after, expected, invalidKey] of [
-  ['the text "off"', true, 'off', [false, false], 'use_extra_usage'],
-  ['the text "no"', true, 'no', [false, false], 'use_extra_usage'],
-  ['the number 0', true, 0, [false, false], 'use_extra_usage'],
-  ['null', true, null, [false, false], 'use_extra_usage'],
-  ['a list', true, [false], [false, false], 'use_extra_usage'],
+for (const [label, before, after, expected, invalidKeys] of [
+  ['the text "off"', true, 'off', [false, false], ['use_extra_usage']],
+  ['the text "no"', true, 'no', [false, false], ['use_extra_usage']],
+  ['the number 0', true, 0, [false, false], ['use_extra_usage']],
+  ['null', true, null, [false, false], ['use_extra_usage']],
+  ['a list', true, [false], [false, false], ['use_extra_usage']],
   [
     'an invalid Pi override over a default of true',
     true,
     { default: true, pi: 'off' },
     [true, false],
-    'use_extra_usage.pi',
+    ['use_extra_usage.pi'],
   ],
   [
     'an invalid OpenCode override that was true',
     { opencode: true, pi: true },
     { opencode: 'off', pi: true },
     [false, true],
-    'use_extra_usage.opencode',
+    ['use_extra_usage.opencode'],
   ],
   [
     'an invalid default under a valid Pi override',
     true,
     { default: 'off', pi: true },
     [false, true],
-    'use_extra_usage.default',
+    ['use_extra_usage.default'],
   ],
   [
     'an invalid Pi override beside a model key',
     true,
     { default: true, pi: 'off', 'claude-opus-5-5': true },
     [true, false],
-    'use_extra_usage.pi',
+    ['use_extra_usage.pi', 'use_extra_usage.claude-opus-5-5'],
   ],
   [
     'only an invalid model key',
     true,
     { 'claude-opus-5-5': 'off' },
     [false, false],
-    'use_extra_usage.claude-opus-5-5',
+    ['use_extra_usage.claude-opus-5-5'],
   ],
   [
     // The setting takes no model keys, so the valid default still decides.
@@ -1436,7 +1436,7 @@ for (const [label, before, after, expected, invalidKey] of [
     true,
     { default: true, 'claude-opus-5-5': 'off' },
     [true, true],
-    'use_extra_usage.claude-opus-5-5',
+    ['use_extra_usage.claude-opus-5-5'],
   ],
 ] as const) {
   const [opencode, pi] = expected
@@ -1452,7 +1452,7 @@ for (const [label, before, after, expected, invalidKey] of [
     const generation = await changed
     expect(extraUsage(generation)).toEqual({ opencode, pi })
     expect(extraUsage(generation, 'claude-opus-5-5')).toEqual({ opencode, pi })
-    expect(service.status().invalidKeys).toEqual([invalidKey])
+    expect(service.status().invalidKeys).toEqual([...invalidKeys])
   })
 
   test(`extra usage set to ${label} at start resolves the same and is named in Status`, async () => {
@@ -1463,7 +1463,7 @@ for (const [label, before, after, expected, invalidKey] of [
       opencode,
       pi,
     })
-    expect(service.status().invalidKeys).toEqual([invalidKey])
+    expect(service.status().invalidKeys).toEqual([...invalidKeys])
   })
 }
 
