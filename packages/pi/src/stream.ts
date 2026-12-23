@@ -5434,7 +5434,8 @@ async function executeWithFallback(
         // nothing reached Claude, so the local order serves without it.
         logger.warn('pi', 'Stored login could not send; using local order', {
           accountId: route.id,
-          error: error instanceof Error ? error.message : String(error),
+          // Never the message: it can carry a provider's or vault's own text.
+          error: error instanceof Error ? error.name : 'unknown',
         })
         routingState.unsentKeptLogin = piTriedLoginKey(kept)
         routingState.trackStickyRefusals = false
