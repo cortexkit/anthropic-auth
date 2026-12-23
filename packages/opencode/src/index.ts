@@ -720,6 +720,9 @@ async function fetchBody(
   }
 }
 
+/** Instead of a refusal: the request starts over, because a login was freed. */
+class ChooseLoginAgain extends Error {}
+
 function startEventLoopLagMonitor() {
   if (
     eventLoopLagMonitorStarted ||
@@ -10451,17 +10454,19 @@ const anthropicAuthPlugin = async (
               input: string | URL | Request,
               init: RequestInit | undefined,
               refusal: ReturnType<typeof createRefusalOwner>,
+              choseAgain: boolean,
             ) => Promise<Response>,
           ) {
-            return async (
+            const run = async (
               input: string | URL | Request,
-              init?: RequestInit,
+              init: RequestInit | undefined,
+              choseAgain: boolean,
             ) => {
               const refusal = createRefusalOwner()
               try {
                 return await withCatalogTrustRefusal(async () => {
                   await requireCatalogTrust()
-                  return fetch(input, init, refusal)
+                  return fetch(input, init, refusal, choseAgain)
                 })
               } catch (error) {
                 if (!(error instanceof CatalogTrustRefusal)) throw error
@@ -10470,6 +10475,17 @@ const anthropicAuthPlugin = async (
                 return response
               } finally {
                 refusal.finish()
+              }
+            }
+            return async (
+              input: string | URL | Request,
+              init?: RequestInit,
+            ) => {
+              try {
+                return await run(input, init, false)
+              } catch (error) {
+                if (!(error instanceof ChooseLoginAgain)) throw error
+                return run(input, init, true)
               }
             }
           }
@@ -10964,155 +10980,160 @@ const anthropicAuthPlugin = async (
 
           const authTransport = withAbortableFetch({
             apiKey: '',
-            fetch: withRefusalOwner(async (input, init, refusal) => {
-              const hostRequestId = randomUUID()
-              const requestSequence = ++sidebarRequestSequence
-              if (input instanceof Request && init?.signal === undefined)
-                init = { ...init, signal: input.signal }
-              const incomingHeaders = mergeHeaders(input, init)
-              const laneStartRequest =
-                incomingHeaders.get(LANE_START_REQUEST_HEADER) === '1'
-              incomingHeaders.delete(LANE_START_REQUEST_HEADER)
-              const requestMetadata = new Headers(incomingHeaders)
-              const requestClass = takeRequestClassHeader(requestMetadata)
-              const billingRequestKind = takeBillingRequestKind(requestMetadata)
-              init = { ...init, headers: incomingHeaders }
-              const sessionId =
-                incomingHeaders.get('x-session-affinity') ||
-                incomingHeaders.get('x-opencode-session')
-              const turnId = billingLineageTracker.promptIdForHeader(
-                incomingHeaders.get(BILLING_LINEAGE_REQUEST_HEADER),
-              )
-              const refusalFallbackMode = readRefusalFallbackMode()
-
-              const initialBody = init?.body
-              const requestModel = parseRequestModel(initialBody)
-              const trace = createPerfTrace({
-                bodyBytes:
-                  typeof initialBody === 'string'
-                    ? initialBody.length
-                    : undefined,
-              })
-              const requestRouting: RequestRouting = {
-                hostRequestId,
-                trace,
-                refusalFallbackMode,
-                refusal,
-                attemptedPaid: new Set(),
-                spentVaultRetries: new Set(),
-                refusedOAuth: new Set(),
-                fallbackRefusalHeaders: new Map(),
-                providerBlockers: new Map(),
-                sessionId,
-                // The requested model: a refusal round's serving model is
-                // chosen later, per send, and checks its own quota there.
-                modelId: requestModel ?? undefined,
-              }
-              if (sessionId && requestClass === 'main') {
-                cacheRequestByTrace.set(trace, {
-                  sessionId,
-                  sequence: requestSequence,
-                  kind: laneStartRequest ? 'start' : 'primary',
-                  ...(!laneStartRequest && {
-                    model:
-                      requestModel ??
-                      parseRequestModel(await fetchBody(input, init)),
-                  }),
-                })
-              }
-              const wrapResponse = (response: Response) => {
-                const serverFallbackModel =
-                  serverFallbackResponses.get(response)
-                const diagnosticsContext =
-                  cacheDiagnosticsResponses.get(response)
-                if (
-                  diagnosticsContext?.streaming &&
-                  !diagnosticsContext.dumpObserver
+            fetch: withRefusalOwner(
+              async (input, init, refusal, choseAgain) => {
+                const hostRequestId = randomUUID()
+                const requestSequence = ++sidebarRequestSequence
+                if (input instanceof Request && init?.signal === undefined)
+                  init = { ...init, signal: input.signal }
+                const incomingHeaders = mergeHeaders(input, init)
+                const laneStartRequest =
+                  incomingHeaders.get(LANE_START_REQUEST_HEADER) === '1'
+                incomingHeaders.delete(LANE_START_REQUEST_HEADER)
+                const requestMetadata = new Headers(incomingHeaders)
+                const requestClass = takeRequestClassHeader(requestMetadata)
+                const billingRequestKind =
+                  takeBillingRequestKind(requestMetadata)
+                init = { ...init, headers: incomingHeaders }
+                const sessionId =
+                  incomingHeaders.get('x-session-affinity') ||
+                  incomingHeaders.get('x-opencode-session')
+                const turnId = billingLineageTracker.promptIdForHeader(
+                  incomingHeaders.get(BILLING_LINEAGE_REQUEST_HEADER),
                 )
-                  diagnosticsContext.dumpObserver = createDumpResponseObserver(
-                    diagnosticsContext.dump,
-                    diagnosticsContext.status,
-                  )
-                const dumpObserver = diagnosticsContext?.dumpObserver
-                const wrapped = createStrippedStream(response, {
-                  requireMessageStop: true,
-                  onIncompleteStream: async (diagnostics) => {
-                    await diagnosticsContext?.dumpWrite
-                    if (dumpObserver) {
-                      dumpObserver.fail(diagnostics)
-                      await dumpObserver.finish()
-                      return
-                    }
-                    await dumpResponseArtifact(
-                      diagnosticsContext?.dump ?? null,
-                      {
-                        status: response.status,
-                        message: null,
-                        complete: false,
-                        incomplete_stream: diagnostics,
-                      },
-                    )
-                  },
-                  toolNameMap: diagnosticsContext?.toolNameMap,
-                  onSseEvent: dumpObserver?.observe,
-                  onResponseFailure: diagnosticsContext?.failThread,
-                  perf: (stage, data) => trace.mark(stage, data),
-                  laneStart: laneStartRequest,
-                  laneStartOAuthServed:
-                    responseRouteKinds.get(response) !== 'api',
-                  ...(diagnosticsContext
-                    ? diagnosticsContext.streaming
-                      ? {
-                          onMessageStart: (message) =>
-                            observeCacheDiagnosticsResponse(
-                              response,
-                              message,
-                              false,
-                            ),
-                          onMessageDelta: (delta) =>
-                            observeCacheDiagnosticsDelta(response, delta),
-                          onStreamEnd: () => diagnosticsContext.dumpWrite,
-                        }
-                      : {
-                          onMessageResponse: (message) =>
-                            observeCacheDiagnosticsResponse(response, message),
-                          onStreamEnd: () => diagnosticsContext.dumpWrite,
-                          responseMode: 'json' as const,
-                        }
-                    : {}),
-                  ...(serverFallbackModel
-                    ? {
-                        serverSideFallbackModel: serverFallbackModel,
-                        serverSideFallbackSent: true,
-                        onServerSideFallbackOutcome: (outcome) =>
-                          logServedServerFallback(sessionId, outcome),
-                      }
-                    : {}),
+                const refusalFallbackMode = readRefusalFallbackMode()
+
+                const initialBody = init?.body
+                const requestModel = parseRequestModel(initialBody)
+                const trace = createPerfTrace({
+                  bodyBytes:
+                    typeof initialBody === 'string'
+                      ? initialBody.length
+                      : undefined,
                 })
-                deliverCacheReports(trace)
-                const resetWaitMs = resetWaitDelayMs(response)
-                if (resetWaitMs !== undefined)
-                  markResetWaitResponse(wrapped, resetWaitMs)
-                refusal.finish(response)
-                return hostRetryResponse(wrapped)
-              }
-              const keptRefusalResponse = () => {
-                const response = refusal.latest
-                if (response && !response.bodyUsed && !response.body?.locked)
-                  return wrapResponse(response)
-              }
-              const authStart = nowMs()
-              const credentialModelId = parseRequestModel(
-                await fetchBody(input, init),
-              )
-              const known = nativeAccounts.peek?.()
-              if (known)
-                await confirmedForegroundRefusals.recheckBeforeChoice({
+                const requestRouting: RequestRouting = {
+                  hostRequestId,
+                  trace,
+                  refusalFallbackMode,
+                  refusal,
+                  attemptedPaid: new Set(),
+                  spentVaultRetries: new Set(),
+                  refusedOAuth: new Set(),
+                  fallbackRefusalHeaders: new Map(),
+                  providerBlockers: new Map(),
+                  sessionId,
+                  // The requested model: a refusal round's serving model is
+                  // chosen later, per send, and checks its own quota there.
+                  modelId: requestModel ?? undefined,
+                }
+                if (sessionId && requestClass === 'main') {
+                  cacheRequestByTrace.set(trace, {
+                    sessionId,
+                    sequence: requestSequence,
+                    kind: laneStartRequest ? 'start' : 'primary',
+                    ...(!laneStartRequest && {
+                      model:
+                        requestModel ??
+                        parseRequestModel(await fetchBody(input, init)),
+                    }),
+                  })
+                }
+                const wrapResponse = (response: Response) => {
+                  const serverFallbackModel =
+                    serverFallbackResponses.get(response)
+                  const diagnosticsContext =
+                    cacheDiagnosticsResponses.get(response)
+                  if (
+                    diagnosticsContext?.streaming &&
+                    !diagnosticsContext.dumpObserver
+                  )
+                    diagnosticsContext.dumpObserver =
+                      createDumpResponseObserver(
+                        diagnosticsContext.dump,
+                        diagnosticsContext.status,
+                      )
+                  const dumpObserver = diagnosticsContext?.dumpObserver
+                  const wrapped = createStrippedStream(response, {
+                    requireMessageStop: true,
+                    onIncompleteStream: async (diagnostics) => {
+                      await diagnosticsContext?.dumpWrite
+                      if (dumpObserver) {
+                        dumpObserver.fail(diagnostics)
+                        await dumpObserver.finish()
+                        return
+                      }
+                      await dumpResponseArtifact(
+                        diagnosticsContext?.dump ?? null,
+                        {
+                          status: response.status,
+                          message: null,
+                          complete: false,
+                          incomplete_stream: diagnostics,
+                        },
+                      )
+                    },
+                    toolNameMap: diagnosticsContext?.toolNameMap,
+                    onSseEvent: dumpObserver?.observe,
+                    onResponseFailure: diagnosticsContext?.failThread,
+                    perf: (stage, data) => trace.mark(stage, data),
+                    laneStart: laneStartRequest,
+                    laneStartOAuthServed:
+                      responseRouteKinds.get(response) !== 'api',
+                    ...(diagnosticsContext
+                      ? diagnosticsContext.streaming
+                        ? {
+                            onMessageStart: (message) =>
+                              observeCacheDiagnosticsResponse(
+                                response,
+                                message,
+                                false,
+                              ),
+                            onMessageDelta: (delta) =>
+                              observeCacheDiagnosticsDelta(response, delta),
+                            onStreamEnd: () => diagnosticsContext.dumpWrite,
+                          }
+                        : {
+                            onMessageResponse: (message) =>
+                              observeCacheDiagnosticsResponse(
+                                response,
+                                message,
+                              ),
+                            onStreamEnd: () => diagnosticsContext.dumpWrite,
+                            responseMode: 'json' as const,
+                          }
+                      : {}),
+                    ...(serverFallbackModel
+                      ? {
+                          serverSideFallbackModel: serverFallbackModel,
+                          serverSideFallbackSent: true,
+                          onServerSideFallbackOutcome: (outcome) =>
+                            logServedServerFallback(sessionId, outcome),
+                        }
+                      : {}),
+                  })
+                  deliverCacheReports(trace)
+                  const resetWaitMs = resetWaitDelayMs(response)
+                  if (resetWaitMs !== undefined)
+                    markResetWaitResponse(wrapped, resetWaitMs)
+                  refusal.finish(response)
+                  return hostRetryResponse(wrapped)
+                }
+                const keptRefusalResponse = () => {
+                  const response = refusal.latest
+                  if (response && !response.bodyUsed && !response.body?.locked)
+                    return wrapResponse(response)
+                }
+                const authStart = nowMs()
+                const credentialModelId = parseRequestModel(
+                  await fetchBody(input, init),
+                )
+                const known = nativeAccounts.peek?.()
+                const usageCheck = known && {
                   snapshot: known,
                   model: credentialModelId,
                   signal: init?.signal,
                   now: runtimeNow,
-                  fetchQuota: (accountId, signal) =>
+                  fetchQuota: (accountId: string, signal: AbortSignal) =>
                     nativeAccounts.fetchQuota(
                       accountId,
                       undefined,
@@ -11120,2674 +11141,1896 @@ const anthropicAuthPlugin = async (
                       undefined,
                       'admission',
                     ),
-                })
-              const auth = await getAuth(
-                credentialModelId,
-                init?.signal ?? undefined,
-                true,
-                laneStartRequest,
-                requestRouting.spentVaultRetries,
-              )
-              trace.mark('get_auth', {
-                ms: roundMs(nowMs() - authStart),
-                authType: auth.type,
-                hasAccess: Boolean(auth.access),
-              })
-              if (auth.type !== 'oauth') {
-                const rewritten = rewriteUrl(input)
-                const passthroughHeaders = mergeHeaders(input, init)
-                passthroughHeaders.delete(BILLING_REQUEST_KIND_HEADER)
-                applyCustomHeaders(passthroughHeaders)
-                let passthroughBody = await fetchBody(input, init)
-                if (typeof passthroughBody === 'string') {
-                  try {
-                    const parsed = JSON.parse(passthroughBody)
-                    if (remapRequestBodyModel(parsed)) {
-                      passthroughBody = JSON.stringify(parsed)
-                    }
-                  } catch {}
                 }
-                await requireCatalogTrust()
-                init?.signal?.throwIfAborted()
-                const response = await fetch(rewritten.input, {
-                  ...init,
-                  body: passthroughBody,
-                  headers: passthroughHeaders,
-                })
-                trace.done('non_oauth_passthrough', {
-                  status: response.status,
-                })
-                return hostRetryResponse(response)
-              }
-              const storage = await loadAccounts(
-                accountStoragePath,
-                parseRequestModel(init?.body) ?? credentialModelId,
-              )
-              const requestMainAccountIdentity = auth.nativeAccountIdentity
-              const requestMainScopedAttempt = auth.nativeScopedAttempt
-              let requestMainQuotaIdentity:
-                | MainQuotaIdentityResolution
-                | undefined
-              if (auth.access) {
-                const resolution = await resolveMainQuotaAccountIdentity(
-                  auth.access,
-                  parseRequestModel(init?.body),
-                  requestMainAccountIdentity,
-                  requestMainScopedAttempt?.recordVersion,
-                )
-                if (resolution.stale) {
-                  throw new Error(
-                    'Main OAuth identity changed while resolving request credentials',
+                if (usageCheck)
+                  await confirmedForegroundRefusals.recheckBeforeChoice(
+                    usageCheck,
                   )
-                }
-                requestMainQuotaIdentity = {
-                  ...resolution,
-                  routingLineage: auth.nativeRoutingLineage,
-                }
-                if (requestMainAccountIdentity) {
-                  mainServedAccessToken = auth.access
-                  mainBoundAccountIdentity = resolution.accountIdentity
-                }
-              } else if (
-                (auth.modelDenied ||
-                  auth.credentialUnavailable ||
-                  auth.deferred) &&
-                requestMainAccountIdentity
-              ) {
-                // A known account keeps its quota in the routing inventory
-                // even when model policy or credential backoff blocks serving.
-                // This metadata does not authorize a model request.
-                // An API fallback still requires its separate primary-account
-                // credential check and fresh account-wide exhaustion proof.
-                await reconcileMainQuotaAccountIdentity(
-                  '',
-                  requestMainAccountIdentity,
-                  requestMainAccountIdentity,
-                  [storage?.mainAccountId, ...storedAccountIds(storage)],
-                )
-                requestMainQuotaIdentity = {
-                  quotaKey: requestMainAccountIdentity,
-                  accountIdentity: requestMainAccountIdentity,
-                  generation: quotaManager.getMainQuotaIdentityGeneration(),
-                  routingLineage: auth.nativeRoutingLineage,
-                  stale: false,
-                  state: isScopedCustodyActive(storage) ? 'on-cold' : 'na',
-                }
-              }
-
-              const loadStart = nowMs()
-              trace.mark('load_storage', { ms: roundMs(nowMs() - loadStart) })
-              quotaManager.updateStorage(storage)
-              quotaManager.seedMainFromStorage(storage, mainQuotaAccountId)
-              quotaManager.seedFallbacksFromAccounts(
-                (storage?.accounts ?? []).filter(isOAuthAccount),
-              )
-              const replayableRequest = isReplayableRequest(input, init?.body)
-              const requestModelId =
-                parseRequestModel(init?.body) ?? credentialModelId
-              const mainRoutingEntry = routingMainQuotaEntry(
-                requestMainQuotaIdentity,
-                storage,
-              )
-              const currentMainObservation = currentHeaderRoutingObservation(
-                'main',
-                requestMainQuotaIdentity?.routingLineage,
-                requestMainAccountIdentity,
-                storage,
-              )
-              const providerRestriction = auth.deferred
-                ? mainProviderRestriction(
-                    mainRoutingEntry && storage
-                      ? {
-                          ...storage,
-                          accounts: storage?.accounts ?? [],
-                          quota: {
-                            ...storage?.quota,
-                            mainQuota: mainRoutingEntry.quota,
-                          },
-                        }
-                      : storage,
-                    requestMainAccountIdentity,
-                    currentMainObservation?.lineage ===
-                      requestMainQuotaIdentity?.routingLineage &&
-                      currentMainObservation?.generalExhausted === true,
-                    includedBlocker(
-                      peekAccount('main'),
-                      storage,
-                      requestModelId,
-                    ),
-                  )
-                : undefined
-              function reportHostWait(
-                response: Response,
-                reason: Parameters<typeof startRoutingWait>[0]['reason'],
-              ) {
-                if (hasSharedRouting() && response.status === 429) {
-                  const delayMs =
-                    resetWaitDelayMs(response) ??
-                    Number(response.headers.get('retry-after')) * 1000
-                  startRoutingWait({
-                    sessionId: sessionId ?? undefined,
-                    reason,
-                    delayMs,
-                    nextMs: Date.now() + delayMs,
-                  })
-                }
-                return response
-              }
-              function routingHoldResponse(delayMs: number) {
-                return reportHostWait(
-                  new Response(
-                    JSON.stringify({
-                      type: 'error',
-                      error: {
-                        type: 'rate_limit_error',
-                        message:
-                          'Shared routing requested a wait; retaining session affinity.',
-                      },
-                    }),
-                    {
-                      status: 429,
-                      headers: {
-                        'content-type': 'application/json',
-                        'retry-after': String(Math.ceil(delayMs / 1000)),
-                      },
-                    },
-                  ),
-                  'routing_hold',
-                )
-              }
-              const routingModelId = requestModelId
-              const mainStep =
-                !laneStartRequest &&
-                requestClass === 'main' &&
-                billingRequestKind === 'primary'
-              if (sessionId && mainStep)
-                stickyQuotaRefusals.select(sessionId, requestModel)
-              let countedRequest = false
-              function countSessionRequest() {
-                if (!replayableRequest || countedRequest) return
-                countedRequest = true
-                sessionRequestCount++
-                if (auth.access && (!auth.expires || auth.expires > Date.now()))
-                  scheduleSidebarMainQuotaRefresh(
-                    storage,
-                    auth.access,
-                    requestMainQuotaIdentity,
-                  )
-              }
-              let sharedRoutingDecision = false
-              // The OpenCode 1 host (the app this plugin's fetch runs inside)
-              // abandons a model request that has no response after 5 minutes.
-              // The first ask may wait up to 4 minutes for a free account slot.
-              // An ask after a failed attempt has already spent part of that
-              // budget, so it doesn't wait in the request: a full pool becomes
-              // a host retry instead.
-              async function askSharedRouting(
-                routingSessionId: string,
-                maxInRequestMs = 240_000,
-                omit?: (snapshot: NativeAccountSnapshot) => ReadonlySet<string>,
-              ) {
-                const offers = (view: NativeAccountSnapshot) => {
-                  const omitted = omit?.(view)
-                  return routingCandidates(view.accounts).filter(
-                    (row) => !omitted?.has(row.id),
-                  )
-                }
-                const snapshot = await nativeAccounts.read(routingModelId)
-                const routing = await currentStickyRouting()
-                const assignment =
-                  await routing.router.readAssignment(routingSessionId)
-                const candidates = offers(snapshot)
-                init?.signal?.throwIfAborted()
-                const probed = hasSharedRouting()
-                const advice = await routingRelay.accountFor(
-                  routingSessionId,
-                  routingModelId ?? '',
-                  candidates,
-                  {
-                    requestId: hostRequestId,
-                    step: mainStep ? 'main' : undefined,
-                    capacityWait: { maxInRequestMs },
-                    waitsForSelection:
-                      maxInRequestMs > 0 &&
-                      !routingHasHeldAccount(
-                        assignment,
-                        candidates,
-                        snapshot.mode,
-                        routingModelId,
-                        requestModel,
-                      ),
-                    refreshSelectionOffer: async () => {
-                      const fresh = await nativeAccounts.read(routingModelId)
-                      const candidates = offers(fresh)
-                      return {
-                        candidates,
-                        warmCredentialId: routingWarmCredential(
-                          candidates,
-                          fresh.routingPath === snapshot.routingPath
-                            ? routing.router.peekAssignment(routingSessionId)
-                            : undefined,
-                          routingSessionId,
-                        ),
-                      }
-                    },
-                    signal: init?.signal ?? undefined,
-                    warmCredentialId: routingWarmCredential(
-                      omit ? candidates : snapshot.accounts,
-                      assignment,
-                      routingSessionId,
-                    ),
-                  },
-                )
-                init?.signal?.throwIfAborted()
-                sharedRoutingDecision = Boolean(advice)
-                const current = advice
-                  ? await nativeAccounts.read(routingModelId)
-                  : snapshot
-                const account =
-                  advice &&
-                  offers(current).find((row) =>
-                    routingChoiceMatches(advice, row),
-                  )
-                return { advice, account, snapshot: current, routing, probed }
-              }
-              function retryQuotaBlocked(
-                account: NativeAccountView,
-                snapshot: NativeAccountSnapshot,
-              ) {
-                const quota = routingAccountQuota(
-                  account,
-                  snapshot.policyStorage,
-                )
-                return (
-                  stickyQuotaSnapshotIsFresh(
-                    quota,
-                    snapshot.policyStorage,
+                const usedUpAtStart =
+                  known &&
+                  !choseAgain &&
+                  confirmedForegroundRefusals.usedUpAccounts(
+                    known,
+                    credentialModelId,
                     runtimeNow(),
-                    routingModelId,
-                  ) &&
-                  (quotaSnapshotIsExhausted(quota) ||
-                    quotaSnapshotModelScopeIsExhausted(quota, routingModelId))
+                  )
+                /** Before a refusal; at most once per request. */
+                const chooseAgainIfFreed = async () => {
+                  if (
+                    usageCheck &&
+                    usedUpAtStart &&
+                    (await confirmedForegroundRefusals.freedSince(
+                      usedUpAtStart,
+                      usageCheck,
+                    ))
+                  )
+                    throw new ChooseLoginAgain()
+                }
+                const auth = await getAuth(
+                  credentialModelId,
+                  init?.signal ?? undefined,
+                  true,
+                  laneStartRequest,
+                  requestRouting.spentVaultRetries,
                 )
-              }
+                trace.mark('get_auth', {
+                  ms: roundMs(nowMs() - authStart),
+                  authType: auth.type,
+                  hasAccess: Boolean(auth.access),
+                })
+                if (auth.type !== 'oauth') {
+                  const rewritten = rewriteUrl(input)
+                  const passthroughHeaders = mergeHeaders(input, init)
+                  passthroughHeaders.delete(BILLING_REQUEST_KIND_HEADER)
+                  applyCustomHeaders(passthroughHeaders)
+                  let passthroughBody = await fetchBody(input, init)
+                  if (typeof passthroughBody === 'string') {
+                    try {
+                      const parsed = JSON.parse(passthroughBody)
+                      if (remapRequestBodyModel(parsed)) {
+                        passthroughBody = JSON.stringify(parsed)
+                      }
+                    } catch {}
+                  }
+                  await requireCatalogTrust()
+                  init?.signal?.throwIfAborted()
+                  const response = await fetch(rewritten.input, {
+                    ...init,
+                    body: passthroughBody,
+                    headers: passthroughHeaders,
+                  })
+                  trace.done('non_oauth_passthrough', {
+                    status: response.status,
+                  })
+                  return hostRetryResponse(response)
+                }
+                const storage = await loadAccounts(
+                  accountStoragePath,
+                  parseRequestModel(init?.body) ?? credentialModelId,
+                )
+                const requestMainAccountIdentity = auth.nativeAccountIdentity
+                const requestMainScopedAttempt = auth.nativeScopedAttempt
+                let requestMainQuotaIdentity:
+                  | MainQuotaIdentityResolution
+                  | undefined
+                if (auth.access) {
+                  const resolution = await resolveMainQuotaAccountIdentity(
+                    auth.access,
+                    parseRequestModel(init?.body),
+                    requestMainAccountIdentity,
+                    requestMainScopedAttempt?.recordVersion,
+                  )
+                  if (resolution.stale) {
+                    throw new Error(
+                      'Main OAuth identity changed while resolving request credentials',
+                    )
+                  }
+                  requestMainQuotaIdentity = {
+                    ...resolution,
+                    routingLineage: auth.nativeRoutingLineage,
+                  }
+                  if (requestMainAccountIdentity) {
+                    mainServedAccessToken = auth.access
+                    mainBoundAccountIdentity = resolution.accountIdentity
+                  }
+                } else if (
+                  (auth.modelDenied ||
+                    auth.credentialUnavailable ||
+                    auth.deferred) &&
+                  requestMainAccountIdentity
+                ) {
+                  // A known account keeps its quota in the routing inventory
+                  // even when model policy or credential backoff blocks serving.
+                  // This metadata does not authorize a model request.
+                  // An API fallback still requires its separate primary-account
+                  // credential check and fresh account-wide exhaustion proof.
+                  await reconcileMainQuotaAccountIdentity(
+                    '',
+                    requestMainAccountIdentity,
+                    requestMainAccountIdentity,
+                    [storage?.mainAccountId, ...storedAccountIds(storage)],
+                  )
+                  requestMainQuotaIdentity = {
+                    quotaKey: requestMainAccountIdentity,
+                    accountIdentity: requestMainAccountIdentity,
+                    generation: quotaManager.getMainQuotaIdentityGeneration(),
+                    routingLineage: auth.nativeRoutingLineage,
+                    stale: false,
+                    state: isScopedCustodyActive(storage) ? 'on-cold' : 'na',
+                  }
+                }
 
-              let sharedRoutingFailed = false
-              let mainSharedCredentialError:
-                | AdvisedCredentialFailure
-                | undefined
-              if (
-                sessionId &&
-                getRoutingMode(storage) !== 'sticky-balanced' &&
-                hasSharedRouting()
-              ) {
-                const routingSessionId = sessionId
-                const refused = new Map<string, Headers>()
-                const revisited = new Set<string>()
-                const unavailable = new Set<string>()
-                let triedSharedAccount = false
-                let allowPaidFallback = false
-                const judged = new WeakSet<Response>()
-                function blockedOnRetry(
+                const loadStart = nowMs()
+                trace.mark('load_storage', { ms: roundMs(nowMs() - loadStart) })
+                quotaManager.updateStorage(storage)
+                quotaManager.seedMainFromStorage(storage, mainQuotaAccountId)
+                quotaManager.seedFallbacksFromAccounts(
+                  (storage?.accounts ?? []).filter(isOAuthAccount),
+                )
+                const replayableRequest = isReplayableRequest(input, init?.body)
+                const requestModelId =
+                  parseRequestModel(init?.body) ?? credentialModelId
+                const mainRoutingEntry = routingMainQuotaEntry(
+                  requestMainQuotaIdentity,
+                  storage,
+                )
+                const currentMainObservation = currentHeaderRoutingObservation(
+                  'main',
+                  requestMainQuotaIdentity?.routingLineage,
+                  requestMainAccountIdentity,
+                  storage,
+                )
+                const providerRestriction = auth.deferred
+                  ? mainProviderRestriction(
+                      mainRoutingEntry && storage
+                        ? {
+                            ...storage,
+                            accounts: storage?.accounts ?? [],
+                            quota: {
+                              ...storage?.quota,
+                              mainQuota: mainRoutingEntry.quota,
+                            },
+                          }
+                        : storage,
+                      requestMainAccountIdentity,
+                      currentMainObservation?.lineage ===
+                        requestMainQuotaIdentity?.routingLineage &&
+                        currentMainObservation?.generalExhausted === true,
+                      includedBlocker(
+                        peekAccount('main'),
+                        storage,
+                        requestModelId,
+                      ),
+                    )
+                  : undefined
+                function reportHostWait(
+                  response: Response,
+                  reason: Parameters<typeof startRoutingWait>[0]['reason'],
+                ) {
+                  if (hasSharedRouting() && response.status === 429) {
+                    const delayMs =
+                      resetWaitDelayMs(response) ??
+                      Number(response.headers.get('retry-after')) * 1000
+                    startRoutingWait({
+                      sessionId: sessionId ?? undefined,
+                      reason,
+                      delayMs,
+                      nextMs: Date.now() + delayMs,
+                    })
+                  }
+                  return response
+                }
+                function routingHoldResponse(delayMs: number) {
+                  return reportHostWait(
+                    new Response(
+                      JSON.stringify({
+                        type: 'error',
+                        error: {
+                          type: 'rate_limit_error',
+                          message:
+                            'Shared routing requested a wait; retaining session affinity.',
+                        },
+                      }),
+                      {
+                        status: 429,
+                        headers: {
+                          'content-type': 'application/json',
+                          'retry-after': String(Math.ceil(delayMs / 1000)),
+                        },
+                      },
+                    ),
+                    'routing_hold',
+                  )
+                }
+                const routingModelId = requestModelId
+                const mainStep =
+                  !laneStartRequest &&
+                  requestClass === 'main' &&
+                  billingRequestKind === 'primary'
+                if (sessionId && mainStep)
+                  stickyQuotaRefusals.select(sessionId, requestModel)
+                let countedRequest = false
+                function countSessionRequest() {
+                  if (!replayableRequest || countedRequest) return
+                  countedRequest = true
+                  sessionRequestCount++
+                  if (
+                    auth.access &&
+                    (!auth.expires || auth.expires > Date.now())
+                  )
+                    scheduleSidebarMainQuotaRefresh(
+                      storage,
+                      auth.access,
+                      requestMainQuotaIdentity,
+                    )
+                }
+                let sharedRoutingDecision = false
+                // The OpenCode 1 host (the app this plugin's fetch runs inside)
+                // abandons a model request that has no response after 5 minutes.
+                // The first ask may wait up to 4 minutes for a free account slot.
+                // An ask after a failed attempt has already spent part of that
+                // budget, so it doesn't wait in the request: a full pool becomes
+                // a host retry instead.
+                async function askSharedRouting(
+                  routingSessionId: string,
+                  maxInRequestMs = 240_000,
+                  omit?: (
+                    snapshot: NativeAccountSnapshot,
+                  ) => ReadonlySet<string>,
+                ) {
+                  const offers = (view: NativeAccountSnapshot) => {
+                    const omitted = omit?.(view)
+                    return routingCandidates(view.accounts).filter(
+                      (row) => !omitted?.has(row.id),
+                    )
+                  }
+                  const snapshot = await nativeAccounts.read(routingModelId)
+                  const routing = await currentStickyRouting()
+                  const assignment =
+                    await routing.router.readAssignment(routingSessionId)
+                  const candidates = offers(snapshot)
+                  init?.signal?.throwIfAborted()
+                  const probed = hasSharedRouting()
+                  const advice = await routingRelay.accountFor(
+                    routingSessionId,
+                    routingModelId ?? '',
+                    candidates,
+                    {
+                      requestId: hostRequestId,
+                      step: mainStep ? 'main' : undefined,
+                      capacityWait: { maxInRequestMs },
+                      waitsForSelection:
+                        maxInRequestMs > 0 &&
+                        !routingHasHeldAccount(
+                          assignment,
+                          candidates,
+                          snapshot.mode,
+                          routingModelId,
+                          requestModel,
+                        ),
+                      refreshSelectionOffer: async () => {
+                        const fresh = await nativeAccounts.read(routingModelId)
+                        const candidates = offers(fresh)
+                        return {
+                          candidates,
+                          warmCredentialId: routingWarmCredential(
+                            candidates,
+                            fresh.routingPath === snapshot.routingPath
+                              ? routing.router.peekAssignment(routingSessionId)
+                              : undefined,
+                            routingSessionId,
+                          ),
+                        }
+                      },
+                      signal: init?.signal ?? undefined,
+                      warmCredentialId: routingWarmCredential(
+                        omit ? candidates : snapshot.accounts,
+                        assignment,
+                        routingSessionId,
+                      ),
+                    },
+                  )
+                  init?.signal?.throwIfAborted()
+                  sharedRoutingDecision = Boolean(advice)
+                  const current = advice
+                    ? await nativeAccounts.read(routingModelId)
+                    : snapshot
+                  const account =
+                    advice &&
+                    offers(current).find((row) =>
+                      routingChoiceMatches(advice, row),
+                    )
+                  return { advice, account, snapshot: current, routing, probed }
+                }
+                function retryQuotaBlocked(
                   account: NativeAccountView,
                   snapshot: NativeAccountSnapshot,
                 ) {
-                  if (
-                    unavailable.has(account.id) ||
-                    (account.id === 'main' &&
-                      providerRestriction &&
-                      !(
-                        providerRestriction.exhausted &&
-                        providerRestriction.included
-                      ))
-                  )
-                    return true
-                  const responseHeaders = refused.get(account.id)
                   const quota = routingAccountQuota(
                     account,
                     snapshot.policyStorage,
                   )
-                  const now = runtimeNow()
-                  return Boolean(
-                    stickyQuotaBlockerInForce({
-                      quota:
-                        responseHeaders ||
-                        stickyQuotaSnapshotIsFresh(
-                          quota,
-                          snapshot.policyStorage,
-                          now,
-                          routingModelId,
-                        )
-                          ? quota
-                          : undefined,
-                      responseHeaders,
-                      modelId: routingModelId,
-                      now,
-                    }),
+                  return (
+                    stickyQuotaSnapshotIsFresh(
+                      quota,
+                      snapshot.policyStorage,
+                      runtimeNow(),
+                      routingModelId,
+                    ) &&
+                    (quotaSnapshotIsExhausted(quota) ||
+                      quotaSnapshotModelScopeIsExhausted(quota, routingModelId))
                   )
                 }
-                async function hasUntriedAlternative(
-                  snapshot: NativeAccountSnapshot,
-                  lastRefuser: string,
+
+                let sharedRoutingFailed = false
+                let mainSharedCredentialError:
+                  | AdvisedCredentialFailure
+                  | undefined
+                if (
+                  sessionId &&
+                  getRoutingMode(storage) !== 'sticky-balanced' &&
+                  hasSharedRouting()
                 ) {
-                  for (const row of routingCandidates(snapshot.accounts)) {
+                  const routingSessionId = sessionId
+                  const refused = new Map<string, Headers>()
+                  const revisited = new Set<string>()
+                  const unavailable = new Set<string>()
+                  let triedSharedAccount = false
+                  let allowPaidFallback = false
+                  const judged = new WeakSet<Response>()
+                  function blockedOnRetry(
+                    account: NativeAccountView,
+                    snapshot: NativeAccountSnapshot,
+                  ) {
                     if (
-                      row.id === lastRefuser ||
-                      refused.has(row.id) ||
-                      blockedOnRetry(row, snapshot) ||
-                      routingRelay.policy(
-                        routingSessionId,
-                        row,
-                        snapshot,
-                        routingModelId,
-                      ).status !== 'allowed'
+                      unavailable.has(account.id) ||
+                      (account.id === 'main' &&
+                        providerRestriction &&
+                        !(
+                          providerRestriction.exhausted &&
+                          providerRestriction.included
+                        ))
                     )
-                      continue
-                    if (row.source === 'vault') return true
-                    const admission = await nativeAccounts.authorizeLocal(
-                      row.id,
-                      {
-                        signal: init?.signal ?? undefined,
-                        policy: (account, view) =>
-                          routingRelay.policy(
-                            routingSessionId,
-                            account,
-                            view,
-                            routingModelId,
-                          ),
-                      },
-                    )
-                    init?.signal?.throwIfAborted()
-                    if (admission.status === 'usable') return true
-                    unavailable.add(row.id)
-                  }
-                  return false
-                }
-                async function consult(
-                  lastRefuser?: string,
-                ): Promise<Response | undefined> {
-                  for (;;) {
-                    let pick: Awaited<ReturnType<typeof askSharedRouting>>
-                    try {
-                      pick = await askSharedRouting(
-                        routingSessionId,
-                        lastRefuser === undefined ? undefined : 0,
-                      )
-                    } catch (error) {
-                      if (error instanceof RoutingRefusalError)
-                        return error.response()
-                      throw error
-                    }
-                    const { advice, account, snapshot, routing, probed } = pick
-                    // A missing shared-routing hook is not a routing probe that returned no advice.
-                    allowPaidFallback = probed && !advice
-                    if (!advice) return
-                    const advisedUsage = foregroundQuota(
+                      return true
+                    const responseHeaders = refused.get(account.id)
+                    const quota = routingAccountQuota(
                       account,
                       snapshot.policyStorage,
-                      routingModelId,
-                      account?.quota,
-                      routingSessionId,
                     )
-                    const advisedLogin =
-                      account && confirmedRefusalLogin(account)
-                    if (
-                      account?.id === 'main' &&
-                      providerRestriction &&
-                      (!providerRestriction.exhausted ||
-                        (!providerRestriction.included && !advisedUsage?.extra))
-                    ) {
-                      routingRelay.override(
-                        routingSessionId,
-                        'provider wait on main account',
-                      )
-                      return
-                    }
-                    if (
-                      !account ||
-                      advisedUsage?.blocked ||
-                      (advisedLogin &&
-                        overageRefusedThisRequest
-                          .get(trace)
-                          ?.has(advisedLogin)) ||
-                      unavailable.has(account.id) ||
-                      (advice.hold
-                        ? account.id !== lastRefuser
-                        : lastRefuser !== undefined &&
-                          (account.id === lastRefuser ||
-                            (!advisedUsage?.extra &&
-                              blockedOnRetry(account, snapshot)) ||
-                            (refused.has(account.id) &&
-                              (await hasUntriedAlternative(
-                                snapshot,
-                                lastRefuser,
-                              )))))
-                    ) {
-                      routingRelay.override(
-                        routingSessionId,
-                        'unknown account, credential or retry policy',
-                      )
-                      return
-                    }
-                    // This fetch loop sends retries without a host retry limit.
-                    // Allow one revisit per account so alternating advice ends.
-                    if (!advice.hold && revisited.has(account.id)) {
-                      routingRelay.override(
-                        routingSessionId,
-                        'account retry budget spent',
-                      )
-                      return refusal.latest
-                    }
-                    const selected = await routing.router.resolve({
-                      sessionId: routingSessionId,
-                      family: stickyRouteFamilyForModel(routingModelId),
-                      modelId: routingModelId,
-                      affinityModelId: requestModel,
-                      candidates: [
-                        {
-                          accountId: account.id,
-                          order: 0,
-                          quota: account.quota ?? { kind: 'unknown' },
-                        },
-                      ],
-                      retainAccountIds: new Set([account.id]),
-                      storage: snapshot.policyStorage,
-                      inputBytes: 1,
-                      preserveOnNoCandidate: true,
-                      routingAccountId: account.id,
-                      preferWarmRetryAccount:
-                        lastRefuser !== undefined && !advice.hold,
-                      accountIdentities: routing.accountIdentities,
-                    })
-                    if (!selected) {
-                      routingRelay.override(
-                        routingSessionId,
-                        'advised account is not selectable',
-                      )
-                      return
-                    }
-                    if (advice.hold) {
-                      return routingHoldResponse(advice.hold.retry_after_ms)
-                    }
-                    countSessionRequest()
-                    triedSharedAccount = true
-                    if (refused.has(account.id)) revisited.add(account.id)
-                    let response: Response
-                    try {
-                      response = await sendWithAccessToken(
-                        input,
-                        init,
-                        hostRequestId,
-                        requestRouting.spentVaultRetries,
-                        '',
-                        refusalFallbackMode,
-                        trace,
-                        `routing:${account.id}`,
-                        storage,
-                        account.id,
-                        undefined,
-                        laneStartRequest,
-                        account.id === 'main'
-                          ? requestMainQuotaIdentity
-                          : undefined,
-                        undefined,
-                        undefined,
-                        advice,
-                      )
-                    } catch (error) {
+                    const now = runtimeNow()
+                    return Boolean(
+                      stickyQuotaBlockerInForce({
+                        quota:
+                          responseHeaders ||
+                          stickyQuotaSnapshotIsFresh(
+                            quota,
+                            snapshot.policyStorage,
+                            now,
+                            routingModelId,
+                          )
+                            ? quota
+                            : undefined,
+                        responseHeaders,
+                        modelId: routingModelId,
+                        now,
+                      }),
+                    )
+                  }
+                  async function hasUntriedAlternative(
+                    snapshot: NativeAccountSnapshot,
+                    lastRefuser: string,
+                  ) {
+                    for (const row of routingCandidates(snapshot.accounts)) {
                       if (
-                        init?.signal?.aborted ||
-                        !isAdvisedCredentialFailure(error)
-                      ) {
-                        init?.signal?.throwIfAborted()
+                        row.id === lastRefuser ||
+                        refused.has(row.id) ||
+                        blockedOnRetry(row, snapshot) ||
+                        routingRelay.policy(
+                          routingSessionId,
+                          row,
+                          snapshot,
+                          routingModelId,
+                        ).status !== 'allowed'
+                      )
+                        continue
+                      if (row.source === 'vault') return true
+                      const admission = await nativeAccounts.authorizeLocal(
+                        row.id,
+                        {
+                          signal: init?.signal ?? undefined,
+                          policy: (account, view) =>
+                            routingRelay.policy(
+                              routingSessionId,
+                              account,
+                              view,
+                              routingModelId,
+                            ),
+                        },
+                      )
+                      init?.signal?.throwIfAborted()
+                      if (admission.status === 'usable') return true
+                      unavailable.add(row.id)
+                    }
+                    return false
+                  }
+                  async function consult(
+                    lastRefuser?: string,
+                  ): Promise<Response | undefined> {
+                    for (;;) {
+                      let pick: Awaited<ReturnType<typeof askSharedRouting>>
+                      try {
+                        pick = await askSharedRouting(
+                          routingSessionId,
+                          lastRefuser === undefined ? undefined : 0,
+                        )
+                      } catch (error) {
+                        if (error instanceof RoutingRefusalError)
+                          return error.response()
                         throw error
                       }
-                      unavailable.add(account.id)
-                      if (account.id === 'main')
-                        mainSharedCredentialError = error
-                      routingRelay.override(
+                      const { advice, account, snapshot, routing, probed } =
+                        pick
+                      // A missing shared-routing hook is not a routing probe that returned no advice.
+                      allowPaidFallback = probed && !advice
+                      if (!advice) return
+                      const advisedUsage = foregroundQuota(
+                        account,
+                        snapshot.policyStorage,
+                        routingModelId,
+                        account?.quota,
                         routingSessionId,
-                        'advised credential could not serve',
                       )
-                      return
-                    }
-                    let retry =
-                      replayableRequest &&
-                      shouldFallbackResponse(response, storage)
-                    if (replayableRequest && !retry) {
-                      const inspected = await inspectStreamingRateLimit(
-                        response,
-                        trace,
-                      )
-                      response = inspected.response
-                      retry = inspected.rateLimited
-                    }
-                    if (!retry) {
-                      writeCurrentSidebarState(
-                        account.id,
-                        account.id === 'main' ? 'main' : 'fallback',
-                      )
-                      const fallback = snapshot.policyStorage.accounts.find(
-                        (row) => row.id === account.id,
-                      )
+                      const advisedLogin =
+                        account && confirmedRefusalLogin(account)
                       if (
-                        replayableRequest &&
-                        fallback &&
-                        isOAuthAccount(fallback)
-                      )
-                        scheduleServedFallbackQuotaRefresh(
-                          fallback,
-                          snapshot.policyStorage,
-                        )
-                      return response
-                    }
-                    judged.add(response)
-                    refused.set(account.id, response.headers)
-                    requestRouting.refusedOAuth.add(account.id)
-                    lastRefuser = account.id
-                    refusal.keep(response, account.id === 'main')
-                  }
-                }
-                requestRouting.shared = {
-                  allowPaidFallback: () => allowPaidFallback,
-                  // Once shared routing sent on an account, the local loop
-                  // should try routes that have not refused this request yet.
-                  skipLocal: (id) =>
-                    unavailable.has(id) ||
-                    (triedSharedAccount && refused.has(id)),
-                  async afterRefusal(id, response) {
-                    if (!replayableRequest || judged.has(response)) return
-                    judged.add(response)
-                    refused.set(id, response.headers)
-                    try {
-                      return await consult(id)
-                    } catch (error) {
-                      // The local fallback walk cannot recover a failed shared send.
-                      sharedRoutingFailed = true
-                      throw error
-                    }
-                  },
-                }
-                const selected = await consult()
-                if (selected) return wrapResponse(selected)
-                if (refusal.main)
-                  return continueAfterSharedMainRefusal(refusal.main)
-              }
-              async function continueAfterSharedMainRefusal(
-                response: Response,
-              ) {
-                return wrapResponse(
-                  await tryFallbackAccounts(
-                    input,
-                    init,
-                    response,
-                    undefined,
-                    requestRouting,
-                    storage,
-                    auth.access,
-                    (account) =>
-                      writeCurrentSidebarState(account.id, 'fallback'),
-                    requestModelId,
-                    laneStartRequest,
-                    requestMainQuotaIdentity,
-                  ),
-                )
-              }
-              const orderedForegroundMain =
-                !laneStartRequest &&
-                !sharedRoutingDecision &&
-                getUseExtraUsage(storage) &&
-                getRoutingMode(storage) !== 'sticky-balanced' &&
-                providerRestriction?.exhausted !== false
-                  ? (await nativeAccounts.read()).accounts.find(
-                      (row) => row.id === 'main',
-                    )
-                  : undefined
-              const mainExtraUsage = foregroundQuota(
-                orderedForegroundMain,
-                storage,
-                requestModelId,
-              )
-              if (providerRestriction && !mainExtraUsage?.extra) {
-                // A provider-issued wait applies before primary token acquisition.
-                // Available fallbacks may serve; a blocked primary must not refresh
-                // or obtain a bearer merely to discover the same restriction again.
-                const fallbackAccounts = replayableRequest
-                  ? await getRoutableFallbackAccounts(storage, {
-                      includeApiRoutes:
-                        !sharedRoutingDecision &&
-                        mainQuotaEntryIsFreshExhausted(
-                          undefined,
-                          requestMainQuotaIdentity,
-                        ),
-                      modelId: requestModelId,
-                      routing: requestRouting,
-                    })
-                  : []
-                const response = await tryUsableFallbackAccounts(
-                  input,
-                  init,
-                  fallbackAccounts,
-                  storage,
-                  undefined,
-                  requestRouting,
-                  {
-                    onSuccess: (account) =>
-                      writeCurrentSidebarState(account.id, 'fallback'),
-                    mainQuotaIdentity: requestMainQuotaIdentity,
-                    laneStartRequest,
-                  },
-                )
-                if (response) return wrapResponse(response)
-                const kept = keptRefusalResponse()
-                if (kept) return kept
-                if (providerRestriction.exhausted)
-                  return quotaRefusal(
-                    'No OAuth account currently satisfies quota policy.',
-                  )
-                return reportHostWait(
-                  new Response(
-                    JSON.stringify({
-                      type: 'error',
-                      error: {
-                        type: 'rate_limit_error',
-                        message: providerRestriction.message,
-                      },
-                    }),
-                    {
-                      status: 429,
-                      headers: {
-                        'content-type': 'application/json',
-                        'retry-after': String(
-                          clampHostRetryMs(
-                            providerRestriction.retryAfter * 1000,
-                          ) / 1000,
-                        ),
-                      },
-                    },
-                  ),
-                  'account_limit',
-                )
-              }
-              async function quotaRefusal(
-                reason: string,
-                scopedModelId?: string,
-              ) {
-                const current = await nativeAccounts.read()
-                const model = scopedModelId ?? credentialModelId
-                const waitForReset =
-                  getWaitForReset(current.policyStorage) &&
-                  !sharedRoutingDecision
-                const usedUp = confirmedForegroundRefusals.usedUpAccounts(
-                  current,
-                  model,
-                  runtimeNow(),
-                )
-                const unreadAccount = hasUnreadAccount(current, usedUp)
-                const usedUpReason = describeUsedUpAccounts(
-                  [...usedUp.values()],
-                  unreadAccount,
-                )
-                const reauth = createNativeLocalNoRouteError({
-                  snapshot: current,
-                  modelId: model,
-                  otherReasons: [usedUpReason ?? reason],
-                })
-                if (reauth) return reauth.response()
-                const usedUpResponse = createNativeLocalUsedUpResponse({
-                  snapshot: current,
-                  usedUp,
-                  sessionId,
-                  waitForReset,
-                })
-                if (usedUpResponse)
-                  return reportHostWait(usedUpResponse, 'account_free')
-                if (
-                  usedUpReason &&
-                  current.accounts.some(
-                    (account) =>
-                      account.enabled && account.state === 'needs_reauth',
-                  )
-                )
-                  reason = `${reason} Open /claude to see which account needs signing in again.`
-                if (unreadAccount) reason = `${reason} ${UNREAD_ACCOUNT_NOTE}`
-                return reportHostWait(
-                  createQuotaRefusalResponse(
-                    reason,
-                    quotaRefusalTiming({
-                      readings: current.accounts
-                        .filter(
-                          (account) =>
-                            account.type === 'oauth' &&
-                            nativeAccountCanServe(account),
-                        )
-                        .map((account) => ({
-                          quota: decisionQuota(
-                            account,
-                            current.policyStorage,
-                            model,
-                          ),
-                          accountIdentity: account.accountIdentity,
-                          accountId: account.id,
-                        })),
-                      storage: current.policyStorage,
-                      modelId: model,
-                      sessionTtlMs: sessionCacheActivity.ttlMs(sessionId),
-                      sessionId,
-                      waitForReset,
-                      unreadAccount,
-                    }),
-                    Date.now(),
-                    {
-                      providerLimitNames: Array.from(
-                        requestRouting.providerBlockers.values(),
-                        (blocker) => blocker.limitName,
-                      ),
-                    },
-                  ),
-                  'account_free',
-                )
-              }
-              const usedUpAccounts = (snapshot: NativeAccountSnapshot) =>
-                confirmedForegroundRefusals.usedUpAccounts(
-                  snapshot,
-                  requestModelId,
-                  runtimeNow(),
-                )
-              const modelDeniedResponse = async () => {
-                if (isScopedCustodyActive(storage)) {
-                  const snapshot = await nativeAccounts.read()
-                  const exhausted = new Map<string, StickyQuotaBlocker>([
-                    ...requestRouting.providerBlockers,
-                    ...usedUpAccounts(snapshot),
-                  ])
-                  return reportHostWait(
-                    createNativeVaultNoRouteResponse({
-                      snapshot,
-                      modelId: credentialModelId,
-                      sticky: getRoutingMode(storage) === 'sticky-balanced',
-                      providerBlockers: [...exhausted.values()],
-                      exhaustedIds: new Set(exhausted.keys()),
-                      fallbackToProviderExhaustion: true,
-                      sessionId,
-                      waitForReset:
-                        getWaitForReset(storage) && !sharedRoutingDecision,
-                    }),
-                    'account_free',
-                  )
-                }
-                return quotaRefusal(
-                  'No enabled OAuth route can serve the requested model under current quota policy.',
-                  credentialModelId,
-                )
-              }
-              // Count requests before a fallback can return so the every-N
-              // quota refresh cadence uses the account that serves them.
-              countSessionRequest()
-              function writeCurrentSidebarState(
-                activeId: string | undefined,
-                route: string,
-                revalidateQuota = true,
-              ) {
-                queueSidebarRouteWrite(requestSequence, async (isCurrent) => {
-                  let sidebarStorage = storage
-                  let skipFallbackQuotaSeed = false
-                  if (
-                    revalidateQuota &&
-                    (storage?.accounts ?? []).some(
-                      (account) => isOAuthAccount(account) && account.quota,
-                    )
-                  ) {
-                    try {
-                      if (runtimeOverrides.beforeSidebarAccountReload)
-                        await runtimeOverrides.beforeSidebarAccountReload()
-                      if (!isCurrent()) return
-                      const currentStorage = await readSidebarAccounts()
-                      if (currentStorage) sidebarStorage = currentStorage
-                      else skipFallbackQuotaSeed = true
-                    } catch (error) {
-                      if (isNativeTransientAccountError(error)) return
-                      logger.warn(
-                        'sidebar',
-                        'account reload failed; keeping unverified quota out of sidebar state',
-                      )
-                      // An unverifiable snapshot must not seed spend-affecting state.
-                      skipFallbackQuotaSeed = true
-                    }
-                  }
-                  if (!isCurrent()) return
-                  await writeSidebarState(sidebarStorage, {
-                    activeId,
-                    route,
-                    mainAccessToken: auth.access,
-                    skipFallbackQuotaSeed,
-                    isCurrent,
-                  })
-                })
-              }
-              let preselectedFallbackAccounts:
-                | Array<OAuthAccount | ApiKeyAccount>
-                | undefined
-
-              if (
-                replayableRequest &&
-                sessionId &&
-                getRoutingMode(storage) === 'sticky-balanced'
-              ) {
-                const family = stickyRouteFamilyForModel(routingModelId)
-                const trackedRoute =
-                  cacheKeepManager.trackedOAuthRoute(sessionId)
-                const preferredAccountId = trackedRoute
-                  ? (trackedRoute.oauthAccountId ??
-                    STICKY_ROUTING_MAIN_ACCOUNT_ID)
-                  : undefined
-                let stickyRouteSelected = false
-                try {
-                  let stickyRoutes = await buildStickyOAuthRoutes({
-                    sessionId,
-                    storage,
-                    mainAccessToken: auth.access,
-                    mainRefreshToken: auth.refresh,
-                    mainPolicyDenied:
-                      auth.modelDenied || auth.credentialUnavailable,
-                    mainCredentialUnavailable: auth.credentialUnavailable,
-                    requestedModelId: routingModelId,
-                    mainQuotaIdentity: requestMainQuotaIdentity,
-                  })
-                  const startedWithSharedRouting = hasSharedRouting()
-                  const refusalScope = (login: StickyOAuthLogin) => ({
-                    sessionId,
-                    login: stickyOAuthLoginKey(login),
-                    modelId: requestModel,
-                  })
-                  const hasStickyAlternative = (
-                    excluded: ReadonlySet<string>,
-                  ) =>
-                    stickyRoutes.candidates.some(
-                      (candidate) =>
-                        !excluded.has(candidate.accountId) &&
-                        stickyRouteCandidateWeight({
-                          candidate,
-                          family,
-                          modelId: routingModelId,
-                          storage: stickyRoutes.storage,
-                        }) > 0,
-                    )
-                  const omitSpentLogin = (view: NativeAccountSnapshot) => {
-                    if (!mainStep) return new Set<string>()
-                    const spent = new Set(
-                      view.accounts
-                        .filter(
-                          (account) =>
-                            stickyQuotaRefusals.shouldLeave(
-                              refusalScope(account),
-                            ) && !retryQuotaBlocked(account, view),
-                        )
-                        .map((account) => account.id),
-                    )
-                    return spent.size && hasStickyAlternative(spent)
-                      ? spent
-                      : new Set<string>()
-                  }
-                  const { snapshot, advice, account } = await askSharedRouting(
-                    sessionId,
-                    240_000,
-                    omitSpentLogin,
-                  )
-                  const omittedOnRequest = omitSpentLogin(snapshot)
-                  const credentialCanServe = (account: NativeAccountView) =>
-                    // Advice can override local quota policy, not a missing credential.
-                    nativeAccountCanServe(account) &&
-                    !stickyRoutes.credentialUnavailable.has(account.id) &&
-                    stickyRoutes.allRoutes.some((row) => row.id === account.id)
-                  let advisedAccountId: string | undefined
-                  // The answer that named `advisedAccountId`.
-                  let advisedChoice = advice
-                  if (advice) {
-                    if (account && credentialCanServe(account)) {
-                      advisedAccountId = account.id
-                    } else {
-                      routingRelay.override(
-                        sessionId,
-                        'unknown account, credential or account policy',
-                      )
-                    }
-                  }
-                  const resolveRoute = async (
-                    excludeAccountIds = omittedOnRequest,
-                  ) => {
-                    const routing = await currentStickyRouting()
-                    const advised = advisedAccountId
-                    return routing.router.resolve({
-                      sessionId,
-                      family,
-                      modelId: routingModelId,
-                      affinityModelId: requestModel,
-                      candidates: advised
-                        ? stickyRoutes.allRoutes
-                            .filter((row) => row.id === advised)
-                            .map((row) => ({
-                              accountId: row.id,
-                              order: 0,
-                              quota: row.quota ?? { kind: 'unknown' as const },
-                            }))
-                        : stickyRoutes.candidates,
-                      retainAccountIds: advised
-                        ? new Set([advised])
-                        : stickyRoutes.retainAccountIds,
-                      usedUpAccountIds: stickyRoutes.usedUpAccountIds,
-                      storage: stickyRoutes.storage,
-                      inputBytes:
-                        typeof init?.body === 'string'
-                          ? Buffer.byteLength(init.body)
-                          : 1,
-                      preferredAccountId,
-                      preferWarmRetryAccount: excludeAccountIds.size > 0,
-                      excludeAccountIds,
-                      ...(advised && {
-                        preserveOnNoCandidate: true,
-                        routingAccountId: advised,
-                      }),
-                      ...(routing.accountIdentities && {
-                        accountIdentities: routing.accountIdentities,
-                      }),
-                    })
-                  }
-                  const mainPermanentlyUnavailable = isPermanentRefreshError(
-                    stickyRoutes.storage?.refresh?.mainLastRefreshError,
-                  )
-                  const incompleteQuotaPool =
-                    (stickyRoutes.allRoutes.length === 0 &&
-                      !mainPermanentlyUnavailable) ||
-                    stickyRoutes.allRoutes.some(
-                      (candidate) =>
-                        !candidate.quota ||
-                        !stickyQuotaSnapshotIsFresh(
-                          candidate.quota,
-                          stickyRoutes.storage,
-                          Date.now(),
-                          routingModelId,
-                        ),
-                    )
-                  let resolution = await resolveRoute()
-                  if (resolution?.migrated) stickyQuotaRetries.clear(sessionId)
-                  if (advisedAccountId && !resolution) {
-                    routingRelay.override(
-                      sessionId,
-                      'advised account is not selectable',
-                    )
-                    advisedAccountId = undefined
-                    resolution = await resolveRoute()
-                  }
-                  if (
-                    advisedAccountId &&
-                    resolution?.accountId === advisedAccountId &&
-                    advice?.hold
-                  ) {
-                    return routingHoldResponse(advice.hold.retry_after_ms)
-                  }
-                  if (
-                    !resolution &&
-                    auth.credentialFailure?.validationRetryAt !== undefined &&
-                    stickyRoutes.allRoutes.every(
-                      (route) => route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID,
-                    )
-                  )
-                    throw auth.credentialFailure
-                  if (!resolution && incompleteQuotaPool) {
-                    if (!stickyRoutes.allRoutes.length) {
-                      const reauth = createNativeLocalNoRouteError({
-                        snapshot,
-                        modelId: routingModelId,
-                        sticky: true,
-                      })
-                      if (reauth) return reauth.response()
-                    }
-                    if (auth.modelDenied) return modelDeniedResponse()
-                    throw new Error(
-                      'Sticky-balanced routing is waiting for current OAuth quota snapshots',
-                    )
-                  }
-                  const noRouteResponse = async () => {
-                    if (auth.modelDenied) return modelDeniedResponse()
-                    if (isScopedCustodyActive(storage)) {
-                      const current = await nativeAccounts.read()
-                      const usedUp = usedUpAccounts(current)
-                      return reportHostWait(
-                        createNativeVaultNoRouteResponse({
-                          providerBlockers: [...usedUp.values()],
-                          exhaustedIds: new Set(usedUp.keys()),
-                          fallbackToProviderExhaustion: true,
-                          snapshot: {
-                            ...current,
-                            // Use the refusal's quota before its background write reaches account storage.
-                            accounts: current.accounts.map((account) => {
-                              const quota = stickyRoutes.allRoutes.find(
-                                (route) => route.id === account.id,
-                              )?.quota
-                              return quota?.accountIdentity ===
-                                account.accountIdentity
-                                ? { ...account, quota }
-                                : account
-                            }),
-                          },
-                          modelId: routingModelId,
-                          sticky: true,
-                          sessionId,
-                          waitForReset: getWaitForReset(storage) && !advice,
-                        }),
-                        'account_free',
-                      )
-                    }
-                    const usedUp = usedUpAccounts(snapshot)
-                    const unreadAccount = hasUnreadAccount(snapshot, usedUp)
-                    const usedUpReason = describeUsedUpAccounts(
-                      [...usedUp.values()],
-                      unreadAccount,
-                    )
-                    const reauth = createNativeLocalNoRouteError({
-                      otherReasons: usedUpReason ? [usedUpReason] : undefined,
-                      snapshot: {
-                        ...snapshot,
-                        accounts: snapshot.accounts.map((account) => ({
-                          ...account,
-                          quota:
-                            stickyRoutes.allRoutes.find(
-                              (route) => route.id === account.id,
-                            )?.quota ?? account.quota,
-                        })),
-                      },
-                      modelId: routingModelId,
-                      sticky: true,
-                    })
-                    if (reauth) return reauth.response()
-                    const usedUpResponse = createNativeLocalUsedUpResponse({
-                      snapshot,
-                      usedUp,
-                      sessionId,
-                      waitForReset: getWaitForReset(storage) && !advice,
-                    })
-                    if (usedUpResponse)
-                      return reportHostWait(usedUpResponse, 'account_free')
-                    const response = createStickyNoRouteResponse({
-                      routeQuotas: stickyRoutes.allRoutes.flatMap((route) =>
-                        route.quota ? [route.quota] : [],
-                      ),
-                      routeIdentities: stickyRoutes.allRoutes
-                        .filter((route) => route.quota)
-                        .map(
-                          (route) =>
-                            snapshot.accounts.find((row) => row.id === route.id)
-                              ?.accountIdentity,
-                        ),
-                      routeAccountIds: stickyRoutes.allRoutes
-                        .filter((route) => route.quota)
-                        .map((route) => route.id),
-                      storage: stickyRoutes.storage,
-                      sessionId,
-                      modelId: routingModelId,
-                      unreadAccount,
-                      waitForReset: getWaitForReset(storage) && !advice,
-                    })
-                    trace.done('return_sticky_no_route', {
-                      status: response.status,
-                    })
-                    return reportHostWait(response, 'account_free')
-                  }
-                  if (!resolution) return noRouteResponse()
-                  let route = stickyRoutes.allRoutes.find(
-                    (candidate) => candidate.id === resolution?.accountId,
-                  )
-                  if (resolution && route) {
-                    stickyRouteSelected = true
-                    let servedLogin: StickyOAuthLogin | undefined
-                    let observedRefusal:
-                      | {
-                          headers: Headers
-                          model?: string
-                          at: number
-                          generation: number | undefined
-                        }
-                      | undefined
-                    const chargeRefusal = (quota?: OAuthQuotaSnapshot) => {
-                      if (!servedLogin || !observedRefusal) return false
-                      const scope = refusalScope(servedLogin)
-                      const charged = stickyQuotaRefusals.observe(
-                        { ...scope, generation: observedRefusal.generation },
-                        429,
-                        observedRefusal.headers,
-                        quota,
-                        observedRefusal.model,
-                        observedRefusal.at,
-                      )
-                      observedRefusal = undefined
-                      return charged && stickyQuotaRefusals.shouldLeave(scope)
-                    }
-                    const sendRoute = async (
-                      selected: StickyOAuthRoute,
-                      retry: boolean,
-                    ) => {
-                      servedLogin = undefined
-                      observedRefusal = undefined
-                      const chosen = snapshot.accounts.find(
-                        (row) => row.id === selected.id,
-                      )
-                      const generation =
-                        mainStep && chosen
-                          ? stickyQuotaRefusals.select(
-                              sessionId,
-                              requestModel,
-                              stickyOAuthLoginKey(chosen),
-                            )
-                          : undefined
-                      let mainQuotaIdentity =
-                        selected.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
-                          ? requestMainQuotaIdentity
-                          : undefined
-                      let scopedAttempt: NativeCustodyReceipt | undefined
-                      if (selected.scoped) {
-                        const credential = await authorizeOAuth(
-                          selected.id,
-                          init?.signal ?? undefined,
-                          undefined,
-                          routingModelId,
-                          'serve',
-                          undefined,
-                          sessionId,
-                          !laneStartRequest,
-                          undefined,
-                          requestRouting.spentVaultRetries,
-                        )
-                        scopedAttempt = credential.scopedAttempt
-                        if (!scopedAttempt)
-                          throw new NativeCredentialChangedError(
-                            'Native vault sticky credential is unavailable',
-                          )
-                        if (
-                          retry &&
-                          selected.id === STICKY_ROUTING_MAIN_ACCOUNT_ID &&
-                          selected.identity.kind === 'known' &&
-                          selected.identity.accountId !==
-                            mainQuotaIdentity?.accountIdentity
-                        ) {
-                          // Check the credential against the retry selection
-                          // so another rebind cannot send on a different account.
-                          if (
-                            scopedAttempt.accountIdentity !==
-                            selected.identity.accountId
-                          )
-                            throw new NativeCredentialChangedError(
-                              'Main account identity changed after retry routing',
-                            )
-                          const resolved =
-                            await resolveMainQuotaAccountIdentity(
-                              scopedAttempt.accessToken,
-                              routingModelId,
-                              scopedAttempt.accountIdentity,
-                              scopedAttempt.recordVersion,
-                            )
-                          if (resolved.stale)
-                            throw new NativeCredentialChangedError(
-                              'Main account identity changed after retry routing',
-                            )
-                          mainQuotaIdentity = {
-                            ...resolved,
-                            routingLineage: headerRoutingLineage(
-                              undefined,
-                              scopedAttempt,
-                            ),
-                          }
-                        }
-                      }
-                      return sendWithAccessToken(
-                        input,
-                        init,
-                        hostRequestId,
-                        requestRouting.spentVaultRetries,
-                        scopedAttempt?.accessToken ?? selected.access ?? '',
-                        refusalFallbackMode,
-                        trace,
-                        `sticky:${selected.id}`,
-                        stickyRoutes.storage,
-                        selected.id,
-                        selected.account?.authLineageId,
-                        laneStartRequest,
-                        mainQuotaIdentity,
-                        scopedAttempt,
-                        (login, status, headers, model, attemptedOverage) => {
-                          servedLogin = login
-                          if (
-                            login.accountIdentity &&
-                            mainStep &&
-                            !init?.signal?.aborted &&
-                            !(status === 429 && attemptedOverage)
-                          ) {
-                            if (status === 429)
-                              observedRefusal = {
-                                headers,
-                                model,
-                                at: runtimeNow(),
-                                generation,
-                              }
-                            else if (status >= 200 && status < 300) {
-                              observedRefusal = undefined
-                              stickyQuotaRefusals.observe(
-                                { ...refusalScope(login), generation },
-                                status,
-                                headers,
-                              )
-                            }
-                          }
-                        },
-                        selected.id === advisedAccountId
-                          ? advisedChoice
-                          : undefined,
-                      )
-                    }
-                    const sendSelectedRoute = async (
-                      selected: StickyOAuthRoute,
-                      excluded?: ReadonlySet<string>,
-                    ) => {
-                      try {
-                        return {
-                          route: selected,
-                          response: await sendRoute(selected, !!excluded),
-                        }
-                      } catch (error) {
-                        init?.signal?.throwIfAborted()
-                        if (
-                          selected.id !== advisedAccountId ||
-                          !isAdvisedCredentialFailure(error)
-                        )
-                          throw error
+                        account?.id === 'main' &&
+                        providerRestriction &&
+                        (!providerRestriction.exhausted ||
+                          (!providerRestriction.included &&
+                            !advisedUsage?.extra))
+                      ) {
                         routingRelay.override(
-                          sessionId,
+                          routingSessionId,
+                          'provider wait on main account',
+                        )
+                        return
+                      }
+                      if (
+                        !account ||
+                        advisedUsage?.blocked ||
+                        (advisedLogin &&
+                          overageRefusedThisRequest
+                            .get(trace)
+                            ?.has(advisedLogin)) ||
+                        unavailable.has(account.id) ||
+                        (advice.hold
+                          ? account.id !== lastRefuser
+                          : lastRefuser !== undefined &&
+                            (account.id === lastRefuser ||
+                              (!advisedUsage?.extra &&
+                                blockedOnRetry(account, snapshot)) ||
+                              (refused.has(account.id) &&
+                                (await hasUntriedAlternative(
+                                  snapshot,
+                                  lastRefuser,
+                                )))))
+                      ) {
+                        routingRelay.override(
+                          routingSessionId,
+                          'unknown account, credential or retry policy',
+                        )
+                        return
+                      }
+                      // This fetch loop sends retries without a host retry limit.
+                      // Allow one revisit per account so alternating advice ends.
+                      if (!advice.hold && revisited.has(account.id)) {
+                        routingRelay.override(
+                          routingSessionId,
+                          'account retry budget spent',
+                        )
+                        return refusal.latest
+                      }
+                      const selected = await routing.router.resolve({
+                        sessionId: routingSessionId,
+                        family: stickyRouteFamilyForModel(routingModelId),
+                        modelId: routingModelId,
+                        affinityModelId: requestModel,
+                        candidates: [
+                          {
+                            accountId: account.id,
+                            order: 0,
+                            quota: account.quota ?? { kind: 'unknown' },
+                          },
+                        ],
+                        retainAccountIds: new Set([account.id]),
+                        storage: snapshot.policyStorage,
+                        inputBytes: 1,
+                        preserveOnNoCandidate: true,
+                        routingAccountId: account.id,
+                        preferWarmRetryAccount:
+                          lastRefuser !== undefined && !advice.hold,
+                        accountIdentities: routing.accountIdentities,
+                      })
+                      if (!selected) {
+                        routingRelay.override(
+                          routingSessionId,
+                          'advised account is not selectable',
+                        )
+                        return
+                      }
+                      if (advice.hold) {
+                        return routingHoldResponse(advice.hold.retry_after_ms)
+                      }
+                      countSessionRequest()
+                      triedSharedAccount = true
+                      if (refused.has(account.id)) revisited.add(account.id)
+                      let response: Response
+                      try {
+                        response = await sendWithAccessToken(
+                          input,
+                          init,
+                          hostRequestId,
+                          requestRouting.spentVaultRetries,
+                          '',
+                          refusalFallbackMode,
+                          trace,
+                          `routing:${account.id}`,
+                          storage,
+                          account.id,
+                          undefined,
+                          laneStartRequest,
+                          account.id === 'main'
+                            ? requestMainQuotaIdentity
+                            : undefined,
+                          undefined,
+                          undefined,
+                          advice,
+                        )
+                      } catch (error) {
+                        if (
+                          init?.signal?.aborted ||
+                          !isAdvisedCredentialFailure(error)
+                        ) {
+                          init?.signal?.throwIfAborted()
+                          throw error
+                        }
+                        unavailable.add(account.id)
+                        if (account.id === 'main')
+                          mainSharedCredentialError = error
+                        routingRelay.override(
+                          routingSessionId,
                           'advised credential could not serve',
                         )
-                        advisedAccountId = undefined
-                        resolution = await resolveRoute(
-                          new Set([...(excluded ?? []), selected.id]),
-                        )
-                        const replacement = stickyRoutes.allRoutes.find(
-                          (candidate) => candidate.id === resolution?.accountId,
-                        )
-                        if (!replacement) return
-                        stickyQuotaRetries.clear(sessionId)
-                        return {
-                          route: replacement,
-                          response: await sendRoute(replacement, !!excluded),
-                        }
+                        return
                       }
-                    }
-                    const completeRoute = (
-                      selected: StickyOAuthRoute,
-                      response: Response,
-                      _markUsed = true,
-                    ) => {
-                      writeCurrentSidebarState(selected.id, 'sticky-balanced')
-                      trace.done('return_sticky_balanced', {
-                        status: response.status,
-                        accountId: selected.id,
-                        created: resolution?.created,
-                        migrated: resolution?.migrated,
-                      })
-                      return wrapResponse(response)
-                    }
-                    const inspectResponse = async (response: Response) => {
-                      let inspectedResponse = response
-                      let routeFailure = shouldFallbackResponse(
-                        response,
-                        stickyRoutes.storage,
-                      )
-                      let streamingRateLimit = false
-                      if (!routeFailure) {
+                      let retry =
+                        replayableRequest &&
+                        shouldFallbackResponse(response, storage)
+                      if (replayableRequest && !retry) {
                         const inspected = await inspectStreamingRateLimit(
                           response,
                           trace,
                         )
-                        inspectedResponse = inspected.response
-                        streamingRateLimit = inspected.rateLimited
-                        routeFailure = inspected.rateLimited
+                        response = inspected.response
+                        retry = inspected.rateLimited
                       }
-                      return {
-                        response: inspectedResponse,
-                        routeFailure,
-                        streamingRateLimit,
-                      }
-                    }
-
-                    const proactiveQuotaDecision =
-                      !advisedAccountId &&
-                      stickyQuotaAdmissionIsFresh(
-                        route.quota,
-                        stickyRoutes.storage,
-                        Date.now(),
-                        routingModelId,
-                      )
-                        ? decideStickyQuotaFailure({
-                            quota: route.quota,
-                            modelId: routingModelId,
-                            sessionId,
-                            holdUntil: sessionCacheActivity.holdUntil(
-                              sessionId,
-                              route.id,
-                              Date.now(),
-                              getMaxSameAccountWait(stickyRoutes.storage),
-                            ),
-                          })
-                        : undefined
-                    if (proactiveQuotaDecision?.action === 'hold') {
-                      return completeRoute(
-                        route,
-                        reportHostWait(
-                          await withStickyRetryAfter(
-                            new Response(
-                              JSON.stringify({
-                                type: 'error',
-                                error: {
-                                  type: 'rate_limit_error',
-                                  message:
-                                    'Sticky OAuth account quota resets shortly; retaining session affinity.',
-                                },
-                              }),
-                              {
-                                status: 429,
-                                headers: { 'content-type': 'application/json' },
-                              },
-                            ),
-                            sessionId,
-                            proactiveQuotaDecision.retryAfterSeconds,
-                            false,
-                            cacheDiagnosticsResponses,
-                          ),
-                          'account_limit',
-                        ),
-                        false,
-                      )
-                    }
-
-                    const sent = await sendSelectedRoute(route)
-                    if (!sent) return noRouteResponse()
-                    route = sent.route
-                    const inspected = await inspectResponse(sent.response)
-                    let permanentAuthFailure = false
-                    if (!inspected.routeFailure) {
-                      return completeRoute(route, inspected.response)
-                    }
-                    if (inspected.response.status === 401) {
-                      const failure = nativeLocalRefreshFailures.get(
-                        inspected.response,
-                      )
-                      if (failure) {
-                        const latest = await loadAccounts(accountStoragePath)
-                        const failedRouteId = route.id
-                        const refreshError =
-                          route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
-                            ? latest?.refresh?.mainLastRefreshError
-                            : latest?.accounts.find(
-                                (account): account is OAuthAccount =>
-                                  account.id === failedRouteId &&
-                                  isOAuthAccount(account),
-                              )?.lastRefreshError
-                        // This request already retried after token rejection;
-                        // do not rotate again. Temporary refresh or network
-                        // failure keeps the current account. Switch only after
-                        // the runtime confirms its credentials are permanently invalid.
-                        if (!isPermanentRefreshError(refreshError))
-                          throw failure
-                      }
-                      permanentAuthFailure = true
-                    }
-
-                    let migrate =
-                      inspected.response.status === 403 || permanentAuthFailure
-                    let leaveUnconfirmed = false
-                    let turnBudgetSpent = false
-                    const shortRetain = async () =>
-                      completeRoute(
-                        sent.route,
-                        reportHostWait(
-                          await withStickyRetryAfter(
-                            inspected.response,
-                            sessionId,
-                            60,
-                            inspected.streamingRateLimit,
-                            cacheDiagnosticsResponses,
-                            true,
-                          ),
-                          'rate_limited',
-                        ),
-                      )
-                    if (
-                      inspected.response.status === 429 ||
-                      inspected.streamingRateLimit
-                    ) {
-                      let quota: OAuthQuotaSnapshot | undefined =
-                        quotaExhaustionFromHeaders(
-                          inspected.response.headers,
-                          routingModelId,
+                      if (!retry) {
+                        writeCurrentSidebarState(
+                          account.id,
+                          account.id === 'main' ? 'main' : 'fallback',
                         )
-                      // Do not extend the usage endpoint's own rate limit when
-                      // the refusal already confirms exhaustion.
-                      if (Object.keys(quota).length === 0) {
-                        try {
-                          quota =
-                            route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
-                              ? await quotaManager.refreshMain(
-                                  requestMainQuotaIdentity?.quotaKey,
-                                  route.access ?? '',
-                                  requestMainQuotaIdentity?.generation,
-                                )
-                              : await quotaManager.refreshFallback(
-                                  route.id,
-                                  route.access ?? '',
-                                  route.account,
-                                )
-                        } catch {
-                          // An unavailable probe leaves exhaustion unconfirmed.
-                          quota = undefined
-                        }
+                        const fallback = snapshot.policyStorage.accounts.find(
+                          (row) => row.id === account.id,
+                        )
+                        if (
+                          replayableRequest &&
+                          fallback &&
+                          isOAuthAccount(fallback)
+                        )
+                          scheduleServedFallbackQuotaRefresh(
+                            fallback,
+                            snapshot.policyStorage,
+                          )
+                        return response
                       }
-                      const decision = decideStickyQuotaFailure({
-                        quota,
-                        modelId: routingModelId,
-                        responseHeaders: inspected.response.headers,
-                        sessionId,
-                        unconfirmedRetry: {
-                          counter: stickyQuotaRetries,
-                          sessionId,
-                          turnId: turnId ?? sessionId,
-                          accountId: route.id,
-                        },
-                        unconfirmedRetryLimit: (turnLimit) => {
-                          turnBudgetSpent = turnLimit
-                          if (!observedRefusal || !servedLogin) return undefined
-                          const login = stickyOAuthLoginKey(servedLogin)
-                          const excluded = new Set([
-                            sent.route.id,
-                            ...snapshot.accounts
-                              .filter(
-                                (account) =>
-                                  stickyOAuthLoginKey(account) === login,
-                              )
-                              .map((account) => account.id),
-                          ])
-                          const spent = chargeRefusal(quota)
-                          if (!hasStickyAlternative(excluded)) return undefined
-                          leaveUnconfirmed =
-                            spent && omitSpentLogin(snapshot).size > 0
-                          return leaveUnconfirmed
-                        },
-                        holdUntil: sessionCacheActivity.holdUntil(
-                          sessionId,
-                          route.id,
-                          Date.now(),
-                          getMaxSameAccountWait(stickyRoutes.storage),
-                        ),
+                      judged.add(response)
+                      refused.set(account.id, response.headers)
+                      requestRouting.refusedOAuth.add(account.id)
+                      lastRefuser = account.id
+                      refusal.keep(response, account.id === 'main')
+                    }
+                  }
+                  requestRouting.shared = {
+                    allowPaidFallback: () => allowPaidFallback,
+                    // Once shared routing sent on an account, the local loop
+                    // should try routes that have not refused this request yet.
+                    skipLocal: (id) =>
+                      unavailable.has(id) ||
+                      (triedSharedAccount && refused.has(id)),
+                    async afterRefusal(id, response) {
+                      if (!replayableRequest || judged.has(response)) return
+                      judged.add(response)
+                      refused.set(id, response.headers)
+                      try {
+                        return await consult(id)
+                      } catch (error) {
+                        // The local fallback walk cannot recover a failed shared send.
+                        sharedRoutingFailed = true
+                        throw error
+                      }
+                    },
+                  }
+                  const selected = await consult()
+                  if (selected) return wrapResponse(selected)
+                  if (refusal.main)
+                    return continueAfterSharedMainRefusal(refusal.main)
+                }
+                async function continueAfterSharedMainRefusal(
+                  response: Response,
+                ) {
+                  return wrapResponse(
+                    await tryFallbackAccounts(
+                      input,
+                      init,
+                      response,
+                      undefined,
+                      requestRouting,
+                      storage,
+                      auth.access,
+                      (account) =>
+                        writeCurrentSidebarState(account.id, 'fallback'),
+                      requestModelId,
+                      laneStartRequest,
+                      requestMainQuotaIdentity,
+                    ),
+                  )
+                }
+                const orderedForegroundMain =
+                  !laneStartRequest &&
+                  !sharedRoutingDecision &&
+                  getUseExtraUsage(storage) &&
+                  getRoutingMode(storage) !== 'sticky-balanced' &&
+                  providerRestriction?.exhausted !== false
+                    ? (await nativeAccounts.read()).accounts.find(
+                        (row) => row.id === 'main',
+                      )
+                    : undefined
+                const mainExtraUsage = foregroundQuota(
+                  orderedForegroundMain,
+                  storage,
+                  requestModelId,
+                )
+                if (providerRestriction && !mainExtraUsage?.extra) {
+                  // A provider-issued wait applies before primary token acquisition.
+                  // Available fallbacks may serve; a blocked primary must not refresh
+                  // or obtain a bearer merely to discover the same restriction again.
+                  const fallbackAccounts = replayableRequest
+                    ? await getRoutableFallbackAccounts(storage, {
+                        includeApiRoutes:
+                          !sharedRoutingDecision &&
+                          mainQuotaEntryIsFreshExhausted(
+                            undefined,
+                            requestMainQuotaIdentity,
+                          ),
+                        modelId: requestModelId,
+                        routing: requestRouting,
                       })
-                      trace.mark('sticky_quota_failure', {
-                        accountId: route.id,
-                        action: decision.action,
-                        reason: decision.reason,
-                      })
-                      if (decision.action === 'hold') {
-                        return completeRoute(
-                          route,
-                          reportHostWait(
-                            await withStickyRetryAfter(
-                              inspected.response,
-                              sessionId,
-                              decision.retryAfterSeconds,
-                              inspected.streamingRateLimit,
-                              cacheDiagnosticsResponses,
-                            ),
-                            'account_limit',
+                    : []
+                  const response = await tryUsableFallbackAccounts(
+                    input,
+                    init,
+                    fallbackAccounts,
+                    storage,
+                    undefined,
+                    requestRouting,
+                    {
+                      onSuccess: (account) =>
+                        writeCurrentSidebarState(account.id, 'fallback'),
+                      mainQuotaIdentity: requestMainQuotaIdentity,
+                      laneStartRequest,
+                    },
+                  )
+                  if (response) return wrapResponse(response)
+                  const kept = keptRefusalResponse()
+                  if (kept) return kept
+                  if (providerRestriction.exhausted)
+                    return quotaRefusal(
+                      'No OAuth account currently satisfies quota policy.',
+                    )
+                  return reportHostWait(
+                    new Response(
+                      JSON.stringify({
+                        type: 'error',
+                        error: {
+                          type: 'rate_limit_error',
+                          message: providerRestriction.message,
+                        },
+                      }),
+                      {
+                        status: 429,
+                        headers: {
+                          'content-type': 'application/json',
+                          'retry-after': String(
+                            clampHostRetryMs(
+                              providerRestriction.retryAfter * 1000,
+                            ) / 1000,
                           ),
-                        )
-                      }
-                      if (decision.action === 'retain') return shortRetain()
-                      migrate = decision.action === 'migrate'
-                    }
-
-                    if (migrate) {
-                      // A cancelled request must not move the session's account.
-                      refusal.keep(inspected.response)
-                      init?.signal?.throwIfAborted()
-                      const failedRouteId = route.id
-                      const failed = servedLogin
-                      // The vault can rebind a route while the failed response
-                      // is in flight. Compare the login that actually served.
-                      const isFailedLogin = (
-                        routeId: string,
-                        account: NativeAccountView | undefined,
-                      ) =>
-                        failed?.accountIdentity && account?.accountIdentity
-                          ? routingChoiceMatches(
-                              {
-                                account_id: failed.accountIdentity,
-                                credential_id: failed.credentialId ?? 'local',
-                              },
-                              account,
-                            ) &&
-                            nativeLocalQuotaLineage(failed.binding) ===
-                              nativeLocalQuotaLineage(account.binding)
-                          : routeId === failedRouteId
-                      const rebuildRetryRoutes = () =>
-                        buildStickyOAuthRoutes({
-                          sessionId,
-                          afterRefusal: true,
-                          storage: stickyRoutes.storage,
-                          mainAccessToken: auth.access,
-                          mainRefreshToken: auth.refresh,
-                          mainPolicyDenied:
-                            auth.modelDenied || auth.credentialUnavailable,
-                          mainCredentialUnavailable: auth.credentialUnavailable,
-                          requestedModelId: routingModelId,
-                          mainQuotaIdentity: requestMainQuotaIdentity,
-                        })
-                      stickyRoutes = await rebuildRetryRoutes()
-                      const refreshedAccounts = leaveUnconfirmed
-                        ? (await nativeAccounts.read(routingModelId)).accounts
-                        : undefined
-                      if (
-                        refreshedAccounts &&
-                        !hasStickyAlternative(
-                          new Set(
-                            stickyRoutes.allRoutes.flatMap(({ id }) =>
-                              isFailedLogin(
-                                id,
-                                refreshedAccounts.find(
-                                  (account) => account.id === id,
-                                ),
-                              )
-                                ? [id]
-                                : [],
-                            ),
-                          ),
-                        )
-                      ) {
-                        if (!turnBudgetSpent) return shortRetain()
-                        leaveUnconfirmed = false
-                      }
-                      // A skipped shared-routing retry is not permission to spend.
-                      let allowPaidFallback = !startedWithSharedRouting
-                      advisedAccountId = undefined
-                      let retrySnapshot: NativeAccountSnapshot | undefined
-                      if (hasSharedRouting()) {
-                        const {
-                          advice: retryAdvice,
-                          account,
-                          snapshot,
-                          probed,
-                        } = await askSharedRouting(
-                          sessionId,
-                          0,
-                          leaveUnconfirmed ? omitSpentLogin : undefined,
-                        )
-                        retrySnapshot = snapshot
-                        allowPaidFallback = probed && !retryAdvice
-                        if (retryAdvice) {
-                          if (account && credentialCanServe(account)) {
-                            const failed = isFailedLogin(account.id, account)
-                            if (
-                              retryAdvice.hold &&
-                              failed &&
-                              !leaveUnconfirmed
-                            ) {
-                              return routingHoldResponse(
-                                retryAdvice.hold.retry_after_ms,
-                              )
-                            }
-                            if (
-                              !retryAdvice.hold &&
-                              !failed &&
-                              !retryQuotaBlocked(account, snapshot)
-                            )
-                              advisedAccountId = account.id
-                          }
-                          advisedChoice = retryAdvice
-                          if (!advisedAccountId)
-                            routingRelay.override(
-                              sessionId,
-                              'unknown account, credential or retry policy',
-                            )
-                        }
-                        if (leaveUnconfirmed && !advisedAccountId) {
-                          // The offer may have changed while routing was answering.
-                          stickyRoutes = await rebuildRetryRoutes()
-                          retrySnapshot =
-                            await nativeAccounts.read(routingModelId)
-                        }
-                      }
-                      const retryAccounts =
-                        retrySnapshot?.accounts ??
-                        refreshedAccounts ??
-                        (await nativeAccounts.read(routingModelId)).accounts
-                      const excludedRouteIds = new Set(
-                        stickyRoutes.allRoutes.flatMap(({ id }) =>
-                          isFailedLogin(
-                            id,
-                            retryAccounts.find((account) => account.id === id),
-                          )
-                            ? [id]
-                            : [],
-                        ),
-                      )
-                      if (
-                        leaveUnconfirmed &&
-                        !advisedAccountId &&
-                        !hasStickyAlternative(excludedRouteIds)
-                      ) {
-                        if (!turnBudgetSpent) return shortRetain()
-                        leaveUnconfirmed = false
-                      }
-                      const alternatives = stickyRoutes.candidates.filter(
-                        (candidate) =>
-                          !excludedRouteIds.has(candidate.accountId),
-                      )
-                      if (advisedAccountId || alternatives.length > 0) {
-                        resolution = await resolveRoute(excludedRouteIds)
-                        if (advisedAccountId && !resolution) {
-                          routingRelay.override(
-                            sessionId,
-                            'advised account is not selectable',
-                          )
-                          advisedAccountId = undefined
-                          resolution = await resolveRoute(excludedRouteIds)
-                        }
-                        const migratedRoute = stickyRoutes.allRoutes.find(
-                          (candidate) => candidate.id === resolution?.accountId,
-                        )
-                        if (resolution && migratedRoute) {
-                          stickyQuotaRetries.clear(sessionId)
-                          const migrated = await sendSelectedRoute(
-                            migratedRoute,
-                            excludedRouteIds,
-                          )
-                          if (migrated) {
-                            chargeRefusal(migrated.route.quota)
-                            return completeRoute(
-                              migrated.route,
-                              migrated.response,
-                            )
-                          }
-                        }
-                      } else if (
-                        !leaveUnconfirmed &&
-                        allowPaidFallback &&
-                        (inspected.response.status === 429 ||
-                          inspected.streamingRateLimit) &&
-                        mainQuotaEntryIsFreshExhausted(
-                          auth.access,
-                          requestMainQuotaIdentity,
-                        )
-                      ) {
-                        const fallbacks = await getRoutableFallbackAccounts(
-                          stickyRoutes.storage,
-                          {
-                            includeApiRoutes: true,
-                            modelId: routingModelId,
-                          },
-                        )
-                        // Keep the subscription-only sticky path unchanged.
-                        // A quota refresh can surface a subscription that the
-                        // sticky candidates missed. Try it before spending.
-                        if (fallbacks.some(isApiKeyAccount)) {
-                          const currentAccounts = fallbacks.some(isOAuthAccount)
-                            ? (await nativeAccounts.read(routingModelId))
-                                .accounts
-                            : []
-                          const untried = fallbacks.filter(
+                        },
+                      },
+                    ),
+                    'account_limit',
+                  )
+                }
+                async function quotaRefusal(
+                  reason: string,
+                  scopedModelId?: string,
+                ) {
+                  await chooseAgainIfFreed()
+                  const current = await nativeAccounts.read()
+                  const model = scopedModelId ?? credentialModelId
+                  const waitForReset =
+                    getWaitForReset(current.policyStorage) &&
+                    !sharedRoutingDecision
+                  const usedUp = confirmedForegroundRefusals.usedUpAccounts(
+                    current,
+                    model,
+                    runtimeNow(),
+                  )
+                  const unreadAccount = hasUnreadAccount(current, usedUp)
+                  const usedUpReason = describeUsedUpAccounts(
+                    [...usedUp.values()],
+                    unreadAccount,
+                  )
+                  const reauth = createNativeLocalNoRouteError({
+                    snapshot: current,
+                    modelId: model,
+                    otherReasons: [usedUpReason ?? reason],
+                  })
+                  if (reauth) return reauth.response()
+                  const usedUpResponse = createNativeLocalUsedUpResponse({
+                    snapshot: current,
+                    usedUp,
+                    sessionId,
+                    waitForReset,
+                  })
+                  if (usedUpResponse)
+                    return reportHostWait(usedUpResponse, 'account_free')
+                  if (
+                    usedUpReason &&
+                    current.accounts.some(
+                      (account) =>
+                        account.enabled && account.state === 'needs_reauth',
+                    )
+                  )
+                    reason = `${reason} Open /claude to see which account needs signing in again.`
+                  if (unreadAccount) reason = `${reason} ${UNREAD_ACCOUNT_NOTE}`
+                  return reportHostWait(
+                    createQuotaRefusalResponse(
+                      reason,
+                      quotaRefusalTiming({
+                        readings: current.accounts
+                          .filter(
                             (account) =>
-                              isApiKeyAccount(account) ||
-                              !isFailedLogin(
-                                account.id,
-                                currentAccounts.find(
-                                  ({ id }) => id === account.id,
-                                ),
-                              ),
+                              account.type === 'oauth' &&
+                              nativeAccountCanServe(account),
                           )
-                          const result = await tryUsableFallbackAccounts(
-                            input,
-                            init,
-                            untried,
-                            stickyRoutes.storage,
-                            inspected.response,
-                            requestRouting,
-                            {
-                              onSuccess: (account) =>
-                                writeCurrentSidebarState(
-                                  account.id,
-                                  'sticky-balanced',
-                                ),
-                              mainAccessToken: auth.access,
-                              mainQuotaIdentity: requestMainQuotaIdentity,
-                              laneStartRequest,
-                            },
-                          )
-                          if (result) {
-                            stickyQuotaRetries.clear(sessionId)
-                            if (mainStep) stickyQuotaRefusals.clear(sessionId)
-                            trace.done('return_sticky_migration_fallback', {
-                              status: result.status,
-                            })
-                            return wrapResponse(result)
-                          }
-                        }
-                      }
-                      if (leaveUnconfirmed && !turnBudgetSpent)
-                        return shortRetain()
-                    }
+                          .map((account) => ({
+                            quota: decisionQuota(
+                              account,
+                              current.policyStorage,
+                              model,
+                            ),
+                            accountIdentity: account.accountIdentity,
+                            accountId: account.id,
+                          })),
+                        storage: current.policyStorage,
+                        modelId: model,
+                        sessionTtlMs: sessionCacheActivity.ttlMs(sessionId),
+                        sessionId,
+                        waitForReset,
+                        unreadAccount,
+                      }),
+                      Date.now(),
+                      {
+                        providerLimitNames: Array.from(
+                          requestRouting.providerBlockers.values(),
+                          (blocker) => blocker.limitName,
+                        ),
+                      },
+                    ),
+                    'account_free',
+                  )
+                }
+                const usedUpAccounts = (snapshot: NativeAccountSnapshot) =>
+                  confirmedForegroundRefusals.usedUpAccounts(
+                    snapshot,
+                    requestModelId,
+                    runtimeNow(),
+                  )
+                const modelDeniedResponse = async () => {
+                  await chooseAgainIfFreed()
+                  if (isScopedCustodyActive(storage)) {
+                    const snapshot = await nativeAccounts.read()
+                    const exhausted = new Map<string, StickyQuotaBlocker>([
+                      ...requestRouting.providerBlockers,
+                      ...usedUpAccounts(snapshot),
+                    ])
+                    return reportHostWait(
+                      createNativeVaultNoRouteResponse({
+                        snapshot,
+                        modelId: credentialModelId,
+                        sticky: getRoutingMode(storage) === 'sticky-balanced',
+                        providerBlockers: [...exhausted.values()],
+                        exhaustedIds: new Set(exhausted.keys()),
+                        fallbackToProviderExhaustion: true,
+                        sessionId,
+                        waitForReset:
+                          getWaitForReset(storage) && !sharedRoutingDecision,
+                      }),
+                      'account_free',
+                    )
+                  }
+                  return quotaRefusal(
+                    'No enabled OAuth route can serve the requested model under current quota policy.',
+                    credentialModelId,
+                  )
+                }
+                // Count requests before a fallback can return so the every-N
+                // quota refresh cadence uses the account that serves them.
+                countSessionRequest()
+                function writeCurrentSidebarState(
+                  activeId: string | undefined,
+                  route: string,
+                  revalidateQuota = true,
+                ) {
+                  queueSidebarRouteWrite(requestSequence, async (isCurrent) => {
+                    let sidebarStorage = storage
+                    let skipFallbackQuotaSeed = false
                     if (
-                      inspected.response.status === 429 &&
-                      stickyRoutes.candidates.every(
+                      revalidateQuota &&
+                      (storage?.accounts ?? []).some(
+                        (account) => isOAuthAccount(account) && account.quota,
+                      )
+                    ) {
+                      try {
+                        if (runtimeOverrides.beforeSidebarAccountReload)
+                          await runtimeOverrides.beforeSidebarAccountReload()
+                        if (!isCurrent()) return
+                        const currentStorage = await readSidebarAccounts()
+                        if (currentStorage) sidebarStorage = currentStorage
+                        else skipFallbackQuotaSeed = true
+                      } catch (error) {
+                        if (isNativeTransientAccountError(error)) return
+                        logger.warn(
+                          'sidebar',
+                          'account reload failed; keeping unverified quota out of sidebar state',
+                        )
+                        // An unverifiable snapshot must not seed spend-affecting state.
+                        skipFallbackQuotaSeed = true
+                      }
+                    }
+                    if (!isCurrent()) return
+                    await writeSidebarState(sidebarStorage, {
+                      activeId,
+                      route,
+                      mainAccessToken: auth.access,
+                      skipFallbackQuotaSeed,
+                      isCurrent,
+                    })
+                  })
+                }
+                let preselectedFallbackAccounts:
+                  | Array<OAuthAccount | ApiKeyAccount>
+                  | undefined
+
+                if (
+                  replayableRequest &&
+                  sessionId &&
+                  getRoutingMode(storage) === 'sticky-balanced'
+                ) {
+                  const family = stickyRouteFamilyForModel(routingModelId)
+                  const trackedRoute =
+                    cacheKeepManager.trackedOAuthRoute(sessionId)
+                  const preferredAccountId = trackedRoute
+                    ? (trackedRoute.oauthAccountId ??
+                      STICKY_ROUTING_MAIN_ACCOUNT_ID)
+                    : undefined
+                  let stickyRouteSelected = false
+                  try {
+                    let stickyRoutes = await buildStickyOAuthRoutes({
+                      sessionId,
+                      storage,
+                      mainAccessToken: auth.access,
+                      mainRefreshToken: auth.refresh,
+                      mainPolicyDenied:
+                        auth.modelDenied || auth.credentialUnavailable,
+                      mainCredentialUnavailable: auth.credentialUnavailable,
+                      requestedModelId: routingModelId,
+                      mainQuotaIdentity: requestMainQuotaIdentity,
+                    })
+                    const startedWithSharedRouting = hasSharedRouting()
+                    const refusalScope = (login: StickyOAuthLogin) => ({
+                      sessionId,
+                      login: stickyOAuthLoginKey(login),
+                      modelId: requestModel,
+                    })
+                    const hasStickyAlternative = (
+                      excluded: ReadonlySet<string>,
+                    ) =>
+                      stickyRoutes.candidates.some(
                         (candidate) =>
+                          !excluded.has(candidate.accountId) &&
                           stickyRouteCandidateWeight({
                             candidate,
                             family,
                             modelId: routingModelId,
                             storage: stickyRoutes.storage,
-                          }) === 0,
-                      ) &&
-                      stickyRoutes.allRoutes.length > 0 &&
-                      stickyRoutes.allRoutes.every(
+                          }) > 0,
+                      )
+                    const omitSpentLogin = (view: NativeAccountSnapshot) => {
+                      if (!mainStep) return new Set<string>()
+                      const spent = new Set(
+                        view.accounts
+                          .filter(
+                            (account) =>
+                              stickyQuotaRefusals.shouldLeave(
+                                refusalScope(account),
+                              ) && !retryQuotaBlocked(account, view),
+                          )
+                          .map((account) => account.id),
+                      )
+                      return spent.size && hasStickyAlternative(spent)
+                        ? spent
+                        : new Set<string>()
+                    }
+                    const { snapshot, advice, account } =
+                      await askSharedRouting(sessionId, 240_000, omitSpentLogin)
+                    const omittedOnRequest = omitSpentLogin(snapshot)
+                    const credentialCanServe = (account: NativeAccountView) =>
+                      // Advice can override local quota policy, not a missing credential.
+                      nativeAccountCanServe(account) &&
+                      !stickyRoutes.credentialUnavailable.has(account.id) &&
+                      stickyRoutes.allRoutes.some(
+                        (row) => row.id === account.id,
+                      )
+                    let advisedAccountId: string | undefined
+                    // The answer that named `advisedAccountId`.
+                    let advisedChoice = advice
+                    if (advice) {
+                      if (account && credentialCanServe(account)) {
+                        advisedAccountId = account.id
+                      } else {
+                        routingRelay.override(
+                          sessionId,
+                          'unknown account, credential or account policy',
+                        )
+                      }
+                    }
+                    const resolveRoute = async (
+                      excludeAccountIds = omittedOnRequest,
+                    ) => {
+                      const routing = await currentStickyRouting()
+                      const advised = advisedAccountId
+                      return routing.router.resolve({
+                        sessionId,
+                        family,
+                        modelId: routingModelId,
+                        affinityModelId: requestModel,
+                        candidates: advised
+                          ? stickyRoutes.allRoutes
+                              .filter((row) => row.id === advised)
+                              .map((row) => ({
+                                accountId: row.id,
+                                order: 0,
+                                quota: row.quota ?? {
+                                  kind: 'unknown' as const,
+                                },
+                              }))
+                          : stickyRoutes.candidates,
+                        retainAccountIds: advised
+                          ? new Set([advised])
+                          : stickyRoutes.retainAccountIds,
+                        usedUpAccountIds: stickyRoutes.usedUpAccountIds,
+                        storage: stickyRoutes.storage,
+                        inputBytes:
+                          typeof init?.body === 'string'
+                            ? Buffer.byteLength(init.body)
+                            : 1,
+                        preferredAccountId,
+                        preferWarmRetryAccount: excludeAccountIds.size > 0,
+                        excludeAccountIds,
+                        ...(advised && {
+                          preserveOnNoCandidate: true,
+                          routingAccountId: advised,
+                        }),
+                        ...(routing.accountIdentities && {
+                          accountIdentities: routing.accountIdentities,
+                        }),
+                      })
+                    }
+                    const mainPermanentlyUnavailable = isPermanentRefreshError(
+                      stickyRoutes.storage?.refresh?.mainLastRefreshError,
+                    )
+                    const incompleteQuotaPool =
+                      (stickyRoutes.allRoutes.length === 0 &&
+                        !mainPermanentlyUnavailable) ||
+                      stickyRoutes.allRoutes.some(
                         (candidate) =>
-                          candidate.quota &&
-                          stickyQuotaSnapshotIsFresh(
+                          !candidate.quota ||
+                          !stickyQuotaSnapshotIsFresh(
                             candidate.quota,
                             stickyRoutes.storage,
                             Date.now(),
                             routingModelId,
                           ),
                       )
-                    ) {
-                      refusal.keep(inspected.response)
-                      return completeRoute(route, await noRouteResponse())
+                    let resolution = await resolveRoute()
+                    if (resolution?.migrated)
+                      stickyQuotaRetries.clear(sessionId)
+                    if (advisedAccountId && !resolution) {
+                      routingRelay.override(
+                        sessionId,
+                        'advised account is not selectable',
+                      )
+                      advisedAccountId = undefined
+                      resolution = await resolveRoute()
                     }
-                    return completeRoute(route, inspected.response)
+                    if (
+                      advisedAccountId &&
+                      resolution?.accountId === advisedAccountId &&
+                      advice?.hold
+                    ) {
+                      return routingHoldResponse(advice.hold.retry_after_ms)
+                    }
+                    if (
+                      !resolution &&
+                      auth.credentialFailure?.validationRetryAt !== undefined &&
+                      stickyRoutes.allRoutes.every(
+                        (route) => route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID,
+                      )
+                    )
+                      throw auth.credentialFailure
+                    if (!resolution) await chooseAgainIfFreed()
+                    if (!resolution && incompleteQuotaPool) {
+                      if (!stickyRoutes.allRoutes.length) {
+                        const reauth = createNativeLocalNoRouteError({
+                          snapshot,
+                          modelId: routingModelId,
+                          sticky: true,
+                        })
+                        if (reauth) return reauth.response()
+                      }
+                      if (auth.modelDenied) return modelDeniedResponse()
+                      throw new Error(
+                        'Sticky-balanced routing is waiting for current OAuth quota snapshots',
+                      )
+                    }
+                    const noRouteResponse = async () => {
+                      if (auth.modelDenied) return modelDeniedResponse()
+                      if (isScopedCustodyActive(storage)) {
+                        const current = await nativeAccounts.read()
+                        const usedUp = usedUpAccounts(current)
+                        return reportHostWait(
+                          createNativeVaultNoRouteResponse({
+                            providerBlockers: [...usedUp.values()],
+                            exhaustedIds: new Set(usedUp.keys()),
+                            fallbackToProviderExhaustion: true,
+                            snapshot: {
+                              ...current,
+                              // Use the refusal's quota before its background write reaches account storage.
+                              accounts: current.accounts.map((account) => {
+                                const quota = stickyRoutes.allRoutes.find(
+                                  (route) => route.id === account.id,
+                                )?.quota
+                                return quota?.accountIdentity ===
+                                  account.accountIdentity
+                                  ? { ...account, quota }
+                                  : account
+                              }),
+                            },
+                            modelId: routingModelId,
+                            sticky: true,
+                            sessionId,
+                            waitForReset: getWaitForReset(storage) && !advice,
+                          }),
+                          'account_free',
+                        )
+                      }
+                      const usedUp = usedUpAccounts(snapshot)
+                      const unreadAccount = hasUnreadAccount(snapshot, usedUp)
+                      const usedUpReason = describeUsedUpAccounts(
+                        [...usedUp.values()],
+                        unreadAccount,
+                      )
+                      const reauth = createNativeLocalNoRouteError({
+                        otherReasons: usedUpReason ? [usedUpReason] : undefined,
+                        snapshot: {
+                          ...snapshot,
+                          accounts: snapshot.accounts.map((account) => ({
+                            ...account,
+                            quota:
+                              stickyRoutes.allRoutes.find(
+                                (route) => route.id === account.id,
+                              )?.quota ?? account.quota,
+                          })),
+                        },
+                        modelId: routingModelId,
+                        sticky: true,
+                      })
+                      if (reauth) return reauth.response()
+                      const usedUpResponse = createNativeLocalUsedUpResponse({
+                        snapshot,
+                        usedUp,
+                        sessionId,
+                        waitForReset: getWaitForReset(storage) && !advice,
+                      })
+                      if (usedUpResponse)
+                        return reportHostWait(usedUpResponse, 'account_free')
+                      const response = createStickyNoRouteResponse({
+                        routeQuotas: stickyRoutes.allRoutes.flatMap((route) =>
+                          route.quota ? [route.quota] : [],
+                        ),
+                        routeIdentities: stickyRoutes.allRoutes
+                          .filter((route) => route.quota)
+                          .map(
+                            (route) =>
+                              snapshot.accounts.find(
+                                (row) => row.id === route.id,
+                              )?.accountIdentity,
+                          ),
+                        routeAccountIds: stickyRoutes.allRoutes
+                          .filter((route) => route.quota)
+                          .map((route) => route.id),
+                        storage: stickyRoutes.storage,
+                        sessionId,
+                        modelId: routingModelId,
+                        unreadAccount,
+                        waitForReset: getWaitForReset(storage) && !advice,
+                      })
+                      trace.done('return_sticky_no_route', {
+                        status: response.status,
+                      })
+                      return reportHostWait(response, 'account_free')
+                    }
+                    if (!resolution) return noRouteResponse()
+                    let route = stickyRoutes.allRoutes.find(
+                      (candidate) => candidate.id === resolution?.accountId,
+                    )
+                    if (resolution && route) {
+                      stickyRouteSelected = true
+                      let servedLogin: StickyOAuthLogin | undefined
+                      let observedRefusal:
+                        | {
+                            headers: Headers
+                            model?: string
+                            at: number
+                            generation: number | undefined
+                          }
+                        | undefined
+                      const chargeRefusal = (quota?: OAuthQuotaSnapshot) => {
+                        if (!servedLogin || !observedRefusal) return false
+                        const scope = refusalScope(servedLogin)
+                        const charged = stickyQuotaRefusals.observe(
+                          { ...scope, generation: observedRefusal.generation },
+                          429,
+                          observedRefusal.headers,
+                          quota,
+                          observedRefusal.model,
+                          observedRefusal.at,
+                        )
+                        observedRefusal = undefined
+                        return charged && stickyQuotaRefusals.shouldLeave(scope)
+                      }
+                      const sendRoute = async (
+                        selected: StickyOAuthRoute,
+                        retry: boolean,
+                      ) => {
+                        servedLogin = undefined
+                        observedRefusal = undefined
+                        const chosen = snapshot.accounts.find(
+                          (row) => row.id === selected.id,
+                        )
+                        const generation =
+                          mainStep && chosen
+                            ? stickyQuotaRefusals.select(
+                                sessionId,
+                                requestModel,
+                                stickyOAuthLoginKey(chosen),
+                              )
+                            : undefined
+                        let mainQuotaIdentity =
+                          selected.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
+                            ? requestMainQuotaIdentity
+                            : undefined
+                        let scopedAttempt: NativeCustodyReceipt | undefined
+                        if (selected.scoped) {
+                          const credential = await authorizeOAuth(
+                            selected.id,
+                            init?.signal ?? undefined,
+                            undefined,
+                            routingModelId,
+                            'serve',
+                            undefined,
+                            sessionId,
+                            !laneStartRequest,
+                            undefined,
+                            requestRouting.spentVaultRetries,
+                          )
+                          scopedAttempt = credential.scopedAttempt
+                          if (!scopedAttempt)
+                            throw new NativeCredentialChangedError(
+                              'Native vault sticky credential is unavailable',
+                            )
+                          if (
+                            retry &&
+                            selected.id === STICKY_ROUTING_MAIN_ACCOUNT_ID &&
+                            selected.identity.kind === 'known' &&
+                            selected.identity.accountId !==
+                              mainQuotaIdentity?.accountIdentity
+                          ) {
+                            // Check the credential against the retry selection
+                            // so another rebind cannot send on a different account.
+                            if (
+                              scopedAttempt.accountIdentity !==
+                              selected.identity.accountId
+                            )
+                              throw new NativeCredentialChangedError(
+                                'Main account identity changed after retry routing',
+                              )
+                            const resolved =
+                              await resolveMainQuotaAccountIdentity(
+                                scopedAttempt.accessToken,
+                                routingModelId,
+                                scopedAttempt.accountIdentity,
+                                scopedAttempt.recordVersion,
+                              )
+                            if (resolved.stale)
+                              throw new NativeCredentialChangedError(
+                                'Main account identity changed after retry routing',
+                              )
+                            mainQuotaIdentity = {
+                              ...resolved,
+                              routingLineage: headerRoutingLineage(
+                                undefined,
+                                scopedAttempt,
+                              ),
+                            }
+                          }
+                        }
+                        return sendWithAccessToken(
+                          input,
+                          init,
+                          hostRequestId,
+                          requestRouting.spentVaultRetries,
+                          scopedAttempt?.accessToken ?? selected.access ?? '',
+                          refusalFallbackMode,
+                          trace,
+                          `sticky:${selected.id}`,
+                          stickyRoutes.storage,
+                          selected.id,
+                          selected.account?.authLineageId,
+                          laneStartRequest,
+                          mainQuotaIdentity,
+                          scopedAttempt,
+                          (login, status, headers, model, attemptedOverage) => {
+                            servedLogin = login
+                            if (
+                              login.accountIdentity &&
+                              mainStep &&
+                              !init?.signal?.aborted &&
+                              !(status === 429 && attemptedOverage)
+                            ) {
+                              if (status === 429)
+                                observedRefusal = {
+                                  headers,
+                                  model,
+                                  at: runtimeNow(),
+                                  generation,
+                                }
+                              else if (status >= 200 && status < 300) {
+                                observedRefusal = undefined
+                                stickyQuotaRefusals.observe(
+                                  { ...refusalScope(login), generation },
+                                  status,
+                                  headers,
+                                )
+                              }
+                            }
+                          },
+                          selected.id === advisedAccountId
+                            ? advisedChoice
+                            : undefined,
+                        )
+                      }
+                      const sendSelectedRoute = async (
+                        selected: StickyOAuthRoute,
+                        excluded?: ReadonlySet<string>,
+                      ) => {
+                        try {
+                          return {
+                            route: selected,
+                            response: await sendRoute(selected, !!excluded),
+                          }
+                        } catch (error) {
+                          init?.signal?.throwIfAborted()
+                          if (
+                            selected.id !== advisedAccountId ||
+                            !isAdvisedCredentialFailure(error)
+                          )
+                            throw error
+                          routingRelay.override(
+                            sessionId,
+                            'advised credential could not serve',
+                          )
+                          advisedAccountId = undefined
+                          resolution = await resolveRoute(
+                            new Set([...(excluded ?? []), selected.id]),
+                          )
+                          const replacement = stickyRoutes.allRoutes.find(
+                            (candidate) =>
+                              candidate.id === resolution?.accountId,
+                          )
+                          if (!replacement) return
+                          stickyQuotaRetries.clear(sessionId)
+                          return {
+                            route: replacement,
+                            response: await sendRoute(replacement, !!excluded),
+                          }
+                        }
+                      }
+                      const completeRoute = (
+                        selected: StickyOAuthRoute,
+                        response: Response,
+                        _markUsed = true,
+                      ) => {
+                        writeCurrentSidebarState(selected.id, 'sticky-balanced')
+                        trace.done('return_sticky_balanced', {
+                          status: response.status,
+                          accountId: selected.id,
+                          created: resolution?.created,
+                          migrated: resolution?.migrated,
+                        })
+                        return wrapResponse(response)
+                      }
+                      const inspectResponse = async (response: Response) => {
+                        let inspectedResponse = response
+                        let routeFailure = shouldFallbackResponse(
+                          response,
+                          stickyRoutes.storage,
+                        )
+                        let streamingRateLimit = false
+                        if (!routeFailure) {
+                          const inspected = await inspectStreamingRateLimit(
+                            response,
+                            trace,
+                          )
+                          inspectedResponse = inspected.response
+                          streamingRateLimit = inspected.rateLimited
+                          routeFailure = inspected.rateLimited
+                        }
+                        return {
+                          response: inspectedResponse,
+                          routeFailure,
+                          streamingRateLimit,
+                        }
+                      }
+
+                      const proactiveQuotaDecision =
+                        !advisedAccountId &&
+                        stickyQuotaAdmissionIsFresh(
+                          route.quota,
+                          stickyRoutes.storage,
+                          Date.now(),
+                          routingModelId,
+                        )
+                          ? decideStickyQuotaFailure({
+                              quota: route.quota,
+                              modelId: routingModelId,
+                              sessionId,
+                              holdUntil: sessionCacheActivity.holdUntil(
+                                sessionId,
+                                route.id,
+                                Date.now(),
+                                getMaxSameAccountWait(stickyRoutes.storage),
+                              ),
+                            })
+                          : undefined
+                      if (proactiveQuotaDecision?.action === 'hold') {
+                        return completeRoute(
+                          route,
+                          reportHostWait(
+                            await withStickyRetryAfter(
+                              new Response(
+                                JSON.stringify({
+                                  type: 'error',
+                                  error: {
+                                    type: 'rate_limit_error',
+                                    message:
+                                      'Sticky OAuth account quota resets shortly; retaining session affinity.',
+                                  },
+                                }),
+                                {
+                                  status: 429,
+                                  headers: {
+                                    'content-type': 'application/json',
+                                  },
+                                },
+                              ),
+                              sessionId,
+                              proactiveQuotaDecision.retryAfterSeconds,
+                              false,
+                              cacheDiagnosticsResponses,
+                            ),
+                            'account_limit',
+                          ),
+                          false,
+                        )
+                      }
+
+                      const sent = await sendSelectedRoute(route)
+                      if (!sent) return noRouteResponse()
+                      route = sent.route
+                      const inspected = await inspectResponse(sent.response)
+                      let permanentAuthFailure = false
+                      if (!inspected.routeFailure) {
+                        return completeRoute(route, inspected.response)
+                      }
+                      if (inspected.response.status === 401) {
+                        const failure = nativeLocalRefreshFailures.get(
+                          inspected.response,
+                        )
+                        if (failure) {
+                          const latest = await loadAccounts(accountStoragePath)
+                          const failedRouteId = route.id
+                          const refreshError =
+                            route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
+                              ? latest?.refresh?.mainLastRefreshError
+                              : latest?.accounts.find(
+                                  (account): account is OAuthAccount =>
+                                    account.id === failedRouteId &&
+                                    isOAuthAccount(account),
+                                )?.lastRefreshError
+                          // This request already retried after token rejection;
+                          // do not rotate again. Temporary refresh or network
+                          // failure keeps the current account. Switch only after
+                          // the runtime confirms its credentials are permanently invalid.
+                          if (!isPermanentRefreshError(refreshError))
+                            throw failure
+                        }
+                        permanentAuthFailure = true
+                      }
+
+                      let migrate =
+                        inspected.response.status === 403 ||
+                        permanentAuthFailure
+                      let leaveUnconfirmed = false
+                      let turnBudgetSpent = false
+                      const shortRetain = async () =>
+                        completeRoute(
+                          sent.route,
+                          reportHostWait(
+                            await withStickyRetryAfter(
+                              inspected.response,
+                              sessionId,
+                              60,
+                              inspected.streamingRateLimit,
+                              cacheDiagnosticsResponses,
+                              true,
+                            ),
+                            'rate_limited',
+                          ),
+                        )
+                      if (
+                        inspected.response.status === 429 ||
+                        inspected.streamingRateLimit
+                      ) {
+                        let quota: OAuthQuotaSnapshot | undefined =
+                          quotaExhaustionFromHeaders(
+                            inspected.response.headers,
+                            routingModelId,
+                          )
+                        // Do not extend the usage endpoint's own rate limit when
+                        // the refusal already confirms exhaustion.
+                        if (Object.keys(quota).length === 0) {
+                          try {
+                            quota =
+                              route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID
+                                ? await quotaManager.refreshMain(
+                                    requestMainQuotaIdentity?.quotaKey,
+                                    route.access ?? '',
+                                    requestMainQuotaIdentity?.generation,
+                                  )
+                                : await quotaManager.refreshFallback(
+                                    route.id,
+                                    route.access ?? '',
+                                    route.account,
+                                  )
+                          } catch {
+                            // An unavailable probe leaves exhaustion unconfirmed.
+                            quota = undefined
+                          }
+                        }
+                        const decision = decideStickyQuotaFailure({
+                          quota,
+                          modelId: routingModelId,
+                          responseHeaders: inspected.response.headers,
+                          sessionId,
+                          unconfirmedRetry: {
+                            counter: stickyQuotaRetries,
+                            sessionId,
+                            turnId: turnId ?? sessionId,
+                            accountId: route.id,
+                          },
+                          unconfirmedRetryLimit: (turnLimit) => {
+                            turnBudgetSpent = turnLimit
+                            if (!observedRefusal || !servedLogin)
+                              return undefined
+                            const login = stickyOAuthLoginKey(servedLogin)
+                            const excluded = new Set([
+                              sent.route.id,
+                              ...snapshot.accounts
+                                .filter(
+                                  (account) =>
+                                    stickyOAuthLoginKey(account) === login,
+                                )
+                                .map((account) => account.id),
+                            ])
+                            const spent = chargeRefusal(quota)
+                            if (!hasStickyAlternative(excluded))
+                              return undefined
+                            leaveUnconfirmed =
+                              spent && omitSpentLogin(snapshot).size > 0
+                            return leaveUnconfirmed
+                          },
+                          holdUntil: sessionCacheActivity.holdUntil(
+                            sessionId,
+                            route.id,
+                            Date.now(),
+                            getMaxSameAccountWait(stickyRoutes.storage),
+                          ),
+                        })
+                        trace.mark('sticky_quota_failure', {
+                          accountId: route.id,
+                          action: decision.action,
+                          reason: decision.reason,
+                        })
+                        if (decision.action === 'hold') {
+                          return completeRoute(
+                            route,
+                            reportHostWait(
+                              await withStickyRetryAfter(
+                                inspected.response,
+                                sessionId,
+                                decision.retryAfterSeconds,
+                                inspected.streamingRateLimit,
+                                cacheDiagnosticsResponses,
+                              ),
+                              'account_limit',
+                            ),
+                          )
+                        }
+                        if (decision.action === 'retain') return shortRetain()
+                        migrate = decision.action === 'migrate'
+                      }
+
+                      if (migrate) {
+                        // A cancelled request must not move the session's account.
+                        refusal.keep(inspected.response)
+                        init?.signal?.throwIfAborted()
+                        const failedRouteId = route.id
+                        const failed = servedLogin
+                        // The vault can rebind a route while the failed response
+                        // is in flight. Compare the login that actually served.
+                        const isFailedLogin = (
+                          routeId: string,
+                          account: NativeAccountView | undefined,
+                        ) =>
+                          failed?.accountIdentity && account?.accountIdentity
+                            ? routingChoiceMatches(
+                                {
+                                  account_id: failed.accountIdentity,
+                                  credential_id: failed.credentialId ?? 'local',
+                                },
+                                account,
+                              ) &&
+                              nativeLocalQuotaLineage(failed.binding) ===
+                                nativeLocalQuotaLineage(account.binding)
+                            : routeId === failedRouteId
+                        const rebuildRetryRoutes = () =>
+                          buildStickyOAuthRoutes({
+                            sessionId,
+                            afterRefusal: true,
+                            storage: stickyRoutes.storage,
+                            mainAccessToken: auth.access,
+                            mainRefreshToken: auth.refresh,
+                            mainPolicyDenied:
+                              auth.modelDenied || auth.credentialUnavailable,
+                            mainCredentialUnavailable:
+                              auth.credentialUnavailable,
+                            requestedModelId: routingModelId,
+                            mainQuotaIdentity: requestMainQuotaIdentity,
+                          })
+                        stickyRoutes = await rebuildRetryRoutes()
+                        const refreshedAccounts = leaveUnconfirmed
+                          ? (await nativeAccounts.read(routingModelId)).accounts
+                          : undefined
+                        if (
+                          refreshedAccounts &&
+                          !hasStickyAlternative(
+                            new Set(
+                              stickyRoutes.allRoutes.flatMap(({ id }) =>
+                                isFailedLogin(
+                                  id,
+                                  refreshedAccounts.find(
+                                    (account) => account.id === id,
+                                  ),
+                                )
+                                  ? [id]
+                                  : [],
+                              ),
+                            ),
+                          )
+                        ) {
+                          if (!turnBudgetSpent) return shortRetain()
+                          leaveUnconfirmed = false
+                        }
+                        // A skipped shared-routing retry is not permission to spend.
+                        let allowPaidFallback = !startedWithSharedRouting
+                        advisedAccountId = undefined
+                        let retrySnapshot: NativeAccountSnapshot | undefined
+                        if (hasSharedRouting()) {
+                          const {
+                            advice: retryAdvice,
+                            account,
+                            snapshot,
+                            probed,
+                          } = await askSharedRouting(
+                            sessionId,
+                            0,
+                            leaveUnconfirmed ? omitSpentLogin : undefined,
+                          )
+                          retrySnapshot = snapshot
+                          allowPaidFallback = probed && !retryAdvice
+                          if (retryAdvice) {
+                            if (account && credentialCanServe(account)) {
+                              const failed = isFailedLogin(account.id, account)
+                              if (
+                                retryAdvice.hold &&
+                                failed &&
+                                !leaveUnconfirmed
+                              ) {
+                                return routingHoldResponse(
+                                  retryAdvice.hold.retry_after_ms,
+                                )
+                              }
+                              if (
+                                !retryAdvice.hold &&
+                                !failed &&
+                                !retryQuotaBlocked(account, snapshot)
+                              )
+                                advisedAccountId = account.id
+                            }
+                            advisedChoice = retryAdvice
+                            if (!advisedAccountId)
+                              routingRelay.override(
+                                sessionId,
+                                'unknown account, credential or retry policy',
+                              )
+                          }
+                          if (leaveUnconfirmed && !advisedAccountId) {
+                            // The offer may have changed while routing was answering.
+                            stickyRoutes = await rebuildRetryRoutes()
+                            retrySnapshot =
+                              await nativeAccounts.read(routingModelId)
+                          }
+                        }
+                        const retryAccounts =
+                          retrySnapshot?.accounts ??
+                          refreshedAccounts ??
+                          (await nativeAccounts.read(routingModelId)).accounts
+                        const excludedRouteIds = new Set(
+                          stickyRoutes.allRoutes.flatMap(({ id }) =>
+                            isFailedLogin(
+                              id,
+                              retryAccounts.find(
+                                (account) => account.id === id,
+                              ),
+                            )
+                              ? [id]
+                              : [],
+                          ),
+                        )
+                        if (
+                          leaveUnconfirmed &&
+                          !advisedAccountId &&
+                          !hasStickyAlternative(excludedRouteIds)
+                        ) {
+                          if (!turnBudgetSpent) return shortRetain()
+                          leaveUnconfirmed = false
+                        }
+                        const alternatives = stickyRoutes.candidates.filter(
+                          (candidate) =>
+                            !excludedRouteIds.has(candidate.accountId),
+                        )
+                        if (advisedAccountId || alternatives.length > 0) {
+                          resolution = await resolveRoute(excludedRouteIds)
+                          if (advisedAccountId && !resolution) {
+                            routingRelay.override(
+                              sessionId,
+                              'advised account is not selectable',
+                            )
+                            advisedAccountId = undefined
+                            resolution = await resolveRoute(excludedRouteIds)
+                          }
+                          const migratedRoute = stickyRoutes.allRoutes.find(
+                            (candidate) =>
+                              candidate.id === resolution?.accountId,
+                          )
+                          if (resolution && migratedRoute) {
+                            stickyQuotaRetries.clear(sessionId)
+                            const migrated = await sendSelectedRoute(
+                              migratedRoute,
+                              excludedRouteIds,
+                            )
+                            if (migrated) {
+                              chargeRefusal(migrated.route.quota)
+                              return completeRoute(
+                                migrated.route,
+                                migrated.response,
+                              )
+                            }
+                          }
+                        } else if (
+                          !leaveUnconfirmed &&
+                          allowPaidFallback &&
+                          (inspected.response.status === 429 ||
+                            inspected.streamingRateLimit) &&
+                          mainQuotaEntryIsFreshExhausted(
+                            auth.access,
+                            requestMainQuotaIdentity,
+                          )
+                        ) {
+                          const fallbacks = await getRoutableFallbackAccounts(
+                            stickyRoutes.storage,
+                            {
+                              includeApiRoutes: true,
+                              modelId: routingModelId,
+                            },
+                          )
+                          // Keep the subscription-only sticky path unchanged.
+                          // A quota refresh can surface a subscription that the
+                          // sticky candidates missed. Try it before spending.
+                          if (fallbacks.some(isApiKeyAccount)) {
+                            const currentAccounts = fallbacks.some(
+                              isOAuthAccount,
+                            )
+                              ? (await nativeAccounts.read(routingModelId))
+                                  .accounts
+                              : []
+                            const untried = fallbacks.filter(
+                              (account) =>
+                                isApiKeyAccount(account) ||
+                                !isFailedLogin(
+                                  account.id,
+                                  currentAccounts.find(
+                                    ({ id }) => id === account.id,
+                                  ),
+                                ),
+                            )
+                            const result = await tryUsableFallbackAccounts(
+                              input,
+                              init,
+                              untried,
+                              stickyRoutes.storage,
+                              inspected.response,
+                              requestRouting,
+                              {
+                                onSuccess: (account) =>
+                                  writeCurrentSidebarState(
+                                    account.id,
+                                    'sticky-balanced',
+                                  ),
+                                mainAccessToken: auth.access,
+                                mainQuotaIdentity: requestMainQuotaIdentity,
+                                laneStartRequest,
+                              },
+                            )
+                            if (result) {
+                              stickyQuotaRetries.clear(sessionId)
+                              if (mainStep) stickyQuotaRefusals.clear(sessionId)
+                              trace.done('return_sticky_migration_fallback', {
+                                status: result.status,
+                              })
+                              return wrapResponse(result)
+                            }
+                          }
+                        }
+                        if (leaveUnconfirmed && !turnBudgetSpent)
+                          return shortRetain()
+                      }
+                      if (
+                        inspected.response.status === 429 &&
+                        stickyRoutes.candidates.every(
+                          (candidate) =>
+                            stickyRouteCandidateWeight({
+                              candidate,
+                              family,
+                              modelId: routingModelId,
+                              storage: stickyRoutes.storage,
+                            }) === 0,
+                        ) &&
+                        stickyRoutes.allRoutes.length > 0 &&
+                        stickyRoutes.allRoutes.every(
+                          (candidate) =>
+                            candidate.quota &&
+                            stickyQuotaSnapshotIsFresh(
+                              candidate.quota,
+                              stickyRoutes.storage,
+                              Date.now(),
+                              routingModelId,
+                            ),
+                        )
+                      ) {
+                        refusal.keep(inspected.response)
+                        return completeRoute(route, await noRouteResponse())
+                      }
+                      return completeRoute(route, inspected.response)
+                    }
+                  } catch (error) {
+                    trace.mark('sticky_balanced_error', {
+                      error:
+                        error instanceof Error ? error.message : String(error),
+                    })
+                    if (error instanceof RoutingRefusalError)
+                      return error.response()
+                    init?.signal?.throwIfAborted()
+                    if (
+                      stickyRouteSelected ||
+                      isNativeTransientAccountError(error) ||
+                      (error instanceof NativeCredentialUnavailableError &&
+                        error.validationRetryAt !== undefined)
+                    )
+                      throw error
+                    const retryable =
+                      error instanceof Error ? error : new Error(String(error))
+                    Object.assign(retryable, {
+                      code: 'ECONNRESET',
+                      syscall: 'sticky-routing',
+                    })
+                    throw retryable
                   }
-                } catch (error) {
-                  trace.mark('sticky_balanced_error', {
-                    error:
-                      error instanceof Error ? error.message : String(error),
-                  })
-                  if (error instanceof RoutingRefusalError)
-                    return error.response()
-                  init?.signal?.throwIfAborted()
-                  if (
-                    stickyRouteSelected ||
-                    isNativeTransientAccountError(error) ||
-                    (error instanceof NativeCredentialUnavailableError &&
-                      error.validationRetryAt !== undefined)
-                  )
-                    throw error
-                  const retryable =
-                    error instanceof Error ? error : new Error(String(error))
-                  Object.assign(retryable, {
-                    code: 'ECONNRESET',
-                    syscall: 'sticky-routing',
-                  })
-                  throw retryable
                 }
-              }
 
-              if (mainExtraUsage?.extra || mainExtraUsage?.blocked) {
-                const fallbackFirst =
-                  getRoutingMode(storage) === 'fallback-first'
-                const fallbacks = replayableRequest
-                  ? await getRoutableFallbackAccounts(storage, {
-                      modelId: requestModelId,
-                      routing: requestRouting,
-                      includeExtraUsage:
-                        fallbackFirst || !!mainExtraUsage.blocked,
-                    })
-                  : []
-                const fallback = await tryUsableFallbackAccounts(
-                  input,
-                  init,
-                  fallbacks,
-                  storage,
-                  undefined,
-                  requestRouting,
-                  {
-                    returnLastOnExhausted: false,
-                    mainQuotaIdentity: requestMainQuotaIdentity,
-                  },
-                )
-                if (fallback) return wrapResponse(fallback)
-                if (mainExtraUsage.blocked)
-                  return quotaRefusal(
-                    'No OAuth account currently satisfies quota policy.',
-                    requestModelId,
-                  )
-                const response = await sendWithAccessToken(
-                  input,
-                  init,
-                  hostRequestId,
-                  requestRouting.spentVaultRetries,
-                  '',
-                  refusalFallbackMode,
-                  trace,
-                  'main',
-                  storage,
-                  'main',
-                  undefined,
-                  laneStartRequest,
-                  requestMainQuotaIdentity,
-                )
-                return wrapResponse(
-                  await tryFallbackAccounts(
+                if (mainExtraUsage?.extra || mainExtraUsage?.blocked) {
+                  const fallbackFirst =
+                    getRoutingMode(storage) === 'fallback-first'
+                  const fallbacks = replayableRequest
+                    ? await getRoutableFallbackAccounts(storage, {
+                        modelId: requestModelId,
+                        routing: requestRouting,
+                        includeExtraUsage:
+                          fallbackFirst || !!mainExtraUsage.blocked,
+                      })
+                    : []
+                  const fallback = await tryUsableFallbackAccounts(
                     input,
                     init,
-                    response,
-                    undefined,
-                    requestRouting,
-                    storage,
-                    undefined,
-                    (account) =>
-                      writeCurrentSidebarState(account.id, 'fallback'),
-                    requestModelId,
-                    laneStartRequest,
-                    requestMainQuotaIdentity,
-                  ),
-                )
-              }
-
-              if (
-                replayableRequest &&
-                getRoutingMode(storage) === 'fallback-first'
-              ) {
-                try {
-                  const fallbackStart = nowMs()
-                  preselectedFallbackAccounts =
-                    await getRoutableFallbackAccounts(storage, {
-                      includeApiRoutes:
-                        !sharedRoutingDecision &&
-                        mainQuotaEntryIsFreshExhausted(
-                          auth.access,
-                          requestMainQuotaIdentity,
-                        ),
-                      includeExtraUsage:
-                        !orderedForegroundMain ||
-                        !nativeAccountCanServe(orderedForegroundMain) ||
-                        !!mainExtraUsage?.included ||
-                        !quotaSnapshotPassesPolicy(
-                          orderedForegroundMain.quota,
-                          storage,
-                        ) ||
-                        !quotaSnapshotPassesModelScope(
-                          orderedForegroundMain.quota,
-                          requestModelId,
-                          storage,
-                        ) ||
-                        !killswitchPassesPolicy(
-                          orderedForegroundMain.quota,
-                          storage,
-                          undefined,
-                          requestModelId,
-                        ),
-                      modelId: requestModelId,
-                      routing: requestRouting,
-                    })
-                  trace.mark('fallback_first_get_accounts', {
-                    ms: roundMs(nowMs() - fallbackStart),
-                    accounts: preselectedFallbackAccounts.length,
-                  })
-                  const fallbackResponse = await tryUsableFallbackAccounts(
-                    input,
-                    init,
-                    preselectedFallbackAccounts,
+                    fallbacks,
                     storage,
                     undefined,
                     requestRouting,
                     {
                       returnLastOnExhausted: false,
-                      mainAccessToken: auth.access,
                       mainQuotaIdentity: requestMainQuotaIdentity,
-                      onSuccess: (account) =>
-                        writeCurrentSidebarState(account.id, 'fallback-first'),
-                      laneStartRequest,
                     },
                   )
-                  if (fallbackResponse) {
-                    trace.done('return_fallback_first', {
-                      status: fallbackResponse.status,
-                    })
-                    return wrapResponse(fallbackResponse)
-                  }
-                  preselectedFallbackAccounts = undefined
-                } catch (error) {
-                  trace.mark('fallback_first_error', {
-                    error:
-                      error instanceof Error ? error.message : String(error),
-                  })
-                  // A fallback still being saved by another writer must not
-                  // be replaced by main for this request.
-                  init?.signal?.throwIfAborted()
-                  if (
-                    sharedRoutingFailed ||
-                    isNativeTransientAccountError(error)
-                  )
-                    throw error
-                }
-              }
-
-              if (refusal.main)
-                return continueAfterSharedMainRefusal(refusal.main)
-
-              if (mainSharedCredentialError) {
-                const fallbackAccounts =
-                  replayableRequest &&
-                  getRoutingMode(storage) !== 'fallback-first'
-                    ? await getRoutableFallbackAccounts(storage, {
-                        modelId: requestModelId,
-                        routing: requestRouting,
-                      })
-                    : []
-                const response = await tryUsableFallbackAccounts(
-                  input,
-                  init,
-                  fallbackAccounts,
-                  storage,
-                  undefined,
-                  requestRouting,
-                  {
-                    onSuccess: (account) =>
-                      writeCurrentSidebarState(account.id, 'fallback'),
-                    laneStartRequest,
-                  },
-                )
-                if (response) return wrapResponse(response)
-                const kept = keptRefusalResponse()
-                if (kept) return kept
-                if (mainSharedCredentialError instanceof NativeModelPolicyError)
-                  return modelDeniedResponse()
-                if (
-                  isScopedCustodyActive(storage) &&
-                  mainSharedCredentialError instanceof
-                    NativeCredentialUnavailableError
-                )
-                  throw new NativeVaultNoAccountError()
-                if (
-                  mainSharedCredentialError instanceof
-                    NativeCredentialUnavailableError &&
-                  mainSharedCredentialError.localAuthDecline
-                ) {
-                  const reauth = createNativeLocalNoRouteError({
-                    snapshot: await nativeAccounts.read(credentialModelId),
-                    modelId: credentialModelId,
-                  })
-                  if (reauth) return reauth.response()
-                }
-                throw mainSharedCredentialError
-              }
-
-              // Fallback-first reached main only after its fallback attempts.
-              // Resolve current access now; absence from the earlier metadata
-              // view is not evidence that the stored token needs refreshing.
-              if (auth.deferred) {
-                Object.assign(
-                  auth,
-                  await getAuth(
-                    credentialModelId,
-                    init?.signal ?? undefined,
-                    false,
-                    laneStartRequest,
-                    requestRouting.spentVaultRetries,
-                  ),
-                )
-                if (auth.access) {
-                  const resolution = await resolveMainQuotaAccountIdentity(
-                    auth.access,
-                    credentialModelId,
-                    auth.nativeAccountIdentity,
-                    auth.nativeScopedAttempt?.recordVersion,
-                  )
-                  if (resolution.stale)
-                    throw new Error(
-                      'Main OAuth identity changed while resolving request credentials',
-                    )
-                  requestMainQuotaIdentity = {
-                    ...resolution,
-                    routingLineage: auth.nativeRoutingLineage,
-                  }
-                  mainServedAccessToken = auth.access
-                  mainBoundAccountIdentity = resolution.accountIdentity
-                }
-              }
-              if (
-                !auth.modelDenied &&
-                (!auth.access || !auth.expires || auth.expires < Date.now())
-              ) {
-                if (isScopedCustodyActive(storage)) {
-                  try {
-                    const credential = await authorizeOAuth(
-                      'main',
-                      init?.signal ?? undefined,
-                      undefined,
-                      credentialModelId,
-                      'serve',
-                      undefined,
-                      undefined,
-                      undefined,
-                      laneStartRequest ? { refreshRetry: false } : undefined,
-                      requestRouting.spentVaultRetries,
-                    )
-                    const scopedAttempt = credential.scopedAttempt
-                    if (!scopedAttempt)
-                      throw new Error(
-                        'Native vault main credential is unavailable',
-                      )
-                    mainServedAccessToken = scopedAttempt.accessToken
-                    const response = await sendWithAccessToken(
-                      input,
-                      init,
-                      hostRequestId,
-                      requestRouting.spentVaultRetries,
-                      scopedAttempt.accessToken,
-                      refusalFallbackMode,
-                      trace,
-                      'main',
-                      storage,
-                      'main',
-                      undefined,
-                      laneStartRequest,
-                      requestMainQuotaIdentity,
-                      scopedAttempt,
-                    )
-                    return wrapResponse(response)
-                  } catch (error) {
-                    const fallbackAccounts = replayableRequest
-                      ? await getRoutableFallbackAccounts(storage, {
-                          modelId: requestModelId,
-                          routing: requestRouting,
-                        })
-                      : []
-                    const fallbackResponse = await tryUsableFallbackAccounts(
-                      input,
-                      init,
-                      fallbackAccounts,
-                      storage,
-                      undefined,
-                      requestRouting,
-                      {
-                        onSuccess: (account) =>
-                          writeCurrentSidebarState(account.id, 'fallback'),
-                        mainAccessToken: auth.access,
-                        mainQuotaIdentity: requestMainQuotaIdentity,
-                        laneStartRequest,
-                      },
-                    )
-                    if (fallbackResponse) return wrapResponse(fallbackResponse)
-                    if (error instanceof NativeCredentialUnavailableError)
-                      throw new NativeVaultNoAccountError()
-                    throw error
-                  }
-                }
-                if (auth.credentialFailure?.localAuthDecline) {
-                  if (
-                    replayableRequest &&
-                    getRoutingMode(storage) === 'main-first'
-                  ) {
-                    // A dead main login rules out main, so try the other
-                    // Claude subscription logins. Paid API-key routes open only
-                    // once the subscriptions are out of quota, which a dead
-                    // login doesn't show, so they stay closed here.
-                    const fallbackAccounts = await getRoutableFallbackAccounts(
-                      storage,
-                      { modelId: requestModelId },
-                    )
-                    const response = await tryUsableFallbackAccounts(
-                      input,
-                      init,
-                      fallbackAccounts,
-                      storage,
-                      undefined,
-                      requestRouting,
-                      {
-                        returnLastOnExhausted: false,
-                        onSuccess: (account) =>
-                          writeCurrentSidebarState(account.id, 'fallback'),
-                        laneStartRequest,
-                      },
-                    )
-                    if (response) return wrapResponse(response)
-                  }
-                  const reauth = createNativeLocalNoRouteError({
-                    snapshot: await nativeAccounts.read(credentialModelId),
-                    modelId: credentialModelId,
-                  })
-                  if (reauth) return reauth.response()
-                  throw auth.credentialFailure
-                }
-                const current = nativeAccounts.peek?.()
-                if (
-                  current &&
-                  !current.accounts.some((account) => account.id === 'main')
-                ) {
-                  const reauth = createNativeLocalNoRouteError({
-                    snapshot: current,
-                    modelId: credentialModelId,
-                  })
-                  if (reauth) return reauth.response()
-                }
-                // Report an OAuth exchange failure rather than immediately
-                // masking it with its backoff. A failed account check needs
-                // another lookup, not another exchange of the refresh token.
-                if (
-                  auth.credentialFailure?.tokenRefreshFailed ||
-                  auth.credentialFailure?.validationRetryAt !== undefined ||
-                  auth.credentialFailure?.failure?.kind === 'validation'
-                )
-                  throw auth.credentialFailure
-                // Check backoff before attempting refresh — avoids noisy
-                // per-request retries during prolonged rate limits
-                const refreshStorage = await loadAccounts()
-                const mainRefreshError =
-                  refreshStorage?.refresh?.mainLastRefreshError
-                if (
-                  mainRefreshError &&
-                  refreshBackoffActive(
-                    mainRefreshError,
-                    auth.nativeAccountIdentity ??
-                      mainAccountId ??
-                      refreshStorage?.mainAccountId,
-                    Date.now(),
-                    auth.refresh ? tokenFingerprint(auth.refresh) : undefined,
-                  )
-                ) {
-                  log('[refresh] opencode main oauth request skipped backoff', {
-                    nextRetryAt: mainRefreshError.nextRetryAt,
-                    retryCount: mainRefreshError.retryCount,
-                    expiresInMs: auth.expires
-                      ? auth.expires - Date.now()
-                      : undefined,
-                  })
-                  throw new Error(
-                    formatRefreshBackoffMessage(mainRefreshError, Date.now()),
-                  )
-                }
-                log(
-                  '[refresh] opencode main oauth refresh required for request',
-                  {
-                    hasAccess: Boolean(auth.access),
-                    expiresInMs: auth.expires
-                      ? auth.expires - Date.now()
-                      : undefined,
-                    expiredAgoMs:
-                      auth.expires && auth.expires < Date.now()
-                        ? Date.now() - auth.expires
-                        : undefined,
-                  },
-                )
-                const refreshStart = nowMs()
-                auth.access = await refreshMainAccessToken(
-                  undefined,
-                  credentialModelId,
-                  init?.signal ?? undefined,
-                )
-                trace.mark('refresh_main_access', {
-                  ms: roundMs(nowMs() - refreshStart),
-                })
-              }
-
-              if (!auth.access && !auth.modelDenied) {
-                trace.done('missing_access_error')
-                throw new Error('OAuth access token is missing after refresh')
-              }
-              /** Show quota toast from current QuotaManager state. */
-              function showQuotaToastFromCache() {
-                if (storage?.quota?.showToasts !== true) return
-                const mainEntry = quotaManager.getMain(
-                  requestMainQuotaIdentity?.quotaKey,
-                )
-                if (!mainEntry) return
-                // Prefer the shared QuotaManager cache for fallback quota so the
-                // toast matches the sidebar and reflects background refreshes
-                // rather than the request-start storage snapshot.
-                const fallbacks = (storage?.accounts ?? [])
-                  .filter(
-                    (a): a is OAuthAccount =>
-                      a.enabled !== false && isOAuthAccount(a),
-                  )
-                  .map((a) => ({
-                    ...a,
-                    // Account ids scope quota observations across token rotation.
-                    quota: quotaManager.getFallback(a.id, a)?.quota ?? a.quota,
-                  }))
-                const mainPassesPolicy = quotaSnapshotPassesPolicy(
-                  mainEntry.quota,
-                  storage,
-                )
-                let activeId: string | undefined
-                if (mainPassesPolicy) {
-                  activeId = 'main'
-                } else {
-                  // Mirror routing: the active account is the first fallback that
-                  // actually passes quota policy; if none do, routing falls
-                  // through to main, so label main — never a failing fallback.
-                  activeId =
-                    fallbacks.find((f) =>
-                      quotaSnapshotPassesPolicy(f.quota, storage),
-                    )?.id ?? 'main'
-                }
-                showQuotaToast(mainEntry.quota, fallbacks, activeId)
-              }
-
-              let triedExpiredScopeRefresh =
-                auth.triedExpiredScopeRefresh ?? false
-              if (replayableRequest && mainQuotaRoutingEnabled(storage)) {
-                try {
-                  const quotaStart = nowMs()
-                  // Identity-aware read prevents routing with a previous main
-                  // account's quota after a slot switch.
-                  let routingQuotaEntry = routingMainQuotaEntry(
-                    requestMainQuotaIdentity,
-                    storage,
-                  )
-                  let routingQuota = routingQuotaEntry?.quota
-                  if (!routingQuota && !triedExpiredScopeRefresh) {
-                    routingQuota = await quotaManager.refreshMain(
-                      requestMainQuotaIdentity?.quotaKey,
-                      auth.access,
-                      requestMainQuotaIdentity?.generation,
-                      'admission',
-                    )
-                    routingQuotaEntry = routingMainQuotaEntry(
-                      requestMainQuotaIdentity,
-                      storage,
-                    )
-                    showQuotaToastFromCache()
-                  } else if (
-                    routingQuota &&
-                    !triedExpiredScopeRefresh &&
-                    quotaManager.needsRefresh(
-                      sessionRequestCount,
+                  if (fallback) return wrapResponse(fallback)
+                  if (mainExtraUsage.blocked)
+                    return quotaRefusal(
+                      'No OAuth account currently satisfies quota policy.',
                       requestModelId,
                     )
-                  ) {
-                    const expiredScope = quotaWindowHasReset(
-                      getScopedQuotaWindowForModel(
-                        routingQuota,
-                        requestModelId,
-                      ),
-                      runtimeNow(),
-                    )
-                    if (
-                      expiredScope ||
-                      quotaSnapshotIsExhausted(routingQuota) ||
-                      quotaSnapshotModelScopeIsExhausted(
-                        routingQuota,
-                        requestModelId,
-                      )
-                    ) {
-                      // A stale exhausted snapshot is not strong enough evidence
-                      // to spend API-key credits or skip the main account for a
-                      // model-scoped quota. Re-check synchronously; if the quota API
-                      // is backed off and only stale data is returned, the route gate
-                      // below still refuses API-key routes because the entry is not
-                      // fresh.
-                      triedExpiredScopeRefresh = expiredScope
-                      routingQuota = await quotaManager.refreshMain(
-                        requestMainQuotaIdentity?.quotaKey,
-                        auth.access,
-                        requestMainQuotaIdentity?.generation,
-                        expiredScope ? 'admission' : undefined,
-                      )
-                      routingQuotaEntry = routingMainQuotaEntry(
-                        requestMainQuotaIdentity,
-                        storage,
-                      )
-                    } else {
-                      // Stale OR every-N request boundary — background refresh,
-                      // return current snapshot to avoid blocking. Refresh the
-                      // sidebar and show the toast once the new main quota lands.
-                      void quotaManager
-                        .refreshMain(
-                          requestMainQuotaIdentity?.quotaKey,
-                          auth.access,
-                          requestMainQuotaIdentity?.generation,
-                        )
-                        .then(() => {
-                          void refreshSidebarQuota().catch(() => {})
-                          showQuotaToastFromCache()
-                        })
-                        .catch(() => {})
-                    }
-                  }
-                  // Update the sidebar every replayable request so fallback
-                  // quota refreshed by the background timer is reflected too.
-                  writeCurrentSidebarState('main', 'main', false)
-                  const routingQuotaPasses =
-                    quotaSnapshotPassesPolicy(routingQuota, storage) &&
-                    quotaSnapshotPassesModelScope(
-                      routingQuota,
-                      requestModelId,
-                      storage,
-                      runtimeNow(),
-                    )
-                  trace.mark('main_quota_for_routing', {
-                    ms: roundMs(nowMs() - quotaStart),
-                    passes: routingQuotaPasses,
-                    model: requestModelId,
-                    modelScopedExhausted: quotaSnapshotModelScopeIsExhausted(
-                      routingQuota,
-                      requestModelId,
-                    ),
-                  })
-                  if (!routingQuotaPasses) {
-                    const fallbackStart = nowMs()
-                    preselectedFallbackAccounts =
-                      await getRoutableFallbackAccounts(storage, {
-                        includeApiRoutes:
-                          !sharedRoutingDecision &&
-                          Boolean(
-                            routingQuotaEntry &&
-                              routingQuotaEntry.refreshAfter > Date.now() &&
-                              quotaSnapshotIsExhausted(routingQuotaEntry.quota),
-                          ),
-                        modelId: requestModelId,
-                        routing: requestRouting,
-                      })
-                    trace.mark('preselect_fallback_accounts', {
-                      ms: roundMs(nowMs() - fallbackStart),
-                      accounts: preselectedFallbackAccounts.length,
-                    })
-                    const fallbackResponse = await tryUsableFallbackAccounts(
-                      input,
-                      init,
-                      preselectedFallbackAccounts,
-                      storage,
-                      undefined,
-                      requestRouting,
-                      {
-                        onSuccess: (account) =>
-                          writeCurrentSidebarState(account.id, 'fallback'),
-                        mainAccessToken: auth.access,
-                        mainQuotaIdentity: requestMainQuotaIdentity,
-                        laneStartRequest,
-                      },
-                    )
-                    if (fallbackResponse) {
-                      trace.done('return_preselected_fallback', {
-                        status: fallbackResponse.status,
-                      })
-                      return wrapResponse(fallbackResponse)
-                    }
-                  }
-                } catch (error) {
-                  trace.mark('main_quota_for_routing_error', {
-                    error:
-                      error instanceof Error ? error.message : String(error),
-                  })
-                  // A fallback still being saved by another writer must not
-                  // be replaced by main for this request.
-                  init?.signal?.throwIfAborted()
-                  if (
-                    sharedRoutingFailed ||
-                    isNativeTransientAccountError(error)
-                  )
-                    throw error
-                  // Main quota checks should optimize routing, not break requests.
-                }
-              }
-
-              let mainQuota = routingMainQuotaEntry(
-                requestMainQuotaIdentity,
-                storage,
-              )?.quota
-              if (
-                readThreeWayBoolean(
-                  storage?.quota?.failClosedOnUnknownQuota,
-                  false,
-                ) &&
-                (mainQuota === undefined ||
-                  (auth.access.startsWith('sk-ant-oat') &&
-                    requestMainQuotaIdentity?.accountIdentity === undefined)) &&
-                quotaManager.isBackedOff()
-              ) {
-                const kept = keptRefusalResponse()
-                if (kept) return kept
-                const lastError = quotaManager.getLastApiError()
-                const msg = lastError
-                  ? formatQuotaBackoffMessage(lastError, Date.now())
-                  : 'Quota API unavailable'
-                log('[quota] blocked: quota API backed off (failClosed)', {
-                  nextRetryAt: lastError?.nextRetryAt,
-                  retryCount: lastError?.retryCount,
-                })
-                return reportHostWait(
-                  new Response(
-                    JSON.stringify({
-                      type: 'error',
-                      error: { type: 'rate_limit_error', message: msg },
-                    }),
-                    {
-                      status: 429,
-                      headers: {
-                        'content-type': 'application/json',
-                        'retry-after': String(
-                          clampHostRetryMs(
-                            (lastError?.nextRetryAt
-                              ? Math.max(
-                                  1,
-                                  Math.ceil(
-                                    (lastError.nextRetryAt - Date.now()) / 1000,
-                                  ),
-                                )
-                              : 60) * 1000,
-                          ) / 1000,
-                        ),
-                      },
-                    },
-                  ),
-                  'account_free',
-                )
-              }
-              // Killswitch — eagerly refresh quota so it can evaluate
-              if (isKillswitchEnabled(storage)) {
-                const needsRefresh = quotaManager.needsRefresh(
-                  sessionRequestCount,
-                  requestModelId,
-                )
-                if (needsRefresh && !triedExpiredScopeRefresh) {
-                  try {
-                    await Promise.all([
-                      quotaManager.refreshMain(
-                        requestMainQuotaIdentity?.quotaKey,
-                        auth.access,
-                        requestMainQuotaIdentity?.generation,
-                        quotaWindowHasReset(
-                          getScopedQuotaWindowForModel(
-                            mainQuota,
-                            requestModelId,
-                          ),
-                          runtimeNow(),
-                        )
-                          ? 'admission'
-                          : undefined,
-                      ),
-                      // Fallback-first may have just polled these accounts.
-                      // Keep those fresh readings rather than polling twice.
-                      refreshFallbackQuotas(
-                        false,
-                        true,
-                        undefined,
-                        'admission',
-                      ),
-                    ])
-                  } catch (error) {
-                    log('[quota] killswitch refresh failed', {
-                      error:
-                        error instanceof Error ? error.message : String(error),
-                      backedOff: quotaManager.isBackedOff(),
-                    })
-                  }
-                }
-                // Re-read after the eager refresh so the killswitch evaluates
-                // against fresh quota. The initial read above is null on the
-                // first request, before the refresh populates the cache.
-                mainQuota = routingMainQuotaEntry(
-                  requestMainQuotaIdentity,
-                  storage,
-                )?.quota
-              }
-
-              if (
-                isKillswitchEnabled(storage) &&
-                // No `mainQuota &&` guard: when main quota is unknown (eager
-                // refresh failed on the first request) killswitchPassesPolicy
-                // returns false under failClosedOnUnknownQuota, so the killswitch
-                // must still block / reroute instead of falling through to main.
-                // accountId stays undefined for main; the optional trailing
-                // modelId adds the per-model scoped check.
-                !killswitchPassesPolicy(
-                  mainQuota,
-                  storage,
-                  undefined,
-                  requestModelId,
-                )
-              ) {
-                // Main is killswitch-killed. Decide where to route from the SAME
-                // set routing will actually use — usable fallbacks that also
-                // pass the killswitch policy. Deriving the 429 decision from this
-                // single source of truth means an account that passes the quota
-                // check but is dropped by routing (expired/un-refreshable token,
-                // refresh backoff, below routing threshold) cannot suppress the
-                // 429 and let the request fall through to the killed main. A
-                // non-replayable body cannot use a fallback at all, so it has no
-                // survivors by definition.
-                const canReplayToFallback = isReplayableRequest(
-                  input,
-                  init?.body,
-                )
-                const survivingFallbacks = canReplayToFallback
-                  ? await getRoutableFallbackAccounts(storage, {
-                      includeApiRoutes:
-                        !sharedRoutingDecision &&
-                        mainQuotaEntryIsFreshExhausted(auth.access),
-                      modelId: requestModelId,
-                      routing: requestRouting,
-                    })
-                  : []
-
-                if (survivingFallbacks.length > 0) {
-                  log('[route] skipping main (killswitch), trying fallbacks')
-                  const fallbackResponse = await tryUsableFallbackAccounts(
-                    input,
-                    init,
-                    survivingFallbacks,
-                    storage,
-                    undefined,
-                    requestRouting,
-                    {
-                      // Correct the sidebar's active account — the routing
-                      // writeback above optimistically set it to 'main', which
-                      // is wrong once the killswitch hands off to a fallback.
-                      onSuccess: (account) =>
-                        writeCurrentSidebarState(account.id, 'fallback'),
-                      mainAccessToken: auth.access,
-                      mainQuotaIdentity: requestMainQuotaIdentity,
-                      laneStartRequest,
-                    },
-                  )
-                  // The killswitch is a HARD block: it must never fall through to
-                  // the killed main. tryUsableFallbackAccounts returns the last
-                  // upstream error on exhaustion (returnLastOnExhausted defaults
-                  // to true), so a transient fallback failure surfaces that real
-                  // error rather than being retried on the killswitched main.
-                  if (fallbackResponse) {
-                    trace.done('return_killswitch_fallback', {
-                      status: fallbackResponse.status,
-                    })
-                    return wrapResponse(fallbackResponse)
-                  }
-                }
-                // Nowhere to route (no surviving fallback, or none produced a
-                // response): hard-block instead of using the killed main.
-                const kept = keptRefusalResponse()
-                if (kept) return kept
-                // Decide whether the block is scoped-driven (request's
-                // model matches a scoped window that is at/below the scoped
-                // threshold) vs a whole-account 5h/7d-driven block. A
-                // healthy model-specific window + 5h/7d breach is NOT scoped-driven.
-                const scoped = resolveScopedDrivenBlock({
-                  mainQuota,
-                  requestModelId,
-                  storage,
-                })
-                const message = formatKillswitchBlockMessage({
-                  ...(scoped.isScopedDriven && {
-                    modelName: scoped.modelName,
-                  }),
-                })
-                return quotaRefusal(
-                  message,
-                  scoped.isScopedDriven ? scoped.modelId : undefined,
-                )
-              }
-
-              const mainUsedUp = includedBlocker(
-                peekAccount('main'),
-                storage,
-                requestModelId,
-              )
-              // A usage check of this request can prove main used up too late
-              // for the choice above.
-              if (auth.modelDenied || mainUsedUp) {
-                const fallbackAccounts = replayableRequest
-                  ? await getRoutableFallbackAccounts(storage, {
-                      // Main no longer sends to be refused first, so the paid
-                      // keys must be reachable here. Each still needs a usage
-                      // check of its own.
-                      includeApiRoutes:
-                        !!mainUsedUp &&
-                        !sharedRoutingDecision &&
-                        mainQuotaEntryIsFreshExhausted(
-                          auth.access,
-                          requestMainQuotaIdentity,
-                        ),
-                      modelId: credentialModelId,
-                      routing: requestRouting,
-                    })
-                  : []
-                const response = await tryUsableFallbackAccounts(
-                  input,
-                  init,
-                  fallbackAccounts,
-                  storage,
-                  undefined,
-                  requestRouting,
-                  {
-                    onSuccess: (account) =>
-                      writeCurrentSidebarState(account.id, 'fallback'),
-                    laneStartRequest,
-                    mainAccessToken: auth.access,
-                    mainQuotaIdentity: requestMainQuotaIdentity,
-                  },
-                )
-                if (response) return wrapResponse(response)
-                const lastMainAttempt =
-                  !mainUsedUp &&
-                  getRoutingMode(storage) !== 'sticky-balanced' &&
-                  quotaSnapshotModelScopeIsExhausted(
-                    mainQuota,
-                    credentialModelId,
-                  ) &&
-                  quotaSnapshotPassesPolicy(mainQuota, storage) &&
-                  killswitchPassesPolicy(
-                    mainQuota,
-                    storage,
-                    undefined,
-                    credentialModelId,
-                  )
-                if (!lastMainAttempt)
-                  return (
-                    keptRefusalResponse() ??
-                    wrapResponse(await modelDeniedResponse())
-                  )
-                return wrapResponse(
-                  await sendWithAccessToken(
+                  const response = await sendWithAccessToken(
                     input,
                     init,
                     hostRequestId,
@@ -13801,47 +13044,891 @@ const anthropicAuthPlugin = async (
                     undefined,
                     laneStartRequest,
                     requestMainQuotaIdentity,
-                  ),
-                )
-              }
-              const mainResponse = await sendWithAccessToken(
-                input,
-                init,
-                hostRequestId,
-                requestRouting.spentVaultRetries,
-                auth.access,
-                refusalFallbackMode,
-                trace,
-                'main',
-                storage,
-                'main',
-                undefined,
-                laneStartRequest,
-                requestMainQuotaIdentity,
-                requestMainScopedAttempt,
-              )
-              let fallbackServed = false
-              const response = await tryFallbackAccounts(
-                input,
-                init,
-                mainResponse,
-                preselectedFallbackAccounts,
-                requestRouting,
-                storage,
-                auth.access,
-                (account) => {
-                  fallbackServed = true
-                  writeCurrentSidebarState(account.id, 'fallback')
-                },
-                requestModelId,
-                laneStartRequest,
-                requestMainQuotaIdentity,
-              )
-              if (!fallbackServed) writeCurrentSidebarState('main', 'main')
+                  )
+                  return wrapResponse(
+                    await tryFallbackAccounts(
+                      input,
+                      init,
+                      response,
+                      undefined,
+                      requestRouting,
+                      storage,
+                      undefined,
+                      (account) =>
+                        writeCurrentSidebarState(account.id, 'fallback'),
+                      requestModelId,
+                      laneStartRequest,
+                      requestMainQuotaIdentity,
+                    ),
+                  )
+                }
 
-              trace.done('return_response', { status: response.status })
-              return wrapResponse(response)
-            }),
+                if (
+                  replayableRequest &&
+                  getRoutingMode(storage) === 'fallback-first'
+                ) {
+                  try {
+                    const fallbackStart = nowMs()
+                    preselectedFallbackAccounts =
+                      await getRoutableFallbackAccounts(storage, {
+                        includeApiRoutes:
+                          !sharedRoutingDecision &&
+                          mainQuotaEntryIsFreshExhausted(
+                            auth.access,
+                            requestMainQuotaIdentity,
+                          ),
+                        includeExtraUsage:
+                          !orderedForegroundMain ||
+                          !nativeAccountCanServe(orderedForegroundMain) ||
+                          !!mainExtraUsage?.included ||
+                          !quotaSnapshotPassesPolicy(
+                            orderedForegroundMain.quota,
+                            storage,
+                          ) ||
+                          !quotaSnapshotPassesModelScope(
+                            orderedForegroundMain.quota,
+                            requestModelId,
+                            storage,
+                          ) ||
+                          !killswitchPassesPolicy(
+                            orderedForegroundMain.quota,
+                            storage,
+                            undefined,
+                            requestModelId,
+                          ),
+                        modelId: requestModelId,
+                        routing: requestRouting,
+                      })
+                    trace.mark('fallback_first_get_accounts', {
+                      ms: roundMs(nowMs() - fallbackStart),
+                      accounts: preselectedFallbackAccounts.length,
+                    })
+                    const fallbackResponse = await tryUsableFallbackAccounts(
+                      input,
+                      init,
+                      preselectedFallbackAccounts,
+                      storage,
+                      undefined,
+                      requestRouting,
+                      {
+                        returnLastOnExhausted: false,
+                        mainAccessToken: auth.access,
+                        mainQuotaIdentity: requestMainQuotaIdentity,
+                        onSuccess: (account) =>
+                          writeCurrentSidebarState(
+                            account.id,
+                            'fallback-first',
+                          ),
+                        laneStartRequest,
+                      },
+                    )
+                    if (fallbackResponse) {
+                      trace.done('return_fallback_first', {
+                        status: fallbackResponse.status,
+                      })
+                      return wrapResponse(fallbackResponse)
+                    }
+                    preselectedFallbackAccounts = undefined
+                  } catch (error) {
+                    trace.mark('fallback_first_error', {
+                      error:
+                        error instanceof Error ? error.message : String(error),
+                    })
+                    // A fallback still being saved by another writer must not
+                    // be replaced by main for this request.
+                    init?.signal?.throwIfAborted()
+                    if (
+                      sharedRoutingFailed ||
+                      isNativeTransientAccountError(error)
+                    )
+                      throw error
+                  }
+                }
+
+                if (refusal.main)
+                  return continueAfterSharedMainRefusal(refusal.main)
+
+                if (mainSharedCredentialError) {
+                  const fallbackAccounts =
+                    replayableRequest &&
+                    getRoutingMode(storage) !== 'fallback-first'
+                      ? await getRoutableFallbackAccounts(storage, {
+                          modelId: requestModelId,
+                          routing: requestRouting,
+                        })
+                      : []
+                  const response = await tryUsableFallbackAccounts(
+                    input,
+                    init,
+                    fallbackAccounts,
+                    storage,
+                    undefined,
+                    requestRouting,
+                    {
+                      onSuccess: (account) =>
+                        writeCurrentSidebarState(account.id, 'fallback'),
+                      laneStartRequest,
+                    },
+                  )
+                  if (response) return wrapResponse(response)
+                  const kept = keptRefusalResponse()
+                  if (kept) return kept
+                  if (
+                    mainSharedCredentialError instanceof NativeModelPolicyError
+                  )
+                    return modelDeniedResponse()
+                  if (
+                    isScopedCustodyActive(storage) &&
+                    mainSharedCredentialError instanceof
+                      NativeCredentialUnavailableError
+                  )
+                    throw new NativeVaultNoAccountError()
+                  if (
+                    mainSharedCredentialError instanceof
+                      NativeCredentialUnavailableError &&
+                    mainSharedCredentialError.localAuthDecline
+                  ) {
+                    const reauth = createNativeLocalNoRouteError({
+                      snapshot: await nativeAccounts.read(credentialModelId),
+                      modelId: credentialModelId,
+                    })
+                    if (reauth) return reauth.response()
+                  }
+                  throw mainSharedCredentialError
+                }
+
+                // Fallback-first reached main only after its fallback attempts.
+                // Resolve current access now; absence from the earlier metadata
+                // view is not evidence that the stored token needs refreshing.
+                if (auth.deferred) {
+                  Object.assign(
+                    auth,
+                    await getAuth(
+                      credentialModelId,
+                      init?.signal ?? undefined,
+                      false,
+                      laneStartRequest,
+                      requestRouting.spentVaultRetries,
+                    ),
+                  )
+                  if (auth.access) {
+                    const resolution = await resolveMainQuotaAccountIdentity(
+                      auth.access,
+                      credentialModelId,
+                      auth.nativeAccountIdentity,
+                      auth.nativeScopedAttempt?.recordVersion,
+                    )
+                    if (resolution.stale)
+                      throw new Error(
+                        'Main OAuth identity changed while resolving request credentials',
+                      )
+                    requestMainQuotaIdentity = {
+                      ...resolution,
+                      routingLineage: auth.nativeRoutingLineage,
+                    }
+                    mainServedAccessToken = auth.access
+                    mainBoundAccountIdentity = resolution.accountIdentity
+                  }
+                }
+                if (
+                  !auth.modelDenied &&
+                  (!auth.access || !auth.expires || auth.expires < Date.now())
+                ) {
+                  if (isScopedCustodyActive(storage)) {
+                    try {
+                      const credential = await authorizeOAuth(
+                        'main',
+                        init?.signal ?? undefined,
+                        undefined,
+                        credentialModelId,
+                        'serve',
+                        undefined,
+                        undefined,
+                        undefined,
+                        laneStartRequest ? { refreshRetry: false } : undefined,
+                        requestRouting.spentVaultRetries,
+                      )
+                      const scopedAttempt = credential.scopedAttempt
+                      if (!scopedAttempt)
+                        throw new Error(
+                          'Native vault main credential is unavailable',
+                        )
+                      mainServedAccessToken = scopedAttempt.accessToken
+                      const response = await sendWithAccessToken(
+                        input,
+                        init,
+                        hostRequestId,
+                        requestRouting.spentVaultRetries,
+                        scopedAttempt.accessToken,
+                        refusalFallbackMode,
+                        trace,
+                        'main',
+                        storage,
+                        'main',
+                        undefined,
+                        laneStartRequest,
+                        requestMainQuotaIdentity,
+                        scopedAttempt,
+                      )
+                      return wrapResponse(response)
+                    } catch (error) {
+                      const fallbackAccounts = replayableRequest
+                        ? await getRoutableFallbackAccounts(storage, {
+                            modelId: requestModelId,
+                            routing: requestRouting,
+                          })
+                        : []
+                      const fallbackResponse = await tryUsableFallbackAccounts(
+                        input,
+                        init,
+                        fallbackAccounts,
+                        storage,
+                        undefined,
+                        requestRouting,
+                        {
+                          onSuccess: (account) =>
+                            writeCurrentSidebarState(account.id, 'fallback'),
+                          mainAccessToken: auth.access,
+                          mainQuotaIdentity: requestMainQuotaIdentity,
+                          laneStartRequest,
+                        },
+                      )
+                      if (fallbackResponse)
+                        return wrapResponse(fallbackResponse)
+                      if (error instanceof NativeCredentialUnavailableError)
+                        throw new NativeVaultNoAccountError()
+                      throw error
+                    }
+                  }
+                  if (auth.credentialFailure?.localAuthDecline) {
+                    if (
+                      replayableRequest &&
+                      getRoutingMode(storage) === 'main-first'
+                    ) {
+                      // A dead main login rules out main, so try the other
+                      // Claude subscription logins. Paid API-key routes open only
+                      // once the subscriptions are out of quota, which a dead
+                      // login doesn't show, so they stay closed here.
+                      const fallbackAccounts =
+                        await getRoutableFallbackAccounts(storage, {
+                          modelId: requestModelId,
+                        })
+                      const response = await tryUsableFallbackAccounts(
+                        input,
+                        init,
+                        fallbackAccounts,
+                        storage,
+                        undefined,
+                        requestRouting,
+                        {
+                          returnLastOnExhausted: false,
+                          onSuccess: (account) =>
+                            writeCurrentSidebarState(account.id, 'fallback'),
+                          laneStartRequest,
+                        },
+                      )
+                      if (response) return wrapResponse(response)
+                    }
+                    const reauth = createNativeLocalNoRouteError({
+                      snapshot: await nativeAccounts.read(credentialModelId),
+                      modelId: credentialModelId,
+                    })
+                    if (reauth) return reauth.response()
+                    throw auth.credentialFailure
+                  }
+                  const current = nativeAccounts.peek?.()
+                  if (
+                    current &&
+                    !current.accounts.some((account) => account.id === 'main')
+                  ) {
+                    const reauth = createNativeLocalNoRouteError({
+                      snapshot: current,
+                      modelId: credentialModelId,
+                    })
+                    if (reauth) return reauth.response()
+                  }
+                  // Report an OAuth exchange failure rather than immediately
+                  // masking it with its backoff. A failed account check needs
+                  // another lookup, not another exchange of the refresh token.
+                  if (
+                    auth.credentialFailure?.tokenRefreshFailed ||
+                    auth.credentialFailure?.validationRetryAt !== undefined ||
+                    auth.credentialFailure?.failure?.kind === 'validation'
+                  )
+                    throw auth.credentialFailure
+                  // Check backoff before attempting refresh — avoids noisy
+                  // per-request retries during prolonged rate limits
+                  const refreshStorage = await loadAccounts()
+                  const mainRefreshError =
+                    refreshStorage?.refresh?.mainLastRefreshError
+                  if (
+                    mainRefreshError &&
+                    refreshBackoffActive(
+                      mainRefreshError,
+                      auth.nativeAccountIdentity ??
+                        mainAccountId ??
+                        refreshStorage?.mainAccountId,
+                      Date.now(),
+                      auth.refresh ? tokenFingerprint(auth.refresh) : undefined,
+                    )
+                  ) {
+                    log(
+                      '[refresh] opencode main oauth request skipped backoff',
+                      {
+                        nextRetryAt: mainRefreshError.nextRetryAt,
+                        retryCount: mainRefreshError.retryCount,
+                        expiresInMs: auth.expires
+                          ? auth.expires - Date.now()
+                          : undefined,
+                      },
+                    )
+                    throw new Error(
+                      formatRefreshBackoffMessage(mainRefreshError, Date.now()),
+                    )
+                  }
+                  log(
+                    '[refresh] opencode main oauth refresh required for request',
+                    {
+                      hasAccess: Boolean(auth.access),
+                      expiresInMs: auth.expires
+                        ? auth.expires - Date.now()
+                        : undefined,
+                      expiredAgoMs:
+                        auth.expires && auth.expires < Date.now()
+                          ? Date.now() - auth.expires
+                          : undefined,
+                    },
+                  )
+                  const refreshStart = nowMs()
+                  auth.access = await refreshMainAccessToken(
+                    undefined,
+                    credentialModelId,
+                    init?.signal ?? undefined,
+                  )
+                  trace.mark('refresh_main_access', {
+                    ms: roundMs(nowMs() - refreshStart),
+                  })
+                }
+
+                if (!auth.access && !auth.modelDenied) {
+                  trace.done('missing_access_error')
+                  throw new Error('OAuth access token is missing after refresh')
+                }
+                /** Show quota toast from current QuotaManager state. */
+                function showQuotaToastFromCache() {
+                  if (storage?.quota?.showToasts !== true) return
+                  const mainEntry = quotaManager.getMain(
+                    requestMainQuotaIdentity?.quotaKey,
+                  )
+                  if (!mainEntry) return
+                  // Prefer the shared QuotaManager cache for fallback quota so the
+                  // toast matches the sidebar and reflects background refreshes
+                  // rather than the request-start storage snapshot.
+                  const fallbacks = (storage?.accounts ?? [])
+                    .filter(
+                      (a): a is OAuthAccount =>
+                        a.enabled !== false && isOAuthAccount(a),
+                    )
+                    .map((a) => ({
+                      ...a,
+                      // Account ids scope quota observations across token rotation.
+                      quota:
+                        quotaManager.getFallback(a.id, a)?.quota ?? a.quota,
+                    }))
+                  const mainPassesPolicy = quotaSnapshotPassesPolicy(
+                    mainEntry.quota,
+                    storage,
+                  )
+                  let activeId: string | undefined
+                  if (mainPassesPolicy) {
+                    activeId = 'main'
+                  } else {
+                    // Mirror routing: the active account is the first fallback that
+                    // actually passes quota policy; if none do, routing falls
+                    // through to main, so label main — never a failing fallback.
+                    activeId =
+                      fallbacks.find((f) =>
+                        quotaSnapshotPassesPolicy(f.quota, storage),
+                      )?.id ?? 'main'
+                  }
+                  showQuotaToast(mainEntry.quota, fallbacks, activeId)
+                }
+
+                let triedExpiredScopeRefresh =
+                  auth.triedExpiredScopeRefresh ?? false
+                if (replayableRequest && mainQuotaRoutingEnabled(storage)) {
+                  try {
+                    const quotaStart = nowMs()
+                    // Identity-aware read prevents routing with a previous main
+                    // account's quota after a slot switch.
+                    let routingQuotaEntry = routingMainQuotaEntry(
+                      requestMainQuotaIdentity,
+                      storage,
+                    )
+                    let routingQuota = routingQuotaEntry?.quota
+                    if (!routingQuota && !triedExpiredScopeRefresh) {
+                      routingQuota = await quotaManager.refreshMain(
+                        requestMainQuotaIdentity?.quotaKey,
+                        auth.access,
+                        requestMainQuotaIdentity?.generation,
+                        'admission',
+                      )
+                      routingQuotaEntry = routingMainQuotaEntry(
+                        requestMainQuotaIdentity,
+                        storage,
+                      )
+                      showQuotaToastFromCache()
+                    } else if (
+                      routingQuota &&
+                      !triedExpiredScopeRefresh &&
+                      quotaManager.needsRefresh(
+                        sessionRequestCount,
+                        requestModelId,
+                      )
+                    ) {
+                      const expiredScope = quotaWindowHasReset(
+                        getScopedQuotaWindowForModel(
+                          routingQuota,
+                          requestModelId,
+                        ),
+                        runtimeNow(),
+                      )
+                      if (
+                        expiredScope ||
+                        quotaSnapshotIsExhausted(routingQuota) ||
+                        quotaSnapshotModelScopeIsExhausted(
+                          routingQuota,
+                          requestModelId,
+                        )
+                      ) {
+                        // A stale exhausted snapshot is not strong enough evidence
+                        // to spend API-key credits or skip the main account for a
+                        // model-scoped quota. Re-check synchronously; if the quota API
+                        // is backed off and only stale data is returned, the route gate
+                        // below still refuses API-key routes because the entry is not
+                        // fresh.
+                        triedExpiredScopeRefresh = expiredScope
+                        routingQuota = await quotaManager.refreshMain(
+                          requestMainQuotaIdentity?.quotaKey,
+                          auth.access,
+                          requestMainQuotaIdentity?.generation,
+                          expiredScope ? 'admission' : undefined,
+                        )
+                        routingQuotaEntry = routingMainQuotaEntry(
+                          requestMainQuotaIdentity,
+                          storage,
+                        )
+                      } else {
+                        // Stale OR every-N request boundary — background refresh,
+                        // return current snapshot to avoid blocking. Refresh the
+                        // sidebar and show the toast once the new main quota lands.
+                        void quotaManager
+                          .refreshMain(
+                            requestMainQuotaIdentity?.quotaKey,
+                            auth.access,
+                            requestMainQuotaIdentity?.generation,
+                          )
+                          .then(() => {
+                            void refreshSidebarQuota().catch(() => {})
+                            showQuotaToastFromCache()
+                          })
+                          .catch(() => {})
+                      }
+                    }
+                    // Update the sidebar every replayable request so fallback
+                    // quota refreshed by the background timer is reflected too.
+                    writeCurrentSidebarState('main', 'main', false)
+                    const routingQuotaPasses =
+                      quotaSnapshotPassesPolicy(routingQuota, storage) &&
+                      quotaSnapshotPassesModelScope(
+                        routingQuota,
+                        requestModelId,
+                        storage,
+                        runtimeNow(),
+                      )
+                    trace.mark('main_quota_for_routing', {
+                      ms: roundMs(nowMs() - quotaStart),
+                      passes: routingQuotaPasses,
+                      model: requestModelId,
+                      modelScopedExhausted: quotaSnapshotModelScopeIsExhausted(
+                        routingQuota,
+                        requestModelId,
+                      ),
+                    })
+                    if (!routingQuotaPasses) {
+                      const fallbackStart = nowMs()
+                      preselectedFallbackAccounts =
+                        await getRoutableFallbackAccounts(storage, {
+                          includeApiRoutes:
+                            !sharedRoutingDecision &&
+                            Boolean(
+                              routingQuotaEntry &&
+                                routingQuotaEntry.refreshAfter > Date.now() &&
+                                quotaSnapshotIsExhausted(
+                                  routingQuotaEntry.quota,
+                                ),
+                            ),
+                          modelId: requestModelId,
+                          routing: requestRouting,
+                        })
+                      trace.mark('preselect_fallback_accounts', {
+                        ms: roundMs(nowMs() - fallbackStart),
+                        accounts: preselectedFallbackAccounts.length,
+                      })
+                      const fallbackResponse = await tryUsableFallbackAccounts(
+                        input,
+                        init,
+                        preselectedFallbackAccounts,
+                        storage,
+                        undefined,
+                        requestRouting,
+                        {
+                          onSuccess: (account) =>
+                            writeCurrentSidebarState(account.id, 'fallback'),
+                          mainAccessToken: auth.access,
+                          mainQuotaIdentity: requestMainQuotaIdentity,
+                          laneStartRequest,
+                        },
+                      )
+                      if (fallbackResponse) {
+                        trace.done('return_preselected_fallback', {
+                          status: fallbackResponse.status,
+                        })
+                        return wrapResponse(fallbackResponse)
+                      }
+                    }
+                  } catch (error) {
+                    trace.mark('main_quota_for_routing_error', {
+                      error:
+                        error instanceof Error ? error.message : String(error),
+                    })
+                    // A fallback still being saved by another writer must not
+                    // be replaced by main for this request.
+                    init?.signal?.throwIfAborted()
+                    if (
+                      sharedRoutingFailed ||
+                      isNativeTransientAccountError(error)
+                    )
+                      throw error
+                    // Main quota checks should optimize routing, not break requests.
+                  }
+                }
+
+                let mainQuota = routingMainQuotaEntry(
+                  requestMainQuotaIdentity,
+                  storage,
+                )?.quota
+                if (
+                  readThreeWayBoolean(
+                    storage?.quota?.failClosedOnUnknownQuota,
+                    false,
+                  ) &&
+                  (mainQuota === undefined ||
+                    (auth.access.startsWith('sk-ant-oat') &&
+                      requestMainQuotaIdentity?.accountIdentity ===
+                        undefined)) &&
+                  quotaManager.isBackedOff()
+                ) {
+                  const kept = keptRefusalResponse()
+                  if (kept) return kept
+                  const lastError = quotaManager.getLastApiError()
+                  const msg = lastError
+                    ? formatQuotaBackoffMessage(lastError, Date.now())
+                    : 'Quota API unavailable'
+                  log('[quota] blocked: quota API backed off (failClosed)', {
+                    nextRetryAt: lastError?.nextRetryAt,
+                    retryCount: lastError?.retryCount,
+                  })
+                  return reportHostWait(
+                    new Response(
+                      JSON.stringify({
+                        type: 'error',
+                        error: { type: 'rate_limit_error', message: msg },
+                      }),
+                      {
+                        status: 429,
+                        headers: {
+                          'content-type': 'application/json',
+                          'retry-after': String(
+                            clampHostRetryMs(
+                              (lastError?.nextRetryAt
+                                ? Math.max(
+                                    1,
+                                    Math.ceil(
+                                      (lastError.nextRetryAt - Date.now()) /
+                                        1000,
+                                    ),
+                                  )
+                                : 60) * 1000,
+                            ) / 1000,
+                          ),
+                        },
+                      },
+                    ),
+                    'account_free',
+                  )
+                }
+                // Killswitch — eagerly refresh quota so it can evaluate
+                if (isKillswitchEnabled(storage)) {
+                  const needsRefresh = quotaManager.needsRefresh(
+                    sessionRequestCount,
+                    requestModelId,
+                  )
+                  if (needsRefresh && !triedExpiredScopeRefresh) {
+                    try {
+                      await Promise.all([
+                        quotaManager.refreshMain(
+                          requestMainQuotaIdentity?.quotaKey,
+                          auth.access,
+                          requestMainQuotaIdentity?.generation,
+                          quotaWindowHasReset(
+                            getScopedQuotaWindowForModel(
+                              mainQuota,
+                              requestModelId,
+                            ),
+                            runtimeNow(),
+                          )
+                            ? 'admission'
+                            : undefined,
+                        ),
+                        // Fallback-first may have just polled these accounts.
+                        // Keep those fresh readings rather than polling twice.
+                        refreshFallbackQuotas(
+                          false,
+                          true,
+                          undefined,
+                          'admission',
+                        ),
+                      ])
+                    } catch (error) {
+                      log('[quota] killswitch refresh failed', {
+                        error:
+                          error instanceof Error
+                            ? error.message
+                            : String(error),
+                        backedOff: quotaManager.isBackedOff(),
+                      })
+                    }
+                  }
+                  // Re-read after the eager refresh so the killswitch evaluates
+                  // against fresh quota. The initial read above is null on the
+                  // first request, before the refresh populates the cache.
+                  mainQuota = routingMainQuotaEntry(
+                    requestMainQuotaIdentity,
+                    storage,
+                  )?.quota
+                }
+
+                if (
+                  isKillswitchEnabled(storage) &&
+                  // No `mainQuota &&` guard: when main quota is unknown (eager
+                  // refresh failed on the first request) killswitchPassesPolicy
+                  // returns false under failClosedOnUnknownQuota, so the killswitch
+                  // must still block / reroute instead of falling through to main.
+                  // accountId stays undefined for main; the optional trailing
+                  // modelId adds the per-model scoped check.
+                  !killswitchPassesPolicy(
+                    mainQuota,
+                    storage,
+                    undefined,
+                    requestModelId,
+                  )
+                ) {
+                  // Main is killswitch-killed. Decide where to route from the SAME
+                  // set routing will actually use — usable fallbacks that also
+                  // pass the killswitch policy. Deriving the 429 decision from this
+                  // single source of truth means an account that passes the quota
+                  // check but is dropped by routing (expired/un-refreshable token,
+                  // refresh backoff, below routing threshold) cannot suppress the
+                  // 429 and let the request fall through to the killed main. A
+                  // non-replayable body cannot use a fallback at all, so it has no
+                  // survivors by definition.
+                  const canReplayToFallback = isReplayableRequest(
+                    input,
+                    init?.body,
+                  )
+                  const survivingFallbacks = canReplayToFallback
+                    ? await getRoutableFallbackAccounts(storage, {
+                        includeApiRoutes:
+                          !sharedRoutingDecision &&
+                          mainQuotaEntryIsFreshExhausted(auth.access),
+                        modelId: requestModelId,
+                        routing: requestRouting,
+                      })
+                    : []
+
+                  if (survivingFallbacks.length > 0) {
+                    log('[route] skipping main (killswitch), trying fallbacks')
+                    const fallbackResponse = await tryUsableFallbackAccounts(
+                      input,
+                      init,
+                      survivingFallbacks,
+                      storage,
+                      undefined,
+                      requestRouting,
+                      {
+                        // Correct the sidebar's active account — the routing
+                        // writeback above optimistically set it to 'main', which
+                        // is wrong once the killswitch hands off to a fallback.
+                        onSuccess: (account) =>
+                          writeCurrentSidebarState(account.id, 'fallback'),
+                        mainAccessToken: auth.access,
+                        mainQuotaIdentity: requestMainQuotaIdentity,
+                        laneStartRequest,
+                      },
+                    )
+                    // The killswitch is a HARD block: it must never fall through to
+                    // the killed main. tryUsableFallbackAccounts returns the last
+                    // upstream error on exhaustion (returnLastOnExhausted defaults
+                    // to true), so a transient fallback failure surfaces that real
+                    // error rather than being retried on the killswitched main.
+                    if (fallbackResponse) {
+                      trace.done('return_killswitch_fallback', {
+                        status: fallbackResponse.status,
+                      })
+                      return wrapResponse(fallbackResponse)
+                    }
+                  }
+                  // Nowhere to route (no surviving fallback, or none produced a
+                  // response): hard-block instead of using the killed main.
+                  const kept = keptRefusalResponse()
+                  if (kept) return kept
+                  // Decide whether the block is scoped-driven (request's
+                  // model matches a scoped window that is at/below the scoped
+                  // threshold) vs a whole-account 5h/7d-driven block. A
+                  // healthy model-specific window + 5h/7d breach is NOT scoped-driven.
+                  const scoped = resolveScopedDrivenBlock({
+                    mainQuota,
+                    requestModelId,
+                    storage,
+                  })
+                  const message = formatKillswitchBlockMessage({
+                    ...(scoped.isScopedDriven && {
+                      modelName: scoped.modelName,
+                    }),
+                  })
+                  return quotaRefusal(
+                    message,
+                    scoped.isScopedDriven ? scoped.modelId : undefined,
+                  )
+                }
+
+                const mainUsedUp = includedBlocker(
+                  peekAccount('main'),
+                  storage,
+                  requestModelId,
+                )
+                // A usage check of this request can prove main used up too late
+                // for the choice above.
+                if (auth.modelDenied || mainUsedUp) {
+                  const fallbackAccounts = replayableRequest
+                    ? await getRoutableFallbackAccounts(storage, {
+                        // Main no longer sends to be refused first, so the paid
+                        // keys must be reachable here. Each still needs a usage
+                        // check of its own.
+                        includeApiRoutes:
+                          !!mainUsedUp &&
+                          !sharedRoutingDecision &&
+                          mainQuotaEntryIsFreshExhausted(
+                            auth.access,
+                            requestMainQuotaIdentity,
+                          ),
+                        modelId: credentialModelId,
+                        routing: requestRouting,
+                      })
+                    : []
+                  const response = await tryUsableFallbackAccounts(
+                    input,
+                    init,
+                    fallbackAccounts,
+                    storage,
+                    undefined,
+                    requestRouting,
+                    {
+                      onSuccess: (account) =>
+                        writeCurrentSidebarState(account.id, 'fallback'),
+                      laneStartRequest,
+                      mainAccessToken: auth.access,
+                      mainQuotaIdentity: requestMainQuotaIdentity,
+                    },
+                  )
+                  if (response) return wrapResponse(response)
+                  const lastMainAttempt =
+                    !mainUsedUp &&
+                    getRoutingMode(storage) !== 'sticky-balanced' &&
+                    quotaSnapshotModelScopeIsExhausted(
+                      mainQuota,
+                      credentialModelId,
+                    ) &&
+                    quotaSnapshotPassesPolicy(mainQuota, storage) &&
+                    killswitchPassesPolicy(
+                      mainQuota,
+                      storage,
+                      undefined,
+                      credentialModelId,
+                    )
+                  if (!lastMainAttempt)
+                    return (
+                      keptRefusalResponse() ??
+                      wrapResponse(await modelDeniedResponse())
+                    )
+                  return wrapResponse(
+                    await sendWithAccessToken(
+                      input,
+                      init,
+                      hostRequestId,
+                      requestRouting.spentVaultRetries,
+                      '',
+                      refusalFallbackMode,
+                      trace,
+                      'main',
+                      storage,
+                      'main',
+                      undefined,
+                      laneStartRequest,
+                      requestMainQuotaIdentity,
+                    ),
+                  )
+                }
+                const mainResponse = await sendWithAccessToken(
+                  input,
+                  init,
+                  hostRequestId,
+                  requestRouting.spentVaultRetries,
+                  auth.access,
+                  refusalFallbackMode,
+                  trace,
+                  'main',
+                  storage,
+                  'main',
+                  undefined,
+                  laneStartRequest,
+                  requestMainQuotaIdentity,
+                  requestMainScopedAttempt,
+                )
+                let fallbackServed = false
+                const response = await tryFallbackAccounts(
+                  input,
+                  init,
+                  mainResponse,
+                  preselectedFallbackAccounts,
+                  requestRouting,
+                  storage,
+                  auth.access,
+                  (account) => {
+                    fallbackServed = true
+                    writeCurrentSidebarState(account.id, 'fallback')
+                  },
+                  requestModelId,
+                  laneStartRequest,
+                  requestMainQuotaIdentity,
+                )
+                if (!fallbackServed) writeCurrentSidebarState('main', 'main')
+
+                trace.done('return_response', { status: response.status })
+                return wrapResponse(response)
+              },
+            ),
           })
           return {
             ...authTransport,

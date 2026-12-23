@@ -5736,11 +5736,15 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
     const resetSeconds = Math.ceil(Date.now() / 1000) + 3 * 24 * 3600
     const resetsAt = new Date(resetSeconds * 1000).toISOString()
     const left: Record<string, Partial<Record<LimitWindow, number>>> = {}
+    const fiveHourReset: Record<string, number | undefined> = {}
     const row = (id: string, name: LimitWindow, checkedAt = Date.now()) => ({
       checkedAt,
       remainingPercent: left[id]?.[name] ?? 50,
       usedPercent: 100 - (left[id]?.[name] ?? 50),
-      resetsAt,
+      resetsAt:
+        name === '5h' && fiveHourReset[id]
+          ? new Date(fiveHourReset[id]).toISOString()
+          : resetsAt,
     })
     const quota = (id: string): OAuthQuotaSnapshot => ({
       source: 'poll',
@@ -5899,9 +5903,11 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
     const publishPoll = async (
       login: string | undefined,
       values: Partial<Record<LimitWindow, number>>,
+      resetAt?: number,
     ) => {
       const id = await idOf(login)
       left[id] = values
+      fiveHourReset[id] = resetAt
       if (options.local) {
         const admitted = await native.authorizeLocal(id)
         if (admitted.status !== 'usable') throw new Error(admitted.status)
@@ -6112,8 +6118,59 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
         expect(show).toContain(
           'The usage of another account could not be read, so it is not known when that one can serve.',
         )
-        expect(show).toContain('Reset time is unknown.')
+        // The known reset still sets the pace.
+        expect(show).toContain('Retry in 15m 0s. Reset time is unknown.')
         expect(show).not.toContain('earliest reset')
+      })
+
+  for (const local of [false, true])
+    for (const [name, settings, serves] of [
+      ['an old zero that has reset', {}, true],
+      ['a floor', { quota_minimum_remaining_seven_day: 5 }, true],
+      ['the killswitch', { killswitch_enabled: true }, false],
+    ] as const)
+      test(`OC1 sticky-balanced and failing checks: ${name} (${local ? 'local' : 'vault'})`, async () => {
+        movableClock()
+        const f = await limitSetup('sticky-balanced', {
+          window: '7d',
+          value: '1.0',
+          local,
+          settings,
+        })
+        const first = await f.attempt(session)
+        expect(first.show).toBe('main')
+        await f.settle('main', first.since)
+        if (name === 'an old zero that has reset') {
+          offsetMs = 60_000
+          await f.publishPoll('fallback', { '5h': 0 }, Date.now() + 30 * 60_000)
+        }
+        answerChecks(() => new Response('forbidden', { status: 403 }))
+        offsetMs = 45 * 60_000
+        const { show } = await f.attempt(session)
+        if (serves) expect(show).toBe('fallback')
+        else expect(show).toStartWith('refused: ')
+      })
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    for (const delay of [0, 60])
+      test(`OC1 waits for main's check when the other login turns out full (${mode}, ${delay} ms)`, async () => {
+        movableClock()
+        const f = await limitSetup(mode, { window: '7d', value: '1.0' })
+        const first = await f.attempt(session)
+        expect(first.show).toBe('main')
+        await f.settle('main', first.since)
+        offsetMs = 6 * 60_000
+        const resets_at = new Date(Date.now() + 2 * 86_400_000).toISOString()
+        const checks = answerChecks(async (login) => {
+          if (login === 'main') await Bun.sleep(delay)
+          return Response.json({
+            five_hour: { utilization: 10, resets_at },
+            seven_day: { utilization: login === 'main' ? 5 : 100, resets_at },
+            limits: [],
+          })
+        })
+        expect((await f.attempt(session)).show).toBe('main')
+        expect(checks.filter((login) => login === 'main')).toHaveLength(1)
       })
 
   for (const mode of MODES)
@@ -6167,6 +6224,7 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
       expect(checks).toHaveLength(expected)
     }
     // As a request's own check, it may be answered by the vault's quota monitor.
+    expect(fetchQuota).toHaveBeenCalled()
     for (const args of fetchQuota.mock.calls) expect(args[4]).toBe('admission')
   })
 
