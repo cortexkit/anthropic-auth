@@ -4080,6 +4080,8 @@ async function stickyVaultRejectedFirstSend(
     fallback?: boolean
     acceptFirst?: boolean
     repeatRefusal?: boolean
+    /** Leave the second login without a usage reading. */
+    unread?: boolean
     settings?: Record<string, unknown>
   } = {},
 ) {
@@ -4113,6 +4115,7 @@ async function stickyVaultRejectedFirstSend(
       checkedAt: Date.now(),
     })
     for (const route of (await runtime.read()).accounts) {
+      if (options.unread && route.id !== 'main') continue
       const receipt = await runtime.authorizeVault(route.id)
       expect(
         await runtime.vault.publish(receipt, {
@@ -4453,11 +4456,14 @@ for (const mode of ['main-first', 'fallback-first'] as const) {
     lifetimes.deferCleanup(() => {
       setSystemTime()
     })
-    // The saved reading is stale now, and the window has not reset yet.
+    // The saved reading is stale now, and the window has not reset yet. The
+    // other login serves meanwhile, so the check runs beside a request.
     setSystemTime(new Date(Date.now() + 15 * 60_000))
     expect((await send()).status).toBe(200)
-    expect(served).toHaveLength(3)
-    expect(served[2]).toBe(served[0])
+    await Bun.sleep(50)
+    expect((await send()).status).toBe(200)
+    expect(served).toHaveLength(4)
+    expect(served[3]).toBe(served[0])
   })
 
   test(`OC1 blocks only the model family after an accepted reply used up its limit (${mode})`, async () => {
@@ -5655,7 +5661,7 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
   const FABLE = 'claude-fable-5-1'
   const MODES = ['main-first', 'fallback-first', 'sticky-balanced'] as const
   type LimitMode = (typeof MODES)[number]
-  type LimitWindow = '5h' | '7d' | '7d_fable' | '7d_oi'
+  type LimitWindow = '5h' | '7d' | '7d_fable' | '7d_oi' | '7d_sonnet'
 
   // The same fixture as stickyVaultRejectedFirstSend, with locally stored logins.
   const localLogins: typeof stickyVaultRejectedFirstSend = async (
@@ -5670,6 +5676,7 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
     })
     try {
       for (const { id } of (await runtime.read()).accounts) {
+        if (options.unread && id !== 'main') continue
         const admitted = await runtime.authorizeLocal(id)
         if (admitted.status !== 'usable') throw new Error(admitted.status)
         expect(
@@ -5721,6 +5728,8 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
       window: LimitWindow
       value: string
       useExtraUsage?: boolean
+      /** The second login has no reading. */
+      unread?: boolean
       settings?: Record<string, unknown>
     },
   ) {
@@ -5745,6 +5754,16 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
           title: 'Fable',
           modelName: 'Fable',
         },
+        ...(left[id]?.['7d_sonnet'] === undefined
+          ? []
+          : [
+              {
+                ...row(id, '7d_sonnet'),
+                id: 'claude-weekly-scoped-sonnet',
+                title: 'Sonnet only',
+                modelName: 'Sonnet',
+              },
+            ]),
       ],
     })
     const state: { full?: string; served?: string[] } = {}
@@ -5760,6 +5779,7 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
         ...options.settings,
       },
       quota,
+      unread: options.unread,
       repeatRefusal: true,
       firstRefusal: (headers) => {
         const all: Record<string, string> = {
@@ -6013,6 +6033,115 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
         expect(log).toEqual(['1: refused', '4: refused', '6: main'])
       })
 
+  /**
+   * Answer usage checks with `reply`, or as usual when it returns nothing, and
+   * record which login each one was for.
+   */
+  const answerChecks = (
+    reply: (
+      login: string,
+      init: RequestInit | undefined,
+    ) => Response | Promise<Response> | undefined,
+  ) => {
+    const base = network.getMockImplementation()
+    if (!base) throw new Error('Missing network')
+    const checks: string[] = []
+    network.mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      if (!url.includes('/api/oauth/usage')) return base(input, init)
+      const bearer = new Headers(init?.headers).get('authorization')
+      const login = bearer?.includes('fallback') ? 'fallback' : 'main'
+      checks.push(login)
+      return reply(login, init) ?? base(input, init)
+    })
+    return checks
+  }
+
+  for (const proof of ['reply', 'check'] as const)
+    for (const local of [false, true])
+      test(`OC1 a Sonnet limit shown used up by a ${proof} moves the chat for good (${local ? 'local' : 'vault'})`, async () => {
+        const sonnet = 'claude-sonnet-5-5'
+        const f = await limitSetup('sticky-balanced', {
+          window: proof === 'reply' ? '7d_sonnet' : '5h',
+          value: proof === 'reply' ? '1.0' : '0.5',
+          local,
+        })
+        const first = await f.attempt(session, sonnet)
+        await f.settle(first.logins[0], first.since)
+        if (proof === 'check') {
+          await Bun.sleep(5)
+          await f.publishPoll(first.logins[0], { '7d_sonnet': 0 })
+        }
+        const other = first.logins[0] === 'main' ? 'fallback' : 'main'
+        for (let i = 0; i < 2; i++)
+          expect((await f.attempt(session, sonnet)).show).toBe(other)
+      })
+
+  for (const local of [false, true])
+    test(`OC1 sticky-balanced takes the free login while usage checks fail (${local ? 'local' : 'vault'})`, async () => {
+      movableClock()
+      const f = await limitSetup('sticky-balanced', {
+        window: '7d',
+        value: '1.0',
+        local,
+      })
+      const first = await f.attempt(session)
+      await f.settle(first.logins[0], first.since)
+      answerChecks(() => new Response('forbidden', { status: 403 }))
+      for (const minute of [6, 7]) {
+        offsetMs = minute * 60_000
+        expect((await f.attempt(session)).show).toBe('fallback')
+      }
+    })
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    for (const local of [false, true])
+      test(`OC1 a refusal names no reset when the other login only lacks a reading (${local ? 'local' : 'vault'}, ${mode})`, async () => {
+        const f = await limitSetup(mode, {
+          window: '7d',
+          value: '1.0',
+          unread: true,
+          local,
+        })
+        answerChecks(() => new Response('forbidden', { status: 403 }))
+        const first = await f.attempt(session)
+        expect(first.show).toBe('main')
+        await f.settle('main', first.since)
+        const { show } = await f.attempt(session)
+        expect(show).toStartWith('refused: 429')
+        expect(show).toContain(
+          'The usage of another account could not be read, so it is not known when that one can serve.',
+        )
+        expect(show).toContain('Reset time is unknown.')
+        expect(show).not.toContain('earliest reset')
+      })
+
+  for (const mode of MODES)
+    test(`OC1 a hanging check does not delay a request that another login can serve (${mode})`, async () => {
+      movableClock()
+      const f = await limitSetup(mode, { window: '7d', value: '1.0' })
+      const first = await f.attempt(session)
+      await f.settle(first.logins[0], first.since)
+      const usedUp = first.logins[0] ?? ''
+      const other = usedUp === 'main' ? 'fallback' : 'main'
+      offsetMs = 6 * 60_000
+      const checks = answerChecks((login, init) =>
+        login === usedUp
+          ? new Promise((_, reject) =>
+              init?.signal?.addEventListener(
+                'abort',
+                () => reject(init.signal?.reason),
+                { once: true },
+              ),
+            )
+          : undefined,
+      )
+      const start = performance.now()
+      expect((await f.attempt(session)).show).toBe(other)
+      expect(performance.now() - start).toBeLessThan(5_000)
+      expect(checks.filter((login) => login === usedUp)).toHaveLength(1)
+    })
+
   test('OC1 a failed check leaves the login blocked', async () => {
     movableClock()
     const f = await limitSetup('main-first', {
@@ -6023,15 +6152,11 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
     })
     const first = await f.attempt(session)
     await f.settle(first.logins[0], first.since)
-    const base = network.getMockImplementation()
-    if (!base) throw new Error('Missing network')
-    let checks = 0
-    network.mockImplementation(async (input, init) => {
-      const url = input instanceof Request ? input.url : input.toString()
-      if (!url.includes('/api/oauth/usage')) return base(input, init)
-      checks++
-      return new Response('unavailable', { status: 403 })
-    })
+    const checks = answerChecks(
+      () => new Response('unavailable', { status: 403 }),
+    )
+    const fetchQuota = spyOn(f.native, 'fetchQuota')
+    lifetimes.deferCleanup(() => fetchQuota.mockRestore())
     for (const [minute, expected] of [
       [6, 1],
       [9, 1],
@@ -6039,8 +6164,10 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
     ] as const) {
       offsetMs = minute * 60_000
       expect((await f.attempt(session)).logins).toEqual([])
-      expect(checks).toBe(expected)
+      expect(checks).toHaveLength(expected)
     }
+    // As a request's own check, it may be answered by the vault's quota monitor.
+    for (const args of fetchQuota.mock.calls) expect(args[4]).toBe('admission')
   })
 
   for (const local of [false, true])

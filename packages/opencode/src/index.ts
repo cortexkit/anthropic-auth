@@ -129,6 +129,7 @@ import {
   getThinkingPrefixMismatchBehavior,
   getUseExtraUsage,
   getWaitForReset,
+  hasUnreadAccount,
   hostRetryResponse,
   type IdentityState,
   type IncludedLimitBlocker,
@@ -301,6 +302,7 @@ import {
   stickyRouteFamilyForModel,
   TrailingAssistantHistoryError,
   tokenFingerprint,
+  UNREAD_ACCOUNT_NOTE,
   usedUpWindowsFromReply,
   VAULT_HOST_CONNECT_REFUSAL,
   VAULT_HOST_STATUS,
@@ -3538,12 +3540,19 @@ const anthropicAuthPlugin = async (
     requiredByPolicy = false,
     modelId?: string,
     purpose?: QuotaReadingPurpose,
+    includeUsedUp = false,
   ) {
     // Startup and request preflight can both observe missing quota before
     // either poll finishes. Serialize the read/check/poll sequence so the
     // next sweep sees the preceding result. Explicit refresh still polls.
     const operation = fallbackQuotaRefreshQueue.then(() =>
-      pollFallbackQuotas(force, requiredByPolicy, modelId, purpose),
+      pollFallbackQuotas(
+        force,
+        requiredByPolicy,
+        modelId,
+        purpose,
+        includeUsedUp,
+      ),
     )
     fallbackQuotaRefreshQueue = operation.then(
       () => {},
@@ -3556,6 +3565,7 @@ const anthropicAuthPlugin = async (
     requiredByPolicy: boolean,
     modelId?: string,
     purpose?: QuotaReadingPurpose,
+    includeUsedUp = false,
   ) {
     const snapshot = await nativeAccounts.read()
     const unavailable = new Set<string>()
@@ -3585,6 +3595,13 @@ const anthropicAuthPlugin = async (
             Date.now(),
             modelId,
           ))
+      )
+        continue
+      // The check of a used-up login ran before or runs beside this request.
+      if (
+        purpose === 'admission' &&
+        !includeUsedUp &&
+        includedBlocker(account, snapshot.policyStorage, modelId)
       )
         continue
       try {
@@ -7207,11 +7224,19 @@ const anthropicAuthPlugin = async (
                 (!Number.isFinite(scopedWindow.checkedAt) ||
                   (scopedWindow.checkedAt ?? 0) + error.checkIntervalMs <=
                     Date.now())
+              // A used-up login already has its check, which this request
+              // waited for if no other login could serve.
+              const usedUp = includedBlocker(
+                denied,
+                primarySnapshot.policyStorage,
+                modelId,
+              )
               if (
-                scopedExpired ||
-                scopedStale ||
-                (!quotaSnapshotHasStandardWindows(denied.quota) &&
-                  !quotaSnapshotModelScopeIsExhausted(denied.quota, modelId))
+                !usedUp &&
+                (scopedExpired ||
+                  scopedStale ||
+                  (!quotaSnapshotHasStandardWindows(denied.quota) &&
+                    !quotaSnapshotModelScopeIsExhausted(denied.quota, modelId)))
               ) {
                 try {
                   triedExpiredScopeRefresh = scopedExpired
@@ -9841,6 +9866,10 @@ const anthropicAuthPlugin = async (
               requiredByPolicy,
               options.modelId,
               'admission',
+              // After a refusal, a used-up login may be the last one left.
+              !options.routing ||
+                options.routing.refusedOAuth.size > 0 ||
+                options.routing.refusal.latest !== undefined,
             )
             // Polling can also bind a newly discovered account UUID. Filter
             // the fresh native overlay, not the request's earlier account view.
@@ -9976,14 +10005,25 @@ const anthropicAuthPlugin = async (
             mainCredentialUnavailable?: boolean
             requestedModelId?: string
             mainQuotaIdentity?: MainQuotaIdentityBinding
+            afterRefusal?: boolean
           }) {
             const mainQuotaIdentity = input.mainQuotaIdentity?.quotaKey
             const mainEntry = routingMainQuotaEntry(
               input.mainQuotaIdentity,
               input.storage,
             )
+            // The check of a used-up login ran before or runs beside this
+            // request. After a refusal, that login may be the last one left.
+            const usedUp = (id: string) =>
+              !input.afterRefusal &&
+              !!includedBlocker(
+                peekAccount(id),
+                input.storage,
+                input.requestedModelId,
+              )
             let mainQuota = mainEntry?.quota
             if (
+              !usedUp(STICKY_ROUTING_MAIN_ACCOUNT_ID) &&
               !stickyQuotaAdmissionIsFresh(
                 mainEntry?.quota,
                 input.storage,
@@ -10089,6 +10129,7 @@ const anthropicAuthPlugin = async (
                 if (stored.claustrumScopedCredentialId) {
                   let accountQuota = getFallbackQuota(stored)
                   if (
+                    !usedUp(stored.id) &&
                     !stickyQuotaAdmissionIsFresh(
                       accountQuota,
                       latestStorage,
@@ -10132,6 +10173,7 @@ const anthropicAuthPlugin = async (
                 if (isPermanentRefreshError(account.lastRefreshError)) continue
                 let accountQuota = getFallbackQuota(account)
                 if (
+                  !usedUp(account.id) &&
                   !stickyQuotaAdmissionIsFresh(
                     accountQuota,
                     latestStorage,
@@ -10162,13 +10204,18 @@ const anthropicAuthPlugin = async (
               usableFallbacks.map((account) => account.id),
             )
             const views = (await nativeAccounts.read()).accounts
-            for (const route of allRoutes)
+            const usedUpAccountIds = new Set<string>()
+            for (const route of allRoutes) {
+              const view = views.find((row) => row.id === route.id)
+              if (includedBlocker(view, latestStorage, input.requestedModelId))
+                usedUpAccountIds.add(route.id)
               route.quota = decisionQuota(
-                views.find((view) => view.id === route.id),
+                view,
                 latestStorage,
                 input.requestedModelId,
                 route.quota,
               )
+            }
             const usageFor = (route: StickyOAuthRoute) =>
               foregroundQuota(
                 views.find((view) => view.id === route.id),
@@ -10358,6 +10405,7 @@ const anthropicAuthPlugin = async (
               allRoutes,
               candidates,
               retainAccountIds,
+              usedUpAccountIds,
               credentialUnavailable,
             }
           }
@@ -11065,7 +11113,13 @@ const anthropicAuthPlugin = async (
                   signal: init?.signal,
                   now: runtimeNow,
                   fetchQuota: (accountId, signal) =>
-                    nativeAccounts.fetchQuota(accountId, undefined, signal),
+                    nativeAccounts.fetchQuota(
+                      accountId,
+                      undefined,
+                      signal,
+                      undefined,
+                      'admission',
+                    ),
                 })
               const auth = await getAuth(
                 credentialModelId,
@@ -11769,9 +11823,11 @@ const anthropicAuthPlugin = async (
                   model,
                   runtimeNow(),
                 )
-                const usedUpReason = describeUsedUpAccounts([
-                  ...usedUp.values(),
-                ])
+                const unreadAccount = hasUnreadAccount(current, usedUp)
+                const usedUpReason = describeUsedUpAccounts(
+                  [...usedUp.values()],
+                  unreadAccount,
+                )
                 const reauth = createNativeLocalNoRouteError({
                   snapshot: current,
                   modelId: model,
@@ -11794,6 +11850,7 @@ const anthropicAuthPlugin = async (
                   )
                 )
                   reason = `${reason} Open /claude to see which account needs signing in again.`
+                if (unreadAccount) reason = `${reason} ${UNREAD_ACCOUNT_NOTE}`
                 return reportHostWait(
                   createQuotaRefusalResponse(
                     reason,
@@ -11818,6 +11875,7 @@ const anthropicAuthPlugin = async (
                       sessionTtlMs: sessionCacheActivity.ttlMs(sessionId),
                       sessionId,
                       waitForReset,
+                      unreadAccount,
                     }),
                     Date.now(),
                     {
@@ -12017,6 +12075,7 @@ const anthropicAuthPlugin = async (
                       retainAccountIds: advised
                         ? new Set([advised])
                         : stickyRoutes.retainAccountIds,
+                      usedUpAccountIds: stickyRoutes.usedUpAccountIds,
                       storage: stickyRoutes.storage,
                       inputBytes:
                         typeof init?.body === 'string'
@@ -12121,9 +12180,11 @@ const anthropicAuthPlugin = async (
                       )
                     }
                     const usedUp = usedUpAccounts(snapshot)
-                    const usedUpReason = describeUsedUpAccounts([
-                      ...usedUp.values(),
-                    ])
+                    const unreadAccount = hasUnreadAccount(snapshot, usedUp)
+                    const usedUpReason = describeUsedUpAccounts(
+                      [...usedUp.values()],
+                      unreadAccount,
+                    )
                     const reauth = createNativeLocalNoRouteError({
                       otherReasons: usedUpReason ? [usedUpReason] : undefined,
                       snapshot: {
@@ -12165,6 +12226,7 @@ const anthropicAuthPlugin = async (
                       storage: stickyRoutes.storage,
                       sessionId,
                       modelId: routingModelId,
+                      unreadAccount,
                       waitForReset: getWaitForReset(storage) && !advice,
                     })
                     trace.done('return_sticky_no_route', {
@@ -12613,6 +12675,7 @@ const anthropicAuthPlugin = async (
                       const rebuildRetryRoutes = () =>
                         buildStickyOAuthRoutes({
                           sessionId,
+                          afterRefusal: true,
                           storage: stickyRoutes.storage,
                           mainAccessToken: auth.access,
                           mainRefreshToken: auth.refresh,
