@@ -3825,8 +3825,8 @@ test('Pi never sends a hand-padded stored paid key', async () => {
     })
 
   for (const mode of ['main-first', 'sticky-balanced'] as const)
-    for (const setting of ['default', 'on'])
-      test(`Pi a login without a reading takes over unless sticky-balanced must not guess (${mode}, ${setting})`, async () => {
+    for (const setting of ['default', 'off'])
+      test(`Pi a login without a reading takes over when unknown quota may serve (${mode}, ${setting})`, async () => {
         const f = await limitSetup(mode, {
           window: '7d',
           value: '1.0',
@@ -3838,7 +3838,7 @@ test('Pi never sends a hand-padded stored paid key', async () => {
         if (mode === 'sticky-balanced') await f.useUpMain()
         else expect((await f.attempt(SESSION)).show).toBe('main')
         const { show } = await f.attempt(SESSION)
-        if (mode === 'sticky-balanced' && setting === 'on')
+        if (mode === 'sticky-balanced' && setting === 'default')
           expect(show).toContain('waiting for current OAuth quota snapshots')
         else expect(show).toBe('fallback')
       })

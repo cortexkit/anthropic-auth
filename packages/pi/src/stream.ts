@@ -135,7 +135,6 @@ import {
   RoutingRefusalError,
   raceWithSignal,
   readSessionCachePolicy,
-  readThreeWayBoolean,
   reportAnthropicBillingFailure,
   reportRoutingResponse,
   reportSessionCacheTouch,
@@ -4194,14 +4193,11 @@ async function executeWithFallback(
         const passes =
           passesKillswitch &&
           (quotaState.kind === 'unknown'
-            ? // As in the ordered modes, a login without a reading may take
-              // over from a used-up one unless the person forbids it.
+            ? // Beside a used-up login, a chat is placed without waiting for
+              // every reading, so the rule for unknown quota applies here.
               !usedUpAccountIds.size ||
               quotaObservationIsFresh(route.quota, modelId) ||
-              !readThreeWayBoolean(
-                storage.quota?.failClosedOnUnknownQuota,
-                false,
-              )
+              quotaSnapshotPassesPolicy(policyQuota, storage)
             : quotaSnapshotPassesPolicy(quotaState.quota, storage) &&
               (route.id === STICKY_ROUTING_MAIN_ACCOUNT_ID ||
                 usableIds.has(route.id)))
