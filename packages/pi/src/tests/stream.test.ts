@@ -100,14 +100,20 @@ describe('Pi client refusal fallback', () => {
     'target scope changes during relay read',
     'mandatory relay enabled during account read',
     'shared routing below quota floor',
+    'shared routing and the refusal used up the included limit',
   ] as const)(
     '%s preserves the beta and checks the target before retrying',
     async (scenario) => {
       const mode = scenario === 'off' ? 'off' : 'client'
-      const shared = scenario === 'shared routing below quota floor'
+      const usedUp =
+        scenario === 'shared routing and the refusal used up the included limit'
+      const belowFloor = scenario === 'shared routing below quota floor'
+      const shared = belowFloor || usedUp
       const relayed = scenario.startsWith('relay')
       const retries =
-        scenario.startsWith('client') || scenario === 'relay allowed' || shared
+        scenario.startsWith('client') ||
+        scenario === 'relay allowed' ||
+        belowFloor
       tempDir = await mkdtemp(join(tmpdir(), 'pi-refusal-fallback-'))
       const storagePath = join(tempDir, 'accounts.json')
       process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
@@ -368,7 +374,15 @@ describe('Pi client refusal fallback', () => {
               .map((event) => `data: ${JSON.stringify(event)}\n\n`)
               .join(''),
             {
-              headers: { 'content-type': 'text/event-stream' },
+              headers: {
+                'content-type': 'text/event-stream',
+                ...(usedUp && {
+                  'anthropic-ratelimit-unified-7d-utilization': '1.0',
+                  'anthropic-ratelimit-unified-7d-reset': String(
+                    Math.ceil(Date.now() / 1000) + 3600,
+                  ),
+                }),
+              },
             },
           )
         },
@@ -5734,7 +5748,8 @@ describe('Pi API fallback routing helpers', () => {
         for await (const _event of stream) {
           // Drain the response before counting sends.
         }
-        const sends = warm ? !enabled : enabled || mode !== 'sticky-balanced'
+        // Without extra usage, a used-up included limit stops every request.
+        const sends = enabled && !warm
         expect(messages).toBe(sends ? 1 : 0)
         expect((await stream.result()).errorMessage === undefined).toBe(sends)
       } finally {

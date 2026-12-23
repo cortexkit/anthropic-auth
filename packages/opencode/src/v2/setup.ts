@@ -21,7 +21,6 @@ import {
   type NativeHolderRegistration,
   type NativePoolPaths,
   type NativeUiOptions,
-  nativeAccountPolicy,
   nativeVaultRuntimeKey,
   openCodeHolderKind,
   readModelFacts,
@@ -626,18 +625,7 @@ export async function setupAnthropicAuth(
           )
         }
         return {
-          targetAllowed(model) {
-            const snapshot = runtime.peek?.()
-            const account = snapshot?.accounts.find(
-              (row) => row.id === accountId,
-            )
-            return Boolean(
-              snapshot &&
-                account &&
-                nativeAccountPolicy(account, snapshot, model).status ===
-                  'allowed',
-            )
-          },
+          targetAllowed: (model) => source.roundTargetAllowed(accountId, model),
           cacheRoute: cacheRoute(),
           onRoundActivity() {
             const route = cacheRoute()

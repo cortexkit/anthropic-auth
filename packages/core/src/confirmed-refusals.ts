@@ -1,16 +1,29 @@
 import {
+  type AccountStorage,
   getScopedQuotaWindowForModel,
   type OAuthQuotaSnapshot,
+  quotaBackoffActive,
+  quotaEnabled,
   quotaFieldSource,
 } from './accounts.ts'
-import { localMessageThreadCredential } from './message-threads.ts'
 import {
-  type ClaudeModelFamily,
-  normalizeAnthropicModelId,
-} from './model-capabilities.ts'
-import type { NativeAccountView } from './native-account-view.ts'
+  includedLimitCovers as covers,
+  type IncludedLimitBlocker,
+  IncludedLimits,
+  type IncludedLimitWindow,
+  includedLimitFamily as modelFamily,
+  savedUsageCheckAt,
+} from './included-limits.ts'
+import { localMessageThreadCredential } from './message-threads.ts'
+import { nativeAccountPolicy } from './native-account-runtime.ts'
+import {
+  type NativeAccountSnapshot,
+  type NativeAccountView,
+  nativeAccountCanServe,
+} from './native-account-view.ts'
 import { classifyQuotaExhaustionFromHeaders } from './quota-headers.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
+import { getUseExtraUsage } from './routing.ts'
 import {
   type StickyQuotaBlocker,
   type StickyQuotaExhaustion,
@@ -23,21 +36,22 @@ const WINDOW_STATUS =
   /^anthropic-ratelimit-unified-(5h|7d|7d[_-](fable|mythos|opus|sonnet|haiku))-status$/
 const WINDOW_RESET =
   /^anthropic-ratelimit-unified-(5h|7d|7d[_-](fable|mythos|opus|sonnet|haiku))-reset$/
-const MODEL_FAMILY =
-  /(?:^|[-_.\s])(fable|mythos|opus|sonnet|haiku)(?=$|[-_.\s])/
 
-type WindowKind = '5h' | '7d' | ClaudeModelFamily
+type WindowKind = IncludedLimitWindow
 type Refusal = { resetAt: number; recordedAt: number }
 type OverageWindow = WindowKind | 'login'
-
-function modelFamily(model: string | undefined) {
-  return model === undefined
-    ? undefined
-    : MODEL_FAMILY.exec(normalizeAnthropicModelId(model.toLowerCase()))?.[1]
+type UsageCheckInput = {
+  snapshot: NativeAccountSnapshot
+  fetchQuota: (accountId: string, signal: AbortSignal) => Promise<unknown>
+  now?: () => number
 }
-
-function covers(kind: WindowKind, family: string | undefined) {
-  return kind === '5h' || kind === '7d' || kind === family
+type IncludedLimitOptions = {
+  model: string | undefined
+  storage: AccountStorage | null
+  quota?: OAuthQuotaSnapshot
+  /** Shared routing named this login for the request. */
+  routingAdmitted?: boolean
+  now?: number
 }
 
 function headerResets(headers: Headers, now: number) {
@@ -57,6 +71,22 @@ function trimOldest<K, V>(entries: Map<K, V>, limit: number) {
   if (!oldest.done) entries.delete(oldest.value)
 }
 
+function checkableAccounts(snapshot: NativeAccountSnapshot, now: number) {
+  return snapshot.accounts.filter(
+    (account) =>
+      account.type === 'oauth' &&
+      nativeAccountCanServe(account) &&
+      !quotaBackoffActive(account.lastQuotaRefreshError, now),
+  )
+}
+
+function includedLimitLogin(account: NativeAccountView) {
+  const credential = confirmedRefusalLogin(account)
+  return credential === undefined
+    ? undefined
+    : { credential, accountIdentity: account.accountIdentity }
+}
+
 export function confirmedRefusalLogin(account: NativeAccountView) {
   if (account.type !== 'oauth') return undefined
   return account.source === 'vault'
@@ -66,10 +96,175 @@ export function confirmedRefusalLogin(account: NativeAccountView) {
 
 /** For observations, the caller supplies the login that sent the authenticated request. */
 export class ConfirmedRefusals {
+  /**
+   * `includedLimits` holds what replies and usage checks prove while extra
+   * usage is off. Usage checks run in the account runtime, so hosts pass the
+   * runtime's own record.
+   */
+  constructor(readonly includedLimits: IncludedLimits = new IncludedLimits()) {}
+
   private readonly logins = new Map<string, Map<WindowKind, Refusal>>()
   private readonly includedWindows = new Map<string, Map<WindowKind, Refusal>>()
   private readonly knownResets = new Map<string, Map<WindowKind, number>>()
   private readonly overage = new Map<string, Map<OverageWindow, number>>()
+
+  private includedInput(
+    account: NativeAccountView,
+    options: IncludedLimitOptions,
+  ) {
+    return {
+      ...options,
+      login: includedLimitLogin(account),
+      quota: 'quota' in options ? options.quota : account.quota,
+    }
+  }
+
+  /**
+   * The one rule for logins without extra usage, called by every host: the
+   * included limit, proven used up, that keeps `account` from serving `model`.
+   * Pass `quota` when the host holds a newer reading than the account's.
+   */
+  includedLimitBlocker(
+    account: NativeAccountView,
+    options: IncludedLimitOptions,
+  ) {
+    return this.includedLimits.blocker(this.includedInput(account, options))
+  }
+
+  /** Every account of the pool that `includedLimitBlocker` keeps from serving. */
+  usedUpAccounts(
+    snapshot: NativeAccountSnapshot,
+    model: string | undefined,
+    now = Date.now(),
+  ) {
+    const usedUp = new Map<string, IncludedLimitBlocker>()
+    for (const account of snapshot.accounts) {
+      const blocker =
+        account.type === 'oauth' && nativeAccountCanServe(account)
+          ? this.includedLimitBlocker(account, {
+              model,
+              storage: snapshot.policyStorage,
+              now,
+            })
+          : undefined
+      if (blocker) usedUp.set(account.id, blocker)
+    }
+    return usedUp
+  }
+
+  /** The account's reading with used-up limits at 0%; see `decisionQuota`. */
+  includedDecisionQuota(
+    account: NativeAccountView,
+    options: IncludedLimitOptions,
+  ) {
+    return this.includedLimits.decisionQuota({
+      ...this.includedInput(account, options),
+      accountIdentity: account.accountIdentity,
+    })
+  }
+
+  /**
+   * Check used-up logins that are due; see `IncludedLimits.recheck`. A host
+   * that is about to run a login's usage check for another reason leaves that
+   * login out with `skip`.
+   */
+  recheckIncludedLimits(
+    input: UsageCheckInput & {
+      model: string | undefined
+      signal?: AbortSignal | null
+      skip?: (account: NativeAccountView) => boolean
+      wait?: boolean
+    },
+  ) {
+    const { snapshot, fetchQuota, now = Date.now, skip, ...rest } = input
+    return this.includedLimits.recheck({
+      ...rest,
+      now,
+      storage: snapshot.policyStorage,
+      accounts: checkableAccounts(snapshot, now())
+        .filter((account) => !skip?.(account))
+        .map((account) => ({
+          login: includedLimitLogin(account),
+          quota: account.quota,
+          check: (signal) => fetchQuota(account.id, signal),
+        })),
+    })
+  }
+
+  /**
+   * For hosts that choose and refuse in several places: check used-up logins
+   * that are due before choosing. The request waits only when no login could
+   * serve it. Otherwise the check runs beside the request, and not at all with
+   * periodic checks off.
+   */
+  async recheckBeforeChoice(
+    input: Parameters<ConfirmedRefusals['recheckIncludedLimits']>[0],
+  ) {
+    const { snapshot, model, now = Date.now } = input
+    const storage = snapshot.policyStorage
+    if (getUseExtraUsage(storage)) return false
+    const at = now()
+    const canServe = snapshot.accounts.some(
+      (account) =>
+        account.type === 'oauth' &&
+        nativeAccountCanServe(account) &&
+        account.state !== 'needs_reauth' &&
+        !account.localAuthDecline &&
+        (account.localRefreshBackoffUntil ?? 0) <= at &&
+        !this.includedLimitBlocker(account, { model, storage, now: at }) &&
+        !this.blocker(
+          confirmedRefusalLogin(account),
+          model,
+          account.quota,
+          at,
+        ) &&
+        nativeAccountPolicy(account, snapshot, model).status === 'allowed',
+    )
+    if (canServe && !quotaEnabled(storage)) return false
+    return this.recheckIncludedLimits({ ...input, wait: !canServe })
+  }
+
+  /**
+   * Before a refusal: wait for the checks that run beside this request, and
+   * start those that are due. True when a login that was used up when the
+   * request chose can serve now, so the host should choose once more.
+   */
+  async freedSince(
+    usedUp: ReadonlyMap<string, unknown>,
+    input: Parameters<ConfirmedRefusals['recheckIncludedLimits']>[0],
+  ) {
+    if (!usedUp.size) return false
+    await this.recheckIncludedLimits(input)
+    const { snapshot, model, now = Date.now } = input
+    const still = this.usedUpAccounts(snapshot, model, now())
+    return [...usedUp.keys()].some((id) => !still.has(id))
+  }
+
+  /**
+   * Start the periodic usage check of the login that just replied, if it is
+   * due. Replies keep the login's reading young, so the host's own refresh
+   * would never check it, yet they are too rounded to show a used-up limit.
+   * Nothing waits for this check. A login without a reading is left to the
+   * host's refresh.
+   */
+  startDueUsageCheck(input: UsageCheckInput & { login: string }) {
+    const { snapshot, login, fetchQuota, now = Date.now } = input
+    const storage = snapshot.policyStorage
+    if (getUseExtraUsage(storage) || !quotaEnabled(storage)) return
+    const at = now()
+    const account = checkableAccounts(snapshot, at).find(
+      (row) => confirmedRefusalLogin(row) === login,
+    )
+    const checked = account && includedLimitLogin(account)
+    if (!checked || !account.quota) return
+    const savedCheckAt = savedUsageCheckAt(account.quota)
+    if (this.includedLimits.checkDue(checked, storage, at, savedCheckAt))
+      void this.includedLimits.check(
+        checked,
+        (signal) => fetchQuota(account.id, signal),
+        { now: at },
+      )
+  }
 
   observeExtraUsageRefusal(input: {
     login: string
@@ -100,7 +295,7 @@ export class ConfirmedRefusals {
         : included?.reason === 'seven-day'
           ? '7d'
           : included?.reason === 'model-scoped'
-            ? (modelFamily(model) as ClaudeModelFamily | undefined)
+            ? modelFamily(model)
             : undefined
     const window =
       kind === '5h'
@@ -190,6 +385,8 @@ export class ConfirmedRefusals {
 
   observeSend(input: {
     login: string
+    /** The account that sent the request, as its credential named it. */
+    accountIdentity?: string
     model?: string
     status: number
     headers: Headers
@@ -204,6 +401,13 @@ export class ConfirmedRefusals {
         this.observeIncludedWindows(login, model, headers, now)
       if (status === 429) this.observeExtraUsageRefusal({ ...input, now })
     }
+    this.includedLimits.observeReply({
+      login: { credential: login, accountIdentity: input.accountIdentity },
+      model,
+      status,
+      headers,
+      now,
+    })
     this.observeResponse(login, model, status, headers, now)
   }
 

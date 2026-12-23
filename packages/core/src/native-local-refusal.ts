@@ -1,4 +1,8 @@
-import { getScopedQuotaWindowForModel } from './accounts.ts'
+import {
+  getScopedQuotaWindowForModel,
+  quotaSnapshotHasNoLimits,
+  quotaSnapshotHasStandardWindows,
+} from './accounts.ts'
 import {
   type NativeAccountPolicy,
   type NativeQuotaPolicyLimit,
@@ -9,7 +13,9 @@ import {
   nativeAccountCanServe,
 } from './native-account-view.ts'
 import {
+  createExhaustedNoRouteResponse,
   createOAuthReauthError,
+  type StickyQuotaBlocker,
   stickyRouteCandidateWeight,
   stickyRouteFamilyForModel,
 } from './sticky-routing.ts'
@@ -87,5 +93,63 @@ export function createNativeLocalNoRouteError(input: {
         : []),
       ...(input.otherReasons ?? []),
     ].join(' '),
+  })
+}
+
+/**
+ * Whether a login that is not used up can't serve only because its usage was
+ * never read. The next successful check may let it serve, so the reset of a
+ * used-up login is then not the earliest time that a request can be served.
+ */
+export function hasUnreadAccount(
+  snapshot: NativeAccountSnapshot,
+  usedUp: { readonly size: number; has(id: string): boolean },
+): boolean {
+  return (
+    usedUp.size > 0 &&
+    snapshot.accounts.some(
+      (account) =>
+        account.type === 'oauth' &&
+        nativeAccountCanServe(account) &&
+        account.state !== 'needs_reauth' &&
+        !account.localAuthDecline &&
+        !usedUp.has(account.id) &&
+        !quotaSnapshotHasStandardWindows(account.quota) &&
+        !quotaSnapshotHasNoLimits(account.quota),
+    )
+  )
+}
+
+/**
+ * The local refusal when every account that could serve has used up an included
+ * limit: it names the limit, its reset and where the proof came from.
+ */
+export function createNativeLocalUsedUpResponse(input: {
+  snapshot: NativeAccountSnapshot
+  usedUp: ReadonlyMap<string, StickyQuotaBlocker>
+  sessionId?: string | null
+  waitForReset?: boolean
+}): Response | undefined {
+  const { snapshot, usedUp } = input
+  if (snapshot.mode !== 'local') return undefined
+  const exhausted: StickyQuotaBlocker[] = []
+  let needsSignIn = false
+  for (const account of snapshot.accounts) {
+    if (account.type !== 'oauth') continue
+    if (account.enabled && account.state === 'needs_reauth') needsSignIn = true
+    if (!nativeAccountCanServe(account)) continue
+    const blocker = usedUp.get(account.id)
+    if (!blocker) return undefined
+    exhausted.push(blocker)
+  }
+  if (!exhausted.length) return undefined
+  return createExhaustedNoRouteResponse({
+    exhausted,
+    storage: snapshot.policyStorage,
+    sessionId: input.sessionId,
+    waitForReset: input.waitForReset,
+    note: needsSignIn
+      ? 'Open /claude to see which account needs signing in again.'
+      : undefined,
   })
 }

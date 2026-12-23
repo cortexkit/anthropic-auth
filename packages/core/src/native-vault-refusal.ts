@@ -7,7 +7,9 @@ import {
   type NativeAccountSnapshot,
   nativeAccountCanServe,
 } from './native-account-view.ts'
+import { hasUnreadAccount } from './native-local-refusal.ts'
 import { NativeVaultNoAccountError } from './native-vault-admission.ts'
+import { describeUsedUpAccounts } from './quota-refusal.ts'
 import {
   createExhaustedNoRouteResponse,
   createStickyNoRouteResponse,
@@ -23,8 +25,10 @@ export function createNativeVaultNoRouteResponse(input: {
   policies?: ReadonlyMap<string, NativeAccountPolicy>
   providerBlockers?: readonly Pick<
     StickyQuotaBlocker,
-    'resetAt' | 'limitName'
+    'resetAt' | 'limitName' | 'provedBy'
   >[]
+  /** Accounts whose provider limit is used up, whatever floor the user set. */
+  exhaustedIds?: ReadonlySet<string>
   /** Use the provider-exhaustion response when the caller has ruled out every route. */
   fallbackToProviderExhaustion?: boolean
   sticky?: boolean
@@ -32,16 +36,23 @@ export function createNativeVaultNoRouteResponse(input: {
   waitForReset?: boolean
 }): Response {
   const { snapshot, modelId } = input
+  // Refusals by Claude alone keep naming the reset that they came with.
+  const unreadAccount =
+    !!input.providerBlockers?.some((blocker) => blocker.provedBy) &&
+    hasUnreadAccount(snapshot, input.exhaustedIds ?? new Set())
   const accounts = snapshot.accounts.filter(
     (account) => account.type === 'oauth',
   )
   // As in local sticky routing, a sign-in failure takes precedence over quota.
+  // When the accounts that are signed in are used up, the message says so too.
   if (
     accounts.some(
       (account) => account.enabled && account.state === 'needs_reauth',
     )
   )
-    throw new NativeVaultNoAccountError()
+    throw new NativeVaultNoAccountError(
+      describeUsedUpAccounts(input.providerBlockers ?? [], unreadAccount),
+    )
   const active = accounts.filter(nativeAccountCanServe)
   const limits = new Set<NativeQuotaPolicyLimit>()
   for (const account of active) {
@@ -49,7 +60,7 @@ export function createNativeVaultNoRouteResponse(input: {
       input.policies?.get(account.id) ??
       nativeAccountPolicy(account, snapshot, modelId)
     for (const limit of policy.quotaPolicyLimits ?? []) limits.add(limit)
-    if (input.sticky) {
+    if (input.sticky && !input.exhaustedIds?.has(account.id)) {
       // New sticky placements need quota above the floor; a retained pin may
       // still serve at equality. Ask the router's weighting policy, not a copy.
       stickyRouteCandidateWeight({
@@ -75,6 +86,12 @@ export function createNativeVaultNoRouteResponse(input: {
         providerLimitNames,
         storage: snapshot.policyStorage,
         sessionId: input.sessionId,
+        unreadAccount,
+        // Only a pool whose every account is proven used up has a time to wait for.
+        waitForReset:
+          input.waitForReset &&
+          input.providerBlockers.length >= active.length &&
+          input.providerBlockers.every((blocker) => blocker.provedBy),
       })
     throw new NativeVaultNoAccountError()
   }
@@ -92,6 +109,7 @@ export function createNativeVaultNoRouteResponse(input: {
     storage: snapshot.policyStorage,
     sessionId: input.sessionId,
     vaultPolicyLimits: [...limits],
+    unreadAccount,
     providerLimitNames,
     waitForReset:
       input.waitForReset && active.every((account) => account.quota),

@@ -188,7 +188,7 @@ async function fixture(
           // A paid key opens only on a poll whose used-up window resets later.
           return Response.json({
             five_hour: {
-              utilization: 100,
+              utilization: route === 'api' ? 100 : 50,
               resets_at: new Date(Date.now() + 3_600_000).toISOString(),
             },
             seven_day: { utilization: 50 },

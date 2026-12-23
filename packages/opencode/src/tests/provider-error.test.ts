@@ -546,6 +546,12 @@ function expectQuotaPollGaps(requested: readonly number[]) {
   }
 }
 
+/**
+ * Main has room at the first usage check, or it wouldn't be sent to at all, and
+ * none left at every later one.
+ */
+const usedByPoll = (poll: number) => (poll === 1 ? 50 : 100)
+
 /** Sends one model request through the plugin's own request handler. */
 async function sendNative(
   owner: BodyOwner,
@@ -1520,15 +1526,16 @@ test('OC1 local OAuth error omits the refreshed local credential', async () => {
 test('OC1 usage-limit echo still reaches the paid route, whose error omits the paid key', async () => {
   const { owner } = await localFixture(true)
   const modelRequests: string[] = []
+  let polls = 0
   owner.network.current = async (url, init) => {
     if (url.includes('/api/oauth/usage'))
       return Response.json({
         five_hour: {
-          utilization: 100,
+          utilization: usedByPoll(++polls),
           resets_at: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
         },
         seven_day: {
-          utilization: 100,
+          utilization: usedByPoll(polls),
           resets_at: new Date(Date.now() + 7 * 24 * 60 * 60_000).toISOString(),
         },
       })
@@ -1961,8 +1968,8 @@ for (const contentType of ['text/plain', undefined] as const) {
 
 // OpenCode 1 detects rate limits from the first SSE error event's type,
 // not from ordinary reply text. This fixture's main OAuth account has exhausted
-// its general quota, so a real rate-limit event triggers a fresh quota check
-// and permits the configured paid API fallback.
+// its general quota since the first check, so a real rate-limit event triggers a
+// fresh quota check and permits the configured paid API fallback.
 
 /** A streamed body delivered in the given chunks. */
 function chunkedStream(chunks: readonly string[]) {
@@ -1992,11 +1999,11 @@ async function streamedLimitRoute(primary: (key: string) => Response) {
       usagePolls++
       return Response.json({
         five_hour: {
-          utilization: 100,
+          utilization: usedByPoll(usagePolls),
           resets_at: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
         },
         seven_day: {
-          utilization: 100,
+          utilization: usedByPoll(usagePolls),
           resets_at: new Date(Date.now() + 7 * 24 * 60 * 60_000).toISOString(),
         },
       })
@@ -2631,21 +2638,26 @@ test('OC1 absorbs real runtime lease loss after serving the intact reply', async
 // is never sent. These tests pin that down on a real wire.
 const PADDED_KEY = ' opaque-secret-7c32 '
 
-/** Serve an exhausted usage reading and a 429 from the main account. */
-function exhaustedMain(url: string, init: FetchArgs[1]) {
-  if (url.includes('/api/oauth/usage'))
-    return Response.json({
-      five_hour: {
-        utilization: 100,
-        resets_at: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
-      },
-      seven_day: {
-        utilization: 100,
-        resets_at: new Date(Date.now() + 7 * 24 * 60 * 60_000).toISOString(),
-      },
-    })
-  if (!url.includes('/v1/messages')) throw new Error(`unexpected ${url}`)
-  return jsonError(429, 'rate_limit_error', bearerValue(init))
+/** Main uses up its limits after the first usage check, and answers 429. */
+function exhaustedMain() {
+  let polls = 0
+  return (url: string, init: FetchArgs[1]) => {
+    if (url.includes('/api/oauth/usage')) {
+      const utilization = usedByPoll(++polls)
+      return Response.json({
+        five_hour: {
+          utilization,
+          resets_at: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
+        },
+        seven_day: {
+          utilization,
+          resets_at: new Date(Date.now() + 7 * 24 * 60 * 60_000).toISOString(),
+        },
+      })
+    }
+    if (!url.includes('/v1/messages')) throw new Error(`unexpected ${url}`)
+    return jsonError(429, 'rate_limit_error', bearerValue(init))
+  }
 }
 
 test('OC1 API lastUsed storage failure is detached, drained and warns without changing reply bytes', async () => {
@@ -2692,8 +2704,9 @@ test('OC1 API lastUsed storage failure is detached, drained and warns without ch
   )
   lifetimes.deferCleanup(() => staging.mockRestore())
   const body = healthy('début 🧪 paid reply')
+  const main = exhaustedMain()
   owner.network.current = async (url, init) => {
-    if (!url.startsWith('https://paid.invalid')) return exhaustedMain(url, init)
+    if (!url.startsWith('https://paid.invalid')) return main(url, init)
     armed = true
     return eventStream(body)
   }
@@ -2765,10 +2778,9 @@ test('OC1 never sends a hand-padded stored paid key', async () => {
     paidRequests.push(apiKey || bearer)
     return jsonError(400, 'invalid_request_error', apiKey || bearer)
   })
+  const main = exhaustedMain()
   owner.network.current = async (url, init) =>
-    url.startsWith('https://paid.invalid')
-      ? paid(url, init)
-      : exhaustedMain(url, init)
+    url.startsWith('https://paid.invalid') ? paid(url, init) : main(url, init)
   const plugin = await createPlugin(owner)
   const seen = await visible(sendNative(owner, plugin, 'oc1-paid-padded'))
   expect(paidRequests).toEqual([])

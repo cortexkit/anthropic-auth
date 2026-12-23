@@ -597,7 +597,10 @@ describe('OC1 shared routing relay', () => {
         expect(await (await f.send()).text()).toBe('served')
         expect(f.sends).toEqual([
           ...(mode === 'main-first' ? [mainBearer] : []),
-          evidence === 'poll' ? healthyFallbackBearer : fallbackBearer,
+          // An old check still counts until its reset or a newer check.
+          evidence === 'poll' || evidence === 'stale poll'
+            ? healthyFallbackBearer
+            : fallbackBearer,
         ])
       },
     )
@@ -1658,11 +1661,10 @@ describe('OC1 shared routing relay', () => {
     setRouting(() => ({ accountFor: async () => null }))
     const response = await f.send()
     expect(response.status).toBe(429)
-    expect(await response.text()).toBe('refusal 2')
-    expect(f.sends).toEqual([
-      'Bearer paid-key',
-      'Bearer sk-ant-oat01-main-access',
-    ])
+    // The key opened on a usage check that proved main used up, so main isn't
+    // tried after it.
+    expect(await response.text()).toBe('refusal 1')
+    expect(f.sends).toEqual(['Bearer paid-key'])
   })
 
   for (const mode of ['main-first', 'fallback-first'] as const) {
@@ -2265,6 +2267,32 @@ describe('OC1 shared routing relay', () => {
       SOURCE_MODEL,
       TARGET_MODEL,
     ])
+  })
+
+  test('OC1 refusal retry does not send once the refusal used up the included limit', async () => {
+    const f = await fixture('refusal floor', () => {
+      const response = refusalThinkingReply(SOURCE_MODEL)
+      response.headers.set('anthropic-ratelimit-unified-7d-utilization', '1.0')
+      response.headers.set(
+        'anthropic-ratelimit-unified-7d-reset',
+        String(Math.ceil(Date.now() / 1000) + 3600),
+      )
+      return response
+    })
+    setRouting(() => ({
+      accountFor: async () => ({
+        account_id: syntheticFallbackAccountUuid(0),
+        credential_id: 'local',
+      }),
+    }))
+    const response = await f.send({
+      model: SOURCE_MODEL,
+      stream: true,
+      max_tokens: 100,
+      messages: [{ role: 'user', content: 'hello' }],
+    })
+    await response.text()
+    expect(f.sends).toEqual(['Bearer sk-ant-oat01-fallback-access'])
   })
 
   test('a signed-out routing pick is replaced by our own OC1 subscription', async () => {
