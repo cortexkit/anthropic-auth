@@ -327,22 +327,19 @@ export async function prepareSettingsMoveSources(
       } catch (error) {
         // Leave unreadable files to the mover: unlike absence, a read failure
         // aborts the whole publication rather than silently losing settings.
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          skip(
-            host,
-            selected.config,
-            mode === 'claustrum'
-              ? 'vault settings have not been seeded'
-              : 'file is missing',
-          )
-          if (!own && mode === 'claustrum') {
-            // A peer enrolled in the vault that never ran has neither vault
-            // settings nor a local store to seed them from: nothing to lose.
-            if (await peerStoreAbsent(host, store, options)) continue
-            const refused = peerUnavailable(host, 'vault-unseeded', error)
-            if (refused) return refused
-            continue
-          }
+        // A store that never existed holds no settings, so nothing is said.
+        if (
+          (error as NodeJS.ErrnoException).code === 'ENOENT' &&
+          !own &&
+          mode === 'claustrum'
+        ) {
+          // A peer enrolled in the vault that never ran has neither vault
+          // settings nor a local store to seed them from: nothing to lose.
+          if (await peerStoreAbsent(host, store, options)) continue
+          skip(host, selected.config, 'vault settings have not been seeded')
+          const refused = peerUnavailable(host, 'vault-unseeded', error)
+          if (refused) return refused
+          continue
         }
       }
       sources.push(

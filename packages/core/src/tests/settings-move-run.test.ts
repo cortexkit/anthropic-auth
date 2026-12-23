@@ -472,10 +472,9 @@ for (const host of ['opencode', 'pi'] as const) {
     expect(await absent(f.paths.records.beside.moved)).toBe(false)
     for (const store of Object.values(f.stores)) {
       expect(await absent(`${store.config}.MOVED_READPLEASE`)).toBe(true)
-      expect(
-        f.messages.filter((message) => message.includes(store.config)),
-      ).toHaveLength(1)
     }
+    // Nothing was there to move, so nothing was skipped.
+    expect(f.messages).toEqual([])
     expect(f.reads).toEqual([f.stores.opencode.config, f.stores.pi.config])
     f.reads.length = 0
     expect((await f.start()).outcome).toBe('marker-present')
