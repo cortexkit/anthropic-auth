@@ -849,6 +849,47 @@ describe('OC1 shared routing relay', () => {
     })
   }
 
+  test('OC1 main-first stays on the serving login while routing is silent, and follows a login that takes over', async () => {
+    let status = 200
+    const f = await fixture(
+      'normal',
+      () => new Response('ok', { status }),
+      undefined,
+      'main-first',
+    )
+    const session = 'ses_relay_oc1'
+    // Where a keep-warm expects the session to be.
+    const warmsOn = () =>
+      Reflect.get(f.cacheKeepManager, 'options').peekRoutingAccount(
+        {},
+        { sessionId: session, modelId: 'claude-sonnet-5' },
+      )
+    let answer: unknown = {
+      account_id: syntheticFallbackAccountUuid(0),
+      credential_id: 'local',
+    }
+    setRouting(() => ({ accountFor: async () => answer }))
+    await (await f.send()).text()
+    expect(f.sends).toEqual([fallbackBearer])
+    expect(warmsOn()).toBe('fallback-1')
+    answer = null
+    await (await f.send()).text()
+    expect(f.sends).toEqual([fallbackBearer, fallbackBearer])
+    // A session that routing never placed still follows the local order.
+    await (await f.send(undefined, { 'x-session-affinity': 'ses_new' })).text()
+    expect(f.sends.at(-1)).toBe(mainBearer)
+    // The login refuses this request, so the local order takes over.
+    status = 403
+    const pending = f.send()
+    while (f.sends.length < 4) await timers.setTimeout(5)
+    status = 200
+    await (await pending).text()
+    expect(f.sends.slice(3)).toEqual([fallbackBearer, mainBearer])
+    while (warmsOn() !== 'main') await timers.setTimeout(5)
+    await (await f.send()).text()
+    expect(f.sends.at(-1)).toBe(mainBearer)
+  })
+
   test('ordered routing overrides main advice before acquiring its bearer during a provider wait', async () => {
     const f = await fixture(
       'provider wait',

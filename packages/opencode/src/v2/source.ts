@@ -1,5 +1,6 @@
 import {
   type AnthropicBillingWarming,
+  assignedRoutingAccount,
   backgroundExtraUsageBlocked,
   type ClaudeGateway,
   ConfirmedRefusals,
@@ -3579,7 +3580,17 @@ export function createNativeAnthropicSource(
                   (account) => account.id,
                 )
               : undefined
-          const selected = warm ?? tier[0]
+          // Routing gave no usable answer. Another login would write the
+          // session's whole cache again, so its own login comes first.
+          const kept = sharedRouting
+            ? assignedRoutingAccount(
+                assignment,
+                tier,
+                snapshot.mode,
+                snapshot.accounts,
+              )
+            : undefined
+          const selected = kept ?? warm ?? tier[0]
           if (selected) {
             selectLogin(selected)
             logLocalRetryChoice(selected.id)

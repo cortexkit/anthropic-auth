@@ -225,6 +225,32 @@ export function routingCandidates(accounts: readonly NativeAccountView[]) {
   )
 }
 
+/**
+ * The login a session's stored assignment names, if it is among `accounts`.
+ * The model doesn't matter: a session stays on its login when its model changes
+ * and routing gives no answer.
+ */
+export function assignedRoutingAccount<Account extends NativeAccountView>(
+  assignment: StickyRouteAssignment | undefined,
+  accounts: readonly Account[],
+  mode: NativeAccountSnapshot['mode'],
+  present: readonly NativeAccountView[] = accounts,
+): Account | undefined {
+  return (
+    assignment &&
+    accounts.find(
+      (account) =>
+        account.id === assignment.accountId &&
+        (mode !== 'claustrum' ||
+          stickyRouteMatchesIdentity(
+            assignment,
+            account.accountIdentity,
+            present.map((row) => row.accountIdentity),
+          )),
+    )
+  )
+}
+
 /** A pin holds a login only if the request can still offer it to routing. */
 export function routingHasHeldAccount(
   assignment: StickyRouteAssignment | undefined,
@@ -240,16 +266,8 @@ export function routingHasHeldAccount(
       stickyRouteFamilyForModel(modelId),
       affinityModelId,
     ) &&
-    candidates.some(
-      (account) =>
-        account.id === assignment.accountId &&
-        Boolean(account.accountIdentity) &&
-        (mode !== 'claustrum' ||
-          stickyRouteMatchesIdentity(
-            assignment,
-            account.accountIdentity,
-            candidates.map((candidate) => candidate.accountIdentity),
-          )),
+    Boolean(
+      assignedRoutingAccount(assignment, candidates, mode)?.accountIdentity,
     )
   )
 }

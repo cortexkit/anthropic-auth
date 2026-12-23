@@ -11,6 +11,7 @@ import {
   applyCustomHeaders,
   applyServerSideFallbackToBody,
   assertHostAuthorityStable,
+  assignedRoutingAccount,
   buildBillingHeaderValue,
   buildCacheDiagnosticsRecord,
   buildPrimeRequestBody,
@@ -4803,8 +4804,25 @@ async function executeWithFallback(
     routingState.advice = Promise.resolve(undefined)
   }
   const advice = removedAdvice ? undefined : cachedAdvice
+  const readKeepableAssignment = async (sessionId: string) => {
+    const router = await getPiStickyRouter(options.storagePath)
+    const stored = await router.readAssignment(sessionId)
+    return assignedRoutingAccount(
+      stored,
+      snapshot.accounts.filter((account) => routeReady(account.id)),
+      snapshot.mode,
+      snapshot.accounts,
+    )
+      ? stored
+      : undefined
+  }
+  const assignment =
+    sharedRouting && routingSessionId && routingMode !== 'sticky-balanced'
+      ? await readKeepableAssignment(routingSessionId)
+      : undefined
   const stickyRouter =
-    routingSessionId && (routingMode === 'sticky-balanced' || advice)
+    routingSessionId &&
+    (routingMode === 'sticky-balanced' || advice || assignment)
       ? await getPiStickyRouter(options.storagePath)
       : undefined
   const stickyRoutes = stickyRouter
@@ -4834,11 +4852,37 @@ async function executeWithFallback(
     : undefined
   if (advice && !advisedAccountId)
     routingRelay.override(routingSessionId ?? '', 'account unavailable')
+  /**
+   * Routing gave no usable answer. Another login would write the session's
+   * whole cache again, so its own login comes before the local order, unless it
+   * can't serve now or would spend extra usage that another login would not.
+   */
+  const keptAccountId = (() => {
+    if (!assignment || !stickyRoutes || advisedAccountId) return undefined
+    const { allRoutes, candidates, retainAccountIds } = stickyRoutes
+    const included = candidates.filter((candidate) => !candidate.extraUsage)
+    const account = assignedRoutingAccount(
+      assignment,
+      (included.length ? included : candidates).flatMap(
+        ({ accountId }) => accountView(accountId) ?? [],
+      ),
+      snapshot.mode,
+      snapshot.accounts,
+    )
+    if (!account || !retainAccountIds.has(account.id) || spentLogin(account))
+      return undefined
+    const quota = allRoutes.find(({ id }) => id === account.id)?.quota
+    const limited =
+      included.length &&
+      proactiveQuotaDecision(account.id, quota)?.action === 'hold'
+    return limited ? undefined : account.id
+  })()
+  const placedAccountId = advisedAccountId ?? keptAccountId
   if (
     routingSessionId &&
     stickyRouter &&
     stickyRoutes &&
-    (routingMode === 'sticky-balanced' || advisedAccountId)
+    (routingMode === 'sticky-balanced' || placedAccountId)
   ) {
     const sessionId = routingSessionId
     routingState.trackStickyRefusals = !!step
@@ -4905,9 +4949,9 @@ async function executeWithFallback(
       // Keep an existing route after a temporary quota poll failure, but do not
       // choose a new balanced route until the account pool has current quota data.
       // A used-up login can't keep the route, so then the choice doesn't wait.
-      candidates: advisedAccountId
+      candidates: placedAccountId
         ? routes.allRoutes
-            .filter((route) => route.id === advisedAccountId)
+            .filter((route) => route.id === placedAccountId)
             .map((route) => ({
               accountId: route.id,
               order: route.order,
@@ -4916,12 +4960,13 @@ async function executeWithFallback(
         : incompleteQuotaPool && !routes.usedUpAccountIds.size
           ? []
           : routes.candidates,
-      retainAccountIds: advisedAccountId
-        ? new Set([advisedAccountId])
+      retainAccountIds: placedAccountId
+        ? new Set([placedAccountId])
         : routes.retainAccountIds,
       usedUpAccountIds: routes.usedUpAccountIds,
-      ...(advisedAccountId && { routingAccountId: advisedAccountId }),
-      ...(!advisedAccountId && { excludeAccountIds }),
+      ...(placedAccountId
+        ? { routingAccountId: placedAccountId }
+        : { excludeAccountIds }),
       accountIdentities: vaultAccountIdentities(),
       storage,
       inputBytes: initialInputBytes,
@@ -5288,7 +5333,7 @@ async function executeWithFallback(
         )
       }
       const proactiveHold =
-        !advisedAccountId && proactiveQuotaDecision(route.id, route.quota)
+        !placedAccountId && proactiveQuotaDecision(route.id, route.quota)
       if (proactiveHold && proactiveHold.action === 'hold')
         return holdResponse(proactiveHold.retryAfterSeconds)
 

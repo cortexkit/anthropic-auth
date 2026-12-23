@@ -2290,6 +2290,7 @@ async function stickyContinueFixture({
   reboundScenario,
   local = false,
   mode = 'sticky-balanced',
+  unsetSettings = false,
   fallbackOn,
   replies = ['proved-limit', ...(rotate ? [401] : [])],
   spare = false,
@@ -2316,6 +2317,8 @@ async function stickyContinueFixture({
   reboundScenario?: 'routed' | 'low' | 'refused'
   local?: boolean
   mode?: 'main-first' | 'sticky-balanced'
+  // Leave every setting at its default, as with no settings file.
+  unsetSettings?: boolean
   fallbackOn?: number[]
   replies?: readonly (number | 'proved-limit' | 'gzip-rejected')[]
   spare?: boolean
@@ -2346,20 +2349,24 @@ async function stickyContinueFixture({
   if (spare)
     f.rows.push(row(routingSpare.credential_id, routingSpare.account_id))
   if (alternative || spare) await runtime.vault.refresh()
-  await runtime.updateSettings((settings) => ({
-    ...settings,
-    ...(fallbackOn && { fallbackOn }),
-    routing: {
-      mode,
-      maxSameAccountWait: '15',
-      waitForReset: false,
-    },
-    quota: {
-      enabled: true,
-      minimumRemaining: { five_hour: 20, seven_day: 20 },
-    },
-    claudeCache: { enabled: true, mode: 'explicit' },
-  }))
+  await runtime.updateSettings(({ routing: _, ...settings }) =>
+    unsetSettings
+      ? settings
+      : {
+          ...settings,
+          ...(fallbackOn && { fallbackOn }),
+          routing: {
+            mode,
+            maxSameAccountWait: '15',
+            waitForReset: false,
+          },
+          quota: {
+            enabled: true,
+            minimumRemaining: { five_hour: 20, seven_day: 20 },
+          },
+          claudeCache: { enabled: true, mode: 'explicit' },
+        },
+  )
   const workId = (await f.native.requestView()).accounts.find(
     (account) => account.credentialId === routingWork.credential_id,
   )?.id
@@ -2665,6 +2672,11 @@ async function stickyContinueFixture({
     rebindMain,
     advance,
     now: () => now,
+    setState: async (credentialId: string, state: string) => {
+      const index = f.rows.findIndex((entry) => entry.id === credentialId)
+      f.rows[index] = { ...f.rows[index]!, state }
+      await runtime.vault.refresh()
+    },
     addWorkAndRequireMainSignIn: async () => {
       f.rows[0] = { ...f.rows[0]!, state: 'needs_reauth' }
       f.rows.push(row(routingWork.credential_id, routingWork.account_id))
@@ -2715,6 +2727,96 @@ test('Pi discards a routing answer whose logical route changed login during plac
     'account unavailable',
   )
   expect(resolve).not.toHaveBeenCalled()
+})
+
+test('Pi keeps the serving login when routing is silent and no routing mode is set', async () => {
+  const f = await stickyContinueFixture({ unsetSettings: true, replies: [] })
+  if (!f.routing || !f.workId) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingWork, 'no-answer', 'no-answer')
+  expect((await f.run()).stopReason).toBe('stop')
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+  // A session that routing never placed still follows the local order.
+  expect(
+    (await f.run(false, 1, undefined, undefined, 'pi-unplaced')).stopReason,
+  ).toBe('stop')
+  expect(f.sends).toEqual([
+    routingWork.credential_id,
+    routingWork.credential_id,
+    routingMain.credential_id,
+  ])
+  // The next process reads the same assignment.
+  const { path } = await f.native.routingStorage()
+  await f.native.close()
+  const reopened = new StickySessionRouter({ path })
+  expect((await reopened.readAssignment(f.sessionId))?.accountId).toBe(f.workId)
+})
+
+test('Pi follows local order when the serving login is signed out, then keeps the login that took over', async () => {
+  const f = await stickyContinueFixture({ unsetSettings: true, replies: [] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingMain, 'no-answer', 'no-answer')
+  expect((await f.run()).stopReason).toBe('stop')
+  await f.setState(routingMain.credential_id, 'needs_reauth')
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+  await f.setState(routingMain.credential_id, 'active')
+  expect((await f.run(false, 2)).stopReason).toBe('stop')
+  expect(f.sends).toEqual([
+    routingMain.credential_id,
+    routingWork.credential_id,
+    routingWork.credential_id,
+  ])
+})
+
+test('Pi does not go back to a removed login when routing is silent', async () => {
+  const f = await stickyContinueFixture({
+    unsetSettings: true,
+    replies: [0, 403],
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingWork, 'no-answer', 'no-answer', 'no-answer')
+  expect((await f.run()).stopReason).toBe('stop')
+  await f.run(false, 1)
+  await f.run(false, 1)
+  expect(f.sends.slice(0, 2)).toEqual([
+    routingWork.credential_id,
+    routingWork.credential_id,
+  ])
+  expect(new Set(f.sends.slice(2))).toEqual(
+    new Set([routingMain.credential_id]),
+  )
+})
+
+test('Pi surfaces an explicit routing refusal instead of using the stored login', async () => {
+  const f = await stickyContinueFixture({ unsetSettings: true, replies: [] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingWork, {
+    refused: { code: 'account_limit_exhausted' },
+  })
+  expect((await f.run()).stopReason).toBe('stop')
+  expect((await f.run(false, 1)).errorMessage).toContain(
+    'Shared routing has no account for this request right now.',
+  )
+  expect(f.sends).toEqual([routingWork.credential_id])
+})
+
+test('Pi without shared routing keeps the local order whatever is stored', async () => {
+  const f = await stickyContinueFixture({
+    unsetSettings: true,
+    replies: [],
+    route: false,
+  })
+  if (!f.workId) throw new Error('Missing fixture work login')
+  const { path } = await f.native.routingStorage()
+  const router = new StickySessionRouter({ path })
+  await router.recordServed({
+    sessionId: f.sessionId,
+    accountId: f.workId,
+    modelId: model.id,
+    snapshot: await f.native.requestView(),
+  })
+  await router.drain()
+  expect((await f.run()).stopReason).toBe('stop')
+  expect(f.sends).toEqual([routingMain.credential_id])
 })
 
 test('Pi keeps a routing choice when the same login moves off main during placement', async () => {

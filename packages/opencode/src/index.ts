@@ -17,6 +17,7 @@ import {
   applyClaudeGatewayHeaders,
   applyCustomHeaders,
   assertNotCustodyTombstone,
+  assignedRoutingAccount,
   authorize,
   backgroundExtraUsageBlocked,
   buildAccountList,
@@ -186,6 +187,7 @@ import {
   NativeVaultNoAccountError,
   type NativeVaultRuntimeOptions,
   nativeAccountCanServe,
+  nativeAccountPolicy,
   nativeAccountRefusal,
   nativeLocalAccountRefusal,
   nativeLocalQuotaLineage,
@@ -277,6 +279,7 @@ import {
   type StickyQuotaBlocker,
   StickyQuotaRefusals,
   StickyQuotaRetryCounter,
+  type StickyRouteAssignment,
   type StickyRouteCandidate,
   StickySessionRouter,
   sameAccount,
@@ -11504,7 +11507,14 @@ const anthropicAuthPlugin = async (
                     offers(current).find((row) =>
                       routingChoiceMatches(advice, row),
                     )
-                  return { advice, account, snapshot: current, routing, probed }
+                  return {
+                    advice,
+                    account,
+                    snapshot: current,
+                    routing,
+                    probed,
+                    assignment,
+                  }
                 }
                 function retryQuotaBlocked(
                   account: NativeAccountView,
@@ -11617,6 +11627,46 @@ const anthropicAuthPlugin = async (
                     }
                     return false
                   }
+                  /**
+                   * Routing gave no usable answer. Another login would write
+                   * the session's whole cache again, so its own login comes
+                   * before the local order when it can serve.
+                   */
+                  function keptAccount(
+                    snapshot: NativeAccountSnapshot,
+                    assignment: StickyRouteAssignment | undefined,
+                  ) {
+                    const account = assignedRoutingAccount(
+                      assignment,
+                      routingCandidates(snapshot.accounts),
+                      snapshot.mode,
+                      snapshot.accounts,
+                    )
+                    const { policyStorage } = snapshot
+                    const usage =
+                      account &&
+                      foregroundQuota(account, policyStorage, routingModelId)
+                    return account &&
+                      !usage?.blocked &&
+                      !usage?.extra &&
+                      !blockedOnRetry(account, snapshot) &&
+                      !includedBlocker(
+                        account,
+                        policyStorage,
+                        routingModelId,
+                      ) &&
+                      (!isKillswitchEnabled(policyStorage) ||
+                        stickyQuotaSnapshotIsFresh(
+                          account.quota,
+                          policyStorage,
+                          runtimeNow(),
+                          routingModelId,
+                        )) &&
+                      nativeAccountPolicy(account, snapshot, routingModelId)
+                        .status === 'allowed'
+                      ? account
+                      : undefined
+                  }
                   async function consult(
                     lastRefuser?: string,
                   ): Promise<Response | undefined> {
@@ -11632,11 +11682,14 @@ const anthropicAuthPlugin = async (
                           return error.response()
                         throw error
                       }
-                      const { advice, account, snapshot, routing, probed } =
-                        pick
+                      const { advice, snapshot, routing, probed } = pick
                       // A missing shared-routing hook is not a routing probe that returned no advice.
                       allowPaidFallback = probed && !advice
-                      if (!advice) return
+                      const account =
+                        advice || lastRefuser !== undefined
+                          ? pick.account
+                          : keptAccount(snapshot, pick.assignment)
+                      if (!advice && !account) return
                       const advisedUsage = foregroundQuota(
                         account,
                         snapshot.policyStorage,
@@ -11667,7 +11720,7 @@ const anthropicAuthPlugin = async (
                             .get(trace)
                             ?.has(advisedLogin)) ||
                         unavailable.has(account.id) ||
-                        (advice.hold
+                        (advice?.hold
                           ? account.id !== lastRefuser
                           : lastRefuser !== undefined &&
                             (account.id === lastRefuser ||
@@ -11687,7 +11740,7 @@ const anthropicAuthPlugin = async (
                       }
                       // This fetch loop sends retries without a host retry limit.
                       // Allow one revisit per account so alternating advice ends.
-                      if (!advice.hold && revisited.has(account.id)) {
+                      if (!advice?.hold && revisited.has(account.id)) {
                         routingRelay.override(
                           routingSessionId,
                           'account retry budget spent',
@@ -11712,7 +11765,7 @@ const anthropicAuthPlugin = async (
                         preserveOnNoCandidate: true,
                         routingAccountId: account.id,
                         preferWarmRetryAccount:
-                          lastRefuser !== undefined && !advice.hold,
+                          lastRefuser !== undefined && !advice?.hold,
                         accountIdentities: routing.accountIdentities,
                       })
                       if (!selected) {
@@ -11722,7 +11775,7 @@ const anthropicAuthPlugin = async (
                         )
                         return
                       }
-                      if (advice.hold) {
+                      if (advice?.hold) {
                         return routingHoldResponse(advice.hold.retry_after_ms)
                       }
                       countSessionRequest()

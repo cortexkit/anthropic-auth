@@ -13,6 +13,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - With the killswitch or a strict quota floor on, OpenCode 1 and Pi no longer refuse a message for 15 minutes just because the usage check of a free login had failed or was still running, for example right after the start. The message waits for that check or makes one itself. If the usage stays unknown, the refusal says so and names the time of the next check.
 - When CortexKit chooses the Claude login, idle chats on your second or a later login are now kept warm without setting a routing mode, also after a restart. Before, the next message after an idle hour paid for the whole conversation again.
 - Without CortexKit, a chat is also kept warm on the login that serves it while the login before it in your order has used up its 5-hour, weekly or model limit.
+- When CortexKit doesn't say in time which Claude login to use, a chat stays on the login it is on. Before, with main-first or fallback-first it could switch to another login for one message and back again, and paid for the whole conversation both times.
 
 ## 2.29.0
 

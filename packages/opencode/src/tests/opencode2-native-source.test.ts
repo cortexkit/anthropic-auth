@@ -5402,7 +5402,8 @@ async function vaultWithFallback(
     mode = 'sticky-balanced',
     spare = false,
   }: {
-    mode?: 'sticky-balanced' | 'fallback-first' | 'main-first'
+    /** `unset` leaves routing at its default, as with no settings file. */
+    mode?: 'sticky-balanced' | 'fallback-first' | 'main-first' | 'unset'
     spare?: boolean
   } = {},
 ) {
@@ -5419,7 +5420,7 @@ async function vaultWithFallback(
   await store.initialize()
   await store.updateSettings(() => ({
     quota: { enabled: false },
-    routing: { mode },
+    ...(mode !== 'unset' && { routing: { mode } }),
   }))
   const identities = new Map([
     ['oauth:anthropic', identity],
@@ -16146,5 +16147,110 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
     expect(hold).toMatchObject({
       waitThenReselect: { kind: 'terminal', delayMs: expect.any(Number) },
     })
+  })
+})
+
+describe('OC2 shared routing with no routing mode set', () => {
+  const main = 'Bearer sk-ant-oat01-oauth:anthropic'
+  const work = `${main}:work`
+  const workLogin = {
+    account_id: fallbackIdentity,
+    credential_id: 'oauth:anthropic:work',
+  }
+  const serve = async (
+    host: Awaited<ReturnType<typeof retryHost>>,
+    input = scope,
+  ) => {
+    const request = await host.send(input)
+    await host.response(request, 200, input)
+    return request.headers.get('authorization')
+  }
+  /** Routing answers with `answer()`; null stands for no answer in time. */
+  const answering = (answer: () => unknown) => {
+    const asked: Record<string, unknown>[] = []
+    waitRecorder((request) => {
+      asked.push(request)
+      return answer()
+    })
+    return asked
+  }
+
+  test('a silent answer keeps the session on the login that serves it, also after a restart', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const native = source(fixture.runtime, fixture.paths)
+    const host = await retryHost(native)
+    expect(await serve(host)).toBe(work)
+    silent = true
+    expect(await serve(host)).toBe(work)
+    // A session that routing never placed still follows the local order.
+    expect(await serve(host, { ...scope, sessionID: 'ses_unplaced' })).toBe(
+      main,
+    )
+    await native.close()
+    const restarted = await retryHost(
+      source(await fixture.reopen(), fixture.paths),
+    )
+    expect(await serve(restarted)).toBe(work)
+  })
+
+  test('a login that can no longer serve gives way to local order, which the session then keeps', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    silent = true
+    fixture.setState(workLogin.credential_id, 'needs_reauth')
+    await fixture.runtime.vault.refresh()
+    expect(await serve(host)).toBe(main)
+    fixture.setState(workLogin.credential_id, 'active')
+    await fixture.runtime.vault.refresh()
+    // Main holds the cache now. In fallback-first, local order names the other.
+    await fixture.runtime.updateSettings((settings) => ({
+      ...settings,
+      routing: { mode: 'fallback-first' },
+    }))
+    expect(await serve(host)).toBe(main)
+  })
+
+  test('a silent answer does not bring back a login this request removed', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    silent = true
+    const refused = await host.send()
+    expect(refused.headers.get('authorization')).toBe(work)
+    await host.response(refused, 403)
+    expect((await host.retry(false)).retry).toBe(true)
+    expect(await serve(host)).toBe(main)
+  })
+
+  test('an explicit routing refusal is not replaced by the stored login', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let refuse = false
+    answering(() =>
+      refuse ? { refused: { code: 'account_limit_exhausted' } } : workLogin,
+    )
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    refuse = true
+    await expect(host.send()).rejects.toThrow(
+      'Shared routing has no account for this request right now.',
+    )
+  })
+
+  test('without shared routing the local order and the immediate move stay', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    const refused = await host.send()
+    expect(refused.headers.get('authorization')).toBe(main)
+    await host.response(refused, 429)
+    expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
+    expect(await serve(host)).toBe(work)
+    expect(await serve(host)).toBe(main)
   })
 })
