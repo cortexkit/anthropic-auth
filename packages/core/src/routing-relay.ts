@@ -333,8 +333,16 @@ export function routingChoiceMatches(
   )
 }
 
-const CAPACITY_STOP_MESSAGE =
-  'Every Claude account is at its concurrent-request limit. Send the message again in a few minutes.'
+/** What a wait ran out on: every login busy, or every login used up. */
+function capacityMessage(savedReset: boolean, manual: boolean) {
+  const limit = savedReset ? 'usage' : 'concurrent-request'
+  const next = manual
+    ? 'Send the message again in a few minutes.'
+    : savedReset
+      ? 'Retrying when a saved reset is done.'
+      : 'Retrying when a slot frees.'
+  return `Every Claude account is at its ${limit} limit. ${next}`
+}
 
 /** Fixed text avoids exposing router internals. */
 export class RoutingRefusalError extends Error {
@@ -346,6 +354,11 @@ export class RoutingRefusalError extends Error {
    */
   readonly reason?: 'no_answer' | 'selection_wait_ended'
   readonly routingCode?: string
+  /**
+   * Routing's reason why no login is free. `saved_reset` means that all are used
+   * up and that a saved limit reset is under way.
+   */
+  readonly capacityCause?: string
   readonly retryAfterSecs?: number
   readonly resetsAtMs?: number
   readonly status: number
@@ -368,15 +381,17 @@ export class RoutingRefusalError extends Error {
             ? SIGN_IN_REQUIRED_MESSAGE
             : 'Shared routing refused an account for this request.'
           : refusal.code === 'concurrency_full'
-            ? manualCapacityRetry
-              ? CAPACITY_STOP_MESSAGE
-              : 'Every Claude account is at its concurrent-request limit. Retrying when a slot frees.'
+            ? capacityMessage(
+                refusal.reason === 'saved_reset',
+                manualCapacityRetry,
+              )
             : 'Shared routing has no account for this request right now.',
     )
     this.name = 'RoutingRefusalError'
     this.code = refusal.code
     this.reason = reason
     this.routingCode = refusal.routingCode
+    this.capacityCause = refusal.reason
     this.resetsAtMs = refusal.resetsAtMs
     // An ended selection wait ends the turn: the user sends the message again
     // to keep waiting, so it must not invite an automatic host retry.
@@ -505,6 +520,7 @@ export function createRoutingRelay(
       new RoutingRefusalError(
         {
           code: 'concurrency_full',
+          reason: capacityCause,
           ...(resetsAtMs === undefined ? {} : { resetsAtMs }),
         },
         now,
@@ -518,6 +534,7 @@ export function createRoutingRelay(
     // Set once routing has refused because every account was busy or used up.
     // From then on, silence no longer means a local choice.
     let capacityWaited = false
+    let capacityCause: string | undefined
     let shownWait: { notice: RoutingWaitNotice; clear?: () => void } | undefined
     let endWaitReport: ReturnType<typeof startRoutingWait>
     const showWait = (notice: RoutingWaitNotice) => {
@@ -613,6 +630,7 @@ export function createRoutingRelay(
         lastCapacityReset = sleepUntil
         noAnswerUntil = undefined
         capacityWaited = true
+        capacityCause = cause
       }
       if (
         (waitUntil !== undefined &&

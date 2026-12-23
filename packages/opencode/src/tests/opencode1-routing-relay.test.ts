@@ -2653,6 +2653,27 @@ describe('OC1 shared routing relay', () => {
       expect(f.sends).toEqual([mainBearer, mainBearer, mainBearer])
     })
 
+    for (const [refusal, response] of [
+      ['a 403', () => new Response('{}', { status: 403 })],
+      [
+        'a 429 with only a delay',
+        () =>
+          new Response('{}', { status: 429, headers: { 'retry-after': '30' } }),
+      ],
+    ] as const)
+      test(`${mode} does not take back after a wait a login that answered ${refusal}`, async () => {
+        const f = await fixture('normal', response, undefined, mode)
+        const answers: unknown[] = [main, full(), main]
+        setRouting(() => ({
+          accountFor: async () => {
+            const answer = answers.shift() ?? null
+            return typeof answer === 'function' ? answer() : answer
+          },
+        }))
+        await (await f.send()).text()
+        expect(f.sends.filter((login) => login === mainBearer)).toHaveLength(1)
+      })
+
     test(`${mode} ends a wait after a refusal with routing's refusal, without a send`, async () => {
       const f = await waiting([
         main,

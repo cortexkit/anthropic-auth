@@ -2070,3 +2070,26 @@ test('the exhausted window choice is empty without a proved window', () => {
     chooseExhaustedWindow({ windows: [], retryAfterS: 5 }, chooseNow),
   ).toBeUndefined()
 })
+
+test.each([
+  ['saved_reset', 'usage'],
+  [undefined, 'concurrent-request'],
+] as const)(
+  'a wait that runs out names the limit it waited for (%s)',
+  async (reason, limit) => {
+    // Routing says "full" once and is silent until the time bound.
+    const f = continueQuestion([
+      (clock) => ({
+        refused: {
+          code: 'concurrency_full',
+          resets_at_ms: clock.now() + 5_000,
+          reason,
+        },
+      }),
+    ])
+    await expect(f.answer).rejects.toMatchObject({
+      code: 'concurrency_full',
+      message: `Every Claude account is at its ${limit} limit. Send the message again in a few minutes.`,
+    })
+  },
+)

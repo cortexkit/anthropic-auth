@@ -1399,6 +1399,10 @@ export function createNativeAnthropicSource(
         : undefined,
       legacy,
     )
+    const askedDelay =
+      !!responseHeaders &&
+      (responseHeaders.has('retry-after') ||
+        responseHeaders.has('retry-after-ms'))
     const noWindow: ContinueSkipCode = responseHeaders
       ? 'window_unnamed'
       : 'no_proof'
@@ -1408,6 +1412,7 @@ export function createNativeAnthropicSource(
         code: noWindow,
         account,
         delayMs: unconfirmedRetry ? retainDelayMs(responseHeaders) : undefined,
+        askedDelay,
         attempt: useStreak
           ? stickyQuotaRefusals.attempt(refusalScope(input, account))
           : legacy?.counter.attempt(input.sessionID),
@@ -1421,6 +1426,7 @@ export function createNativeAnthropicSource(
         code: noWindow,
         account,
         delayMs: undefined,
+        askedDelay,
         attempt: undefined,
         streakMigration: useStreak,
         turnDelayMs,
@@ -2842,9 +2848,14 @@ export function createNativeAnthropicSource(
       let streakMigration =
         failure?.kind === 'unconfirmed' && !!failure.streakMigration
       const proved = failure?.kind === 'proved' ? failure : undefined
+      const judgedAt = Date.now()
+      let waited = false
       const retainDelay = (account: NativeAccountView) =>
-        failure?.kind === 'unconfirmed' && sameAccount(account, failure.account)
-          ? failure.delayMs
+        failure?.kind === 'unconfirmed' &&
+        failure.delayMs !== undefined &&
+        sameAccount(account, failure.account)
+          ? // A wait for routing's answer has already used up part of the delay.
+            Math.max(0, failure.delayMs - (waited ? Date.now() - judgedAt : 0))
           : undefined
       const localLimitHold = (
         account: NativeAccountView,
@@ -3059,6 +3070,7 @@ export function createNativeAnthropicSource(
                   ? new RoutingRefusalError(
                       {
                         code: error.code,
+                        reason: error.capacityCause,
                         resetsAtMs: error.resetsAtMs,
                         retryAfterSecs: error.retryAfterSecs,
                       },
@@ -3072,6 +3084,7 @@ export function createNativeAnthropicSource(
             }
           })
       active.signal.throwIfAborted()
+      waited = advice?.endedWait === true
       if (advice || streakMigration) {
         snapshot = await readSnapshot(signal, modelID)
         active.signal.throwIfAborted()
@@ -3203,7 +3216,9 @@ export function createNativeAnthropicSource(
           // on record. Routing knows those limits, so its answer counts. When the
           // reset is near enough to hold for, the login isn't left, and only the
           // end of a wait skips that hold. Without a wait, a refusal of extra
-          // usage still blocks.
+          // usage still blocks. The login that just refused is taken back only
+          // after a 429, and not before a delay that Claude asked for without
+          // naming a limit: no reset ends that one.
           const overageRefused =
             account && overageBlocker(account, snapshot, modelID)
           const justRefused =
@@ -3218,7 +3233,11 @@ export function createNativeAnthropicSource(
                 !extraUsageFor(input, account, snapshot, modelID)) ||
               (input.phase === 'retry' && blockerFor(account)))
               ? advice.endedWait
-                ? ('after wait' as const)
+                ? !justRefused ||
+                  (refusedStatus === 429 &&
+                    !(failure?.kind === 'unconfirmed' && failure.askedDelay))
+                  ? ('after wait' as const)
+                  : undefined
                 : !overageRefused &&
                     (!justRefused ||
                       (proved && proved.holdUntilMs === undefined))

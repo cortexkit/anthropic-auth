@@ -11622,6 +11622,27 @@ const anthropicAuthPlugin = async (
                     ).windows.length > 0
                   )
                 }
+                /**
+                 * Whether routing's answer can take back a login that already
+                 * refused this request: never after another refusal than a rate
+                 * limit. A delay that Claude asked for without naming a limit is
+                 * waited out, because no reset ends it.
+                 */
+                function mayReturnTo(
+                  account: NativeAccountView,
+                  refusal: Pick<Response, 'status' | 'headers'>,
+                  advice: RoutingChoice,
+                  storage: AccountStorage,
+                ) {
+                  const { status, headers } = refusal
+                  return (
+                    provesUsedUpLimit(refusal, account, storage) ||
+                    (advice.endedWait === true &&
+                      (status === 429 || status === 200) &&
+                      !headers.has('retry-after') &&
+                      !headers.has('retry-after-ms'))
+                  )
+                }
                 function rememberReopened(advice: RoutingChoice) {
                   reopenedLogins.add(
                     `${advice.account_id} ${advice.credential_id}`,
@@ -11870,21 +11891,23 @@ const anthropicAuthPlugin = async (
                             .get(trace)
                             ?.has(advisedLogin)
                         ) &&
-                        (ownRefusal
-                          ? provesUsedUpLimit(
-                              ownRefusal,
-                              account,
-                              snapshot.policyStorage,
-                            )
-                          : (lastRefuser !== undefined &&
-                              blockedOnRetry(account, snapshot)) ||
-                            (account.id === 'main' &&
-                              providerRestriction?.exhausted === true))
+                        (!!ownRefusal ||
+                          (lastRefuser !== undefined &&
+                            blockedOnRetry(account, snapshot)) ||
+                          (account.id === 'main' &&
+                            providerRestriction?.exhausted === true))
                       const reopened =
                         !!advice &&
                         !!account &&
                         reopens(advice) &&
-                        (advice.endedWait || limitOnRecord)
+                        (advice.endedWait || limitOnRecord) &&
+                        (!ownRefusal ||
+                          mayReturnTo(
+                            account,
+                            ownRefusal,
+                            advice,
+                            snapshot.policyStorage,
+                          ))
                       const advisedUsage =
                         reopened && advice?.endedWait
                           ? undefined
@@ -13166,10 +13189,10 @@ const anthropicAuthPlugin = async (
                               if (
                                 !retryAdvice.hold &&
                                 (!failed ||
-                                  retryAdvice.endedWait ||
-                                  provesUsedUpLimit(
-                                    inspected.response,
+                                  mayReturnTo(
                                     account,
+                                    inspected.response,
+                                    retryAdvice,
                                     snapshot.policyStorage,
                                   ))
                               )

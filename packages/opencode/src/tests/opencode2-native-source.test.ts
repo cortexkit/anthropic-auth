@@ -3685,6 +3685,21 @@ describe('OC2 shared routing relay', () => {
       expect(f.overrides()).toHaveLength(1)
     })
 
+    test("a delay that Claude asked for without naming a limit is waited out after routing's wait", async () => {
+      const f = await provedRetry({ pauses: pauses() })
+      await f.host.response(f.first, 429, f.input, { 'retry-after': '30' })
+      f.scriptAll([
+        () => capacityFull(f.clock.now() + 5_000),
+        () => {
+          setSystemTime(new Date(f.now + 5_000))
+          return defaultLogin
+        },
+      ])
+      // Five of the thirty seconds have passed during the wait.
+      expect(await f.retry()).toEqual({ retry: true, delay: 25_000 })
+      expect(f.overrides()).toEqual([])
+    })
+
     const endings = {
       'the user stops the run': (f) => f.host.interruptRun(),
       'the session is deleted': (f) =>
@@ -3813,7 +3828,8 @@ describe('OC2 shared routing relay', () => {
       f.scriptAll([full(f), ...Array(240).fill(null)])
       await expect(f.retry()).rejects.toMatchObject({
         code: 'concurrency_full',
-        message: capacityRefusalText,
+        message:
+          'Every Claude account is at its usage limit. Send the message again in a few minutes.',
       })
       expect(f.asks.length).toBeGreaterThan(200)
       expect(f.clock.now() - start).toBeLessThanOrEqual(240_000)
