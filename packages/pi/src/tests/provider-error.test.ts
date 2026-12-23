@@ -3791,4 +3791,85 @@ test('Pi never sends a hand-padded stored paid key', async () => {
     answers = false
     expect((await f.attempt('session-unrouted')).logins).toEqual(['fallback'])
   })
+
+  for (const kind of [
+    'Prime',
+    'keep-warm',
+    'lane start',
+    'lane start under shared routing',
+    'SDK warm under shared routing',
+  ] as const)
+    test(`Pi ${kind} sends nothing on a used-up login`, async () => {
+      const f = await limitSetup('main-first', {
+        window: '7d',
+        value: '1.0',
+        single: true,
+        settings: kind === 'Prime' ? { prime_enabled: true } : {},
+      })
+      expect((await f.attempt(SESSION)).logins).toEqual(['main'])
+      if (kind.endsWith('shared routing')) {
+        const globals = globalThis as Record<symbol, unknown>
+        const key = Symbol.for('cortexkit.routing')
+        const prior = globals[key]
+        deferCleanup(() => {
+          if (prior === undefined) delete globals[key]
+          else globals[key] = prior
+        })
+        globals[key] = () => ({
+          accountFor: async () => ({
+            account_id: fixtureAccountIdentity('main'),
+            credential_id: 'local',
+          }),
+          report: () => {},
+        })
+      }
+      if (kind === 'Prime') {
+        const manager = f.native.prime?.manager
+        const evidence = await manager?.options.getAccountEvidence('main')
+        if (!manager || !evidence) throw new Error('Missing Prime evidence')
+        await manager.options.sendPrime('main', evidence).catch(() => {})
+      } else if (kind === 'keep-warm') {
+        const warm = await __prewarmPiCacheKeepForTest({
+          sessionId: SESSION,
+          url: 'https://api.anthropic.com/v1/messages?beta=true',
+          headers: new Headers({ 'content-type': 'application/json' }),
+          bodyText: JSON.stringify({
+            model: model.id,
+            max_tokens: 128,
+            system: [
+              {
+                type: 'text',
+                text: 'stable prefix',
+                cache_control: { type: 'ephemeral' },
+              },
+            ],
+            messages: [{ role: 'user', content: 'warm' }],
+          }),
+          oauthAccountId: 'main',
+          oauthAccountIdentity: fixtureAccountIdentity('main'),
+          accountStoragePath: f.storagePath,
+        })
+        // The refusal that ends keep-warm until a real request starts it again.
+        expect(warm).toMatchObject({ ok: false, refusal: 'account-policy' })
+      } else {
+        const session = 'session-background'
+        deferCleanup(() => sessionCacheActivity.forget(session))
+        const lane = kind.startsWith('lane start')
+          ? queuePiLaneStart(session)
+          : undefined
+        deferCleanup(() => forgetPiLaneStarts(session))
+        const result = await streamCortexKitAnthropic(
+          FABLE,
+          {
+            messages: [{ role: 'user', content: lane ?? 'warm', timestamp: 1 }],
+          },
+          { sessionId: session, ...(!lane && { maxTokens: 1 }) },
+          undefined,
+          undefined,
+          'agent-loop',
+        ).result()
+        expect(result.stopReason).toBe('error')
+      }
+      expect(f.served).toEqual(['main'])
+    })
 }

@@ -615,6 +615,8 @@ function stickyPlacementQuota(quota: OAuthQuotaSnapshot | undefined) {
     : { kind: 'unknown' as const }
 }
 
+type ExtraSendKind = NonNullable<NativeAnthropicSendScope['extraSend']>['kind']
+
 /** The native account service supplies fresh credentials; existing quota and routing rules choose each OpenCode 2 request's route. */
 export function createNativeAnthropicSource(
   options: NativeSourceOptions,
@@ -1163,8 +1165,17 @@ export function createNativeAnthropicSource(
     snapshot: NativeAccountSnapshot,
     modelID: string,
     sessionID: string,
-    kind: NonNullable<NativeAnthropicSendScope['extraSend']>['kind'],
+    kind: ExtraSendKind,
   ): NativeAccountPolicy => {
+    if (
+      includedBlocker(
+        { sessionID, extraSend: { kind } },
+        account,
+        snapshot,
+        modelID,
+      )
+    )
+      return { status: 'blocked', reason: 'quota-ineligible' }
     let policy = nativeAccountPolicy(account, snapshot, modelID)
     // Shared routing waives only the general quota floor, not the retry
     // model's scoped quota or either killswitch check.
@@ -1497,7 +1508,9 @@ export function createNativeAnthropicSource(
    * fallback's extra send.
    */
   const includedBlocker = (
-    scope: RequestScope & Pick<NativeAnthropicSendScope, 'extraSend'>,
+    scope: Pick<RequestScope, 'sessionID'> & {
+      extraSend?: { readonly kind: ExtraSendKind }
+    },
     account: NativeAccountView,
     snapshot: NativeAccountSnapshot,
     modelID: string,

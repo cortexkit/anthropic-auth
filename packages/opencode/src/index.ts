@@ -2184,6 +2184,11 @@ const anthropicAuthPlugin = async (
         throw intent === 'cachekeep'
           ? new NativeAccountRefusal('account-policy')
           : new NativeModelPolicyError(view, getQuotaCheckIntervalMs(storage))
+      // Background work asks even when shared routing named the login.
+      if (background && includedBlocker(view, storage, modelId))
+        throw intent === 'cachekeep'
+          ? new NativeAccountRefusal('account-policy')
+          : new NativeModelPolicyError(view, getQuotaCheckIntervalMs(storage))
       if (foreground && getUseExtraUsage(storage)) {
         const usage = foregroundQuota(
           view,
@@ -2206,8 +2211,6 @@ const anthropicAuthPlugin = async (
       )
         return
       if (modelId && includedBlocker(view, storage, modelId)) {
-        if (intent === 'cachekeep')
-          throw new NativeAccountRefusal('account-policy')
         // Routing leaves out used-up logins. Proof that arrives between its
         // choice and this send means a new choice, not the end of the turn.
         if (foreground) throw new NativeTransientAccountError()
@@ -2401,7 +2404,20 @@ const anthropicAuthPlugin = async (
                   getQuotaCheckIntervalMs(current.policyStorage),
                 )
         }
-    }
+    } else if (
+      foreground === false ||
+      intent === 'cachekeep' ||
+      intent === 'prime'
+    )
+      result.assertBackgroundHandoff = () => {
+        if (includedBlocker(selected, current.policyStorage, modelId))
+          throw intent === 'cachekeep'
+            ? new NativeAccountRefusal('account-policy')
+            : new NativeModelPolicyError(
+                selected,
+                getQuotaCheckIntervalMs(current.policyStorage),
+              )
+      }
     return result
   }
 
@@ -8398,6 +8414,9 @@ const anthropicAuthPlugin = async (
               )
               if (!account || !nativeAccountCanServe(account)) return false
               const storage = snapshot.policyStorage
+              // The retry is the plugin's own send, so it asks even when
+              // shared routing named the login.
+              if (includedBlocker(account, storage, model)) return false
               const quota = routingAccountQuota(
                 account,
                 storage,

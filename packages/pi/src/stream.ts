@@ -1004,15 +1004,10 @@ const piCacheKeep = new PiCacheKeep(
     },
     onResponseHeaders: ({ attempt, status, headers, bodyText }) => {
       const entry = nativePrewarmAttempts.get(attempt.id)
-      if (entry?.served.extraUsageEnabled) {
+      if (entry) {
         const { model } = JSON.parse(bodyText)
         if (typeof model === 'string')
-          entry.runtime.observeConfirmedResponse(
-            entry.served,
-            model,
-            status,
-            headers,
-          )
+          entry.runtime.observeWarmReply(entry.served, model, status, headers)
       }
     },
     onResponse: async ({ target, attempt, status, receivedAt, bodyText }) => {
@@ -2272,8 +2267,17 @@ async function sendAnthropicRequestAttempt(
     model: string,
     view = native.peek?.() ?? snapshot,
     inheritRouting = false,
+    refusalRetry = true,
   ) => {
     const account = view.accounts.find((row) => row.id === routeId)
+    // A refusal retry is the plugin's own send, so it asks the record of
+    // used-up limits even when shared routing named the login.
+    if (
+      refusalRetry &&
+      account &&
+      native.includedLimitBlocker(account, view, model)
+    )
+      return false
     const policyStorage =
       servingRuntime.resolveSettings?.(view.policyStorage, model) ??
       view.policyStorage
@@ -2569,7 +2573,7 @@ async function sendAnthropicRequestAttempt(
         const account = view.accounts.find((row) => row.id === routeId)
         const payer = piBillingPayer(attempt)
         if (
-          !targetAllowed(model, view, refusalRetry) ||
+          !targetAllowed(model, view, refusalRetry, refusalRetry) ||
           attemptWasRemoved(attempt) ||
           account?.accountIdentity !== payer.accountId ||
           piCredentialId(account) !== payer.credentialId

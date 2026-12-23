@@ -681,18 +681,28 @@ export class PiNativeRuntime {
       view: NativeAccountSnapshot,
       login: string,
     ) => {
-      if (intent === 'serve' || !getUseExtraUsage(view.policyStorage)) return {}
+      if (intent === 'serve') return {}
+      const useExtraUsage = getUseExtraUsage(view.policyStorage)
       const sameLogin = confirmedRefusalLogin(row) === login
       return {
-        extraUsageEnabled: true,
-        extraUsageQuota: sameLogin ? row.quota : undefined,
-        ...(intent === 'foreground' &&
+        ...(useExtraUsage && {
+          extraUsageEnabled: true,
+          extraUsageQuota: sameLogin ? row.quota : undefined,
+        }),
+        ...(useExtraUsage &&
+          intent === 'foreground' &&
           sameLogin && {
             extraUsage: this.foregroundQuota(row, view, modelId, routingChoice)
               ?.extra,
           }),
         ...((background || intent === 'background') && {
           assertBackgroundHandoff: () => {
+            // Proof can arrive between authorization and this send.
+            if (!useExtraUsage) {
+              if (sameLogin && this.includedLimitBlocker(row, view, modelId))
+                throw new NativeAccountRefusal('account-policy')
+              return
+            }
             if (
               backgroundExtraUsageBlocked({
                 quota: sameLogin ? row.quota : undefined,
@@ -855,7 +865,7 @@ export class PiNativeRuntime {
           extraUsageQuota: served.extraUsageQuota,
           assertBackgroundHandoff: served.assertBackgroundHandoff,
         }
-      : {}
+      : { assertBackgroundHandoff: served.assertBackgroundHandoff }
     if (served.source === 'vault') {
       const current = await runtime.read()
       const account = current.accounts.find(
@@ -1022,6 +1032,24 @@ export class PiNativeRuntime {
       })
   }
 
+  /** What a cache warm-up's reply proves about its login. */
+  observeWarmReply(
+    attempt: PiNativeAttempt,
+    model: string,
+    status: number,
+    headers: Headers,
+  ) {
+    if (attempt.extraUsageEnabled)
+      this.observeConfirmedResponse(attempt, model, status, headers)
+    else
+      this.confirmedRefusals.includedLimits.observeReply({
+        login: servingLogin(attempt),
+        model,
+        status,
+        headers,
+      })
+  }
+
   /**
    * Check used-up logins that are due before this request chooses a login.
    * True when one of them can serve again.
@@ -1045,7 +1073,7 @@ export class PiNativeRuntime {
   includedLimitBlocker(
     account: NativeAccountView,
     snapshot: NativeAccountSnapshot,
-    model: string,
+    model: string | undefined,
     quota = account.quota,
   ) {
     return this.confirmedRefusals.includedLimitBlocker(account, {

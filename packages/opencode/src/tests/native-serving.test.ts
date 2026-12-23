@@ -6094,4 +6094,73 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
     answers = false
     expect((await f.attempt('session-unrouted')).logins).toEqual(['fallback'])
   })
+
+  for (const kind of [
+    'Prime',
+    'keep-warm',
+    'lane start',
+    'lane start under shared routing',
+  ] as const)
+    test(`OC1 ${kind} sends nothing on a used-up login`, async () => {
+      const f = await limitSetup('main-first', {
+        window: '7d',
+        value: '1.0',
+        single: true,
+        settings: {
+          claude_cache_enabled: 'on',
+          claude_cache_mode: 'hybrid',
+          cache_keep_enabled: true,
+          cache_keep_always: true,
+        },
+      })
+      const first = await f.attempt(session)
+      await f.settle(first.logins[0], first.since)
+      const handles = getPluginTestHandles(f.plugin)
+      if (kind === 'Prime') {
+        const prime = handles.primeManager as PrimeManager
+        const evidence = await prime.options.getAccountEvidence('main')
+        if (!evidence) throw new Error('Missing Prime evidence')
+        await prime.options.sendPrime('main', evidence).catch(() => {})
+      } else if (kind === 'keep-warm') {
+        const keep = handles.cacheKeepManager as CacheKeepManager
+        const target = {
+          sessionId: 'session-included-limit-warm',
+          url: 'https://api.anthropic.com/v1/messages',
+          headers: new Headers({ 'content-type': 'application/json' }),
+          bodyText: cacheKeepPrewarmBody,
+          oauthAccountId: 'main',
+        }
+        const { policyStorage: storage } = await handles.nativeAccounts.read()
+        keep.track({ ...target, storage, cacheMode: 'hybrid' })
+        // The refusal that ends keep-warm until a real request starts it again.
+        expect(
+          await keep.prewarmNow({ ...target, isSubagent: false }),
+        ).toMatchObject({ ok: false, refusal: 'account-policy' })
+      } else {
+        if (kind !== 'lane start') {
+          const key = Symbol.for('cortexkit.routing')
+          const globals = globalThis as Record<symbol, unknown>
+          const prior = globals[key]
+          lifetimes.deferCleanup(() => {
+            if (prior === undefined) delete globals[key]
+            else globals[key] = prior
+          })
+          const main = (await f.native.read()).accounts.find(
+            (account) => account.id === 'main',
+          )
+          globals[key] = () => ({
+            accountFor: async () => ({
+              account_id: main?.accountIdentity,
+              credential_id: main?.credentialId,
+            }),
+            report() {},
+          })
+        }
+        const lane = await f.attempt('session-lane', 'claude-sonnet-4-6', {
+          [LANE_START_REQUEST_HEADER]: '1',
+        })
+        expect(lane.logins).toEqual([])
+      }
+      expect(f.served).toEqual(['oauth:anthropic'])
+    })
 }

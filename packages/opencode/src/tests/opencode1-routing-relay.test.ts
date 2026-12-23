@@ -2269,6 +2269,32 @@ describe('OC1 shared routing relay', () => {
     ])
   })
 
+  test('OC1 refusal retry does not send once the refusal used up the included limit', async () => {
+    const f = await fixture('refusal floor', () => {
+      const response = refusalThinkingReply(SOURCE_MODEL)
+      response.headers.set('anthropic-ratelimit-unified-7d-utilization', '1.0')
+      response.headers.set(
+        'anthropic-ratelimit-unified-7d-reset',
+        String(Math.ceil(Date.now() / 1000) + 3600),
+      )
+      return response
+    })
+    setRouting(() => ({
+      accountFor: async () => ({
+        account_id: syntheticFallbackAccountUuid(0),
+        credential_id: 'local',
+      }),
+    }))
+    const response = await f.send({
+      model: SOURCE_MODEL,
+      stream: true,
+      max_tokens: 100,
+      messages: [{ role: 'user', content: 'hello' }],
+    })
+    await response.text()
+    expect(f.sends).toEqual(['Bearer sk-ant-oat01-fallback-access'])
+  })
+
   test('a signed-out routing pick is replaced by our own OC1 subscription', async () => {
     const f = await fixture('signed out')
     const reports: any[] = []

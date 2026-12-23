@@ -15434,6 +15434,49 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
     })
   })
 
+  test('background work asks the record, also when shared routing names the login', async () => {
+    const f = await limitSetup('main-first', { single: true })
+    const sent = await served(f, '7d')
+    const main = (await f.fixture.runtime.read()).accounts.find(
+      (account) => account.id === 'main',
+    )
+    waitRecorder(() => ({
+      account_id: main?.accountIdentity,
+      credential_id: main?.credentialId,
+    }))
+    expect(
+      await f.native.chooseAccount({
+        ...scope,
+        modelID: FABLE,
+        sessionID: sent.input.sessionID,
+      }),
+    ).toBe('main')
+    for (const agent of ['cachekeep', 'prime'])
+      expect(
+        await f.native.authorizeAccount(
+          { ...sent.input, modelID: FABLE, agent },
+          'main',
+        ),
+      ).toBeUndefined()
+    // The retry with another model after Claude refused the first answer.
+    expect(
+      await f.native.authorizeAccount(
+        {
+          ...sent.input,
+          modelID: 'claude-opus-5-5',
+          extraSend: { kind: 'refusal', credentialId: 'oauth:anthropic' },
+        },
+        'main',
+      ),
+    ).toBeUndefined()
+    await f.host.observe([contextText('user', LANE_START_TEXT, 'msg_lane')], {
+      ...scope,
+      sessionID: 'session-lane',
+      modelID: FABLE,
+    })
+    expect((await f.attempt('session-lane')).sent).toBeUndefined()
+  })
+
   test('shared routing may still name the login after a reply at the limit', async () => {
     const f = await limitSetup('main-first')
     let answers = true
