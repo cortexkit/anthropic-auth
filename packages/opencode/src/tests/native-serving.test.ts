@@ -1,4 +1,11 @@
-import { afterEach, expect, mock, setSystemTime, spyOn } from 'bun:test'
+import {
+  afterEach,
+  describe,
+  expect,
+  mock,
+  setSystemTime,
+  spyOn,
+} from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
   chmod,
@@ -4880,6 +4887,166 @@ for (const fallback of [false, true]) {
     await second.body?.cancel()
   })
 }
+
+describe('OC1 a wait for an account with extra usage refused', () => {
+  const main = { account_id: mainIdentity, credential_id: 'oauth:anthropic' }
+  const full = () => ({
+    refused: {
+      code: 'concurrency_full',
+      resets_at_ms: Date.now() + 10,
+      reason: 'saved_reset',
+    },
+  })
+  /** The first send meets the limit, and its extra usage is refused too. */
+  const setup = async (routingMode: RoutingMode) => {
+    const resetSeconds = Math.floor(Date.now() / 1000) + 3600
+    const f = await stickyVaultRejectedFirstSend(false, undefined, {
+      fallback: false,
+      useExtraUsage: true,
+      routingMode,
+      quota: () => ({ source: 'poll', extraUsage: extraUsageBudget }),
+      firstRefusal: (headers) =>
+        Response.json(
+          {
+            type: 'error',
+            error: { type: 'rate_limit_error', message: 'Weekly limit' },
+          },
+          {
+            status: 429,
+            headers: {
+              ...headers,
+              'anthropic-ratelimit-unified-7d-status': 'rejected',
+              'anthropic-ratelimit-unified-7d-reset': String(resetSeconds),
+              'anthropic-ratelimit-unified-overage-status': 'rejected',
+            },
+          },
+        ),
+    })
+    const key = Symbol.for('cortexkit.routing')
+    const globals = globalThis as Record<symbol, unknown>
+    const prior = globals[key]
+    lifetimes.deferCleanup(() => {
+      if (prior === undefined) delete globals[key]
+      else globals[key] = prior
+    })
+    const base = network.getMockImplementation()
+    if (!base) throw new Error('Missing network')
+    network.mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      if (!url.includes('/api/oauth/usage')) return base(input, init)
+      return Response.json({
+        five_hour: { utilization: 0 },
+        seven_day: {
+          utilization: f.served.length === 1 ? 100 : 1,
+          resets_at: new Date(resetSeconds * 1000).toISOString(),
+        },
+        extra_usage: { is_enabled: true, used_credits: 1, monthly_limit: 10 },
+      })
+    })
+    const answers: (() => unknown)[] = []
+    let asks = 0
+    globals[key] = () => ({
+      accountFor: async () => {
+        asks++
+        return (await answers.shift()?.()) ?? null
+      },
+      report() {},
+    })
+    const send = async (session: string) => {
+      const response = await sendNative(f.plugin, undefined, session)
+      await response.text()
+      return response.status
+    }
+    return { ...f, answers, asks: () => asks, send }
+  }
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    test(`${mode} serves after the wait, and serves the next step`, async () => {
+      const f = await setup(mode)
+      f.answers.push(
+        () => main,
+        full,
+        () => main,
+        () => main,
+      )
+      expect(await f.send('oc1-extra-wait')).toBe(200)
+      expect(f.served).toHaveLength(2)
+      expect(await f.send('oc1-extra-wait')).toBe(200)
+      expect(f.served).toHaveLength(3)
+    })
+
+  test("a request does not pass a limit with the answer to another request's wait", async () => {
+    const f = await setup('main-first')
+    const session = 'oc1-extra-overlap'
+    // Another session meets the limit, so main can't serve without a wait.
+    f.answers.push(
+      () => main,
+      () => ({ refused: { code: 'account_limit_exhausted' } }),
+    )
+    expect(await f.send('oc1-extra-refused')).toBe(429)
+    const afterWait = Promise.withResolvers<unknown>()
+    const withoutWait = Promise.withResolvers<unknown>()
+    f.answers.push(
+      full,
+      () => afterWait.promise,
+      () => withoutWait.promise,
+    )
+    // A served request ends the refusal on record, so Claude answers the waiting
+    // request only once the overlapping one is judged: refused, or sent as well.
+    const judged = Promise.withResolvers<void>()
+    const base = network.getMockImplementation()
+    if (!base) throw new Error('Missing network')
+    let messages = 0
+    network.mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      if (url.includes('/v1/messages')) {
+        if (++messages === 2) judged.resolve()
+        await judged.promise
+      }
+      return base(input, init)
+    })
+    const waiting = f.send(session)
+    while (f.asks() < 4) await Bun.sleep(1)
+    const overlapping = f
+      .send(session)
+      .catch(() => 'refused')
+      .finally(() => judged.resolve())
+    while (f.asks() < 5) await Bun.sleep(1)
+    // The session's record of its latest answer ends up being the waited one.
+    withoutWait.resolve(main)
+    afterWait.resolve(main)
+    expect(await overlapping).not.toBe(200)
+    expect(await waiting).toBe(200)
+    expect(f.served).toHaveLength(2)
+  })
+
+  test('the next request of the session does not pass a limit because of an earlier wait', async () => {
+    const f = await setup('main-first')
+    const session = 'oc1-extra-later'
+    f.answers.push(
+      () => main,
+      () => ({ refused: { code: 'account_limit_exhausted' } }),
+    )
+    expect(await f.send('oc1-extra-refused')).toBe(429)
+    const network = globalThis.fetch
+    // The waited request itself never gets an answer from Claude, so the
+    // account's refusal stays in force.
+    globalThis.fetch = Object.assign(
+      async (...[input, init]: Parameters<typeof fetch>) => {
+        const url = input instanceof Request ? input.url : String(input)
+        if (url.includes('/v1/messages')) throw new TypeError('fetch failed')
+        return network(input, init)
+      },
+      { preconnect: network.preconnect },
+    )
+    f.answers.push(full, () => main)
+    await expect(f.send(session)).rejects.toThrow()
+    globalThis.fetch = network
+    f.answers.push(() => main)
+    expect(await f.send(session).catch(() => 'refused')).not.toBe(200)
+    expect(f.served).toHaveLength(1)
+  })
+})
 
 test('vault sticky weekly 429 headers skip the usage endpoint and migrate main in the same request', async () => {
   const { fixture, plugin, served, sessionId, routingPath } =

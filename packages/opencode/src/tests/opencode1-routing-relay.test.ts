@@ -2590,6 +2590,71 @@ describe('OC1 shared routing relay', () => {
       expect(f.sends).toEqual([mainBearer, fallbackBearer])
     })
 
+    test(`${mode} trusts routing's answer after a wait although another session's refusal and a usage check at 100% arrived meanwhile`, async () => {
+      const late = Promise.withResolvers<Response>()
+      let sends = 0
+      const f = await fixture(
+        'normal',
+        () => {
+          sends++
+          return sends === 1
+            ? late.promise
+            : sends === 2
+              ? limit()
+              : new Response('ok', { headers: { 'request-id': 'req_ok' } })
+        },
+        undefined,
+        mode,
+      )
+      const otherSession = 'ses_relay_oc1_other'
+      let other: Promise<Response> | undefined
+      const otherAnswers: unknown[] = [main]
+      const answers: unknown[] = [
+        main,
+        full(),
+        async () => {
+          late.resolve(limit())
+          await (await other)?.text()
+          // A usage check that was read just before the reset ends now too.
+          const { nativeAccounts } = f
+          const admitted = await nativeAccounts.authorizeLocal('main')
+          if (admitted.status !== 'usable') throw new Error(admitted.status)
+          const checkedAt = Date.now()
+          await nativeAccounts.publishLocal(admitted.subject, {
+            quota: {
+              source: 'poll',
+              checkedAt,
+              accountIdentity: admitted.subject.binding.identity,
+              five_hour: {
+                usedPercent: 100,
+                remainingPercent: 0,
+                checkedAt,
+                resetsAt: new Date(checkedAt + 3_600_000).toISOString(),
+              },
+              seven_day: { usedPercent: 0, remainingPercent: 100, checkedAt },
+            },
+          })
+          return main
+        },
+      ]
+      setRouting((sessionId) => ({
+        accountFor: async () => {
+          if (sessionId === otherSession)
+            return (
+              otherAnswers.shift() ?? {
+                refused: { code: 'account_limit_exhausted' },
+              }
+            )
+          const answer = answers.shift()
+          return typeof answer === 'function' ? answer() : answer
+        },
+      }))
+      other = f.send(undefined, { 'x-session-affinity': otherSession })
+      while (!sends) await Bun.sleep(1)
+      expect((await f.send()).status).toBe(200)
+      expect(f.sends).toEqual([mainBearer, mainBearer, mainBearer])
+    })
+
     test(`${mode} ends a wait after a refusal with routing's refusal, without a send`, async () => {
       const f = await waiting([
         main,

@@ -175,7 +175,7 @@ function confirmedQuotaBlocked(
 
 /** An answer that ended a wait for an account, not a hold on one. */
 const endedWait = (choice?: RoutingChoice) =>
-  choice?.waitedSinceMs !== undefined && !choice.hold
+  choice?.endedWait === true && !choice.hold
 
 function requestPolicy(
   routeId: string,
@@ -201,8 +201,8 @@ function requestPolicy(
       backgroundQuotaBlocked(confirmedRefusals, account, current, modelId)
     )
       return { status: 'blocked', reason: 'quota-ineligible' }
-    // Routing took the login back after a newer reading, so an earlier refusal
-    // of its extra usage is out of date too.
+    // The answer that ended the wait outweighs an earlier refusal of the
+    // login's extra usage too.
     const usage =
       foreground && !endedWait(heldChoice)
         ? foregroundQuota(
@@ -1045,6 +1045,8 @@ export class PiNativeRuntime {
     model: string,
     status: number,
     headers: Headers,
+    /** When the request left. */
+    startedAt?: number,
   ): void {
     this.confirmedRefusals.observeSend({
       login: servingLogin(attempt),
@@ -1055,6 +1057,7 @@ export class PiNativeRuntime {
       extraUsageEnabled: attempt.extraUsageEnabled,
       quota: attempt.extraUsageQuota,
       attemptedOverage: attempt.extraUsage,
+      startedAt,
     })
     const runtime = this.closed ? undefined : this.publishedRuntime
     const snapshot =
@@ -1192,11 +1195,6 @@ export class PiNativeRuntime {
       routingChoice,
       quota,
     )
-  }
-
-  /** A refusal newer than `sinceMs` that keeps the login from serving. */
-  refusedSince(account: NativeAccountView, modelId: string, sinceMs: number) {
-    return this.confirmedRefusals.refusedSince(account, modelId, sinceMs)
   }
 
   confirmedQuotaBlocked(

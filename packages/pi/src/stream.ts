@@ -1881,6 +1881,7 @@ async function sendAnthropicRequestAttempt(
         sentModel,
         status,
         responseHeaders,
+        sent?.startedAtMs,
       )
     native.observeQuotaHeaders(attempt, responseHeaders, servingRuntime)
     if (options.prime || !relayAffinity) return
@@ -3911,17 +3912,17 @@ async function executeWithFallback(
     options.refusedKeptLogin === piTriedLoginKey(account) ||
     (sharedRouting && removedLogins()?.has(piRoutingLoginKey(account)))
   /**
-   * Whether routing let this request wait and then named the login from a newer
-   * reading, so limits this host recorded before that no longer block it.
+   * Whether routing let this request wait and then named the login, so limits
+   * this host recorded before that answer don't block it. A request takes each
+   * login back this way only once.
    */
   const reopens = (choice: RoutingChoice, account: NativeAccountView) =>
     !sdkWarm &&
     !options.laneStart &&
     !choice.hold &&
-    choice.waitedSinceMs !== undefined &&
+    choice.endedWait === true &&
     routingChoiceMatches(choice, account) &&
-    !routingState.reopenedLogins?.has(piRoutingLoginKey(account)) &&
-    !native.refusedSince(account, options.model.id, choice.waitedSinceMs)
+    !routingState.reopenedLogins?.has(piRoutingLoginKey(account))
   /**
    * The admission past those limits, for one send on the login. Without such a
    * limit there is nothing to pass, unless the login just refused this request.

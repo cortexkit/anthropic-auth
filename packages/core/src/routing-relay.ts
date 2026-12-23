@@ -58,12 +58,12 @@ export type RoutingChoice = {
   question: RoutingQuestion
   hold?: { retry_after_ms: number }
   /**
-   * Set when this answer ended a wait for an account: when routing last said
-   * that every account was busy or used up. Routing names an account again only
-   * after a newer reading, so older refusals and readings of the named login no
-   * longer count against it. Milliseconds since the epoch.
+   * Set when this answer ended a wait for an account. Routing knows when each
+   * refused request started and when each limit was reset; this process knows
+   * only when a refusal arrived. So refusals and readings recorded here before
+   * the answer don't count against the login it names.
    */
-  waitedSinceMs?: number
+  endedWait?: true
 }
 /** Why a wait inside a routing question goes on; nothing for a full pool. */
 export type RoutingWaitNotice = 'selection' | 'saved_reset' | undefined
@@ -322,24 +322,6 @@ export function routingWarmCredential(
   )?.credentialId
 }
 
-/** A usage reading without the windows that were read at `sinceMs` or before. */
-export function quotaReadSince(
-  quota: OAuthQuotaSnapshot | undefined,
-  sinceMs: number,
-): OAuthQuotaSnapshot | undefined {
-  const newer = <Window extends { checkedAt: number }>(
-    window: Window | undefined,
-  ) => (window && window.checkedAt > sinceMs ? window : undefined)
-  return (
-    quota && {
-      ...quota,
-      five_hour: newer(quota.five_hour),
-      seven_day: newer(quota.seven_day),
-      scoped: quota.scoped?.filter(newer),
-    }
-  )
-}
-
 export function routingChoiceMatches(
   choice: Pick<RoutingChoice, 'account_id' | 'credential_id'>,
   account: RoutingSubject,
@@ -533,9 +515,9 @@ export function createRoutingRelay(
     let lastCapacityReset: number | undefined
     let noAnswerUntil: number | undefined
     let selectionAskAt: number | undefined
-    // When routing last refused because every account was busy or used up.
-    // From the first such refusal on, silence no longer means a local choice.
-    let waitedSinceMs: number | undefined
+    // Set once routing has refused because every account was busy or used up.
+    // From then on, silence no longer means a local choice.
+    let capacityWaited = false
     let shownWait: { notice: RoutingWaitNotice; clear?: () => void } | undefined
     let endWaitReport: ReturnType<typeof startRoutingWait>
     const showWait = (notice: RoutingWaitNotice) => {
@@ -630,8 +612,7 @@ export function createRoutingRelay(
       } else if (reason === 'capacity') {
         lastCapacityReset = sleepUntil
         noAnswerUntil = undefined
-        // Hosts stamp refusals and readings with the system clock.
-        waitedSinceMs = Date.now()
+        capacityWaited = true
       }
       if (
         (waitUntil !== undefined &&
@@ -725,7 +706,7 @@ export function createRoutingRelay(
             now: clock.now,
             sleep,
           })
-          if (result || (!selectionWaited && waitedSinceMs === undefined)) break
+          if (result || (!selectionWaited && !capacityWaited)) break
           // Silence does not give the plugin permission to pick a login
           // once routing has started a wait for one.
           await waitFor(SELECTION_SILENCE_RETRY_MS, { reason: 'no_answer' })
@@ -762,7 +743,7 @@ export function createRoutingRelay(
       account_id: result.candidate.accountId,
       credential_id: result.candidate.credentialId,
       question: { requestId, modelId },
-      ...(waitedSinceMs !== undefined && { waitedSinceMs }),
+      ...(capacityWaited ? { endedWait: true as const } : {}),
       ...(result.hold && result.hold.retry_after_ms > 0
         ? {
             hold: {
@@ -789,14 +770,6 @@ export function createRoutingRelay(
     admitted(sessionId: string, subject: RoutingSubject) {
       const choice = admissions.get(sessionId)
       return !!choice && routingChoiceMatches(choice, subject)
-    },
-    /** Whether the session's answer named this login after a wait for one. */
-    admittedAfterWait(sessionId: string, subject: RoutingSubject) {
-      const choice = admissions.get(sessionId)
-      return (
-        choice?.waitedSinceMs !== undefined &&
-        routingChoiceMatches(choice, subject)
-      )
     },
     policy(
       sessionId: string,

@@ -404,7 +404,6 @@ import {
 } from './request-policy.ts'
 import {
   createRoutingRelay,
-  quotaReadSince,
   type RoutingChoice,
   RoutingRefusalError,
   routingCandidates,
@@ -1991,12 +1990,7 @@ const anthropicAuthPlugin = async (
     if (
       !getUseExtraUsage(storage) ||
       !account ||
-      !nativeAccountCanServe(account) ||
-      // Routing took this login back after a newer reading, so its included
-      // limits and refused extra usage from before no longer apply.
-      (sessionId &&
-        hasSharedRouting() &&
-        routingRelay.admittedAfterWait(sessionId, account))
+      !nativeAccountCanServe(account)
     )
       return undefined
     return foregroundExtraUsagePolicy({
@@ -2017,6 +2011,7 @@ const anthropicAuthPlugin = async (
     model: string | undefined,
     status: number,
     headers: Headers,
+    startedAt?: number,
   ) {
     if (!authorization.extraUsageEnabled && !authorization.extraUsage) {
       confirmedForegroundRefusals.includedLimits.observeReply({
@@ -2056,6 +2051,7 @@ const anthropicAuthPlugin = async (
       extraUsageEnabled: authorization.extraUsageEnabled,
       quota: authorization.extraUsageQuota,
       attemptedOverage: authorization.extraUsage,
+      startedAt,
     })
   }
   function hasSharedRouting() {
@@ -2195,6 +2191,12 @@ const anthropicAuthPlugin = async (
     foreground?: boolean,
     vaultOptions?: NativeCustodyAuthorizeOptions,
     spentVaultRetries?: Set<string>,
+    /**
+     * Routing's answer, when it chose this login for this send. It comes with
+     * the send, not from the session's record, so that no other request of the
+     * session can pass a limit with it.
+     */
+    routingChoice?: RoutingChoice,
   ): Promise<NativeOAuthAuthorization> {
     assertNativeEnvironment()
     signal?.throwIfAborted()
@@ -2244,7 +2246,13 @@ const anthropicAuthPlugin = async (
         throw intent === 'cachekeep'
           ? new NativeAccountRefusal('account-policy')
           : new NativeModelPolicyError(view, getQuotaCheckIntervalMs(storage))
-      if (foreground && getUseExtraUsage(storage)) {
+      if (
+        foreground &&
+        getUseExtraUsage(storage) &&
+        // An answer that ended a wait outweighs the included limits and the
+        // refused extra usage this process recorded before it.
+        !(routingChoice?.endedWait && routingChoiceMatches(routingChoice, view))
+      ) {
         const usage = foregroundQuota(
           view,
           storage,
@@ -8053,10 +8061,11 @@ const anthropicAuthPlugin = async (
               !laneStartRequest,
               undefined,
               spentVaultRetries,
+              routingChoice,
             )
             if (
               trace &&
-              routingChoice?.waitedSinceMs === undefined &&
+              !routingChoice?.endedWait &&
               overageRefusedThisRequest
                 .get(trace)
                 ?.has(nativeAuthorization.credentialId)
@@ -8357,6 +8366,7 @@ const anthropicAuthPlugin = async (
                 !laneStartRequest,
                 retryFromVault ? { refreshRetry: false } : undefined,
                 spentVaultRetries,
+                routingChoice,
               )
               await requireCurrentNativeActivation(separateLocalLogin)
               init?.signal?.throwIfAborted()
@@ -9004,6 +9014,7 @@ const anthropicAuthPlugin = async (
                       modelForIdentity,
                       response.status,
                       response.headers,
+                      lastSend.startedAtMs,
                     )
                     observeStickyReply(
                       payer,
@@ -9365,6 +9376,7 @@ const anthropicAuthPlugin = async (
                         modelForIdentity,
                         status,
                         headers,
+                        lastSend?.startedAtMs,
                       )
                       observeStickyReply(
                         nextAuthorization,
@@ -11580,30 +11592,18 @@ const anthropicAuthPlugin = async (
                 }
                 const reopenedLogins = new Set<string>()
                 /**
-                 * Whether routing let this request wait and then named the login
-                 * from a newer reading, so limits recorded before that no longer
-                 * block it. A second refusal is new: a request takes each login
-                 * back only once.
+                 * Whether routing let this request wait and then named the
+                 * login, so limits recorded before that answer don't block it.
+                 * A second refusal is new: a request takes each login back only
+                 * once.
                  */
-                function reopens(
-                  advice: RoutingChoice,
-                  account: NativeAccountView,
-                  storage: AccountStorage,
-                ) {
-                  const since = advice.waitedSinceMs
-                  if (since === undefined || advice.hold) return false
+                function reopens(advice: RoutingChoice) {
                   return (
+                    advice.endedWait === true &&
+                    !advice.hold &&
                     !reopenedLogins.has(
                       `${advice.account_id} ${advice.credential_id}`,
-                    ) &&
-                    !stickyQuotaBlockerInForce({
-                      quota: quotaReadSince(
-                        routingAccountQuota(account, storage),
-                        since,
-                      ),
-                      modelId: routingModelId,
-                      now: runtimeNow(),
-                    })
+                    )
                   )
                 }
                 function rememberReopened(advice: RoutingChoice) {
@@ -11830,19 +11830,18 @@ const anthropicAuthPlugin = async (
                           : await keepAccount(pick.snapshot, pick.assignment)
                       if (!advice && !kept) return
                       const { account, snapshot } = kept ?? pick
-                      const advisedUsage = foregroundQuota(
-                        account,
-                        snapshot.policyStorage,
-                        routingModelId,
-                        account?.quota,
-                        routingSessionId,
-                      )
+                      const reopened = !!advice && !!account && reopens(advice)
+                      const advisedUsage = reopened
+                        ? undefined
+                        : foregroundQuota(
+                            account,
+                            snapshot.policyStorage,
+                            routingModelId,
+                            account?.quota,
+                            routingSessionId,
+                          )
                       const advisedLogin =
                         account && confirmedRefusalLogin(account)
-                      const reopened =
-                        !!advice &&
-                        !!account &&
-                        reopens(advice, account, snapshot.policyStorage)
                       if (
                         account?.id === 'main' &&
                         providerRestriction &&
@@ -11956,7 +11955,10 @@ const anthropicAuthPlugin = async (
                             : undefined,
                           undefined,
                           undefined,
-                          advice,
+                          // A login already taken back follows the usual rules.
+                          advice && !reopened
+                            ? { ...advice, endedWait: undefined }
+                            : advice,
                         )
                       } catch (error) {
                         // The plugin itself kept the session's stored login.
@@ -12625,6 +12627,10 @@ const anthropicAuthPlugin = async (
                       ) => {
                         servedLogin = undefined
                         observedRefusal = undefined
+                        const choice =
+                          selected.id === advisedAccountId
+                            ? advisedChoice
+                            : undefined
                         const chosen = snapshot.accounts.find(
                           (row) => row.id === selected.id,
                         )
@@ -12653,6 +12659,7 @@ const anthropicAuthPlugin = async (
                             !laneStartRequest,
                             undefined,
                             requestRouting.spentVaultRetries,
+                            choice,
                           )
                           scopedAttempt = credential.scopedAttempt
                           if (!scopedAttempt)
@@ -12735,9 +12742,7 @@ const anthropicAuthPlugin = async (
                               }
                             }
                           },
-                          selected.id === advisedAccountId
-                            ? advisedChoice
-                            : undefined,
+                          choice,
                         )
                       }
                       const sendSelectedRoute = async (
@@ -13088,7 +13093,7 @@ const anthropicAuthPlugin = async (
                             leaveUnconfirmed ? omitSpentLogin : undefined,
                           )
                           // Accounts and tokens can have changed during a wait.
-                          if (retryAdvice?.waitedSinceMs !== undefined)
+                          if (retryAdvice?.endedWait)
                             stickyRoutes = await rebuildRetryRoutes()
                           retrySnapshot = snapshot
                           allowPaidFallback = probed && !retryAdvice
@@ -13105,11 +13110,7 @@ const anthropicAuthPlugin = async (
                                 )
                               }
                               if (
-                                reopens(
-                                  retryAdvice,
-                                  account,
-                                  snapshot.policyStorage,
-                                ) ||
+                                reopens(retryAdvice) ||
                                 (!retryAdvice.hold &&
                                   !failed &&
                                   !retryQuotaBlocked(account, snapshot))

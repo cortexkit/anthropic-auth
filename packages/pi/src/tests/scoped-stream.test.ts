@@ -2309,7 +2309,9 @@ async function stickyContinueFixture({
   exhaustedScopedOnly = false,
   screen,
   usageReply,
+  useExtraUsage,
 }: {
+  useExtraUsage?: boolean
   // Shows Pi's working text. Without it the run has no screen.
   screen?: (message?: string) => void
   alternative?: boolean
@@ -2368,6 +2370,7 @@ async function stickyContinueFixture({
             mode,
             maxSameAccountWait: '15',
             waitForReset: false,
+            useExtraUsage,
           },
           quota: {
             enabled: true,
@@ -2864,6 +2867,99 @@ test('Pi waits after a refusal and keeps asking when routing goes silent, after 
   expect(questions[0]?.mode).toBeUndefined()
   expect(f.overrides()).toEqual([])
 })
+
+test("Pi trusts routing's answer after a wait although another session's refusal arrived meanwhile", async () => {
+  const late = Promise.withResolvers<Response>()
+  const f = await stickyContinueFixture({
+    shortReset: false,
+    replies: [0, 'proved-limit'],
+    modelReply: (send) => (send === 1 ? late.promise : undefined),
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingWork)
+  const other = f.run(false, 0, undefined, undefined, 'pi-other')
+  while (!f.sends.length) await Bun.sleep(1)
+  f.routing.script.push(
+    routingMain,
+    full(f),
+    async () => {
+      f.advance(1_000)
+      late.resolve(
+        Response.json(
+          { type: 'error', error: { type: 'rate_limit_error' } },
+          {
+            status: 429,
+            headers: {
+              'anthropic-ratelimit-unified-status': 'rejected',
+              'anthropic-ratelimit-unified-5h-status': 'rejected',
+              'anthropic-ratelimit-unified-5h-reset': String(f.reset / 1000),
+            },
+          },
+        ),
+      )
+      expect((await other).stopReason).toBe('error')
+      return routingWork
+    },
+    // The other session's own question after its refusal.
+    { refused: { code: 'account_limit_exhausted' } },
+  )
+  expect((await f.run()).stopReason).toBe('stop')
+  expect(f.sends).toEqual([
+    routingWork.credential_id,
+    routingMain.credential_id,
+    routingWork.credential_id,
+  ])
+  expect(f.overrides()).toEqual([])
+})
+
+for (const spent of [false, true])
+  test(`Pi serves after the wait on an account whose extra usage was refused, and serves the next step (budget spent: ${spent})`, async () => {
+    let f: Awaited<ReturnType<typeof stickyContinueFixture>>
+    f = await stickyContinueFixture({
+      alternative: false,
+      shortReset: false,
+      useExtraUsage: true,
+      replies: [],
+      modelReply: (send) =>
+        send === 1
+          ? Response.json(
+              { type: 'error', error: { type: 'rate_limit_error' } },
+              {
+                status: 429,
+                headers: {
+                  'anthropic-ratelimit-unified-status': 'rejected',
+                  'anthropic-ratelimit-unified-5h-status': 'rejected',
+                  'anthropic-ratelimit-unified-5h-reset': String(
+                    f.reset / 1000,
+                  ),
+                  'anthropic-ratelimit-unified-overage-status': 'rejected',
+                },
+              },
+            )
+          : undefined,
+      usageReply: () =>
+        Response.json({
+          five_hour: {
+            utilization: f?.sends.length === 1 ? 100 : 1,
+            ...(f && { resets_at: new Date(f.reset).toISOString() }),
+          },
+          seven_day: { utilization: 1 },
+          extra_usage: {
+            is_enabled: true,
+            used_credits: spent ? 10 : 1,
+            monthly_limit: 10,
+          },
+        }),
+    })
+    if (!f.routing) throw new Error('Missing fixture routing')
+    f.routing.script.push(routingMain, full(f), routingMain, routingMain)
+    expect((await f.run()).stopReason).toBe('stop')
+    expect(f.sends).toHaveLength(2)
+    f.advance(1_000)
+    expect((await f.run(false, 1)).stopReason).toBe('stop')
+    expect(f.sends).toHaveLength(3)
+    expect(f.overrides()).toEqual([])
+  })
 
 test('Pi waits after a refusal and asks a new question when an account joins', async () => {
   const f = await stickyContinueFixture({ shortReset: false, spare: true })

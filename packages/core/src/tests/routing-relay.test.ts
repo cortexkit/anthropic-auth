@@ -1643,7 +1643,6 @@ function continueQuestion(
 }
 
 test('continue after a limit waits for a saved reset, asks the same question and says so', async () => {
-  const before = Date.now()
   const f = continueQuestion([
     savedReset,
     savedReset,
@@ -1652,9 +1651,7 @@ test('continue after a limit waits for a saved reset, asks the same question and
   ])
   const choice = await f.answer
   expect(choice).toMatchObject(failedWire)
-  expect(choice?.waitedSinceMs).toBeGreaterThanOrEqual(before)
-  expect(f.relay.admittedAfterWait('session', failedLogin)).toBe(true)
-  expect(f.relay.admittedAfterWait('session', otherLogin)).toBe(false)
+  expect(choice?.endedWait).toBe(true)
   expect(f.sleeps).toEqual([5_000, 5_000, 5_000])
   expect(f.asks).toHaveLength(4)
   expect(f.asks).toEqual(Array(4).fill(f.asks[0]))

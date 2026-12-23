@@ -156,9 +156,11 @@ subscriptions with available extra usage, then eligible paid API keys. An
 existing sticky-balanced session can stay with its subscription on extra
 usage. This setting does not override your local quota floor or killswitch.
 Thalamus still owns account selection, but an extra-usage refusal also blocks
-a login it names. The plugin remembers the refusal until the included window
+a login it names, unless the request waited for a saved reset and Thalamus then
+named the login. The plugin remembers the refusal until the included window
 resets, or for one hour if no reset is known. A later usage check showing budget
-does not clear the refusal. Restarting the plugin clears it.
+does not clear the refusal. A later request that the login serves clears it, and
+so does restarting the plugin.
 
 ## Wait for a quota reset
 

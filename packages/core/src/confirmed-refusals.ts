@@ -106,7 +106,7 @@ export class ConfirmedRefusals {
   private readonly logins = new Map<string, Map<WindowKind, Refusal>>()
   private readonly includedWindows = new Map<string, Map<WindowKind, Refusal>>()
   private readonly knownResets = new Map<string, Map<WindowKind, number>>()
-  private readonly overage = new Map<string, Map<OverageWindow, number>>()
+  private readonly overage = new Map<string, Map<OverageWindow, Refusal>>()
 
   private includedInput(
     account: NativeAccountView,
@@ -318,8 +318,8 @@ export class ConfirmedRefusals {
           parseQuotaResetTime(window?.resetsAt ?? ''),
         ].find((reset) => reset !== undefined && reset > now)) ||
       now + 3_600_000
-    const windows = this.overage.get(login) ?? new Map<OverageWindow, number>()
-    windows.set(kind ?? 'login', resetAt)
+    const windows = this.overage.get(login) ?? new Map<OverageWindow, Refusal>()
+    windows.set(kind ?? 'login', { resetAt, recordedAt: now })
     this.overage.delete(login)
     this.overage.set(login, windows)
     trimOldest(this.overage, MAX_LOGINS)
@@ -335,10 +335,10 @@ export class ConfirmedRefusals {
     if (!windows) return undefined
     const family = modelFamily(model)
     let resetAt = 0
-    for (const [kind, reset] of windows) {
-      if (reset <= now) windows.delete(kind)
+    for (const [kind, refusal] of windows) {
+      if (refusal.resetAt <= now) windows.delete(kind)
       else if (kind === 'login' || covers(kind, family))
-        resetAt = Math.max(resetAt, reset)
+        resetAt = Math.max(resetAt, refusal.resetAt)
     }
     if (!windows.size) this.overage.delete(login)
     return resetAt > 0 ? { resetAt, limitName: 'extra usage' } : undefined
@@ -393,6 +393,8 @@ export class ConfirmedRefusals {
     extraUsageEnabled?: boolean
     quota?: OAuthQuotaSnapshot
     attemptedOverage?: StickyQuotaBlocker
+    /** When the request left. Without it a reply clears no overage refusal. */
+    startedAt?: number
     now?: number
   }) {
     const { login, model, status, headers, now = Date.now() } = input
@@ -408,7 +410,7 @@ export class ConfirmedRefusals {
       headers,
       now,
     })
-    this.observeResponse(login, model, status, headers, now)
+    this.observeResponse(login, model, status, headers, now, input.startedAt)
   }
 
   includedWindowBlocker(
@@ -443,11 +445,24 @@ export class ConfirmedRefusals {
     status: number,
     headers: Headers,
     now = Date.now(),
+    startedAt?: number,
   ): void {
     if (status >= 200 && status < 300) {
+      const family = modelFamily(model)
+      // The login serves this model again. A request that left before the
+      // refusal says nothing about the time after it.
+      const overage = this.overage.get(login)
+      if (overage && startedAt !== undefined) {
+        for (const [kind, { recordedAt }] of overage)
+          if (
+            recordedAt <= startedAt &&
+            (kind === 'login' || covers(kind, family))
+          )
+            overage.delete(kind)
+        if (!overage.size) this.overage.delete(login)
+      }
       const windows = this.logins.get(login)
       if (!windows) return
-      const family = modelFamily(model)
       for (const kind of windows.keys())
         if (covers(kind, family)) windows.delete(kind)
       if (!windows.size) this.logins.delete(login)
@@ -492,24 +507,6 @@ export class ConfirmedRefusals {
     return this.blockerIn(this.logins, login, model, quota, now)
   }
 
-  /** Like `blocker`, but only a refusal newer than `sinceMs` counts. */
-  refusedSince(
-    account: NativeAccountView,
-    model: string | undefined,
-    sinceMs: number,
-    now = Date.now(),
-  ) {
-    return this.blockerIn(
-      this.logins,
-      confirmedRefusalLogin(account),
-      model,
-      account.quota,
-      now,
-      undefined,
-      sinceMs,
-    )
-  }
-
   private blockerIn(
     logins: Map<string, Map<WindowKind, Refusal>>,
     login: string | undefined,
@@ -517,7 +514,6 @@ export class ConfirmedRefusals {
     quota: OAuthQuotaSnapshot | undefined,
     now: number,
     confirmedReasons?: Set<StickyQuotaBlocker['reason']>,
-    sinceMs = -Infinity,
   ): StickyQuotaExhaustion | undefined {
     if (login === undefined) return undefined
     const windows = logins.get(login)
@@ -547,7 +543,7 @@ export class ConfirmedRefusals {
         windows.delete(kind)
         continue
       }
-      if (!covers(kind, family) || refusal.recordedAt <= sinceMs) continue
+      if (!covers(kind, family)) continue
       const reason =
         kind === '5h'
           ? 'five-hour'

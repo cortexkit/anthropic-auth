@@ -577,7 +577,9 @@ describe('OC2 shared routing relay', () => {
     rounds,
     fetch: hostFetch,
     pauses,
+    useExtraUsage,
   }: {
+    useExtraUsage?: boolean
     // Routing pauses that pass at once instead of waiting for advance().
     pauses?: number[]
     mode?: 'sticky-balanced' | 'main-first'
@@ -601,10 +603,10 @@ describe('OC2 shared routing relay', () => {
       mode,
       spare: spare || unavailableSpare,
     })
-    if (maxSameAccountWait)
+    if (maxSameAccountWait || useExtraUsage)
       await fixture.runtime.updateSettings((settings) => ({
         ...settings,
-        routing: { mode, maxSameAccountWait },
+        routing: { mode, maxSameAccountWait, useExtraUsage },
       }))
     if (fallbackOn)
       await fixture.runtime.updateSettings((settings) => ({
@@ -3480,25 +3482,197 @@ describe('OC2 shared routing relay', () => {
       expect(f.authorize).toHaveBeenCalledTimes(2)
     })
 
-    test('a refusal newer than the last "still full" answer still blocks the account', async () => {
+    test.each([
+      ['the refused account', defaultLogin],
+      ['another account', workLogin],
+    ] as const)(
+      "routing's answer after a wait counts although another session's refusal of %s arrived meanwhile",
+      async (_case, login) => {
+        const f = await provedRetry({ pauses: pauses(), spare: true })
+        const other = { ...f.input, sessionID: 'ses_other_wait' }
+        f.script(login)
+        const busy = await f.host.send(other)
+        await refuse(f)
+        f.scriptAll([
+          full(f),
+          async () => {
+            setSystemTime(new Date(f.now + 1_000))
+            await f.host.response(busy, 429, other, {
+              ...fiveHourRefusal(f.now + 3_600_000),
+            })
+            return login
+          },
+        ])
+        expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+        expect((await f.send()).headers.get('authorization')).toBe(
+          `Bearer sk-ant-oat01-${login.credential_id}`,
+        )
+        expect(f.overrides()).toEqual([])
+      },
+    )
+
+    test('an account that was signed out during the wait is not used', async () => {
       const f = await provedRetry({ pauses: pauses(), spare: true })
-      const other = { ...f.input, sessionID: 'ses_other_wait' }
-      f.script(workLogin)
-      const busy = await f.host.send(other)
       await refuse(f)
       f.scriptAll([
         full(f),
         async () => {
-          setSystemTime(new Date(f.now + 1_000))
-          await f.host.response(busy, 429, other, {
-            ...fiveHourRefusal(f.now + 3_600_000),
-          })
+          f.fixture.setState(workLogin.credential_id, 'needs_reauth')
+          await f.fixture.runtime.vault.refresh()
           return workLogin
         },
       ])
-      await f.retry()
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${spareLogin.credential_id}`,
+      )
       expect(f.overrides()).toHaveLength(1)
     })
+
+    test('the next request of the session does not pass a limit because of an earlier wait', async () => {
+      const f = await provedRetry({ pauses: pauses() })
+      await refuse(f)
+      f.scriptAll([full(f), defaultLogin])
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      await f.host.response(await f.send(), 200, f.input)
+      const other = { ...f.input, sessionID: 'ses_other_wait' }
+      f.script(defaultLogin)
+      await f.host.response(await f.host.send(other), 429, other, {
+        ...fiveHourRefusal(f.now + 3_600_000),
+      })
+      f.script(defaultLogin)
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+      expect(f.overrides()).toHaveLength(1)
+    })
+
+    test.each([false, true])(
+      'an account whose extra usage was refused serves after the wait, and serves the next step (budget spent: %p)',
+      async (exhausted) => {
+        const money = { currency: 'USD', exponent: 2 }
+        let served = false
+        const f = await provedRetry({
+          pauses: pauses(),
+          useExtraUsage: true,
+          single: true,
+          quotaFor: (id, now) => {
+            const checkedAt = Date.now()
+            const open = { usedPercent: 1, remainingPercent: 99, checkedAt }
+            return {
+              ...usedUp(id, now),
+              checkedAt,
+              ...(served && { five_hour: open }),
+              seven_day: open,
+              extraUsage: {
+                used: { ...money, amountMinor: exhausted ? 1000 : 100 },
+                limit: { ...money, amountMinor: 1000 },
+                exhausted,
+              },
+            }
+          },
+        })
+        f.readQuota()
+        await f.host.response(f.first, 429, f.input, {
+          ...fiveHourRefusal(f.now + 3_600_000),
+          'anthropic-ratelimit-unified-overage-status': 'rejected',
+        })
+        f.scriptAll([full(f), defaultLogin])
+        expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+        const again = await f.send()
+        expect(again.headers.get('authorization')).toBe(
+          f.first.headers.get('authorization'),
+        )
+        setSystemTime(new Date(f.now + 1_000))
+        served = true
+        await f.host.response(again, 200, f.input)
+        f.script(defaultLogin)
+        const next = await f.send()
+        expect(next.headers.get('authorization')).toBe(
+          f.first.headers.get('authorization'),
+        )
+        expect(f.overrides()).toEqual([])
+      },
+    )
+
+    const endings = {
+      'the user stops the run': (f) => f.host.interruptRun(),
+      'the session is deleted': (f) =>
+        f.host.installation.forgetSession(f.input.sessionID),
+      'the plugin is reloaded': (f) => f.host.installation.dispose(),
+    } satisfies Record<
+      string,
+      (f: Awaited<ReturnType<typeof provedRetry>>) => unknown
+    >
+    for (const ending of Object.keys(endings) as (keyof typeof endings)[])
+      test.each([
+        'before the account choice starts',
+        'while the accounts are read before the first question',
+        'while routing is about to be asked again',
+        'while the offer is rebuilt for the next question',
+      ] as const)(`stops when ${ending} %s`, async (moment) => {
+        const rebuilding =
+          moment === 'while the offer is rebuilt for the next question'
+        const f = await provedRetry({ pauses: rebuilding ? pauses() : [] })
+        await refuse(f)
+        const reached = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const holdRead = () => {
+          spyOn(f.fixture.runtime, 'read').mockImplementationOnce(
+            async (model) => {
+              reached.resolve()
+              await release.promise
+              return f.fixture.runtime.read(model)
+            },
+          )
+        }
+        const askedLate = Promise.withResolvers<'asked routing'>()
+        let ended = false
+        f.scriptAll(
+          Array(4).fill(() => {
+            if (ended) askedLate.resolve('asked routing')
+            else if (rebuilding) holdRead()
+            return full(f)()
+          }),
+        )
+        if (moment === 'before the account choice starts')
+          f.choose.mockImplementationOnce(async (...args) => {
+            reached.resolve()
+            await release.promise
+            return f.native.chooseAccount(...args)
+          })
+        if (moment === 'while the accounts are read before the first question')
+          holdRead()
+
+        const retry = f.retry().catch((error: unknown) => error)
+        if (moment === 'while routing is about to be asked again') {
+          while (!f.clock.sleep.mock.calls.length)
+            await new Promise<void>((resolve) => setImmediate(resolve))
+          reached.resolve()
+        }
+        await reached.promise
+        ended = true
+        const asked = f.asks.length
+        const done = endings[ending](f)
+        release.resolve()
+        const outcome = await Promise.race([retry, askedLate.promise])
+        if (ending === 'the user stops the run')
+          expect(outcome).toEqual({ retry: false })
+        // The hook of a deleted session or a disposed plugin only has to end.
+        else expect(outcome).not.toBe('asked routing')
+        await done
+        f.advance(60_000)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(f.asks).toHaveLength(asked)
+        expect(f.authorize).toHaveBeenCalledTimes(1)
+        if (ending !== 'the user stops the run') return
+        // The next prompt is served at once, by a question of its own.
+        f.scriptAll([workLogin])
+        expect((await f.send()).headers.get('authorization')).toBe(
+          `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+        )
+        expect(f.asks.at(-1)?.mode).toBeUndefined()
+      })
 
     test('ends the turn once with the usual text when routing gives up', async () => {
       const f = await provedRetry({ pauses: pauses() })
