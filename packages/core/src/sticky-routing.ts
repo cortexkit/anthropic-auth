@@ -942,8 +942,11 @@ export type StickyQuotaExhaustion = {
   readonly reason: 'five-hour' | 'seven-day' | 'model-scoped'
   /** The window's name as quota refusals show it, such as "weekly". */
   readonly limitName: string
-  /** What proved it, when that wasn't a refusal from Claude. */
-  readonly provedBy?: 'reply' | 'check'
+  /**
+   * What proved it. Without it, a refusal of this request or a reading did.
+   * `refusal` is Claude's refusal of an earlier request.
+   */
+  readonly provedBy?: 'reply' | 'check' | 'refusal'
 }
 
 /**
@@ -1063,11 +1066,14 @@ export function createExhaustedNoRouteResponse(input: {
       > => row.resetAt !== undefined,
     )
     .sort((a, b) => a.resetAt - b.resetAt)[0]
+  const provedBy = (earliest ?? input.exhausted[0])?.provedBy
   const reason = input.providerRefused
     ? 'Claude refused this request because its quota limit was reached.'
-    : (earliest ?? input.exhausted[0])?.provedBy === 'reply'
+    : provedBy === 'reply'
       ? 'Claude’s last reply showed the included limit used up.'
-      : 'The plugin’s last usage check found the included limit used up.'
+      : provedBy === 'refusal'
+        ? 'Claude refused an earlier request because the included limit was used up.'
+        : 'The plugin’s last usage check found the included limit used up.'
   const resetAt = earliest?.resetAt
   return createQuotaRefusalResponse(
     [reason, input.unread && UNREAD_ACCOUNT_NOTE, input.note]

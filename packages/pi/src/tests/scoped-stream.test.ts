@@ -2912,6 +2912,150 @@ test("Pi trusts routing's answer after a wait although another session's refusal
   expect(f.overrides()).toEqual([])
 })
 
+for (const mode of ['main-first', 'sticky-balanced'] as const)
+  for (const alternative of [true, false]) {
+    const title = `(${mode}, second account: ${alternative})`
+    test(`Pi uses the refused account that routing names again at once ${title}`, async () => {
+      const f = await stickyContinueFixture({
+        mode,
+        alternative,
+        shortReset: false,
+        pollBlocked: true,
+      })
+      if (!f.routing) throw new Error('Missing fixture routing')
+      f.routing.script.push(routingMain, routingMain)
+      expect((await f.run()).stopReason).toBe('stop')
+      expect(f.sends).toEqual(Array(2).fill(routingMain.credential_id))
+      expect(f.waits).toEqual([])
+      expect(f.overrides()).toEqual([])
+    })
+
+    test(`Pi uses an account that refused another chat when routing names it ${title}`, async () => {
+      const f = await stickyContinueFixture({
+        mode,
+        alternative,
+        shortReset: false,
+      })
+      if (!f.routing) throw new Error('Missing fixture routing')
+      f.routing.script.push(routingMain, {
+        refused: { code: 'account_limit_exhausted' },
+      })
+      expect(
+        (await f.run(false, 0, undefined, undefined, 'pi-other')).stopReason,
+      ).toBe('error')
+      f.routing.script.push(routingMain)
+      expect((await f.run()).stopReason).toBe('stop')
+      expect(f.sends).toEqual(Array(2).fill(routingMain.credential_id))
+      expect(f.overrides()).toEqual([])
+    })
+  }
+
+test('Pi without a wait: a refusal of extra usage still blocks the account that routing names', async () => {
+  let f: Awaited<ReturnType<typeof stickyContinueFixture>>
+  f = await stickyContinueFixture({
+    alternative: false,
+    shortReset: false,
+    useExtraUsage: true,
+    replies: [],
+    modelReply: () =>
+      Response.json(
+        { type: 'error', error: { type: 'rate_limit_error' } },
+        {
+          status: 429,
+          headers: {
+            'anthropic-ratelimit-unified-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-reset': String(f.reset / 1000),
+            'anthropic-ratelimit-unified-overage-status': 'rejected',
+          },
+        },
+      ),
+    usageReply: () =>
+      Response.json({
+        five_hour: { utilization: 1 },
+        seven_day: { utilization: 1 },
+        extra_usage: { is_enabled: true, used_credits: 1, monthly_limit: 10 },
+      }),
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingMain, routingMain, routingMain)
+  expect((await f.run()).stopReason).toBe('error')
+  expect((await f.run(false, 1)).stopReason).toBe('error')
+  expect(f.sends).toHaveLength(1)
+})
+
+/** Usage checks fail, so readings lag behind a refusal. */
+const failUsageChecks = () => new Response('{}', { status: 500 })
+
+for (const route of [true, false]) {
+  const title = `(CortexKit: ${route ? 'silent' : 'absent'})`
+  test(`Pi names the reset when every account was refused earlier ${title}`, async () => {
+    let failing = false
+    const f = await stickyContinueFixture({
+      mode: 'main-first',
+      shortReset: false,
+      route,
+      replies: ['proved-limit', 'proved-limit'],
+      usageReply: () => (failing ? failUsageChecks() : undefined),
+    })
+    f.routing?.script.push(routingMain, ...Array(8).fill('no-answer' as const))
+    await f.run(false, 0, undefined, undefined, 'pi-earlier')
+    expect(f.sends).toHaveLength(2)
+    failing = true
+    const refused = await f.run()
+    expect(f.sends).toHaveLength(2)
+    expect(refused.stopReason).toBe('error')
+    expect(refused.errorMessage).not.toContain('policy refused')
+    expect(refused.errorMessage).toMatch(/earliest reset is \d\d:\d\d UTC/)
+    expect(refused.errorMessage).toContain('Claude refused an earlier request')
+  })
+
+  test(`Pi sticky-balanced starts a message on the free account, not on one that refused another chat ${title}`, async () => {
+    let refuse = false
+    let failing = false
+    const f = await stickyContinueFixture({
+      shortReset: false,
+      route,
+      replies: [],
+      usageReply: () => (failing ? failUsageChecks() : undefined),
+      modelReply: (send) =>
+        refuse && f.sends[send - 1] === routingMain.credential_id
+          ? Response.json(
+              { type: 'error', error: { type: 'rate_limit_error' } },
+              {
+                status: 429,
+                headers: {
+                  'anthropic-ratelimit-unified-status': 'rejected',
+                  'anthropic-ratelimit-unified-5h-status': 'rejected',
+                  'anthropic-ratelimit-unified-5h-reset': String(
+                    f.reset / 1000,
+                  ),
+                },
+              },
+            )
+          : undefined,
+    })
+    f.routing?.script.push(...Array(40).fill('no-answer' as const))
+    // The first chat's login refuses it; the second chat was never refused.
+    const chats = ['pi-one', 'pi-two', 'pi-three', 'pi-four']
+    for (const chat of chats.slice(0, 2))
+      await f.run(false, 0, undefined, undefined, chat)
+    failing = true
+    refuse = true
+    for (const chat of ['pi-refused-1', 'pi-refused-2', 'pi-refused-3'])
+      await f.run(false, 1, undefined, undefined, chat)
+    expect(
+      f.sends.filter((login) => login === routingMain.credential_id).length,
+    ).toBeGreaterThan(0)
+    const before = f.sends.length
+    for (const chat of chats) {
+      const result = await f.run(false, 2, undefined, undefined, chat)
+      expect(result.stopReason).toBe('stop')
+    }
+    expect(f.sends.slice(before)).not.toContain(routingMain.credential_id)
+  })
+}
+
 for (const spent of [false, true])
   test(`Pi serves after the wait on an account whose extra usage was refused, and serves the next step (budget spent: ${spent})`, async () => {
     let f: Awaited<ReturnType<typeof stickyContinueFixture>>
@@ -4252,7 +4396,6 @@ test('Pi resumes an initial routing hold despite a confirmed blocker on the held
 })
 
 for (const answer of [
-  { name: 'failed login without a hold', choice: routingMain },
   {
     name: 'unoffered login',
     choice: { account_id: 'unoffered', credential_id: 'unoffered' },
@@ -4298,7 +4441,7 @@ for (const { custody, pollBlocked, paid } of [
     baseline.stopObserving()
     const f = await stickyContinueFixture(options)
     if (!f.routing) throw new Error('Missing fixture routing')
-    f.routing.script.push(f.main, f.main)
+    f.routing.script.push(f.main, 'no-answer')
     expect((await f.run()).stopReason).toBe(previous.stopReason)
     if (paid) expect(previous).toMatchObject({ stopReason: 'stop' })
     else expect(previous.stopReason).not.toBe('stop')

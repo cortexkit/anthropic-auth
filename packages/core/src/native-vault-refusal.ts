@@ -39,7 +39,9 @@ export function createNativeVaultNoRouteResponse(input: {
   // Refusals by Claude alone keep naming the reset that they came with.
   const unread =
     !input.providerBlockers?.length ||
-    input.providerBlockers.some((blocker) => blocker.provedBy)
+    input.providerBlockers.some(
+      ({ provedBy }) => provedBy && provedBy !== 'refusal',
+    )
       ? unreadUsage(snapshot, input.exhaustedIds ?? new Set(), modelId)
       : undefined
   const accounts = snapshot.accounts.filter(

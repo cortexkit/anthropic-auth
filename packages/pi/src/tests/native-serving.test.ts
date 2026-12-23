@@ -1423,13 +1423,13 @@ for (const refusedRoute of ['main', 'fallback'] as const) {
   })
 }
 
-test('Pi ordered walk keeps the quota policy error when its only login is refused', async () => {
+test('Pi ordered walk names the reset when its only login was refused earlier', async () => {
   const f = await confirmedOrderedRefusalFixture('main', true)
   expect((await f.send(1000)).errorMessage).toContain('HTTP 429')
   expect(f.sends).toEqual([f.refused])
   f.sends.length = 0
-  expect((await f.send(2000)).errorMessage).toBe(
-    'Pi native quota policy refused the OAuth route',
+  expect((await f.send(2000)).errorMessage).toMatch(
+    /The earliest reset is \d\d:\d\d UTC .*Claude refused an earlier request because the included limit was used up\./,
   )
   expect(f.sends).toEqual([])
 })

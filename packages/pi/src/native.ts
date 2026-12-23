@@ -663,11 +663,7 @@ export class PiNativeRuntime {
   ): Promise<PiNativeAttempt> {
     const background = intent === 'cachekeep'
     const heldChoice =
-      !background &&
-      resumeRoutingHold &&
-      (routingChoice?.hold || endedWait(routingChoice))
-        ? routingChoice
-        : undefined
+      !background && resumeRoutingHold ? routingChoice : undefined
     const runtime = await this.service()
     const snapshot = await runtime.read()
     const account = snapshot.accounts.find(
@@ -886,10 +882,7 @@ export class PiNativeRuntime {
   ): Promise<PiNativeAttempt | undefined> {
     // A rotated credential for a send under an accepted routing hold is still
     // that send's login, so it is admitted under the hold like authorize().
-    const heldChoice =
-      resumeRoutingHold && (routingChoice?.hold || endedWait(routingChoice))
-        ? routingChoice
-        : undefined
+    const heldChoice = resumeRoutingHold ? routingChoice : undefined
     const runtime = await this.service()
     const policy = requestPolicy(
       routeId,
@@ -1195,6 +1188,36 @@ export class PiNativeRuntime {
       routingChoice,
       quota,
     )
+  }
+
+  /** The included limit that Claude's own refusal of this login named. */
+  confirmedLimit(account: NativeAccountView, model: string | undefined) {
+    return this.confirmedRefusals.blocker(
+      confirmedRefusalLogin(account),
+      model,
+      account.quota,
+    )
+  }
+
+  /**
+   * Every login that an included limit keeps from serving, for a refusal that
+   * names the reset: `usedUpAccounts` and, with extra usage off, the logins
+   * that Claude refused earlier in this process.
+   */
+  limitedAccounts(snapshot: NativeAccountSnapshot, model: string | undefined) {
+    const limited = new Map<string, StickyQuotaBlocker>(
+      this.usedUpAccounts(snapshot, model),
+    )
+    if (getUseExtraUsage(snapshot.policyStorage)) return limited
+    for (const account of snapshot.accounts) {
+      if (account.type !== 'oauth' || !nativeAccountCanServe(account)) continue
+      const limit = this.confirmedLimit(account, model)
+      const known = limited.get(account.id)
+      // The login can serve only after the later reset.
+      if (limit && !(known?.resetAt && known.resetAt >= limit.resetAt))
+        limited.set(account.id, { ...limit, provedBy: 'refusal' })
+    }
+    return limited
   }
 
   confirmedQuotaBlocked(

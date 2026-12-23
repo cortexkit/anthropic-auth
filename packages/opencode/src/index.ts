@@ -232,6 +232,7 @@ import {
   primeAccountEvidence,
   primeAccountMatches,
   protectFallbackCreditResponse,
+  provedLimitWindows,
   type QuotaAccountSummary,
   type QuotaEntry,
   QuotaManager,
@@ -11592,18 +11593,33 @@ const anthropicAuthPlugin = async (
                 }
                 const reopenedLogins = new Set<string>()
                 /**
-                 * Whether routing let this request wait and then named the
-                 * login, so limits recorded before that answer don't block it.
-                 * A second refusal is new: a request takes each login back only
-                 * once.
+                 * Whether this request can still take the named login back
+                 * although limits are on record for it: routing knows them and
+                 * named it. A second refusal is new, so a request takes each
+                 * login back only once.
                  */
                 function reopens(advice: RoutingChoice) {
                   return (
-                    advice.endedWait === true &&
                     !advice.hold &&
                     !reopenedLogins.has(
                       `${advice.account_id} ${advice.credential_id}`,
                     )
+                  )
+                }
+                /** A 200 is a stream that began with a rate limit error. */
+                function provesUsedUpLimit(
+                  { status, headers }: Pick<Response, 'status' | 'headers'>,
+                  account: NativeAccountView,
+                  storage: AccountStorage,
+                ) {
+                  return (
+                    (status === 429 || status === 200) &&
+                    provedLimitWindows(
+                      headers,
+                      routingAccountQuota(account, storage),
+                      routingModelId,
+                      runtimeNow(),
+                    ).windows.length > 0
                   )
                 }
                 function rememberReopened(advice: RoutingChoice) {
@@ -11639,7 +11655,10 @@ const anthropicAuthPlugin = async (
                   hasSharedRouting()
                 ) {
                   const routingSessionId = sessionId
-                  const refused = new Map<string, Headers>()
+                  const refused = new Map<
+                    string,
+                    Pick<Response, 'status' | 'headers'>
+                  >()
                   const revisited = new Set<string>()
                   const unavailable = new Set<string>()
                   let triedSharedAccount = false
@@ -11659,7 +11678,7 @@ const anthropicAuthPlugin = async (
                         ))
                     )
                       return true
-                    const responseHeaders = refused.get(account.id)
+                    const responseHeaders = refused.get(account.id)?.headers
                     const quota = routingAccountQuota(
                       account,
                       snapshot.policyStorage,
@@ -11830,18 +11849,46 @@ const anthropicAuthPlugin = async (
                           : await keepAccount(pick.snapshot, pick.assignment)
                       if (!advice && !kept) return
                       const { account, snapshot } = kept ?? pick
-                      const reopened = !!advice && !!account && reopens(advice)
-                      const advisedUsage = reopened
-                        ? undefined
-                        : foregroundQuota(
-                            account,
-                            snapshot.policyStorage,
-                            routingModelId,
-                            account?.quota,
-                            routingSessionId,
-                          )
+                      const recordedUsage = foregroundQuota(
+                        account,
+                        snapshot.policyStorage,
+                        routingModelId,
+                        account?.quota,
+                        routingSessionId,
+                      )
                       const advisedLogin =
                         account && confirmedRefusalLogin(account)
+                      const ownRefusal = account && refused.get(account.id)
+                      // Without a wait, routing's answer outweighs only used-up
+                      // included limits, never a refusal of extra usage.
+                      const limitOnRecord =
+                        !!account &&
+                        !recordedUsage?.blocked &&
+                        !(
+                          advisedLogin &&
+                          overageRefusedThisRequest
+                            .get(trace)
+                            ?.has(advisedLogin)
+                        ) &&
+                        (ownRefusal
+                          ? provesUsedUpLimit(
+                              ownRefusal,
+                              account,
+                              snapshot.policyStorage,
+                            )
+                          : (lastRefuser !== undefined &&
+                              blockedOnRetry(account, snapshot)) ||
+                            (account.id === 'main' &&
+                              providerRestriction?.exhausted === true))
+                      const reopened =
+                        !!advice &&
+                        !!account &&
+                        reopens(advice) &&
+                        (advice.endedWait || limitOnRecord)
+                      const advisedUsage =
+                        reopened && advice?.endedWait
+                          ? undefined
+                          : recordedUsage
                       if (
                         account?.id === 'main' &&
                         providerRestriction &&
@@ -11933,7 +11980,11 @@ const anthropicAuthPlugin = async (
                       countSessionRequest()
                       triedSharedAccount = true
                       if (refused.has(account.id)) revisited.add(account.id)
-                      if (advice && reopened && lastRefuser !== undefined)
+                      if (
+                        advice &&
+                        reopened &&
+                        (lastRefuser !== undefined || !advice.endedWait)
+                      )
                         rememberReopened(advice)
                       let response: Response
                       try {
@@ -12014,7 +12065,7 @@ const anthropicAuthPlugin = async (
                         return response
                       }
                       judged.add(response)
-                      refused.set(account.id, response.headers)
+                      refused.set(account.id, response)
                       requestRouting.refusedOAuth.add(account.id)
                       lastRefuser = account.id
                       refusal.keep(response, account.id === 'main')
@@ -12030,7 +12081,7 @@ const anthropicAuthPlugin = async (
                     async afterRefusal(id, response) {
                       if (!replayableRequest || judged.has(response)) return
                       judged.add(response)
-                      refused.set(id, response.headers)
+                      refused.set(id, response)
                       try {
                         return await consult(id)
                       } catch (error) {
@@ -13109,11 +13160,18 @@ const anthropicAuthPlugin = async (
                                   retryAdvice.hold.retry_after_ms,
                                 )
                               }
+                              // Routing knows which limits are used up, so
+                              // its answer outweighs the readings here. This
+                              // path sends only one replacement per request.
                               if (
-                                reopens(retryAdvice) ||
-                                (!retryAdvice.hold &&
-                                  !failed &&
-                                  !retryQuotaBlocked(account, snapshot))
+                                !retryAdvice.hold &&
+                                (!failed ||
+                                  retryAdvice.endedWait ||
+                                  provesUsedUpLimit(
+                                    inspected.response,
+                                    account,
+                                    snapshot.policyStorage,
+                                  ))
                               )
                                 advisedAccountId = account.id
                             }

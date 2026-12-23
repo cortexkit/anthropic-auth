@@ -750,9 +750,10 @@ export function createNativeAnthropicSource(
     readonly login?: string
     readonly routingWaitUntilMs: number
     readonly scopeKey: string
-    // Routing named this login after a wait for an account, so refusals and
-    // readings recorded before that answer don't count against the send.
-    readonly reopened?: true
+    // Routing named this login although limits are on record for it, and they
+    // don't count against the send: every limit after a wait for an account,
+    // but without one only a used-up included limit.
+    readonly reopened?: 'after wait' | 'included limit'
     // The host attempt that claimed the hold at final admission.
     claimedBy?: string
     // Set once the claiming send is handed to the host. The hold then admits
@@ -815,8 +816,8 @@ export function createNativeAnthropicSource(
     chains?.delete(chainKey(chain))
     if (chains?.size === 0) routingReservations.delete(chain.sessionID)
   }
-  // Logins a request already took back after a wait for an account. A second
-  // refusal is new, so the same request doesn't take them back again.
+  // Logins a request already took back on routing's word. A second refusal is
+  // new, so the same request doesn't take them back again.
   const reopenedLogins = new Map<string, Map<string, RoutingLogin[]>>()
   const wasReopened = (chain: RequestChain, account: RoutingLogin) =>
     reopenedLogins
@@ -1517,9 +1518,8 @@ export function createNativeAnthropicSource(
     )
   }
   /**
-   * Whether the login was taken back after a wait for an account, so limits
-   * recorded before that don't count. Credential lookup and final admission
-   * must agree on it.
+   * Which limits on record don't count, because this send takes the login back
+   * on routing's word. Credential lookup and final admission must agree on it.
    */
   const reopenedAdmission = (
     scope: RequestScope & RequestChain,
@@ -1529,9 +1529,10 @@ export function createNativeAnthropicSource(
     attemptId: string | undefined,
     underHold: boolean,
   ) =>
-    reservationFor(scope)?.reopened === true &&
-    (underHold ||
-      hasRoutingReservation(scope, account, modelID, login, attemptId))
+    underHold ||
+    hasRoutingReservation(scope, account, modelID, login, attemptId)
+      ? reservationFor(scope)?.reopened
+      : undefined
   /**
    * `reservation` names the model the request was authorized for, when body
    * rewriting sends a different one, and the send asking at final admission.
@@ -2261,7 +2262,7 @@ export function createNativeAnthropicSource(
         send?.login,
       )
     const extraRules = underHold ? undefined : scope.extraSend
-    const reopened =
+    const afterWait =
       !!account &&
       sameLogin &&
       reopenedAdmission(
@@ -2271,11 +2272,11 @@ export function createNativeAnthropicSource(
         send?.login ?? confirmedRefusalLogin(account),
         reservation?.attemptId,
         underHold,
-      )
+      ) === 'after wait'
     const usesExtra =
       account &&
       sameLogin &&
-      !reopened &&
+      !afterWait &&
       !scope.extraSend &&
       extraUsageFor(scope, account, current, modelID)
     if (
@@ -2283,7 +2284,7 @@ export function createNativeAnthropicSource(
       account.type !== route ||
       !eligible(account, current, modelID, scope, extraRules) ||
       (send && isRemoved(scope, send.routingLogin)) ||
-      (!reopened && overageBlocker(account, current, modelID)) ||
+      (!afterWait && overageBlocker(account, current, modelID)) ||
       (!usesExtra &&
         !underHold &&
         confirmedBlocker(
@@ -3094,8 +3095,11 @@ export function createNativeAnthropicSource(
             (row) =>
               !isLastRefuser(row) &&
               (eligibleSubscription(row, snapshot) ||
-                (advice?.endedWait === true &&
-                  routingChoiceMatches(advice, row))),
+                (!!advice &&
+                  !advice.hold &&
+                  routingChoiceMatches(advice, row) &&
+                  (advice.endedWait === true ||
+                    !overageBlocker(row, snapshot, modelID)))),
           )
         ) {
           streakMigration = false
@@ -3195,18 +3199,32 @@ export function createNativeAnthropicSource(
           const supportedHold =
             !advice.hold ||
             (input.phase === 'retry' && !!account && isLastRefuser(account))
-          // Routing let this request wait and then named the login, so what this
-          // host recorded before that answer doesn't block it.
+          // Routing named a login that this host would leave because of limits
+          // on record. Routing knows those limits, so its answer counts. When the
+          // reset is near enough to hold for, the login isn't left, and only the
+          // end of a wait skips that hold. Without a wait, a refusal of extra
+          // usage still blocks.
+          const overageRefused =
+            account && overageBlocker(account, snapshot, modelID)
+          const justRefused =
+            input.phase === 'retry' && !!account && isLastRefuser(account)
           const reopened =
-            !!account &&
+            account &&
             !advice.hold &&
-            advice.endedWait === true &&
-            ((input.phase === 'retry' && isLastRefuser(account)) ||
-              !!overageBlocker(account, snapshot, modelID) ||
-              (!!confirmedBlocker(input, account, modelID, true) &&
+            !wasReopened(input, account) &&
+            (justRefused ||
+              overageRefused ||
+              (confirmedBlocker(input, account, modelID, true) &&
                 !extraUsageFor(input, account, snapshot, modelID)) ||
-              (input.phase === 'retry' && !!blockerFor(account))) &&
-            !wasReopened(input, account)
+              (input.phase === 'retry' && blockerFor(account)))
+              ? advice.endedWait
+                ? ('after wait' as const)
+                : !overageRefused &&
+                    (!justRefused ||
+                      (proved && proved.holdUntilMs === undefined))
+                  ? ('included limit' as const)
+                  : undefined
+              : undefined
           const implicitHoldUntil =
             !reopened &&
             continueFrom &&
@@ -3218,8 +3236,7 @@ export function createNativeAnthropicSource(
             account && !reopened && isLastRefuser(account)
               ? retainDelay(account)
               : undefined
-          const overageDenied =
-            account && !reopened && overageBlocker(account, snapshot, modelID)
+          const overageDenied = !reopened && overageRefused
           if (overageDenied) refusedRoutingPick = true
           const acceptsRoutingPick = (pick: NativeAccountView) => {
             if (
@@ -3295,7 +3312,7 @@ export function createNativeAnthropicSource(
                   login: confirmedRefusalLogin(account),
                   routingWaitUntilMs: Date.now(),
                   scopeKey: key({ ...input, modelID }, account.id),
-                  reopened: true,
+                  reopened,
                 })
                 // The host resends at once on the login that just refused only
                 // as a hold; naming the login would add the host's own delay.
@@ -4138,7 +4155,7 @@ export function createNativeAnthropicSource(
       // is checked as that attempt's first send was.
       const underHold = !!account && heldExtraSend(scope, account, modelID)
       const extraRules = underHold ? undefined : extraSend
-      const reopened =
+      const afterWait =
         !!account &&
         reopenedAdmission(
           scope,
@@ -4147,16 +4164,16 @@ export function createNativeAnthropicSource(
           confirmedRefusalLogin(account),
           heldClaim,
           underHold,
-        )
+        ) === 'after wait'
       const usesExtra =
         account &&
-        !reopened &&
+        !afterWait &&
         !extraSend &&
         extraUsageFor(scope, account, snapshot, modelID)
       if (
         !account ||
         !eligible(account, snapshot, modelID, scope, extraRules) ||
-        (!reopened && overageBlocker(account, snapshot, modelID)) ||
+        (!afterWait && overageBlocker(account, snapshot, modelID)) ||
         (!usesExtra &&
           !underHold &&
           confirmedBlocker(

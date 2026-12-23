@@ -4975,6 +4975,23 @@ describe('OC1 a wait for an account with extra usage refused', () => {
       expect(f.served).toHaveLength(3)
     })
 
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    test(`${mode} without a wait, a refusal of extra usage still blocks the account that routing names`, async () => {
+      const f = await setup(mode)
+      f.answers.push(
+        () => main,
+        () => main,
+        () => main,
+      )
+      expect(await f.send('oc1-extra-named').catch(() => 'refused')).not.toBe(
+        200,
+      )
+      expect(await f.send('oc1-extra-other').catch(() => 'refused')).not.toBe(
+        200,
+      )
+      expect(f.served).toHaveLength(1)
+    })
+
   test("a request does not pass a limit with the answer to another request's wait", async () => {
     const f = await setup('main-first')
     const session = 'oc1-extra-overlap'

@@ -1961,11 +1961,11 @@ describe('Pi shared routing relay', () => {
     async (mode) => {
       const f = await fixture('normal', false, mode)
       let accountId = fixtureAccountIdentity('warm')
+      let asks = 0
       globals[routingKey] = () => ({
-        accountFor: async () => ({
-          account_id: accountId,
-          credential_id: 'local',
-        }),
+        // Silent after the refusal, so the local order chooses the retry.
+        accountFor: async () =>
+          ++asks > 2 ? null : { account_id: accountId, credential_id: 'local' },
       })
       try {
         expect((await f.send().result()).stopReason).toBe('stop')

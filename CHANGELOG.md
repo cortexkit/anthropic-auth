@@ -22,6 +22,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - A lane start from `/claude` that falls back to a paid API key now sends at most one output token on OpenCode 1 and OpenCode 2 instead of paying for a full reply, and on OpenCode 2 an empty reply to it ends the turn with "Cache warm-up finished." instead of sending more paid requests.
 - When Claude reports an error in the middle of a reply and leaves the connection open, the plugin now closes that connection at once. Before, it stayed open for a while. Thanks to @iceteaSA (#1113).
 - When CortexKit chooses the Claude login and every login that a task may use reaches its limit in the middle of the task, the task now waits while a saved reset is being used, and then goes on by itself. Before, the task stopped. OpenCode 1 and OpenCode 2 wait up to 4 minutes, Pi waits until CortexKit answers, and stopping the reply ends the wait at once. Pi shows "Every Claude account is at its limit. Waiting up to a minute for a saved reset."
+- When CortexKit chooses the Claude login and names one that was refused moments before, for example because a saved reset has just finished, the plugin now uses it instead of moving to another login or ending the task. Pi with `sticky-balanced` no longer ends a message on a used-up login while another one is free, and when every login is used up, Pi names the time of the reset instead of "Pi native quota policy refused the OAuth route".
 
 ## 2.29.0
 

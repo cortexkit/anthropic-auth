@@ -705,11 +705,11 @@ describe('OC1 shared routing relay', () => {
         'ses_relay_oc1_warm_retry',
       )
       let accountId = syntheticFallbackAccountUuid(1)
+      let asks = 0
       setRouting(() => ({
-        accountFor: async () => ({
-          account_id: accountId,
-          credential_id: 'local',
-        }),
+        // Silent after the refusal, so the local order chooses the retry.
+        accountFor: async () =>
+          ++asks > 2 ? null : { account_id: accountId, credential_id: 'local' },
       }))
       const payload = {
         model: 'claude-fable-5-2',
@@ -1640,7 +1640,7 @@ describe('OC1 shared routing relay', () => {
     ['main-first', 'paid backup without provider wait'],
     ['fallback-first', 'paid backup without provider wait'],
   ] as const) {
-    test(`${mode} preselection skips paid fallback after overridden advice (${quotaMode})`, async () => {
+    test(`${mode} preselection skips paid fallback after routing named main (${quotaMode})`, async () => {
       const f = await fixture(quotaMode, undefined, undefined, mode)
       const accountFor = mock(async () => ({
         account_id: syntheticMainAccountUuid,
@@ -1654,12 +1654,7 @@ describe('OC1 shared routing relay', () => {
       const response = await f.send()
       await response.text()
       expect(accountFor).toHaveBeenCalledTimes(1)
-      if (quotaMode === 'paid backup with provider wait') {
-        expect(response.status).toBe(429)
-        expect(f.sends).toEqual([])
-      } else {
-        expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
-      }
+      expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
     })
   }
 
@@ -1681,11 +1676,14 @@ describe('OC1 shared routing relay', () => {
       }))
       const response = await f.send()
       expect(asks).toBe(2)
-      expect(response.status).toBe(advised ? 429 : 200)
+      expect(response.status).toBe(200)
       await response.text()
       expect(f.sends).toEqual(
         advised
-          ? ['Bearer sk-ant-oat01-main-access']
+          ? [
+              'Bearer sk-ant-oat01-main-access',
+              'Bearer sk-ant-oat01-main-access',
+            ]
           : ['Bearer sk-ant-oat01-main-access', 'Bearer paid-key'],
       )
     },
@@ -2685,6 +2683,35 @@ describe('OC1 shared routing relay', () => {
       expect(f.sends).toEqual([mainBearer])
     })
   }
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    test(`${mode} uses the refused account that routing names again at once, once per request`, async () => {
+      const f = await fixture(
+        'normal',
+        () =>
+          new Response('{"type":"error","error":{"type":"rate_limit_error"}}', {
+            status: 429,
+            headers: {
+              'anthropic-ratelimit-unified-status': 'rejected',
+              'anthropic-ratelimit-unified-5h-status': 'rejected',
+              'anthropic-ratelimit-unified-5h-reset': String(
+                Math.floor(Date.now() / 1000) + 3600,
+              ),
+            },
+          }),
+        undefined,
+        mode,
+      )
+      setRouting(() => ({
+        accountFor: async () => ({
+          account_id: syntheticMainAccountUuid,
+          credential_id: 'local',
+        }),
+      }))
+      expect((await f.send()).status).toBe(429)
+      expect(f.sends.slice(0, 2)).toEqual([mainBearer, mainBearer])
+      expect(f.sends.slice(2)).not.toContain(mainBearer)
+    })
 
   test('main-first takes an account back only once per request', async () => {
     const main = {

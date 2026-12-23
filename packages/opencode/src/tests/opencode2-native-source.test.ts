@@ -2757,7 +2757,7 @@ describe('OC2 shared routing relay', () => {
     ['unknown reset', undefined],
     ['reset past budget', 3_600_000],
   ] as const)(
-    'row A sticky-balanced overrides a scripted failed login with %s',
+    'row A sticky-balanced sends again on the scripted failed login with %s',
     async (_label, interval) => {
       const f = await provedRetry()
       f.warm()
@@ -2777,10 +2777,10 @@ describe('OC2 shared routing relay', () => {
         started_at_ms: f.now,
         ...(reset !== undefined && { resets_at_ms: reset }),
       })
-      expect(f.overrides()).toHaveLength(1)
-      expect(f.relay.shouldReport(f.input.sessionID)).toBe(false)
+      expect(f.overrides()).toEqual([])
+      expect(f.relay.shouldReport(f.input.sessionID)).toBe(true)
       expect((await f.send()).headers.get('authorization')).toBe(
-        'Bearer sk-ant-oat01-oauth:anthropic:work',
+        'Bearer sk-ant-oat01-oauth:anthropic',
       )
     },
   )
@@ -2811,12 +2811,22 @@ describe('OC2 shared routing relay', () => {
       f.input,
       fiveHourRefusal(),
     )
-    expect(await f.retry()).toEqual({ retry: false })
-    expect(response.status).toBe(429)
+    // Routing's word counts once; the second refusal then ends the turn.
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
     expectContinue(f, { limit_window: 'five_hour' }, [defaultLogin])
+    expect(f.overrides()).toEqual([])
+    f.script(defaultLogin)
+    const again = await f.host.response(
+      await f.send(),
+      429,
+      f.input,
+      fiveHourRefusal(),
+    )
+    expect(await f.retry(2)).toEqual({ retry: false })
+    expect([response.status, again.status]).toEqual([429, 429])
     expect(f.overrides()).toHaveLength(1)
     expect(f.relay.shouldReport(f.input.sessionID)).toBe(false)
-    expect(f.authorize).toHaveBeenCalledTimes(1)
+    expect(f.authorize).toHaveBeenCalledTimes(2)
   })
 
   test.each(['hold', 'migrate', 'refuse'] as const)(
@@ -2900,7 +2910,7 @@ describe('OC2 shared routing relay', () => {
     'blockerFor',
     'hold on another login',
   ] as const)(
-    'row A sticky-balanced rejects a continue answer for %s',
+    'row A sticky-balanced judges a continue answer naming another login (%s)',
     async (reason) => {
       const f = await provedRetry({
         unavailableSpare: reason === 'unoffered',
@@ -2947,6 +2957,15 @@ describe('OC2 shared routing relay', () => {
         )
       const reset = f.now + 5_000
       await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+      if (reason === 'confirmedBlocker' || reason === 'blockerFor') {
+        // Routing knows the used-up limits of the login it names.
+        expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+        expect(f.overrides()).toEqual([])
+        expect((await f.send()).headers.get('authorization')).toBe(
+          'Bearer sk-ant-oat01-oauth:anthropic:work',
+        )
+        return
+      }
       expect(await f.retry()).toEqual({
         retry: true,
         delay: stickyRetryAfterWithJitter(f.input.sessionID, 5) * 1000,
@@ -3530,7 +3549,20 @@ describe('OC2 shared routing relay', () => {
     })
 
     test('the next request of the session does not pass a limit because of an earlier wait', async () => {
-      const f = await provedRetry({ pauses: pauses() })
+      const f = await provedRetry({
+        pauses: pauses(),
+        useExtraUsage: true,
+        quotaFor: (id, now) => ({
+          ...usedUp(id, now),
+          five_hour: { usedPercent: 1, remainingPercent: 99, checkedAt: now },
+          extraUsage: {
+            used: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+            limit: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+            exhausted: true,
+          },
+        }),
+      })
+      f.readQuota()
       await refuse(f)
       f.scriptAll([full(f), defaultLogin])
       expect(await f.retry()).toEqual({ retry: true, delay: 0 })
@@ -3539,6 +3571,7 @@ describe('OC2 shared routing relay', () => {
       f.script(defaultLogin)
       await f.host.response(await f.host.send(other), 429, other, {
         ...fiveHourRefusal(f.now + 3_600_000),
+        'anthropic-ratelimit-unified-overage-status': 'rejected',
       })
       f.script(defaultLogin)
       expect((await f.send()).headers.get('authorization')).toBe(
@@ -3594,6 +3627,63 @@ describe('OC2 shared routing relay', () => {
         expect(f.overrides()).toEqual([])
       },
     )
+
+    test.each(['sticky-balanced', 'main-first'] as const)(
+      'the refused account that routing names again at once is used, once per request (%s)',
+      async (mode) => {
+        const f = await provedRetry({ mode, pauses: pauses() })
+        await refuse(f)
+        f.script(defaultLogin)
+        expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+        const again = await f.send()
+        expect(again.headers.get('authorization')).toBe(
+          f.first.headers.get('authorization'),
+        )
+        expect(f.overrides()).toEqual([])
+        await refuse(f, again)
+        f.script(defaultLogin)
+        expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
+        expect((await f.send()).headers.get('authorization')).toBe(
+          `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+        )
+        expect(f.overrides()).toHaveLength(1)
+      },
+    )
+
+    test('an account that refused another session is used when routing names it, but not after a refusal of extra usage', async () => {
+      const f = await provedRetry({
+        useExtraUsage: true,
+        quotaFor: (id, now) => ({
+          ...usedUp(id, now),
+          five_hour: { usedPercent: 1, remainingPercent: 99, checkedAt: now },
+          extraUsage: {
+            used: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+            limit: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+            exhausted: true,
+          },
+        }),
+      })
+      f.readQuota()
+      await refuse(f)
+      const send = (sessionID: string) => {
+        f.script(defaultLogin)
+        return f.host.send({ ...f.input, sessionID })
+      }
+      const other = { ...f.input, sessionID: 'ses_named_one' }
+      const named = await send(other.sessionID)
+      expect(named.headers.get('authorization')).toBe(
+        f.first.headers.get('authorization'),
+      )
+      expect(f.overrides()).toEqual([])
+      await f.host.response(named, 429, other, {
+        ...fiveHourRefusal(f.now + 3_600_000),
+        'anthropic-ratelimit-unified-overage-status': 'rejected',
+      })
+      expect(
+        (await send('ses_named_two')).headers.get('authorization'),
+      ).not.toBe(f.first.headers.get('authorization'))
+      expect(f.overrides()).toHaveLength(1)
+    })
 
     const endings = {
       'the user stops the run': (f) => f.host.interruptRun(),
@@ -8859,14 +8949,24 @@ describe('OC2 installed quota reroutes', () => {
       const request = await host.send(fable)
       expect(request.headers.get('authorization')).toBe(vaultBearer(main))
       if (condition === 'warm') expect(asks.at(-1)?.warm_credential).toBe(spare)
-      await host.response(request, 429, fable, {
+      const limit = {
         'anthropic-ratelimit-unified-7d-utilization': '0.64',
         'anthropic-ratelimit-unified-7d_fable-utilization': '1',
         'anthropic-ratelimit-unified-7d_fable-status': 'rejected',
         'anthropic-ratelimit-unified-7d_fable-reset': String(
           Math.floor(Date.now() / 1000) + 86_400,
         ),
+      }
+      await host.response(request, 429, fable, limit)
+      // Routing names the refused account again, which counts only once.
+      const attempt = condition === 'already refused' ? 2 : 1
+      expect(await host.retry(false, fable, undefined, 1234, attempt)).toEqual({
+        retry: true,
+        delay: 0,
       })
+      const again = await host.send(fable)
+      expect(again.headers.get('authorization')).toBe(vaultBearer(main))
+      await host.response(again, 429, fable, limit)
       const previousAskCount = asks.length
       const records: LogTestRecord[] = []
       const previousLogLevel = getLogLevel()
@@ -8879,13 +8979,7 @@ describe('OC2 installed quota reroutes', () => {
         setLogLevel(previousLogLevel)
       })
       expect(
-        await host.retry(
-          false,
-          fable,
-          undefined,
-          1234,
-          condition === 'already refused' ? 2 : 1,
-        ),
+        await host.retry(false, fable, undefined, 1234, attempt + 1),
       ).toEqual({ retry: true, delay: 0 })
       const retry = await host.send(fable)
       expect(retry.headers.get('authorization')).toBe(
@@ -9074,7 +9168,7 @@ describe('OC2 installed quota reroutes', () => {
   })
 
   test.each([false, true])(
-    'vault: a retry skips another account with confirmed exhaustion (shared advice: %s)',
+    'vault: a retry skips another account with confirmed exhaustion, unless routing names it (shared advice: %s)',
     async (sharedAdvice) => {
       const fixture = await vaultRetryPool('fallback-first')
       const host = await retryHost(source(fixture.runtime, fixture.paths))
@@ -9092,7 +9186,9 @@ describe('OC2 installed quota reroutes', () => {
       }
       expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
       const second = await host.send()
-      expect(second.headers.get('authorization')).toBe(vaultBearer(spare))
+      expect(second.headers.get('authorization')).toBe(
+        vaultBearer(sharedAdvice ? main : spare),
+      )
       await host.response(second, 200)
     },
   )
@@ -15127,7 +15223,7 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
   )
 
   test.each([true, false])(
-    'OC2 overrides shared routing advice for a refused login (alternate: %s)',
+    'OC2 still sends when shared routing names the refused login (alternate: %s)',
     async (alternate) => {
       const fixture = await (alternate ? vaultWithFallback() : vault())
       waitRecorder(() => ({
@@ -15143,13 +15239,12 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
         weeklyRejected(wholeSecond() + 3 * 60 * 60_000),
       )
       const other = { ...scope, sessionID: 'sess_advised_quota' }
-      if (!alternate) {
-        await expect(host.send(other)).rejects.toThrow('This turn has stopped.')
-        return
-      }
       const next = await host.send(other)
-      expect(next.headers.get('authorization')).toBe(
-        'Bearer sk-ant-oat01-oauth:anthropic:work',
+      // Without a second login, the fixture's vault hands out a newer token.
+      expect(next.headers.get('authorization')).toMatch(
+        alternate
+          ? /^Bearer sk-ant-oat01-oauth:anthropic$/
+          : /^Bearer sk-ant-oat01-vault-\d+$/,
       )
     },
   )

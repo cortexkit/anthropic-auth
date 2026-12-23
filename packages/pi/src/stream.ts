@@ -3773,8 +3773,8 @@ type PiRoutingState = {
   unsentKeptLogin?: string
   attemptedPaid?: Set<string>
   askedInStream?: boolean
-  // Logins this request took back after a wait for an account. A second
-  // refusal is new, so the request doesn't take them back again.
+  // Logins this request took back on routing's word. A second refusal is new,
+  // so the request doesn't take them back again.
   reopenedLogins?: Set<string>
   recordHeldFailure?: (
     response: Response,
@@ -3912,17 +3912,20 @@ async function executeWithFallback(
     options.refusedKeptLogin === piTriedLoginKey(account) ||
     (sharedRouting && removedLogins()?.has(piRoutingLoginKey(account)))
   /**
-   * Whether routing let this request wait and then named the login, so limits
-   * this host recorded before that answer don't block it. A request takes each
-   * login back this way only once.
+   * Whether routing's answer outweighs the limits this host has on record for
+   * the login: every one after a wait, but without a wait only a used-up
+   * included limit, never a refusal of extra usage. A request takes each login
+   * back this way only once.
    */
   const reopens = (choice: RoutingChoice, account: NativeAccountView) =>
     !sdkWarm &&
     !options.laneStart &&
     !choice.hold &&
-    choice.endedWait === true &&
     routingChoiceMatches(choice, account) &&
-    !routingState.reopenedLogins?.has(piRoutingLoginKey(account))
+    !routingState.reopenedLogins?.has(piRoutingLoginKey(account)) &&
+    (choice.endedWait === true ||
+      !native.foregroundQuota(account, snapshot, options.model.id, choice)
+        ?.blocked)
   /**
    * The admission past those limits, for one send on the login. Without such a
    * limit there is nothing to pass, unless the login just refused this request.
@@ -5004,6 +5007,47 @@ async function executeWithFallback(
           }),
         )
       : undefined
+    /** The wait for the reset that Claude's refusal of the login named. */
+    const refusalHold = (id: string) => {
+      const account = accountView(id)
+      const limit = account && native.confirmedLimit(account, options.model.id)
+      const now = Date.now()
+      return limit
+        ? decideStickyQuotaFailure({
+            quota: {
+              source: 'poll',
+              checkedAt: now,
+              seven_day: {
+                usedPercent: 100,
+                remainingPercent: 0,
+                checkedAt: now,
+                resetsAt: new Date(limit.resetAt).toISOString(),
+              },
+            },
+            sessionId,
+            holdUntil: sessionCacheActivity.holdUntil(
+              sessionId,
+              id,
+              now,
+              getMaxSameAccountWait(storage),
+            ),
+            now,
+          })
+        : undefined
+    }
+    // A usage reading can lag behind a refusal, so a login can look free that
+    // the send's own policy then rejects, and the message would end there. Keep
+    // such a login only when its reset is near enough to wait for.
+    const rejected = new Set<string>()
+    if (!placedAccountId && !sdkWarm && !options.laneStart)
+      for (const { id, quota } of routes.allRoutes)
+        if (
+          !(await sendAdmits(id)) &&
+          proactiveQuotaDecision(id, quota)?.action !== 'hold' &&
+          refusalHold(id)?.action !== 'hold'
+        )
+          rejected.add(id)
+    const usedUpAccountIds = new Set([...routes.usedUpAccountIds, ...rejected])
     let resolution = await router.resolve({
       sessionId,
       family,
@@ -5020,16 +5064,21 @@ async function executeWithFallback(
               order: route.order,
               quota: route.quota ?? { kind: 'unknown' as const },
             }))
-        : incompleteQuotaPool && !routes.usedUpAccountIds.size
+        : incompleteQuotaPool && !usedUpAccountIds.size
           ? []
           : routes.candidates,
       retainAccountIds: placedAccountId
         ? new Set([placedAccountId])
         : routes.retainAccountIds,
-      usedUpAccountIds: routes.usedUpAccountIds,
+      usedUpAccountIds,
       ...(placedAccountId
         ? { routingAccountId: placedAccountId }
-        : { excludeAccountIds }),
+        : {
+            excludeAccountIds:
+              excludeAccountIds || rejected.size
+                ? new Set([...(excludeAccountIds ?? []), ...rejected])
+                : undefined,
+          }),
       accountIdentities: vaultAccountIdentities(),
       storage,
       inputBytes: initialInputBytes,
@@ -5039,7 +5088,14 @@ async function executeWithFallback(
     }
     const again = resolution ? undefined : await chooseAgainIfFreed()
     if (again) return again
-    if (!resolution && incompleteQuotaPool) {
+    if (
+      !resolution &&
+      incompleteQuotaPool &&
+      !(
+        rejected.size &&
+        routes.allRoutes.every((route) => rejected.has(route.id))
+      )
+    ) {
       const error = new Error(
         'Sticky-balanced routing is waiting for current OAuth quota snapshots',
       )
@@ -5053,12 +5109,12 @@ async function executeWithFallback(
       const waitForReset = getWaitForReset(storage) && !advice
       if (
         (options.laneStart || sdkWarm) &&
-        native.usedUpAccounts(snapshot, options.model.id).size
+        native.limitedAccounts(snapshot, options.model.id).size
       )
         throw new PiNativeQuotaPolicyRefusal()
       if (snapshot.mode === 'claustrum') {
         const current = await vaultRefusalSnapshot()
-        const usedUp = native.usedUpAccounts(current, options.model.id)
+        const usedUp = native.limitedAccounts(current, options.model.id)
         return createNativeVaultNoRouteResponse({
           snapshot: current,
           modelId: options.model.id,
@@ -5070,7 +5126,7 @@ async function executeWithFallback(
           waitForReset,
         })
       }
-      const usedUp = native.usedUpAccounts(snapshot, options.model.id)
+      const usedUp = native.limitedAccounts(snapshot, options.model.id)
       const unread = unreadUsage(
         quotaManager.withQuotaErrors(snapshot),
         usedUp,
@@ -5409,9 +5465,13 @@ async function executeWithFallback(
           advice,
         )
       }
-      const proactiveHold =
-        !placedAccountId && proactiveQuotaDecision(route.id, route.quota)
-      if (proactiveHold && proactiveHold.action === 'hold')
+      const proactiveHold = placedAccountId
+        ? undefined
+        : [
+            proactiveQuotaDecision(route.id, route.quota),
+            sdkWarm || options.laneStart ? undefined : refusalHold(route.id),
+          ].find((decision) => decision?.action === 'hold')
+      if (proactiveHold?.action === 'hold')
         return holdResponse(proactiveHold.retryAfterSeconds)
 
       const routeChoice = route.id === advisedAccountId ? advice : undefined
@@ -5571,9 +5631,14 @@ async function executeWithFallback(
             answer &&
             answeredFailed &&
             candidates.find((account) => routingChoiceMatches(answer, account))
-          // Routing waited and then named the refused login: it is open again.
+          // Routing knows the refusal and still named the login: it is open
+          // again. A reset near enough to hold for is waited out, except when
+          // the request already waited for this answer.
           const failedReopened =
-            !!answer && !!refusedLogin && reopens(answer, refusedLogin)
+            !!answer &&
+            !!refusedLogin &&
+            (answer.endedWait === true || decision.action !== 'hold') &&
+            reopens(answer, refusedLogin)
           if (
             answer &&
             (answeredFailed
@@ -5948,7 +6013,7 @@ async function executeWithFallback(
     if (again) return again
     const current =
       snapshot.mode === 'claustrum' ? await vaultRefusalSnapshot() : snapshot
-    const usedUp = native.usedUpAccounts(current, options.model.id)
+    const usedUp = native.limitedAccounts(current, options.model.id)
     if (orderedQuotaRefusal && !usedUp.size) throw orderedQuotaRefusal
     // Background work must not wait for a reset the way a turn does.
     if (usedUp.size && (options.laneStart || sdkWarm))
@@ -6101,8 +6166,7 @@ async function executeWithFallback(
       (login) => !attemptedOAuth.has(piTriedLoginKey(login)),
     )
     if (fallback) return fallback
-    if (primaryUsedUp()) return withoutPrimary(true)
-    throw primaryResponse
+    return withoutPrimary(true)
   }
   const { response: primary, preflight: primaryPreflight } =
     await firstStreamingError(primaryResponse)
