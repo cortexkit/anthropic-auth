@@ -6006,7 +6006,8 @@ export function streamCortexKitAnthropic(
             if (
               hold &&
               (!hold.accountIdentity ||
-                heldAccount?.accountIdentity !== hold.accountIdentity)
+                !heldAccount?.accountIdentity ||
+                !sameAccount(hold.accountIdentity, heldAccount.accountIdentity))
             )
               throw new Error(
                 'The selected OAuth account changed while waiting.',

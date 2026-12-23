@@ -1,7 +1,7 @@
 import { types } from 'node:util'
 import { fingerprintOf, type PoolRow } from '@cortexkit/common-auth/store'
 
-import { personUuidOf } from './account-identity.ts'
+import { personUuidOf, sameAccount } from './account-identity.ts'
 import {
   type AccountOperationError,
   type AccountStorage,
@@ -32,6 +32,7 @@ import {
   nativeLocalPoolBindingMatches,
 } from './pool-binding.ts'
 import type { NativePoolPaths } from './pool-paths.ts'
+import { withEarlierVaultLimits } from './vault-account-limits.ts'
 
 /** Display and policy metadata, not evidence that a presented token was accepted for this account. */
 export interface NativeAccountView {
@@ -372,7 +373,7 @@ export interface NativeVaultPrimaryPin {
   accountIdentity: string
 }
 
-/** Vault discovery saves the default credential ID, route ID and verified account UUID in vault settings. Readers compare that UUID to the current roster so a replaced default cannot inherit another account's metadata. */
+/** Vault discovery saves the default credential ID, route ID and verified account id in vault settings. Readers compare that id to the current roster so a replaced default cannot inherit another account's metadata. */
 export function nativeVaultPrimaryPin(
   settings: Record<string, unknown>,
 ): NativeVaultPrimaryPin | undefined {
@@ -404,7 +405,8 @@ export function nativeVaultPrimaryRow(
   return roster?.rows.find(
     (row) =>
       row.routeId === pin.routeId &&
-      row.accountIdentity === pin.accountIdentity &&
+      row.accountIdentity !== undefined &&
+      sameAccount(pin.accountIdentity, row.accountIdentity) &&
       (row.credentialId === pin.credentialId ||
         row.aliases?.includes(pin.credentialId)),
   )
@@ -495,19 +497,55 @@ function sameLocal(
   )
 }
 
+/**
+ * Name `accountIdentity` as the account of a vault account's saved metadata.
+ * The vault can list the same login under a longer id (its person id, then its
+ * person and organization). The caller must have matched the entry's route,
+ * credential and account first; this only makes every id in it agree again.
+ */
+export function rebindVaultEntry(
+  entry: NativeRuntimeEntry,
+  accountIdentity: string,
+): NativeRuntimeEntry {
+  const { binding } = entry
+  if (binding.kind !== 'custody') return entry
+  const named = <T extends { accountIdentity?: string }>(value: T): T =>
+    value.accountIdentity === undefined ||
+    value.accountIdentity === accountIdentity
+      ? value
+      : { ...value, accountIdentity }
+  return {
+    ...entry,
+    binding: named(binding),
+    ...(entry.quota && {
+      quota: { ...entry.quota, anthropic: named(entry.quota.anthropic) },
+    }),
+    ...(entry.quotaToken !== undefined && { quotaToken: accountIdentity }),
+    ...(entry.profile && { profile: named(entry.profile) }),
+    ...(entry.lastRefreshError && {
+      lastRefreshError: named(entry.lastRefreshError),
+    }),
+    ...(entry.lastQuotaRefreshError && {
+      lastQuotaRefreshError: named(entry.lastQuotaRefreshError),
+    }),
+  }
+}
+
 function vaultEntry(
   input: { paths: NativePoolPaths; runtime?: NativeRuntimeState },
   row: NonNullable<NativeVaultRosterDocument>['rows'][number],
 ) {
   const stored = input.runtime?.accounts[row.routeId]
   const binding = stored?.binding
-  return binding?.kind === 'custody' &&
+  return stored &&
+    binding?.kind === 'custody' &&
     binding.storageId === input.paths.storageId &&
     binding.routeId === row.routeId &&
-    binding.accountIdentity === row.accountIdentity &&
+    row.accountIdentity !== undefined &&
+    sameAccount(binding.accountIdentity, row.accountIdentity) &&
     (binding.credentialId === row.credentialId ||
       row.aliases?.includes(binding.credentialId))
-    ? stored
+    ? rebindVaultEntry(stored, row.accountIdentity)
     : undefined
 }
 
@@ -615,6 +653,44 @@ export function nativeLocalRouteAwaitsTornWrite(
   return (
     row !== undefined &&
     nativeLocalRowAwaitsTornWrite(paths, row, runtime?.accounts[row.id])
+  )
+}
+
+/** Names the vault login behind a policy row. Never a token. */
+function vaultAuthLineage(credentialId: string, accountIdentity?: string) {
+  return JSON.stringify([credentialId, accountIdentity])
+}
+
+/**
+ * Whether two policy rows name one login. A vault login keeps its credential
+ * id when the vault starts to list it under a longer account id.
+ */
+export function sameAuthLineage(
+  a: string | undefined,
+  b: string | undefined,
+): boolean {
+  if (a === b) return true
+  const read = (lineage: string | undefined) => {
+    if (!lineage?.startsWith('[')) return undefined
+    try {
+      const value: unknown = JSON.parse(lineage)
+      return Array.isArray(value) &&
+        value.length === 2 &&
+        typeof value[0] === 'string' &&
+        typeof value[1] === 'string'
+        ? { credentialId: value[0], accountIdentity: value[1] }
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const left = read(a)
+  const right = read(b)
+  return (
+    left !== undefined &&
+    right !== undefined &&
+    left.credentialId === right.credentialId &&
+    sameAccount(left.accountIdentity, right.accountIdentity)
   )
 }
 
@@ -787,7 +863,7 @@ export function projectNativeAccountViews(input: {
             authLineageId: row.binding
               ? localMessageThreadCredential(row.binding)
               : row.credentialId
-                ? JSON.stringify([row.credentialId, row.accountIdentity])
+                ? vaultAuthLineage(row.credentialId, row.accountIdentity)
                 : undefined,
             quota: row.quota,
             profile: row.profile,
@@ -808,11 +884,11 @@ export function projectNativeAccountViews(input: {
             lastUsed: row.lastUsed,
           },
     )
-  const policyStorage: AccountStorage = {
+  const policyStorage: AccountStorage = withEarlierVaultLimits({
     version: 1,
     ...settings,
     accounts: fallbacks,
-  }
+  })
   // User-file-only preferences belong in request policy, not in the
   // legacy settings whitelist used by account-store writes and migration.
   const userRouting = input.settings.routing as AccountStorage['routing']

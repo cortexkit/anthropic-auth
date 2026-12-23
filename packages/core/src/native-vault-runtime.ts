@@ -18,7 +18,7 @@ import {
   SAFETY_POLL_MS,
 } from '@cortexkit/common-auth/claustrum'
 import { SubcClient } from '@cortexkit/subc-client'
-import { sameAccount } from './account-identity.ts'
+import { personUuidOf, sameAccount } from './account-identity.ts'
 import {
   fetchOAuthQuotaSnapshot,
   type OAuthAccountProfile,
@@ -43,6 +43,7 @@ import {
   nativeQuotaFailure,
   nativeVaultPrimaryPin,
   nativeVaultPrimaryRow,
+  rebindVaultEntry,
 } from './native-account-view.ts'
 import {
   createNativeCustody,
@@ -66,6 +67,7 @@ import { fromNativeQuotaMap, nativeQuotaCodec } from './native-quota-codec.ts'
 import {
   NativeQuotaObservations,
   nativePollQuotaGenerallyExhausted,
+  nativeVaultQuotaLineage,
 } from './native-quota-observations.ts'
 import {
   buildNativeVaultRosterSeed,
@@ -108,7 +110,7 @@ import { fetchOAuthAccountProfile } from './oauth-profile.ts'
 import { NativeAuthorityError } from './pool-authority.ts'
 import type { NativePoolPaths } from './pool-paths.ts'
 import { createNativePoolStore } from './pool-store.ts'
-import { joinQuota } from './quota-join.ts'
+import { joinQuota, quotaAccountsConflict } from './quota-join.ts'
 import {
   type QuotaReadingPurpose,
   QuotaRefreshDeferred,
@@ -768,6 +770,18 @@ export function createNativeVaultRuntime(
   >()
   const retryUsed = new WeakSet<NativeCustodyReceipt>()
   const versions = new Map<string, number>()
+  // Record versions count per credential, and one login can be named by its
+  // person id or by its person and organization, so both share one key.
+  const versionKey = (
+    routeId: string,
+    credentialId: string | undefined,
+    accountIdentity: string | undefined,
+  ) =>
+    JSON.stringify([
+      routeId,
+      credentialId,
+      accountIdentity && personUuidOf(accountIdentity),
+    ])
   const reservedRouteIds = new Set<string>(['main'])
   let refreshing:
     | {
@@ -1020,7 +1034,9 @@ export function createNativeVaultRuntime(
         assertHostAuthorityStable()
         return allowed
       },
-      projection: () => ({ reservedRouteIds }),
+      // The vault can start to list a login under a longer account id. Without
+      // this comparison it would lose its route id, order and off switch.
+      projection: () => ({ reservedRouteIds, sameAccount }),
     })
       .then(async (roster) => {
         retainNativeVaultRoster(paths.roster, roster)
@@ -1247,6 +1263,10 @@ export function createNativeVaultRuntime(
         !!left &&
         !!right &&
         left.logicalId === right.logicalId &&
+        sameAccount(
+          a.assertedAccountIdentity ?? '',
+          b.assertedAccountIdentity ?? '',
+        ) &&
         left.owner === right.owner &&
         left.generation === right.generation
       )
@@ -1262,41 +1282,38 @@ export function createNativeVaultRuntime(
       if (!credentialId || !accountIdentity) return undefined
       const row = resolveRow(roster, routeId, pin)
       if (
-        row?.accountIdentity !== accountIdentity ||
+        !row?.accountIdentity ||
+        !sameAccount(row.accountIdentity, accountIdentity) ||
         (row.credentialId !== credentialId &&
           !row.aliases?.includes(credentialId))
       )
         return undefined
       const version =
-        versions.get(
-          JSON.stringify([routeId, credentialId, accountIdentity]),
-        ) ??
+        versions.get(versionKey(routeId, credentialId, accountIdentity)) ??
         (routeId !== row.routeId
-          ? versions.get(
-              JSON.stringify([row.routeId, credentialId, accountIdentity]),
-            )
+          ? versions.get(versionKey(row.routeId, credentialId, accountIdentity))
           : undefined)
       return version === undefined
         ? undefined
-        : JSON.stringify([credentialId, accountIdentity, version])
+        : nativeVaultQuotaLineage({
+            credentialId,
+            accountIdentity,
+            recordVersion: version,
+          })
     },
     pendingQuotaFailure(routeId, credentialId, accountIdentity) {
-      const version = versions.get(
-        JSON.stringify([routeId, credentialId, accountIdentity]),
-      )
+      const key = versionKey(routeId, credentialId, accountIdentity)
+      const version = versions.get(key)
       if (version === undefined) return undefined
-      return usage.quotaFailure(
-        JSON.stringify([routeId, credentialId, accountIdentity, version]),
-        (receipt) => {
-          const route = issued.get(receipt)
-          return (
-            !!route &&
-            route.owner === custody &&
-            !custody.closed &&
-            route.generation === (custody.generation ?? 0)
-          )
-        },
-      )
+      return usage.quotaFailure(JSON.stringify([key, version]), (receipt) => {
+        const route = issued.get(receipt)
+        return (
+          !!route &&
+          route.owner === custody &&
+          !custody.closed &&
+          route.generation === (custody.generation ?? 0)
+        )
+      })
     },
     watch(options) {
       check()
@@ -1379,7 +1396,15 @@ export function createNativeVaultRuntime(
       if (
         !current?.enabled ||
         current.routeId !== row.routeId ||
-        current.accountIdentity !== row.accountIdentity ||
+        !current.accountIdentity ||
+        !sameAccount(row.accountIdentity, current.accountIdentity) ||
+        // The row can gain its organization while the vault answers. Then the
+        // answer has to fit that organization too, not only the person.
+        (receipt.assertedAccountIdentity !== undefined &&
+          !sameAccount(
+            current.accountIdentity,
+            receipt.assertedAccountIdentity,
+          )) ||
         (current.credentialId !== receipt.credentialId &&
           !current.aliases?.includes(receipt.credentialId))
       )
@@ -1400,11 +1425,11 @@ export function createNativeVaultRuntime(
         owner,
         generation,
       })
-      const key = JSON.stringify([
+      const key = versionKey(
         row.routeId,
         receipt.credentialId,
         receipt.assertedAccountIdentity,
-      ])
+      )
       versions.set(key, Math.max(versions.get(key) ?? 0, receipt.recordVersion))
       return receipt
     },
@@ -1490,9 +1515,11 @@ export function createNativeVaultRuntime(
       const route = issued.get(receipt)
       if (route && usageOnly(patch)) {
         const key = JSON.stringify([
-          route.routeId,
-          receipt.credentialId,
-          receipt.assertedAccountIdentity,
+          versionKey(
+            route.routeId,
+            receipt.credentialId,
+            receipt.assertedAccountIdentity,
+          ),
           receipt.recordVersion,
         ])
         const enqueue = (publicationSignal: AbortSignal) =>
@@ -1604,9 +1631,13 @@ export function createNativeVaultRuntime(
           binding.storageId === paths.storageId &&
           binding.routeId === route.routeId &&
           binding.credentialId === receipt.credentialId &&
-          binding.accountIdentity === receipt.assertedAccountIdentity &&
+          receipt.assertedAccountIdentity &&
+          sameAccount(
+            binding.accountIdentity,
+            receipt.assertedAccountIdentity,
+          ) &&
           binding.recordVersion <= receipt.recordVersion
-          ? before
+          ? before && rebindVaultEntry(before, receipt.assertedAccountIdentity)
           : undefined
       }
       const result = await fetchReading(
@@ -1626,7 +1657,8 @@ export function createNativeVaultRuntime(
             if (
               swept &&
               row?.accountIdentity &&
-              receipt.assertedAccountIdentity === row.accountIdentity
+              receipt.assertedAccountIdentity &&
+              sameAccount(row.accountIdentity, receipt.assertedAccountIdentity)
             )
               lookup = swept
             else if (swept) accountChanged = true
@@ -1710,19 +1742,13 @@ export function createNativeVaultRuntime(
         ? fromNativeQuotaMap(matched.quota)
         : undefined
       const view =
-        stored &&
-        (stored.accountIdentity === undefined ||
-          stored.accountIdentity === quota.accountIdentity)
+        stored && !quotaAccountsConflict(stored, quota)
           ? joinQuota(stored, quota, now)
           : quota
       void quotaObservations.publish(
         routeId,
         {
-          lineage: JSON.stringify([
-            result.receipt.credentialId,
-            result.receipt.accountIdentity,
-            result.receipt.recordVersion,
-          ]),
+          lineage: nativeVaultQuotaLineage(result.receipt),
           login: result.receipt.credentialId,
           accountUuid,
           entry: { quota, checkedAt, refreshAfter: checkedAt },
@@ -1868,11 +1894,11 @@ export function createNativeVaultRuntime(
       accountIdentity: receipt.assertedAccountIdentity,
       recordVersion: receipt.recordVersion,
     }
-    const key = JSON.stringify([
+    const key = versionKey(
       routeId,
       subject.credentialId,
       subject.accountIdentity,
-    ])
+    )
     return async () => {
       await requireActive()
       const row = await rowFor(
@@ -1883,7 +1909,9 @@ export function createNativeVaultRuntime(
         !row ||
         !nativeAccountCanServe(row) ||
         row.routeId !== subject.routeId ||
-        row.accountIdentity !== subject.accountIdentity ||
+        !row.accountIdentity ||
+        !subject.accountIdentity ||
+        !sameAccount(row.accountIdentity, subject.accountIdentity) ||
         (row.credentialId !== subject.credentialId &&
           !row.aliases?.includes(subject.credentialId)) ||
         (versions.get(key) ?? 0) > subject.recordVersion
@@ -1896,7 +1924,7 @@ export function createNativeVaultRuntime(
       return (
         !binding ||
         (binding.kind === 'custody' &&
-          binding.accountIdentity === subject.accountIdentity &&
+          sameAccount(binding.accountIdentity, subject.accountIdentity) &&
           binding.credentialId === subject.credentialId &&
           binding.recordVersion <= subject.recordVersion)
       )
@@ -1918,11 +1946,9 @@ export function createNativeVaultRuntime(
   ): Promise<boolean> {
     const route = requireIssued(receipt)
     await requireActive()
-    const key = JSON.stringify([
-      route.routeId,
-      receipt.credentialId,
-      receipt.assertedAccountIdentity,
-    ])
+    const asserted = receipt.assertedAccountIdentity
+    if (!asserted) return false
+    const key = versionKey(route.routeId, receipt.credentialId, asserted)
     if ((versions.get(key) ?? 0) > receipt.recordVersion) return false
     const row = await rowFor(
       await readVaultRoster(paths.roster),
@@ -1931,7 +1957,7 @@ export function createNativeVaultRuntime(
     if (
       !row?.accountIdentity ||
       row.routeId !== route.routeId ||
-      row.accountIdentity !== receipt.assertedAccountIdentity ||
+      !sameAccount(row.accountIdentity, asserted) ||
       (row.credentialId !== receipt.credentialId &&
         !row.aliases?.includes(receipt.credentialId))
     )
@@ -1948,26 +1974,31 @@ export function createNativeVaultRuntime(
           if (
             binding?.kind === 'custody' &&
             binding.credentialId === receipt.credentialId &&
-            binding.accountIdentity === receipt.assertedAccountIdentity &&
+            sameAccount(binding.accountIdentity, asserted) &&
             binding.recordVersion > receipt.recordVersion
           )
             throw new NativeRuntimeError('runtime-conflict')
           const same =
             binding?.kind === 'custody' &&
-            binding.accountIdentity === receipt.assertedAccountIdentity &&
+            sameAccount(binding.accountIdentity, accountIdentity) &&
             (binding.credentialId === row.credentialId ||
               row.aliases?.includes(binding.credentialId))
-          current.accounts[route.routeId] = change({
-            ...(same ? old : {}),
-            binding: {
-              kind: 'custody',
-              storageId: paths.storageId,
-              routeId: route.routeId,
-              credentialId: receipt.credentialId,
-              accountIdentity,
-              recordVersion: receipt.recordVersion,
-            },
-          })
+          // The saved entry, this receipt and the roster row can each spell the
+          // account differently around a vault update. Save the row's spelling.
+          current.accounts[route.routeId] = rebindVaultEntry(
+            change({
+              ...(same && old ? rebindVaultEntry(old, accountIdentity) : {}),
+              binding: {
+                kind: 'custody',
+                storageId: paths.storageId,
+                routeId: route.routeId,
+                credentialId: receipt.credentialId,
+                accountIdentity,
+                recordVersion: receipt.recordVersion,
+              },
+            }),
+            accountIdentity,
+          )
           kept = true
           return current
         },
@@ -1987,9 +2018,10 @@ export function createNativeVaultRuntime(
               route.logicalId,
             )
             if (
-              !pinned ||
+              !pinned?.accountIdentity ||
               pinned.routeId !== route.routeId ||
-              pinned.accountIdentity !== receipt.assertedAccountIdentity ||
+              !sameAccount(pinned.accountIdentity, accountIdentity) ||
+              !sameAccount(pinned.accountIdentity, asserted) ||
               (pinned.credentialId !== receipt.credentialId &&
                 !pinned.aliases?.includes(receipt.credentialId))
             )
@@ -2034,11 +2066,11 @@ export function createNativeVaultRuntime(
       refreshRetry: false,
     })
     const isSuperseded = (servedRouteId: string) => {
-      const key = JSON.stringify([
+      const key = versionKey(
         servedRouteId,
         served.credentialId,
         served.assertedAccountIdentity,
-      ])
+      )
       return (versions.get(key) ?? served.recordVersion) > served.recordVersion
     }
     const send = (
@@ -2068,7 +2100,12 @@ export function createNativeVaultRuntime(
           !current ||
           !nativeAccountCanServe(current) ||
           current.routeId !== route.routeId ||
-          current.accountIdentity !== served.assertedAccountIdentity ||
+          !current.accountIdentity ||
+          !served.assertedAccountIdentity ||
+          !sameAccount(
+            current.accountIdentity,
+            served.assertedAccountIdentity,
+          ) ||
           (current.credentialId !== served.credentialId &&
             !current.aliases?.includes(served.credentialId)) ||
           isSuperseded(route.routeId)

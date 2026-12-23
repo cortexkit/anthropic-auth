@@ -16,6 +16,7 @@ import {
   acquireRefreshFileLock,
   isChangingLockRecord,
 } from '@cortexkit/common-auth/fs'
+import { sameAccount, savedAccountIs } from './account-identity.ts'
 import {
   type AccountStorage,
   failClosedOnUnknownQuota,
@@ -174,44 +175,53 @@ export class StickyQuotaRetryCounter {
 
 const UNCONFIRMED_REFUSAL_MAX_AGE_MS = 60 * 60 * 1000
 
-export type StickyQuotaRefusalScope = {
+export type StickyQuotaRefusalScope<Login = string> = {
   sessionId: string
-  login: string
+  login: Login
   modelId?: string
 }
 
-export type StickyQuotaRefusalObservation = StickyQuotaRefusalScope & {
-  generation: number | undefined
-}
+export type StickyQuotaRefusalObservation<Login = string> =
+  StickyQuotaRefusalScope<Login> & {
+    generation: number | undefined
+  }
 
-type StickyQuotaRefusalSelection = {
+type StickyQuotaRefusalSelection<Login> = {
   generation: number
-  login?: string
+  login?: Login
   modelId?: string
   streak?: { count: number; at: number }
 }
 
 /** Observed upstream refusals, bounded in memory and separate from turn retries. */
-export class StickyQuotaRefusals {
-  private readonly sessions = new Map<string, StickyQuotaRefusalSelection>()
+export class StickyQuotaRefusals<Login = string> {
+  private readonly sessions = new Map<
+    string,
+    StickyQuotaRefusalSelection<Login>
+  >()
   private nextGeneration = 0
 
   constructor(
     private readonly now: () => number = Date.now,
     private readonly maxSessions = STICKY_ROUTING_MAX_ASSIGNMENTS,
+    private readonly sameLogin: (a: Login, b: Login) => boolean = Object.is,
   ) {}
+
+  private isLogin(entry: { login?: Login }, login: Login) {
+    return entry.login !== undefined && this.sameLogin(entry.login, login)
+  }
 
   clear(sessionId: string): void {
     this.sessions.delete(sessionId)
   }
 
   /** Retries on the same login and model keep the selection's generation. */
-  select(sessionId: string, modelId?: string, login?: string): number {
+  select(sessionId: string, modelId?: string, login?: Login): number {
     const entry = this.sessions.get(sessionId)
     if (
       entry &&
       entry.modelId === modelId &&
-      (login === undefined || entry.login === login)
+      (login === undefined || this.isLogin(entry, login))
     )
       return entry.generation
     const generation = ++this.nextGeneration
@@ -219,7 +229,10 @@ export class StickyQuotaRefusals {
     return generation
   }
 
-  private remember(sessionId: string, entry: StickyQuotaRefusalSelection) {
+  private remember(
+    sessionId: string,
+    entry: StickyQuotaRefusalSelection<Login>,
+  ) {
     this.clear(sessionId)
     if (this.sessions.size >= this.maxSessions) {
       let oldest = this.sessions.keys().next().value
@@ -238,9 +251,13 @@ export class StickyQuotaRefusals {
     this.sessions.set(sessionId, entry)
   }
 
-  private current(scope: StickyQuotaRefusalScope, now: number) {
+  private current(scope: StickyQuotaRefusalScope<Login>, now: number) {
     const entry = this.sessions.get(scope.sessionId)
-    if (entry?.login !== scope.login || entry.modelId !== scope.modelId)
+    if (
+      !entry ||
+      !this.isLogin(entry, scope.login) ||
+      entry.modelId !== scope.modelId
+    )
       return undefined
     if (entry.streak && now - entry.streak.at >= UNCONFIRMED_REFUSAL_MAX_AGE_MS)
       delete entry.streak
@@ -248,30 +265,33 @@ export class StickyQuotaRefusals {
   }
 
   attempt(
-    scope: StickyQuotaRefusalScope,
+    scope: StickyQuotaRefusalScope<Login>,
     now = this.now(),
   ): number | undefined {
     return this.current(scope, now)?.streak?.count
   }
 
-  shouldLeave(scope: StickyQuotaRefusalScope, now = this.now()): boolean {
+  shouldLeave(
+    scope: StickyQuotaRefusalScope<Login>,
+    now = this.now(),
+  ): boolean {
     return (
       (this.attempt(scope, now) ?? 0) > MAX_UNCONFIRMED_SAME_ACCOUNT_RETRIES
     )
   }
 
-  isCurrentSelection(scope: StickyQuotaRefusalObservation): boolean {
+  isCurrentSelection(scope: StickyQuotaRefusalObservation<Login>): boolean {
     const entry = this.sessions.get(scope.sessionId)
     return (
       entry !== undefined &&
       entry.generation === scope.generation &&
-      entry.login === scope.login &&
+      this.isLogin(entry, scope.login) &&
       entry.modelId === scope.modelId
     )
   }
 
   observe(
-    scope: StickyQuotaRefusalObservation,
+    scope: StickyQuotaRefusalObservation<Login>,
     status: number,
     responseHeaders: Headers,
     quota?: OAuthQuotaSnapshot | QuotaState,
@@ -1227,12 +1247,46 @@ function verifiedStickyRouteIdentity(identity: string | undefined) {
     : undefined
 }
 
+/**
+ * Whether a pin still names the account now at its route. `present` lists every
+ * account the vault shows. A vault route id belongs to one login, so there the
+ * ids only have to fit each other. The main slot can move to another login: a
+ * pin on it that saved only the person must not follow it to another
+ * organization of that person.
+ */
 export function stickyRouteMatchesIdentity(
-  assignment: Pick<StickyRouteAssignment, 'accountIdentity'>,
+  assignment: Pick<StickyRouteAssignment, 'accountId' | 'accountIdentity'>,
   accountIdentity: string | undefined,
+  present: Iterable<string | undefined>,
 ) {
   const identity = verifiedStickyRouteIdentity(accountIdentity)
-  return identity !== undefined && assignment.accountIdentity === identity
+  if (identity === undefined || !assignment.accountIdentity) return false
+  return assignment.accountId === STICKY_ROUTING_MAIN_ACCOUNT_ID
+    ? savedAccountIs(assignment.accountIdentity, identity, present)
+    : sameAccount(assignment.accountIdentity, identity)
+}
+
+type SavedPin = StickyRouteAssignment | undefined
+
+/** Whether two copies of a pin name one account, in either form of its id. */
+function samePinAccount(a: StickyRouteAssignment, b: StickyRouteAssignment) {
+  return (
+    a.accountIdentity === b.accountIdentity ||
+    (a.accountIdentity !== undefined &&
+      b.accountIdentity !== undefined &&
+      sameAccount(a.accountIdentity, b.accountIdentity))
+  )
+}
+
+function samePin(a: SavedPin, b: SavedPin) {
+  if (!a || !b) return a === b
+  return (
+    samePinAccount(a, b) &&
+    isDeepStrictEqual(
+      { ...a, accountIdentity: undefined },
+      { ...b, accountIdentity: undefined },
+    )
+  )
 }
 
 export class StickySessionRouter {
@@ -1242,6 +1296,14 @@ export class StickySessionRouter {
   private publicationChain: Promise<void> = Promise.resolve()
   private seedPublication: Promise<void> | undefined
   private readonly changes = new Map<string, StickyRouteChange>()
+  /**
+   * Longer account ids learned for pins saved with a shorter one. They wait in
+   * memory for the next write of this file, by any session.
+   */
+  private readonly learnedIdentities = new Map<
+    string,
+    { accountId: string; accountIdentity: string }
+  >()
   private readonly retryShutdown = new AbortController()
   private closing: Promise<void> | undefined
   private seedFinalized = false
@@ -1608,6 +1670,43 @@ export class StickySessionRouter {
         this.state.assignments[key] = { ...change.assignment }
       else delete this.state.assignments[key]
     }
+    this.applyLearnedIdentities(this.state)
+  }
+
+  /**
+   * A used pin that saved only the person takes the organization of the account
+   * it matched. Otherwise a second organization of that person, added later,
+   * would leave it unclear which of the two the pin means.
+   */
+  private learnIdentity(
+    key: string,
+    assignment: StickyRouteAssignment,
+    identity: string | undefined,
+  ) {
+    if (
+      !identity ||
+      !assignment.accountIdentity ||
+      identity.length <= assignment.accountIdentity.length
+    )
+      return
+    assignment.accountIdentity = identity
+    this.learnedIdentities.set(key, {
+      accountId: assignment.accountId,
+      accountIdentity: identity,
+    })
+  }
+
+  private applyLearnedIdentities(state: StickyRouteState) {
+    for (const [key, learned] of this.learnedIdentities) {
+      const pin = state.assignments[key]
+      if (
+        pin?.accountId === learned.accountId &&
+        pin.accountIdentity &&
+        sameAccount(pin.accountIdentity, learned.accountIdentity)
+      )
+        pin.accountIdentity = learned.accountIdentity
+      else this.learnedIdentities.delete(key)
+    }
   }
 
   private enqueuePublication(operation: string, work: () => Promise<void>) {
@@ -1680,8 +1779,7 @@ export class StickySessionRouter {
           // Replays only apply to the exact pin (or absence) seen by the decision.
           if (
             replay &&
-            (!change.base ||
-              !isDeepStrictEqual(current, change.base.assignment))
+            (!change.base || !samePin(current, change.base.assignment))
           ) {
             this.changes.delete(key)
             this.loaded = false
@@ -1693,7 +1791,7 @@ export class StickySessionRouter {
             if (change.operation === 'touch') {
               if (
                 current?.accountId !== change.assignment.accountId ||
-                current.accountIdentity !== change.assignment.accountIdentity ||
+                !samePinAccount(current, change.assignment) ||
                 current.affinityModelId !== change.assignment.affinityModelId ||
                 current.family !== change.assignment.family
               ) {
@@ -1706,12 +1804,16 @@ export class StickySessionRouter {
               )
             } else state.assignments[key] = { ...change.assignment }
           } else delete state.assignments[key]
+          this.applyLearnedIdentities(state)
           const outcome = await this.writeResolutionState(
             state,
             () => lock.assertOwned(),
             change.operation,
           )
           if (outcome === 'saved') {
+            for (const [id, { accountIdentity }] of this.learnedIdentities)
+              if (state.assignments[id]?.accountIdentity === accountIdentity)
+                this.learnedIdentities.delete(id)
             const latest = this.changes.get(key)
             if (latest === change) this.changes.delete(key)
             else if (latest && latest.base === change.base)
@@ -1904,6 +2006,7 @@ export class StickySessionRouter {
       return stickyRouteMatchesIdentity(
         assignment,
         input.accountIdentities.get(this.logicalAccountId(assignment)),
+        input.accountIdentities.values(),
       )
     }
     const canSelect = (candidate: StickyRouteCandidate) =>
@@ -2023,6 +2126,11 @@ export class StickySessionRouter {
       input.retainAccountIds.has(this.logicalAccountId(cached)) &&
       !input.excludeAccountIds?.has(this.logicalAccountId(cached))
     ) {
+      this.learnIdentity(
+        key,
+        cached,
+        identityForAccount(this.logicalAccountId(cached)),
+      )
       if (
         !this.changes.has(key) &&
         this.now() - cached.lastSeenAt >= STICKY_ROUTING_TOUCH_INTERVAL_MS
@@ -2062,6 +2170,11 @@ export class StickySessionRouter {
       input.retainAccountIds.has(this.logicalAccountId(current)) &&
       !input.excludeAccountIds?.has(this.logicalAccountId(current))
     ) {
+      this.learnIdentity(
+        key,
+        current,
+        identityForAccount(this.logicalAccountId(current)),
+      )
       current.lastSeenAt = this.now()
       save('touch')
       logChoice(this.logicalAccountId(current))

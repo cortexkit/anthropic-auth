@@ -12,7 +12,11 @@ import {
   type QuotaFieldSources,
   type QuotaMoney,
 } from './accounts.ts'
-import { joinQuota, scopedQuotaFamily } from './quota-join.ts'
+import {
+  joinQuota,
+  quotaAccountsConflict,
+  scopedQuotaFamily,
+} from './quota-join.ts'
 
 export { nativeQuotaModelScope } from './quota-join.ts'
 
@@ -418,7 +422,11 @@ export const nativeQuotaCodec: QuotaCodec = {
     // A first reading is stored as read; joins write the canonical form.
     if (stored === undefined) return toNativeQuotaMap(incoming)
     const previous = fromNativeQuotaMap(stored)
-    if (previous.accountIdentity !== incoming.accountIdentity)
+    if (
+      (previous.accountIdentity === undefined) !==
+        (incoming.accountIdentity === undefined) ||
+      quotaAccountsConflict(previous, incoming)
+    )
       throw new NativeQuotaCodecError()
     // One join, field by field, so the order readings arrive in doesn't
     // decide which of them survive.
