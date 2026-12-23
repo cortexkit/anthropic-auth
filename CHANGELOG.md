@@ -18,6 +18,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - OpenCode: with the default cache mode `explicit`, returning to a chat after more than five minutes, or after an edited reply, no longer pays for the whole conversation again after a run of tool steps while the one-hour cache is still valid. Only `hybrid` did this before.
 - The first start without older settings no longer logs warnings that settings were skipped.
 - A lane start from `/claude` that falls back to a paid API key now sends at most one output token on OpenCode 1 and OpenCode 2 instead of paying for a full reply, and on OpenCode 2 an empty reply to it ends the turn with "Cache warm-up finished." instead of sending more paid requests.
+- When Claude reports an error in the middle of a reply and leaves the connection open, the plugin now closes that connection at once. Before, it stayed open for a while. Thanks to @iceteaSA (#1113).
 
 ## 2.29.0
 
