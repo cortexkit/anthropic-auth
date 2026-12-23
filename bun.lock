@@ -29,7 +29,7 @@
       "dependencies": {
         "@cortexkit/claustrum-client": "0.27.2",
         "@cortexkit/private-files": "0.2.2",
-        "@cortexkit/subc-client": "^0.29.0",
+        "@cortexkit/subc-client": "^0.29.5",
         "jsonc-parser": "^3.3.1",
         "xxhash-wasm": "^1.1.0",
       },
@@ -40,7 +40,7 @@
     "packages/e2e-tests": {
       "name": "@cortexkit/anthropic-auth-e2e",
       "dependencies": {
-        "@cortexkit/subc-client": "^0.29.0",
+        "@cortexkit/subc-client": "^0.29.5",
         "@opencode-ai/sdk": "1.19.6",
       },
     },
@@ -55,7 +55,7 @@
         "@cortexkit/anthropic-auth-core": "2.29.0",
         "@cortexkit/claustrum-client": "0.27.2",
         "@cortexkit/private-files": "0.2.2",
-        "@cortexkit/subc-client": "^0.29.0",
+        "@cortexkit/subc-client": "^0.29.5",
         "@opentui/core": "0.9.19",
         "@opentui/solid": "0.9.19",
         "jsonc-parser": "^3.3.1",
@@ -267,7 +267,7 @@
 
     "@cortexkit/store": ["@cortexkit/store@0.2.3", "", { "dependencies": { "@cortexkit/private-files": "^0.2.0" } }, "sha512-cOCjAhb2rJp9u71xHXTlb2tS67237hHVN5DCB+aVh9S/FSu1UjOj8j/LjTSnVAZYXrNuWWb8eoQghiEcDtNT8g=="],
 
-    "@cortexkit/subc-client": ["@cortexkit/subc-client@0.29.0", "", {}, "sha512-iIKmELnTY9zRS4yQUU1M2cH1jEuOIdEXpvCbt6oaedT3AAXr21oNPyy9gvRFQv1FJt2/qP1e6WtErp1sH4wGgA=="],
+    "@cortexkit/subc-client": ["@cortexkit/subc-client@0.29.5", "", {}, "sha512-XoSP4jwTD26okqLCchNiPqzbPniEgaaumzjAlBv8aLPcjO6flUnE+Uy7GfuXHgq9OHWDo7t4eUds3yQWEOuDew=="],
 
     "@cspotcode/source-map-support": ["@cspotcode/source-map-support@0.8.1", "", { "dependencies": { "@jridgewell/trace-mapping": "0.3.9" } }, "sha512-IchNf6dN4tHoMFIn/7OE8LWZ19Y6q/67Bmf6vnGREv8RSbBVb9LPJxEcnwrcwX6ixSvaiGoomAUvu4YSxXrVgw=="],
 
