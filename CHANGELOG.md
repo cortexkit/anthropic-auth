@@ -9,6 +9,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - Updated common-auth to 0.76.3. After a session, the locks of the account file are released at once, so the next start doesn't wait for them. A new usage reading is no longer missed when it's read at the moment it is being saved.
 - An invalid `use_extra_usage` value in the settings file, such as `"off"` or `0`, now turns extra usage off at once. Before, a running OpenCode or Pi kept extra usage on if it was on before the edit, and an invalid `opencode` or `pi` override used the file's `default`, which could be on. Status still names the invalid entry.
 - OpenCode 2.6.6 and later: when Claude's reply to a lane start from `/claude` has no text, OpenCode no longer sends up to two more full, paid requests and adds a stray message to the chat. The chat then shows "Cache warm-up finished.", which is not sent to Claude.
+- OpenCode: streamed replies use less computing time, because text and thinking no longer go through the check for tool names. (#935, thanks to @iceteaSA)
 
 ## 2.29.0
 
