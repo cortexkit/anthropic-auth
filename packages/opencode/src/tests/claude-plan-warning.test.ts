@@ -33,7 +33,13 @@ test('the terminal question starts on the API key and only "Sign in anyway" acce
   ] as const) {
     const { terminal, screen } = scriptedTerminal(keys)
     expect(await askClaudePlan(terminal)).toBe(expected)
-    expect(screen()).toContain(CLAUDE_PLAN_NOTICE)
+    // Long lines break between words, never inside one.
+    expect(screen().replaceAll('\n', ' ')).toContain(
+      CLAUDE_PLAN_NOTICE.replace('\n', ' '),
+    )
+    expect(screen().split('\n')[1]).toBe(
+      "Anthropic doesn't allow using a Claude plan in other companies' apps, and it can",
+    )
     expect(screen()).toContain('Use an API key instead')
     expect(screen()).toContain('Sign in anyway')
   }

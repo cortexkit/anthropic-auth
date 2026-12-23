@@ -19,7 +19,7 @@ import { basename, dirname, join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import * as core from '@cortexkit/anthropic-auth-core'
 import {
-  CLAUDE_PLAN_NOTICE,
+  CLAUDE_PLAN_WARNING,
   createNativeAccountRuntime,
   createNativePoolStore,
   custodyTombstoneOAuth,
@@ -2985,7 +2985,7 @@ for (const [choice, keys] of [
         session.close()
       }
       expect(session.remaining).toEqual([])
-      expect(f.screen()).toContain(CLAUDE_PLAN_NOTICE)
+      expect(f.screen().replaceAll('\n', ' ')).toContain(CLAUDE_PLAN_WARNING)
       // Declining runs the migration that setup does without --login.
       expect(migrations).toEqual([
         { signsIn: choice === 'Sign in anyway', unchanged: true },

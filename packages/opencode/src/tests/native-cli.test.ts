@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { authorize, exchange } from '@cortexkit/anthropic-auth-core'
-import { CLAUDE_PLAN_NOTICE } from '@cortexkit/anthropic-auth-core'
+import { CLAUDE_PLAN_WARNING } from '@cortexkit/anthropic-auth-core'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { addApiRoute, login, relaySetup } from '../cli.ts'
 import {
@@ -168,7 +168,7 @@ test('CLI login ends without an error or a file change when the person prefers a
   } finally {
     log.mockRestore()
   }
-  expect(screen()).toContain(CLAUDE_PLAN_NOTICE)
+  expect(screen().replaceAll('\n', ' ')).toContain(CLAUDE_PLAN_WARNING)
   await expectNoMutationOrExternalWork()
 })
 
