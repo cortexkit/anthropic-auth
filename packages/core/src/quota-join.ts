@@ -27,6 +27,7 @@
  * reading whose clock falls in that range is compared as a tie, and a tie
  * keeps the more protective reading.
  */
+import { sameAccount } from './account-identity.ts'
 import type {
   AccountQuotaWindow,
   AccountScopedQuotaWindow,
@@ -46,6 +47,18 @@ export class QuotaJoinIdentityError extends Error {
     super('Quota snapshots belong to different accounts')
     this.name = 'QuotaJoinIdentityError'
   }
+}
+
+/** Whether both readings name an account and the two are not the same one. */
+export function quotaAccountsConflict(
+  a: Pick<OAuthQuotaSnapshot, 'accountIdentity'>,
+  b: Pick<OAuthQuotaSnapshot, 'accountIdentity'>,
+): boolean {
+  return (
+    a.accountIdentity !== undefined &&
+    b.accountIdentity !== undefined &&
+    !sameAccount(a.accountIdentity, b.accountIdentity)
+  )
 }
 
 type FieldSource = 'poll' | 'headers'
@@ -463,13 +476,15 @@ function newerClocked<T extends { clock: number }>(
 }
 
 function joinEvidence(a: Evidence, b: Evidence): Evidence {
-  if (
+  if (quotaAccountsConflict(a, b)) throw new QuotaJoinIdentityError()
+  // A reading that names the organization keeps it. A person id alone would let
+  // a third reading, from another organization, join the result.
+  const accountIdentity =
     a.accountIdentity !== undefined &&
     b.accountIdentity !== undefined &&
-    a.accountIdentity !== b.accountIdentity
-  )
-    throw new QuotaJoinIdentityError()
-  const accountIdentity = a.accountIdentity ?? b.accountIdentity
+    b.accountIdentity.length > a.accountIdentity.length
+      ? b.accountIdentity
+      : (a.accountIdentity ?? b.accountIdentity)
   const fiveHour = joinFiveHour(a.fiveHour, b.fiveHour)
   const sevenDay = newerReading(a.sevenDay, b.sevenDay)
   const poll = joinPollGroups(a.poll, b.poll)
@@ -812,14 +827,15 @@ export function quotaDominates(
   now: number,
 ): boolean {
   if (!held) return false
-  if (
-    held.accountIdentity !== undefined &&
-    reading.accountIdentity !== undefined &&
-    held.accountIdentity !== reading.accountIdentity
-  )
-    return false
+  if (quotaAccountsConflict(held, reading)) return false
+  const joined = joinQuota(held, reading, now)
+  // Compare the readings alone: learning the organization does not count as a
+  // quota change.
   return (
-    stableText(joinQuota(held, reading, now)) ===
-    stableText(canonicalQuota(held, now))
+    stableText(
+      held.accountIdentity === undefined
+        ? joined
+        : { ...joined, accountIdentity: held.accountIdentity },
+    ) === stableText(canonicalQuota(held, now))
   )
 }

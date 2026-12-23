@@ -827,7 +827,10 @@ function assertTransitions(
     ) {
       if (
         old.binding.credentialId !== incoming.binding.credentialId ||
-        old.binding.accountIdentity !== incoming.binding.accountIdentity
+        !sameAccount(
+          old.binding.accountIdentity,
+          incoming.binding.accountIdentity,
+        )
       )
         continue
       if (incoming.binding.recordVersion < old.binding.recordVersion)

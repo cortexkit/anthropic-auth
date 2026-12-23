@@ -11,6 +11,7 @@ import {
   CACHE_KEEP_MAX_BODY_BYTES,
   type CacheKeepTarget,
   type CacheKeepWarmReservation,
+  cacheKeepAccountMatches,
 } from './cachekeep.ts'
 import {
   hasFallbackCreditInRequest,
@@ -700,7 +701,10 @@ function claimCoversEntry(
     acceptedAt(entry) === adopted.acceptedAt &&
     entry.bodyText === adopted.entry.bodyText &&
     entry.url === adopted.entry.url &&
-    entry.oauthAccountIdentity === adopted.entry.oauthAccountIdentity
+    cacheKeepAccountMatches(
+      adopted.entry.oauthAccountIdentity,
+      entry.oauthAccountIdentity,
+    )
   )
 }
 

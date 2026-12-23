@@ -166,6 +166,7 @@ import {
 } from './settings-service.ts'
 import { StickySessionRouter } from './sticky-routing.ts'
 import { tokenFingerprint } from './token-fingerprint.ts'
+import { withEarlierVaultLimits } from './vault-account-limits.ts'
 
 export type {
   NativeAccountMetadataPatch,
@@ -1325,7 +1326,9 @@ function buildNativeAccountRuntime(
     setSettingsDiagnostic: runtimeSettings.setDiagnostic,
     getClaudeGateway: runtimeSettings.gateway,
     getRefusalFallbackMode: runtimeSettings.refusalFallbackMode,
-    resolveSettings: runtimeSettings.resolve,
+    // The settings file replaces the limits the stored policy already resolved.
+    resolveSettings: (stored, model) =>
+      withEarlierVaultLimits(runtimeSettings.resolve(stored, model)),
     applySettingsEffects: runtimeSettings.applyEffects,
     prepareSettingsAction: runtimeSettings.prepareAction,
     async read(model) {

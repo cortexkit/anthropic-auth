@@ -1,9 +1,18 @@
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
-import { chmod, lstat, mkdir, open, readdir, rm } from 'node:fs/promises'
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rm,
+} from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { canonicalFilePathSync } from '@cortexkit/common-auth/fs'
 
+import { personUuidOf, sameAccount } from './account-identity.ts'
 import {
   type AccountOperationError,
   type AccountQuotaWindow,
@@ -122,7 +131,8 @@ export function primeAccountMatches(
   return (
     expected.lineage === authorized?.lineage &&
     (expected.accountIdentity === undefined ||
-      expected.accountIdentity === authorized.accountIdentity)
+      (authorized.accountIdentity !== undefined &&
+        sameAccount(expected.accountIdentity, authorized.accountIdentity)))
   )
 }
 
@@ -525,6 +535,15 @@ function isStorageMarkerName(name: string): boolean {
 
 function verifiedMarkerDigest(accountIdentity: string): string {
   return createHash('sha256').update(accountIdentity).digest('hex')
+}
+
+/**
+ * The ids one account's verified claims can be under. A local login, an older
+ * plugin or an older vault knows only the person, so a claim for an account
+ * that also names its organization has to be visible to them too.
+ */
+function verifiedMarkerIds(accountIdentity: string): string[] {
+  return [...new Set([personUuidOf(accountIdentity), accountIdentity])]
 }
 
 type RetainedStorageClaim = {
@@ -1062,7 +1081,9 @@ export class PrimeManager {
           : [
               bootstrapMarkerPath,
               ...(accountIdentity
-                ? [this.verifiedMarkerPath(accountIdentity)]
+                ? verifiedMarkerIds(accountIdentity).map((id) =>
+                    this.verifiedMarkerPath(id),
+                  )
                 : []),
             ],
       )
@@ -1108,23 +1129,60 @@ export class PrimeManager {
       await rm(markerPath, { force: true })
       return null
     }
-    const verifiedPath = this.verifiedMarkerPath(
-      accountIdentity,
-      resetsAtEpochMs,
-    )
-    // Another store may already have retired its bootstrap marker for an
-    // epoch this store hasn't seen yet. Any verified claim blocks bootstrap.
-    if (
-      (resetsAtEpochMs === undefined &&
-        (await this.readMarkerNames(this.verifiedMarkerDir())).some((name) =>
-          isClaimMarkerFor(name, verifiedMarkerDigest(accountIdentity)),
-        )) ||
-      !(await this.tryClaimPath(verifiedPath))
-    ) {
+    const verifiedPaths =
+      resetsAtEpochMs === undefined &&
+      (await this.bootstrapBlocked(accountIdentity))
+        ? null
+        : await this.tryClaimVerified(accountIdentity, resetsAtEpochMs)
+    if (!verifiedPaths) {
       this.retainedClaims.set(markerPath, { accountIdentity, file })
       return null
     }
-    return [markerPath, verifiedPath]
+    return [markerPath, ...verifiedPaths]
+  }
+
+  /**
+   * Another store may already have retired its bootstrap marker for an epoch
+   * this store hasn't seen yet, so any verified claim blocks bootstrap. A claim
+   * under the person id alone can be another organization's, so of those only an
+   * unfinished bootstrap counts.
+   */
+  private async bootstrapBlocked(accountIdentity: string): Promise<boolean> {
+    const person = personUuidOf(accountIdentity)
+    return (await this.readMarkerNames(this.verifiedMarkerDir())).some(
+      (name) =>
+        isClaimMarkerFor(name, verifiedMarkerDigest(accountIdentity)) ||
+        (person !== accountIdentity &&
+          name === `${verifiedMarkerDigest(person)}-bootstrap`),
+    )
+  }
+
+  /**
+   * Claim this reset for the account, and return the markers it now owns. An
+   * account that names its organization also claims under the person id, for
+   * hosts that know only that. Two organizations of one person can share a
+   * reset, so that marker holds the digest of the account that wrote it, and
+   * one from another organization doesn't block. An empty one, from an older
+   * version or an account known only by its person id, does. A claim without a
+   * known reset is made under the full id only.
+   */
+  private async tryClaimVerified(
+    accountIdentity: string,
+    resetsAtEpochMs: number | undefined,
+  ): Promise<string[] | null> {
+    const own = this.verifiedMarkerPath(accountIdentity, resetsAtEpochMs)
+    const person = personUuidOf(accountIdentity)
+    const owned: string[] = []
+    if (person !== accountIdentity && resetsAtEpochMs !== undefined) {
+      const digest = verifiedMarkerDigest(accountIdentity)
+      const shared = this.verifiedMarkerPath(person, resetsAtEpochMs)
+      if (await this.tryClaimPath(shared, digest)) owned.push(shared)
+      else {
+        const owner = await readFile(shared, 'utf8').catch(() => '')
+        if (!/^[a-f0-9]{64}$/.test(owner) || owner === digest) return null
+      }
+    }
+    return (await this.tryClaimPath(own)) ? [...owned, own] : null
   }
 
   private retainedStorageClaim(
@@ -1169,10 +1227,14 @@ export class PrimeManager {
     }
   }
 
-  private async tryClaimPath(markerPath: string): Promise<fs.Stats | null> {
+  private async tryClaimPath(
+    markerPath: string,
+    content?: string,
+  ): Promise<fs.Stats | null> {
     try {
       const file = await open(markerPath, 'wx', 0o600)
       try {
+        if (content) await file.writeFile(content)
         return await file.stat()
       } finally {
         await file.close()

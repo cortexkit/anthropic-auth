@@ -5,7 +5,10 @@ import {
   nativeAccountCanServe,
 } from './native-account-view.ts'
 import { getRoutingMode } from './routing.ts'
-import type { StickySessionRouter } from './sticky-routing.ts'
+import {
+  type StickySessionRouter,
+  stickyRouteMatchesIdentity,
+} from './sticky-routing.ts'
 
 /**
  * Inspect local routing from already-published memory only. Unknown inventory,
@@ -34,7 +37,11 @@ export function peekRoutingAccount(input: {
       account?.type !== 'oauth' ||
       !nativeAccountCanServe(account) ||
       (pin.accountIdentity !== undefined &&
-        pin.accountIdentity !== account.accountIdentity)
+        !stickyRouteMatchesIdentity(
+          pin,
+          account.accountIdentity,
+          snapshot.accounts.map((row) => row.accountIdentity),
+        ))
     )
       return undefined
     // A retained pin, not a new weighted choice, decides an idle session's route.

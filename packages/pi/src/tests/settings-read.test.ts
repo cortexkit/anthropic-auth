@@ -1250,6 +1250,8 @@ for (const mode of ['local', 'claustrum'] as const)
           )
           // Per-warm timings are tested separately and were absent in 2.11.2;
           // compare the other diagnostics and request bytes with the release fixture.
+          // The log is shared by the whole process: a Prime timer left over from an
+          // earlier test can write to it at any moment, and these bytes don't cover Prime.
           const compatible = {
             ...observed,
             // The conversation gained a diagnostics predecessor, which also
@@ -1257,6 +1259,7 @@ for (const mode of ['local', 'claustrum'] as const)
             sends: observed.sends.map((send) => conversationBytes(send)),
             logs: observed.logs.filter(
               (record) =>
+                record.channel !== 'prime' &&
                 !(
                   record.channel === 'cachekeep' &&
                   record.message === 'prewarm timing'

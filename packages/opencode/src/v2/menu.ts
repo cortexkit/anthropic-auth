@@ -557,7 +557,11 @@ export function createNativeMenuCapabilities(options: {
         prime: 'prime',
       } as const
       return settingsStatusText(
-        JSON.stringify(snapshot.settings[fields[command]] ?? {}),
+        JSON.stringify(
+          (command === 'killswitch'
+            ? snapshot.policyStorage.killswitch
+            : snapshot.settings[fields[command]]) ?? {},
+        ),
       )
     },
     async readSidebar(sessionID) {

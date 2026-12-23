@@ -1,5 +1,5 @@
 import { applyEdits, modify } from 'jsonc-parser'
-import type { CacheKeepManager } from './cachekeep.ts'
+import { type CacheKeepManager, cacheKeepAccountMatches } from './cachekeep.ts'
 import {
   type ClaudeRefusalRecoveryFamily,
   normalizeAnthropicModelId,
@@ -373,7 +373,10 @@ export class RefusalFallbackRoundEngine {
       target.cacheExpiresAt <= this.#now() ||
       target.url !== cache.url ||
       target.oauthAccountId !== cache.accountId ||
-      target.oauthAccountIdentity !== cache.accountIdentity
+      !cacheKeepAccountMatches(
+        target.oauthAccountIdentity,
+        cache.accountIdentity,
+      )
     )
       return false
     const accepted = parse(target.bodyText)

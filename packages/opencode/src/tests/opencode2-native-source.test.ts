@@ -58,7 +58,10 @@ import {
   TOKEN_URL,
 } from '@cortexkit/anthropic-auth-core'
 import { ClaustrumCredentialError } from '@cortexkit/claustrum-client'
-import { ClaustrumUnreachableError } from '@cortexkit/common-auth/claustrum'
+import {
+  ClaustrumUnreachableError,
+  vaultRouteId,
+} from '@cortexkit/common-auth/claustrum'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import {
   type AccountHeadersResult,
@@ -2189,6 +2192,19 @@ describe('OC2 shared routing relay', () => {
       retry: false,
     })
     expect(f.asks).toHaveLength(asks)
+  })
+
+  test('a routing hold still sends after the vault adds the organization to its account', async () => {
+    const f = await heldRoutingRetry()
+    f.fixture.setDefaultIdentity(
+      `${identity}:aaaaaaaa-1111-4222-8333-444444444444`,
+    )
+    await f.fixture.runtime.vault.refresh()
+    f.advance(f.delay + 1)
+    const held = await expectHeldDispatch(f.host.send(f.input))
+    expect(held.headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+    )
   })
 
   test('a title request keeps its routing hold when the session goes idle before its retry', async () => {
@@ -5411,6 +5427,15 @@ async function vaultWithFallback(
   ])
   if (spare) identities.set('oauth:anthropic:spare', changedIdentity)
   const states = new Map<string, string>()
+  // A record that names another account is a newer record.
+  const versions = new Map<string, number>()
+  const recordVersion = (credentialId: string) =>
+    versions.get(credentialId) ?? 7
+  const setIdentity = (credentialId: string, next: string) => {
+    if (identities.has(credentialId) && identities.get(credentialId) !== next)
+      versions.set(credentialId, recordVersion(credentialId) + 1)
+    identities.set(credentialId, next)
+  }
   let discoveries = 0
   const row = (credentialId: string) => ({
     id: credentialId,
@@ -5424,7 +5449,7 @@ async function vaultWithFallback(
     chargeBasisSource: 'unknown' as const,
     operations: ['read'],
     state: states.get(credentialId) ?? 'active',
-    recordVersion: 7,
+    recordVersion: recordVersion(credentialId),
     createdAtMs: null,
   })
   const client: NativeCustodyClient = {
@@ -5442,7 +5467,7 @@ async function vaultWithFallback(
         credentialId: input.credentialId,
         accountId: identities.get(input.credentialId),
         material: `sk-ant-oat01-${input.credentialId}`,
-        recordVersion: 7,
+        recordVersion: recordVersion(input.credentialId),
         expiresAtMs: Date.now() + 3600_000,
       }
     },
@@ -5485,8 +5510,26 @@ async function vaultWithFallback(
     setState: (credentialId: string, state: string) =>
       states.set(credentialId, state),
     removeCredential: (credentialId: string) => identities.delete(credentialId),
-    setDefaultIdentity: (next: string) => {
-      identities.set('oauth:anthropic', next)
+    setDefaultIdentity: (next: string) => setIdentity('oauth:anthropic', next),
+    setIdentity,
+    /** The runtime a restarted host opens on the same files and vault. */
+    reopen: async () => {
+      await runtime.close()
+      const next = createNativeAccountRuntime({
+        paths,
+        host: 'opencode',
+        settingsService,
+        vault: {
+          env,
+          connect: async () => client,
+          readToken: async () => ({
+            token: '01'.repeat(32),
+            token_generation: 1,
+          }),
+        },
+      })
+      cleanups.push(() => next.close())
+      return next
     },
   }
 }
@@ -8713,6 +8756,34 @@ describe('OC2 installed sticky quota hold (requires common-auth 0.27.0)', () => 
   const mainBearer = 'Bearer sk-ant-oat01-oauth:anthropic'
   const fallbackBearer = 'Bearer sk-ant-oat01-oauth:anthropic:work'
 
+  test('OC2 killswitch status shows limits saved before the vault added the organization', async () => {
+    const f = await vaultWithFallback()
+    f.removeCredential('oauth:anthropic:work')
+    await f.runtime.vault.refresh()
+    // An older plugin gave the longer account id a new route.
+    f.setIdentity('oauth:anthropic:work', organizationB)
+    await f.runtime.vault.refresh()
+    const work = (await f.runtime.read()).accounts.find(
+      (account) => account.credentialId === 'oauth:anthropic:work',
+    )?.id
+    if (!work) throw new Error('Missing vault account')
+    const earlier = vaultRouteId('oauth:anthropic:work', identity)
+    const limits = { five_hour: 60, seven_day: 10, scoped: 0 }
+    await f.runtime.updateSettings((settings) => ({
+      ...settings,
+      killswitch: { enabled: true, accounts: { [earlier]: limits } },
+    }))
+    const capabilities = createNativeMenuCapabilities({
+      runtime: f.runtime,
+      source: source(f.runtime, f.paths),
+      start: async () => {},
+    })
+    cleanups.push(() => capabilities.close())
+    const status = await capabilities.readStatus('killswitch')
+    expect(status).toContain(`"${work}":${JSON.stringify(limits)}`)
+    expect(status).not.toContain(`"${earlier}"`)
+  })
+
   test('OC2 Accounts status reports an incomplete vault account list', async () => {
     const f = await vaultWithFallback()
     const capabilities = createNativeMenuCapabilities({
@@ -9067,6 +9138,159 @@ describe('OC2 installed sticky quota hold (requires common-auth 0.27.0)', () => 
     ).rejects.toThrow()
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(reports).toEqual([])
+  })
+
+  for (const [kind, when] of [
+    ['confirmed', 'before the refusal'],
+    ['confirmed', 'after the refusal'],
+    ['unconfirmed', 'before the refusal'],
+    ['unconfirmed', 'after the refusal'],
+  ] as const)
+    test(`a wait on a ${kind} limit and its pin survive the vault adding the organization ${when}`, async () => {
+      const f = await heldSession('ses_org_hold')
+      const now = Date.now()
+      const add = async () => {
+        f.fixture.setDefaultIdentity(organizationA)
+        await f.fixture.runtime.vault.refresh()
+      }
+      if (kind === 'confirmed')
+        await exhaustDefault(f.fixture, now + 120_000, now)
+      if (when === 'before the refusal') await add()
+      await f.host.response(
+        f.first,
+        429,
+        f.session,
+        kind === 'unconfirmed' ? { 'retry-after': '4' } : undefined,
+      )
+      if (when === 'after the refusal') await add()
+      const seconds =
+        kind === 'unconfirmed'
+          ? 4
+          : stickyRetryAfterWithJitter(f.session.sessionID, 120)
+      expect(await atTime(now, () => f.host.retry(false, f.session))).toEqual({
+        retry: true,
+        delay: seconds * 1000,
+      })
+      const resumed = await atTime(now + (seconds + 1) * 1000, () =>
+        f.host.send(f.session),
+      )
+      expect(resumed.headers.get('authorization')).toBe(mainBearer)
+      expect(f.accountFor()).toBe('main')
+      await f.native.drainRoutingPublications()
+      expect(await readFile(f.routingPath, 'utf8')).toBe(f.pin)
+    })
+
+  for (const [name, before, after, served] of [
+    [
+      'is served after a sign-in to another organization on that login',
+      organizationA,
+      organizationB,
+      true,
+    ],
+    [
+      'still waits when the vault only adds the organization',
+      identity,
+      organizationA,
+      false,
+    ],
+  ] as const)
+    test(`OC2 chat with a used-up weekly limit ${name}`, async () => {
+      const f = await vaultWithFallback()
+      f.setDefaultIdentity(before)
+      // No other login can take the chat.
+      f.setState('oauth:anthropic:work', 'needs_reauth')
+      await f.runtime.vault.refresh()
+      const host = await retryHost(source(f.runtime, f.paths))
+      const session = { ...scope, sessionID: 'ses_org_weekly' }
+      const reset = Math.floor(Date.now() / 1000) + 3 * 86_400
+      await host.response(await host.send(session), 429, session, {
+        'anthropic-ratelimit-unified-status': 'rejected',
+        'anthropic-ratelimit-unified-7d-status': 'rejected',
+        'anthropic-ratelimit-unified-7d-utilization': '1',
+        'anthropic-ratelimit-unified-7d-reset': String(reset),
+      })
+      await f.runtime.drainQuotaPublications()
+
+      f.setDefaultIdentity(after)
+      await f.runtime.vault.refresh()
+      const next = await atTime(Date.now() + 60_000, async () => {
+        // A usage check with room left clears the login-wide record in both
+        // cases. What the chat itself was told holds for the same login only.
+        await f.runtime.fetchQuota(
+          'main',
+          Object.assign(
+            async () =>
+              Response.json({
+                five_hour: { utilization: 10 },
+                seven_day: { utilization: 10 },
+              }),
+            { preconnect: fetch.preconnect },
+          ),
+        )
+        await f.runtime.drainQuotaPublications()
+        return host.send(session).then(
+          (request) => request.headers.get('authorization'),
+          (error: unknown) => (error instanceof Error ? error.name : 'refused'),
+        )
+      })
+      if (served) expect(next).toBe(mainBearer)
+      else expect(next).not.toBe(mainBearer)
+    })
+
+  test('OC2 serves and counts a request authorized while the vault adds its organization', async () => {
+    const f = await vaultWithFallback()
+    const native = source(f.runtime, f.paths)
+    const host = await retryHost(native)
+    const get = f.client.getScoped
+    f.client.getScoped = async (input) => {
+      f.client.getScoped = get
+      const answer = await get(input)
+      f.setDefaultIdentity(organizationA)
+      await f.runtime.vault.refresh()
+      return answer
+    }
+    const sent = await host.send()
+    expect(sent.headers.get('authorization')).toBe(mainBearer)
+    const reset = String(Math.floor(Date.now() / 1000) + 7200)
+    await host.response(sent, 200, scope, {
+      'anthropic-ratelimit-unified-5h-utilization': '0.4',
+      'anthropic-ratelimit-unified-5h-reset': reset,
+      'anthropic-ratelimit-unified-7d-utilization': '0.1',
+      'anthropic-ratelimit-unified-7d-reset': reset,
+    })
+    await f.runtime.drainQuotaPublications()
+    await native.close()
+    expect(
+      (await f.runtime.read()).accounts.find(({ id }) => id === 'main'),
+    ).toMatchObject({
+      accountIdentity: organizationA,
+      quota: { five_hour: { remainingPercent: 60 } },
+    })
+  })
+
+  test('OC2 follows a routing answer that names an account by the id it was offered with', async () => {
+    const f = await vaultWithFallback()
+    const work = 'oauth:anthropic:work'
+    const longer = `${fallbackIdentity}:aaaaaaaa-2222-4333-8444-555555555555`
+    waitRecorder(async () => {
+      // The vault adds the organization while routing is deciding.
+      f.setIdentity(work, longer)
+      await f.runtime.vault.refresh()
+      return { account_id: fallbackIdentity, credential_id: work }
+    })
+    const native = source(f.runtime, f.paths)
+    const fallback = (await f.runtime.read()).accounts.find(
+      ({ id }) => id !== 'main',
+    )
+    if (!fallback) throw new Error('Missing fallback account')
+    const session = { ...scope, sessionID: 'ses_org_answer' }
+    expect(await native.chooseAccount(session)).toBe(fallback.id)
+    await native.drainRoutingPublications()
+    const path = (await f.runtime.read()).routingPath
+    if (!path) throw new Error('Missing routing path')
+    expect(
+      JSON.parse(rawPin(await readFile(path, 'utf8'), session.sessionID)),
+    ).toMatchObject({ accountId: fallback.id, accountIdentity: longer })
   })
 
   test('a 429 with a short reset holds the session on its account for the jittered reset, keeping its pin', async () => {
@@ -12120,6 +12344,144 @@ describe('OC2 source over actual native services', () => {
     ).toBe(fallbackPin)
     expect(await native.chooseAccount(fallbackSession)).toBe(fallbackRoute)
   })
+  test.each(['while OpenCode 2 runs', 'after a restart'] as const)(
+    'OC2 keeps pins and sends a saved keep-warm once when the vault adds organizations %s',
+    async (when) => {
+      const f = await vaultWithFallback()
+      await f.runtime.updateSettings((settings) => ({
+        ...settings,
+        claudeCache: { enabled: true, mode: 'hybrid' },
+        cacheKeep: { enabled: true, always: true },
+      }))
+      let runtime = f.runtime
+      let now = Date.now()
+      const fallbackRoute = (await runtime.read()).accounts.find(
+        (account) => account.id !== 'main',
+      )?.id
+      if (!fallbackRoute) throw new Error('Missing fallback route')
+      const window = { remainingPercent: 80, usedPercent: 20, checkedAt: now }
+      for (const id of ['main', fallbackRoute]) {
+        const receipt = await runtime.authorizeVault(id)
+        await runtime.vault.publish(receipt, {
+          quota: {
+            accountIdentity: receipt.assertedAccountIdentity,
+            checkedAt: now,
+            five_hour: window,
+            seven_day: window,
+          },
+        })
+      }
+      const root = dirname(f.paths.config)
+      const warmed: Array<string | null> = []
+      let tick: (() => unknown) | undefined
+      const open = async () => {
+        let keeper: ReturnType<typeof createNativeCacheKeep>
+        const native = createNativeAnthropicSource({
+          runtime,
+          paths: f.paths,
+          requestOptions: () => ({}),
+          onRequestPrepared: (input) => keeper.track(input),
+          onCacheResponse: (input) =>
+            keeper.onResponseHeaders({
+              ...input,
+              status: input.acceptedAt === undefined ? 0 : 200,
+            }),
+        })
+        cleanups.push(() => native.close())
+        keeper = createNativeCacheKeep({
+          runtime,
+          source: native,
+          storageId: f.paths.storageId,
+          fetch: Object.assign(
+            async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+              const headers =
+                init?.headers ??
+                (input instanceof Request ? input.headers : undefined)
+              warmed.push(new Headers(headers).get('authorization'))
+              return Response.json({ usage: { cache_read_input_tokens: 1 } })
+            },
+            { preconnect: globalThis.fetch.preconnect },
+          ),
+          now: () => now,
+          delayImpl: (async () => {}) as never,
+          setIntervalImpl: ((callback: () => unknown) => {
+            tick = callback
+            return { unref() {} }
+          }) as unknown as typeof setInterval,
+          clearIntervalImpl: () => {
+            tick = undefined
+          },
+          registryDirectory: join(root, 'cachekeep-registry'),
+          persistence: { root, now: () => now },
+        })
+        cleanups.push(() => keeper.dispose())
+        await keeper.ready
+        return { native, keeper }
+      }
+      let { native, keeper } = await open()
+      const sessions = [
+        [{ ...scope, sessionID: 'ses_org_main' }, 'main'],
+        [{ ...scope, sessionID: 'ses_org_work' }, fallbackRoute],
+      ] as const
+      cleanups.push(() => sessionCacheActivity.forget('ses_org_main'))
+      for (const [session, route] of sessions)
+        expect(
+          await native.chooseAccount({ ...session, previousAccountId: route }),
+        ).toBe(route)
+      const host = await retryHost(native)
+      const first = await host.send(sessions[0][0], undefined, {
+        system: [
+          {
+            type: 'text',
+            text: 'Cache me',
+            cache_control: { type: 'ephemeral', ttl: '1h' },
+          },
+        ],
+      })
+      await host.response(
+        first,
+        200,
+        sessions[0][0],
+        undefined,
+        '{"usage":{"cache_read_input_tokens":1}}',
+      )
+      await native.drainRoutingPublications()
+      const nextWarm = (await keeper.registry.list()).find(
+        ({ id }) => id === 'ses_org_main',
+      )?.nextPrewarmAt
+      if (nextWarm === undefined) throw new Error('No keep-warm is scheduled')
+
+      f.setDefaultIdentity(organizationA)
+      const changeWork = () =>
+        f.setIdentity(
+          'oauth:anthropic:work',
+          `${fallbackIdentity}:aaaaaaaa-2222-4333-8444-555555555555`,
+        )
+      if (when === 'after a restart') {
+        await keeper.dispose()
+        await native.close()
+        Reflect.get(
+          globalThis,
+          Symbol.for('cortexkit.anthropic-auth.opencode2.cachekeep.v3'),
+        )?.delete(f.paths.storageId)
+        runtime = await f.reopen()
+        await runtime.vault.refresh()
+        ;({ native, keeper } = await open())
+      } else await runtime.vault.refresh()
+      changeWork()
+      await runtime.vault.refresh()
+
+      expect(
+        (await runtime.read()).accounts.map(({ id }) => id).sort(),
+      ).toEqual(['main', fallbackRoute].sort())
+      now = nextWarm
+      await tick?.()
+      await tick?.()
+      expect(warmed).toEqual(['Bearer sk-ant-oat01-oauth:anthropic'])
+      for (const [session, route] of sessions)
+        expect(await native.chooseAccount(session)).toBe(route)
+    },
+  )
   test('local sticky routing records no account UUID in its session pins', async () => {
     const fixture = await local()
     await fixture.store.updateSettings((settings) => ({

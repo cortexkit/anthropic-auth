@@ -4,6 +4,7 @@ import {
   decideCacheKeep,
 } from '@cortexkit/common-auth/cachekeep'
 import type { CacheWarmStopReason } from '@cortexkit/common-auth/routing-accessor'
+import { sameAccount } from './account-identity.ts'
 import type { AccountSettingsReaderInput, AccountStorage } from './accounts.ts'
 import {
   type AnthropicBillingRequest,
@@ -699,6 +700,41 @@ export function withCacheKeepRealTurn<T>(
   return realTurnContext.run(turn, run)
 }
 
+/**
+ * Whether a warm-up kept for `saved` belongs to the login `current`. Hosts keep
+ * either the account id or a JSON key of source, account id and credential. A
+ * vault login keeps its credential when the vault starts to list its account
+ * under a longer id.
+ */
+export function cacheKeepAccountMatches(
+  saved: string | undefined,
+  current: string | undefined,
+): boolean {
+  if (saved === current) return true
+  if (!saved || !current) return false
+  const parts = (key: string): unknown[] | undefined => {
+    if (!key.startsWith('[')) return undefined
+    try {
+      const value: unknown = JSON.parse(key)
+      return Array.isArray(value) ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const left = parts(saved)
+  const right = parts(current)
+  if (!left && !right) return sameAccount(saved, current)
+  return (
+    left?.[0] === 'vault' &&
+    left.length === right?.length &&
+    typeof left[1] === 'string' &&
+    typeof right[1] === 'string' &&
+    typeof left[2] === 'string' &&
+    sameAccount(left[1], right[1]) &&
+    left.every((part, index) => index === 1 || part === right[index])
+  )
+}
+
 export class CacheKeepManager {
   private readonly targets = new Map<string, CacheKeepTarget>()
   // Standalone warms are not retained targets. Their object identity fences
@@ -1363,7 +1399,10 @@ export class CacheKeepManager {
     const now = this.options.now?.() ?? Date.now()
     if (
       target.oauthAccountId !== route.accountId ||
-      target.oauthAccountIdentity !== route.accountIdentity
+      !cacheKeepAccountMatches(
+        target.oauthAccountIdentity,
+        route.accountIdentity,
+      )
     ) {
       this.removeTarget(target, 'account-changed', now)
       this.publishTrackedSessions()
@@ -2011,7 +2050,10 @@ export class CacheKeepManager {
     if (
       previous &&
       (previous.oauthAccountId !== input.oauthAccountId ||
-        previous.oauthAccountIdentity !== input.oauthAccountIdentity)
+        !cacheKeepAccountMatches(
+          previous.oauthAccountIdentity,
+          input.oauthAccountIdentity,
+        ))
     ) {
       this.removeTarget(previous, 'account-changed', now)
       previous = undefined
@@ -2241,7 +2283,10 @@ export class CacheKeepManager {
       (current.bodyText !== bodyText ||
         current.url !== input.url ||
         current.oauthAccountId !== input.oauthAccountId ||
-        current.oauthAccountIdentity !== input.oauthAccountIdentity)
+        !cacheKeepAccountMatches(
+          current.oauthAccountIdentity,
+          input.oauthAccountIdentity,
+        ))
     )
       return { ok: false, refused: true, reason: 'stopped' }
     const headers: Record<string, string> = {}

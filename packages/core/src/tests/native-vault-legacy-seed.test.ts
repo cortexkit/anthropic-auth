@@ -19,6 +19,7 @@ import { createNativeAccountRuntime } from '../native-account-runtime.ts'
 import { nativeQuotaCodec } from '../native-quota-codec.ts'
 import { nativeVaultPaths } from '../native-vault-paths.ts'
 import { createNativeVaultRuntime } from '../native-vault-runtime.ts'
+import { nativeVaultLegacyRoutes } from '../native-vault-seed.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
 import { createNativePoolStore } from '../pool-store.ts'
 import {
@@ -641,3 +642,34 @@ test('first snapshot with existing settings completes while another writer still
   expect(holding).toBe(false)
   await f.assertLegacy()
 }, 15_000)
+
+test('a legacy file that names only the person still finds its vault account', async () => {
+  const f = await fixture()
+  const orgs = [
+    'aaaaaaaa-2222-4333-8444-555555555555',
+    'bbbbbbbb-2222-4333-8444-555555555555',
+  ]
+  const rows = f.roster.rows.map((row) => ({
+    ...row,
+    accountIdentity: `${row.accountIdentity}:${orgs[0]}`,
+  }))
+  const routes = nativeVaultLegacyRoutes(f.config, { ...f.roster, rows })
+  expect(routes.get('main')).toEqual({
+    routeId: f.mainRoute,
+    accountIdentity: `${mainUuid}:${orgs[0]}`,
+  })
+  expect(routes.get('old-work')?.routeId).toBe(f.workRoute)
+  // With two organizations the person id could mean either, so it means none.
+  const second = {
+    ...rows[1]!,
+    routeId: 'vault:second',
+    credentialId: 'oauth:second',
+    accountIdentity: `${workUuid}:${orgs[1]}`,
+  }
+  const ambiguous = nativeVaultLegacyRoutes(f.config, {
+    ...f.roster,
+    rows: [...rows, second],
+  })
+  expect(ambiguous.has('old-work')).toBe(false)
+  expect(ambiguous.get('main')?.routeId).toBe(f.mainRoute)
+})

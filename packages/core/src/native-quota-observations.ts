@@ -1,3 +1,4 @@
+import { personUuidOf, sameAccount } from './account-identity.ts'
 import {
   type AccountStorage,
   getQuotaNextRefreshAt,
@@ -5,6 +6,7 @@ import {
   quotaSnapshotCheckedAt,
 } from './accounts.ts'
 import { logger } from './logger.ts'
+import type { NativeCustodyReceipt } from './native-custody.ts'
 import {
   createNativeUsagePublisher,
   usageLockTimeoutReported,
@@ -81,6 +83,24 @@ export function nativeLocalQuotaLineage(
         binding.identity,
       ])
     : undefined
+}
+
+/**
+ * One version of one vault login. The vault can name a login by its person or
+ * by its person and organization; either way the credential record is the same,
+ * so readings taken under both forms belong together.
+ */
+export function nativeVaultQuotaLineage(
+  receipt: Pick<
+    NativeCustodyReceipt,
+    'credentialId' | 'accountIdentity' | 'recordVersion'
+  >,
+): string {
+  return JSON.stringify([
+    receipt.credentialId,
+    receipt.accountIdentity && personUuidOf(receipt.accountIdentity),
+    receipt.recordVersion,
+  ])
 }
 
 /** Shared by header receipt, poll completion, routing and display; contains no credentials. */
@@ -183,7 +203,7 @@ export class NativeQuotaObservations extends Map<
         continue
       if (
         observation.lineage !== lineage ||
-        observation.accountUuid !== accountUuid ||
+        !sameAccount(observation.accountUuid, accountUuid) ||
         getQuotaNextRefreshAt(
           observation.entry.quota,
           storage,
@@ -200,7 +220,13 @@ export class NativeQuotaObservations extends Map<
       result = joined
       clearAt = Math.max(clearAt ?? 0, observation.quotaErrorClearedAt ?? 0)
     }
-    return matched && result ? { quota: result, clearAt } : undefined
+    if (!matched || !result) return undefined
+    // The snapshot names this account one way; its quota has to agree, even if
+    // the reading came with the vault's other form of the id.
+    return {
+      quota: { ...result, accountIdentity: accountUuid },
+      clearAt,
+    }
   }
 
   publish(
@@ -298,7 +324,7 @@ export class NativeQuotaObservations extends Map<
         observation.generalExhausted &&
         !isPoll(current) &&
         !isPoll(observation) &&
-        current.accountUuid === observation.accountUuid &&
+        sameAccount(current.accountUuid, observation.accountUuid) &&
         (current.routeBeforeSave === true) ===
           (observation.routeBeforeSave === true) &&
         quotaSnapshotCheckedAt(current.entry.quota) ===
