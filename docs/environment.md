@@ -50,7 +50,7 @@ A legacy sidecar is an old migration-source file. The native account files store
 | `PI_CODING_AGENT_DIR`, `PI_AGENT_DIR` | Pi extension default storage directory, in that precedence order |
 | `XDG_CONFIG_HOME` | Base for the default OpenCode config directory and, when absolute, the shared settings file at `cortexkit/anthropic-auth.jsonc` on every OS |
 | `XDG_DATA_HOME` | Base for OpenCode's data directory used to resolve OpenCode 1 `auth.json` during setup, and for the [CacheKeep session registry and restart store](cachekeep-registry.md#location-and-permissions), [Prime markers](cache.md#prime-and-lane-start) and [default request dumps](transports.md#diagnostics-and-dumps) |
-| `XDG_STATE_HOME` | Base for default enrollment files, `cortexkit/anthropic-auth/<host>-enrollment.json`; otherwise `~/.local/state` (`%USERPROFILE%\.local\state` on Windows) |
+| `XDG_STATE_HOME` | Base for default enrollment files, `cortexkit/anthropic-auth/<host>-enrollment.json`; otherwise `~/.local/state` (`%USERPROFILE%\.local\state` on Windows). On Linux, when absolute, also for the default [log](transports.md#diagnostics-and-dumps) and [sidebar state](sidebar.md#state-file) |
 
 A completed import records its routing destination in the journal; serving uses that recorded path rather than retroactively relocating it when an override changes. See [local storage](accounts-and-routing.md#local-storage). Pi SDK login-path resolution uses `PI_CODING_AGENT_DIR` (including home expansion), not the extension-only `PI_AGENT_DIR` fallback; the two are not interchangeable for host auth.
 
@@ -61,6 +61,8 @@ A completed import records its routing destination in the journal; serving uses 
 | `OPENCODE_ANTHROPIC_AUTH_CACHEKEEP_REGISTRY_DIR` | OpenCode 1 and 2 [CacheKeep session registry](cachekeep-registry.md#location-and-permissions) directory override |
 | `PI_ANTHROPIC_AUTH_CACHEKEEP_REGISTRY_DIR` | Pi [CacheKeep session registry](cachekeep-registry.md#location-and-permissions) directory override |
 | `OPENCODE_ANTHROPIC_AUTH_RPC_DIR` | OpenCode TUI menu bridge's port/token directory; default is per-project under OpenCode state |
+| `OPENCODE_ANTHROPIC_AUTH_LOG_FILE` | Full path of the plugin's log for OpenCode and Pi; see the [default on each OS](transports.md#diagnostics-and-dumps) |
+| `OPENCODE_ANTHROPIC_AUTH_SIDEBAR_STATE_FILE` | Full path of OpenCode 1's sidebar state file; see the [default on each OS](sidebar.md#state-file) |
 | `OPENCODE_ANTHROPIC_AUTH_PERF` | `1` enables structural request/relay/stream performance instrumentation |
 | `CLAUDE_CODE_GZIP_REQUEST_BODIES` | Claude Code's own switch for [request-body gzip](transports.md#request-body-compression): `0` or `false` sends every OAuth body uncompressed; `1` or `true` gzips even behind a proxy, custom CA or client certificate, or while the seven-day latch is set; unset follows Claude Code's default |
 | `HTTPS_PROXY`, `HTTP_PROXY` (and lower-case), `NO_PROXY` | A proxy that applies to `api.anthropic.com` turns request-body gzip off, as in Claude Code. `HTTP_PROXY`/`http_proxy` also makes a loopback `http:` [custom gateway](settings-file.md#custom-gateway) refuse its requests unless `NO_PROXY`, and `no_proxy` when set, list the gateway host |

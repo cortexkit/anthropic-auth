@@ -2,6 +2,11 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- On Linux, the log and the sidebar state are now kept in your own account instead of the shared `/tmp`, so several people can use the plugin on one computer: `~/.local/state/cortexkit/anthropic-auth/opencode-anthropic-auth.log` and `~/.local/state/cortexkit/anthropic-auth/sidebar-state.json` (under `$XDG_STATE_HOME` when set). Old files in `/tmp` are ignored. On macOS and Linux, only your account can read a new log.
+- The account menu in OpenCode 1 no longer shows the credential vault as available when its connection file belongs to another account or can be read by others. Connections already refused such a file.
+
 ## 2.28.1
 
 - The credential vault will soon name each Claude login by person and organization instead of by person alone. When it does, your logins keep their order, limits, saved usage, main account and switched-off state. Chats stay on their login, and saved cache warm-ups are still sent. If you have logins for two organizations under the same person, a chat on one of them can move to another login once when this happens. (#1099)

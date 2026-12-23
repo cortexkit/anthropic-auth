@@ -12,13 +12,14 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   HOLDER_FILE_NAME,
   type HolderLiveness,
   resetNativeHolderRegistryForTests,
 } from '../holder-registry.ts'
 import type { PreNArtifactLocations } from '../layout-fence.ts'
+import { getDefaultLogFilePath } from '../logger.ts'
 import type { NativeLockEvent } from '../native-lock-observer.ts'
 import { nativeQuotaCodec } from '../native-quota-codec.ts'
 import { nativeVaultPaths } from '../native-vault-paths.ts'
@@ -371,6 +372,26 @@ for (const variant of [
     expect((await restore(m)).status).toBe('not-moved')
   })
 }
+
+test('the log and the sidebar state in the state root do not affect a move or a restore', async () => {
+  const m = await machine()
+  const root = dirname(m.sub)
+  const log = getDefaultLogFilePath({ platform: 'linux', env: m.env })
+  expect(dirname(log)).toBe(root)
+  const files = [log, `${log}.1`, join(root, 'sidebar-state.json')]
+  await mkdir(root, { recursive: true })
+  for (const file of files) await writeFile(file, `bytes of ${file}`)
+  // A sidebar write that is under way at the same time.
+  await mkdir(join(root, 'sidebar-state.json.lock'))
+
+  expect((await decide(m)).kind).toBe('state-home')
+  expect(await usableCopies(m)).toEqual(SERVED_STATE_HOME)
+  expect((await readStateLayoutRecord(m.sub))?.cleanup).toBe('done')
+  expect(await restore(m)).toMatchObject({ status: 'restored', kept: [] })
+  expect(await usableCopies(m)).toEqual(SERVED_LEGACY)
+  for (const file of files)
+    expect(await readFile(file, 'utf8')).toBe(`bytes of ${file}`)
+})
 
 test('restore takes the layout and holder locks, then the move’s data locks without its row and provider locks, each once and in the move’s order', async () => {
   // A row with an identity, so the move also takes a per-account provider

@@ -69,10 +69,26 @@ Only use endpoints you trust: the route receives the request content and its con
 
 ## Diagnostics and dumps
 
-Relay diagnostics are written to `opencode-anthropic-auth.log` in the [system temp folder](environment.md#paths-on-windows-macos-and-linux). To follow it on macOS or Linux:
+Relay diagnostics are written to the plugin's log, `opencode-anthropic-auth.log`:
+
+| OS | Default log file |
+| --- | --- |
+| Linux | `$XDG_STATE_HOME/cortexkit/anthropic-auth/opencode-anthropic-auth.log`, otherwise `~/.local/state/cortexkit/anthropic-auth/opencode-anthropic-auth.log` |
+| macOS | `$TMPDIR/opencode-anthropic-auth.log` |
+| Windows | `%TEMP%\opencode-anthropic-auth.log` |
+
+`OPENCODE_ANTHROPIC_AUTH_LOG_FILE` sets another file on every OS. At 5 MB the log is renamed to `opencode-anthropic-auth.log.1`, and up to three older files are kept. On Linux and macOS, only your account can read a default log file and folder that the plugin creates; the permissions of an existing folder, and of a path you set yourself, are left alone.
+
+To follow it on Linux:
 
 ```sh
-tail -f "$(node -p 'require("node:os").tmpdir()')/opencode-anthropic-auth.log"
+tail -f "${XDG_STATE_HOME:-$HOME/.local/state}/cortexkit/anthropic-auth/opencode-anthropic-auth.log"
+```
+
+On macOS:
+
+```sh
+tail -f "$TMPDIR/opencode-anthropic-auth.log"
 ```
 
 In PowerShell on Windows:

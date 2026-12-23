@@ -207,6 +207,7 @@ OpenCode 2 watches its config folder, so OpenCode's machine-written state moves 
 - **Decision:** OpenCode 1 and 2 run `decideOpenCodeStateLayout` before pool reads. They serve an already moved dataset, recover an unfinished transition, or move a legacy dataset after the holder and version fences find no older live writer. Explicit path overrides stay legacy. A start that creates the config folder does not move it on that start.
 - **Move and restore:** `state-layout-move.ts` copies and verifies the closed file set under locks, installs legacy barriers, commits the move, then cleans old copies. A failure before commit rolls back; after commit the state folder serves and cleanup retries. `state-layout-restore.ts` restores the legacy layout.
 - **Pi:** `decidePiStateLayout` registers and fences holders but keeps Pi's files in the legacy layout. They do not move.
+- **Outside the move:** on Linux the log and OpenCode 1's sidebar state sit directly in the state root, beside the dataset subfolders. The move and restore handle only the closed file set inside a subfolder, so they never see them.
 - **Storage id:** it is always derived from the legacy-layout path, so a move never changes it.
 
 ## Concurrency rules
@@ -221,7 +222,7 @@ OpenCode 2 watches its config folder, so OpenCode's machine-written state moves 
 - **Stream errors:** a transient `api_error` inside a 200 SSE stream becomes a connection-reset error, so the host retries it instead of storing it.
 - **Redaction:** logs, sidebar state, RPC and menus never carry tokens, raw provider bodies or prompt text. Errors use fixed messages and a fixed set of error codes.
 - **Dumps:** request `.body.json` files contain the outgoing request body and can contain prompts and tool content. Response `.response.json` files keep an allowlisted summary without response text. `OPENCODE_ANTHROPIC_AUTH_DUMP_DIR` overrides the [default per-user folder](docs/transports.md#diagnostics-and-dumps), `<data>/cortexkit/anthropic-auth/dumps/`.
-- **Logging:** the log goes to `opencode-anthropic-auth.log` in the temp folder, or to `OPENCODE_ANTHROPIC_AUTH_LOG_FILE`.
+- **Logging:** on Linux, `opencode-anthropic-auth.log` goes in the state root, because every account on the computer shares the temp folder. Elsewhere it goes in the temp folder. `OPENCODE_ANTHROPIC_AUTH_LOG_FILE` overrides it.
 
 ## Testing and gates
 

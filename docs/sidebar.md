@@ -76,6 +76,18 @@ Out-of-range numbers are clamped; wrong types fall back per key. Missing or malf
 
 With `sections.pacing` enabled, bars show even-burn headroom (`▒`) or overshoot (`▓`). Off-pace windows report reserve/deficit and projected exhaustion time when appropriate. An amber collapsed summary is a pacing projection, not quota exhaustion; red still follows actual usage thresholds.
 
+### State file
+
+OpenCode 1 keeps the last sidebar contents in `sidebar-state.json`. It holds account names, quota and routing, never tokens, and is rewritten as you work.
+
+| OS | Default file |
+| --- | --- |
+| Linux | `$XDG_STATE_HOME/cortexkit/anthropic-auth/sidebar-state.json`, otherwise `~/.local/state/cortexkit/anthropic-auth/sidebar-state.json` |
+| macOS | `$TMPDIR/opencode-anthropic-auth/sidebar-state.json` |
+| Windows | `%TEMP%\opencode-anthropic-auth\sidebar-state.json` |
+
+`OPENCODE_ANTHROPIC_AUTH_SIDEBAR_STATE_FILE` sets another file on every OS.
+
 ### forceToTop convention
 
 Slots render in ascending order. A forced plugin uses `-100000 + indexOfKeyInFile`, so forced plugins precede manual orders and follow their top-level key positions. Reorder keys to reprioritize them. Use nonnumeric plugin names: JavaScript orders integer-like keys ahead of other keys.
