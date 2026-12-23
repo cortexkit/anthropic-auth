@@ -764,6 +764,11 @@ export function stickyRouteCandidateWeight(input: {
     if (key === 'five_hour' && quotaSnapshotOmitsFiveHour(quota)) continue
     const window = quota[key]
     if (!window || !Number.isFinite(window.remainingPercent)) return 0
+    if (input.acceptStale && quotaWindowHasReset(window, now)) {
+      // The old percentage ended with the window, so it blocks nothing.
+      weights.push(MIN_WEIGHT)
+      continue
+    }
     const threshold = remainingThreshold(storage, candidate.accountId, key)
     if (window.remainingPercent <= threshold) {
       const quotaThreshold = getQuotaMinimumRemainingThresholds(storage)[key]
@@ -1057,16 +1062,16 @@ export function createExhaustedNoRouteResponse(input: {
     : (earliest ?? input.exhausted[0])?.provedBy === 'reply'
       ? 'Claude’s last reply showed the included limit used up.'
       : 'The plugin’s last usage check found the included limit used up.'
-  const resetAt = input.unreadAccount ? undefined : earliest?.resetAt
+  const resetAt = earliest?.resetAt
   return createQuotaRefusalResponse(
     [reason, input.unreadAccount && UNREAD_ACCOUNT_NOTE, input.note]
       .filter(Boolean)
       .join(' '),
     {
       resetAt,
+      unreadAccount: input.unreadAccount,
       limitName: earliest?.limitName ?? input.exhausted[0]?.limitName,
       ...(input.waitForReset &&
-        !input.unreadAccount &&
         earliest &&
         input.exhausted.every((row) => row.resetAt !== undefined) && {
           resetWaitMs:
@@ -1930,7 +1935,8 @@ export class StickySessionRouter {
                 modelId: input.modelId,
                 storage: input.storage,
                 now,
-                acceptStale: true,
+                // The killswitch needs a current reading.
+                acceptStale: !isKillswitchEnabled(input.storage),
               }) > 0),
         )
         .sort(

@@ -3,11 +3,12 @@ import type {
   InsulaUsageEntry,
   InsulaUsageWindow,
 } from '@cortexkit/common-auth/claustrum'
-import type {
-  AccountQuotaWindow,
-  AccountScopedQuotaWindow,
-  OAuthExtraUsageSnapshot,
-  OAuthQuotaSnapshot,
+import {
+  type AccountQuotaWindow,
+  type AccountScopedQuotaWindow,
+  markModelLimitsIncomplete,
+  type OAuthExtraUsageSnapshot,
+  type OAuthQuotaSnapshot,
 } from './accounts.ts'
 
 /** An insula reading in the shape our usage poll produces, before the account identity is attached. */
@@ -80,22 +81,26 @@ function scopedReadings(
   windows: unknown,
   checkedAt: number,
 ): AccountScopedQuotaWindow[] {
-  if (!Array.isArray(windows)) return []
+  // The monitor leaves the list out when it has no model limits to report.
+  if (windows == null) return []
+  if (!Array.isArray(windows)) return markModelLimitsIncomplete([])
   const seen = new Set<string>()
   const scoped: AccountScopedQuotaWindow[] = []
   for (const candidate of windows) {
-    if (!record(candidate)) continue
-    const identity = text(candidate.id)
-    if (!identity) continue
-    const slug = slugForQuotaIdentity(identity)
-    if (!slug) continue
+    const identity = record(candidate) ? text(candidate.id) : undefined
+    const slug = identity && slugForQuotaIdentity(identity)
+    const reading =
+      record(candidate) &&
+      windowReading(
+        candidate.window as InsulaUsageWindow | undefined,
+        checkedAt,
+      )
+    if (!identity || !slug || !reading) {
+      markModelLimitsIncomplete(scoped)
+      continue
+    }
     const id = `claude-weekly-scoped-${slug}`
     if (seen.has(id)) continue
-    const reading = windowReading(
-      candidate.window as InsulaUsageWindow | undefined,
-      checkedAt,
-    )
-    if (!reading) continue
     seen.add(id)
     scoped.push({
       ...reading,

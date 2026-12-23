@@ -225,6 +225,22 @@ export class ConfirmedRefusals {
   }
 
   /**
+   * Before a refusal: wait for the checks that run beside this request, and
+   * start those that are due. True when a login that was used up when the
+   * request chose can serve now, so the host should choose once more.
+   */
+  async freedSince(
+    usedUp: ReadonlyMap<string, unknown>,
+    input: Parameters<ConfirmedRefusals['recheckIncludedLimits']>[0],
+  ) {
+    if (!usedUp.size) return false
+    await this.recheckIncludedLimits(input)
+    const { snapshot, model, now = Date.now } = input
+    const still = this.usedUpAccounts(snapshot, model, now())
+    return [...usedUp.keys()].some((id) => !still.has(id))
+  }
+
+  /**
    * Start the periodic usage check of the login that just replied, if it is
    * due. Replies keep the login's reading young, so the host's own refresh
    * would never check it, yet they are too rounded to show a used-up limit.

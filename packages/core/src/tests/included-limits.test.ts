@@ -4,11 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AccountStorage, OAuthQuotaSnapshot } from '../accounts.ts'
 import {
+  fetchOAuthQuotaSnapshot,
   quotaRefusalTiming,
   quotaSnapshotPassesModelScope,
 } from '../accounts.ts'
 import { ConfirmedRefusals } from '../confirmed-refusals.ts'
 import { IncludedLimits, savedUsageCheckAt } from '../included-limits.ts'
+import { normalizeInsulaClaudeQuota } from '../insula-quota.ts'
 import { NativeQuotaObservations } from '../native-quota-observations.ts'
 import { NativeVaultNoAccountError } from '../native-vault-admission.ts'
 import { createNativeVaultNoRouteResponse } from '../native-vault-refusal.ts'
@@ -252,6 +254,76 @@ describe('usage checks', () => {
       // A later reply at the limit is new proof.
       send(at + 2)
       expect(blocked(limits, model, at + 3)?.provedBy).toBe('reply')
+    }
+  })
+
+  test('a check whose model list is missing or unreadable ends no model block', async () => {
+    const at = now + 5 * minute
+    const resets_at = new Date(resetAt).toISOString()
+    const row = (percent: unknown, model: unknown) => ({
+      kind: 'weekly_scoped',
+      group: 'weekly',
+      percent,
+      resets_at,
+      scope: { model },
+    })
+    const afterCheck = (quota: OAuthQuotaSnapshot) => {
+      const limits = new IncludedLimits()
+      limits.observeReply({
+        login,
+        model: fable,
+        status: 200,
+        headers: reply('7d_oi'),
+        now,
+      })
+      limits.observeCheck(login, { ...quota, accountIdentity: 'a' }, at)
+      return blocked(limits, fable, at + 1) !== undefined
+    }
+    for (const [limits, stillBlocked] of [
+      [undefined, true],
+      [null, true],
+      [[row(null, { display_name: 'Fable' })], true],
+      [[row(100, { id: fable })], true],
+      [[row(100, { display_name: 'Fable' })], true],
+      [[], false],
+      [[row(20, { display_name: 'Sonnet' })], false],
+    ] as [unknown, boolean][]) {
+      const quota = await fetchOAuthQuotaSnapshot({
+        accessToken: 'sk-ant-oat01-synthetic',
+        now: () => at,
+        fetchImpl: Object.assign(
+          async () =>
+            Response.json({
+              five_hour: { utilization: 10, resets_at },
+              seven_day: { utilization: 20, resets_at },
+              ...(limits !== undefined && { limits }),
+            }),
+          { preconnect: fetch.preconnect },
+        ),
+      })
+      expect(afterCheck(quota)).toBe(stillBlocked)
+    }
+    // The vault's monitor leaves the list out when it has no model limits.
+    for (const [extraRateWindows, stillBlocked] of [
+      [undefined, false],
+      [[{ id: 'Fable' }], true],
+    ] as const) {
+      const quota = normalizeInsulaClaudeQuota(
+        {
+          provider: 'claude',
+          usage: {
+            secondary: {
+              usedPercent: 5,
+              windowKind: 'weekly',
+              windowMinutes: 10_080,
+            },
+            extraRateWindows: extraRateWindows && [...extraRateWindows],
+          },
+        },
+        { fetchedAt: at },
+      )
+      if (!quota) throw new Error('Missing monitor reading')
+      expect(afterCheck(quota)).toBe(stillBlocked)
     }
   })
 
@@ -631,6 +703,15 @@ describe('decisions and texts', () => {
       const floor = { ...off, quota: { minimumRemaining: { seven_day: 60 } } }
       expect(await choose('c', [stale], floor)).toBeUndefined()
       expect(await choose('d', [check(0, old)])).toBeUndefined()
+      // An old zero counts no more once its window has reset.
+      const ended = check(0, old, 'five_hour')
+      if (ended.five_hour)
+        ended.five_hour.resetsAt = new Date(now - minute).toISOString()
+      expect(await choose('f', [ended])).toBe('login-1')
+      // The killswitch needs a current reading.
+      const guarded = { ...off, killswitch: { enabled: true } }
+      expect(await choose('g', [stale], guarded)).toBeUndefined()
+      expect(await choose('h', [check(50, now)], guarded)).toBe('login-1')
       // Without a used-up login, old readings wait for a check as before.
       expect(await choose('e', [stale], off, [])).toBeUndefined()
     } finally {

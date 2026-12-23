@@ -76,8 +76,9 @@ export function createQuotaRefusalResponse(
           ? undefined
           : clampHostRetryMs(timing.retryAfterSeconds * 1000) / 1000,
   }
+  const shownReset = timing.unreadAccount ? undefined : timing.resetAt
   const reset =
-    timing.resetAt === undefined
+    shownReset === undefined
       ? 'Reset time is unknown.'
       : `Reset at ${new Intl.DateTimeFormat('en-US', {
           month: 'long',
@@ -86,16 +87,16 @@ export function createQuotaRefusalResponse(
           minute: '2-digit',
           timeZoneName: 'short',
           timeZone: 'UTC',
-        }).format(timing.resetAt)}.`
+        }).format(shownReset)}.`
   const seconds = timing.retryAfterSeconds
   const retry =
-    seconds === undefined
+    seconds === undefined || (timing.unreadAccount && resetWaitMs !== undefined)
       ? ''
       : ` Retry in ${Math.floor(seconds / 60)}m ${seconds % 60}s.`
   const { time: resetTime, duration } =
-    timing.resetAt === undefined
+    shownReset === undefined
       ? { time: undefined, duration: undefined }
-      : formatReset(timing.resetAt, now)
+      : formatReset(shownReset, now)
   const providerLimits = [...new Set(options.providerLimitNames)]
   const room = timing.limitName
     ? providerLimits.includes(timing.limitName)

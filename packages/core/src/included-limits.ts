@@ -5,6 +5,7 @@ import {
   type AccountStorage,
   getQuotaCheckIntervalMs,
   getScopedQuotaWindowForModel,
+  modelLimitsAreComplete,
   type OAuthQuotaSnapshot,
   quotaFieldSource,
   quotaPollCheckedAt,
@@ -239,12 +240,15 @@ export class IncludedLimits {
     forgetOldest(this.checkedAt)
     this.readWindows(login, quota, now, true)
     // A check lists every limit the account has. One that it leaves out no
-    // longer exists, for example after a change of plan.
+    // longer exists, for example after a change of plan. A model limit counts
+    // as left out only when the check's whole list could be read.
     const listed = new Set(checkedWindows(quota).map(([window]) => window))
     for (const window of this.proofs.get(login)?.keys() ?? [])
       if (
         !listed.has(window) &&
-        (window === '5h' || window === '7d' || quota.scoped !== undefined)
+        (window === '5h' ||
+          window === '7d' ||
+          modelLimitsAreComplete(quota.scoped))
       )
         this.showRoom(login, window, at)
   }

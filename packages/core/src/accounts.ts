@@ -1256,12 +1256,14 @@ export function quotaRefusalTiming(input: {
   includePlacementFloorEquality?: boolean
   /** The caller found no other route and this host supports reset-sized waits. */
   waitForReset?: boolean
-  /** Another login only lacks a reading, so no known reset is the earliest. */
+  /** See `hasUnreadAccount`. */
   unreadAccount?: boolean
   sessionId?: string | null
   now?: number
 }): {
   resetAt: number | undefined
+  /** `resetAt` may guide a wait, but the text must not call it the earliest. */
+  unreadAccount?: boolean
   retryAfterSeconds: number | undefined
   limitName?: string
   resetWaitMs?: number
@@ -1351,7 +1353,7 @@ export function quotaRefusalTiming(input: {
       resetTimes.push({ resetAt: usableAt, limitName })
   }
   const earliest = resetTimes.sort((a, b) => a.resetAt - b.resetAt)[0]
-  const resetAt = input.unreadAccount ? undefined : earliest?.resetAt
+  const resetAt = earliest?.resetAt
   // Each account must have current evidence for every blocker; an earlier
   // known reset from only part of the pool cannot justify a reset-sized wait.
   const resetWaitMs =
@@ -1370,6 +1372,7 @@ export function quotaRefusalTiming(input: {
       : undefined
   return {
     resetAt,
+    ...(input.unreadAccount && { unreadAccount: true }),
     ...(resetWaitMs === undefined ? {} : { resetWaitMs }),
     ...(earliest ? { limitName: earliest.limitName } : {}),
     retryAfterSeconds: quotaRefusalRetryAfterSeconds({
@@ -1509,23 +1512,48 @@ function slugForQuotaIdentity(value: string): string {
     .replace(/^-+|-+$/g, '')
 }
 
+/**
+ * Model limits from a usage check that was missing its list or held a row that
+ * could not be read. Kept beside the list, because the stored format has no
+ * field for it.
+ */
+const incompleteModelLimits = new WeakSet<readonly AccountScopedQuotaWindow[]>()
+
+export function markModelLimitsIncomplete(
+  scoped: AccountScopedQuotaWindow[],
+): AccountScopedQuotaWindow[] {
+  incompleteModelLimits.add(scoped)
+  return scoped
+}
+
+/** Whether a check's list shows every model limit that the account has. */
+export function modelLimitsAreComplete(
+  scoped: readonly AccountScopedQuotaWindow[] | undefined,
+): boolean {
+  return scoped !== undefined && !incompleteModelLimits.has(scoped)
+}
+
 function mapScopedWeeklyLimits(
   limits: OAuthUsageLimit[] | undefined,
   checkedAt: number,
 ): AccountScopedQuotaWindow[] {
-  if (!Array.isArray(limits)) return []
+  if (!Array.isArray(limits)) return markModelLimitsIncomplete([])
   const seen = new Set<string>()
   const scoped: AccountScopedQuotaWindow[] = []
   for (const limit of limits) {
     if (limit?.kind !== 'weekly_scoped' || limit.group !== 'weekly') continue
-    if (typeof limit.percent !== 'number' || !Number.isFinite(limit.percent)) {
+    const modelName = nonEmptyString(limit.scope?.model?.display_name)
+    const identity = nonEmptyString(limit.scope?.model?.id) ?? modelName
+    const slug = identity && slugForQuotaIdentity(identity)
+    if (
+      typeof limit.percent !== 'number' ||
+      !Number.isFinite(limit.percent) ||
+      !modelName ||
+      !slug
+    ) {
+      markModelLimitsIncomplete(scoped)
       continue
     }
-    const modelName = nonEmptyString(limit.scope?.model?.display_name)
-    if (!modelName) continue
-    const identity = nonEmptyString(limit.scope?.model?.id) ?? modelName
-    const slug = slugForQuotaIdentity(identity)
-    if (!slug) continue
     const id = `claude-weekly-scoped-${slug}`
     if (seen.has(id)) continue
     seen.add(id)
