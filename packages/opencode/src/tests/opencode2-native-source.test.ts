@@ -14066,6 +14066,68 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     )
   })
 
+  test.each(['failed', 'running'] as const)(
+    'OC2 checks the other login itself while a background check of it has %s',
+    async (state) => {
+      const fixture = await local(undefined, cleanups, false, {
+        quota_enabled: 'on',
+        killswitch_enabled: true,
+      })
+      await publishQuota(fixture.runtime, 2, wholeSecond() + hour)
+      await fixture.store.add({
+        id: 'alternate',
+        identity: fallbackIdentity,
+        credential: {
+          type: 'oauth',
+          access: 'sk-ant-oat01-native-alternate',
+          refresh: 'native-alternate-refresh',
+          expires: Date.now() + hour,
+        },
+      })
+      await seedLocalAuthRefusal(fixture.paths, 'proven', 'alternate')
+      const reply = Promise.withResolvers<Response>()
+      const started = Promise.withResolvers<void>()
+      const background = fixture.runtime.fetchQuota(
+        'alternate',
+        Object.assign(
+          () => {
+            started.resolve()
+            return reply.promise
+          },
+          { preconnect: fetch.preconnect },
+        ),
+        undefined,
+        undefined,
+        'background',
+      )
+      await started.promise
+      const fail = async () => {
+        reply.resolve(new Response('{}', { status: 500 }))
+        await expect(background).rejects.toThrow()
+      }
+      if (state === 'failed') await fail()
+      // Another process holds the lock that OpenCode 1 and Pi poll under.
+      const lock = await acquireRefreshFileLock({
+        name: 'opencode-fallback-quota-refresh-alternate',
+        path: core.getAccountStoragePath(),
+        ttlMs: 30_000,
+      })
+      if (!lock) throw new Error('Fixture failed to hold the quota lock')
+      let checks = 0
+      const native = sourceWithQuotaReply(fixture, () => {
+        checks++
+        return {
+          five_hour: { utilization: 10, resets_at: futureQuotaReset() },
+          seven_day: { utilization: 10, resets_at: futureQuotaReset() },
+        }
+      })
+      expect(await native.chooseAccount(scope)).toBe('alternate')
+      expect(checks).toBe(1)
+      if (state === 'running') await fail()
+      await lock.release()
+    },
+  )
+
   test('OC2 keeps an extra-usage pin but places a new session on included quota', async () => {
     const fixture = await local(undefined, cleanups, false, {
       use_extra_usage: true,

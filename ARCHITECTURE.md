@@ -144,6 +144,7 @@ Modes are `main-first` (default), `fallback-first` and `sticky-balanced` (`routi
 ## Quota
 
 - **Polls:** `QuotaManager` polls Anthropic's usage endpoint per account (default every 5 minutes), keyed by stable account identity, not the rotating token. A 429 backs off. A 403 is a policy error and never arms a backoff.
+- **Unread logins:** a request that would be refused because a login has no current reading first tries to get one (`readUnreadLogins`, OpenCode 1 and Pi). It waits for a check of that login that is already running, in any project or process. After a 5xx, a lost connection or a timeout it may also check the login once during the backoff; if that fails too, no request checks again until the new backoff ends. Then the request chooses a login once more. A request that a login can serve never waits for this. OpenCode 2 checks unread logins on every choice.
 - **Headers:** each response's `anthropic-ratelimit-unified-*` headers update the 5-hour and 7-day windows without dropping poll-owned scoped windows (such as the Fable weekly limit) or extra usage. A 429's own headers decide whether exhaustion is confirmed before any re-poll.
 - **Insula:** in vault mode, quota comes from Insula first. A reading Insula marks as failed upstream is used as-is, without re-polling the endpoint that is refusing.
 - **Ultra:** a successful reading with a weekly window but no 5-hour window means the account has no 5-hour limit.

@@ -10,6 +10,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - An invalid `use_extra_usage` value in the settings file, such as `"off"` or `0`, now turns extra usage off at once. Before, a running OpenCode or Pi kept extra usage on if it was on before the edit, and an invalid `opencode` or `pi` override used the file's `default`, which could be on. Status still names the invalid entry.
 - OpenCode 2.6.6 and later: when Claude's reply to a lane start from `/claude` has no text, OpenCode no longer sends up to two more full, paid requests and adds a stray message to the chat. The chat then shows "Cache warm-up finished.", which is not sent to Claude.
 - OpenCode: streamed replies use less computing time, because text and thinking no longer go through the check for tool names. (#935, thanks to @iceteaSA)
+- With the killswitch or a strict quota floor on, OpenCode 1 and Pi no longer refuse a message for 15 minutes just because the usage check of a free login had failed or was still running, for example right after the start. The message waits for that check or makes one itself. If the usage stays unknown, the refusal says so and names the time of the next check.
 
 ## 2.29.0
 

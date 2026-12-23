@@ -6063,6 +6063,62 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
     return checks
   }
 
+  for (const local of [false, true])
+    for (const mode of MODES)
+      for (const [rule, settings] of [
+        ['the killswitch', { killswitch_enabled: true }],
+        [
+          'a strict floor',
+          {
+            quota_minimum_remaining_five_hour: 5,
+            quota_fail_closed_on_unknown_quota: 'on',
+          },
+        ],
+      ] as const)
+        test(`OC1 a message checks a login whose start-up check failed (${local ? 'local' : 'vault'}, ${mode}, ${rule})`, async () => {
+          // The start-up check fails too, so it can't bring the reading.
+          const provider = globalThis.fetch
+          const checks: string[] = []
+          const failed = Promise.withResolvers<void>()
+          let fails = true
+          globalThis.fetch = Object.assign(
+            async (...[input, init]: Parameters<typeof fetch>) => {
+              const url = input instanceof Request ? input.url : String(input)
+              const bearer = new Headers(init?.headers).get('authorization')
+              if (
+                url.includes('/api/oauth/usage') &&
+                bearer?.includes('fallback')
+              ) {
+                checks.push(bearer)
+                if (fails) {
+                  failed.resolve()
+                  return new Response('{}', { status: 503 })
+                }
+              }
+              return provider(input, init)
+            },
+            { preconnect: provider.preconnect },
+          )
+          const f = await limitSetup(mode, {
+            window: '7d',
+            value: '0.5',
+            unread: true,
+            local,
+            settings,
+          })
+          await f.publishPoll('main', { '5h': 2 })
+          await failed.promise
+          fails = false
+          // A floor orders the logins but refuses nothing in these modes: main
+          // serves below its floor, so the request doesn't check again.
+          const mainServes =
+            rule === 'a strict floor' && mode !== 'sticky-balanced'
+          expect((await f.attempt(session)).show).toBe(
+            mainServes ? 'main' : 'fallback',
+          )
+          expect(checks).toHaveLength(mainServes ? 1 : 2)
+        })
+
   for (const proof of ['reply', 'check'] as const)
     for (const local of [false, true])
       test(`OC1 a Sonnet limit shown used up by a ${proof} moves the chat for good (${local ? 'local' : 'vault'})`, async () => {

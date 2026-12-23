@@ -1,9 +1,9 @@
 import { expect, test as registerTest, setSystemTime, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import * as filesystem from 'node:fs/promises'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type {
   AccountStorage,
   NativeCustodyClient,
@@ -12,9 +12,11 @@ import type {
 import * as core from '@cortexkit/anthropic-auth-core'
 import {
   __setLogTestSink,
+  getAccountStoragePath,
   getLogLevel,
   isOAuthAccount,
   type LogTestRecord,
+  QuotaManager,
   resolveNativePoolPaths,
   sessionCacheActivity,
   setLogLevel,
@@ -3652,7 +3654,7 @@ test('Pi never sends a hand-padded stored paid key', async () => {
       setPollLeft: (left: typeof pollLeft) => {
         pollLeft = left
       },
-      failPolls: (status: number) => {
+      failPolls: (status: number | undefined) => {
         pollStatus = status
       },
       fillOther: (delay: number) => {
@@ -3966,6 +3968,76 @@ test('Pi never sends a hand-padded stored paid key', async () => {
       expect(performance.now() - start).toBeLessThan(5_000)
       expect(f.polls.filter((login) => login === usedUp)).toHaveLength(1)
     })
+
+  /** Main is below its floor and the other login has no reading. */
+  const unreadSetup = async (mode: LimitMode, vault: boolean) => {
+    const f = await limitSetup(mode, {
+      window: '7d',
+      value: '0.5',
+      unread: true,
+      vault,
+      settings: { killswitch_enabled: true },
+    })
+    await f.publishPoll('main', { '5h': 2 })
+    const service = await f.native.service()
+    const id = (await service.read()).accounts.find(
+      (account) => account.id !== 'main',
+    )?.id
+    if (!id) throw new Error('no fixture login')
+    return { ...f, service, id }
+  }
+
+  for (const vault of [false, true])
+    for (const mode of MODES) {
+      test(`Pi checks a login itself when a background check failed (${vault ? 'vault' : 'local'}, ${mode})`, async () => {
+        const f = await unreadSetup(mode, vault)
+        f.failPolls(503)
+        await expect(f.service.fetchQuota(f.id)).rejects.toThrow()
+        f.failPolls(undefined)
+        expect((await f.attempt(SESSION)).show).toBe('fallback')
+        expect(f.polls).toEqual(['fallback', 'fallback'])
+      })
+
+      test(`Pi waits for the usage check of another process (${vault ? 'vault' : 'local'}, ${mode})`, async () => {
+        const f = await unreadSetup(mode, vault)
+        const shared = getAccountStoragePath()
+        const opencode = await stat(dirname(shared)).catch(() => undefined)
+        const lock = await acquireRefreshFileLock({
+          name: `opencode-fallback-quota-refresh-${f.id.replace(/[^a-zA-Z0-9._-]+/g, '-')}`,
+          path: opencode ? shared : await f.native.poolPath(),
+          ttlMs: 30_000,
+        })
+        if (!lock) throw new Error('Fixture failed to hold the quota lock')
+        const waits = Promise.withResolvers<void>()
+        const check = QuotaManager.prototype.checkForRefusedMessage
+        const spy = spyOn(
+          QuotaManager.prototype,
+          'checkForRefusedMessage',
+        ).mockImplementation(function (this: QuotaManager, ...args) {
+          waits.resolve()
+          return check.apply(this, args)
+        })
+        deferCleanup(() => spy.mockRestore())
+        const attempt = f.attempt(SESSION)
+        await Promise.race([waits.promise, attempt])
+        await f.publishPoll('fallback', {})
+        await lock.release()
+        expect((await attempt).show).toBe('fallback')
+        expect(f.polls).toEqual([])
+      })
+    }
+
+  test('Pi waits for the next usage check, not for the reset of main', async () => {
+    const f = await unreadSetup('main-first', false)
+    f.failPolls(429)
+    await expect(f.service.fetchQuota(f.id)).rejects.toThrow()
+    const { show } = await f.attempt(SESSION)
+    const waited = Number(/waits (\d+) ms/.exec(show)?.[1])
+    expect(waited).toBeGreaterThan(40_000)
+    expect(waited).toBeLessThanOrEqual(60_000)
+    expect(show).not.toContain('reset at')
+    expect(f.polls).toEqual(['fallback'])
+  })
 
   test('Pi a failed check leaves the login blocked', async () => {
     movableClock()
