@@ -1,6 +1,7 @@
 import { types } from 'node:util'
 import {
   assertHostsStopped,
+  claudePlanWarningOn,
   createProcessFence,
   decideOpenCodeStateLayoutOnce,
   decidePiStateLayout,
@@ -80,6 +81,8 @@ export interface SetupCommandOptions extends SetupIO {
   localLogin?: typeof loginNativeOffline
   vaultPreflight?: typeof preflightNativeVaultForHost
   vaultActivate?: typeof completeNativeVaultActivation
+  /** Replaces the switch for the Claude plan warning; tests only. */
+  claudePlanWarningOn?: typeof claudePlanWarningOn
   /** Replaces the restore of the legacy layout; tests only. */
   restoreLegacy?: typeof restoreLegacyLayout
 }
@@ -411,7 +414,10 @@ export async function runSetupCommand(
       }
       // Asked before this step writes anything. A person who prefers an API
       // key gets the rest of setup as if --login had not been given.
-      if ((await askClaudePlan(terminal)) === 'api-key') {
+      if (
+        (options.claudePlanWarningOn ?? claudePlanWarningOn)() &&
+        (await askClaudePlan(terminal)) === 'api-key'
+      ) {
         signInDeclined.add(host)
         print(
           `No sign-in was started. To add an API key, open /claude in ${host === 'pi' ? 'Pi' : 'OpenCode'} after setup and choose "Add API-key fallback" in Accounts.`,

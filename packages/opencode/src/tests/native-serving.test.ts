@@ -68,6 +68,10 @@ import {
   WITHDRAWN,
 } from '../../../core/src/tests/catalog-trust-fixture.ts'
 import {
+  warningOff,
+  warningOn,
+} from '../../../core/src/tests/claude-plan-gate.ts'
+import {
   holdRefreshJoin,
   observeRefreshJoin,
   refreshedJoinAccess,
@@ -2973,7 +2977,7 @@ test('an unenrolled host with a leftover vault mode setting still starts Pro/Max
 test('Pro/Max sign-in asks first and creates a URL only after "Sign in anyway"', async () => {
   const fixture = await migrateServingFixture('local')
   const authorizeImpl = syntheticAuthorize()
-  const plugin = await createPlugin({ authorize: authorizeImpl })
+  const plugin = await createPlugin({ ...warningOn, authorize: authorizeImpl })
   network.mockClear()
   const method = proMaxMethod(plugin)
   expect(method.prompts).toMatchObject([
@@ -3006,6 +3010,27 @@ test('Pro/Max sign-in asks first and creates a URL only after "Sign in anyway"',
   expect(authorizeImpl).toHaveBeenCalledTimes(2)
   expect(network).not.toHaveBeenCalled()
   expect(await readFile(fixture.paths.config, 'utf8')).toBe(stored)
+})
+
+test('Pro/Max sign-in without the warning has no prompts and starts at once', async () => {
+  await migrateServingFixture('local')
+  const authorizeImpl = syntheticAuthorize()
+  const plugin = await createPlugin({ ...warningOff, authorize: authorizeImpl })
+  network.mockClear()
+  const method = proMaxMethod(plugin)
+  expect(Object.keys(method)).toEqual(['label', 'type', 'authorize'])
+  // Even an answer that would stop the sign-in is not read.
+  for (const answers of [undefined, { claudePlan: 'api-key' }]) {
+    const started = await method.authorize(answers)
+    expect(started).toEqual({
+      url: 'https://example.test/oauth',
+      instructions: 'Paste the authorization code here:',
+      method: 'code',
+      callback: expect.any(Function),
+    })
+  }
+  expect(authorizeImpl).toHaveBeenCalledTimes(2)
+  expect(network).not.toHaveBeenCalled()
 })
 
 test('OAuth SDK callback commits native credentials and returns only inert activation', async () => {

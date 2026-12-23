@@ -205,7 +205,7 @@ const fixture: Record<
         'add-oauth-start',
         'account',
         'Accounts',
-        ['claudePlan:choice?=api-key|sign-in'],
+        [],
         false,
         true,
         'packages/core/src/commands/account.ts:AccountCommandAction:13-32; packages/opencode/src/index.ts:claude-account:4387-4415',
@@ -623,7 +623,7 @@ const fixture: Record<
         'add-oauth-start',
         'account',
         'Accounts',
-        ['claudePlan:choice?=api-key|sign-in'],
+        [],
         false,
         true,
         'packages/core/src/commands/account.ts:AccountCommandAction:13-32; packages/pi/src/commands.ts:claude-account:272-366',
@@ -961,7 +961,7 @@ const fixture: Record<
 }
 
 function allActions(host: NativeMenuHost) {
-  return getNativeMenuModel(host, 'local').groups.flatMap(
+  return getNativeMenuModel(host, 'local', false).groups.flatMap(
     (group) => group.actions,
   )
 }
@@ -1002,7 +1002,7 @@ test('native group order is Accounts, Quota, Routing, Limits, Cache, Diagnostics
 
 for (const host of ['opencode', 'pi'] as const) {
   test(`${host} preserves the literal pinned action and status inventory`, () => {
-    const model = getNativeMenuModel(host, 'local')
+    const model = getNativeMenuModel(host, 'local', false)
     const actual: (string | boolean | readonly string[])[][] = model.groups
       .flatMap((group) => group.actions)
       .map((action) => [
@@ -1046,6 +1046,30 @@ for (const host of ['opencode', 'pi'] as const) {
     }
   })
 }
+
+test('with the Claude plan warning on, only the OAuth sign-in takes one more input', () => {
+  for (const host of ['opencode', 'pi'] as const) {
+    const plain = listNativeMenuActions(host, false)
+    const asking = listNativeMenuActions(host, true)
+    expectDeepFrozen(asking)
+    expect(asking).toHaveLength(plain.length)
+    for (const [index, action] of asking.entries()) {
+      if (action.id !== 'add-oauth-start') {
+        expect<unknown>(action).toBe(plain[index])
+        continue
+      }
+      expect(action.parameters.map(parameterSignature)).toEqual([
+        'claudePlan:choice?=api-key|sign-in',
+      ])
+      expect<unknown>({ ...action, parameters: [] }).toEqual(plain[index])
+    }
+    // The local menu offers that same action, not a copy without the input.
+    const offered = getNativeMenuModel(host, 'local', true).groups.flatMap(
+      (group) => group.actions,
+    )
+    for (const action of offered) expect(asking.includes(action)).toBe(true)
+  }
+})
 
 test('Pi and OpenCode offer the same Quota, Limits and Extras controls in both custody modes', () => {
   const groups = (host: NativeMenuHost, custody: 'local' | 'claustrum') =>

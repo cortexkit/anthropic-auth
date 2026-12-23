@@ -153,14 +153,18 @@ export async function setupAnthropicTui(
     for (const knob of action.knobs) {
       if (!active) return undefined
       if (knob.kind === 'choice') {
-        const value = await wideSelect({
+        const question = {
           title: knob.label,
           options: knob.choices.map((choice) => ({
             title: choice.label,
             value: choice.value,
           })),
           current: knob.value,
-        })
+        }
+        // The Claude plan warning is a long text and needs the wide dialog.
+        const value = await (knob.id === 'claudePlan'
+          ? wideSelect(question)
+          : ctx.ui.dialog.select(question))
         if (value === undefined) return undefined
         values[knob.id] = value
       } else if (knob.kind === 'toggle') {

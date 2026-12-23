@@ -45,6 +45,8 @@ export interface PiNativeCommands {
    * placeholder, restores no sign-in, then ends Pi's enrollment.
    */
   disconnectVault?: NativeUiOptions['disconnectVault']
+  /** Replaces the switch for the Claude plan warning; tests only. */
+  claudePlanWarningOn?: NativeUiOptions['claudePlanWarningOn']
 }
 
 /**
@@ -145,6 +147,7 @@ export function registerCommands(pi: ExtensionAPI, backend: PiNativeCommands) {
           return result
         },
         interactive: ctx.hasUI,
+        claudePlanWarningOn: backend.claudePlanWarningOn,
       })
       const withRoundStatus = (menu: CommandMenuModel): CommandMenuModel => {
         const status = piRefusalRoundStatus(sessionId)

@@ -7,6 +7,10 @@ import {
   type NativeAccountSnapshot,
 } from '@cortexkit/anthropic-auth-core'
 import type { Plugin } from '@opencode/plugin/tui'
+import {
+  warningOff,
+  warningOn,
+} from '../../../core/src/tests/claude-plan-gate.ts'
 import { createNativeMenuCapabilities } from '../v2/menu'
 import type { NativeSource } from '../v2/source'
 import { setupAnthropicTui } from '../v2/tui'
@@ -229,22 +233,29 @@ test('View status opens all section lines without dispatching an account action'
   }
 })
 
-test('the API-key choice opens the API-key entry instead of the menu lists', async () => {
+/**
+ * Opens /claude on OpenCode 2 and answers its dialogs with `picks` by title.
+ * Any answer after the last pick leaves the dialog.
+ */
+async function walkMenu(gate: typeof warningOn, picks: string[]) {
+  const dispatched: unknown[] = []
   const claude = createNativeUi({
+    ...gate,
     host: 'opencode',
     interactive: true,
     readMode: async () => 'local',
     disconnectVault: async () => 'idle',
-    dispatch: async () => {
-      throw new Error('No sign-in may start')
+    dispatch: async (request) => {
+      dispatched.push(request)
+      return { ok: true, text: 'Started' }
     },
     readStatus: async () => 'status',
   })
   const invocation = { sessionId: 'synthetic-session', notify() {} }
   const commands: Array<{ id: string; run: () => Promise<void> }> = []
-  const titles: string[] = []
-  const prompts: string[] = []
-  const picks = ['Accounts', 'Start OAuth sign-in', 'Use an API key instead']
+  /** Each select's title, with `wide` when it was opened in the widest size. */
+  const selects: Array<{ title: string; wide: boolean }> = []
+  const alerts: string[] = []
   const cleanup = await setupAnthropicTui({
     location: { directory: '/synthetic/project' },
     client: {
@@ -286,25 +297,72 @@ test('the API-key choice opens the API-key entry instead of the menu lists', asy
           title: string
           options: Array<{ title: string; value: unknown }>
         }) {
-          titles.push(options.title)
+          selects.push({ title: options.title, wide: false })
           const pick = picks.shift()
           return options.options.find((option) => option.title === pick)?.value
         },
         async alert({ title }: { title: string }) {
-          prompts.push(title)
+          alerts.push(title)
         },
-        set() {},
+        set({ size }: { size: string }) {
+          const last = selects.at(-1)
+          if (last) last.wide = size === 'xlarge'
+        },
         clear() {},
       },
     },
   } as unknown as Plugin.Context)
   try {
     await commands.find((command) => command.id === 'cortexkit.claude')!.run()
-    expect(titles).toEqual(['Claude', 'Accounts', CLAUDE_PLAN_NOTICE])
-    expect(prompts).toEqual(['apiKey'])
   } finally {
     cleanup()
   }
+  return { dispatched, selects, alerts }
+}
+
+test('the API-key choice opens the API-key entry instead of the menu lists', async () => {
+  const { dispatched, selects, alerts } = await walkMenu(warningOn, [
+    'Accounts',
+    'Start OAuth sign-in',
+    'Use an API key instead',
+  ])
+  expect(selects).toEqual([
+    { title: 'Claude', wide: true },
+    { title: 'Accounts', wide: true },
+    { title: CLAUDE_PLAN_NOTICE, wide: true },
+  ])
+  expect(alerts).toEqual(['apiKey'])
+  expect(dispatched).toEqual([])
+})
+
+test('without the Claude plan warning an OAuth sign-in starts at once', async () => {
+  const { dispatched, selects, alerts } = await walkMenu(warningOff, [
+    'Accounts',
+    'Start OAuth sign-in',
+  ])
+  expect(dispatched).toEqual([
+    {
+      action: 'add-oauth-start',
+      values: {},
+      sessionId: 'synthetic-session',
+    },
+  ])
+  // The menu's first list again after the result.
+  expect(selects.map((select) => select.title)).toEqual([
+    'Claude',
+    'Accounts',
+    'Claude',
+  ])
+  expect(alerts).toEqual(['Claude'])
+})
+
+test('only the Claude plan warning opens its choices in a wide dialog', async () => {
+  const { selects } = await walkMenu(warningOff, ['Routing', 'Routing mode'])
+  expect(selects).toEqual([
+    { title: 'Claude', wide: true },
+    { title: 'Routing', wide: true },
+    { title: 'mode', wide: false },
+  ])
 })
 
 test('a settings status without a settings snapshot names the settings file, not a pending promise', async () => {

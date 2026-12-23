@@ -30,6 +30,7 @@ import {
 } from '../native-ui.ts'
 import { disconnectNativeVaultForHost } from '../native-vault-connection.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
+import { warningOff, warningOn } from './claude-plan-gate.ts'
 
 const opaqueId = 'vault:oauth:team:person'
 const entries = [{ account: opaqueId, fh: 5, sd: 10, scoped: 23 }]
@@ -787,9 +788,11 @@ describe('OAuth sign-in link', () => {
   // code#state against that pending state.
   function signInMenu(
     statusText: (url: string | undefined) => string = () => 'public',
+    gate = warningOff,
   ) {
     let pending: Awaited<ReturnType<typeof authorize>> | undefined
     const menu = createNativeUi({
+      ...gate,
       host: 'opencode',
       interactive: true,
       readMode: localCustody,
@@ -844,7 +847,7 @@ describe('OAuth sign-in link', () => {
           command: 'claude',
           sectionId: 'Accounts',
           actionId: 'add-oauth-start',
-          values: { claudePlan: 'sign-in' },
+          values: {},
         },
         session,
       )
@@ -902,6 +905,7 @@ describe('OAuth sign-in link', () => {
   function fixedOutcome(outcome: { ok: boolean; text: string }) {
     let dispatches = 0
     const menu = createNativeUi({
+      ...warningOff,
       host: 'opencode',
       interactive: true,
       readMode: localCustody,
@@ -926,10 +930,7 @@ describe('OAuth sign-in link', () => {
         command: 'claude',
         sectionId: fixtures[actionId][0],
         actionId,
-        values:
-          actionId === 'add-oauth-start'
-            ? { claudePlan: 'sign-in' }
-            : fixtures[actionId][1],
+        values: fixtures[actionId][1],
       },
       invocation,
     )
@@ -940,7 +941,7 @@ describe('OAuth sign-in link', () => {
   }
 
   test('the menu asks about the Claude plan first and only "Sign in anyway" creates a URL', async () => {
-    const { menu, pending } = signInMenu()
+    const { menu, pending } = signInMenu(undefined, warningOn)
     const { menu: opened } = await menu.open(invocation)
     const start = opened.sections
       .find((section) => section.id === 'Accounts')
@@ -984,6 +985,46 @@ describe('OAuth sign-in link', () => {
       `${CLAUDE_PLAN_NOTICE}\n\nOpen this URL in your browser:\n${pending()?.url}`,
     )
     expect(unanswered.authorizationUrl).toBe(pending()?.url)
+  })
+
+  test('without the Claude plan warning the menu asks nothing and adds nothing to the result', async () => {
+    const { menu, pending } = signInMenu()
+    const { menu: opened } = await menu.open(invocation)
+    expect(
+      opened.sections
+        .find((section) => section.id === 'Accounts')
+        ?.actions.find((action) => action.id === 'add-oauth-start'),
+    ).toEqual({
+      id: 'add-oauth-start',
+      label: 'Start OAuth sign-in',
+      knobs: [],
+    })
+
+    const request = {
+      command: 'claude',
+      sectionId: 'Accounts',
+      actionId: 'add-oauth-start',
+    }
+    expect(
+      await menu.apply(
+        { ...request, values: { claudePlan: 'api-key' } },
+        invocation,
+      ),
+    ).toMatchObject({ ok: false, code: 'unknown-parameter' })
+    expect(pending()).toBeUndefined()
+
+    const { menu: _menu, ...started } = (await menu.apply(
+      { ...request, values: {} },
+      invocation,
+    )) as NativeCommandApplyResult
+    const url = pending()?.url
+    expect(url).toBeString()
+    expect<unknown>(started).toEqual({
+      command: 'claude',
+      ok: true,
+      text: `Open this URL in your browser:\n${url}`,
+      authorizationUrl: url,
+    })
   })
 
   test('text around a valid link and any changed or untrusted link stay redacted', async () => {
@@ -1065,7 +1106,7 @@ describe('OAuth sign-in link', () => {
       actionId: 'add-oauth-start',
     }
     const refusals = [
-      // An OAuth start takes no code, so submitting one is refused.
+      // An OAuth start takes no input, so submitted values are refused.
       await menu.apply(
         { ...request, values: { code: 'synthetic-code' } },
         invocation,

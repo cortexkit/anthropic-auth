@@ -63,6 +63,7 @@ import {
   claudeGatewayHeaderValues,
   claudeGatewayModelUrl,
   claudeGatewayStatusNotes,
+  claudePlanWarningOn,
   commitRequestChange,
   confirmedRefusalLogin,
   createDumpResponseObserver,
@@ -1328,6 +1329,12 @@ function isOpenCodeDesktop(): boolean {
 
 type PluginRuntimeOverrides = Partial<{
   authorize: typeof authorize
+  /**
+   * Replaces the switch for the Claude plan warning. A function, because
+   * OpenCode 1 also passes a plugin's JSON options here and no user setting
+   * may turn the warning on.
+   */
+  claudePlanWarningOn: typeof claudePlanWarningOn
   /** Domain clock for recovery, cache lifetimes and quota, never filesystem leases. */
   now: () => number
   setTimeout: typeof globalThis.setTimeout
@@ -4174,7 +4181,11 @@ const anthropicAuthPlugin = async (
         throw new Error('Vault authority changed; retry the vault login.')
     }
   }
-  const claudePlanPrompt = createClaudePlanPrompt()
+  const claudePlanPrompt = (
+    runtimeOverrides.claudePlanWarningOn ?? claudePlanWarningOn
+  )()
+    ? createClaudePlanPrompt()
+    : undefined
   const vaultLoginMethod = {
     label: 'Claude via credential vault',
     type: 'oauth' as const,
@@ -14113,10 +14124,12 @@ const anthropicAuthPlugin = async (
           {
             label: 'Claude Pro/Max',
             type: 'oauth',
-            prompts: [claudePlanPrompt.prompt],
+            ...(claudePlanPrompt && { prompts: [claudePlanPrompt.prompt] }),
             authorize: async (inputs?: Record<string, string>) => {
-              const choice = readClaudePlanChoice(inputs)
-              if (choice === 'api-key')
+              const choice = claudePlanPrompt
+                ? readClaudePlanChoice(inputs)
+                : 'sign-in'
+              if (claudePlanPrompt && choice === 'api-key')
                 return claudePlanPrompt.useApiKey(inputs)
               // Enrollment alone decides whether this host signs in locally;
               // check it before the browser sign-in starts. Saving the new

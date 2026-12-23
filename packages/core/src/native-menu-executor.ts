@@ -74,6 +74,7 @@ export type NativeMenuActionValues = {
   /**
    * The answer to the warning shown before a sign-in with a Claude plan. Only
    * `sign-in`, or no answer from an older menu, reaches the host capability.
+   * While the warning is off, the action takes no values and refuses this one.
    */
   readonly 'add-oauth-start': {
     readonly claudePlan?: ClaudePlanChoice | null
@@ -189,6 +190,11 @@ export type NativeMenuExecutorOptions = {
    * vault-disconnect and refuses it as unsupported.
    */
   readonly disconnectVault?: NativeVaultDisconnect
+  /**
+   * Whether the OAuth sign-in asks about the Claude plan first. Left out, the
+   * menu model decides.
+   */
+  readonly claudePlanWarning?: boolean
 }
 
 /**
@@ -770,7 +776,12 @@ function disconnectFailureCode(
 export function createNativeMenuExecutor(
   options: NativeMenuExecutorOptions,
 ): NativeMenuExecutor {
-  const fields = readPlain(options, ['host', 'dispatch', 'disconnectVault'])
+  const fields = readPlain(options, [
+    'host',
+    'dispatch',
+    'disconnectVault',
+    'claudePlanWarning',
+  ])
   if (!(fields instanceof Map))
     throw new TypeError('Native menu executor options are invalid')
   const host = fields.get('host')
@@ -785,13 +796,19 @@ export function createNativeMenuExecutor(
       utilTypes.isProxy(disconnectVault))
   )
     throw invalidOption('disconnectVault')
+  const claudePlanWarning = fields.get('claudePlanWarning')
+  if (claudePlanWarning !== undefined && typeof claudePlanWarning !== 'boolean')
+    throw invalidOption('claudePlanWarning')
 
   const actions = new Map<string, NativeMenuAction>()
   // Index every action the host supports in either custody mode; plan()
   // refuses the ones the request's custody mode does not offer before any
   // capability runs. Without a disconnect capability, vault-disconnect is not
   // offered at all.
-  for (const action of listNativeMenuActions(host as NativeMenuHost))
+  for (const action of listNativeMenuActions(
+    host as NativeMenuHost,
+    claudePlanWarning,
+  ))
     if (action.kind !== 'vault-disconnect' || disconnectVault !== undefined)
       actions.set(action.id, action)
 

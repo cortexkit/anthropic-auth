@@ -19,6 +19,7 @@ import { basename, dirname, join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import * as core from '@cortexkit/anthropic-auth-core'
 import {
+  CLAUDE_PLAN_RULES_URL,
   CLAUDE_PLAN_WARNING,
   createNativeAccountRuntime,
   createNativePoolStore,
@@ -61,6 +62,10 @@ import {
 } from '../../../core/src/native-quota-codec.ts'
 import { decideOpenCodeStateLayout } from '../../../core/src/state-layout-decision.ts'
 import { StateLayoutCrash } from '../../../core/src/state-layout-move.ts'
+import {
+  warningOff,
+  warningOn,
+} from '../../../core/src/tests/claude-plan-gate.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { cliDiagnosticsDirectory } from '../cli-failure.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
@@ -2969,6 +2974,7 @@ for (const [choice, keys] of [
         expect(
           await runSetupCommand(['--yes', '--login', '--opencode=1'], {
             ...f.io,
+            ...warningOn,
             terminal: session.terminal,
             localLogin,
             migrateLocal: async (_host, options) => {
@@ -2996,6 +3002,41 @@ for (const [choice, keys] of [
     },
   )
 }
+
+lifetimes.test(
+  'setup --login without the Claude plan warning signs in without a question',
+  async () => {
+    const f = await callbackFixture()
+    // Enter answers any selector, so an unwanted question cannot hang the run.
+    const session = scriptedSetupTerminal(f.output, [
+      ['Up/Down to select', '\r'],
+    ])
+    const localLogin = async () => {
+      throw new Error('Fixture sign-in started')
+    }
+    const logins: boolean[] = []
+    try {
+      expect(
+        await runSetupCommand(['--yes', '--login', '--opencode=1'], {
+          ...f.io,
+          ...warningOff,
+          terminal: session.terminal,
+          localLogin,
+          migrateLocal: async (_host, options) => {
+            logins.push(options.login === localLogin)
+          },
+        }),
+      ).toBe(0)
+    } finally {
+      session.close()
+    }
+    expect(logins).toEqual([true])
+    expect(session.prompts).toEqual([])
+    expect(f.screen()).not.toContain('Claude plan')
+    expect(f.screen()).not.toContain(CLAUDE_PLAN_RULES_URL)
+    expect(f.screen()).not.toContain('No sign-in was started')
+  },
+)
 
 lifetimes.test(
   'dry setup with overlapping storage and running hosts remains a write-free preview',

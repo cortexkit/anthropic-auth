@@ -1,4 +1,4 @@
-import { describe, expect } from 'bun:test'
+import { describe, expect, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
   mkdtemp,
@@ -20,9 +20,11 @@ import {
 } from '@cortexkit/anthropic-auth-core'
 
 import { nativeQuotaCodec } from '../../../core/src/native-quota-codec'
+import { warningOff } from '../../../core/src/tests/claude-plan-gate'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime'
 import { addApiRoute, login, relaySetup } from '../cli'
 import { migrateNativeOpencodeFixture } from './native-fixture'
+import { ENTER, scriptedTerminal } from './support/scripted-terminal'
 
 const lifetime = createTestLifetimeSuite()
 const test = lifetime.test
@@ -607,6 +609,57 @@ describe('CLI login', () => {
       credential: { type: 'oauth', access: 'sk-ant-oat01-cli-access' },
     })
     expect(bootstraps).toEqual(['Bearer sk-ant-oat01-cli-access'])
+  })
+
+  test('without the Claude plan warning, login prints and asks only for the sign-in itself', async () => {
+    const fixture = await nativeFixture(await createRoot())
+    interceptBootstrap()
+    // Any question about the Claude plan would be answered with its first
+    // choice, which ends the login without saving an account.
+    const { terminal, screen } = scriptedTerminal(ENTER)
+    const questions: string[] = []
+    const log = spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      await withAccountEnv(
+        fixture.env.OPENCODE_ANTHROPIC_AUTH_FILE,
+        fixture.env,
+        () =>
+          login('work', {
+            ...warningOff,
+            terminal,
+            prompt: async (question) => {
+              questions.push(question)
+              return 'cli-code'
+            },
+            authorize: async () => ({
+              url: 'https://example.test/sign-in',
+              verifier: 'synthetic-verifier',
+              state: 'synthetic-state',
+              redirectUri: 'https://example.test/callback',
+            }),
+            exchange: async () => ({
+              type: 'success' as const,
+              access: 'sk-ant-oat01-work-access',
+              refresh: 'work-refresh',
+              expires: Date.now() + 3_600_000,
+            }),
+          }),
+      )
+      expect(log.mock.calls).toEqual([
+        ['\nOpen this URL in your browser and complete Claude sign-in:\n'],
+        ['https://example.test/sign-in\n'],
+        ['\nSaved native fallback account "work".'],
+      ])
+    } finally {
+      log.mockRestore()
+    }
+    expect(screen()).toBe('')
+    expect(questions).toEqual([
+      'Paste the full callback URL or authorization code here: ',
+    ])
+    expect((await readNativeRows(fixture)).map((row) => row.id)).toEqual([
+      'work',
+    ])
   })
 
   test('preserves an account committed while the interactive OAuth flow is open', async () => {

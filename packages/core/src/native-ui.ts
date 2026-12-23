@@ -16,6 +16,7 @@ import {
 import {
   CLAUDE_PLAN_CHOICES,
   CLAUDE_PLAN_NOTICE,
+  claudePlanWarningOn,
 } from './claude-plan-warning.ts'
 import { isVaultHosted } from './native-vault-host.ts'
 
@@ -103,6 +104,8 @@ export interface NativeUiOptions {
   readonly disconnectVault: NativeVaultDisconnect
   /** The host sets this flag; RPC callers cannot declare themselves interactive. */
   readonly interactive: boolean
+  /** Replaces the switch for the Claude plan warning; tests only. */
+  readonly claudePlanWarningOn?: typeof claudePlanWarningOn
 }
 
 /** Shown in Accounts while the vault owns this host's accounts. */
@@ -449,15 +452,17 @@ export function createNativeUi(options: NativeUiOptions): CommandMenu {
     throw new TypeError('Native UI requires a custody mode reader')
   if (typeof disconnectVault !== 'function')
     throw new TypeError('Native UI requires a vault disconnect callback')
+  const warningOn = (options.claudePlanWarningOn ?? claudePlanWarningOn)()
   // Look up submitted actions in every action the host supports under either
   // custody mode, not just the ones currently shown. A hidden or stale action
   // is then still recognised, and its secret input keys (an API key or OAuth
   // code) are known, so the refusal and any status notification redact them.
-  const catalog = listNativeMenuActions(host)
+  const catalog = listNativeMenuActions(host, warningOn)
   const executor = createNativeMenuExecutor({
     host,
     dispatch,
     disconnectVault,
+    claudePlanWarning: warningOn,
   })
   const protectedIds = new Set(
     catalog.flatMap((action) =>
@@ -512,7 +517,7 @@ export function createNativeUi(options: NativeUiOptions): CommandMenu {
     // files. Account enable, disable, reset-backoff, plugin settings and
     // vault disconnect remain, so a host whose enrollment is corrupt can
     // still disconnect and return to local accounts.
-    const offered = getNativeMenuModel(host, custody ?? 'claustrum')
+    const offered = getNativeMenuModel(host, custody ?? 'claustrum', warningOn)
     const sections = []
     for (const group of offered.groups) {
       const lines: string[] = []
@@ -756,6 +761,7 @@ export function createNativeUi(options: NativeUiOptions): CommandMenu {
       // A menu opened from an older version never showed the warning, so the
       // sign-in's own text starts with it.
       if (
+        warningOn &&
         result.status === 'executed' &&
         result.action === 'add-oauth-start' &&
         result.ok &&

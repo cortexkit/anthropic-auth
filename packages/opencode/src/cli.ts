@@ -4,6 +4,7 @@ import { stdin as input, stdout as output } from 'node:process'
 import { createInterface } from 'node:readline/promises'
 import {
   authorize,
+  claudePlanWarningOn,
   createNativeAccountRuntime,
   decideOpenCodeStateLayoutOnce,
   exchange,
@@ -413,6 +414,8 @@ function closePromptInterface() {
 export interface LoginDeps {
   /** Where the Claude plan warning is shown and answered. */
   terminal?: MenuTerminal
+  /** Replaces the switch for the Claude plan warning. */
+  claudePlanWarningOn?: typeof claudePlanWarningOn
   prompt?: (message: string) => Promise<string>
   authorize?: typeof authorize
   exchange?: typeof exchange
@@ -432,7 +435,10 @@ export async function login(labelArg?: string, deps: LoginDeps = {}) {
   await requireLocalCustody()
   // Asked before the account store is opened: opening it records this command
   // as a user of the store, and the API-key choice must leave no trace.
-  if ((await askClaudePlan(deps.terminal ?? processTerminal())) === 'api-key') {
+  if (
+    (deps.claudePlanWarningOn ?? claudePlanWarningOn)() &&
+    (await askClaudePlan(deps.terminal ?? processTerminal())) === 'api-key'
+  ) {
     console.log(
       '\nNo sign-in was started. To add an API key, run: opencode-anthropic-auth api add',
     )

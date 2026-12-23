@@ -20,12 +20,6 @@ For empty-init authority, the local routing destination is `OPENCODE_ANTHROPIC_A
 
 ## Adding and managing accounts
 
-Before every new sign-in with a Claude plan, the plugin shows this text and asks whether to use an API key instead or sign in anyway:
-
-> Anthropic doesn't allow using a Claude plan in other companies' apps, and it can block your Claude account without notice. This also counts for reading your usage limits. With an API key you're on the safe side.
->
-> [Anthropic's rules](https://code.claude.com/docs/en/legal-and-compliance)
-
 For OpenCode 2, [connect the main account through the registered provider login](opencode-2.md#empty-initialization) before adding other accounts. `/claude` → **Accounts** manages the pool; it does not change which Anthropic connection OpenCode uses for model requests. **View status** shows the main account and each fallback's enabled/disabled state.
 
 Use `/claude` → **Accounts** to start and finish OAuth sign-in, add an API-key fallback, enable/disable, reorder, remove or reset backoff. Local changes refuse while enrolled in the vault. The [OpenCode CLI](commands.md#opencode-cli) also offers `login`, `api add` and `list` for OpenCode local custody only.

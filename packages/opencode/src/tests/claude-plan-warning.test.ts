@@ -7,6 +7,10 @@ import {
 import { registerOpenCode2AuthMethods } from '@cortexkit/common-auth/opencode2'
 import type { IntegrationOAuthMethodRegistration } from '@opencode/plugin/promise/integration'
 import {
+  warningOff,
+  warningOn,
+} from '../../../core/src/tests/claude-plan-gate.ts'
+import {
   createClaudePlanPrompt,
   USE_API_KEY_METHOD,
 } from '../claude-plan-method.ts'
@@ -73,7 +77,7 @@ test('OpenCode 1 names the API-key method on the surface that asked', async () =
   expect(await shown.callback()).toEqual({ type: 'failed' })
 })
 
-async function openCode2Method() {
+async function openCode2Method(gate = warningOn) {
   const start: typeof authorize = mock(async () => ({
     url: SIGN_IN_URL,
     verifier: 'synthetic-verifier',
@@ -113,6 +117,7 @@ async function openCode2Method() {
       },
     },
     claudeLoginMethods({
+      ...gate,
       isActive: () => true,
       readMode: async () => 'local',
       runtime: { loginOAuth },
@@ -163,4 +168,18 @@ test('OpenCode 2 without an answer signs in with the warning first', async () =>
   expect(started.instructions).toBe(
     `${CLAUDE_PLAN_NOTICE}\n\nPaste the authorization code returned by Claude.`,
   )
+})
+
+test('OpenCode 2 without the warning offers no form and signs in at once', async () => {
+  const { method, start } = await openCode2Method(warningOff)
+  expect(Object.keys(method.method)).toEqual(['id', 'type', 'label'])
+  // Even an answer that would stop the sign-in is not read.
+  for (const answer of [{}, { claudePlan: 'api-key' }]) {
+    const started = await method.authorize(answer)
+    expect(started.url).toBe(SIGN_IN_URL)
+    expect(started.instructions).toBe(
+      'Paste the authorization code returned by Claude.',
+    )
+  }
+  expect(start).toHaveBeenCalledTimes(2)
 })

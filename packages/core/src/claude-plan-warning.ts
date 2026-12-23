@@ -1,4 +1,20 @@
 /**
+ * Whether the plugin warns before a new sign-in with a Claude plan. While this
+ * is false, no host, menu, CLI or setup step shows or asks anything new.
+ * Turning it on also needs the warning in the READMEs, in
+ * docs/accounts-and-routing.md and in the changelog.
+ */
+export const CLAUDE_PLAN_WARNING_ON = false
+
+/**
+ * The one place that reads the switch above. Each sign-in accepts a replacement
+ * for this function, so a test can turn the warning on for its own instance.
+ */
+export function claudePlanWarningOn(): boolean {
+  return CLAUDE_PLAN_WARNING_ON
+}
+
+/**
  * What a person reads before this plugin starts a new sign-in with a Claude
  * plan. Every place that starts one (the hosts' login lists, the `/claude`
  * menu, the CLI and setup) takes the text, the link and the two choices from

@@ -25,6 +25,10 @@ import {
   createNativeUi,
   type NativeUiOptions,
 } from '../../../core/src/native-ui.ts'
+import {
+  warningOff,
+  warningOn,
+} from '../../../core/src/tests/claude-plan-gate.ts'
 import { createNativeCommand } from '../native-command.ts'
 import { openNativeMenuDialog } from '../tui/command-dialogs.tsx'
 import { expectLinkOnOwnRows, SIGN_IN_URL } from './fixtures/sign-in-link'
@@ -59,8 +63,10 @@ test('dual TUI entry exposes both default host methods without eagerly loading O
 
 async function harness(
   readMode: NativeUiOptions['readMode'] = async () => 'local',
+  gate = warningOff,
 ) {
   const menu = createNativeUi({
+    ...gate,
     host: 'opencode',
     interactive: true,
     readMode,
@@ -411,9 +417,11 @@ test('a successful OAuth start shows its link in a lasting dialog, whole at a na
   h.choose('Accounts')
   await h.draw()
   h.choose('action:add-oauth-start')
-  await h.draw()
-  h.choose('sign-in')
   await h.settle()
+  // Nothing is asked before the sign-in starts.
+  expect(h.requests).toMatchObject([
+    { actionId: 'add-oauth-start', values: {} },
+  ])
   // No toast: the link stays on screen in the dialog until Back.
   expect(h.toasts).toEqual([])
   const frame = await h.draw({ width: 48, height: 40 })
@@ -426,7 +434,7 @@ test('a successful OAuth start shows its link in a lasting dialog, whole at a na
 })
 
 test('adding a Claude login shows the warning, and the API-key choice opens the API-key entry', async () => {
-  const h = await harness()
+  const h = await harness(undefined, warningOn)
   await h.draw()
   h.choose('Accounts')
   await h.draw()

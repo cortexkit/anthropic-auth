@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { authorize, exchange } from '@cortexkit/anthropic-auth-core'
 import { CLAUDE_PLAN_WARNING } from '@cortexkit/anthropic-auth-core'
+import { warningOn } from '../../../core/src/tests/claude-plan-gate.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { addApiRoute, login, relaySetup } from '../cli.ts'
 import {
@@ -157,6 +158,7 @@ test('CLI login ends without an error or a file change when the person prefers a
   const log = spyOn(console, 'log').mockImplementation(() => {})
   try {
     await login('synthetic-label', {
+      ...warningOn,
       terminal,
       prompt,
       authorize: authorizeImpl,

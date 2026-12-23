@@ -4,7 +4,6 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
-- Before every new sign-in with a Claude plan, the plugin now says that Anthropic doesn't allow this and can block your Claude account, and asks whether you want to use an API key instead. This applies in OpenCode 1, OpenCode 2, Pi, `opencode-anthropic-auth login` and `setup --login`. Logins you already have keep working and are not asked about.
 - On Linux, the log and the sidebar state are now kept in your own account instead of the shared `/tmp`, so several people can use the plugin on one computer: `~/.local/state/cortexkit/anthropic-auth/opencode-anthropic-auth.log` and `~/.local/state/cortexkit/anthropic-auth/sidebar-state.json` (under `$XDG_STATE_HOME` when set). Old files in `/tmp` are ignored. On macOS and Linux, only your account can read a new log.
 - The account menu in OpenCode 1 no longer shows the credential vault as available when its connection file belongs to another account or can be read by others. Connections already refused such a file.
 - Updated common-auth to 0.77.0. After a session, the locks of the account file are released at once, so the next start doesn't wait for them. A new usage reading is no longer missed when it's read at the moment it is being saved. An account whose `enabled` was set to an invalid value by hand, such as `"off"`, now counts as off.

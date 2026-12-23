@@ -23,6 +23,10 @@ import type {
 import { nativeQuotaCodec } from '../../../core/src/native-quota-codec.ts'
 import { readNativeRuntime } from '../../../core/src/native-runtime.ts'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
+import {
+  warningOff,
+  warningOn,
+} from '../../../core/src/tests/claude-plan-gate.ts'
 import { type PiNativeCommands, registerCommands } from '../commands.ts'
 import { closePiNativeRuntime, getPiNativeRuntime } from '../native.ts'
 import { createPiNativeCommands } from '../native-commands.ts'
@@ -109,6 +113,7 @@ function registration(
   ui: Record<string, unknown> = {},
   disconnectVault?: PiNativeCommands['disconnectVault'],
   refreshRegistry?: () => Promise<void>,
+  gate = warningOff,
 ) {
   const commands = new Map<
     string,
@@ -143,6 +148,7 @@ function registration(
   registerCommands(pi, {
     ...createPiNativeCommands(storagePath),
     readMode,
+    ...gate,
     ...(disconnectVault !== undefined ? { disconnectVault } : {}),
   })
   return { commands, ctx, notified, noticeLevels, refreshes }
@@ -245,6 +251,9 @@ describe('native account command persistence', () => {
 })
 
 describe('adding a Claude login', () => {
+  const withUi = (ui: Record<string, unknown>, gate = warningOn) =>
+    registration(undefined, ui, undefined, undefined, gate)
+
   /** Walks Accounts, Start OAuth sign-in, then answers with `choice`. */
   function menuUi(choice: string, authHeader?: string) {
     const titles: string[] = []
@@ -265,7 +274,7 @@ describe('adding a Claude login', () => {
 
   test('shows the warning, and the API-key choice asks for the key without a sign-in URL', async () => {
     const { titles, ui } = menuUi('Use an API key instead', 'x-api-key')
-    const { commands, ctx, notified } = registration(undefined, ui)
+    const { commands, ctx, notified } = withUi(ui)
     await commands.get('claude')?.handler('', ctx)
     expect(titles[2]).toBe(CLAUDE_PLAN_NOTICE)
     expect(notified.join('\n')).not.toContain('https://claude')
@@ -281,7 +290,7 @@ describe('adding a Claude login', () => {
   test('leaving the API-key entry changes nothing and names it', async () => {
     const before = await bytes()
     const { ui } = menuUi('Use an API key instead')
-    const { commands, ctx, notified } = registration(undefined, {
+    const { commands, ctx, notified } = withUi({
       ...ui,
       input: async () => undefined,
     })
@@ -294,8 +303,18 @@ describe('adding a Claude login', () => {
 
   test('"Sign in anyway" shows the sign-in URL', async () => {
     const { ui } = menuUi('Sign in anyway')
-    const { commands, ctx, notified } = registration(undefined, ui)
+    const { commands, ctx, notified } = withUi(ui)
     await commands.get('claude')?.handler('', ctx)
+    expect(notified).toEqual([
+      expect.stringMatching(/^Open this OAuth URL.*\nhttps:\/\//),
+    ])
+  })
+
+  test('without the warning the sign-in URL comes at once', async () => {
+    const { titles, ui } = menuUi('Use an API key instead')
+    const { commands, ctx, notified } = withUi(ui, warningOff)
+    await commands.get('claude')?.handler('', ctx)
+    expect(titles.join('\n')).not.toContain(CLAUDE_PLAN_NOTICE)
     expect(notified).toEqual([
       expect.stringMatching(/^Open this OAuth URL.*\nhttps:\/\//),
     ])
