@@ -259,6 +259,9 @@ test('Pi Prime enabled with a due account fires once through the signed model tr
   )
   expect(sent.headers.get('x-api-key')).toBeNull()
   expect(sent.headers.get('x-claude-code-request-class')).toBe('auxiliary')
+  expect(sent.headers.get('x-claude-1p-request-class')).toBe(
+    'summary-extraction',
+  )
   expect(await getPiTrackedCacheKeepSessions()).toEqual([])
   const status = await createPiNativeCommands(storagePath).readStatus(
     'prime',

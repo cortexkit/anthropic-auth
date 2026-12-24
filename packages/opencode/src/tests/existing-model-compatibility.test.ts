@@ -6,6 +6,10 @@ import {
   SERVER_SIDE_FALLBACK_BETA,
   selectClaudeCodeBetas,
 } from '@cortexkit/anthropic-auth-core'
+import {
+  recordedBetasAs358,
+  recordedBodyAs358,
+} from '../../../core/src/tests/recorded-persona'
 import { rewriteRequestBody } from '../transform'
 
 // Captured before adding Fable 5.2. Keep the recorded request bodies and apply
@@ -91,6 +95,19 @@ test('existing model request bodies stay byte-identical with only the expected c
   }
   recorded['claude-haiku-5-5'].capabilities.effortMarkers =
     'with-adaptive-thinking'
+  // The fixture was recorded while presenting as Claude Code 2.1.302.
+  for (const model of Object.values<any>(recorded)) {
+    const lists = model.capabilities.claudeCodeBetas
+    for (const kind of ['main', 'title', 'quota'])
+      lists[kind] = recordedBetasAs358(lists[kind].join(',')).split(',')
+    for (const request of Object.values<any>(model.requests)) {
+      request.body = JSON.parse(
+        await recordedBodyAs358(JSON.stringify(request.body)),
+      )
+      request.betas = recordedBetasAs358(request.betas)
+      request.auxiliaryBetas = recordedBetasAs358(request.auxiliaryBetas)
+    }
+  }
   // The fixture recorded Sonnet 5's cache-read price for Sonnet 5.5.
   recorded['claude-sonnet-5-5'].capabilities.catalogue.pricing.cacheRead = 0.1
   const serialized = `${JSON.stringify(rendered, null, 2)}\n`

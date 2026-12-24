@@ -463,6 +463,7 @@ describe('auth.loader', () => {
       const wire = received[0]!
       expect(wire.headers.get('content-encoding')).toBe('gzip')
       expect(wire.headers.get('x-claude-code-request-class')).toBe('main')
+      expect(wire.headers.get('x-claude-1p-request-class')).toBe('main')
       const plain = new TextDecoder().decode(gunzipSync(wire.body))
       const trimmed = plain.trimEnd()
       expect(plain.slice(trimmed.length)).toMatch(/^\n[ \t]{0,256}$/)
@@ -1414,6 +1415,13 @@ describe('message threads wire', () => {
         previous_message_id: 'msg_thread_1',
       })
       expect(sent[1]?.body.messages).toHaveLength(1)
+      expect(sent[0]?.headers.get('x-claude-1p-request-class')).toBe('main')
+      expect(sent[0]?.headers.get('anthropic-beta')).toContain(
+        'tool-provenance-2026-10-26',
+      )
+      expect(sent[1]?.headers.get('anthropic-beta')).toBe(
+        sent[0]!.headers.get('anthropic-beta')!,
+      )
     },
   )
 

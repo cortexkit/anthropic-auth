@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { CLAUDE_MODEL_CAPABILITIES } from '@cortexkit/anthropic-auth-core'
+import { recordedBodyAs358 } from '../../../core/src/tests/recorded-persona'
 import { rewriteRequestBody } from '../transform'
 
 const baselinePath = join(
@@ -9,16 +10,6 @@ const baselinePath = join(
   'fixtures',
   'pre-mythos-5-2-requests.json',
 )
-
-// Adding block_binding changes the signed body's billing checksum as well.
-// These golden checksums cover the only permitted byte differences besides
-// the explicit binding field; every other model keeps its original checksum.
-const bindingChecksums: Record<string, string> = {
-  drop_block: '2b441',
-  error: '1faa6',
-  'forced/drop_block': '0a6ee',
-  'forced/error': '6042b',
-}
 
 async function renderRequests() {
   const requests: Record<string, Record<string, string>> = {}
@@ -71,6 +62,8 @@ async function renderRequests() {
   return requests
 }
 
+// The bodies were recorded while presenting as Claude Code 2.1.302, so the
+// billing version and signature differ for every model.
 test('existing model request bytes change only for explicit Mythos 5.1 binding', async () => {
   const after = await renderRequests()
   if (process.env.MYTHOS_AFTER_REQUESTS_PATH) {
@@ -99,19 +92,11 @@ test('existing model request bytes change only for explicit Mythos 5.1 binding',
         expected.thinking.block_binding = {
           prefix_mismatch_behavior: shape.split('/')[1],
         }
-        const checksum =
-          bindingChecksums[
-            shape.startsWith('forced/')
-              ? shape
-              : shape.slice(shape.indexOf('/') + 1)
-          ]
-        expected.system[0].text = expected.system[0].text.replace(
-          /cch=[0-9a-f]{5}/,
-          `cch=${checksum}`,
+        expect(after[model]?.[shape]).toBe(
+          await recordedBodyAs358(JSON.stringify(expected)),
         )
-        expect(after[model]?.[shape]).toBe(JSON.stringify(expected))
       } else {
-        expect(after[model]?.[shape]).toBe(body)
+        expect(after[model]?.[shape]).toBe(await recordedBodyAs358(body))
       }
     }
   }

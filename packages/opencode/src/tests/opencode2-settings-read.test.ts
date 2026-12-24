@@ -1897,7 +1897,7 @@ for (const mode of ['local', 'claustrum'] as const) {
             ),
           }
           expect(JSON.stringify(compatible), phase).toBe(
-            JSON.stringify(expectedReleaseSnapshot(2, sample)),
+            JSON.stringify(await expectedReleaseSnapshot(2, sample)),
           )
           expect(observed.logs.length).toBeGreaterThan(0)
           expect(observed.track.tracked).toBe(true)

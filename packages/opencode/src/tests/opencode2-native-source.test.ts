@@ -7414,11 +7414,11 @@ const wirePromptId = 'aabbccdd-1111-4222-8333-abcdef012345'
 const wireGolden = (digest: string, cch: string, previous = '', index = 1) => [
   digest,
   wirePromptId,
-  `x-anthropic-billing-header: cc_version=2.1.302.4df; cc_entrypoint=cli; cch=${cch};${previous} cc_prompt_id=${wirePromptId}; cc_turn_origin=human; cc_prompt_index=${index}; cc_turn_index=${index};`,
+  `x-anthropic-billing-header: cc_version=2.1.358.cc6; cc_entrypoint=cli; cch=${cch};${previous} cc_prompt_id=${wirePromptId}; cc_turn_origin=human; cc_prompt_index=${index}; cc_turn_index=${index};`,
 ]
 const directWire = wireGolden(
-  '9c61ed02eaf0eaebb118a68941230e28145ad91f022a0e2d87f7e7b7678883c5',
-  '2ad85',
+  'b0fae3ba7c8c802437fe7af418b1b3a644675cd00655a10f28c9c17e52643d98',
+  'd885c',
 )
 const wireGoldens: Record<(typeof wireCases)[number], string[][]> = {
   vault: [directWire],
@@ -7426,20 +7426,20 @@ const wireGoldens: Record<(typeof wireCases)[number], string[][]> = {
   continuation: [
     directWire,
     wireGolden(
-      '139651e4fb698c368c24ea4409cee6ccd6bc4af5cd16da213899d46579cd67b1',
-      '714aa',
+      '9a0a2d29e96065c727bf53323f8cd725184586c4c2b3ebe4b7eef2e99a25902f',
+      '55c69',
       ' cc_prev_req=req_wireFirst01;',
       2,
     ),
   ],
   'refusal retry': [
     wireGolden(
-      'f4e5f0f5ef2386ac587181448c314d2a07b6fba0a21540687d51f5a51a7879a1',
-      '2ad85',
+      'efda9e1504cdb82d4b8300ebb64f68009433a4ec1cca81882351a6aca98a5a74',
+      'd885c',
     ),
     wireGolden(
-      '6fdcae8959726f6cc77bf778b7284b77cfdfe53c1815129dfa617bbb4f184c07',
-      '47b26',
+      '8d6566bce3dc1768627d4d6cf531bbeee7b4dde3214ba75ae0a400e87f43cbe7',
+      '9260f',
     ),
   ],
 }

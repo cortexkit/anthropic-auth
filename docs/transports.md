@@ -46,7 +46,7 @@ The OpenCode 1 sidebar shows the relay and its transport only when requests can 
 
 ## Request-body compression
 
-Claude Code 2.1.302, the version these requests present as, gzips request bodies. OAuth requests sent directly to `api.anthropic.com` (OpenCode 1, OpenCode 2 and Pi) do the same when the body is at least 4,096 characters:
+Claude Code 2.1.358, the version these requests present as, gzips request bodies. OAuth requests sent directly to `api.anthropic.com` (OpenCode 1, OpenCode 2 and Pi) do the same when the body is at least 4,096 characters:
 
 - The wire body is the signed request with its billing `cch` reset to `00000`, followed by a newline and 0 to 256 random spaces and tabs, compressed once with gzip at level 6. The request carries `content-encoding: gzip`; the runtime sets `content-length`.
 - OAuth bodies under 4,096 characters and OAuth requests to a [custom gateway](settings-file.md#custom-gateway) or relay go out uncompressed and signed. API-key requests are neither compressed nor signed by the plugin. Gzip is also off whenever `HTTPS_PROXY`/`HTTP_PROXY` applies to `api.anthropic.com` (honouring `NO_PROXY`), `NODE_EXTRA_CA_CERTS` is set, or a client certificate (`CLAUDE_CODE_CLIENT_CERT`/`CLAUDE_CODE_CLIENT_KEY`) is configured.

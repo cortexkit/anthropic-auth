@@ -1,6 +1,6 @@
 # Architecture
 
-anthropic-auth lets coding agents use a Claude Pro, Max or Ultra subscription the way Claude Code does. It signs in with Claude's OAuth flow and keeps the tokens fresh. It reshapes each subscription request into the shape Claude Code 2.1.302 sends, and it spreads sessions across several subscription accounts while respecting their quota. Beyond that, it keeps the provider's prompt cache stable and warm, because on a long session the cached prefix is most of the cost.
+anthropic-auth lets coding agents use a Claude Pro, Max or Ultra subscription the way Claude Code does. It signs in with Claude's OAuth flow and keeps the tokens fresh. It reshapes each subscription request into the shape Claude Code 2.1.358 sends, and it spreads sessions across several subscription accounts while respecting their quota. Beyond that, it keeps the provider's prompt cache stable and warm, because on a long session the cached prefix is most of the cost.
 
 It runs in three hosts and shares one core:
 

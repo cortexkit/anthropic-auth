@@ -105,7 +105,7 @@ describe('Claude Code fingerprint helpers', () => {
       ...CLAUDE_CODE_FULL_AGENT_BETAS,
     ])
     const fullBetas = selectClaudeCodeBetas(body).split(',')
-    // Claude Code 2.1.302 puts claude-code-20250219 first.
+    // Claude Code 2.1.358 puts claude-code-20250219 first.
     expect(fullBetas[0]).toBe('claude-code-20250219')
     expect(fullBetas[1]).toBe('oauth-2025-04-20')
     expect(fullBetas).toContain('thinking-token-count-2026-05-13')
@@ -116,8 +116,7 @@ describe('Claude Code fingerprint helpers', () => {
     expect(fullBetas).not.toContain('mid-conversation-output-config-2026-07-01')
     expect(fullBetas).not.toContain('advisor-tool-2026-03-01')
     expect(fullBetas).not.toContain('fallback-credit-2026-06-01')
-    // Claude Code 2.1.302 sends these on every full-agent request; 2.1.280
-    // did not.
+    // Claude Code 2.1.358 sends these on every full-agent request.
     expect(fullBetas).toContain('mid-conversation-tool-changes-2026-07-01')
     expect(fullBetas).toContain('mid-conversation-system-clear-at-2026-08-21')
     expect(fullBetas).toContain('thinking-binding-controls-2026-08-01')
@@ -263,9 +262,11 @@ describe('Claude Code fingerprint helpers', () => {
     expect(headers.get('x-claude-code-session-id')).toBe(identity.sessionId)
     expect(headers.get('x-stainless-package-version')).toBe('0.128.0')
     expect(headers.get('x-claude-code-request-class')).toBe('main')
+    expect(headers.get('x-claude-1p-request-class')).toBe('main')
+    expect(headers.has('x-claude-code-sandy-plover')).toBe(false)
     // No billing block with a prompt id: no prompt-id header.
     expect(headers.get('x-claude-code-prompt-id')).toBeNull()
-    expect(headers.get('x-stainless-runtime-version')).toBe('v26.3.0')
+    expect(headers.get('x-stainless-runtime-version')).toBe('v26.12.1')
     expect(headers.get('x-app')).toBe('cli')
     expect(headers.get('anthropic-dangerous-direct-browser-access')).toBe(
       'true',
@@ -301,6 +302,7 @@ describe('Claude Code fingerprint helpers', () => {
     )
     expect(main.get('x-claude-code-prompt-id')).toBe(promptId)
     expect(main.get('x-claude-code-request-class')).toBe('main')
+    expect(main.get('x-claude-1p-request-class')).toBe('main')
 
     const auxiliary = applyClaudeCodeHeaders(
       new Headers({ 'x-claude-code-prompt-id': 'stale' }),
@@ -312,6 +314,9 @@ describe('Claude Code fingerprint helpers', () => {
     )
     expect(auxiliary.get('x-claude-code-prompt-id')).toBeNull()
     expect(auxiliary.get('x-claude-code-request-class')).toBe('auxiliary')
+    expect(auxiliary.get('x-claude-1p-request-class')).toBe(
+      'summary-extraction',
+    )
   })
 
   test('shares the no-account identity between resolution and default headers', async () => {

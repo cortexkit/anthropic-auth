@@ -12,6 +12,7 @@ import {
 import {
   CLAUDE_CODE_DEFAULT_BETAS,
   CLAUDE_CODE_FULL_AGENT_BETAS,
+  EFFORT_BETA,
   resolveClaudeModelCapabilities,
   TURN_END_NOTE_BETA,
 } from './model-capabilities.ts'
@@ -468,7 +469,14 @@ export function selectClaudeCodeBetas(
   if (body?.speed === 'fast') selected.push(FAST_MODE_BETA)
   for (const beta of extraBetas) {
     const trimmed = beta.trim()
-    if (trimmed) selected.push(trimmed)
+    if (!trimmed) continue
+    // Claude Code 2.1.358 sends its server-side fallback beta right after the
+    // effort beta. Ours takes that place whoever supplied it, so the refusal
+    // fallback setting never changes the order of the list.
+    const effortIndex =
+      trimmed === SERVER_SIDE_FALLBACK_BETA ? selected.indexOf(EFFORT_BETA) : -1
+    if (effortIndex < 0) selected.push(trimmed)
+    else selected.splice(effortIndex + 1, 0, trimmed)
   }
   return [...new Set(selected)].join(',')
 }
@@ -503,6 +511,16 @@ function stainlessArch() {
 
 export type ClaudeCodeRequestClass = 'main' | 'auxiliary'
 
+/**
+ * The `x-claude-1p-request-class` value Claude Code 2.1.358 sends with each
+ * `x-claude-code-request-class`. Its quota probe and its title request are
+ * both `auxiliary` and both carry `summary-extraction`.
+ */
+const FIRST_PARTY_CLASS = {
+  main: 'main',
+  auxiliary: 'summary-extraction',
+} as const satisfies Record<ClaudeCodeRequestClass, string>
+
 export function applyClaudeCodeHeaders(
   headers: Headers,
   accessToken: string,
@@ -514,7 +532,8 @@ export function applyClaudeCodeHeaders(
     refusalFallbackMode?: RefusalFallbackMode
     /**
      * Claude Code's `x-claude-code-request-class`: `main` for a conversation
-     * turn, `auxiliary` for background requests such as title generation.
+     * turn, `auxiliary` for background requests such as title generation. It
+     * also decides the `x-claude-1p-request-class` value.
      */
     requestClass?: ClaudeCodeRequestClass
   } = {},
@@ -532,8 +551,6 @@ export function applyClaudeCodeHeaders(
     eligible &&
     refusalFallbackMode === 'server' &&
     body?.fallbacks === 'default'
-  // Server mode keeps a caller-supplied fallback beta in its original position.
-  // Appending the managed one below does not change that position after deduplication.
   if (!serverFallback)
     extraBetas = extraBetas.filter(
       (beta) => beta.trim() !== SERVER_SIDE_FALLBACK_BETA,
@@ -558,7 +575,9 @@ export function applyClaudeCodeHeaders(
   headers.set('x-app', 'cli')
   headers.set('x-client-request-id', randomUUID())
   headers.set('x-claude-code-session-id', identity.sessionId)
-  headers.set('x-claude-code-request-class', options.requestClass ?? 'main')
+  const requestClass = options.requestClass ?? 'main'
+  headers.set('x-claude-1p-request-class', FIRST_PARTY_CLASS[requestClass])
+  headers.set('x-claude-code-request-class', requestClass)
   // Claude Code repeats the billing block's cc_prompt_id in this header; a
   // request without one (a background or reused body) sends neither.
   const promptId = extractBillingPromptId(options.body)

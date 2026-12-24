@@ -4250,6 +4250,8 @@ describe('Pi API fallback routing helpers', () => {
 
     expect(headers.get('authorization')).toBe('Bearer kie-key')
     expect(headers.get('x-api-key')).toBeNull()
+    expect(headers.get('x-claude-1p-request-class')).toBeNull()
+    expect(headers.get('anthropic-beta') ?? '').not.toContain('tool-provenance')
     expect(headers.get('anthropic-version')).toBe('2023-06-01')
     expect(headers.get('content-type')).toBe('application/json')
   })

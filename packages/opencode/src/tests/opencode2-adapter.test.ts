@@ -1492,9 +1492,9 @@ test.each(['continue', 'recovery create', 'recovery stateless'] as const)(
       // retry. Parsed JSON checks would miss changes to property order.
       if (origin === 'recovery create')
         expect([wireDigest(continuation), ...sentDigests]).toEqual([
-          'f9d508b2c5c08c4130ec429a1b7280a2a67ec8f8433d77ef06c5edf4239b7296',
-          '1cf02a9338da5602814d5730ec0ca78ea9a50091b66f5ab96d8b3e5c122d6bb9',
-          '43fb87cb79707bab6a68c18d70d3bdb532e6a18b75cb38a28480f48fe8cccf20',
+          'b09166a0b3eb07eba77879553727ebdeea3ee49cea8d876137840673cbc06a3d',
+          'ffc97e6da63be556045104ae9ebe4e3b5b5f9c49f2a701be2320ab890ed56ab3',
+          '01e850bc9c5adc4d8b410330dca85de5f69152b710a8e0dd58d02221f93c04a8',
         ])
       await until(() => reports.length >= sent.length + 2)
       const first = { continued: false, reason: 'first' } as const
@@ -3244,6 +3244,7 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
     )
     expect(final.headers.get('x-app')).toBeNull()
     expect(final.headers.get('x-claude-code-session-id')).toBeNull()
+    expect(final.headers.get('x-claude-1p-request-class')).toBeNull()
     expect(final.headers.get('anthropic-beta')).toBe(
       'fine-grained-tool-streaming-2025-05-14',
     )
@@ -5250,6 +5251,7 @@ describe('OpenCode 2 native Anthropic adapter: request-body gzip', () => {
     const sent = await wire(final)
     expect(sent.headers.get('content-encoding')).toBe('gzip')
     expect(sent.headers.get('x-claude-code-request-class')).toBe('main')
+    expect(sent.headers.get('x-claude-1p-request-class')).toBe('main')
     const plain = new TextDecoder().decode(gunzipSync(sent.body))
     const trimmed = plain.trimEnd()
     expect(plain.slice(trimmed.length)).toMatch(/^\n[ \t]{0,256}$/)
@@ -5379,6 +5381,9 @@ describe('OpenCode 2 native Anthropic adapter: request-body gzip', () => {
     expect(envelope.upstream.headers['content-encoding']).toBeUndefined()
     expect(envelope.upstream.headers['x-claude-code-request-class']).toBe(
       'auxiliary',
+    )
+    expect(envelope.upstream.headers['x-claude-1p-request-class']).toBe(
+      'summary-extraction',
     )
     expect(await signRequestBody(envelope.body)).toBe(envelope.body)
     expect(extractBillingHeaderCCH(envelope.body)).not.toBe('00000')

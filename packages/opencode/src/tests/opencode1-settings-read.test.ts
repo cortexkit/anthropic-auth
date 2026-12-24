@@ -835,7 +835,7 @@ describe('OpenCode 1 settings service reads', () => {
               ),
             }
             expect(JSON.stringify(compatible), phase).toBe(
-              JSON.stringify(expectedReleaseSnapshot(1, sample)),
+              JSON.stringify(await expectedReleaseSnapshot(1, sample)),
             )
             expect(observed.logs.length).toBeGreaterThan(0)
             expect(observed.track.tracked).toBe(true)

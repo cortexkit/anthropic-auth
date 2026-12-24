@@ -257,7 +257,7 @@ export function buildBillingHeaderValue(
   if (lineage?.promptId && isValidBillingPromptId(lineage.promptId)) {
     value += ` cc_prompt_id=${lineage.promptId};`
     const index = lineage.promptIndex
-    // Claude Code 2.1.302 follows every cc_prompt_id with these three fields
+    // Claude Code 2.1.358 follows every cc_prompt_id with these three fields
     // and never sends them without one; without a usable prompt position the
     // block keeps the older prompt-id-only shape.
     if (index !== undefined && Number.isSafeInteger(index) && index > 0) {

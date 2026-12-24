@@ -1927,8 +1927,11 @@ export function createNativeAnthropicAdapter<Q, P>(
             body: finalBody,
             refusalFallbackMode,
             ...(identity ? { identity } : {}),
+            // A keep-warm request replays a conversation request, so it goes
+            // out with the same class and betas, as on OpenCode 1 and Pi.
             requestClass:
-              attempt.kind !== 'primary' || isAuxiliaryAgent(attempt.agent)
+              attempt.agent !== 'cachekeep' &&
+              (attempt.kind !== 'primary' || isAuxiliaryAgent(attempt.agent))
                 ? 'auxiliary'
                 : 'main',
           })

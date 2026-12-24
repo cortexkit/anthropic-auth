@@ -74,15 +74,15 @@ export const PARALLEL_TOOL_CALLS_SYSTEM_PROMPT = [
 
 export const CCH_SALT = '59cf53e54c78'
 export const CCH_POSITIONS = [4, 7, 20]
-export const CLAUDE_CODE_VERSION = '2.1.302'
+export const CLAUDE_CODE_VERSION = '2.1.358'
 export const CLAUDE_CODE_ENTRYPOINT = 'cli'
 export const CLAUDE_CODE_ACCEPT_ENCODING = 'gzip, deflate, br, zstd'
 export const CLAUDE_CODE_STAINLESS_PACKAGE_VERSION = '0.128.0'
-export const CLAUDE_CODE_STAINLESS_RUNTIME_VERSION = 'v26.3.0'
+export const CLAUDE_CODE_STAINLESS_RUNTIME_VERSION = 'v26.12.1'
 
 /**
  * Whether the emulated Claude Code version gzips request bodies. Claude Code
- * 2.1.302 compresses every request body of at least
+ * 2.1.358 compresses every request body of at least
  * `CLAUDE_CODE_GZIP_MIN_BODY_CHARS` characters that goes straight to
  * api.anthropic.com, and leaves it uncompressed behind a proxy, a custom CA
  * or client certificates. A gzipped body carries `cch=00000` and trailing

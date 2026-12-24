@@ -1,5 +1,10 @@
 import { expect } from 'bun:test'
 import { promptCacheSnapshot } from '../../../core/src/tests/prompt-cache-snapshot'
+import {
+  recordedBillingAs358,
+  recordedBodyAs358,
+  recordedHeadersAs358,
+} from '../../../core/src/tests/recorded-persona'
 import releaseSnapshots from './fixtures/settings-2.11.2.json'
 
 // Release 2.11.2 sent the configured binding control only after signed thinking.
@@ -8,10 +13,9 @@ function addFirstTurnBinding(body: { thinking: Record<string, unknown> }) {
   body.thinking.block_binding = { prefix_mismatch_behavior: 'drop_block' }
 }
 
-export function cacheKeepWarmSnapshot<T extends { body: string }>(
-  warm: T,
-  source: 'release' | 'current',
-) {
+export function cacheKeepWarmSnapshot<
+  T extends { body: string; headers: string[][] },
+>(warm: T, source: 'release' | 'current') {
   const body = JSON.parse(warm.body)
   // Older OpenCode warms sent the previous-message ID; current warms must not.
   if (source === 'current') expect(body).not.toHaveProperty('diagnostics')
@@ -20,10 +24,17 @@ export function cacheKeepWarmSnapshot<T extends { body: string }>(
     delete body.fallbacks
     addFirstTurnBinding(body)
   }
-  return { ...warm, body: promptCacheSnapshot(body) }
+  const snapshot = promptCacheSnapshot(body)
+  return source === 'current'
+    ? { ...warm, body: snapshot }
+    : {
+        ...warm,
+        headers: recordedHeadersAs358(warm.headers),
+        body: recordedBillingAs358(snapshot),
+      }
 }
 
-export function expectedReleaseSnapshot(
+export async function expectedReleaseSnapshot(
   host: 1 | 2,
   sample: 'explicit' | 'absent',
 ) {
@@ -40,17 +51,12 @@ export function expectedReleaseSnapshot(
   const { laneStart, ...wire } = released.readers.wire
 
   // Client mode keeps `server-side-fallback-2026-07-01` but no longer opts into server routing.
-  // These checksums sign the frozen request bytes without the `fallbacks` field
-  // and with the binding control.
+  // The expected body is the frozen one without the `fallbacks` field, with the
+  // binding control and with today's Claude Code version, signed again.
   const body = JSON.parse(request.body)
   delete body.fallbacks
   addFirstTurnBinding(body)
-  const cch = sample === 'explicit' ? '48cb8' : 'fa9f8'
-  body.system[0].text = body.system[0].text.replace(
-    /\bcch=[0-9a-f]{5};/,
-    `cch=${cch};`,
-  )
-  const bodyText = JSON.stringify(body)
+  const bodyText = await recordedBodyAs358(JSON.stringify(body))
   const removedBytes = request.body.length - bodyText.length
   return {
     ...released,
@@ -67,7 +73,11 @@ export function expectedReleaseSnapshot(
         cacheDiagnosticsPreviousMessageId: null,
       },
     },
-    request: { ...released.request, body: bodyText },
+    request: {
+      ...released.request,
+      headers: recordedHeadersAs358(released.request.headers),
+      body: bodyText,
+    },
     logs: logs.map((record) => {
       const { payload } = record
       if (

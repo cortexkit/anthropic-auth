@@ -1,8 +1,10 @@
 import { expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import {
   applyClaudeCodeHeaders,
   selectClaudeCodeBetas,
 } from '../claude-code.ts'
+import { CLAUDE_MODEL_CAPABILITIES } from '../model-capabilities.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from '../server-fallback-usage.ts'
 
 test.each([
@@ -26,45 +28,171 @@ test.each([
       )
       const expected = selectClaudeCodeBetas(body, [], requestClass)
       expect(headers.get('anthropic-beta')).toBe(
-        eligible ? `${expected},${SERVER_SIDE_FALLBACK_BETA}` : expected,
+        eligible
+          ? expected.replace(
+              'effort-2025-11-24',
+              `effort-2025-11-24,${SERVER_SIDE_FALLBACK_BETA}`,
+            )
+          : expected,
       )
     }
   },
 )
 
-// Literal beta lists from recorded interactive Claude Code 2.1.302 requests,
-// not computed by the selector under test. They include display-updates while
-// our bodies keep summarized thinking so that thinking text still streams.
+// Literal beta lists from the requests an interactive Claude Code 2.1.358 sent
+// outside auto mode, not computed by the selector under test. The recordings
+// store a long list as its start, its length and the first 12 hex digits of
+// its SHA-256; the first test below holds each literal against those.
+// They include display-updates while our bodies keep summarized thinking so
+// that thinking text still streams.
 const MAIN =
-  'claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07'
-const OPUS48_MAIN =
-  'claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07'
+  'claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07'
 const HAIKU55_MAIN =
-  'oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,claude-code-20250219,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07'
+  'oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,claude-code-20250219,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07'
 const TITLE =
-  'oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,structured-outputs-2025-12-15,cache-diagnosis-2026-04-07'
+  'oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,claude-code-side-query-2026-09-29,effort-2025-11-24,structured-outputs-2025-12-15,cache-diagnosis-2026-04-07'
 const QUOTA =
-  'oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05'
+  'oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05'
 
-test('server fallback keeps the 2.17.1 anthropic-beta bytes for an incoming fallback beta followed by another beta', () => {
-  const headers = applyClaudeCodeHeaders(
-    new Headers({
-      'anthropic-beta': 'server-side-fallback-2026-07-01,context-1m-2025-08-07',
-    }),
-    'test-token',
+// Not recorded with 2.1.358: Opus 4.8 gets the main list without per-turn
+// control, as 2.1.302 sent it.
+const OPUS48_MAIN =
+  'claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07'
+
+// The main list with our server-side fallback beta. After a refusal on Fable
+// 5.2, Claude Code 2.1.358 sends its 2026-06-01 version of that beta directly
+// after the effort beta.
+const MAIN_WITH_FALLBACK =
+  'claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07'
+
+const OPUS48_WITH_FALLBACK = MAIN_WITH_FALLBACK.replace(
+  'per-turn-control-2026-07-01,',
+  '',
+)
+
+test.each([
+  ['main', MAIN, 480, '7767670c369b'],
+  ['main on Haiku 5.5', HAIKU55_MAIN, 480, 'e9fb7c0fe044'],
+  ['title', TITLE, 418, 'a344d0b6f95a'],
+  [
+    'main on Fable 5.2 after a refusal',
+    MAIN_WITH_FALLBACK.replace(
+      'server-side-fallback-2026-07-01',
+      'server-side-fallback-2026-06-01,fallback-credit-2026-06-01',
+    ),
+    539,
+    'a6969cf8af23',
+  ],
+] as const)(
+  'the literal %s list is the recorded one',
+  (_name, list, length, digest) => {
+    expect(list).toHaveLength(length)
+    expect(createHash('sha256').update(list).digest('hex').slice(0, 12)).toBe(
+      digest,
+    )
+  },
+)
+
+test('every refusal fallback mode sends the same list, whoever supplied the fallback beta', () => {
+  for (const [refusalFallbackMode, fallbacks] of [
+    ['server', 'default'],
+    ['client', undefined],
+    ['off', undefined],
+  ] as const) {
+    for (const incoming of [
+      'context-1m-2025-08-07',
+      'server-side-fallback-2026-07-01,context-1m-2025-08-07',
+      'context-1m-2025-08-07,server-side-fallback-2026-07-01',
+    ]) {
+      const headers = applyClaudeCodeHeaders(
+        new Headers({ 'anthropic-beta': incoming }),
+        'test-token',
+        {
+          body: { model: 'claude-fable-5-2', fallbacks },
+          refusalFallbackMode,
+        },
+      )
+      expect(headers.get('anthropic-beta')).toBe(
+        `${MAIN_WITH_FALLBACK},context-1m-2025-08-07`,
+      )
+    }
+  }
+})
+
+// The complete main list of every model with its own row, as sent with the
+// default refusal fallback mode. A changed list makes Claude write each
+// running chat's cache again.
+test('every model sends its pinned main list on every turn of a conversation', () => {
+  const pinned: Record<string, string> = {
+    'claude-fable-5': OPUS48_WITH_FALLBACK,
+    'claude-mythos-5': OPUS48_MAIN,
+    'claude-fable-5-1': MAIN_WITH_FALLBACK,
+    'claude-mythos-5-1': MAIN,
+    'claude-fable-5-2': MAIN_WITH_FALLBACK,
+    'claude-mythos-5-2': MAIN,
+    'claude-opus-4-8': OPUS48_MAIN,
+    'claude-opus-5': MAIN_WITH_FALLBACK,
+    'claude-opus-5-5': MAIN_WITH_FALLBACK,
+    'claude-opus-5-6': MAIN_WITH_FALLBACK,
+    'claude-sonnet-5': OPUS48_MAIN,
+    'claude-sonnet-5-5': MAIN,
+    'claude-sonnet-5-6': MAIN_WITH_FALLBACK,
+    'claude-haiku-5-5': HAIKU55_MAIN,
+  }
+  expect(CLAUDE_MODEL_CAPABILITIES.map((row) => row.id).sort()).toEqual(
+    Object.keys(pinned).sort(),
+  )
+  const first = { role: 'user', content: 'read the file' }
+  const toolStep = [
+    first,
     {
-      body: { model: 'claude-fable-5-2', fallbacks: 'default' },
-      refusalFallbackMode: 'server',
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'plan', signature: 'signature' },
+        { type: 'tool_use', id: 'toolu_1', name: 'mcp_Read', input: {} },
+      ],
     },
-  )
-
-  // Captured with anthropic-auth 2.17.1's published header writer and OpenCode's appended beta.
-  expect(headers.get('anthropic-beta')).toBe(
-    `${MAIN},server-side-fallback-2026-07-01,context-1m-2025-08-07`,
-  )
+    {
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'x' }],
+    },
+  ]
+  const turns: Record<string, unknown>[] = [
+    { messages: [first], diagnostics: { previous_message_id: null } },
+    {
+      messages: toolStep,
+      tools: [{ name: 'mcp_Read', input_schema: { type: 'object' } }],
+      thinking: {
+        type: 'adaptive',
+        display: 'summarized',
+        block_binding: { prefix_mismatch_behavior: 'drop_block' },
+      },
+    },
+    {
+      messages: [
+        ...toolStep,
+        { role: 'system', content: [], output_config: { effort: 'low' } },
+        { role: 'system', content: 'note', clear_at: 'next_user_message' },
+      ],
+      output_config: { effort: 'high' },
+    },
+    { messages: [first], thread: { type: 'continue' } },
+  ]
+  for (const [model, expected] of Object.entries(pinned))
+    for (const turn of turns)
+      expect(
+        applyClaudeCodeHeaders(new Headers(), 'test-token', {
+          body: { model, ...turn },
+          refusalFallbackMode: 'client',
+        }).get('anthropic-beta'),
+        model,
+      ).toBe(expected)
 })
 
 for (const [model, expected] of [
+  ['claude-opus-5-6', MAIN],
+  ['claude-sonnet-5-6', MAIN],
+  ['claude-fable-5-2', MAIN],
   ['claude-sonnet-5-5', MAIN],
   ['claude-opus-5-5', MAIN],
   ['claude-fable-5-1', MAIN],
@@ -84,6 +212,7 @@ for (const [model, expected] of [
     })
     expect(headers.get('anthropic-beta')).toBe(expected)
     expect(headers.get('x-claude-code-request-class')).toBe('main')
+    expect(headers.get('x-claude-1p-request-class')).toBe('main')
     expect(JSON.stringify(body)).toBe(before)
     expect('block_binding' in body.thinking).toBe(false)
   })
@@ -110,6 +239,7 @@ test('Haiku 5.5 auxiliary structured title betas match the capture', () => {
   })
   expect(headers.get('anthropic-beta')).toBe(TITLE)
   expect(headers.get('x-claude-code-request-class')).toBe('auxiliary')
+  expect(headers.get('x-claude-1p-request-class')).toBe('summary-extraction')
   expect(JSON.stringify(body)).toBe(before)
 })
 
@@ -127,6 +257,7 @@ test('Haiku 4.5 auxiliary one-token quota betas match the capture', () => {
   })
   expect(headers.get('anthropic-beta')).toBe(QUOTA)
   expect(headers.get('x-claude-code-request-class')).toBe('auxiliary')
+  expect(headers.get('x-claude-1p-request-class')).toBe('summary-extraction')
   expect(JSON.stringify(body)).toBe(before)
   expect(selectClaudeCodeBetas(body)).toBe(OPUS48_MAIN)
 })
@@ -191,11 +322,10 @@ test('main feature betas retain their positions without changing binding fields'
     'server-side-fallback-2026-07-01',
   ])
   expect(betas).toBe(
-    OPUS48_MAIN.replace(
+    `${OPUS48_WITH_FALLBACK.replace(
       ',cache-diagnosis-2026-04-07',
       ',structured-outputs-2025-12-15,cache-diagnosis-2026-04-07',
-    ) +
-      ',fast-mode-2026-02-01,context-1m-2025-08-07,server-side-fallback-2026-07-01',
+    )},fast-mode-2026-02-01,context-1m-2025-08-07`,
   )
   expect(JSON.stringify(body)).toBe(before)
 })
