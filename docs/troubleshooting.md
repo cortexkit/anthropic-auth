@@ -55,6 +55,41 @@ For a fresh installation, complete the [main-account connection](opencode-2.md#e
 
 **Moving from OpenCode 1 to OpenCode 2.3 or later:** on its first start with a new database, OpenCode 2.3 imports OpenCode 1's `auth.json`. After OpenCode 1 setup, the Anthropic entry there is the plugin's inert marker: an OAuth entry with an empty access token and a `claustrum-tombstone:` refresh value. OpenCode 2 imports it as an ordinary Anthropic sign-in and can make it the active connection. That connection does not route to the plugin, so model requests fail even though `/claude` shows your accounts. To fix it, connect once with the plugin's own method as in step 1 above and make sure that connection is the active Anthropic account. Your accounts and settings are not affected.
 
+### Every request fails with a certificate error
+
+Many company networks and some security programs inspect HTTPS traffic with a certificate authority of their own. When OpenCode or Pi doesn't trust that authority, every request fails: messages, sign-in and usage checks. The text is one of these:
+
+- `unable to verify the first certificate`, or the code `UNABLE_TO_VERIFY_LEAF_SIGNATURE`
+- `self signed certificate in certificate chain`, or the code `SELF_SIGNED_CERT_IN_CHAIN`
+- Pi run by Node.js shows only `fetch failed`
+
+Your browser can work all the same, because it uses the computer's own list of certificate authorities. Pi run by Node.js doesn't unless you tell it to.
+
+**The setting that works for every host** is `NODE_EXTRA_CA_CERTS`: the full path of a PEM file with your company's root certificate. Ask your IT department for the file. Then set the variable where OpenCode or Pi starts and restart it:
+
+- **Linux and macOS**, in the startup file of your shell (for fish, use `set -Ux NODE_EXTRA_CA_CERTS /path/to/company-root.pem` once instead):
+
+  ```sh
+  export NODE_EXTRA_CA_CERTS=/path/to/company-root.pem
+  ```
+
+- **Windows**, in Command Prompt; then open a new terminal:
+
+  ```bat
+  setx NODE_EXTRA_CA_CERTS "C:\path\to\company-root.pem"
+  ```
+
+- **OpenCode 2** runs a background service that doesn't see a change in your terminal. Set it there, too:
+
+  ```sh
+  opencode service set env NODE_EXTRA_CA_CERTS /path/to/company-root.pem
+  opencode service restart
+  ```
+
+**Pi run by Node.js**, when your computer already trusts the authority: `NODE_USE_SYSTEM_CA=1` is enough and needs no file. It needs Node.js 24.6 or newer, or 22.19 or newer in version 22.
+
+The plugin always checks certificates and has no setting to turn that off. With `NODE_EXTRA_CA_CERTS` set, it sends requests [uncompressed](transports.md#request-body-compression), as Claude Code does.
+
 ### Other request failures
 
 If a request says Claude couldn't confirm which account your login belongs to, the local account check failed after a token refresh. The plugin won't send model requests with that token until Claude confirms the account. Try again at the time shown, or use `/claude` → **Accounts** → **Reset account backoff** to check on your very next turn. Checks retry after 5 minutes, then 15 minutes, then hourly, unless the token expires sooner. You don't need to restart the host.

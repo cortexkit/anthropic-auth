@@ -16,6 +16,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - With `use_extra_usage` on: when the extra usage budget ends in the middle of a task and CortexKit uses a saved reset, the task now waits for it and goes on by itself, like any other task. Before, OpenCode 2 and Pi ended the task, and OpenCode 1 could move it to another login. The login is then used on its own limit, not on extra usage.
 - When CortexKit says that every Claude login is used up, the message now names the earliest reset that Claude gave, for example "The earliest reset is 16:44 UTC (in 57 min)."
 - OpenCode 2: when Claude refuses the request for a chat's title, that no longer shortens the wait of the task in the same chat, nor the other way round.
+- The troubleshooting page now says what to do when every request fails with a certificate error, as behind a company network that inspects HTTPS.
 - Subscription requests now follow Claude Code 2.1.358 instead of 2.1.302. After the update, Claude may write each running chat's prompt cache once more.
 
 ## 2.30.0
