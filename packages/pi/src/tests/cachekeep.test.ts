@@ -16,6 +16,7 @@ import {
   StickySessionRouter,
   sessionCacheActivity,
 } from '@cortexkit/anthropic-auth-core'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { PiCacheKeep } from '../cachekeep.ts'
 
 const cleanups: Array<() => unknown | Promise<unknown>> = []
@@ -1626,4 +1627,46 @@ test('Pi startup cannot unlink the fresh record published during a restore takeo
     locked.mockRestore()
     await peer.release()
   }
+})
+
+test('Pi stops within its grace while another process holds the session lock', async () => {
+  const f = await fixture()
+  const session = 'session-locked'
+  const first = f.create()
+  await first.process.startSession('pi-storage', session)
+  await first.process.trackAccepted(f.input(session, 'saved'), f.snapshot)
+  await first.process.stop()
+
+  const second = f.create()
+  await second.process.startSession('pi-storage', session)
+  const directory = cacheKeepStoreDirectory('shared-storage', f.root, 'pi')
+  const key = createHash('sha256').update(session).digest('hex')
+  const claim = join(directory, `${key}.claim.json`)
+  const lock = await acquireRefreshFileLock({
+    path: claim,
+    name: 'cachekeep-session',
+    ttlMs: 10_000,
+    renew: true,
+  })
+  if (!lock) throw new Error('The session lock was not free')
+  const turn = second.process.trackAccepted(
+    f.input(session, 'unsaved'),
+    f.snapshot,
+  )
+  const stopping = performance.now()
+  await second.process.stop()
+  expect(performance.now() - stopping).toBeLessThan(1_500)
+  await lock.release()
+  await turn
+  // The stopped keeper's process goes on running, as after a Pi reload.
+  while (await Bun.file(claim).exists()) await Bun.sleep(20)
+
+  const third = f.create()
+  await third.process.startSession('pi-storage', session)
+  expect(third.process.manager.trackedRequest(session)?.bodyText).toContain(
+    'saved',
+  )
+  expect(third.process.manager.trackedRequest(session)?.bodyText).not.toContain(
+    'unsaved',
+  )
 })

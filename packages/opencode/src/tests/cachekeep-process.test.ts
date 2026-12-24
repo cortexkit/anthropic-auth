@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,6 +13,7 @@ import {
   StickySessionRouter,
   sessionCacheActivity,
 } from '@cortexkit/anthropic-auth-core'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { type Host, openKeeper, SESSION } from './fixtures/cachekeep-process.ts'
 
 function spawnKeeper(
@@ -22,6 +24,7 @@ function spawnKeeper(
   action = '',
 ) {
   const online = Promise.withResolvers<{ tracked: number; sent: number }>()
+  let closedAfterMs: number | undefined
   const child = Bun.spawn(
     [
       process.execPath,
@@ -37,7 +40,8 @@ function spawnKeeper(
       stdin: 'pipe',
       stderr: 'inherit',
       ipc(message) {
-        online.resolve(message as { tracked: number; sent: number })
+        if ('closedAfterMs' in message) closedAfterMs = message.closedAfterMs
+        else online.resolve(message as { tracked: number; sent: number })
       },
     },
   )
@@ -51,6 +55,7 @@ function spawnKeeper(
       if (command) child.stdin.write(command)
       await child.stdin.end()
       expect(await child.exited).toBe(0)
+      return closedAfterMs
     },
   }
 }
@@ -278,6 +283,7 @@ async function withRestoredOwner(
     child: (action?: string) => ReturnType<typeof spawnKeeper>
     due: () => void
     saved: () => Promise<string[]>
+    directory: string
   }) => Promise<void>,
 ) {
   const root = await mkdtemp(join(tmpdir(), 'shared-cachekeep-'))
@@ -304,6 +310,7 @@ async function withRestoredOwner(
     const owner = await start()
     expect(owner.manager.trackedCount()).toBe(1)
     await check({
+      directory,
       owner,
       start,
       child(action) {
@@ -444,3 +451,56 @@ test.each(['opencode1', 'opencode2'] as const)(
       expect(await saved()).toEqual([])
     }),
 )
+
+test.each(['opencode1', 'opencode2'] as const)(
+  '%s closes within its grace while another process holds the session lock',
+  (host) =>
+    withRestoredOwner(
+      host,
+      async ({ owner, child, start, saved, directory }) => {
+        await owner.dispose()
+        const closing = child()
+        expect(await closing.online).toEqual({ tracked: 1, sent: 0 })
+        const session = createHash('sha256').update(SESSION).digest('hex')
+        const lock = await acquireRefreshFileLock({
+          path: join(`${directory}.claims`, `${session}.claim.json`),
+          name: 'cachekeep-session',
+          ttlMs: 10_000,
+          renew: true,
+        })
+        if (!lock) throw new Error('The session lock was not free')
+        try {
+          // Without a common limit, the save and the claim release each wait
+          // two seconds for this lock.
+          expect(await closing.close('unsaved turn')).toBeLessThan(1_500)
+        } finally {
+          await lock.release()
+        }
+        // Only the unsaved turn is lost. The claim of the ended process does not
+        // keep the next start from restoring what was saved before.
+        expect((await start()).manager.trackedCount()).toBe(1)
+        expect(await saved()).toHaveLength(1)
+        expect((await saved())[0]).not.toContain('Unsaved turn')
+      },
+    ),
+)
+
+test('OpenCode 1 gives up its claim and stops saving after a close that ran out of time', () =>
+  withRestoredOwner('opencode1', async ({ owner, child, saved, directory }) => {
+    const session = createHash('sha256').update(SESSION).digest('hex')
+    const claim = join(`${directory}.claims`, `${session}.claim.json`)
+    const lock = await acquireRefreshFileLock({
+      path: claim,
+      name: 'cachekeep-session',
+      ttlMs: 10_000,
+      renew: true,
+    })
+    if (!lock) throw new Error('The session lock was not free')
+    await owner.prepare('Unsaved turn')
+    await owner.dispose()
+    await lock.release()
+    // This process goes on running, so its claim must go away by itself.
+    while (await Bun.file(claim).exists()) await Bun.sleep(20)
+    expect((await saved())[0]).not.toContain('Unsaved turn')
+    expect(await child().online).toEqual({ tracked: 1, sent: 0 })
+  }))

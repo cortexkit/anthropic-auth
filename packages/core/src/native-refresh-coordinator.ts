@@ -62,6 +62,7 @@ import type { NativePoolPaths } from './pool-paths.ts'
 import {
   createNativePoolStore,
   type NativePoolStoreOptions,
+  trackNativePoolWrite,
 } from './pool-store.ts'
 import { tokenFingerprint } from './token-fingerprint.ts'
 
@@ -1468,9 +1469,12 @@ export function createNativeRefreshCoordinator(
       }
       jobs.set(key, job)
       const owner = job
-      job.promise = run(owner, request).finally(() => {
-        for (const ownedKey of owner.keys) unregister(owner, ownedKey)
-      })
+      job.promise = trackNativePoolWrite(
+        options.paths.state,
+        run(owner, request).finally(() => {
+          for (const ownedKey of owner.keys) unregister(owner, ownedKey)
+        }),
+      )
     }
     const result = await (job.cause.kind === '401' ||
     job.additionalRejections.size > 0

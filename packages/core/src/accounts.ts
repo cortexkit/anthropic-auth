@@ -857,6 +857,23 @@ export function refreshBackoffActive(
   return error.accountIdentity === accountIdentity
 }
 
+/**
+ * Why the last attempt failed, in fixed words. A stored or caught message can
+ * be anything: a provider's reply, a file path from an exception, or text that
+ * an older version saved. Only the facts recognized here may be shown.
+ */
+function backoffReason(error: AccountOperationError, unknown: string): string {
+  if (error.permanent === true) return 'the login was refused'
+  const status =
+    error.status ?? Number(/ failed: (\d{3})\b/.exec(error.message)?.[1])
+  if (Number.isInteger(status) && status >= 100 && status <= 599)
+    return `HTTP status ${status}`
+  if (isTransientNetworkError(error)) return 'a network error'
+  if (error.message.includes('Quota refresh is already in progress'))
+    return 'another usage check was still running'
+  return unknown
+}
+
 export function formatRefreshBackoffMessage(
   error: AccountOperationError,
   now: number,
@@ -865,7 +882,7 @@ export function formatRefreshBackoffMessage(
     1,
     Math.ceil(((effectiveRefreshRetryAt(error) ?? now) - now) / 1000),
   )
-  return `Claude OAuth refresh is backed off for ${seconds}s after: ${error.message}`
+  return `Claude OAuth refresh is backed off for ${seconds}s after: ${backoffReason(error, 'the last refresh failed')}`
 }
 
 export function getFallbackReauthLabels(
@@ -955,7 +972,7 @@ export function formatQuotaBackoffMessage(
     1,
     Math.ceil(((error.nextRetryAt ?? now) - now) / 1000),
   )
-  return `Quota API backed off for ${seconds}s after: ${error.message}`
+  return `Quota API backed off for ${seconds}s after: ${backoffReason(error, 'the last usage check failed')}`
 }
 
 export function getQuotaCheckIntervalMs(

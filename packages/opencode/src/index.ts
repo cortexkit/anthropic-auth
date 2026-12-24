@@ -4973,8 +4973,7 @@ const anthropicAuthPlugin = async (
     holderRegistration?.close()
     profileHydrationShutdown.abort()
     try {
-      await cacheKeepRestart.dispose()
-      await cacheKeepRegistry.dispose()
+      await cacheKeepRestart.dispose(() => cacheKeepRegistry.dispose())
     } catch {
       logger.warn('cachekeep', 'failed to stop')
     }

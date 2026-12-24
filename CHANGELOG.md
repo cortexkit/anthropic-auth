@@ -5,6 +5,9 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 ## Unreleased
 
 - The first request after Claude's first thinking in a chat no longer uploads the whole conversation again. On a slow connection with a long chat, that could add minutes to the turn. This concerns Opus 5.6 and Sonnet 5.6, and other models from 5.1 on if you set how changed history is handled (`thinking_binding_prefix_mismatch_behavior`). Reported by @iceteaSA (#1115).
+- Closing OpenCode or Pi no longer hangs for many seconds because of keep-warm when the disk is slow or another process holds a session's lock. After about a second, keep-warm state that isn't saved yet is dropped, and the next start uses what was saved before.
+- Closing OpenCode or Pi while a login is being refreshed or account settings are being saved now waits up to a second for that to finish. Before, the next start could wait up to 10 seconds for a leftover lock, and a just refreshed login could be lost.
+- Messages about a paused login refresh or usage check now name a fixed reason, such as "HTTP status 429". Before, OpenCode 1 could show the raw text of the last error, including file paths.
 
 ## 2.30.0
 

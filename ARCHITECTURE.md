@@ -225,7 +225,7 @@ OpenCode 2 watches its config folder, so OpenCode's machine-written state moves 
 
 - **Requests never wait on bookkeeping.** Quota, lastUsed, metadata, sidebar and keep-warm writes are detached. A request proceeds, or refuses only for a real reason (custody, auth, quota policy).
 - **Locks:** cross-process writes use common-auth file locks. On Linux and macOS a lock file is published atomically with its owner record. A served response never holds the vault roster lock while waiting on another lock. Locks that guard credential refresh or custody change only with OAIAUTH's approval.
-- **Shutdown:** disposal drains bookkeeping, cancels lock waits still pending after a one-second grace, and closes vault connections. Work on a runtime shared with other plugin instances is cancelled only when that shared runtime itself closes.
+- **Shutdown:** disposal drains bookkeeping, cancels lock waits still pending after a one-second grace, and closes vault connections. Within the same second, the runtime lets account writes that are already running finish and release their locks. Keep-warm has one second for all of its shutdown work: after 750 ms it drops warm state that isn't saved yet and uses the rest to release its claims. Work on a runtime shared with other plugin instances is cancelled only when that shared runtime itself closes.
 
 ## Failure handling
 

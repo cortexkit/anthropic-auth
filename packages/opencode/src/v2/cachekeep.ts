@@ -12,6 +12,7 @@ import {
   CacheKeepWarmRefusal,
   CatalogTrustRefusal,
   cacheKeepAccountMatches,
+  closeCacheKeepInTime,
   currentCacheKeepRealTurn,
   getCacheKeepRegistryDirectories,
   isCacheKeepActiveNow,
@@ -1292,7 +1293,7 @@ export function createNativeCacheKeep(
       }
       const ticking = last ? owner.ticking : undefined
       const retaining = last ? owner.retain() : undefined
-      cleanup = (async () => {
+      const stop = async () => {
         try {
           // Join a scheduler pass already in progress. With no lease left it
           // cannot authorize or send anything more.
@@ -1306,15 +1307,24 @@ export function createNativeCacheKeep(
           await Promise.all(lease.inflight)
           await owner.persistence.drain()
         } finally {
-          try {
-            // Retained sessions are not being warmed, so withdraw them from the
-            // shared session list unless another instance adopted them already.
-            if (last && owner.leases.size === 0) await registry.dispose()
-          } finally {
-            // The keeper can outlive a lease. Flush the thinking record within
-            // the store's shutdown grace instead of waiting for eviction.
-            await owner.thinkingStore.close()
-          }
+          // Retained sessions are not being warmed, so withdraw them from the
+          // shared session list unless another instance adopted them already.
+          if (last && owner.leases.size === 0) await registry.dispose()
+        }
+      }
+      cleanup = (async () => {
+        try {
+          const work = stop()
+          await closeCacheKeepInTime(work, async () => {
+            // Sessions that were not saved stay in the keeper's memory, for a
+            // later instance in this process.
+            if (owner.leases.size === 0) owner.persistence.abandonWrites()
+            await work
+          })
+        } finally {
+          // The keeper can outlive a lease. Flush the thinking record within
+          // the store's shutdown grace instead of waiting for eviction.
+          await owner.thinkingStore.close()
         }
       })()
       return cleanup
