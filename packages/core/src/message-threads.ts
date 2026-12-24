@@ -25,6 +25,7 @@ import {
   parseSseFrame,
 } from './sse.ts'
 import { copyStreamResponseTiming } from './stream-completion.ts'
+import { rememberOmittedCacheMarkers } from './thread-cache-markers.ts'
 
 export const MESSAGE_THREADS_BETA = 'message-threads-2026-08-12'
 const MAX_AGE_MS = 5 * 60_000
@@ -63,6 +64,8 @@ export interface MessageThreadAnchor extends MessageThreadSnapshot {
   replyFingerprint: string
   replySummary?: ReplySummary
   fixedCacheLayout?: FixedCacheLayout
+  // A request in this thread already carried a 5-minute cache marker.
+  shortCacheSent?: boolean
 }
 type FixedFieldDigests = Readonly<Record<string, string>>
 type AnchorMetadata = Pick<MessageThreadAnchor, 'identity' | 'completedAt'>
@@ -722,18 +725,36 @@ function fixedCacheHolders(body: Body): Body[] {
   )
 }
 
+function isBillingBlock(block: unknown): boolean {
+  return (
+    isBody(block) &&
+    typeof block.text === 'string' &&
+    block.text.startsWith('x-anthropic-billing-header:')
+  )
+}
+
+/**
+ * The body of a follow-up as sent. Anthropic keeps `system` and `tools` from
+ * the thread's first request, and the fixed-field comparison has already
+ * proven them unchanged. The comparison skips billing blocks, so those are
+ * exactly the blocks that must still be sent.
+ */
+function withoutCreateOnlyFields(body: Body): Body {
+  const { tools: _tools, ...sent } = body
+  const billing = Array.isArray(body.system)
+    ? body.system.filter(isBillingBlock).map(withoutOwnCache)
+    : []
+  if (billing.length) sent.system = billing
+  else delete sent.system
+  return sent
+}
+
 function fixedThreadFields(
   input: MessageThreadInput,
 ): Pick<MessageThreadSnapshot, 'fingerprint' | 'fixedFields'> {
   const { body } = input
   const system = Array.isArray(body.system)
-    ? body.system.filter(
-        (block) =>
-          !(
-            typeof block?.text === 'string' &&
-            block.text.startsWith('x-anthropic-billing-header:')
-          ),
-      )
+    ? body.system.filter((block) => !isBillingBlock(block))
     : body.system
   const values = {
     ...Object.fromEntries(
@@ -790,15 +811,7 @@ export function messageThreadCachePrefix(
     : body.output_config
   if (isBody(outputConfig)) delete outputConfig.effort
   const system = Array.isArray(body.system)
-    ? body.system
-        .filter(
-          (block) =>
-            !(
-              typeof block?.text === 'string' &&
-              block.text.startsWith('x-anthropic-billing-header:')
-            ),
-        )
-        .map(withoutOwnCache)
+    ? body.system.filter((block) => !isBillingBlock(block)).map(withoutOwnCache)
     : body.system
   return hash(
     canonicalValue({
@@ -1155,6 +1168,24 @@ function cacheLifetimeOrderValid(body: Body): boolean {
   return true
 }
 
+function sendsShortCache(body: Body): boolean {
+  return tailCacheHolders(body).some(
+    (holder) => (holder.cache_control as Body).ttl !== '1h',
+  )
+}
+
+/**
+ * Whether a follow-up's own markers, which come after everything the thread
+ * already holds, include a 1-hour one. The full form of the follow-up repeats
+ * the system and tool markers, so only its messages and top level count.
+ */
+function addsLongCache(followUp: Body): boolean {
+  return [
+    ...messageCacheHolders(followUp.messages),
+    ...(followUp.cache_control ? [followUp] : []),
+  ].some((holder) => (holder.cache_control as Body).ttl === '1h')
+}
+
 export class MessageThreadTracker {
   private readonly sessions = new Map<
     string,
@@ -1391,12 +1422,23 @@ export class MessageThreadTracker {
           previous_message_id: decision.previousMessageId,
         },
       }
+      // The marker limit and the lifetime order cover the whole thread, so
+      // check them while the system prompt and tools are still in the body.
       placeContinueCache(continueBody, threadInput.body)
-      if (!cacheLifetimeOrderValid(continueBody)) {
+      if (
+        !cacheLifetimeOrderValid(continueBody) ||
+        (anchor?.shortCacheSent && addsLongCache(continueBody))
+      ) {
         decision = { type: 'create' }
         reason = 'ttl_order'
         invalidContinue = true
         continueBody = undefined
+      } else {
+        rememberOmittedCacheMarkers(
+          decision.previousMessageId,
+          threadInput.body,
+        )
+        continueBody = withoutCreateOnlyFields(continueBody)
       }
     }
     const createReason =
@@ -1563,6 +1605,9 @@ export class MessageThreadTracker {
             completedAt,
             replyFingerprint,
             replySummary: facts.replySummary ?? reply?.takeSummary(),
+            shortCacheSent:
+              (decision.type === 'continue' && anchor?.shortCacheSent) ||
+              sendsShortCache(outgoingBody()),
             ...(input.cacheSlot
               ? {
                   fixedCacheLayout:
@@ -1782,6 +1827,11 @@ async function readThreadError(response: Response): Promise<Body | undefined> {
   }
 }
 
+// A follow-up omits `system` and `tools`, so a 400 that names one of them, or
+// a field that depends on them, may only mean that this follow-up needs them.
+// Matching too much costs one full request, which then gets the real error.
+const CREATE_ONLY_FIELD = /\b(?:system|tools|tool_choice)\b/
+
 /** The HTTP protocol uses error.details.error_code, not the SDK's error.code. */
 export async function isMessageThreadRejection(
   response: Response,
@@ -1792,12 +1842,9 @@ export async function isMessageThreadRejection(
     ? error?.type === 'not_found_error' && code === 'thread_not_found'
     : response.status === 400 &&
         error?.type === 'invalid_request_error' &&
-        [
-          'thread_fingerprint_mismatch',
-          'thread_already_continued',
-          'thread_continue_in_flight',
-          'thread_unsupported_request',
-        ].includes(code as string)
+        ((typeof code === 'string' && code.startsWith('thread_')) ||
+          (typeof error.message === 'string' &&
+            CREATE_ONLY_FIELD.test(error.message)))
 }
 
 async function isThreadCreateRejection(response: Response): Promise<boolean> {

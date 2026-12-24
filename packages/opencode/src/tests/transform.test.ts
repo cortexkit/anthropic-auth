@@ -297,7 +297,7 @@ describe('explicit full-after-thread slot', () => {
 
 describe('hybrid full-after-thread slot', () => {
   test.each(['lookback', 'standby'] as const)(
-    'a %s bridged create continues with exactly its accepted fixed wire fields',
+    'a %s bridged create continues without repeating its accepted fixed fields',
     async (kind) => {
       const text = (value: string) => ({ type: 'text', text: value })
       const reply = { role: 'assistant', content: [text('answer')] }
@@ -381,12 +381,8 @@ describe('hybrid full-after-thread slot', () => {
         cacheSlot: slot,
       })
       expect(prepared.decision.type).toBe('continue')
-      expect(JSON.stringify(prepared.body.system)).toBe(
-        JSON.stringify(first.system),
-      )
-      expect(JSON.stringify(prepared.body.tools)).toBe(
-        JSON.stringify(first.tools),
-      )
+      expect(prepared.body.system).toEqual([next.system[0]])
+      expect(prepared.body).not.toHaveProperty('tools')
     },
   )
 

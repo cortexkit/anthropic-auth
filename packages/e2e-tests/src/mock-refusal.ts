@@ -97,12 +97,15 @@ export class RefusalMock {
     number,
     { body: Body; prefill: Block[] }
   >()
+  // Thread follow-ups don't repeat the tools of the request that created it.
+  private tools: unknown
 
   constructor(
     private readonly toolInput: (tool: string) => Record<string, unknown>,
   ) {}
 
   respond(body: Body): Response | undefined {
+    this.tools = body.tools ?? this.tools
     const point = fixturePoint(body)
     if (!point || point > 14) return undefined
     const model = String(body.model)
@@ -170,7 +173,7 @@ export class RefusalMock {
       })
     if (point === 13) content.push({ block: text(sourceText), slow: true })
     if ([4, 5, 10, 11].includes(point)) {
-      const name = (body.tools as { name: string }[] | undefined)?.find(
+      const name = (this.tools as { name: string }[] | undefined)?.find(
         (tool) => /^(?:mcp_)?(?:bash|shell)$/i.test(tool.name),
       )?.name
       if (!name)

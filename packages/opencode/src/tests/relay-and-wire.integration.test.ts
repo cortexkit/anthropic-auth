@@ -1217,6 +1217,15 @@ describe('auth.loader', () => {
 })
 
 describe('message threads wire', () => {
+  const expectOnlyBillingSystem = (body: any) => {
+    expect(body).not.toHaveProperty('tools')
+    expect(body.system).toEqual([
+      {
+        type: 'text',
+        text: expect.stringMatching(/^x-anthropic-billing-header: /),
+      },
+    ])
+  }
   const originalFetch = globalThis.fetch
   const transports = ['direct', 'http'] as const
   const first = {
@@ -1304,7 +1313,10 @@ describe('message threads wire', () => {
                     code === 'thread_not_found'
                       ? 'not_found_error'
                       : 'invalid_request_error',
-                  details: { error_code: code },
+                  // An API error without a thread code, in plain words.
+                  ...(code.includes(' ')
+                    ? { message: code }
+                    : { details: { error_code: code } }),
                 },
               },
               {
@@ -1455,7 +1467,11 @@ describe('message threads wire', () => {
       expect(JSON.stringify(sent[1]?.body.messages)).not.toContain(
         'Original question',
       )
-      expect(sent[1]?.body.tools).toEqual(sent[0]?.body.tools)
+      expect(sent[0]?.body.tools).toHaveLength(1)
+      expect(JSON.stringify(sent[0]?.body.system)).toContain(
+        'Stable instructions',
+      )
+      expectOnlyBillingSystem(sent[1]?.body)
       expect(sent[1]?.headers.get('anthropic-beta')).toBe(
         sent[0]?.headers.get('anthropic-beta'),
       )
@@ -1489,6 +1505,12 @@ describe('message threads wire', () => {
       const full = JSON.parse(retained ?? '{}')
       expect(full.thread).toBeUndefined()
       expect(full.messages).toHaveLength(3)
+      // Keep-warm got the follow-up's full form, not the body that was sent.
+      const followUp = JSON.parse(tracked.mock.calls[1]?.[0].bodyText ?? '{}')
+      expect(followUp.thread).toBeUndefined()
+      expect(followUp.messages).toHaveLength(3)
+      expect(followUp.system.slice(1)).toEqual(sent[0]?.body.system.slice(1))
+      expect(followUp.tools).toEqual(sent[0]?.body.tools)
       const warm = await Core.buildCacheKeepPrewarmBody(retained ?? '{}')
       expect(warm.ok).toBe(true)
       if (warm.ok) expect(JSON.parse(warm.bodyText).thread).toBeUndefined()
@@ -1544,12 +1566,7 @@ describe('message threads wire', () => {
       )
       const afterTail = sent.at(-1)!
       expect(afterTail.body.thread.type).toBe('continue')
-      expect(JSON.stringify(afterTail.body.system.slice(1))).toBe(
-        JSON.stringify(fullTail.body.system.slice(1)),
-      )
-      expect(JSON.stringify(afterTail.body.tools)).toBe(
-        JSON.stringify(fullTail.body.tools),
-      )
+      expectOnlyBillingSystem(afterTail.body)
       expect(afterTail.text).toBe(await Core.signRequestBody(afterTail.text))
     },
   )
@@ -1560,6 +1577,7 @@ describe('message threads wire', () => {
     'thread_already_continued',
     'thread_continue_in_flight',
     'thread_unsupported_request',
+    'system and tools are required on this request',
     'unrelated',
   ]) {
     test.each(transports)(
@@ -1581,6 +1599,10 @@ describe('message threads wire', () => {
         if (code !== 'unrelated') {
           expect(sent[before + 1]?.body.thread).toEqual({ type: 'create' })
           expect(sent[before + 1]?.body.messages).toHaveLength(history.length)
+          expect(sent[before + 1]?.body.system.slice(1)).toEqual(
+            sent[0]?.body.system.slice(1),
+          )
+          expect(sent[before + 1]?.body.tools).toEqual(sent[0]?.body.tools)
           expect(sent[before + 1]?.headers.get('x-client-request-id')).toBe(
             sent[before]?.headers.get('x-client-request-id'),
           )

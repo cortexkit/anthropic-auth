@@ -7426,8 +7426,8 @@ const wireGoldens: Record<(typeof wireCases)[number], string[][]> = {
   continuation: [
     directWire,
     wireGolden(
-      '9a0a2d29e96065c727bf53323f8cd725184586c4c2b3ebe4b7eef2e99a25902f',
-      '55c69',
+      '7d47e170dd58dd1c111c62f4101a40952ee0c860a3f49bed32741fe2bde51500',
+      'b923b',
       ' cc_prev_req=req_wireFirst01;',
       2,
     ),

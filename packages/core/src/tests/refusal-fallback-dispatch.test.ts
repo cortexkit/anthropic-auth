@@ -398,6 +398,9 @@ test.each([
 )
 
 test('refused continuation sends full source shape as a target create', async () => {
+  const instructions = { type: 'text', text: 'Stable instructions' }
+  const tools = [{ name: 'mcp_Read', input_schema: { type: 'object' } }]
+  // A follow-up carries only the billing line, no other system block, no tools.
   const short = {
     ...input,
     messages: [{ role: 'user', content: 'tail' }],
@@ -405,6 +408,8 @@ test('refused continuation sends full source shape as a target create', async ()
   }
   const full = {
     ...input,
+    system: [...input.system, instructions],
+    tools,
     messages: [
       ...input.messages,
       { role: 'assistant', content: 'prior reply' },
@@ -428,6 +433,7 @@ test('refused continuation sends full source shape as a target create', async ()
     thread: { type: 'create' },
   })
   expect(system[0].text).toStartWith('x-anthropic-billing-header:')
+  expect(system.slice(1)).toEqual([instructions])
   expect(await hasValidRequestBodySignature(at(sends).bodyText)).toBe(true)
   await twoReports
   expect(

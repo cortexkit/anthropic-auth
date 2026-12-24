@@ -1492,7 +1492,7 @@ test.each(['continue', 'recovery create', 'recovery stateless'] as const)(
       // retry. Parsed JSON checks would miss changes to property order.
       if (origin === 'recovery create')
         expect([wireDigest(continuation), ...sentDigests]).toEqual([
-          'b09166a0b3eb07eba77879553727ebdeea3ee49cea8d876137840673cbc06a3d',
+          '0bf4f19423fd16b0cee3ec0ddb7c7d2cc88a0e0e22e5a499ce0181e5a48f01cd',
           'ffc97e6da63be556045104ae9ebe4e3b5b5f9c49f2a701be2320ab890ed56ab3',
           '01e850bc9c5adc4d8b410330dca85de5f69152b710a8e0dd58d02221f93c04a8',
         ])
@@ -5917,11 +5917,13 @@ describe.each(['direct', 'http'] as const)(
       expect(b.messages).toEqual([
         { role: 'user', content: [{ type: 'text', text: 'Next prompt' }] },
       ])
-      expect(b.system.slice(1)).toEqual(a.system.slice(1))
+      expect(a.system.length).toBeGreaterThan(1)
+      expect(a.tools.length).toBeGreaterThan(0)
+      expect(b).not.toHaveProperty('tools')
+      expect(b.system).toHaveLength(1)
       expect(b.system[0].text.match(/cc_version=[^;]+/)?.[0]).toBe(
         a.system[0].text.match(/cc_version=[^;]+/)?.[0],
       )
-      expect(b.tools).toEqual(a.tools)
       const firstHeaders = upstreamHeaders(firstText, first.final.headers)
       const secondHeaders = upstreamHeaders(secondText, second.final.headers)
       expect(secondHeaders.get('anthropic-beta')).toBe(
@@ -5933,8 +5935,11 @@ describe.each(['direct', 'http'] as const)(
       expect(await signRequestBody(upstreamText(secondText))).toBe(
         upstreamText(secondText),
       )
-      expect(JSON.parse(warmBodies[1] ?? '{}').messages).toHaveLength(3)
-      expect(JSON.parse(warmBodies[1] ?? '{}').thread).toBeUndefined()
+      const warm = JSON.parse(warmBodies[1] ?? '{}')
+      expect(warm.messages).toHaveLength(3)
+      expect(warm.thread).toBeUndefined()
+      expect(warm.system.slice(1)).toEqual(a.system.slice(1))
+      expect(warm.tools).toEqual(a.tools)
       native.dispose()
     })
 
@@ -6088,12 +6093,13 @@ describe.each(['direct', 'http'] as const)(
             type: 'continue',
             previous_message_id: 'msg_tail_replay',
           })
-          expect(JSON.stringify(afterTail.system.slice(1))).toBe(
-            JSON.stringify(body.system.slice(1)),
-          )
-          expect(JSON.stringify(afterTail.tools)).toBe(
-            JSON.stringify(body.tools),
-          )
+          expect(afterTail).not.toHaveProperty('tools')
+          expect(afterTail.system).toEqual([
+            {
+              type: 'text',
+              text: expect.stringMatching(/^x-anthropic-billing-header: /),
+            },
+          ])
           expect(afterTailText).toBe(await signRequestBody(afterTailText))
         } finally {
           native.dispose()
@@ -6107,6 +6113,7 @@ describe.each(['direct', 'http'] as const)(
       ['thread_already_continued', undefined],
       ['thread_continue_in_flight', undefined],
       ['thread_unsupported_request', undefined],
+      ['system and tools are required on this request', undefined],
       ['unrelated', undefined],
       ['thread_not_found', 'bare retry'],
       ['thread_not_found', 'different organization'],
@@ -6180,6 +6187,8 @@ describe.each(['direct', 'http'] as const)(
         const payload = {
           model: 'claude-sonnet-5',
           stream: true,
+          system: [{ type: 'text', text: 'Stable instructions' }],
+          tools: [{ name: 'read', input_schema: { type: 'object' } }],
           messages: [{ role: 'user', content: 'first' }],
         }
         const first = await host.run(scopeOf(), hostRequest(payload))
@@ -6235,7 +6244,10 @@ describe.each(['direct', 'http'] as const)(
                   code === 'thread_not_found'
                     ? 'not_found_error'
                     : 'invalid_request_error',
-                details: { error_code: code },
+                // An API error without a thread code, in plain words.
+                ...(code?.includes(' ')
+                  ? { message: code }
+                  : { details: { error_code: code } }),
               },
             },
             {
@@ -6272,6 +6284,8 @@ describe.each(['direct', 'http'] as const)(
           const body = JSON.parse(upstreamText(text))
           expect(body.thread).toEqual({ type: 'create' })
           expect(body.messages).toEqual(messages)
+          expect(JSON.stringify(body.system)).toContain('Stable instructions')
+          expect(body.tools).toHaveLength(1)
           expect(await signRequestBody(upstreamText(text))).toBe(
             upstreamText(text),
           )

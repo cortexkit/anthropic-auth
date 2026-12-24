@@ -9889,7 +9889,10 @@ for (const [transport, credentialSource] of [
                 code === 'thread_not_found'
                   ? 'not_found_error'
                   : 'invalid_request_error',
-              details: { error_code: code },
+              // An API error without a thread code, in plain words.
+              ...(code.includes(' ')
+                ? { message: code }
+                : { details: { error_code: code } }),
             },
           },
           {
@@ -10021,14 +10024,18 @@ for (const [transport, credentialSource] of [
     const oneHourControl = { type: 'ephemeral', ttl: '1h' }
     expect(first.tools.at(-1)?.cache_control).toEqual(oneHourControl)
     expect(first.system.at(-1)?.cache_control).toEqual(oneHourControl)
-    expect(JSON.stringify(second.tools)).toBe(JSON.stringify(first.tools))
-    // The signature and lineage can change between user prompts. The fixed
-    // system bytes, including cache controls and the first-user version suffix, cannot.
-    const systemBytes = (system: unknown) =>
-      stripBillingLineageFields(
-        JSON.stringify(system).replace(/cch=[a-f0-9]{5}/g, 'cch=00000'),
-      )
-    expect(systemBytes(second.system)).toBe(systemBytes(first.system))
+    const expectOnlyBillingSystem = (body: any) => {
+      expect(body).not.toHaveProperty('tools')
+      expect(body.system).toEqual([
+        {
+          type: 'text',
+          text: expect.stringMatching(/^x-anthropic-billing-header: /),
+        },
+      ])
+    }
+    expectOnlyBillingSystem(second)
+    // The billing line's signature and request ids change with every request.
+    // Its version suffix comes from the first user message and stays the same.
     expect(second.system[0].text.match(/cc_version=[^;]+/)?.[0]).toBe(
       first.system[0].text.match(/cc_version=[^;]+/)?.[0],
     )
@@ -10051,6 +10058,8 @@ for (const [transport, credentialSource] of [
     const prewarm = JSON.parse(warm.ok ? warm.bodyText : '{}')
     expect(prewarm.thread).toBeUndefined()
     expect(prewarm.messages).toHaveLength(3)
+    expect(prewarm.system.slice(1)).toEqual(first.system.slice(1))
+    expect(prewarm.tools).toEqual(first.tools)
     expect(prewarm.system?.[0]?.text).not.toContain('cc_prompt_id=')
     const replay = history.messages.find(
       (message) => message.role === 'assistant',
@@ -10119,10 +10128,7 @@ for (const [transport, credentialSource] of [
     const afterTailText = sent.at(-1)?.text ?? '{}'
     const afterTail = JSON.parse(afterTailText)
     expect(afterTail.thread.type).toBe('continue')
-    expect(JSON.stringify(afterTail.system.slice(1))).toBe(
-      JSON.stringify(fullTail.system.slice(1)),
-    )
-    expect(JSON.stringify(afterTail.tools)).toBe(JSON.stringify(fullTail.tools))
+    expectOnlyBillingSystem(afterTail)
     expect(afterTailText).toBe(await signRequestBody(afterTailText))
     for (const code of [
       'thread_not_found',
@@ -10130,6 +10136,7 @@ for (const [transport, credentialSource] of [
       'thread_already_continued',
       'thread_continue_in_flight',
       'thread_unsupported_request',
+      'system and tools are required on this request',
       'unrelated',
     ]) {
       const sessionId = `pi-thread-error-${code}-${credentialSource}-${transport}`
@@ -10153,6 +10160,8 @@ for (const [transport, credentialSource] of [
         const retried = JSON.parse(sent[before + 1]?.text ?? '{}')
         expect(retried.thread).toEqual({ type: 'create' })
         expect(retried.messages).toHaveLength(current.messages.length)
+        expect(retried.system.slice(1)).toEqual(first.system.slice(1))
+        expect(retried.tools).toEqual(first.tools)
         expect(sent[before + 1]?.headers.get('x-client-request-id')).toBe(
           sent[before]?.headers.get('x-client-request-id'),
         )

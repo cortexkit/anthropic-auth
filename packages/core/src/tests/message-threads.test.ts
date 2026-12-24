@@ -266,12 +266,8 @@ describe('full request tail marker', () => {
     })
     const nextThread = tracker.prepare(advance(replay))
     expect(nextThread.decision.type).toBe('continue')
-    expect(JSON.stringify(nextThread.body.system)).toBe(
-      JSON.stringify(prepared.body.system),
-    )
-    expect(JSON.stringify(nextThread.body.tools)).toBe(
-      JSON.stringify(prepared.body.tools),
-    )
+    expect(nextThread.body).not.toHaveProperty('system')
+    expect(nextThread.body).not.toHaveProperty('tools')
   })
 
   test.each(['active', 'expired'] as const)(
@@ -490,9 +486,7 @@ describe('full request tail marker', () => {
     })
     const next = tracker.prepare(advance(third))
     expect(next.decision.type).toBe('continue')
-    expect(JSON.stringify(next.body.system)).toBe(
-      JSON.stringify(full.body.system),
-    )
+    expect(next.body).not.toHaveProperty('system')
   })
 
   test('a nested 5-minute marker precedes its enclosing full-tail boundary', () => {
@@ -565,6 +559,8 @@ describe('full request tail marker', () => {
       betas: [MESSAGE_THREADS_BETA],
     })
     const request = advance(replay(first))
+    // The edits below must not reach the shared `next` message.
+    request.body = structuredClone(request.body)
     delete (
       request.body.messages as { content: Record<string, unknown>[] }[]
     )[352]!.content[0]!.cache_control
@@ -675,8 +671,8 @@ describe('message threads', () => {
       previous_message_id: 'msg_1',
     })
     expect(prepared.body.messages).toEqual([next])
-    expect(prepared.body.system).toEqual(request.body.system)
-    expect(prepared.body.tools).toEqual(request.body.tools)
+    expect(prepared.body).not.toHaveProperty('system')
+    expect(prepared.body).not.toHaveProperty('tools')
   })
   test.each([
     'model',
@@ -985,12 +981,8 @@ test('continue preserves fixed fields and the top-level automatic control', () =
   const continued = tracker.prepare(advance(request)).body
   expect(continued.thread).toMatchObject({ type: 'continue' })
   expect(continued.cache_control).toEqual(cc)
-  expect(JSON.stringify(continued.tools)).toBe(
-    JSON.stringify(request.body.tools),
-  )
-  expect(JSON.stringify(continued.system)).toBe(
-    JSON.stringify(request.body.system),
-  )
+  expect(continued).not.toHaveProperty('tools')
+  expect(continued).not.toHaveProperty('system')
   expect(
     JSON.stringify(continued).match(/"cache_control"/g)?.length,
   ).toBeLessThanOrEqual(4)
@@ -1194,19 +1186,14 @@ test.each([0, 1, 2, 3, 4])(
       },
     }).body
     expect(continued.thread).toMatchObject({ type: 'continue' })
-    expect(JSON.stringify(continued.system)).toBe(
-      JSON.stringify(request.body.system),
-    )
-    expect(JSON.stringify(continued.tools)).toBe(
-      JSON.stringify(request.body.tools),
-    )
+    expect(continued).not.toHaveProperty('system')
+    expect(continued).not.toHaveProperty('tools')
     expect(continued.cache_control).toEqual(fixedCount < 4 ? cc : undefined)
     const count = (value: unknown) =>
       (JSON.stringify(value).match(/"cache_control"/g) ?? []).length
-    expect(count(continued)).toBeLessThanOrEqual(4)
-    expect(count({ tools: continued.tools, system: continued.system })).toBe(
-      fixedCount,
-    )
+    // Anthropic counts the create's system and tool markers again on every
+    // follow-up, so they keep their share of the four although they aren't sent.
+    expect(fixedCount + count(continued)).toBeLessThanOrEqual(4)
     expect(count(continued.messages)).toBeLessThanOrEqual(
       4 - fixedCount - (fixedCount < 4 ? 1 : 0),
     )
@@ -1328,7 +1315,8 @@ test('audit protocol cache: schema data neither consumes nor loses a breakpoint'
       messages: [...(request.body.messages as unknown[]), assistant, delta],
     },
   }).body
-  expect(JSON.stringify(body.tools)).toBe(JSON.stringify(request.body.tools))
+  expect(body.thread).toMatchObject({ type: 'continue' })
+  expect(body).not.toHaveProperty('tools')
   expect(body.messages).toEqual([delta])
 })
 
@@ -1351,14 +1339,15 @@ test('audit protocol cache: only nested tool-result block annotations are ignore
       },
     ],
   })
-  request.body.messages = [message('5m')]
+  // The lifetime shrinks: a longer one after a shorter one would end the thread.
+  request.body.messages = [message('1h')]
   anchor(tracker, request)
   const body = tracker.prepare({
     ...request,
-    body: { ...request.body, messages: [message('1h'), assistant, next] },
+    body: { ...request.body, messages: [message('5m'), assistant, next] },
   }).body
   expect(body.thread).toMatchObject({ type: 'continue' })
-  expect((request.body.messages as unknown[])[0]).toEqual(message('5m'))
+  expect((request.body.messages as unknown[])[0]).toEqual(message('1h'))
 })
 
 test.each([
