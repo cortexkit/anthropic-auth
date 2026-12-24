@@ -7891,7 +7891,9 @@ describe('OC2 interrupted-read chain (requires common-auth 0.78.0)', () => {
     }
     await host.streamed(request, completedReply)
     await host.installation.drain()
-    await Bun.sleep(0)
+    // Reports go out in the background, one for each send.
+    while (rows.length < 4)
+      await new Promise((resolve) => setImmediate(resolve))
     expect(choose).toHaveBeenCalledTimes(1)
     expect(rows).toHaveLength(4)
     expect(new Set(rows.map((row) => row.attempt_id)).size).toBe(4)
