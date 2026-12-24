@@ -5,7 +5,7 @@ import { lstat, readFile } from 'node:fs/promises'
 import { uptime } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { LockContentionError, writeJsonAtomic } from '@cortexkit/common-auth/fs'
-
+import { errorSummary } from './error-summary.ts'
 import { parseJsonRedacted } from './json.ts'
 import { logger } from './logger.ts'
 import {
@@ -835,11 +835,9 @@ function warnRegistrationFailure(dir: string, error: unknown): void {
     `anthropic-auth could not record that it is using ${dir}; if a newer version moves these files while this process runs, this process will stop and ask for a restart`,
     {
       code:
-        error instanceof HolderRegistrationError
-          ? error.code
-          : error instanceof LockContentionError
-            ? 'lock-timeout'
-            : ((error as NodeJS.ErrnoException)?.code ?? 'unknown'),
+        error instanceof LockContentionError
+          ? 'lock-timeout'
+          : errorSummary(error).code,
     },
   )
 }

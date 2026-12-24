@@ -13,6 +13,7 @@ import type {
 } from '@cortexkit/anthropic-auth-core'
 import {
   custodyStatusLabel,
+  errorReason,
   type PrimeAccountStatus,
 } from '@cortexkit/anthropic-auth-core'
 import type { TuiPluginApi } from '@opencode-ai/plugin/tui'
@@ -602,6 +603,10 @@ export function buildPrimeStatusRows(accounts: PrimeAccountStatus[]): string[] {
   return rows
 }
 
+/** The only error a menu action ends with: the server gave no answer. */
+const MENU_ACTION_UNANSWERED =
+  'OpenCode did not answer, so the change may or may not be saved'
+
 export function openCommandDialog(
   api: TuiPluginApi,
   payload: OpenDialogPayload,
@@ -933,9 +938,10 @@ export function openCommandDialog(
                       buildL1()
                     })
                     .catch((err) => {
-                      const msg =
-                        err instanceof Error ? err.message : String(err)
-                      statusMessage = { text: `Error: ${msg}`, error: true }
+                      statusMessage = {
+                        text: `Error: ${errorReason(err, MENU_ACTION_UNANSWERED)}`,
+                        error: true,
+                      }
                       buildL1()
                     })
                   return
@@ -1292,9 +1298,10 @@ export function openCommandDialog(
                         buildL1()
                       })
                       .catch((err) => {
-                        const msg =
-                          err instanceof Error ? err.message : String(err)
-                        statusMessage = { text: `Error: ${msg}`, error: true }
+                        statusMessage = {
+                          text: `Error: ${errorReason(err, MENU_ACTION_UNANSWERED)}`,
+                          error: true,
+                        }
                         buildL1()
                       })
                   }}
@@ -1319,8 +1326,10 @@ export function openCommandDialog(
                 openManage(refreshed, isMain)
               })
               .catch((err) => {
-                const msg = err instanceof Error ? err.message : String(err)
-                statusMessage = { text: `Error: ${msg}`, error: true }
+                statusMessage = {
+                  text: `Error: ${errorReason(err, MENU_ACTION_UNANSWERED)}`,
+                  error: true,
+                }
                 buildL1()
               })
           }}

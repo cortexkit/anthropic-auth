@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Writable } from 'node:stream'
 import {
+  __setLogTestSink,
   createNativePoolStore,
   decideOpenCodeStateLayout,
   decideOpenCodeStateLayoutOnce,
@@ -21,6 +22,7 @@ import {
   HOLDER_REGISTRATION_ERROR_MESSAGES,
   isDumpEnabled,
   LEGACY_STATE_LAYOUT,
+  type LogTestRecord,
   publishNativeEmptyInit,
   resetNativeHolderRegistryForTests,
   resetProcessStateLayoutsForTests,
@@ -629,6 +631,41 @@ test('OpenCode 2 hands any error its start does not recognise on as fixed text, 
   const shown = startFailure(raw)
   expect(shown.message).toBe(stateLayoutRefusalPublicMessage('io-failed'))
   expect(shown.message).not.toContain(root)
+})
+
+test('OpenCode 2 start failure log names the step and closed code, never raw error text', () => {
+  const records: LogTestRecord[] = []
+  __setLogTestSink((record) => records.push(record))
+  try {
+    const folder = '/private/tmp/person-secret-layout'
+    const bearer = 'sk-ant-oat01-layoutLogToken0987654321abcdef'
+    const sentence = 'provider account statement says the card was declined'
+    const raw = Object.assign(
+      new Error(
+        `open '${folder}/layout.json.lock' failed (${bearer}): ${sentence}`,
+      ),
+      { code: 'EACCES' },
+    )
+    const shown = startFailure(raw)
+    expect(shown.message).toBe(stateLayoutRefusalPublicMessage('io-failed'))
+  } finally {
+    __setLogTestSink(null)
+  }
+  const logged = records.filter((record) => record.channel === 'state-layout')
+  expect(logged).toHaveLength(1)
+  expect(logged[0]?.level).toBe('error')
+  expect(logged[0]?.message).toBe(
+    'anthropic-auth could not decide where its account state is: I/O operation failed (Error, EACCES)',
+  )
+  expect(logged[0]?.payload).toEqual({ code: 'io-failed' })
+  const text = JSON.stringify(logged)
+  for (const secret of [
+    'person-secret-layout',
+    'layoutLogToken',
+    'card was declined',
+  ]) {
+    expect(text).not.toContain(secret)
+  }
 })
 
 test('OpenCode 2 with moving off refuses with fixed text when the config folder shows a move and the layout lock fails with an I/O error', async () => {

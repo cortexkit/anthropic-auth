@@ -1,4 +1,5 @@
 import { getOpenCodeConfigDir } from './accounts.ts'
+import { errorSummary } from './error-summary.ts'
 import {
   HOLDER_FILE_NAME,
   type HolderEntry,
@@ -66,8 +67,8 @@ export interface SettingsMoveFenceOptions extends PathResolutionOptions {
 }
 
 function reasonOf(error: unknown): string {
-  if (error instanceof Error && 'code' in error) return String(error.code)
-  return error instanceof Error ? error.name : 'unknown'
+  const summary = errorSummary(error)
+  return summary.code !== 'unknown' ? summary.code : summary.name
 }
 
 /** Check both hosts' standard holder folders as well as every move source's folder. */

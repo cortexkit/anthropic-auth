@@ -77,6 +77,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { LockContentionError } from '@cortexkit/common-auth/fs'
 import { getOpenCodeConfigDir } from './accounts.ts'
+import { errorReason } from './error-summary.ts'
 import {
   anthropicAuthRelease,
   HOLDER_FILE_NAME,
@@ -352,7 +353,7 @@ export async function finishRestoreRetirement(
         'anthropic-auth restored its state to the config folder but kept a state-folder copy it could not prove unchanged; delete it once you have checked it',
         {
           path: file.to,
-          reason: error instanceof Error ? error.message : String(error),
+          reason: errorReason(error, 'restore cleanup step failed'),
         },
       )
     }

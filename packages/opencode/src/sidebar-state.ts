@@ -136,6 +136,7 @@ import type {
   PrimeUsageCounters,
 } from '@cortexkit/anthropic-auth-core'
 import {
+  errorSummary,
   formatQuota,
   isQuotaStale,
   linuxDefaultFileRoot,
@@ -603,7 +604,7 @@ async function acquireSidebarStateLock(stateFile: string): Promise<{
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
         logger.trace('sidebar', 'state lock unavailable; write skipped', {
           stateFile,
-          error: error instanceof Error ? error.message : String(error),
+          ...errorSummary(error),
         })
         return null
       }
@@ -630,7 +631,7 @@ async function acquireSidebarStateLock(stateFile: string): Promise<{
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
       logger.trace('sidebar', 'state lock inspection failed; write skipped', {
         stateFile,
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
       return null
     }

@@ -2693,14 +2693,18 @@ async function stickyContinueFixture({
       await runtime.vault.refresh()
     },
     /** The vault keeps listing the login but refuses to give out its credential. */
-    withholdCredential: (credentialId: string, onRefusal?: () => void) => {
+    withholdCredential: (
+      credentialId: string,
+      onRefusal?: () => void,
+      failure: unknown = new NativeCustodyError('unavailable'),
+    ) => {
       const get = f.client.getScoped.bind(f.client)
       let refused = 0
       f.client.getScoped = async (input) => {
         if (input.credentialId !== credentialId) return get(input)
         refused++
         onRefusal?.()
-        throw new NativeCustodyError('unavailable')
+        throw failure
       }
       return () => refused
     },
@@ -2732,6 +2736,7 @@ async function stickyContinueFixture({
     retry,
     stopObserving,
     cancelled: () => cancelled,
+    records,
     overrides: () =>
       records.filter(
         (record) => record.message === 'Using local account choice',
@@ -3597,6 +3602,56 @@ test("Pi answers every message from local order while the vault can't give out t
   // Later messages start from the login that answered.
   expect(refused()).toBe(1)
   expect(f.routing.asks()).toHaveLength(4)
+})
+
+test('Pi kept-login fallback logs only fixed fields and codes, never the vault error text', async () => {
+  const secretPath = '/Users/vault-owner/private/roster-secret.json'
+  const bearer = 'sk-ant-oat01-piVaultSecretToken9876543210abcd'
+  const sentence =
+    'the upstream provider says this subscription was suspended for non-payment'
+  const failure = Object.assign(
+    new TypeError(`${secretPath} ${bearer}: ${sentence}`),
+    { code: 'ECONNRESET' },
+  )
+  Object.defineProperty(failure, 'name', {
+    value: 'VaultProviderCustomError',
+    configurable: true,
+  })
+  const f = await stickyContinueFixture({ mode: 'main-first', replies: [] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(
+    routingWork,
+    'no-answer',
+    'no-answer',
+    'no-answer',
+    'no-answer',
+  )
+  expect((await f.run()).stopReason).toBe('stop')
+  f.withholdCredential(routingWork.credential_id, undefined, failure)
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+
+  // The withheld credential reached Pi's vault-unreachable handling, which
+  // logged a fixed class label rather than the exception text.
+  const warnings = f.records.filter((record) => record.level === 'warn')
+  expect(
+    warnings.some(
+      (record) =>
+        record.message ===
+        'vault unreachable; Claude requests fail until it answers',
+    ),
+  ).toBe(true)
+  const text = JSON.stringify(f.records)
+  for (const secret of [
+    'vault-owner',
+    'roster-secret.json',
+    'piVaultSecretToken',
+    'suspended for non-payment',
+    'VaultProviderCustomError',
+    bearer,
+    secretPath,
+  ]) {
+    expect(text).not.toContain(secret)
+  }
 })
 
 test("Pi reports why the stored login can't send when no other login is left", async () => {

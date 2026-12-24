@@ -6803,6 +6803,7 @@ async function retryHost(
       request: Request,
       input = scope,
       headers: Record<string, string> = {},
+      failure?: unknown,
     ) {
       let sent = false
       const draft = {
@@ -6813,7 +6814,11 @@ async function retryHost(
             {
               pull(controller) {
                 if (sent) {
-                  controller.error(new Error('connection lost mid-body'))
+                  controller.error(
+                    failure === undefined
+                      ? new Error('connection lost mid-body')
+                      : failure,
+                  )
                   return
                 }
                 sent = true
@@ -6834,22 +6839,27 @@ async function retryHost(
       const reader = draft.response.body?.getReader()
       if (!reader) throw new Error('Missing interrupted response body')
       let output = ''
-      await expect(
-        (async () => {
-          while (true) {
-            const chunk = await reader.read()
-            if (chunk.done) return
-            output += new TextDecoder().decode(chunk.value)
-          }
-        })(),
-      ).rejects.toThrow(
-        request.headers
-          .get('anthropic-beta')
-          ?.includes('server-side-fallback-2026-07-01')
-          ? 'Could not read fallback response'
-          : 'connection lost mid-body',
-      )
+      let caught: unknown
+      try {
+        for (;;) {
+          const chunk = await reader.read()
+          if (chunk.done) break
+          output += new TextDecoder().decode(chunk.value)
+        }
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(Error)
+      if (failure === undefined)
+        expect((caught as Error).message).toContain(
+          request.headers
+            .get('anthropic-beta')
+            ?.includes('server-side-fallback-2026-07-01')
+            ? 'Could not read the response'
+            : 'connection lost mid-body',
+        )
       expect(output).toContain('partial')
+      return caught as Error
     },
     async retry(
       retry = true,
@@ -7719,6 +7729,48 @@ describe('OC2 interrupted-read continuation (requires common-auth 0.36.0)', () =
     ).toBe('main')
     await native.drainRoutingPublications()
     expect(await readFile(routingPath, 'utf8')).toBe(pin)
+  })
+
+  test('a mid-body reset with server-side fallback names ECONNRESET and common-auth still continues the reply', async () => {
+    const fixture = await vaultWithFallback()
+    const native = source(fixture.runtime, fixture.paths)
+    const retry = spyOn(native, 'retrySameAccount')
+    const host = await retryHost(native)
+    const fableScope = { ...scope, modelID: 'claude-fable-5-2' }
+    const first = await host.send(fableScope)
+    expect(first.headers.get('anthropic-beta')).toContain(
+      core.SERVER_SIDE_FALLBACK_BETA,
+    )
+
+    const failure = Object.assign(
+      new Error(
+        "read failed at '/Users/ada/.config/pool.json' Bearer sk-ant-oat01-oc2SecretBearerToken99: provider says subscription expired",
+      ),
+      { code: 'ECONNRESET' },
+    )
+    const thrown = await host.interrupted(first, fableScope, {}, failure)
+    expect(thrown.message).toBe('Could not read the response (ECONNRESET)')
+    expect((thrown as Error & { code?: string }).code).toBe('ECONNRESET')
+    expect(Object.hasOwn(thrown, 'cause')).toBe(false)
+    expect(thrown.stack ?? '').not.toContain('oc2SecretBearerToken')
+    expect(thrown.stack ?? '').not.toContain('subscription expired')
+    expect(thrown.stack ?? '').not.toContain('/Users/ada/.config')
+
+    // OpenCode 2 reports a failed HTTP body read to session.retry as
+    // provider.transport with a Connection lost message; common-auth's
+    // installer continues on the same account when it saw the body read fail.
+    expect(
+      await host.retry(true, fableScope, {
+        type: 'provider.transport',
+        message: `Connection lost while reading the response: ${thrown.message}`,
+      }),
+    ).toEqual({ retry: true, delay: 1234 })
+    expect(retry).toHaveBeenCalledTimes(1)
+    expect(retry.mock.calls[0]?.[0]).toMatchObject({
+      accountId: 'main',
+      continuation: 'interrupted-read',
+    })
+    expect(retry.mock.calls[0]?.[0].limit).toBeUndefined()
   })
 
   test.each(['disabled', 'identity', 'model-scope'] as const)(

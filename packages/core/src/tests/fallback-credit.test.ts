@@ -291,3 +291,143 @@ test.each([
     expect(direct).toBe(Number(fallbackToDirect))
   },
 )
+
+function streamThenFailure(prefix: string, failure: unknown) {
+  let step = 0
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (step === 0) {
+          step++
+          controller.enqueue(encoder.encode(prefix))
+          return
+        }
+        controller.error(failure)
+      },
+    }),
+    { headers: { 'content-type': 'text/event-stream' } },
+  )
+}
+
+test.each([
+  ['ECONNRESET', 'ECONNRESET'],
+  ['ECONNABORTED', 'ECONNABORTED'],
+  ['EPIPE', 'EPIPE'],
+  ['ETIMEDOUT', 'ETIMEDOUT'],
+  ['ENETUNREACH', 'ENETUNREACH'],
+  ['EHOSTUNREACH', 'EHOSTUNREACH'],
+  ['ENOTFOUND', 'ENOTFOUND'],
+  ['EAI_AGAIN', 'EAI_AGAIN'],
+  ['UND_ERR_SOCKET', 'UND_ERR_SOCKET'],
+  ['UND_ERR_BODY_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'],
+  ['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT'],
+  ['UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT'],
+] as const)(
+  'a broken body read with %s reports its code without copying original text',
+  async (inputCode, expectedCode) => {
+    const original = Object.assign(
+      new Error(
+        `read failed at /Users/ada/private/socket.json with Bearer ${credit}: ${content} (code ${inputCode})`,
+      ),
+      { code: inputCode },
+    )
+    const guarded = protectFallbackCreditResponse(
+      streamThenFailure(frame({ type: 'ping' }), original),
+      { requestHeaders: headers },
+    )
+    const reader = guarded.body?.getReader()
+    if (!reader) throw new Error('missing response stream')
+    const first = await reader.read()
+    expect(first.done).toBe(false)
+    const failure = await reader.read().catch((caught: unknown) => caught)
+    expect(failure).toBeInstanceOf(Error)
+    const error = failure as Error & { code?: unknown }
+    expect(error.message).toBe(`Could not read the response (${expectedCode})`)
+    expect(error.code).toBe(expectedCode)
+    expect(Object.hasOwn(error, 'code')).toBe(true)
+    expect(Object.hasOwn(error, 'cause')).toBe(false)
+    expect(error.cause).toBeUndefined()
+    expect(error.stack ?? '').not.toContain('/Users/ada/private')
+    expect(error.stack ?? '').not.toContain(credit)
+    expect(error.stack ?? '').not.toContain(content)
+    expect(JSON.stringify(error)).not.toContain('private/socket.json')
+  },
+)
+
+test.each([
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'ERR_TLS_HANDSHAKE_TIMEOUT',
+  'UND_ERR_HEADERS_OVERFLOW',
+  'UND_ERR_PRX_TLS',
+  'UND_ERR_ABORTED',
+  'ENOENT',
+  'EACCES',
+  'ECONNREFUSED',
+  'ERR_PRIVATE_FILES_SECURITY',
+  'FALLBACK_CREDIT_RESPONSE_TOO_LARGE',
+  'UNLISTED_CODE',
+] as const)(
+  'a broken body read with non-read code %s gets no code property or code text',
+  async (inputCode) => {
+    const original = Object.assign(
+      new Error(
+        `failure /private/var/secret path Bearer ${credit}: ${content}`,
+      ),
+      { code: inputCode },
+    )
+    const guarded = protectFallbackCreditResponse(
+      streamThenFailure(frame({ type: 'ping' }), original),
+      { requestHeaders: headers },
+    )
+    const failure = await guarded.text().catch((caught: unknown) => caught)
+    expect(failure).toBeInstanceOf(Error)
+    const error = failure as Error & { code?: unknown }
+    expect(error.message).toBe('Could not read the response')
+    expect(Object.hasOwn(error, 'code')).toBe(false)
+    expect(error.code).toBeUndefined()
+    expect(Object.hasOwn(error, 'cause')).toBe(false)
+    expect(JSON.stringify(error)).not.toContain('/private/var/secret')
+    expect(error.stack ?? '').not.toContain(credit)
+    expect(error.stack ?? '').not.toContain(content)
+  },
+)
+
+test('a broken body read without an own data code never reads accessors or attaches the original', async () => {
+  let codeGetterCalls = 0
+  const withGetter = new Error(
+    `/Users/ada/secrets Bearer ${credit} ${content}`,
+  ) as Error & { code?: unknown }
+  Object.defineProperty(withGetter, 'code', {
+    get() {
+      codeGetterCalls++
+      return 'ECONNRESET'
+    },
+  })
+  const proxyFailure = new Proxy(new Error(`${content} ${credit}`), {
+    getOwnPropertyDescriptor() {
+      throw new Error(`${credit} trap`)
+    },
+  })
+
+  for (const thrown of [
+    withGetter,
+    proxyFailure,
+    new Error(`plain ${content}`),
+    `string thrown with ${credit}`,
+    null,
+    { code: 123, message: content },
+  ]) {
+    const guarded = protectFallbackCreditResponse(
+      streamThenFailure(frame({ type: 'ping' }), thrown),
+      { requestHeaders: headers },
+    )
+    const failure = (await guarded
+      .text()
+      .catch((caught: unknown) => caught)) as Error
+    expect(failure).toBeInstanceOf(Error)
+    expect(failure.message).toBe('Could not read the response')
+    expect(Object.hasOwn(failure, 'code')).toBe(false)
+    expect(Object.hasOwn(failure, 'cause')).toBe(false)
+  }
+  expect(codeGetterCalls).toBe(0)
+})

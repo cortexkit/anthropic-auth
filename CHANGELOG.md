@@ -12,6 +12,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - Pi: a message is no longer refused, or sent into a wait, when a login that Claude refused earlier gets room again while the message is being handled. That login now takes the message. Before, only the next message used it.
 - OpenCode 2: when a reply loses its connection, it is now asked for again after every loss, not only after the first, as long as each part brought new output. A connection that breaks after the end of a reply no longer starts the reply again. The same Claude login finishes the reply. Another one takes over only when Claude says that the first one's limit is used up until a reset.
 - Updated common-auth to 0.78.0.
+- When a reply breaks off because of a connection problem, the message now names the cause, such as "Could not read the response (ECONNRESET)". Before, it said "Could not read fallback response", also when no fallback was involved. OpenCode 1 and Pi now try again after such a break, as they do without the plugin. Reported by @iceteaSA (#1118).
 
 ## 2.30.0
 

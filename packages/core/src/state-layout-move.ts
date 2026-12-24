@@ -4,7 +4,7 @@ import { basename, dirname, join, sep } from 'node:path'
 import { drainVaultQuota } from '@cortexkit/common-auth/claustrum'
 import { LockContentionError, writeJsonAtomic } from '@cortexkit/common-auth/fs'
 import { openPoolStore } from '@cortexkit/common-auth/store'
-
+import { errorReason } from './error-summary.ts'
 import {
   HOLDER_FILE_NAME,
   HOLDER_LOCK_NAME,
@@ -564,7 +564,7 @@ export async function acquireDataLocks(
           ['vault', refresh.vault],
         ] as const) {
           if (locks.rows.some((name) => name.includes('*')))
-            throw new Error(
+            throw new MoveRefused(
               `the ${pool} pool has a row id or identity whose refresh lock name contains '*', which Windows filenames do not allow`,
             )
         }
@@ -1131,6 +1131,17 @@ class MoveRefused extends Error {
 }
 
 /**
+ * Reason for a failed move step: a MoveRefused check already speaks in fixed
+ * first-party words; any other thrown value contributes only its closed name
+ * and code beside `fallback`, never its message.
+ */
+export function moveFailureReason(error: unknown, fallback: string): string {
+  return error instanceof MoveRefused
+    ? error.message
+    : errorReason(error, fallback)
+}
+
+/**
  * The move itself, under the layout lock, both holder locks and every data
  * lock, all held by `ctx.stack`. `checkArtifacts` repeats the fence's check
  * for pid artifacts of older versions and returns a blocker description or
@@ -1302,7 +1313,7 @@ export async function moveDataset(
     await stateLayoutStep(ctx, 'verified')
   } catch (error) {
     if (error instanceof StateLayoutCrash) throw error
-    const reason = error instanceof Error ? error.message : String(error)
+    const reason = moveFailureReason(error, 'state move step failed')
     logger.error(
       'state-layout',
       'anthropic-auth could not move its state; keeping the old folder',
@@ -1336,7 +1347,7 @@ export async function moveDataset(
     if (onDisk?.phase === 'committed' && onDisk.attempt === attempt) {
       await syncCommitted(dataset, ctx)
     } else if (onDisk?.phase === 'preparing' && onDisk.attempt === attempt) {
-      const reason = error instanceof Error ? error.message : String(error)
+      const reason = errorReason(error, 'state move commit failed')
       const record = await rollbackAfterFailure(preparing, dataset, ctx)
       return { status: 'rolled-back', reason, record }
     } else throw error
@@ -1357,7 +1368,7 @@ export async function moveDataset(
     logger.warn(
       'state-layout',
       'anthropic-auth moved its state but could not remove every old copy yet; it retries at the next start',
-      { reason: error instanceof Error ? error.message : String(error) },
+      { reason: errorReason(error, 'state cleanup step failed') },
     )
     return { status: 'committed', record: committed }
   }

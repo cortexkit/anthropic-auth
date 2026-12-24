@@ -4,6 +4,7 @@ import {
   type CacheKeepRealTurn,
   CatalogTrustRefusal,
   clampHostRetryMs,
+  errorSummary,
   hostRetryResponse,
   runWithRequestSignal,
   withCacheKeepRealTurn,
@@ -503,7 +504,7 @@ export async function installNativeAnthropic<Q, P>(
         } catch (error) {
           if (!abort.signal.aborted)
             deps.log?.warn('stopped listening for session deletion', {
-              error: error instanceof Error ? error.name : 'unknown',
+              ...errorSummary(error),
             })
         }
       })()
@@ -527,7 +528,7 @@ export async function installNativeAnthropic<Q, P>(
         } catch (error) {
           if (!abort.signal.aborted)
             deps.log?.debug?.('not listening for interrupted runs', {
-              error: error instanceof Error ? error.name : 'unknown',
+              ...errorSummary(error),
             })
         }
       })()

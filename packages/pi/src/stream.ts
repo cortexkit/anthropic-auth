@@ -56,6 +56,7 @@ import {
   dumpResponseArtifact,
   effectiveRelayStatus,
   effectiveRelayTransport,
+  errorSummary,
   FAST_MODE_BETA,
   formatCacheDiagnosticsLogLine,
   getCache1hPersistentMode,
@@ -5547,8 +5548,8 @@ async function executeWithFallback(
         // nothing reached Claude, so the local order serves without it.
         logger.warn('pi', 'Stored login could not send; using local order', {
           accountId: route.id,
-          // Never the message: it can carry a provider's or vault's own text.
-          error: error instanceof Error ? error.name : 'unknown',
+          // Closed name and code only: the message can carry a provider's or vault's own text.
+          ...errorSummary(error),
         })
         routingState.unsentKeptLogin = piTriedLoginKey(kept)
         routingState.trackStickyRefusals = false

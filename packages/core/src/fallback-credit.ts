@@ -1,4 +1,6 @@
+import { types as utilTypes } from 'node:util'
 import { signRequestBody } from './cch.ts'
+import { isAllowedErrorCode } from './error-summary.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from './server-fallback-usage.ts'
 import {
   createSseFramer,
@@ -218,6 +220,64 @@ const UNREADABLE_RESPONSE = JSON.stringify({
   error: { message: 'Unreadable fallback response body' },
 })
 
+/**
+ * Codes a body read can fail with after response headers already arrived.
+ * Codes from other kinds of failures (file I/O, TLS certificate or handshake
+ * refusals, credential refusals) are deliberately absent even when they are in
+ * the shared error code list: putting one on a transport read error would make
+ * a host classify or retry a failure its own socket error never reports.
+ */
+const RESPONSE_READ_ERROR_CODES: ReadonlySet<string> = new Set([
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EPIPE',
+  'ETIMEDOUT',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'UND_ERR_SOCKET',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+])
+
+/**
+ * Fixed read-failure text with an allowlisted broken-read code in parentheses
+ * when the error carries one, and that same `code` property on the new error.
+ * Never attaches the original error, its cause chain or its message, any of
+ * which could repeat response bytes, paths or credentials. Hosts that treat
+ * network-coded read errors as retryable then see the same code as they would
+ * from an unwrapped socket failure.
+ */
+function responseReadFailure(cause: unknown): Error {
+  let code: string | undefined
+  try {
+    if (
+      cause !== null &&
+      typeof cause === 'object' &&
+      !utilTypes.isProxy(cause)
+    ) {
+      const raw = Object.getOwnPropertyDescriptor(cause, 'code')?.value
+      if (
+        typeof raw === 'string' &&
+        RESPONSE_READ_ERROR_CODES.has(raw) &&
+        isAllowedErrorCode(raw)
+      )
+        code = raw
+    }
+  } catch {
+    // A throwing descriptor or proxy trap contributes no code.
+  }
+  const error: Error & { code?: string } = new Error(
+    code
+      ? `Could not read the response (${code})`
+      : 'Could not read the response',
+  )
+  if (code !== undefined) error.code = code
+  return error
+}
+
 function parseJson(text: string): unknown {
   try {
     return JSON.parse(text)
@@ -386,7 +446,7 @@ export function protectFallbackCreditResponse(
               ? new FallbackCreditResponseTooLargeError('frame', maxBytes)
               : error instanceof FallbackCreditResponseTooLargeError
                 ? error
-                : new Error('Could not read fallback response')
+                : responseReadFailure(error)
           controller.error(safe)
           void reader.cancel(safe).catch(() => {})
           reader.releaseLock()

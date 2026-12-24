@@ -92,6 +92,8 @@ import {
   dumpResponseArtifact,
   effectiveRelayStatus,
   effectiveRelayTransport,
+  errorReason,
+  errorSummary,
   exchange,
   executeAccountCommand,
   executeCache1hCommand,
@@ -620,7 +622,7 @@ async function resolveFreshSidebarRouting(
   } catch (error) {
     if (isNativeTransientAccountError(error)) throw error
     logger.warn('sidebar', 'account storage reload failed; routing preserved', {
-      message: error instanceof Error ? error.message : String(error),
+      ...errorSummary(error),
     })
     const preservedRouting = existing.activeId
       ? { activeId: existing.activeId, route: existing.route }
@@ -3130,7 +3132,7 @@ const anthropicAuthPlugin = async (
           hydration.failed = requested
           logger.debug('quota', 'failed to hydrate account profile', {
             account: account.id,
-            error: error instanceof Error ? error.message : String(error),
+            ...errorSummary(error),
           })
           if (!requested && profileHydrations.get(key) === hydration)
             profileHydrations.delete(key)
@@ -3396,18 +3398,17 @@ const anthropicAuthPlugin = async (
 
   function logPersistFailure(error: unknown) {
     logger.warn('quota', 'failed to persist harvested response quota', {
-      error: error instanceof Error ? error.message : String(error),
+      ...errorSummary(error),
     })
   }
 
   function warnQuotaNormalizeOnce(error: unknown) {
-    const name = error instanceof Error ? error.name : typeof error
-    const message = error instanceof Error ? error.message : String(error)
-    const shape = `${name}:${message}`
+    const summary = errorSummary(error)
+    const shape = `${summary.name}:${summary.code}`
     if (warnedQuotaNormalizeErrors.has(shape)) return
     warnedQuotaNormalizeErrors.add(shape)
     logger.warn('quota', 'failed to normalize response quota headers', {
-      error: message,
+      ...summary,
     })
   }
 
@@ -4046,7 +4047,7 @@ const anthropicAuthPlugin = async (
     } catch (error) {
       logger.debug('cache-diagnostics', 'response observation failed', {
         status: input.status,
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
   }
@@ -4982,7 +4983,7 @@ const anthropicAuthPlugin = async (
       await closeOpenCodeScopedRuntime(accountStoragePath)
     } catch (error) {
       logger.warn('claustrum', 'failed to close scoped runtime', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
     await settingsStartup.service?.dispose()
@@ -5000,7 +5001,7 @@ const anthropicAuthPlugin = async (
       }
     } catch (error) {
       logger.warn('main-background', 'failed to stop', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
     try {
@@ -5008,7 +5009,7 @@ const anthropicAuthPlugin = async (
         runtimeTimers.clearInterval(fallbackRefreshTimer)
     } catch (error) {
       logger.warn('fallback-background', 'failed to stop', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
     try {
@@ -5017,7 +5018,7 @@ const anthropicAuthPlugin = async (
       }
     } catch (error) {
       logger.warn('cachekeep', 'failed to stop aggregate refresh', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
     // Bounded: waits at most about a second for the recovery record's
@@ -5029,7 +5030,7 @@ const anthropicAuthPlugin = async (
       primeManagerAdoption.release()
     } catch (error) {
       logger.warn('prime', 'failed to release slot', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
     if (!rpcServerAdoption) return
@@ -5037,7 +5038,7 @@ const anthropicAuthPlugin = async (
       await rpcServerAdoption.release()
     } catch (error) {
       logger.warn('rpc', 'failed to stop', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
   }
@@ -5693,7 +5694,7 @@ const anthropicAuthPlugin = async (
         await fireLaneStart(ctx.client, sessionId)
         return executeLaneStartCommand({ argumentsText }).text
       } catch (error) {
-        return `## Claude Start Failed\n\n- ${error instanceof Error ? error.message : String(error)}`
+        return `## Claude Start Failed\n\n- ${errorReason(error, 'lane start failed')}`
       }
     }
     return executeLaneStartCommand({ argumentsText }).text
@@ -5776,7 +5777,7 @@ const anthropicAuthPlugin = async (
           })
         } catch (error) {
           logger.warn('sidebar', 'prime-toggle sidebar write failed', {
-            error: error instanceof Error ? error.message : String(error),
+            ...errorSummary(error),
           })
         }
       }
@@ -13371,8 +13372,7 @@ const anthropicAuthPlugin = async (
                     }
                   } catch (error) {
                     trace.mark('sticky_balanced_error', {
-                      error:
-                        error instanceof Error ? error.message : String(error),
+                      ...errorSummary(error),
                     })
                     if (error instanceof RoutingRefusalError)
                       return error.response()
@@ -13524,8 +13524,7 @@ const anthropicAuthPlugin = async (
                     preselectedFallbackAccounts = undefined
                   } catch (error) {
                     trace.mark('fallback_first_error', {
-                      error:
-                        error instanceof Error ? error.message : String(error),
+                      ...errorSummary(error),
                     })
                     // A fallback still being saved by another writer must not
                     // be replaced by main for this request.
@@ -13994,8 +13993,7 @@ const anthropicAuthPlugin = async (
                     }
                   } catch (error) {
                     trace.mark('main_quota_for_routing_error', {
-                      error:
-                        error instanceof Error ? error.message : String(error),
+                      ...errorSummary(error),
                     })
                     // A fallback still being saved by another writer must not
                     // be replaced by main for this request.
@@ -14100,10 +14098,7 @@ const anthropicAuthPlugin = async (
                       ])
                     } catch (error) {
                       log('[quota] killswitch refresh failed', {
-                        error:
-                          error instanceof Error
-                            ? error.message
-                            : String(error),
+                        ...errorSummary(error),
                         backedOff: quotaManager.isBackedOff(),
                       })
                     }

@@ -466,7 +466,7 @@ describe('openCommandDialog — global custody mode', () => {
     expect(toastCall).toBeUndefined()
   })
 
-  test('renders unexpected apply rejection error in the dialog', async () => {
+  test('renders a fixed reason, never raw exception text, when an apply rejects', async () => {
     let currentRender: (() => unknown) | undefined
     let selectProps:
       | {
@@ -492,8 +492,15 @@ describe('openCommandDialog — global custody mode', () => {
       },
     } as any
 
+    const secretPath = '/Users/alice/private/anthropic-auth-pool.json'
+    const bearer = 'sk-ant-oat01-menuSecretBearerToken0123456789abcd'
+    const sentence =
+      'the provider says this workspace has no remaining prepaid balance'
     const apply = async () => {
-      throw new Error('daemon connection reset')
+      throw Object.assign(
+        new Error(`${secretPath} Bearer ${bearer}: ${sentence}`),
+        { code: 'ECONNRESET' },
+      )
     }
 
     openCommandDialog(
@@ -527,12 +534,17 @@ describe('openCommandDialog — global custody mode', () => {
       .captureSpans()
       .lines.map((l) => l.spans.map((s) => s.text).join(''))
       .join('\n')
-    expect(allText).toContain('Error: daemon connection reset')
+    expect(allText).toContain(
+      'Error: OpenCode did not answer, so the change may or may not be saved (ECONNRESET)',
+    )
+    expect(allText).not.toContain('private/anthropic-auth-pool.json')
+    expect(allText).not.toContain('menuSecretBearerToken')
+    expect(allText).not.toContain('prepaid balance')
 
     const redSpan = t2
       .captureSpans()
       .lines.flatMap((l) => l.spans)
-      .find((s) => s.text.includes('Error: daemon connection reset'))
+      .find((s) => s.text.includes('Error: OpenCode did not answer'))
     expect(redSpan?.fg?.toInts()).toEqual([239, 68, 68, 255])
   })
 })
