@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises'
 import {
   type AnthropicBillingWarming,
   assignedRoutingAccount,
@@ -32,6 +33,7 @@ import {
   hasUnreadAccount,
   isDumpPersistentlyEnabled,
   isKillswitchEnabled,
+  isNativeTransientAccountError,
   isQuotaBearingHeaderFrame,
   joinQuota,
   localMessageThreadCredential,
@@ -279,6 +281,11 @@ const MAX_CHAINS_PER_SESSION = 64
 // Match common-auth: the ten retry labels are 2 through 11, inclusive.
 const HOST_RETRY_LIMIT = 10
 const CAPACITY_WAIT_BUDGET_MS = 240_000
+
+// How long a cut reply waits for its login's credential, for example while
+// another process renews the token or saves the accounts.
+const CUT_REPLY_LOOKUP_BUDGET_MS = 10_000
+const CUT_REPLY_LOOKUP_PAUSES_MS = [500, 1_000, 2_000, 3_000, 3_000]
 
 const remainingHostRetries = (input: ChooseAccountInput) =>
   HOST_RETRY_LIMIT + 2 - (input.hostAttempt ?? 2)
@@ -2422,6 +2429,64 @@ export function createNativeAnthropicSource(
       ? undefined
       : { ...blocker, resetAt: blocker.resetAt }
   }
+  /**
+   * The included limit that the login of a cut reply has used up, when another
+   * login finishes the reply rather than this one on extra usage. The rule is
+   * the one for a new message: a sticky-balanced session keeps its login, and
+   * so does a request whose login shared routing named. The reply can't come
+   * back to its login, so another one counts only once its credential is
+   * known to be usable.
+   */
+  const limitToLeave = async (
+    scope: RequestScope & RequestChain,
+    account: NativeAccountView,
+    snapshot: NativeAccountSnapshot,
+    modelID: string,
+    active: { signal: AbortSignal },
+  ): Promise<StickyQuotaExhaustion | undefined> => {
+    const limit = extraUsageFor(scope, account, snapshot, modelID)
+    if (
+      limit?.resetAt === undefined ||
+      getRoutingMode(snapshot.policyStorage) === 'sticky-balanced' ||
+      routingRelay.admitted(scope.sessionID, account) ||
+      account.state === 'needs_reauth' ||
+      isRemoved(scope, account) ||
+      heldAdmission(scope, account, modelID)
+    )
+      return undefined
+    const { signal } = active
+    const withRoom = snapshot.accounts.filter(
+      (row) =>
+        row.id !== account.id &&
+        row.type === 'oauth' &&
+        eligible(row, snapshot, modelID, scope) &&
+        !extraUsageFor(scope, row, snapshot, modelID) &&
+        !exhaustionInForce(scope, row, snapshot, modelID, true) &&
+        !confirmedRefusals.includedWindowBlocker(
+          confirmedRefusalLogin(row),
+          modelID,
+          row.quota,
+        ) &&
+        !overageBlocker(row, snapshot, modelID),
+    )
+    for (const row of withRoom) {
+      const usable =
+        row.source === 'vault'
+          ? await vaultCanServe(row, scope, signal)
+          : await oauthPool(
+              scope,
+              { ...snapshot, accounts: [row] },
+              modelID,
+              active,
+            ).then(
+              ({ oauth }) => oauth.length > 0,
+              () => false,
+            )
+      signal.throwIfAborted()
+      if (usable) return { ...limit, resetAt: limit.resetAt }
+    }
+    return undefined
+  }
   // The proof behind each AccountLimitError. Common-auth's
   // installer hands the error's limit back when it asks for the next login.
   const usedUpLogins = new WeakMap<
@@ -2964,6 +3029,10 @@ export function createNativeAnthropicSource(
         pinned !== undefined &&
         everyAccount !== undefined &&
         anotherLoginIsFree(input, everyAccount, pinned, modelID)
+      const leavesExtraUsage = async (login: NativeAccountView) =>
+        everyAccount !== undefined &&
+        (await limitToLeave(input, login, everyAccount, modelID, active)) !==
+          undefined
       const quotaRefusal = async (response: Response) => {
         const error = await manualRefusal(response, signal, anotherCanServe())
         if (pinned !== undefined && input.phase === 'retry')
@@ -3063,10 +3132,10 @@ export function createNativeAnthropicSource(
         pinnedLogin &&
         nativeAccountCanServe(pinnedLogin) &&
         !heldAdmission(input, pinnedLogin, modelID) &&
-        !extraUsageFor(input, pinnedLogin, snapshot, modelID) &&
-        exhaustionInForce(input, pinnedLogin, snapshot, modelID, true)
-          ?.resetAt !== undefined &&
-        anotherCanServe()
+        (extraUsageFor(input, pinnedLogin, snapshot, modelID)
+          ? await leavesExtraUsage(pinnedLogin)
+          : exhaustionInForce(input, pinnedLogin, snapshot, modelID, true)
+              ?.resetAt !== undefined && anotherCanServe())
       )
         return releaseReply(pinned)
       // This login was used up before it could send. Common-auth's installer
@@ -4618,15 +4687,24 @@ export function createNativeAnthropicSource(
         !afterWait &&
         !extraSend &&
         extraUsageFor(scope, account, snapshot, modelID)
+      const continued = !extraSend && continuedReads.delete(queueKey)
+      const shown = continued && servedAccounts.get(queueKey)?.account
+      // Another login can have taken this id since the reply was approved.
       if (
-        !extraSend &&
-        continuedReads.delete(queueKey) &&
-        account &&
-        !afterWait &&
-        !usesExtra
+        shown &&
+        account?.accountIdentity !== undefined &&
+        !sameAccount(account, shown)
       ) {
+        onRefusal?.('account-unavailable')
+        return undefined
+      }
+      const leaves =
+        continued && account && usesExtra
+          ? await limitToLeave(scope, account, snapshot, modelID, active)
+          : undefined
+      if (continued && account && !afterWait && (leaves || !usesExtra)) {
         // The cut reply can itself have used up the last of a limit.
-        const proved = provedStop(scope, account, snapshot, modelID)
+        const proved = leaves ?? provedStop(scope, account, snapshot, modelID)
         const spent =
           proved ??
           confirmedBlocker(scope, account, modelID) ??
@@ -5956,5 +6034,49 @@ export function createNativeAnthropicSource(
       ]).then(() => {})
     },
   }
-  return source
+  const lookUp = source.authorizeAccount
+  return Object.assign(source, {
+    /**
+     * A cut reply can go on only with its own login, so a lookup that fails
+     * for a moment is made again instead of ending the turn. Every lookup reads
+     * the accounts anew, and nothing is held between two of them.
+     */
+    async authorizeAccount(
+      ...request: Parameters<NativeSource['authorizeAccount']>
+    ) {
+      const [scope, accountId] = request
+      const continuation = key(scope, accountId)
+      if (scope.extraSend || !continuedReads.has(continuation))
+        return lookUp(...request)
+      const { signal } = controller(scope)
+      const { now, sleep: pause } = options.routingWaitClock ?? {
+        now: Date.now,
+        sleep: (ms: number, signal?: AbortSignal) =>
+          sleep(ms, undefined, { signal }),
+      }
+      const until = now() + CUT_REPLY_LOOKUP_BUDGET_MS
+      const pauses = [...CUT_REPLY_LOOKUP_PAUSES_MS]
+      try {
+        for (;;) {
+          try {
+            return await lookUp(...request)
+          } catch (error) {
+            const next = pauses.shift()
+            if (
+              !isNativeTransientAccountError(error) ||
+              next === undefined ||
+              now() + next > until
+            )
+              throw error
+            await raceWithSignal(signal, () => pause(next, signal))
+            // The failed lookup took this login off the list of approved
+            // continuations, so put it back for the next one.
+            continuedReads.add(continuation)
+          }
+        }
+      } finally {
+        continuedReads.delete(continuation)
+      }
+    },
+  })
 }

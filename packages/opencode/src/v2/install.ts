@@ -27,6 +27,7 @@ import {
   type NativeAnthropicAdapterDeps,
   type NativeAnthropicAttemptData,
 } from './adapter'
+import { createInstallerLog } from './installer-log'
 import { isRetryRefusal, terminalPoolDelay } from './source'
 
 export interface NativeAnthropicInstallation<Q, P> {
@@ -580,13 +581,14 @@ export async function installNativeAnthropic<Q, P>(
     )
   }
   const abort = new AbortController()
+  const installerLog = createInstallerLog(deps.log)
   let installation: OpenCode2AuthInstallation<Q, NativeAnthropicAttemptData<P>>
   try {
     installation = await installOpenCode2Auth(
       { session: { hook }, event: ctx.event },
-      adapter,
+      installerLog.watch(adapter),
       {
-        logger: deps.log,
+        logger: installerLog.logger,
         gateOnPlaceholder: ownership,
       },
     )

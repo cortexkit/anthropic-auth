@@ -88,6 +88,22 @@ The OAuth order is the same on every host. Only the hook that runs each step dif
 - **Pricing:** OAuth models show zero token prices by default. `cost_zeroing_enabled: false` restores catalogue prices. API-key prices are unchanged.
 - **Command:** `/claude` emits a menu-open event. Without a TUI subscriber it posts no text fallback.
 
+**After a cut reply.** When the connection breaks in the middle of a reply that has shown output, common-auth asks `retrySameAccount` and the host continues the reply in a new request.
+
+- **Same login:** the reply is pinned to the login that showed its first part. Each loss gets a fresh check of that login and a fresh credential, as long as each part brought new output, up to the host's ten retries. A login that is off, signed out, removed, replaced by another account or below the user's own floor ends the turn; nothing else takes over.
+- **Another login:** only a limit that Claude proved used up until a known reset releases the reply, before the next send or when that send gets a 429. The normal routing rules then choose, without the used-up login. If no login is free, the turn ends with the reset time.
+- **Extra usage:** with `use_extra_usage` on, a reply whose login has used up its included limit leaves for a login that still has included room, as a new message would. It stays, on extra usage, in `sticky-balanced` routing, when shared routing named the login, and when no other login has both included room and a usable credential (`limitToLeave` in `v2/source.ts`).
+- **Credential lookup:** when it fails only for a moment (`NativeTransientAccountError`, for example while another process saves the accounts), it is tried again on the same login with short pauses, for about ten seconds. No lock is held in between, and the request's abort signal or shutdown ends a pause at once. After that, and for any other failure, the turn ends.
+
+The hosts differ here:
+
+| Situation | OpenCode 2 | OpenCode 1 and Pi |
+|---|---|---|
+| A reply is cut | The same login goes on, as described above. | The host sends the request again as a new one, and routing may choose any login. |
+| A cut reply from a paid key | Never continued; the turn ends. | The host can send it again. |
+| The connection breaks after the end of the reply | The reply counts as complete. | The same. |
+| The credential lookup fails after a cut | Tried again on the same login for about ten seconds, then the turn ends. | The host retries. |
+
 ### Pi
 
 - **Provider:** `registerProvider('anthropic', …)` with `streamSimple`.
@@ -236,7 +252,7 @@ OpenCode 2 watches its config folder, so OpenCode's machine-written state moves 
 
 - **Parse failures:** request bodies that can't be parsed pass through unchanged. Structural history errors and effort-plan mismatches refuse locally with a non-retryable 400, before cache shaping, signing, dumping or sending.
 - **Stream errors:** a transient `api_error` inside a 200 SSE stream becomes a connection-reset error, so the host retries it instead of storing it.
-- **Redaction:** logs, sidebar state, RPC and menus never carry tokens, raw provider bodies or prompt text. Errors use fixed messages and a fixed set of error codes.
+- **Redaction:** logs, sidebar state, RPC and menus never carry tokens, raw provider bodies or prompt text. Errors use fixed messages and a fixed set of error codes. On OpenCode 2, `v2/installer-log.ts` applies this to the lines that common-auth's installer logs.
 - **Dumps:** request `.body.json` files contain the outgoing request body and can contain prompts and tool content. Response `.response.json` files keep an allowlisted summary without response text. `OPENCODE_ANTHROPIC_AUTH_DUMP_DIR` overrides the [default per-user folder](docs/transports.md#diagnostics-and-dumps), `<data>/cortexkit/anthropic-auth/dumps/`.
 - **Logging:** on Linux, `opencode-anthropic-auth.log` goes in the state root, because every account on the computer shares the temp folder. Elsewhere it goes in the temp folder. `OPENCODE_ANTHROPIC_AUTH_LOG_FILE` overrides it.
 
