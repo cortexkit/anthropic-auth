@@ -2,7 +2,7 @@
   "schema": "claude-oauth-wire-vectors/v1",
   "generator": {
     "repository": "cortexkit/anthropic-auth",
-    "claude_code_version": "2.1.302",
+    "claude_code_version": "2.1.358",
     "host_path": "opencode-1 OAuth direct send (packages/opencode/src/index.ts sendWithAccessToken)"
   },
   "fixed": {
@@ -33,7 +33,7 @@
         "system sanitising and Claude Code identity block",
         "Fable 5.1 thinking replaced with adaptive/summarized",
         "output_config.effort pinned from the effort plan baseline",
-        "server-side fallback opt-in (fallbacks: \"default\") and its beta",
+        "server-side fallback opt-in (fallbacks: \"default\") and its beta directly after the effort beta",
         "per-turn-control beta",
         "diagnostics.previous_message_id null on the first turn",
         "explicit cache mode: host breakpoints get ttl 1h"
@@ -91,11 +91,11 @@
           ],
           [
             "User-Agent",
-            "claude-cli/2.1.302 (external, cli)"
+            "claude-cli/2.1.358 (external, cli)"
           ],
           [
             "anthropic-beta",
-            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14,server-side-fallback-2026-07-01"
+            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14"
           ],
           [
             "anthropic-dangerous-direct-browser-access",
@@ -108,6 +108,10 @@
           [
             "x-app",
             "cli"
+          ],
+          [
+            "x-claude-1p-request-class",
+            "main"
           ],
           [
             "x-claude-code-prompt-id",
@@ -151,7 +155,7 @@
           ],
           [
             "x-stainless-runtime-version",
-            "v26.3.0"
+            "v26.12.1"
           ],
           [
             "x-stainless-timeout",
@@ -174,17 +178,17 @@
             "1451"
           ]
         ],
-        "body": "{\"model\":\"claude-fable-5-1\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Summarise the README in two sentences.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.f6a; cc_entrypoint=cli; cch=6b2d9; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"fallbacks\":\"default\"}",
-        "body_sha256": "7fde4652e9c1a8b1f2a96b58540f357b1cd0ee390bf904c74ec4718db349ee58",
+        "body": "{\"model\":\"claude-fable-5-1\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Summarise the README in two sentences.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.5ac; cc_entrypoint=cli; cch=dd4d9; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"fallbacks\":\"default\"}",
+        "body_sha256": "63fff68d9f10207c0e3040453d59ea6cbc1d2a1ef5e3105ac67cf3a37af4b29a",
         "body_bytes": 1451,
-        "billing_header": "x-anthropic-billing-header: cc_version=2.1.302.f6a; cc_entrypoint=cli; cch=6b2d9; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;",
+        "billing_header": "x-anthropic-billing-header: cc_version=2.1.358.5ac; cc_entrypoint=cli; cch=dd4d9; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;",
         "cc_version_suffix": {
           "first_user_text": "Summarise the README in two sentences.",
           "sampled_chars": "as ",
-          "suffix": "f6a"
+          "suffix": "5ac"
         },
-        "cch": "6b2d9",
-        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Summarise the README in two sentences.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.f6a; cc_entrypoint=cli; cch=00000; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"fallbacks\":\"default\"}"
+        "cch": "dd4d9",
+        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Summarise the README in two sentences.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.5ac; cc_entrypoint=cli; cch=00000; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"fallbacks\":\"default\"}"
       }
     },
     {
@@ -194,7 +198,7 @@
       "covers": [
         "billing header with cc_prev_req and cc_prompt_id",
         "per-turn-control beta on Opus 5.5",
-        "thinking.block_binding for replayed thinking (account setting drop_block); binding beta is on every main request",
+        "thinking.block_binding (account setting drop_block), sent on every request with adaptive thinking whether or not thinking is replayed; binding beta is on every main request",
         "replayed thinking block kept byte-for-byte; no cache_control on it",
         "hybrid cache mode: host breakpoints removed, 1h anchors on the last system block, messages[0], messages[1] and the latest user message",
         "server-side fallback opt-in for Opus 5.5",
@@ -255,11 +259,11 @@
           ],
           [
             "User-Agent",
-            "claude-cli/2.1.302 (external, cli)"
+            "claude-cli/2.1.358 (external, cli)"
           ],
           [
             "anthropic-beta",
-            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14,server-side-fallback-2026-07-01"
+            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14"
           ],
           [
             "anthropic-dangerous-direct-browser-access",
@@ -272,6 +276,10 @@
           [
             "x-app",
             "cli"
+          ],
+          [
+            "x-claude-1p-request-class",
+            "main"
           ],
           [
             "x-claude-code-prompt-id",
@@ -315,7 +323,7 @@
           ],
           [
             "x-stainless-runtime-version",
-            "v26.3.0"
+            "v26.12.1"
           ],
           [
             "x-stainless-timeout",
@@ -338,17 +346,17 @@
             "1947"
           ]
         ],
-        "body": "{\"model\":\"claude-opus-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Find where the retry limit is configured.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"The user wants the retry limit location.\",\"signature\":\"SIGNATURE_PLACEHOLDER_0001\"},{\"type\":\"text\",\"text\":\"It is set in src/config.ts as MAX_RETRIES = 3.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Raise it to 5 and explain the trade-off.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.0b6; cc_entrypoint=cli; cch=24c5d; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\"},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true,\"fallbacks\":\"default\"}",
-        "body_sha256": "a0e1d7234c94ce4e66ee920e8e459f299c03db7cf544adc125d70e2ce99d12fd",
+        "body": "{\"model\":\"claude-opus-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Find where the retry limit is configured.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"The user wants the retry limit location.\",\"signature\":\"SIGNATURE_PLACEHOLDER_0001\"},{\"type\":\"text\",\"text\":\"It is set in src/config.ts as MAX_RETRIES = 3.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Raise it to 5 and explain the trade-off.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.556; cc_entrypoint=cli; cch=59769; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\"},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true,\"fallbacks\":\"default\"}",
+        "body_sha256": "0b6a983736b861aa174d0fa8fb026155606a55fe59bd7ac17890a9e8fefeb66f",
         "body_bytes": 1947,
-        "billing_header": "x-anthropic-billing-header: cc_version=2.1.302.0b6; cc_entrypoint=cli; cch=24c5d; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;",
+        "billing_header": "x-anthropic-billing-header: cc_version=2.1.358.556; cc_entrypoint=cli; cch=59769; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;",
         "cc_version_suffix": {
           "first_user_text": "Find where the retry limit is configured.",
           "sampled_chars": " e ",
-          "suffix": "0b6"
+          "suffix": "556"
         },
-        "cch": "24c5d",
-        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Find where the retry limit is configured.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"The user wants the retry limit location.\",\"signature\":\"SIGNATURE_PLACEHOLDER_0001\"},{\"type\":\"text\",\"text\":\"It is set in src/config.ts as MAX_RETRIES = 3.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Raise it to 5 and explain the trade-off.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.0b6; cc_entrypoint=cli; cch=00000; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\"},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true,\"fallbacks\":\"default\"}"
+        "cch": "59769",
+        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Find where the retry limit is configured.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"The user wants the retry limit location.\",\"signature\":\"SIGNATURE_PLACEHOLDER_0001\"},{\"type\":\"text\",\"text\":\"It is set in src/config.ts as MAX_RETRIES = 3.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Raise it to 5 and explain the trade-off.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.556; cc_entrypoint=cli; cch=00000; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\"},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true,\"fallbacks\":\"default\"}"
       }
     },
     {
@@ -417,11 +425,11 @@
           ],
           [
             "User-Agent",
-            "claude-cli/2.1.302 (external, cli)"
+            "claude-cli/2.1.358 (external, cli)"
           ],
           [
             "anthropic-beta",
-            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14,server-side-fallback-2026-07-01"
+            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14"
           ],
           [
             "anthropic-dangerous-direct-browser-access",
@@ -434,6 +442,10 @@
           [
             "x-app",
             "cli"
+          ],
+          [
+            "x-claude-1p-request-class",
+            "main"
           ],
           [
             "x-claude-code-prompt-id",
@@ -477,7 +489,7 @@
           ],
           [
             "x-stainless-runtime-version",
-            "v26.3.0"
+            "v26.12.1"
           ],
           [
             "x-stainless-timeout",
@@ -500,17 +512,17 @@
             "1770"
           ]
         ],
-        "body": "{\"model\":\"claude-opus-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Plan the database migration.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Step 1: add the column. Step 2: backfill.\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"system\",\"content\":[],\"output_config\":{\"effort\":\"low\"}},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Now just list the files to change.\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.0c6; cc_entrypoint=cli; cch=e4dba; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true,\"fallbacks\":\"default\"}",
-        "body_sha256": "76af1a6a3632bb438b5a1f69bf24ccec40a2ff259be5a7b7c0a8aa3659166232",
+        "body": "{\"model\":\"claude-opus-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Plan the database migration.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Step 1: add the column. Step 2: backfill.\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"system\",\"content\":[],\"output_config\":{\"effort\":\"low\"}},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Now just list the files to change.\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.f28; cc_entrypoint=cli; cch=4d0d9; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true,\"fallbacks\":\"default\"}",
+        "body_sha256": "21553d80cc37ddb11f30cbbc9d89cb746bafeae21f6d54abf897e8d8e9c4d778",
         "body_bytes": 1770,
-        "billing_header": "x-anthropic-billing-header: cc_version=2.1.302.0c6; cc_entrypoint=cli; cch=e4dba; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;",
+        "billing_header": "x-anthropic-billing-header: cc_version=2.1.358.f28; cc_entrypoint=cli; cch=4d0d9; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;",
         "cc_version_suffix": {
           "first_user_text": "Plan the database migration.",
           "sampled_chars": " eg",
-          "suffix": "0c6"
+          "suffix": "f28"
         },
-        "cch": "e4dba",
-        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Plan the database migration.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Step 1: add the column. Step 2: backfill.\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"system\",\"content\":[],\"output_config\":{\"effort\":\"low\"}},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Now just list the files to change.\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.0c6; cc_entrypoint=cli; cch=00000; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true,\"fallbacks\":\"default\"}"
+        "cch": "4d0d9",
+        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Plan the database migration.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Step 1: add the column. Step 2: backfill.\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"system\",\"content\":[],\"output_config\":{\"effort\":\"low\"}},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Now just list the files to change.\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.f28; cc_entrypoint=cli; cch=00000; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true,\"fallbacks\":\"default\"}"
       }
     },
     {
@@ -577,11 +589,11 @@
           ],
           [
             "User-Agent",
-            "claude-cli/2.1.302 (external, cli)"
+            "claude-cli/2.1.358 (external, cli)"
           ],
           [
             "anthropic-beta",
-            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14"
+            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14"
           ],
           [
             "anthropic-dangerous-direct-browser-access",
@@ -594,6 +606,10 @@
           [
             "x-app",
             "cli"
+          ],
+          [
+            "x-claude-1p-request-class",
+            "main"
           ],
           [
             "x-claude-code-prompt-id",
@@ -637,7 +653,7 @@
           ],
           [
             "x-stainless-runtime-version",
-            "v26.3.0"
+            "v26.12.1"
           ],
           [
             "x-stainless-timeout",
@@ -660,17 +676,17 @@
             "1328"
           ]
         ],
-        "body": "{\"model\":\"claude-sonnet-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Rename the helper function and update its callers.\"}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.73f; cc_entrypoint=cli; cch=455aa; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\"},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\"}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"between_tools\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}",
-        "body_sha256": "0d384e523724cbbec2ae09a9e7bb72112646871abc85a7aa22f67a658761df62",
+        "body": "{\"model\":\"claude-sonnet-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Rename the helper function and update its callers.\"}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.cd8; cc_entrypoint=cli; cch=f03d4; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\"},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\"}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"between_tools\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}",
+        "body_sha256": "eed5f375e059f9a7a485ec4b8394f0400d3839e70add04f15e74818207156b26",
         "body_bytes": 1328,
-        "billing_header": "x-anthropic-billing-header: cc_version=2.1.302.73f; cc_entrypoint=cli; cch=455aa; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;",
+        "billing_header": "x-anthropic-billing-header: cc_version=2.1.358.cd8; cc_entrypoint=cli; cch=f03d4; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;",
         "cc_version_suffix": {
           "first_user_text": "Rename the helper function and update its callers.",
           "sampled_chars": "mtn",
-          "suffix": "73f"
+          "suffix": "cd8"
         },
-        "cch": "455aa",
-        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Rename the helper function and update its callers.\"}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.73f; cc_entrypoint=cli; cch=00000; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\"},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\"}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"between_tools\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}"
+        "cch": "f03d4",
+        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Rename the helper function and update its callers.\"}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.cd8; cc_entrypoint=cli; cch=00000; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\"},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\"}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"between_tools\"},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}"
       }
     },
     {
@@ -730,11 +746,11 @@
           ],
           [
             "User-Agent",
-            "claude-cli/2.1.302 (external, cli)"
+            "claude-cli/2.1.358 (external, cli)"
           ],
           [
             "anthropic-beta",
-            "oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,claude-code-20250219,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14"
+            "oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,claude-code-20250219,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14"
           ],
           [
             "anthropic-dangerous-direct-browser-access",
@@ -747,6 +763,10 @@
           [
             "x-app",
             "cli"
+          ],
+          [
+            "x-claude-1p-request-class",
+            "main"
           ],
           [
             "x-claude-code-prompt-id",
@@ -790,7 +810,7 @@
           ],
           [
             "x-stainless-runtime-version",
-            "v26.3.0"
+            "v26.12.1"
           ],
           [
             "x-stainless-timeout",
@@ -813,17 +833,17 @@
             "2380"
           ]
         ],
-        "body": "{\"model\":\"claude-haiku-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What does the README say?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will read it.\"},{\"type\":\"tool_use\",\"id\":\"toolu_PLACEHOLDER_0001\",\"name\":\"mcp_Read\",\"input\":{\"filePath\":\"README.md\"},\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_PLACEHOLDER_0001\",\"content\":\"Demo project. Run make test.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.0b6; cc_entrypoint=cli; cch=f1778; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"tools\":[{\"name\":\"mcp_Read\",\"description\":\"Read a file from the local filesystem.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"filePath\":{\"type\":\"string\"}},\"required\":[\"filePath\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}},{\"name\":\"mcp_Bash\",\"description\":\"Run a shell command.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}}],\"tool_choice\":{\"type\":\"auto\"},\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"medium\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true}",
-        "body_sha256": "0251150e207ab38e7db01f98a99d309113724a8e68bbd31ecbf1772028aec30a",
+        "body": "{\"model\":\"claude-haiku-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What does the README say?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will read it.\"},{\"type\":\"tool_use\",\"id\":\"toolu_PLACEHOLDER_0001\",\"name\":\"mcp_Read\",\"input\":{\"filePath\":\"README.md\"},\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_PLACEHOLDER_0001\",\"content\":\"Demo project. Run make test.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.556; cc_entrypoint=cli; cch=d1957; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"tools\":[{\"name\":\"mcp_Read\",\"description\":\"Read a file from the local filesystem.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"filePath\":{\"type\":\"string\"}},\"required\":[\"filePath\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}},{\"name\":\"mcp_Bash\",\"description\":\"Run a shell command.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}}],\"tool_choice\":{\"type\":\"auto\"},\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"medium\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true}",
+        "body_sha256": "f8ad92ef443ed766fda5db9ab2a73f46574fb3d315666a6cf635f12a35a626fa",
         "body_bytes": 2380,
-        "billing_header": "x-anthropic-billing-header: cc_version=2.1.302.0b6; cc_entrypoint=cli; cch=f1778; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;",
+        "billing_header": "x-anthropic-billing-header: cc_version=2.1.358.556; cc_entrypoint=cli; cch=d1957; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;",
         "cc_version_suffix": {
           "first_user_text": "What does the README say?",
           "sampled_chars": " e ",
-          "suffix": "0b6"
+          "suffix": "556"
         },
-        "cch": "f1778",
-        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What does the README say?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will read it.\"},{\"type\":\"tool_use\",\"id\":\"toolu_PLACEHOLDER_0001\",\"name\":\"mcp_Read\",\"input\":{\"filePath\":\"README.md\"},\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_PLACEHOLDER_0001\",\"content\":\"Demo project. Run make test.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.0b6; cc_entrypoint=cli; cch=00000; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"tools\":[{\"name\":\"mcp_Read\",\"description\":\"Read a file from the local filesystem.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"filePath\":{\"type\":\"string\"}},\"required\":[\"filePath\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}},{\"name\":\"mcp_Bash\",\"description\":\"Run a shell command.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}}],\"tool_choice\":{\"type\":\"auto\"},\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"medium\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true}"
+        "cch": "d1957",
+        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What does the README say?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will read it.\"},{\"type\":\"tool_use\",\"id\":\"toolu_PLACEHOLDER_0001\",\"name\":\"mcp_Read\",\"input\":{\"filePath\":\"README.md\"},\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_PLACEHOLDER_0001\",\"content\":\"Demo project. Run make test.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.556; cc_entrypoint=cli; cch=00000; cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"tools\":[{\"name\":\"mcp_Read\",\"description\":\"Read a file from the local filesystem.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"filePath\":{\"type\":\"string\"}},\"required\":[\"filePath\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}},{\"name\":\"mcp_Bash\",\"description\":\"Run a shell command.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}}],\"tool_choice\":{\"type\":\"auto\"},\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"medium\"},\"diagnostics\":{\"previous_message_id\":\"msg_PLACEHOLDER0000000000000001\"},\"stream\":true}"
       }
     },
     {
@@ -889,11 +909,11 @@
           ],
           [
             "User-Agent",
-            "claude-cli/2.1.302 (external, cli)"
+            "claude-cli/2.1.358 (external, cli)"
           ],
           [
             "anthropic-beta",
-            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14"
+            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fine-grained-tool-streaming-2025-05-14"
           ],
           [
             "anthropic-dangerous-direct-browser-access",
@@ -906,6 +926,10 @@
           [
             "x-app",
             "cli"
+          ],
+          [
+            "x-claude-1p-request-class",
+            "main"
           ],
           [
             "x-claude-code-request-class",
@@ -945,7 +969,7 @@
           ],
           [
             "x-stainless-runtime-version",
-            "v26.3.0"
+            "v26.12.1"
           ],
           [
             "x-stainless-timeout",
@@ -968,17 +992,17 @@
             "1570"
           ]
         ],
-        "body": "{\"model\":\"claude-sonnet-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Run the unit tests and report failures.\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.44d; cc_entrypoint=cli; cch=74ebc;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"tools\":[{\"name\":\"mcp_Bash\",\"description\":\"Run a shell command.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"context_management\":{\"edits\":[]},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true}",
-        "body_sha256": "2906405da1247b5dada4085e57318061056598db27db72bf3e5b6eb9d04a5683",
+        "body": "{\"model\":\"claude-sonnet-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Run the unit tests and report failures.\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.f93; cc_entrypoint=cli; cch=b5acb;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"tools\":[{\"name\":\"mcp_Bash\",\"description\":\"Run a shell command.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"context_management\":{\"edits\":[]},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true}",
+        "body_sha256": "90d7102cbdcda5579c9ad1bb85f289177135db139d738ba6e963436c0db62e7f",
         "body_bytes": 1570,
-        "billing_header": "x-anthropic-billing-header: cc_version=2.1.302.44d; cc_entrypoint=cli; cch=74ebc;",
+        "billing_header": "x-anthropic-billing-header: cc_version=2.1.358.f93; cc_entrypoint=cli; cch=b5acb;",
         "cc_version_suffix": {
           "first_user_text": "Run the unit tests and report failures.",
           "sampled_chars": "t n",
-          "suffix": "44d"
+          "suffix": "f93"
         },
-        "cch": "74ebc",
-        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Run the unit tests and report failures.\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.44d; cc_entrypoint=cli; cch=00000;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"tools\":[{\"name\":\"mcp_Bash\",\"description\":\"Run a shell command.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"context_management\":{\"edits\":[]},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true}"
+        "cch": "b5acb",
+        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Run the unit tests and report failures.\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.f93; cc_entrypoint=cli; cch=00000;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"tools\":[{\"name\":\"mcp_Bash\",\"description\":\"Run a shell command.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false,\"$schema\":\"http://json-schema.org/draft-07/schema#\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"context_management\":{\"edits\":[]},\"output_config\":{\"effort\":\"high\"},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true}"
       }
     },
     {
@@ -1036,11 +1060,11 @@
           ],
           [
             "User-Agent",
-            "claude-cli/2.1.302 (external, cli)"
+            "claude-cli/2.1.358 (external, cli)"
           ],
           [
             "anthropic-beta",
-            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,structured-outputs-2025-12-15,cache-diagnosis-2026-04-07,fast-mode-2026-02-01,fine-grained-tool-streaming-2025-05-14"
+            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,structured-outputs-2025-12-15,cache-diagnosis-2026-04-07,fast-mode-2026-02-01,fine-grained-tool-streaming-2025-05-14"
           ],
           [
             "anthropic-dangerous-direct-browser-access",
@@ -1053,6 +1077,10 @@
           [
             "x-app",
             "cli"
+          ],
+          [
+            "x-claude-1p-request-class",
+            "main"
           ],
           [
             "x-claude-code-prompt-id",
@@ -1096,7 +1124,7 @@
           ],
           [
             "x-stainless-runtime-version",
-            "v26.3.0"
+            "v26.12.1"
           ],
           [
             "x-stainless-timeout",
@@ -1119,17 +1147,17 @@
             "1617"
           ]
         ],
-        "body": "{\"model\":\"claude-opus-4-8\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Extract the package name and version as JSON.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.c63; cc_entrypoint=cli; cch=eebbd; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8000},\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"version\":{\"type\":\"string\"}},\"required\":[\"name\",\"version\"],\"additionalProperties\":false}}},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"speed\":\"fast\"}",
-        "body_sha256": "7dc5db4eafb8c40a6fae2d417beb3eba635a44b1ab99627b376500ff021edd6f",
+        "body": "{\"model\":\"claude-opus-4-8\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Extract the package name and version as JSON.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.6bc; cc_entrypoint=cli; cch=e704e; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"max_tokens\":32000,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8000},\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"version\":{\"type\":\"string\"}},\"required\":[\"name\",\"version\"],\"additionalProperties\":false}}},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"speed\":\"fast\"}",
+        "body_sha256": "40d6d2bad90ad75910e4cd97bab67c81964cfe75ee804507594ccb1e5aa43bb3",
         "body_bytes": 1617,
-        "billing_header": "x-anthropic-billing-header: cc_version=2.1.302.c63; cc_entrypoint=cli; cch=eebbd; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;",
+        "billing_header": "x-anthropic-billing-header: cc_version=2.1.358.6bc; cc_entrypoint=cli; cch=e704e; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;",
         "cc_version_suffix": {
           "first_user_text": "Extract the package name and version as JSON.",
           "sampled_chars": "a n",
-          "suffix": "c63"
+          "suffix": "6bc"
         },
-        "cch": "eebbd",
-        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Extract the package name and version as JSON.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.c63; cc_entrypoint=cli; cch=00000; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8000},\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"version\":{\"type\":\"string\"}},\"required\":[\"name\",\"version\"],\"additionalProperties\":false}}},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"speed\":\"fast\"}"
+        "cch": "e704e",
+        "cch_canonical_body": "{\"model\":\"\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Extract the package name and version as JSON.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.358.6bc; cc_entrypoint=cli; cch=00000; cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},{\"type\":\"text\",\"text\":\"You are an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\\n\\nOnly refuse if the assistant honestly cannot help with the request.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"Environment context you are running in:\\n<env>\\n  Working directory: /work/demo\\n  Is directory a git repo: yes\\n  Platform: darwin\\n  Today's date: Thu Oct 15 2026\\n</env>\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000000\\\",\\\"session_id\\\":\\\"11111111-1111-4111-8111-111111111111\\\"}\"},\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8000},\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"version\":{\"type\":\"string\"}},\"required\":[\"name\",\"version\"],\"additionalProperties\":false}}},\"diagnostics\":{\"previous_message_id\":null},\"stream\":true,\"speed\":\"fast\"}"
       }
     }
   ]

@@ -1,4 +1,4 @@
-# Claude OAuth wire vectors (Claude Code 2.1.302 persona)
+# Claude OAuth wire vectors (Claude Code 2.1.358 persona)
 
 `vectors.json` holds 7 request vectors for an OAuth `POST /v1/messages`
 as anthropic-auth's **OpenCode 1** path sends it. Every case is labelled
@@ -6,14 +6,14 @@ as anthropic-auth's **OpenCode 1** path sends it. Every case is labelled
 code, not captured from Claude Code. Shaped for
 `crates/cortexkit-anthropic-policy/test-vectors/claude-oauth-wire/`; the
 field-by-field explanation is `blueprint.md` (written for 2.1.280; see
-"Changes for 2.1.302" below).
+"Changes for 2.1.302" and "Changes for 2.1.358" below).
 
 ## Cases
 
 | id | model | what it covers |
 |----|-------|----------------|
 | `fable51-first-turn` | `claude-fable-5-1` | first turn: billing block with `cc_prompt_id` only; system sanitising and identity block; forced adaptive thinking; effort pinned; `fallbacks:"default"` + server-side-fallback beta; per-turn-control beta; `diagnostics.previous_message_id: null`; explicit cache (host breakpoints → `ttl:"1h"`) |
-| `opus55-continuation-replayed-thinking` | `claude-opus-5-5` | continuation replaying a signed thinking block; `cc_prev_req` + `cc_prompt_id`; per-turn-control beta; `thinking.block_binding` + thinking-binding beta (account setting `drop_block`); hybrid cache anchors |
+| `opus55-continuation-replayed-thinking` | `claude-opus-5-5` | continuation replaying a signed thinking block; `cc_prev_req` + `cc_prompt_id`; per-turn-control beta; `thinking.block_binding` + thinking-binding beta (account setting `drop_block`; the field goes out from the first request on, with or without replayed thinking); hybrid cache anchors |
 | `opus55-effort-change` | `claude-opus-5-5` | effort high → low on turn 2: inserted `{"role":"system","content":[],"output_config":{"effort":"low"}}`, top-level effort = baseline `high`, internal marker blocks removed; cache off (5-minute breakpoints) |
 | `sonnet55-between-tools` | `claude-sonnet-5-5` | host `thinking: disabled` → `between_tools`, effort `xhigh` → `high`; no fallback; automatic cache (one top-level `cache_control`) |
 | `haiku55-tools-continuation` | `claude-haiku-5-5` | tools: `mcp_Read`/`mcp_Bash` in `tools[]` and replayed `tool_use`; trailing whitespace text after `tool_use` removed; `temperature` removed; `tool_result` continuation |
@@ -81,7 +81,8 @@ the same fixed values and placeholders. Compared with 2.1.280:
 - Beta selection now follows request class, not body-shape heuristics. All
   main turns use the captured main list, including thinking-binding-controls
   and thinking-display-updates even without a binding field. The binding
-  field itself still needs replayed thinking and an explicit setting.
+  field itself needs a `drop_block` or `error` policy and adaptive thinking;
+  since anthropic-auth #1115 it no longer waits for replayed thinking.
   `claude-code-20250219` comes first except on Haiku 5.5, where it follows
   prompt-caching-scope. Per-turn-control follows that scope beta (and
   claude-code on Haiku 5.5) for Sonnet 5.5, Opus 5.5, Fable 5.1 and Haiku
@@ -108,6 +109,39 @@ the same fixed values and placeholders. Compared with 2.1.280:
   because `"updates"` streams no thinking text. Advertising the
   thinking-display-updates beta alone does not suppress summarized thinking.
 
+## Changes for 2.1.358
+
+The 2.1.358 set was regenerated from the same `input` of every case, with
+the same fixed values and placeholders. Compared with 2.1.302:
+
+- `cc_version` is `2.1.358.<suffix>` and `User-Agent` is
+  `claude-cli/2.1.358 (external, cli)`; the suffix and `cch` rules did not
+  change. Nothing else in a body changed.
+- `x-stainless-runtime-version` is `v26.12.1`; `x-stainless-package-version`
+  stays `0.128.0`.
+- New header on every request: `x-claude-1p-request-class`. It is `main` where
+  `x-claude-code-request-class` is `main`, as in all vectors here, and
+  `summary-extraction` where that is `auxiliary`.
+- `tool-provenance-2026-10-26` is new, directly after
+  mid-conversation-tool-changes, and `thinking-token-count-2026-05-13` moved
+  from after interleaved-thinking to directly after tool-provenance.
+- `server-side-fallback-2026-07-01` moved from the end of the list to directly
+  after `effort-2025-11-24`. This one position is taken from the 2026-06-01
+  version of the beta: that is the version Claude Code 2.1.358 sends, after a
+  refusal on Fable 5.2. Client and off refusal modes send the beta in the same
+  place.
+- Betas supplied by the host (`fine-grained-tool-streaming-2025-05-14`) and
+  fast mode stay at the end.
+- `thinking.block_binding` is sent from the first request on when the policy is
+  `drop_block` or `error` and thinking is adaptive. It used to wait for replayed
+  thinking. No vector changes through this, because the one case with a policy
+  replays thinking.
+- Not adopted: Claude Code 2.1.358 also sends `x-claude-code-sandy-plover` (a
+  JSON list of the tools used so far). These requests leave it out.
+- Auxiliary requests are not part of these vectors. Their title/summary list
+  also gains `claude-code-side-query-2026-09-29` before effort, and the
+  one-token quota list loses thinking-token-count.
+
 ## How the outputs were generated
 
 The outputs come from the real functions, called in the order
@@ -118,15 +152,15 @@ The outputs come from the real functions, called in the order
 `addFastModeBetaHeader`, `rewriteUrl`, then Bun's `fetch` to a local raw TCP
 listener, which records the request line, headers and body bytes as written.
 These are the steps anthropic-auth's `claude-oauth-wire-vectors.test.ts`
-runs; the 2.1.302 set was produced by running them on each case's `input`
+runs; the 2.1.358 set was produced by running them on each case's `input`
 and writing the result to `output`. The harness checks that the captured
 body equals the signed body, that recomputing `cch` from
 `cch_canonical_body` and re-signing reproduce it, and that the suffix follows
 from the first user text.
 
-The beta-corrected outputs were regenerated with Bun 1.3.14 on Linux (the
+The outputs were generated with Bun 1.3.14 on Linux (the
 version CI pins). `vectors.json` has SHA-256
-`47072a18eb3640dd03502a4f24e7e9b5325160faffacdf47cb99db6462cb4ba5`.
+`44f742fd96d3b4ce32ecdfc04a4aacd2e65e8dd21ba37237d87827b1538f5ee8`.
 
 Not covered: Pi and OpenCode 2 (their differences are described in
 `blueprint.md`), lane-start warm requests, and CacheKeep prewarms.

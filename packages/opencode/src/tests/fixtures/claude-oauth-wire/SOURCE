@@ -2,5 +2,5 @@
 # copy README.md, vectors.json and SHA256SUMS from that commit into this folder.
 # CI (.github/workflows/ci.yml) reads these three keys and fails on any drift.
 repository=https://github.com/cortexkit/commons.git
-commit=3ce6295dd1cd523ee857da8adfe79af2b1100b8f
+commit=260ca168caea30dab40578c5e002dce05ab8092c
 path=crates/cortexkit-anthropic-policy/test-vectors/claude-oauth-wire
