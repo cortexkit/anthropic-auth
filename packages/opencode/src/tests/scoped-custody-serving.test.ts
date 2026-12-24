@@ -2053,8 +2053,10 @@ function usageReply(bearer: string | null) {
 async function firstMessageSeat(
   routing: 'main-first' | 'fallback-first' | 'sticky-balanced',
   startUpReply: () => Response | Promise<Response>,
+  onSeat?: (fixture: NativeOpencodeFixture) => void,
 ) {
   const f = await accountIdSeat('opencode-first-message-', routing, true)
+  onSeat?.(f.fixture)
   const started = Promise.withResolvers<void>()
   const checks: string[] = []
   const later = { reply: usageReply as (bearer: string | null) => Response }
@@ -2142,34 +2144,58 @@ test('OpenCode 1 does not wait for a running check when a login can serve', asyn
   reply.resolve(usageReply(bearerOf(workRow)))
 })
 
-test('OpenCode 1 messages share one check during a backoff, and its failure ends that', async () => {
-  const f = await firstMessageSeat(
-    'main-first',
-    () => new Response('{}', { status: 500 }),
-  )
-  await startUpCheckFailed(f.host)
-  f.later.reply = () => new Response('{}', { status: 503 })
-  const refusals = await Promise.all([
-    f.host.send('ses_first_message_a'),
-    f.host.send('ses_first_message_b'),
-  ])
-  const waitSeconds = (refusal: Response) =>
-    Number(refusal.headers.get('retry-after'))
-  // The failure is saved in the background, so a refusal can still name the
-  // first backoff of one minute. Soon every refusal names the second one, two
-  // minutes, and no further message checks again.
-  const deadline = Date.now() + 3_000
-  do refusals.push(await f.host.send('ses_first_message_c'))
-  while (waitSeconds(refusals.at(-1)!) <= 60 && Date.now() < deadline)
-  expect(new Set(refusals.map(({ status }) => status))).toEqual(new Set([429]))
-  expect(f.checks).toHaveLength(2)
-  expect(f.sent).toEqual([])
-  for (const refusal of refusals) {
-    expect(waitSeconds(refusal)).toBeGreaterThan(40)
-    expect(waitSeconds(refusal)).toBeLessThanOrEqual(120)
-  }
-  expect(waitSeconds(refusals.at(-1)!)).toBeGreaterThan(100)
-})
+for (const saved of [true, false])
+  test(`OpenCode 1 messages share one check during a backoff, and its failure ends that (first failure ${saved ? 'saved' : 'still unsaved'})`, async () => {
+    let lock: Awaited<ReturnType<typeof acquireRefreshFileLock>> = null
+    const seat = Promise.withResolvers<NativeOpencodeFixture>()
+    const f = await firstMessageSeat(
+      'main-first',
+      async () => {
+        if (!saved) {
+          const { paths } = await seat.promise
+          lock = await acquireRefreshFileLock({
+            name: 'native-runtime',
+            path: nativeVaultPaths(paths).runtime,
+            ttlMs: 60_000,
+          })
+          if (!lock) throw new Error('Fixture lock not acquired')
+        }
+        return new Response('{}', { status: 500 })
+      },
+      seat.resolve,
+    )
+    try {
+      await startUpCheckFailed(f.host)
+      f.later.reply = () => new Response('{}', { status: 503 })
+      const refusals = await Promise.all([
+        f.host.send('ses_first_message_a'),
+        f.host.send('ses_first_message_b'),
+      ])
+      const waitSeconds = (refusal: Response) =>
+        Number(refusal.headers.get('retry-after'))
+      // These two can read the accounts just while the second failure is being
+      // saved, and then still name the first backoff of one minute.
+      for (const refusal of refusals) {
+        expect(waitSeconds(refusal)).toBeGreaterThan(40)
+        expect(waitSeconds(refusal)).toBeLessThanOrEqual(120)
+      }
+      await lock?.release()
+      const { nativeAccounts } = getPluginTestHandles(f.host.plugin)
+      await nativeAccounts.drainQuotaPublications()
+      // Once it is saved, every refusal names the second one, two minutes, and
+      // no further message checks again.
+      const last = await f.host.send('ses_first_message_c')
+      expect(waitSeconds(last)).toBeGreaterThan(100)
+      expect(waitSeconds(last)).toBeLessThanOrEqual(120)
+      expect([...refusals, last].map(({ status }) => status)).toEqual([
+        429, 429, 429,
+      ])
+      expect(f.checks).toHaveLength(2)
+      expect(f.sent).toEqual([])
+    } finally {
+      await lock?.release()
+    }
+  })
 
 test('OpenCode 1 leaves a rate-limited usage check alone and says when it checks again', async () => {
   const f = await firstMessageSeat(

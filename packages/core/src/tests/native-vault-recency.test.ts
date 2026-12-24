@@ -989,6 +989,67 @@ test('a held quota failure backoff reaches new QuotaManagers before its save', a
   })
 })
 
+for (const cleared of [false, true])
+  test(`a second failed usage check ${cleared ? 'starts the pause anew after a good one' : 'doubles the pause'} while the results wait to be saved`, async () => {
+    const f = await fixture()
+    let status = 500
+    let at = now
+    const runtime = createNativeAccountRuntime({
+      paths: f.options.paths,
+      host: 'opencode',
+      vault: { ...f.options, now: () => at },
+    })
+    deferCleanup(() => runtime.close())
+    await runtime.vault.refresh()
+    const transport: typeof fetch = Object.assign(
+      async () =>
+        status === 200
+          ? Response.json({
+              five_hour: { utilization: 1 },
+              seven_day: { utilization: 1 },
+            })
+          : new Response('{}', { status }),
+      { preconnect: fetch.preconnect },
+    )
+    const check = (next: number) => {
+      status = next
+      at++
+      return runtime.vault
+        .fetchQuota('main', transport)
+        .catch((error: unknown) => error)
+    }
+    const failure = async () =>
+      (await runtime.read()).accounts.find(({ id }) => id === 'main')
+        ?.lastQuotaRefreshError
+    const holder = await acquireRefreshFileLock({
+      name: 'native-runtime',
+      path: f.vaultPaths.runtime,
+      ttlMs: 60_000,
+    })
+    if (!holder) throw new Error('Fixture lock not acquired')
+    try {
+      await check(500)
+      expect(await failure()).toMatchObject({ status: 500, retryCount: 1 })
+      if (cleared) {
+        await check(200)
+        expect(await failure()).toBeUndefined()
+      }
+      await check(503)
+      const expected = cleared
+        ? { status: 503, retryCount: 1, nextRetryAt: at + 60_000 }
+        : { status: 503, retryCount: 2, nextRetryAt: at + 120_000 }
+      expect(await failure()).toMatchObject(expected)
+      await holder.assertOwned()
+      await holder.release()
+      await runtime.drainQuotaPublications()
+      expect(await runtimeEntry(f)).toMatchObject({
+        lastQuotaRefreshError: expected,
+      })
+    } finally {
+      await holder.release()
+    }
+  })
+
 function expectRefused(outcome: PromiseSettledResult<unknown>) {
   expect(outcome.status).toBe('rejected')
   const reason = outcome.status === 'rejected' ? outcome.reason : undefined
