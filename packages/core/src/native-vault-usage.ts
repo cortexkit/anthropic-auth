@@ -209,30 +209,41 @@ export function createNativeVaultUsage(options: {
     })
   }
 
+  const unsaved = () =>
+    [...batches.values()].flatMap((batch) =>
+      [...(batch.writing?.taken ?? []), ...batch.pending].map((item) => ({
+        login: batch.login,
+        item,
+      })),
+    )
+
   return {
-    /** The login's last failed check that is not saved yet, of any version. */
-    quotaFailure(
-      login: string,
-      isCurrent: (receipt: NativeCustodyReceipt) => boolean,
-    ) {
-      let error: NativeAccountMetadataPatch['lastQuotaRefreshError']
-      let clearedAt = -1
-      for (const batch of batches.values()) {
-        if (batch.login !== login) continue
-        for (const item of [
-          ...(batch.writing?.taken ?? []),
-          ...batch.pending,
-        ]) {
-          if (!isCurrent(item.receipt)) continue
+    /**
+     * Holds what is not saved yet. Take it before reading the runtime file: a
+     * failed check that is saved after that read would otherwise be missing
+     * from the file's older content and from the queue. The returned function
+     * gives a login's last failed check, of any version, from what was held
+     * and what has been queued since.
+     */
+    holdQuotaFailures() {
+      const held = unsaved()
+      return (
+        login: string,
+        isCurrent: (receipt: NativeCustodyReceipt) => boolean,
+      ) => {
+        let error: NativeAccountMetadataPatch['lastQuotaRefreshError']
+        let clearedAt = -1
+        for (const { login: owner, item } of [...held, ...unsaved()]) {
+          if (owner !== login || !isCurrent(item.receipt)) continue
           const next = item.patch.lastQuotaRefreshError
           if (next && (!error || next.checkedAt >= error.checkedAt))
             error = next
           clearedAt = Math.max(clearedAt, item.patch.quotaErrorClearedAt ?? -1)
         }
+        return error && error.checkedAt > clearedAt
+          ? structuredClone(error)
+          : undefined
       }
-      return error && error.checkedAt > clearedAt
-        ? structuredClone(error)
-        : undefined
     },
     enqueue(
       login: string,

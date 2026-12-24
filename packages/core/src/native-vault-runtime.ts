@@ -277,11 +277,12 @@ export interface NativeVaultRuntime {
     roster: NativeVaultRosterDocument | undefined,
     pin: NativeVaultPrimaryPin | undefined,
   ): string | undefined
-  pendingQuotaFailure(
+  /** Take it before reading the runtime file, then ask it for a login's failure. */
+  holdQuotaFailures(): (
     routeId: string,
     credentialId: string | undefined,
     accountIdentity: string | undefined,
-  ): NativeAccountMetadataPatch['lastQuotaRefreshError']
+  ) => NativeAccountMetadataPatch['lastQuotaRefreshError']
   /** Subscribe to one discovery loop; notifications contain no credential material. */
   watch(options: NativeVaultWatchOptions): NativeVaultWatch
   initializeSettings(): Promise<void>
@@ -1290,23 +1291,25 @@ export function createNativeVaultRuntime(
         return undefined
       return nativeVaultQuotaLineage({ credentialId, accountIdentity })
     },
-    pendingQuotaFailure(routeId, credentialId, accountIdentity) {
-      return usage.quotaFailure(
-        versionKey(routeId, credentialId, accountIdentity),
-        (receipt) => {
-          const route = issued.get(receipt)
-          return (
-            !!route &&
-            // The key names only the person, who can have two organizations.
-            !!accountIdentity &&
-            !!receipt.assertedAccountIdentity &&
-            sameAccount(receipt.assertedAccountIdentity, accountIdentity) &&
-            route.owner === custody &&
-            !custody.closed &&
-            route.generation === (custody.generation ?? 0)
-          )
-        },
-      )
+    holdQuotaFailures() {
+      const failureOf = usage.holdQuotaFailures()
+      return (routeId, credentialId, accountIdentity) =>
+        failureOf(
+          versionKey(routeId, credentialId, accountIdentity),
+          (receipt) => {
+            const route = issued.get(receipt)
+            return (
+              !!route &&
+              // The key names only the person, who can have two organizations.
+              !!accountIdentity &&
+              !!receipt.assertedAccountIdentity &&
+              sameAccount(receipt.assertedAccountIdentity, accountIdentity) &&
+              route.owner === custody &&
+              !custody.closed &&
+              route.generation === (custody.generation ?? 0)
+            )
+          },
+        )
     },
     watch(options) {
       check()
@@ -1612,7 +1615,7 @@ export function createNativeVaultRuntime(
       // reading the file, so that it can't be missing from both.
       const unsaved =
         row?.credentialId && row.accountIdentity
-          ? runtime.pendingQuotaFailure(
+          ? runtime.holdQuotaFailures()(
               row.routeId,
               row.credentialId,
               row.accountIdentity,
@@ -2306,8 +2309,7 @@ export function leaseNativeVaultRuntime(
     drainQuotaPublications: () =>
       waitForNativeUsageDrain(quotaObservations.drain()),
     quotaLineage: (...args) => use().quotaLineage(...args),
-    pendingQuotaFailure: (routeId, credentialId, accountIdentity) =>
-      use().pendingQuotaFailure(routeId, credentialId, accountIdentity),
+    holdQuotaFailures: () => use().holdQuotaFailures(),
     watch: (options) => {
       const watch = use().watch(options)
       watches.add(watch)

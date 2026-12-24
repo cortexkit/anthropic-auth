@@ -526,10 +526,10 @@ test('vault publication batch isolates the held failure and retry by account', a
   expect(receipt.recordVersion).toBe(t.receipt.recordVersion)
   expect(await t.timeout()).toMatchObject({ code: 'runtime-busy' })
   expect(
-    t.runtime.pendingQuotaFailure(main.routeId, t.receipt.credentialId, uuid),
+    t.runtime.holdQuotaFailures()(main.routeId, t.receipt.credentialId, uuid),
   ).toMatchObject({ status: 429 })
   expect(
-    t.runtime.pendingQuotaFailure(other.routeId, receipt.credentialId, uuid2),
+    t.runtime.holdQuotaFailures()(other.routeId, receipt.credentialId, uuid2),
   ).toBeUndefined()
 
   await t.lock.release()
@@ -657,7 +657,7 @@ test('vault publication batch exposes the newest held quota failure before writi
     const queued = Promise.all(publications)
     trackDetached(queued)
     expect(
-      f.runtime.pendingQuotaFailure(routeId, receipt.credentialId, uuid),
+      f.runtime.holdQuotaFailures()(routeId, receipt.credentialId, uuid),
     ).toMatchObject({ checkedAt: now + 100, status: 429 })
     held.release()
     expect(await inFlight).toBe(true)
@@ -813,7 +813,7 @@ test('vault usage overflow keeps pending quota and backoff ahead of recency patc
     trackDetached(quota)
     trackDetached(pending)
     expect(
-      f.runtime.pendingQuotaFailure(routeId, receipt.credentialId, uuid),
+      f.runtime.holdQuotaFailures()(routeId, receipt.credentialId, uuid),
     ).toEqual(error)
   } finally {
     held.release()

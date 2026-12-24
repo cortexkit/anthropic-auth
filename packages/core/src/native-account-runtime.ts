@@ -985,6 +985,10 @@ function buildNativeAccountRuntime(
     }
     const selectedPaths = mode === 'claustrum' ? vaultPaths : paths
     const selectedStore = mode === 'claustrum' ? vaultStore : store
+    // Failed checks leave these when they are saved, so take them before the
+    // file is read; see holdQuotaFailures.
+    const localQuotaErrors = new Map(pendingLocalQuotaErrors)
+    const vaultQuotaFailure = vault.holdQuotaFailures()
     const [read, settings, metadata] = await Promise.all([
       readNativePool(selectedStore.read()),
       readNativePoolSettings(selectedStore.readSettings()),
@@ -1053,9 +1057,11 @@ function buildNativeAccountRuntime(
       const vaultRouteId = account.id === 'main' ? primaryRouteId : account.id
       const heldError =
         mode === 'local'
-          ? lineage && pendingLocalQuotaErrors.get(lineage)
+          ? lineage &&
+            (pendingLocalQuotaErrors.get(lineage) ??
+              localQuotaErrors.get(lineage))
           : vaultRouteId
-            ? vault.pendingQuotaFailure(
+            ? vaultQuotaFailure(
                 vaultRouteId,
                 account.credentialId,
                 account.accountIdentity,

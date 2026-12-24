@@ -1,4 +1,4 @@
-import { expect } from 'bun:test'
+import { expect, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -566,6 +566,36 @@ for (const change of ['a renewed token', 'an added organization'] as const)
       recordVersion: 8,
     })
   })
+
+test('a failed check that is saved while the accounts are being read still counts', async () => {
+  const f = await vaultAccountFixture(deferCleanup, short)
+  const runtime = f.open()
+  await runtime.vault.refresh()
+  const work = (await account(runtime, workCredential)).id
+  const release = await holdSaves(f)
+  await expect(runtime.fetchQuota(work, failedUsage)).rejects.toThrow()
+
+  // The roster is read after the runtime file, so the save lands in between.
+  const readRoster = runtime.vault.read
+  const roster = spyOn(runtime.vault, 'read').mockImplementationOnce(
+    async () => {
+      expect(await savedEntry(f, workCredential)).not.toHaveProperty(
+        'lastQuotaRefreshError',
+      )
+      await release()
+      await runtime.drainQuotaPublications()
+      expect(await savedEntry(f, workCredential)).toHaveProperty(
+        'lastQuotaRefreshError',
+      )
+      return readRoster()
+    },
+  )
+  deferCleanup(() => roster.mockRestore())
+  expect(
+    (await account(runtime, workCredential)).lastQuotaRefreshError,
+  ).toMatchObject({ status: 500, retryCount: 1 })
+  expect(roster).toHaveBeenCalled()
+})
 
 for (const change of [
   'another account',
