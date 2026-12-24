@@ -15,6 +15,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - When a reply breaks off because of a connection problem, the message now names the cause, such as "Could not read the response (ECONNRESET)". Before, it said "Could not read fallback response", also when no fallback was involved. OpenCode 1 and Pi now try again after such a break, as they do without the plugin. Reported by @iceteaSA (#1118).
 - With `use_extra_usage` on: when the extra usage budget ends in the middle of a task and CortexKit uses a saved reset, the task now waits for it and goes on by itself, like any other task. Before, OpenCode 2 and Pi ended the task, and OpenCode 1 could move it to another login. The login is then used on its own limit, not on extra usage.
 - When CortexKit says that every Claude login is used up, the message now names the earliest reset that Claude gave, for example "The earliest reset is 16:44 UTC (in 57 min)."
+- OpenCode 2: when Claude refuses the request for a chat's title, that no longer shortens the wait of the task in the same chat, nor the other way round.
 
 ## 2.30.0
 

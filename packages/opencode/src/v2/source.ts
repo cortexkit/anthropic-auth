@@ -260,6 +260,13 @@ type ContinueSkipCode =
   | 'held'
   | 'no_offer'
 
+const REQUEST_KINDS: readonly RequestScope['kind'][] = [
+  'primary',
+  'compaction',
+  'title',
+  'generate',
+]
+
 const chainKey = (chain: RequestChain) => chain.hostRequestId ?? ''
 const refusalChoiceKey = (chain: RequestChain) =>
   JSON.stringify([chain.sessionID, chainKey(chain)])
@@ -740,7 +747,16 @@ export function createNativeAnthropicSource(
     string,
     StickyQuotaRefusalObservation<RoutingLogin>
   >()
+  // Local waits and their retry count belong to one kind of request. A title
+  // that is refused while the session's task waits must not end or replace the
+  // task's wait, nor the other way round.
+  const waitKey = (scope: Pick<RequestScope, 'sessionID' | 'kind'>) =>
+    JSON.stringify([scope.sessionID, scope.kind])
   const turnQuotaRetries = new StickyQuotaRetryCounter()
+  const forgetRetryCounts = (sessionID: string) => {
+    for (const kind of REQUEST_KINDS)
+      turnQuotaRetries.clear(waitKey({ sessionID, kind }))
+  }
   const turnIds = new Map<string, string>()
   const isMainStep = (
     input: Pick<
@@ -757,7 +773,7 @@ export function createNativeAnthropicSource(
     account: NativeAccountView,
   ) => ({
     counter: turnQuotaRetries,
-    sessionId: input.sessionID,
+    sessionId: waitKey(input),
     turnId: turnIds.get(input.sessionID) ?? input.kind,
     accountId: account.id,
   })
@@ -1547,7 +1563,7 @@ export function createNativeAnthropicSource(
     now: number,
     forAdmission = false,
   ) => {
-    const held = grantedHolds.get(scope.sessionID)
+    const held = grantedHolds.get(waitKey(scope))
     return (
       held?.accountId === account.id &&
       held.untilMs !== undefined &&
@@ -1634,7 +1650,7 @@ export function createNativeAnthropicSource(
       login,
       reservation?.attemptId,
     ) ||
-    (grantedHolds.get(scope.sessionID)?.login === login &&
+    (grantedHolds.get(waitKey(scope))?.login === login &&
       hasGrantedHold(scope, account, now, true))
   const confirmedBlocker = (
     scope: RequestScope & RequestChain,
@@ -1743,7 +1759,7 @@ export function createNativeAnthropicSource(
     holdUntil?: number,
   ) => {
     if (holdUntil !== undefined) {
-      grantedHolds.set(scope.sessionID, {
+      grantedHolds.set(waitKey(scope), {
         accountId: account.id,
         accountIdentity: account.accountIdentity,
         login: confirmedRefusalLogin(account),
@@ -1753,7 +1769,7 @@ export function createNativeAnthropicSource(
     }
     const blocker = confirmedBlocker(scope, account, modelID, true)
     if (blocker)
-      grantedHolds.set(scope.sessionID, {
+      grantedHolds.set(waitKey(scope), {
         accountId: account.id,
         accountIdentity: account.accountIdentity,
         login: confirmedRefusalLogin(account),
@@ -2253,10 +2269,10 @@ export function createNativeAnthropicSource(
     // decisions: a later refusal of that send is judged afresh.
     const current = reservationFor(input)
     const reservation = current?.sent ? undefined : current
-    const held = reservation ?? grantedHolds.get(input.sessionID)
+    const held = reservation ?? grantedHolds.get(waitKey(input))
     const waitUntil = reservation
       ? reservation.routingWaitUntilMs
-      : grantedHolds.get(input.sessionID)?.untilMs
+      : grantedHolds.get(waitKey(input))?.untilMs
     if (
       input.phase !== 'retry' ||
       refused?.limit.status !== 429 ||
@@ -3357,7 +3373,7 @@ export function createNativeAnthropicSource(
             return startRateLimitHold(
               input.sessionID,
               failure.turnDelayMs,
-              turnQuotaRetries.attempt(input.sessionID),
+              turnQuotaRetries.attempt(waitKey(input)),
             )
           if (refusedLogin) removeLogin(input, refusedLogin)
           if (refused) oauth.splice(oauth.indexOf(refused), 1)
@@ -3544,14 +3560,14 @@ export function createNativeAnthropicSource(
             if (selected) {
               persistStreakMigration(account)
               if (selected.migrated && retainMs === undefined)
-                turnQuotaRetries.clear(input.sessionID)
+                turnQuotaRetries.clear(waitKey(input))
               selectLogin(account)
               rememberRoutingChoice(input, advice)
               if (reopened) {
                 // The login's old limits still stand in this host's records.
                 // Reserve one send past them, as after a hold from routing.
                 rememberReopened(input, account)
-                grantedHolds.delete(input.sessionID)
+                grantedHolds.delete(waitKey(input))
                 reserve(input, {
                   accountId: account.id,
                   accountIdentity: account.accountIdentity,
@@ -3572,7 +3588,7 @@ export function createNativeAnthropicSource(
                 const routingWaitUntilMs =
                   Date.now() + advice.hold.retry_after_ms
                 // The routing hold replaces any local hold this session had.
-                grantedHolds.delete(input.sessionID)
+                grantedHolds.delete(waitKey(input))
                 reserve(input, {
                   accountId: account.id,
                   accountIdentity: account.accountIdentity,
@@ -3651,10 +3667,10 @@ export function createNativeAnthropicSource(
         // another one.
         if (
           input.rerouteFrom &&
-          grantedHolds.get(input.sessionID)?.accountId ===
+          grantedHolds.get(waitKey(input))?.accountId ===
             input.rerouteFrom.accountId
         )
-          grantedHolds.delete(input.sessionID)
+          grantedHolds.delete(waitKey(input))
         if (proved?.holdUntilMs !== undefined) {
           const account = snapshot.accounts.find(
             (row) => isLastRefuser(row) && sameAccount(row, proved.account),
@@ -3752,7 +3768,7 @@ export function createNativeAnthropicSource(
               },
               (accountId, untilMs) => {
                 const account = oauth.find((row) => row.id === accountId)
-                grantedHolds.set(input.sessionID, {
+                grantedHolds.set(waitKey(input), {
                   accountId,
                   accountIdentity: account?.accountIdentity,
                   untilMs,
@@ -3915,7 +3931,7 @@ export function createNativeAnthropicSource(
               (input.rerouteFrom &&
                 selected.accountId !== input.rerouteFrom.accountId)
             )
-              turnQuotaRetries.clear(input.sessionID)
+              turnQuotaRetries.clear(waitKey(input))
             const account = routes.find((row) => row.id === selected.accountId)
             if (account) {
               persistStreakMigration(account)
@@ -4781,7 +4797,7 @@ export function createNativeAnthropicSource(
       const bodyOptions = options.requestOptions(input, snapshot)
       const turnId = bodyOptions.billingLineage?.promptId
       if (turnId && turnIds.get(input.sessionID) !== turnId) {
-        turnQuotaRetries.clear(input.sessionID)
+        turnQuotaRetries.clear(waitKey(input))
         turnIds.set(input.sessionID, turnId)
       }
       const state = states.get(input.provenance)
@@ -5627,7 +5643,7 @@ export function createNativeAnthropicSource(
       else if (reportFailure) await raceWithSignal(signal, reportFailure)
     },
     forgetTurn(sessionID) {
-      turnQuotaRetries.clear(sessionID)
+      forgetRetryCounts(sessionID)
       turnIds.delete(sessionID)
       for (const [key, scope] of paidScopes)
         if (scope.sessionID === sessionID) paidScopes.delete(key)
@@ -5653,7 +5669,8 @@ export function createNativeAnthropicSource(
       servedTurns.delete(sessionID)
       removedLogins.delete(sessionID)
       reopenedLogins.delete(sessionID)
-      grantedHolds.delete(sessionID)
+      for (const kind of REQUEST_KINDS)
+        grantedHolds.delete(waitKey({ sessionID, kind }))
       routingReservations.delete(sessionID)
       routingChoices.delete(sessionID)
       paidChoices.delete(sessionID)
@@ -5688,7 +5705,7 @@ export function createNativeAnthropicSource(
       // Resetting the session's routing also returns the logins its requests
       // removed. It does not end the run or reopen failed paid keys.
       stickyQuotaRefusals.clear(sessionID)
-      turnQuotaRetries.clear(sessionID)
+      forgetRetryCounts(sessionID)
       turnIds.delete(sessionID)
       removedLogins.delete(sessionID)
       await routerFor(await runtime.read()).clear(sessionID)

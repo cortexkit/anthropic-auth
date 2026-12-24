@@ -16686,6 +16686,26 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     }
   })
 
+  test('local: a refused title does not use up the same-account retries of its task', async () => {
+    const { host } = await localSticky()
+    const held = { retry: true, delay: 60_000 }
+    const title = {
+      ...scope,
+      kind: 'title',
+      agent: 'title',
+    } as unknown as typeof scope
+    const refuse = async (input: typeof scope) => {
+      const request = await host.send(input)
+      await host.response(request, 429, input, { 'retry-after': '432000' })
+      return host.retry(true, input)
+    }
+    expect(await refuse(scope)).toEqual(held)
+    expect(await refuse(title)).toEqual(held)
+    expect(await refuse(title)).toEqual(held)
+    expect(await refuse(scope)).toEqual(held)
+    expect(await refuse(scope)).toEqual({ retry: true, delay: 1234 })
+  })
+
   test('vault: a session pinned to a freshly exhausted account moves to the other account', async () => {
     const fixture = await vaultWithFallback()
     const native = source(fixture.runtime, fixture.paths)
