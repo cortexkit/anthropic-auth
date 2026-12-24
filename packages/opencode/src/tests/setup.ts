@@ -21,6 +21,22 @@ beforeEach(() => {
 })
 
 const nativeFetch = globalThis.fetch
+
+/** Trust the test server's issuing authority while still verifying its certificate. */
+export function fetchLoopbackWithCa(
+  url: URL,
+  init?: Parameters<typeof nativeFetch>[1],
+  ca?: string,
+) {
+  assertLoopback(url)
+  return nativeFetch(url, {
+    ...init,
+    redirect: 'error',
+    keepalive: false,
+    tls: { rejectUnauthorized: true, ...(ca !== undefined && { ca }) },
+  })
+}
+
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 const CROSS_ORIGIN_CREDENTIAL_HEADERS = [
   'authorization',

@@ -30,6 +30,7 @@ import {
   CustodyTombstoneRefreshError,
   isCustodyTombstoneValue,
 } from './claustrum.ts'
+import { certificateErrorCode } from './error-summary.ts'
 import {
   nativeAccountCanServe,
   nativeLocalRowAwaitsTornWrite,
@@ -136,6 +137,7 @@ export interface NativeRefreshFailure {
   classification: 'transient' | 'invalid-grant' | 'permanent'
   status?: number
   retryAfter?: number
+  certificateCode?: string
 }
 
 /**
@@ -436,12 +438,14 @@ function failureOf(error: Error): NativeRefreshFailure {
         : {}),
     }
   }
+  const certificateCode = certificateErrorCode(cause)
   return {
     kind,
     classification:
-      kind === 'provider' && isTransientNetworkError(cause)
+      kind === 'provider' && (certificateCode || isTransientNetworkError(cause))
         ? 'transient'
         : 'permanent',
+    ...(certificateCode && { certificateCode }),
   }
 }
 
@@ -1302,6 +1306,7 @@ export function createNativeRefreshCoordinator(
             !request.signal?.aborted &&
             failure.kind === 'provider' &&
             failure.classification === 'transient' &&
+            !failure.certificateCode &&
             failure.status !== 429 &&
             attempt < NATIVE_REFRESH_MAX_ATTEMPTS
           ) {

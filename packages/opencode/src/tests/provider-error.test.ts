@@ -29,6 +29,7 @@ import { createOpencodeClient, type Provider } from '@opencode-ai/sdk'
 import { $, type ServerWebSocket } from 'bun'
 import { nativeQuotaCodec } from '../../../core/src/native-quota-codec.ts'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
+import { httpsCertificateFixture } from '../../../core/src/tests/https-certificate-fixture.ts'
 import type { TestGate } from '../../../core/src/tests/test-lifetime.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
@@ -38,6 +39,7 @@ import {
   NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
 } from '../transform.ts'
 import { getPluginTestHandles } from './plugin-test-handles'
+import { fetchLoopbackWithCa } from './setup.ts'
 
 // Provider errors can repeat the credential a send used. These tests drive the
 // OpenCode 1 plugin's own request handler with synthetic accounts and check
@@ -2149,6 +2151,51 @@ test('OC1 scrubbed transport errors keep the name and network code retry handlin
     causeCode: undefined,
     scrubbed: true,
   })
+})
+
+test('OC1 sends once when the HTTPS certificate is untrusted and uses the same login once trusted', async () => {
+  const { owner, client, state } = await vaultFixture()
+  const requests: string[] = []
+  const { server, ca } = await httpsCertificateFixture(
+    owner.directory,
+    (request) => {
+      requests.push(request.headers.get('authorization') ?? '')
+      return eventStream(healthy('trusted again'))
+    },
+  )
+  lifetimes.deferCleanup(() => server.stop(true))
+  const plugin = await createPlugin(owner, client)
+  let trusted = false
+  const attempts: string[] = []
+  owner.network.current = async (_url, init) => {
+    attempts.push(authorizationOf(init))
+    return fetchLoopbackWithCa(server.url, init, trusted ? ca : undefined)
+  }
+  const sessionId = 'oc1-certificate'
+  const failure = await sendNative(owner, plugin, sessionId).catch(
+    (error: unknown) => error,
+  )
+  expect(failure).toBeInstanceOf(Error)
+  expect(failure).toHaveProperty(
+    'message',
+    "This computer's network checks HTTPS with a certificate that OpenCode doesn't trust. Set NODE_EXTRA_CA_CERTS to your company's root certificate file and restart OpenCode. (UNABLE_TO_VERIFY_LEAF_SIGNATURE)",
+  )
+  expect(failure).toHaveProperty('name', 'Error')
+  expect(failure).not.toHaveProperty('code')
+  expect(failure).not.toHaveProperty('cause')
+  expect(attempts).toEqual([`Bearer ${vaultAccess(1)}`])
+  expect(requests).toEqual([])
+  expect(state.reports).toEqual([])
+
+  trusted = true
+  const response = await sendNative(owner, plugin, sessionId)
+  expect(await response.text()).toContain('trusted again')
+  expect(attempts).toEqual([
+    `Bearer ${vaultAccess(1)}`,
+    `Bearer ${vaultAccess(1)}`,
+  ])
+  expect(requests).toEqual([`Bearer ${vaultAccess(1)}`])
+  expect(state.reports).toEqual([])
 })
 
 test('a scrubbed AI SDK APICallError keeps the fields its retry and rate-limit handling read', () => {

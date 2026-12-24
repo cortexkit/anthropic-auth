@@ -25,7 +25,9 @@ import type { ScopedInventoryRow } from '@cortexkit/claustrum-client'
 import { mutateVaultRoster } from '@cortexkit/common-auth/claustrum'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import type { Api, Context, Model } from '@earendil-works/pi-ai'
+import { isRetryableAssistantError } from '@earendil-works/pi-ai/compat'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
+import { httpsCertificateFixture } from '../../../core/src/tests/https-certificate-fixture.ts'
 import type { TestGate } from '../../../core/src/tests/test-lifetime.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { forgetPiLaneStarts, queuePiLaneStart } from '../lane-start.ts'
@@ -325,6 +327,62 @@ async function run(sessionId: string) {
   }
   const result = await stream.result()
   return { result, deltas, errors }
+}
+
+for (const runtime of ['Bun HTTPS', 'Node error shape'] as const) {
+  test(`Pi sends once for an untrusted certificate (${runtime}) and keeps the login`, async () => {
+    const { directory, storagePath } = await ownDirectory('pi-certificate-')
+    await saveNativePiFixture({ version: 1, accounts: [] }, storagePath, {
+      mainAccess: MAIN_ACCESS,
+    })
+    const requests: string[] = []
+    const { server, ca } = await httpsCertificateFixture(
+      directory,
+      (request) => {
+        requests.push(request.headers.get('authorization') ?? '')
+        return eventStream(healthy('trusted again'))
+      },
+    )
+    deferCleanup(() => server.stop(true))
+    let trusted = false
+    const attempts: string[] = []
+    useFetch(async (url, init) => {
+      if (!new URL(url).pathname.endsWith('/v1/messages'))
+        throw new Error('Unexpected non-model fetch in this test')
+      attempts.push(authorizationOf(init))
+      // Bun runs this test. Simulate Node's nested cause over the same Pi path.
+      if (!trusted && runtime === 'Node error shape')
+        throw new TypeError('fetch failed', {
+          cause: Object.assign(
+            new Error('private proxy address in runtime error'),
+            {
+              code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+            },
+          ),
+        })
+      return originalFetch(server.url, {
+        ...init,
+        tls: { rejectUnauthorized: true, ...(trusted && { ca }) },
+      })
+    })
+    const sessionId = 'pi-certificate'
+    const failed = await run(sessionId)
+    const message =
+      "This computer's network checks HTTPS with a certificate that Pi doesn't trust. Set NODE_EXTRA_CA_CERTS to your company's root certificate file and restart Pi. (UNABLE_TO_VERIFY_LEAF_SIGNATURE)"
+    expect(failed.result.errorMessage).toBe(message)
+    expect(failed.result.stopReason).toBe('error')
+    expect(failed.errors).toEqual([message])
+    expect(isRetryableAssistantError(failed.result)).toBe(false)
+    expect(attempts).toEqual([`Bearer ${MAIN_ACCESS}`])
+    expect(requests).toEqual([])
+
+    trusted = true
+    const recovered = await run(sessionId)
+    expect(recovered.deltas.join('')).toBe('trusted again')
+    expect(recovered.errors).toEqual([])
+    expect(attempts).toEqual([`Bearer ${MAIN_ACCESS}`, `Bearer ${MAIN_ACCESS}`])
+    expect(requests).toEqual([`Bearer ${MAIN_ACCESS}`])
+  })
 }
 
 async function expectError(

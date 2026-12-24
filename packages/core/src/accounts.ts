@@ -11,6 +11,11 @@ import {
   CLAUDE_CODE_VERSION,
   DEFAULT_CACHE_1H_MODE,
 } from './constants.ts'
+import {
+  certificateErrorReason,
+  safeCertificateError,
+  savedCertificateErrorReason,
+} from './error-summary.ts'
 import { clampHostRetryMs } from './host-retry.ts'
 import type { LogLevel } from './logger.ts'
 import { isTransientNetworkError } from './network-errors.ts'
@@ -752,12 +757,13 @@ export function buildRefreshOperationError(input: {
       ? (input.previous?.retryCount ?? 0)
       : 0
   const retryCount = previousRetryCount + 1
+  const certificate = certificateErrorReason(input.error)
   const retryAfterFromError = (input.error as { retryAfter?: unknown })
     .retryAfter
   let delay: number
   if (typeof retryAfterFromError === 'number' && retryAfterFromError > 0) {
     delay = retryAfterFromError * 1000
-  } else if (isTransientNetworkError(input.error)) {
+  } else if (certificate || isTransientNetworkError(input.error)) {
     delay = MIN_REFRESH_RETRY_DELAY_MS
   } else if (isTransientRefreshError(input.error)) {
     delay = Math.min(
@@ -772,7 +778,7 @@ export function buildRefreshOperationError(input: {
     typeof statusFromError === 'number' && Number.isFinite(statusFromError)
       ? statusFromError
       : undefined
-  const message = formatErrorMessage(input.error)
+  const message = certificate ?? formatErrorMessage(input.error)
   // A token is permanently dead ONLY on 400 invalid_grant. The OAuth spec allows
   // other 400s (invalid_client / invalid_request / unsupported_grant_type) that
   // re-login does NOT fix — those must stay permanent=false so they are not
@@ -864,6 +870,8 @@ export function refreshBackoffActive(
  */
 function backoffReason(error: AccountOperationError, unknown: string): string {
   if (error.permanent === true) return 'the login was refused'
+  const certificate = savedCertificateErrorReason(error.message)
+  if (certificate) return certificate
   const status =
     error.status ?? Number(/ failed: (\d{3})\b/.exec(error.message)?.[1])
   if (Number.isInteger(status) && status >= 100 && status <= 599)
@@ -923,7 +931,8 @@ export function buildQuotaOperationError(input: {
       )
     : NON_TRANSIENT_QUOTA_RETRY_DELAY_MS
   return {
-    message: formatErrorMessage(input.error),
+    message:
+      certificateErrorReason(input.error) ?? formatErrorMessage(input.error),
     checkedAt: input.now,
     nextRetryAt: input.now + delay,
     retryCount,
@@ -1715,7 +1724,9 @@ export async function fetchOAuthQuotaSnapshot(input: {
         'User-Agent': `claude-code/${CLAUDE_CODE_VERSION}`,
       },
     }),
-  )
+  ).catch((error) => {
+    throw safeCertificateError(error) ?? error
+  })
 
   if (!response.ok) {
     const body = await raceWithSignal(signal, () => response.text()).catch(

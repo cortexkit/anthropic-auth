@@ -1539,6 +1539,7 @@ function buildNativeAccountRuntime(
               input.observation.status === 'failed' &&
               failure?.kind === 'provider' &&
               failure.classification === 'transient' &&
+              !failure.certificateCode &&
               failure.status !== 429 &&
               !input.observation.persisted &&
               !input.observation.committed &&

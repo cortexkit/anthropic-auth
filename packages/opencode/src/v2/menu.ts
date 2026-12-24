@@ -7,6 +7,7 @@ import {
   buildPrimeStatusSummary,
   type CacheKeepSessionRegistry,
   CLAUSTRUM_OPENCODE_ENROLLMENT_NAME,
+  certificateFailure,
   claudeGatewayStatusNotes,
   effectiveRelayTransport,
   exchange,
@@ -258,9 +259,15 @@ export function createNativeMenuCapabilities(options: {
           login.auth.verifier,
           login.auth.redirectUri,
           login.auth.state,
-        )
+        ).catch((error) => {
+          const certificate = certificateFailure(error, 'OpenCode')
+          if (!certificate) throw error
+          return { type: 'certificate' as const, text: certificate.message }
+        })
         login.active.signal.throwIfAborted()
         options.signal?.throwIfAborted()
+        if (result.type === 'certificate')
+          return { ok: false, text: result.text }
         if (closed || result.type !== 'success')
           return { ok: false, text: 'OAuth sign-in did not complete.' }
         await runtime.loginOAuth({
@@ -331,6 +338,11 @@ export function createNativeMenuCapabilities(options: {
             runtime.fetchQuota(account.id, undefined, options.signal),
           ),
         )
+        for (const result of results) {
+          if (result.status !== 'rejected') continue
+          const certificate = certificateFailure(result.reason, 'OpenCode')
+          if (certificate) return { ok: false, text: certificate.message }
+        }
         const ok = results.every((result) => result.status === 'fulfilled')
         return {
           ok,

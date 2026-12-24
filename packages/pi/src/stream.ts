@@ -28,6 +28,7 @@ import {
   CLAUDE_CODE_IDENTITY,
   type ClaudeCodeIdentity,
   cacheDiagnosticsMessageId,
+  certificateFailure,
   chooseExhaustedWindow,
   claudeGatewayHeaderValues,
   claudeGatewayModelUrl,
@@ -3016,7 +3017,8 @@ async function sendAnthropicRequestAttempt(
           primeSignal.reason === deadline.reason
         )
           options.prime?.onDispatched?.(primeSignal)
-        if (billing) reportAnthropicBillingFailure(billing)
+        if (billing && !certificateFailure(error, 'Pi'))
+          reportAnthropicBillingFailure(billing)
         markPiSendFailure(error)
         throw error
       }
@@ -5569,6 +5571,7 @@ async function executeWithFallback(
       } catch (error) {
         const kept = accountView(route.id)
         if (
+          certificateFailure(error, 'Pi') ||
           route.id !== keptAccountId ||
           !kept ||
           sdkWarm ||
@@ -6854,14 +6857,17 @@ export function streamCortexKitAnthropic(
       failThread?.()
       for (const block of output.content as Block[]) delete block.index
       output.stopReason = options?.signal?.aborted ? 'aborted' : 'error'
+      // Pi bases host retries on the assistant's error text, so never pass on
+      // Node's "fetch failed" for a certificate rejection.
       output.errorMessage =
-        output.stopReason === 'error' &&
+        certificateFailure(error, 'Pi')?.message ??
+        (output.stopReason === 'error' &&
         isNativeTransientAccountError(error) &&
         error.poolRead
           ? 'Anthropic account service unavailable while an update is in progress; retry the request'
           : error instanceof Error
             ? error.message
-            : String(error)
+            : String(error))
       stream.push({ type: 'error', reason: output.stopReason, error: output })
       stream.end()
     } finally {

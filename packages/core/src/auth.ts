@@ -8,6 +8,7 @@ import {
   REFRESH_SCOPE,
   TOKEN_URL,
 } from './constants.ts'
+import { safeCertificateError } from './error-summary.ts'
 import { logger } from './logger.ts'
 import { isTransientNetworkError } from './network-errors.ts'
 import { generatePKCE } from './pkce.ts'
@@ -178,6 +179,8 @@ export async function refreshClaudeOAuthToken(input: {
       }
     } catch (error) {
       if (error instanceof ClaudeOAuthRefreshError) throw error
+      const certificate = safeCertificateError(error)
+      if (certificate) throw certificate
       if (attempt < maxRetries && isTransientNetworkError(error)) continue
       throw error
     }
@@ -295,7 +298,7 @@ async function exchangeCode(
     }
   } catch (error) {
     if (signal.aborted) return { type: 'failed' }
-    throw error
+    throw safeCertificateError(error) ?? error
   }
 }
 

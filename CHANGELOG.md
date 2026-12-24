@@ -11,7 +11,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - With the credential vault, a usage reading or a failed usage check is no longer lost when the vault renews a login's token, or adds the organization to its account id, just before it is saved. Before, a message could be refused although a login was free.
 - Pi: a message is no longer refused, or sent into a wait, when a login that Claude refused earlier gets room again while the message is being handled. That login now takes the message. Before, only the next message used it.
 - OpenCode 2: when a reply loses its connection, it is now asked for again after every loss, not only after the first, as long as each part brought new output. A connection that breaks after the end of a reply no longer starts the reply again. The same Claude login finishes the reply. Another one takes over only when Claude says that the first one's limit is used up until a reset, also when the cut reply itself used up that limit. If no login is free, the message names the reset.
-- Updated common-auth to 0.79.0.
+- Updated common-auth to 0.80.0.
 - When a reply breaks off because of a connection problem, the message now names the cause, such as "Could not read the response (ECONNRESET)". Before, it said "Could not read fallback response", also when no fallback was involved. OpenCode 1 and Pi now try again after such a break, as they do without the plugin. Reported by @iceteaSA (#1118).
 - With `use_extra_usage` on: when the extra usage budget ends in the middle of a task and CortexKit uses a saved reset, the task now waits for it and goes on by itself, like any other task. Before, OpenCode 2 and Pi ended the task, and OpenCode 1 could move it to another login. The login is then used on its own limit, not on extra usage.
 - When CortexKit says that every Claude login is used up, the message now names the earliest reset that Claude gave, for example "The earliest reset is 16:44 UTC (in 57 min)."
@@ -20,6 +20,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - Subscription requests now follow Claude Code 2.1.358 instead of 2.1.302. After the update, Claude may write each running chat's prompt cache once more.
 - Within a conversation, follow-up requests no longer repeat the system prompt and the tool list, as in Claude Code. In a real session that is often more than 100 KB less to upload on every step, so replies start sooner on a slow connection.
 - OpenCode 2: when a chat is being compacted while its task is still running, the two no longer disturb each other's retries after Claude refuses one of them. Before, the task could stop in the middle, or go back to a login that had just refused it.
+- When OpenCode 1 or Pi can't trust an HTTPS certificate, the request now tells you what to fix instead of trying again. Sign-in, refresh and usage checks also name certificate errors.
 
 ## 2.30.0
 

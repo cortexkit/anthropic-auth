@@ -1,4 +1,9 @@
 export {
+  type CertificateFailure,
+  type CertificateProblem,
+  certificateFailure,
+} from '@cortexkit/common-auth/certificates'
+export {
   connectVaultHost,
   VAULT_HOST_CONNECT_REFUSAL,
   VAULT_HOST_STATUS,

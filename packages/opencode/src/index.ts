@@ -60,6 +60,7 @@ import {
   cacheDiagnosticsMessageId,
   cacheKeepAccountMatches,
   catalogTrustRefusalResponse,
+  certificateFailure,
   clampHostRetryMs,
   claudeGatewayHeaderValues,
   claudeGatewayModelUrl,
@@ -2367,6 +2368,13 @@ const anthropicAuthPlugin = async (
             : intent,
       })
       if (authorization.status !== 'usable') {
+        if (
+          authorization.status === 'failed' &&
+          authorization.failure.certificateCode
+        )
+          throw Object.assign(new Error('Claude OAuth certificate error'), {
+            code: authorization.failure.certificateCode,
+          })
         if (intent === 'cachekeep') {
           const refusal = nativeLocalAccountRefusal(authorization)
           if (refusal) throw refusal
@@ -5965,12 +5973,14 @@ const anthropicAuthPlugin = async (
           updatedStorage ?? createEmptyStorage(),
         )
         return { text: `OAuth account added.`, accounts }
-      } catch {
+      } catch (error) {
         const accounts = buildAccountList(
           (await loadAccounts(accountStoragePath)) ?? createEmptyStorage(),
         )
         return {
-          text: 'OAuth exchange failed due to a network error. Please try again.',
+          text:
+            certificateFailure(error, 'OpenCode')?.message ??
+            'OAuth exchange failed due to a network error. Please try again.',
           accounts,
         }
       } finally {
@@ -7268,6 +7278,7 @@ const anthropicAuthPlugin = async (
             )
           } catch (error) {
             if (error instanceof NativeUnsupportedCredentialError) throw error
+            if (certificateFailure(error, 'OpenCode')) throw error
             // Main is still being saved by another writer: retry the request
             // rather than treat main as unavailable and route elsewhere.
             if (isNativeTransientAccountError(error)) throw error
@@ -7326,6 +7337,8 @@ const anthropicAuthPlugin = async (
                   )
                   denied = undefined
                 } catch (retryError) {
+                  if (certificateFailure(retryError, 'OpenCode'))
+                    throw retryError
                   if (isNativeTransientAccountError(retryError))
                     throw retryError
                   if (retryError instanceof NativeModelPolicyError)
@@ -9027,7 +9040,8 @@ const anthropicAuthPlugin = async (
                     if (error === replan) throw error
                     const safe = scope.redactError(error)
                     scope.dispose()
-                    if (billing) reportAnthropicBillingFailure(billing)
+                    if (billing && !certificateFailure(error, 'OpenCode'))
+                      reportAnthropicBillingFailure(billing)
                     throw safe
                   }
                   const dispatch =
@@ -9524,6 +9538,7 @@ const anthropicAuthPlugin = async (
                 try {
                   replacement = await authorizePhysical(rejectedAccess)
                 } catch (error) {
+                  if (certificateFailure(error, 'OpenCode')) throw error
                   nativeLocalRefreshFailures.set(response, error)
                 }
                 if (replacement && replacement.accessToken !== rejectedAccess) {
@@ -10565,6 +10580,11 @@ const anthropicAuthPlugin = async (
                   return fetch(input, init, refusal, choseAgain)
                 })
               } catch (error) {
+                const certificate = certificateFailure(error, 'OpenCode')
+                // OpenCode retries an ECONNRESET or a message such as "fetch
+                // failed", including on otherwise final errors. Only pass on
+                // the fixed sentence, not the runtime's code, cause or name.
+                if (certificate) throw new Error(certificate.message)
                 if (!(error instanceof CatalogTrustRefusal)) throw error
                 const response = catalogTrustRefusalResponse(error)
                 localInvalidRequestResponses.add(response)
@@ -12063,6 +12083,7 @@ const anthropicAuthPlugin = async (
                         const unsentKept = !!kept && !sentRequests.has(trace)
                         if (
                           init?.signal?.aborted ||
+                          certificateFailure(error, 'OpenCode') ||
                           (!unsentKept && !isAdvisedCredentialFailure(error))
                         ) {
                           init?.signal?.throwIfAborted()
@@ -13407,6 +13428,7 @@ const anthropicAuthPlugin = async (
                     init?.signal?.throwIfAborted()
                     if (
                       stickyRouteSelected ||
+                      certificateFailure(error, 'OpenCode') ||
                       isNativeTransientAccountError(error) ||
                       (error instanceof NativeCredentialUnavailableError &&
                         error.validationRetryAt !== undefined)
@@ -13554,6 +13576,7 @@ const anthropicAuthPlugin = async (
                     trace.mark('fallback_first_error', {
                       ...errorSummary(error),
                     })
+                    if (certificateFailure(error, 'OpenCode')) throw error
                     // A fallback still being saved by another writer must not
                     // be replaced by main for this request.
                     init?.signal?.throwIfAborted()
@@ -13692,6 +13715,7 @@ const anthropicAuthPlugin = async (
                       )
                       return wrapResponse(response)
                     } catch (error) {
+                      if (certificateFailure(error, 'OpenCode')) throw error
                       const fallbackAccounts = replayableRequest
                         ? await getRoutableFallbackAccounts(storage, {
                             modelId: requestModelId,
@@ -14023,6 +14047,7 @@ const anthropicAuthPlugin = async (
                     trace.mark('main_quota_for_routing_error', {
                       ...errorSummary(error),
                     })
+                    if (certificateFailure(error, 'OpenCode')) throw error
                     // A fallback still being saved by another writer must not
                     // be replaced by main for this request.
                     init?.signal?.throwIfAborted()

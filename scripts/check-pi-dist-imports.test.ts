@@ -223,6 +223,36 @@ describe('Pi dist host-import guard', () => {
       },
     )
   })
+
+  test('the Pi dist scan rejects undeclared packages even when their import can resolve in the workspace', async () => {
+    await withModules(
+      {
+        'index.js': `
+          import { certificateFailure } from '@cortexkit/anthropic-auth-core'
+          import { readFile } from 'fs/promises'
+          import { tmpdir } from 'node:os'
+          export { load } from './nested/runtime.js'
+        `,
+        'nested/runtime.js': 'export const load = () => undefined',
+      },
+      async (root) => {
+        await expect(verifyPiDistRuntimeImports(root)).resolves.toContain(
+          '2 files',
+        )
+        const certificate = '@cortexkit/common-auth/certificates'
+        for (const source of [
+          `import { certificateFailure } from '${certificate}'`,
+          `export * from '${certificate}'`,
+          `export const load = () => import('${certificate}')`,
+        ]) {
+          await writeFile(join(root, 'nested/runtime.js'), source)
+          await expect(verifyPiDistRuntimeImports(root)).rejects.toThrow(
+            `nested/runtime.js: runtime import '${certificate}' is not in Pi's dependencies or peerDependencies`,
+          )
+        }
+      },
+    )
+  })
 })
 
 const AGENT_DIR = `import { getAgentDir } from '@earendil-works/pi-coding-agent'`

@@ -1,5 +1,6 @@
 import { constants as osConstants } from 'node:os'
 import { types as utilTypes } from 'node:util'
+import { certificateFailure } from '@cortexkit/common-auth/certificates'
 import { transientNetworkErrorCode } from './network-errors.ts'
 
 /**
@@ -251,11 +252,52 @@ function dataField(target: object, key: string, chain: boolean): unknown {
 export function isAllowedErrorCode(value: unknown): value is string {
   return (
     typeof value === 'string' &&
-    (ERROR_CODES.has(value) || Object.hasOwn(osConstants.errno, value))
+    (ERROR_CODES.has(value) ||
+      Object.hasOwn(osConstants.errno, value) ||
+      certificateFailure({ code: value }, 'OpenCode') !== undefined)
   )
 }
 
+export function certificateErrorCode(error: unknown): string | undefined {
+  // Check the error and up to three causes without invoking getters or proxy traps.
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof error !== 'object' || error === null || utilTypes.isProxy(error))
+      return undefined
+    const failure = certificateFailure(
+      { code: dataField(error, 'code', false) },
+      'OpenCode',
+    )
+    if (failure) return failure.code
+    error = dataField(error, 'cause', false)
+  }
+  return undefined
+}
+
+export type CertificateErrorReason = `a certificate error (${string})`
+
+export function certificateErrorReason(
+  error: unknown,
+): CertificateErrorReason | undefined {
+  const code = certificateErrorCode(error)
+  return code ? `a certificate error (${code})` : undefined
+}
+
+export function savedCertificateErrorReason(
+  message: string,
+): string | undefined {
+  const code = /^a certificate error \(([A-Z_]+)\)$/.exec(message)?.[1]
+  return certificateErrorReason({ code })
+}
+
+export function safeCertificateError(error: unknown): Error | undefined {
+  const code = certificateErrorCode(error)
+  if (code)
+    return Object.assign(new Error(`a certificate error (${code})`), { code })
+}
+
 function safeCode(error: object): string {
+  const certificate = certificateErrorCode(error)
+  if (certificate) return certificate
   const rawCode = dataField(error, 'code', false)
   if (isAllowedErrorCode(rawCode)) return rawCode
   const rawStatus =
@@ -321,6 +363,8 @@ export function errorReason(
   error: unknown,
   reason = 'operation failed',
 ): string {
+  const certificate = certificateErrorReason(error)
+  if (certificate) return `${reason}: ${certificate}`
   const summary = errorSummary(error)
   // The plain class name tells a reader nothing beyond "an error".
   if (summary.name === 'Error') summary.name = 'unknown'

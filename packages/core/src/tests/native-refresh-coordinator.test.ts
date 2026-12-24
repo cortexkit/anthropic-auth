@@ -2705,6 +2705,16 @@ for (const [name, cause, expectedCalls, classification] of [
     1,
     'permanent',
   ],
+  [
+    'Node certificate error keeps the network pause without reattempting',
+    new TypeError('fetch failed', {
+      cause: Object.assign(new Error('private proxy address'), {
+        code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+      }),
+    }),
+    1,
+    'transient',
+  ],
 ] as const) {
   test(`${name} has exactly bounded physical calls and retains the original classified cause`, async () => {
     let captures = 0
@@ -2741,6 +2751,14 @@ for (const [name, cause, expectedCalls, classification] of [
     expect(result).toMatchObject({ status: 'failed', persisted: false })
     if (result.status !== 'failed') throw new Error('Expected failed result')
     expect(result.failure).toMatchObject({ kind: 'provider', classification })
+    if (name.startsWith('Node certificate')) {
+      expect(result.failure.certificateCode).toBe(
+        'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+      )
+      expect(JSON.stringify(result.failure)).not.toContain(
+        'private proxy address',
+      )
+    }
     expect(calls).toBe(expectedCalls)
     expect(captures).toBe(expectedCalls)
     expect(f.observations).toHaveLength(expectedCalls)

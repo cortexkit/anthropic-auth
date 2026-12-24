@@ -1,5 +1,6 @@
 import type { OAuthAccountProfile, ProviderAccountUuid } from './accounts.ts'
 import { assertNotCustodyTombstone } from './claustrum.ts'
+import { safeCertificateError } from './error-summary.ts'
 import { auxiliaryRequestSignal, raceWithSignal } from './request-abort.ts'
 
 const PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile'
@@ -29,7 +30,9 @@ export async function fetchOAuthAccountProfile(input: {
         'anthropic-beta': 'oauth-2025-04-20',
       },
     }),
-  )
+  ).catch((error) => {
+    throw safeCertificateError(error) ?? error
+  })
   if (!response.ok) {
     throw new Error(`Claude profile check failed: ${response.status}`)
   }

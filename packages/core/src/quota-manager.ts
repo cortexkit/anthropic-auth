@@ -39,6 +39,7 @@ import {
   quotaSnapshotCheckedAt,
   quotaWindowHasReset,
 } from './accounts.ts'
+import { certificateErrorCode } from './error-summary.ts'
 import { isLockFolderRefusal } from './lock-folder.ts'
 import { logger } from './logger.ts'
 import {
@@ -1792,7 +1793,7 @@ export class QuotaManager {
     ) {
       return
     }
-    if (QuotaManager.isAuthError(error)) return
+    if (certificateErrorCode(error) || QuotaManager.isAuthError(error)) return
     this.mainLastApiError = buildQuotaOperationError({
       error,
       now: this.now(),
@@ -1815,7 +1816,7 @@ export class QuotaManager {
     generation: number,
   ): void {
     if ((this.fallbackGenerations.get(accountId) ?? 0) !== generation) return
-    if (QuotaManager.isAuthError(error)) return
+    if (certificateErrorCode(error) || QuotaManager.isAuthError(error)) return
     const previous = this.fallbackApiErrors.get(accountId)
     const quotaError = buildQuotaOperationError({
       error,

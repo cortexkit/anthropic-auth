@@ -808,6 +808,10 @@ export class PiNativeRuntime {
       },
     })
     if (admission.status !== 'usable') {
+      if (admission.status === 'failed' && admission.failure.certificateCode)
+        throw Object.assign(new Error('Claude OAuth certificate error'), {
+          code: admission.failure.certificateCode,
+        })
       const refusal = background && nativeLocalAccountRefusal(admission)
       if (refusal) throw refusal
       if (admission.status === 'refused' && quotaRefused)
@@ -974,6 +978,10 @@ export class PiNativeRuntime {
       signal,
       policy,
     })
+    if (admission.status === 'failed' && admission.failure.certificateCode)
+      throw Object.assign(new Error('Claude OAuth certificate error'), {
+        code: admission.failure.certificateCode,
+      })
     if (
       admission.status !== 'usable' ||
       !admission.binding.identity ||

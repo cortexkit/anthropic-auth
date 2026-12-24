@@ -61,7 +61,8 @@ Many company networks and some security programs inspect HTTPS traffic with a ce
 
 - `unable to verify the first certificate`, or the code `UNABLE_TO_VERIFY_LEAF_SIGNATURE`
 - `self signed certificate in certificate chain`, or the code `SELF_SIGNED_CERT_IN_CHAIN`
-- Pi run by Node.js shows only `fetch failed`
+- `This computer's network checks HTTPS with a certificate that Pi doesn't trust. Set NODE_EXTRA_CA_CERTS to your company's root certificate file and restart Pi.` (OpenCode 1 names OpenCode instead of Pi.)
+- Older versions of the plugin in Pi run by Node.js show only `fetch failed`
 
 Your browser can work all the same, because it uses the computer's own list of certificate authorities. Pi run by Node.js doesn't unless you tell it to.
 
