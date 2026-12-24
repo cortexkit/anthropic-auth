@@ -3339,6 +3339,120 @@ for (const spent of [false, true])
     expect(f.overrides()).toEqual([])
   })
 
+for (const mode of ['main-first', 'sticky-balanced'] as const)
+  for (const named of [true, false])
+    test(`Pi waits when the budget of a task on extra usage ends (${mode}, refusal names the included limit: ${named})`, async () => {
+      let f: Awaited<ReturnType<typeof stickyContinueFixture>>
+      f = await stickyContinueFixture({
+        mode,
+        alternative: false,
+        shortReset: false,
+        useExtraUsage: true,
+        replies: [],
+        modelReply: (send) => {
+          const included = {
+            'anthropic-ratelimit-unified-5h-utilization': '1.02',
+            'anthropic-ratelimit-unified-5h-reset': String(f.reset / 1000),
+          }
+          if (send !== 2) {
+            const response = success()
+            for (const [name, value] of Object.entries(included))
+              response.headers.set(name, value)
+            return response
+          }
+          return Response.json(
+            { type: 'error', error: { type: 'rate_limit_error' } },
+            {
+              status: 429,
+              headers: {
+                'anthropic-ratelimit-unified-status': 'rejected',
+                'anthropic-ratelimit-unified-overage-status': 'rejected',
+                'retry-after': '3600',
+                ...(named && {
+                  ...included,
+                  'anthropic-ratelimit-unified-5h-status': 'rejected',
+                }),
+              },
+            },
+          )
+        },
+        usageReply: () =>
+          Response.json({
+            five_hour: {
+              utilization: 100,
+              ...(f && { resets_at: new Date(f.reset).toISOString() }),
+            },
+            seven_day: { utilization: 1 },
+            extra_usage: {
+              is_enabled: true,
+              used_credits: 1,
+              monthly_limit: 10,
+            },
+          }),
+      })
+      if (!f.routing) throw new Error('Missing fixture routing')
+      f.routing.script.push(
+        routingMain,
+        routingMain,
+        full(f),
+        full(f),
+        routingMain,
+      )
+      expect((await f.run()).stopReason).toBe('stop')
+      f.advance(1_000)
+      expect((await f.run(false, 1)).stopReason).toBe('stop')
+      expect(f.sends).toEqual(Array(3).fill(routingMain.credential_id))
+      const questions = f.routing.asks().slice(2)
+      expect(questions).toEqual(Array(3).fill(questions[0]))
+      expect(questions[0]).toMatchObject({
+        mode: 'continue',
+        exhausted: { limit_window: 'five_hour', resets_at_ms: f.reset },
+      })
+      expect(f.waits).toEqual([])
+      expect(f.overrides()).toEqual([])
+      // Only the sends before the wait were on extra usage.
+      const extra = await Promise.all(
+        f.authorize.mock.results.map(
+          async ({ value }) =>
+            !!((await value) as piNative.PiNativeAttempt).extraUsage,
+        ),
+      )
+      expect(extra.slice(0, -1)).toContain(true)
+      expect(extra.at(-1)).toBe(false)
+    })
+
+test('Pi names the earliest reset when routing goes silent during a wait for a saved reset', async () => {
+  const f = await stickyContinueFixture({
+    alternative: false,
+    shortReset: false,
+    pollBlocked: true,
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  const create = core.createRoutingRelay
+  const relay = spyOn(core, 'createRoutingRelay').mockImplementation((quota) =>
+    create(quota, {
+      now: f.now,
+      // The deadline that runs beside an offer refresh is not a pause.
+      sleep: async (ms) => {
+        if (ms > 10_000) return new Promise(() => {})
+        f.advance(ms)
+      },
+    }),
+  )
+  deferCleanup(() => relay.mockRestore())
+  f.routing.script.push(
+    routingMain,
+    full(f),
+    ...Array<'no-answer'>(200).fill('no-answer'),
+  )
+  const refused = await f.run()
+  const reset = new Date(f.reset).toISOString().slice(11, 16)
+  expect(refused.errorMessage).toContain(
+    `Every Claude account is at its usage limit. The earliest reset is ${reset} UTC (in 56 min). Send the message again in a few minutes.`,
+  )
+  expect(f.sends).toHaveLength(1)
+})
+
 test('Pi waits after a refusal and asks a new question when an account joins', async () => {
   const f = await stickyContinueFixture({ shortReset: false, spare: true })
   if (!f.routing) throw new Error('Missing fixture routing')
@@ -4750,8 +4864,9 @@ test('Pi sticky-balanced routing Row A surfaces the refusal that ends a wait and
   const result = await f.run()
   expect(result.stopReason).toBe('error')
   // Without an HTTP status in the text Pi ends the turn instead of retrying.
+  const reset = new Date(f.reset).toISOString().slice(11, 16)
   expect(result.errorMessage).toBe(
-    'Shared routing has no account for this request right now.',
+    `Every Claude account is at its usage limit. The earliest reset is ${reset} UTC (in 1 h).`,
   )
   expect(f.sends).toEqual([routingMain.credential_id])
   expect(f.routing.asks().map((ask) => ask.mode)).toEqual([

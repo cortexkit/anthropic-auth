@@ -106,9 +106,11 @@ import {
   observeAnthropicBillingResponse,
   orderClaudeCodeBody,
   PROMPT_CACHE_DEFAULT_TTL_MS,
+  type ProvedLimitWindow,
   type ProviderAccountUuid,
   type ProviderErrorResponseScope,
   parseSseFrame,
+  passedLimitWindow,
   personUuidOf,
   prepareMessageThreadRequest,
   protectFallbackCreditResponse,
@@ -1873,8 +1875,13 @@ async function sendAnthropicRequestAttempt(
       }
     }
     if (upstreamConfirmed && status === 429 && attempt.extraUsage)
-      options.routingState?.overageRefused?.add(
+      options.routingState?.overageRefused?.set(
         piTriedLoginKey(piAttemptLogin(attempt)),
+        passedLimitWindow(
+          attempt.extraUsage,
+          attempt.extraUsageQuota,
+          sentModel,
+        ),
       )
     if (upstreamConfirmed && !alreadyRecorded)
       native.observeConfirmedResponse(
@@ -3769,7 +3776,11 @@ type PiRoutingState = {
   // Keep the sign-in version for paid routing and the account-level routing
   // key for subscription-only retries.
   attemptedOAuth?: Map<string, string>
-  overageRefused?: Set<string>
+  /**
+   * Logins whose extra usage Claude refused in this request, each with the
+   * included limit the send went past, if routing has a name for that limit.
+   */
+  overageRefused?: Map<string, ProvedLimitWindow | undefined>
   /** The session's stored login, when it failed before anything was sent. */
   unsentKeptLogin?: string
   attemptedPaid?: Set<string>
@@ -3819,7 +3830,7 @@ async function executeWithFallback(
   const routingState = options.routingState ?? newPiRoutingState()
   const hostRequestId = options.hostRequestId ?? randomUUID()
   routingState.attemptedOAuth ??= new Map()
-  routingState.overageRefused ??= new Set()
+  routingState.overageRefused ??= new Map()
   const { attemptedOAuth, attemptedPaid } = routingState
   options = {
     ...options,
@@ -3952,11 +3963,22 @@ async function executeWithFallback(
   const sharedRouting = !!routingSessionId && hasSharedRouting()
   const removedLogins = () =>
     piRemovedLoginKeys(retryKey, removalTurn, options.requestRemovedLogins)
-  const wasRemoved = (account: PiRoutingLogin) =>
-    routingState.overageRefused?.has(piTriedLoginKey(account)) ||
+  const removedForGood = (account: PiRoutingLogin) =>
     routingState.unsentKeptLogin === piTriedLoginKey(account) ||
     options.refusedKeptLogin === piTriedLoginKey(account) ||
     (sharedRouting && removedLogins()?.has(piRoutingLoginKey(account)))
+  const wasRemoved = (account: PiRoutingLogin) =>
+    routingState.overageRefused?.has(piTriedLoginKey(account)) ||
+    removedForGood(account)
+  /**
+   * The included limit past which Claude refused this request extra usage.
+   * Routing still hears of such a login, because a saved reset can open it.
+   */
+  const passedLimitOf = (account: PiRoutingLogin) =>
+    sharedRouting && !sdkWarm && !options.laneStart && !removedForGood(account)
+      ? routingState.overageRefused?.get(piTriedLoginKey(account))
+      : undefined
+  const earliestReset = () => native.earliestReset(snapshot, options.model.id)
   /**
    * Whether routing's answer outweighs the limits this host has on record for
    * the login: every one after a wait, but without a wait only a used-up
@@ -4715,6 +4737,7 @@ async function executeWithFallback(
             maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
             signal,
             onCapacityWait: options.onCapacityWait,
+            earliestReset,
             warmCredentialId: routingWarmCredential(
               snapshot.accounts,
               undefined,
@@ -4831,7 +4854,7 @@ async function executeWithFallback(
   }
   const routingOffers = () => {
     const offers = routingCandidates(snapshot.accounts).filter(
-      (account) => !wasRemoved(account),
+      (account) => !wasRemoved(account) || passedLimitOf(account),
     )
     return offers.some(
       (account) =>
@@ -4896,6 +4919,7 @@ async function executeWithFallback(
           },
           signal: options.streamOptions?.signal,
           onCapacityWait: options.onCapacityWait,
+          earliestReset,
           warmCredentialId: routingWarmCredential(
             candidates,
             assignment,
@@ -5352,6 +5376,7 @@ async function executeWithFallback(
       const exhaustedWindow = (
         headers: Headers,
         { headerQuota, quota }: Awaited<ReturnType<typeof inspectQuotaFailure>>,
+        passedLimit?: ProvedLimitWindow,
       ) => {
         // The rejected header can identify the window while the stored scope
         // supplies its name. Use the same name the send reports to routing.
@@ -5367,12 +5392,16 @@ async function executeWithFallback(
           now,
         )
         // An expired reading is not an exhausted window with an unknown reset.
+        const upcoming = ({ resetsAtMs }: ProvedLimitWindow) =>
+          resetsAtMs === undefined || resetsAtMs > now
+        const named = proof.windows.filter(upcoming)
         return chooseExhaustedWindow(
           {
             ...proof,
-            windows: proof.windows.filter(
-              ({ resetsAtMs }) => resetsAtMs === undefined || resetsAtMs > now,
-            ),
+            windows:
+              named.length || !passedLimit
+                ? named
+                : [passedLimit].filter(upcoming),
           },
           now,
         )
@@ -5448,6 +5477,12 @@ async function executeWithFallback(
           !candidates.some((account) => routingChoiceMatches(answer, account))
         )
           return undefined
+        // After a wait, the included limit of a login whose extra usage was
+        // refused has room again. The request may use the login once more.
+        if (answer.endedWait)
+          for (const account of candidates)
+            if (passedLimitOf(account) && reopens(answer, account))
+              routingState.overageRefused?.delete(piTriedLoginKey(account))
         const refreshed = await buildStickyRoutes(options.model.id)
         return refreshed.allRoutes.find((candidate) => {
           const account = accountView(candidate.id)
@@ -5610,11 +5645,13 @@ async function executeWithFallback(
           if (!streakMigration && turnBudgetSpent)
             decision = { action: 'migrate', reason: 'unconfirmed-retry-limit' }
         }
+        const passedLimit = failed && passedLimitOf(failed)
         const exhausted =
           sharedRouting &&
-          decision.action !== 'retain' &&
-          decision.reason !== 'unconfirmed-retry-limit'
-            ? exhaustedWindow(responseHeaders, failure)
+          (passedLimit ||
+            (decision.action !== 'retain' &&
+              decision.reason !== 'unconfirmed-retry-limit'))
+            ? exhaustedWindow(responseHeaders, failure, passedLimit)
             : undefined
         removalClass =
           sharedRouting &&
@@ -5625,7 +5662,7 @@ async function executeWithFallback(
           preflight instanceof Response &&
           preflight.status === 429 &&
           failed?.accountIdentity &&
-          !wasRemoved(failed) &&
+          (!wasRemoved(failed) || passedLimit) &&
           !routingState.askedInStream
         ) {
           // The send already scheduled reports for the exhausted windows.
@@ -5659,6 +5696,7 @@ async function executeWithFallback(
                 capacityWait: 'wait',
                 maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
                 onCapacityWait: options.onCapacityWait,
+                earliestReset,
                 refreshSelectionOffer: async () => {
                   await refreshRoutingSnapshot()
                   candidates = routingOffers()
@@ -5791,6 +5829,7 @@ async function executeWithFallback(
                     capacityWait: 'wait',
                     maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
                     onCapacityWait: options.onCapacityWait,
+                    earliestReset,
                     afterRefusal: true,
                     refreshSelectionOffer: async () => {
                       await refreshRoutingSnapshot()

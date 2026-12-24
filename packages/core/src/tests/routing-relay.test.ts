@@ -2093,3 +2093,86 @@ test.each([
     })
   },
 )
+
+test.each([
+  {
+    answers: ['busy', 'saved_reset'],
+    limit: 'usage limit. The earliest reset is 09:00 UTC (in 57 min).',
+  },
+  { answers: ['saved_reset', 'busy'], limit: 'concurrent-request limit.' },
+])(
+  'the text of a wait that runs out follows the last answer ($answers)',
+  async ({ answers, limit }) => {
+    const f = continueQuestion(
+      answers.map((reason) => (clock) => ({
+        refused: {
+          code: 'concurrency_full',
+          resets_at_ms: clock.now() + 5_000,
+          ...(reason === 'saved_reset' && { reason }),
+        },
+      })),
+      { earliestReset: () => 1_800_003_600_000 },
+    )
+    await expect(f.answer).rejects.toMatchObject({
+      message: `Every Claude account is at its ${limit} Send the message again in a few minutes.`,
+    })
+  },
+)
+
+test('a passed included limit becomes the window that routing is asked about', () => {
+  const resetAt = 1_800_003_600_000
+  const window = (reason: 'five-hour' | 'seven-day' | 'model-scoped') =>
+    core.passedLimitWindow(
+      { reason, limitName: 'fixture', resetAt },
+      undefined,
+      'claude-fable-5',
+    )
+  expect(window('five-hour')).toStrictEqual({
+    window: 'five_hour',
+    resetsAtMs: resetAt,
+  })
+  expect(window('seven-day')).toStrictEqual({
+    window: 'seven_day',
+    resetsAtMs: resetAt,
+  })
+  expect(window('model-scoped')).toStrictEqual({
+    window: 'scoped',
+    pool: 'fable',
+    resetsAtMs: resetAt,
+  })
+  // Without a pool name, the whole weekly limit would be blocked instead.
+  expect(
+    core.passedLimitWindow(
+      { reason: 'model-scoped', limitName: 'fixture', resetAt },
+      undefined,
+      'claude-sonnet-4-5',
+    ),
+  ).toBeUndefined()
+})
+
+test.each([
+  [
+    1_800_003_600_000,
+    'Every Claude account is at its usage limit. The earliest reset is 09:00 UTC (in 1 h).',
+  ],
+  [undefined, 'Shared routing has no account for this request right now.'],
+  // A reset that has passed can't be named as the next one.
+  [
+    1_799_999_999_000,
+    'Shared routing has no account for this request right now.',
+  ],
+])(
+  'an answer that every login is used up names the reset that Claude gave (%p)',
+  async (reset, message) => {
+    const f = continueQuestion(
+      [() => ({ refused: { code: 'account_limit_exhausted' } })],
+      { earliestReset: () => reset },
+    )
+    await expect(f.answer).rejects.toMatchObject({
+      code: 'account_limit_exhausted',
+      status: 429,
+      retryAfterSecs: undefined,
+      message,
+    })
+  },
+)

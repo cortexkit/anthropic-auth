@@ -3629,6 +3629,112 @@ describe('OC2 shared routing relay', () => {
       },
     )
 
+    /** A task that Claude already bills as extra usage, up to its next send. */
+    const onExtraUsage = async (
+      options: Parameters<typeof provedRetry>[0] = {},
+    ) => {
+      const money = { currency: 'USD', exponent: 2 }
+      const f = await provedRetry({
+        pauses: pauses(),
+        useExtraUsage: true,
+        ...options,
+        quotaFor: (id, now) => ({
+          ...usedUp(id, now),
+          extraUsage: {
+            used: { ...money, amountMinor: 100 },
+            limit: { ...money, amountMinor: 1000 },
+            exhausted: false,
+          },
+        }),
+      })
+      f.readQuota()
+      await f.host.response(f.first, 200, f.input)
+      f.script(defaultLogin)
+      const paid = await f.send()
+      expect(paid.headers.get('authorization')).toBe(
+        f.first.headers.get('authorization'),
+      )
+      return { ...f, paid, answered: f.asks.length }
+    }
+    const budgetSpent = {
+      'naming the included limit': (now: number) => ({
+        ...fiveHourRefusal(now + 3_600_000),
+        'anthropic-ratelimit-unified-overage-status': 'rejected',
+      }),
+      'naming only extra usage': () => ({
+        'anthropic-ratelimit-unified-status': 'rejected',
+        'anthropic-ratelimit-unified-overage-status': 'rejected',
+        'retry-after': '3600',
+      }),
+    }
+
+    for (const single of [true, false])
+      for (const [refusal, headers] of Object.entries(budgetSpent))
+        test(`a task on extra usage waits when its budget ends (refusal ${refusal}, one account: ${single})`, async () => {
+          const f = await onExtraUsage({ single })
+          await f.host.response(f.paid, 429, f.input, headers(f.now))
+          f.scriptAll([full(f), full(f), defaultLogin])
+          expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+          const questions = f.asks.slice(f.answered)
+          expect(questions).toEqual(Array(3).fill(questions[0]))
+          expect(questions[0]).toMatchObject({
+            mode: 'continue',
+            exhausted: {
+              account: defaultLogin.account_id,
+              limit_window: 'five_hour',
+              resets_at_ms: f.now + 3_600_000,
+            },
+          })
+          expectOffers(
+            questions[0],
+            single ? [defaultLogin] : [defaultLogin, workLogin],
+          )
+          const again = await f.send()
+          expect(again.headers.get('authorization')).toBe(
+            f.first.headers.get('authorization'),
+          )
+          // Refused again, the account is not taken back a second time.
+          await refuse(f, again)
+          f.scriptAll([full(f), defaultLogin])
+          const next = await f.retry(2).catch((error: unknown) => error)
+          if (single) {
+            expect(next).not.toEqual({ retry: true, delay: 0 })
+            return
+          }
+          expect(next).toEqual({ retry: true, delay: 0 })
+          expect((await f.send()).headers.get('authorization')).toBe(
+            `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+          )
+        })
+
+    test('a task on extra usage does not go on without a wait on the account whose budget ended', async () => {
+      const f = await onExtraUsage()
+      await f.host.response(
+        f.paid,
+        429,
+        f.input,
+        budgetSpent['naming only extra usage'](),
+      )
+      f.script(defaultLogin)
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+      expect(f.overrides()).toHaveLength(1)
+    })
+
+    test('a task on extra usage ends as before when routing is silent', async () => {
+      const f = await onExtraUsage({ single: true })
+      await f.host.response(
+        f.paid,
+        429,
+        f.input,
+        budgetSpent['naming the included limit'](f.now),
+      )
+      f.noAnswer()
+      expect(await f.retry()).toEqual({ retry: false })
+    })
+
     test.each(['sticky-balanced', 'main-first'] as const)(
       'the refused account that routing names again at once is used, once per request (%s)',
       async (mode) => {
@@ -3780,7 +3886,7 @@ describe('OC2 shared routing relay', () => {
         expect(f.asks.at(-1)?.mode).toBeUndefined()
       })
 
-    test('ends the turn once with the usual text when routing gives up', async () => {
+    test('ends the turn once and names the earliest reset when routing gives up', async () => {
       const f = await provedRetry({ pauses: pauses() })
       await refuse(f)
       f.scriptAll([
@@ -3788,9 +3894,10 @@ describe('OC2 shared routing relay', () => {
         full(f),
         { refused: { code: 'account_limit_exhausted' } },
       ])
+      const reset = new Date(f.now + 3_600_000).toISOString().slice(11, 16)
       await expect(f.retry()).rejects.toMatchObject({
         code: 'account_limit_exhausted',
-        message: 'Shared routing has no account for this request right now.',
+        message: `Every Claude account is at its usage limit. The earliest reset is ${reset} UTC (in 60 min).`,
       })
       expect(f.asks).toHaveLength(4)
       expect(f.authorize).toHaveBeenCalledTimes(1)
@@ -3827,10 +3934,10 @@ describe('OC2 shared routing relay', () => {
       await refuse(f)
       const start = f.clock.now()
       f.scriptAll([full(f), ...Array(240).fill(null)])
+      const reset = new Date(f.now + 3_600_000).toISOString().slice(11, 16)
       await expect(f.retry()).rejects.toMatchObject({
         code: 'concurrency_full',
-        message:
-          'Every Claude account is at its usage limit. Send the message again in a few minutes.',
+        message: `Every Claude account is at its usage limit. The earliest reset is ${reset} UTC (in 1 h). Send the message again in a few minutes.`,
       })
       expect(f.asks.length).toBeGreaterThan(200)
       expect(f.clock.now() - start).toBeLessThanOrEqual(240_000)

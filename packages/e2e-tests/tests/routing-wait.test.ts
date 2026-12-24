@@ -179,7 +179,7 @@ describe
     )
     expect(sends).toEqual(['main'])
     expect(JSON.stringify(outcome)).toContain(
-      'Shared routing has no account for this request right now.',
+      'Every Claude account is at its usage limit. The earliest reset is ',
     )
     expect(asks).toHaveLength(4)
     // Long enough for a retry by the host, which must not follow.

@@ -34,6 +34,12 @@ function formatReset(resetAt: number, now: number) {
   }
 }
 
+/** The sentence a refusal uses to say when the first login has room again. */
+export function describeEarliestReset(resetAt: number, now: number) {
+  const { time, duration } = formatReset(resetAt, now)
+  return `The earliest reset is ${time} UTC (in ${duration}).`
+}
+
 /** For a refusal beside used-up logins that can't name the earliest reset. */
 export const UNREAD_ACCOUNT_NOTE =
   'The usage of another account could not be read, so it is not known when that one can serve.'

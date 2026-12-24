@@ -25,14 +25,20 @@ import {
   type Opencode1TestContext,
 } from './opencode1-test-context.ts'
 
-export async function setUserRefusalFallbackMode(
+export const setUserRefusalFallbackMode = (
   ctx: Opencode1TestContext,
   mode: RefusalFallbackMode,
+) => useSettingsFile(ctx, { refusal_fallback: mode })
+
+/** Points the case at a user settings file with these values. */
+export async function useSettingsFile(
+  ctx: Opencode1TestContext,
+  settings: Record<string, unknown>,
 ) {
   if (!ctx.tempConfigDir)
     throw new Error('Missing test configuration directory')
-  const path = join(ctx.tempConfigDir, 'refusal-settings.jsonc')
-  await writeFile(path, JSON.stringify({ refusal_fallback: mode }))
+  const path = join(ctx.tempConfigDir, 'user-settings.jsonc')
+  await writeFile(path, JSON.stringify(settings))
   const previous = process.env.ANTHROPIC_AUTH_SETTINGS_FILE
   process.env.ANTHROPIC_AUTH_SETTINGS_FILE = path
   getBodyLifetime(ctx).deferCleanup(() => {

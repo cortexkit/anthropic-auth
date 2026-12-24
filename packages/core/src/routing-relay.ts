@@ -21,6 +21,7 @@ import {
   type NativeAccountView,
   nativeAccountCanServe,
 } from './native-account-view.ts'
+import { describeEarliestReset } from './quota-refusal.ts'
 import { raceWithSignal } from './request-abort.ts'
 import {
   type ProvedLimitWindow,
@@ -146,6 +147,12 @@ type RoutingAskOptions = {
   refreshSelectionOffer?: () => Promise<RoutingOffer>
   /** The request was already refused on an account. */
   afterRefusal?: boolean
+  /**
+   * The earliest reset that Claude gave for the used-up logins, in Unix
+   * milliseconds. Read only for the text of a refusal, when routing's last
+   * answer was that every login is used up.
+   */
+  earliestReset?: () => number | undefined
 }
 type ContinueAsk = Extract<AskRoutingInput, { mode: 'continue' }>
 type AskForm =
@@ -333,15 +340,32 @@ export function routingChoiceMatches(
   )
 }
 
+/** The limit that routing's answer says every login is at. */
+const atLimit = (kind: 'usage' | 'concurrent-request') =>
+  `Every Claude account is at its ${kind} limit.`
+
+/** Every login is used up; `reset` is the earliest one that Claude gave. */
+const usedUpMessage = (reset: number, now: number) =>
+  `${atLimit('usage')} ${describeEarliestReset(reset, now)}`
+
 /** What a wait ran out on: every login busy, or every login used up. */
-function capacityMessage(savedReset: boolean, manual: boolean) {
-  const limit = savedReset ? 'usage' : 'concurrent-request'
+function capacityMessage(
+  savedReset: boolean,
+  manual: boolean,
+  reset: number | undefined,
+  now: number,
+) {
   const next = manual
     ? 'Send the message again in a few minutes.'
     : savedReset
       ? 'Retrying when a saved reset is done.'
       : 'Retrying when a slot frees.'
-  return `Every Claude account is at its ${limit} limit. ${next}`
+  const reason = !savedReset
+    ? atLimit('concurrent-request')
+    : reset === undefined
+      ? atLimit('usage')
+      : usedUpMessage(reset, now)
+  return `${reason} ${next}`
 }
 
 /** Fixed text avoids exposing router internals. */
@@ -361,10 +385,12 @@ export class RoutingRefusalError extends Error {
   readonly capacityCause?: string
   readonly retryAfterSecs?: number
   readonly resetsAtMs?: number
+  /** The earliest reset that Claude gave, for a refusal over used-up logins. */
+  readonly limitResetsAtMs?: number
   readonly status: number
 
   constructor(
-    refusal: RoutingRefusal['refused'],
+    refusal: RoutingRefusal['refused'] & { limitResetsAtMs?: number },
     now = Date.now(),
     manualCapacityRetry = false,
     reason?: RoutingRefusalError['reason'],
@@ -384,8 +410,13 @@ export class RoutingRefusalError extends Error {
             ? capacityMessage(
                 refusal.reason === 'saved_reset',
                 manualCapacityRetry,
+                refusal.limitResetsAtMs,
+                now,
               )
-            : 'Shared routing has no account for this request right now.',
+            : refusal.code === 'account_limit_exhausted' &&
+                refusal.limitResetsAtMs !== undefined
+              ? usedUpMessage(refusal.limitResetsAtMs, now)
+              : 'Shared routing has no account for this request right now.',
     )
     this.name = 'RoutingRefusalError'
     this.code = refusal.code
@@ -393,6 +424,7 @@ export class RoutingRefusalError extends Error {
     this.routingCode = refusal.routingCode
     this.capacityCause = refusal.reason
     this.resetsAtMs = refusal.resetsAtMs
+    this.limitResetsAtMs = refusal.limitResetsAtMs
     // An ended selection wait ends the turn: the user sends the message again
     // to keep waiting, so it must not invite an automatic host retry.
     this.status =
@@ -499,6 +531,7 @@ export function createRoutingRelay(
       waitsForSelection = false,
       refreshSelectionOffer,
       afterRefusal = false,
+      earliestReset,
     }: Omit<RoutingAskOptions, 'requestId'>,
     form: AskForm,
   ): Promise<RoutingChoice | undefined> => {
@@ -512,6 +545,13 @@ export function createRoutingRelay(
       capacityWait !== 'wait' && capacityWait.stopWithinBudget === true
     const hasAskWindow = (time: number) =>
       waitUntil === undefined || time + ROUTING_ASK_WINDOW_MS <= waitUntil
+    /** For an answer that every login is used up: the reset Claude gave. */
+    const limitReset = (usedUp: boolean, now: number) => {
+      const reset = usedUp ? earliestReset?.() : undefined
+      return reset !== undefined && reset > now
+        ? { limitResetsAtMs: reset }
+        : {}
+    }
     const capacityRefusal = (
       resetsAtMs: number | undefined,
       now: number,
@@ -522,6 +562,7 @@ export function createRoutingRelay(
           code: 'concurrency_full',
           reason: capacityCause,
           ...(resetsAtMs === undefined ? {} : { resetsAtMs }),
+          ...limitReset(capacityCause === 'saved_reset', now),
         },
         now,
         stopWithinBudget || reason === 'no_answer',
@@ -756,7 +797,18 @@ export function createRoutingRelay(
       override(sessionId, 'no valid answer within routing deadline')
       return undefined
     }
-    if ('refused' in result) throw new RoutingRefusalError(result.refused)
+    if ('refused' in result)
+      throw new RoutingRefusalError(
+        {
+          ...result.refused,
+          ...limitReset(
+            result.refused.code === 'account_limit_exhausted' ||
+              result.refused.reason === 'saved_reset',
+            now,
+          ),
+        },
+        now,
+      )
     const choice: RoutingChoice = {
       account_id: result.candidate.accountId,
       credential_id: result.candidate.credentialId,

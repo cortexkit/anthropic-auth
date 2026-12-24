@@ -1190,6 +1190,11 @@ export class PiNativeRuntime {
     )
   }
 
+  /** When the first login has room again, by the resets that Claude gave. */
+  earliestReset(snapshot: NativeAccountSnapshot, model: string | undefined) {
+    return this.confirmedRefusals.earliestReset(snapshot, model)
+  }
+
   /** The included limit that Claude's own refusal of this login named. */
   confirmedLimit(account: NativeAccountView, model: string | undefined) {
     return this.confirmedRefusals.blocker(

@@ -11504,6 +11504,9 @@ const anthropicAuthPlugin = async (
                     )
                 }
                 let sharedRoutingDecision = false
+                // Each login's latest refusal in this request, for the text of a
+                // wait that runs out.
+                const refusalHeaders = new Map<string, Headers>()
                 // The OpenCode 1 host (the app this plugin's fetch runs inside)
                 // abandons a model request that has no response after 5 minutes.
                 // The first ask may wait up to 4 minutes for an account. An ask
@@ -11530,6 +11533,7 @@ const anthropicAuthPlugin = async (
                   const assignment =
                     await routing.router.readAssignment(routingSessionId)
                   const candidates = offers(snapshot)
+                  let offeredFrom = snapshot
                   init?.signal?.throwIfAborted()
                   const probed = hasSharedRouting()
                   const advice = await routingRelay.accountFor(
@@ -11553,6 +11557,7 @@ const anthropicAuthPlugin = async (
                       refreshSelectionOffer: async () => {
                         const fresh = await nativeAccounts.read(routingModelId)
                         const candidates = offers(fresh)
+                        offeredFrom = fresh
                         return {
                           candidates,
                           warmCredentialId: routingWarmCredential(
@@ -11565,6 +11570,13 @@ const anthropicAuthPlugin = async (
                         }
                       },
                       signal: init?.signal ?? undefined,
+                      earliestReset: () =>
+                        confirmedForegroundRefusals.earliestReset(
+                          offeredFrom,
+                          routingModelId,
+                          runtimeNow(),
+                          (account) => refusalHeaders.get(account.id),
+                        ),
                       warmCredentialId: routingWarmCredential(
                         omit ? candidates : snapshot.accounts,
                         assignment,
@@ -11626,7 +11638,8 @@ const anthropicAuthPlugin = async (
                  * Whether routing's answer can take back a login that already
                  * refused this request: never after another refusal than a rate
                  * limit. A delay that Claude asked for without naming a limit is
-                 * waited out, because no reset ends it.
+                 * waited out, because no reset ends it. A refusal of extra usage
+                 * needs no name: the send had gone past a used-up limit.
                  */
                 function mayReturnTo(
                   account: NativeAccountView,
@@ -11635,12 +11648,18 @@ const anthropicAuthPlugin = async (
                   storage: AccountStorage,
                 ) {
                   const { status, headers } = refusal
+                  const login = confirmedRefusalLogin(account)
+                  const extraUsageRefused =
+                    status === 429 &&
+                    !!login &&
+                    !!overageRefusedThisRequest.get(trace)?.has(login)
                   return (
                     provesUsedUpLimit(refusal, account, storage) ||
                     (advice.endedWait === true &&
                       (status === 429 || status === 200) &&
-                      !headers.has('retry-after') &&
-                      !headers.has('retry-after-ms'))
+                      (extraUsageRefused ||
+                        (!headers.has('retry-after') &&
+                          !headers.has('retry-after-ms'))))
                   )
                 }
                 function rememberReopened(advice: RoutingChoice) {
@@ -11882,6 +11901,8 @@ const anthropicAuthPlugin = async (
                       const ownRefusal = account && refused.get(account.id)
                       // Without a wait, routing's answer outweighs only used-up
                       // included limits, never a refusal of extra usage.
+                      // A login that goes on with extra usage passes no limit, so
+                      // it can still be taken back once after a wait.
                       const limitOnRecord =
                         !!account &&
                         !recordedUsage?.blocked &&
@@ -11892,10 +11913,11 @@ const anthropicAuthPlugin = async (
                             ?.has(advisedLogin)
                         ) &&
                         (!!ownRefusal ||
-                          (lastRefuser !== undefined &&
-                            blockedOnRetry(account, snapshot)) ||
-                          (account.id === 'main' &&
-                            providerRestriction?.exhausted === true))
+                          (!recordedUsage?.extra &&
+                            ((lastRefuser !== undefined &&
+                              blockedOnRetry(account, snapshot)) ||
+                              (account.id === 'main' &&
+                                providerRestriction?.exhausted === true))))
                       const reopened =
                         !!advice &&
                         !!account &&
@@ -12089,6 +12111,7 @@ const anthropicAuthPlugin = async (
                       }
                       judged.add(response)
                       refused.set(account.id, response)
+                      refusalHeaders.set(account.id, response.headers)
                       requestRouting.refusedOAuth.add(account.id)
                       lastRefuser = account.id
                       refusal.keep(response, account.id === 'main')
@@ -12105,6 +12128,7 @@ const anthropicAuthPlugin = async (
                       if (!replayableRequest || judged.has(response)) return
                       judged.add(response)
                       refused.set(id, response)
+                      refusalHeaders.set(id, response.headers)
                       try {
                         return await consult(id)
                       } catch (error) {
@@ -13095,6 +13119,10 @@ const anthropicAuthPlugin = async (
                         refusal.keep(inspected.response)
                         init?.signal?.throwIfAborted()
                         const failedRouteId = route.id
+                        refusalHeaders.set(
+                          failedRouteId,
+                          inspected.response.headers,
+                        )
                         const failed = servedLogin
                         // The vault can rebind a route while the failed response
                         // is in flight. Compare the login that actually served.
