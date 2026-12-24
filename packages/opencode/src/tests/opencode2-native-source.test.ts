@@ -8180,7 +8180,9 @@ describe('OC2 interrupted-read chain (requires common-auth 0.78.0)', () => {
       expect(choose).toHaveBeenCalledTimes(2)
       await host.streamed(last, completedReply)
       await host.installation.drain()
-      await Bun.sleep(0)
+      // Reports go out in the background, one for each send.
+      while (rows.length < 3)
+        await new Promise((resolve) => setImmediate(resolve))
       expect(rows.map((row) => row.credential_id)).toEqual([
         'oauth:anthropic',
         'oauth:anthropic:work',
