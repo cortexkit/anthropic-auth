@@ -316,6 +316,19 @@ describe('RPC server lifecycle', () => {
     expect(hostA.prompts).toHaveLength(1)
   })
 
+  test('a lane start names an OpenCode that is too old for it', async () => {
+    await migratedProjects()
+    const directory = join(testRoot, 'project-old')
+    const host = createHost(directory)
+    Object.assign(host.context.client.session, { promptAsync: undefined })
+    await getPlugin(directory, host)
+    const entry = await discoverPortFile(getRpcDir(directory))
+    if (!entry) throw new Error('Plugin did not start its RPC server')
+    expect((await fireLaneStartViaRpc(entry, 'session-old')).text).toBe(
+      '## Claude Start Failed\n\n- OpenCode plugin client does not support session.promptAsync',
+    )
+  })
+
   test('dispose stops its directory while another project remains live', async () => {
     await migratedProjects()
     const directoryA = join(testRoot, 'project-a')

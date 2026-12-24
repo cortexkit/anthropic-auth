@@ -140,3 +140,24 @@ test('incomplete diagnostics retain only fixed headers and byte/event counts', (
     }),
   ).toMatchObject({ response_headers: {}, response_bytes: 0, sse_events: 0 })
 })
+
+test('a read that breaks ends the stream only after the reply has ended', async () => {
+  const lost = new Error('reset')
+  const reader = (error: unknown) => ({ read: () => Promise.reject(error) })
+  const after = (text: string) => {
+    const completion = createAnthropicStreamCompletion(new Response(''))
+    completion.push(new TextEncoder().encode(text))
+    return completion
+  }
+  for (const end of ['message_stop', 'error'])
+    expect(
+      await after(`data: {"type":"${end}"}\n\n`).read(reader(lost)),
+    ).toEqual({ done: true, value: undefined })
+  await expect(
+    after('data: {"type":"ping"}\n\n').read(reader(lost)),
+  ).rejects.toBe(lost)
+  const abort = new DOMException('stopped', 'AbortError')
+  await expect(
+    after('data: {"type":"message_stop"}\n\n').read(reader(abort)),
+  ).rejects.toBe(abort)
+})

@@ -69,6 +69,8 @@ const codes = new Set([
   'EACCES',
   'EPERM',
   'ENOSPC',
+  'ConnectionRefused',
+  'FailedToOpenSocket',
   'EAI_AGAIN',
   'ECONNREFUSED',
   'ECONNRESET',

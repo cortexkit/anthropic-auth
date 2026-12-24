@@ -56,6 +56,12 @@ test('safe error classification exposes known network, HTTP and native refusal c
       }),
     ),
   ).toEqual({ name: 'TypeError', code: 'ECONNRESET' })
+  for (const code of ['ConnectionRefused', 'FailedToOpenSocket'])
+    expect(
+      classifySafeErrorForLog(
+        Object.assign(new Error('private text'), { code }),
+      ),
+    ).toEqual({ name: 'Error', code })
   expect(
     classifySafeErrorForLog(
       Object.assign(new Error('provider body'), { status: 503 }),

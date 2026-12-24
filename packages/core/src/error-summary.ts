@@ -117,6 +117,17 @@ const ERROR_NAMES: ReadonlySet<string> = new Set([
   'ProcessInspectionError',
   'ProcessFenceViolationError',
   'EffortMarkerCorrelationError',
+  'NativeCredentialUnavailableError',
+  'NativeCredentialChangedError',
+  'NativeModelPolicyError',
+  'NativeUnsupportedCredentialError',
+  'PiNativeQuotaPolicyRefusal',
+  'PiForkRefusal',
+  'RelayAuthorizationError',
+  'OpenCode2AuthError',
+  'AccountLimitError',
+  'ClaustrumUnreachableError',
+  'ClaustrumCredentialError',
 ])
 
 const ERROR_CODES: ReadonlySet<string> = new Set([
@@ -174,7 +185,9 @@ const ERROR_CODES: ReadonlySet<string> = new Set([
   'account-unavailable',
   'credential-changed',
   'invalid-grant',
-  // Socket and undici transport codes (several are absent from osConstants.errno).
+  // Bun, socket and undici transport codes (several are absent from osConstants.errno).
+  'ConnectionRefused',
+  'FailedToOpenSocket',
   'EAI_AGAIN',
   'ECONNABORTED',
   'ECONNREFUSED',
@@ -247,6 +260,50 @@ function dataField(target: object, key: string, chain: boolean): unknown {
     current = Object.getPrototypeOf(current)
   }
   return undefined
+}
+
+/** The first allowed code on the error or on up to three nested causes. */
+export function errorCodeInCauses(
+  error: unknown,
+  allowed: ReadonlySet<string>,
+): string | undefined {
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof error !== 'object' || error === null || utilTypes.isProxy(error))
+      return undefined
+    const code = dataField(error, 'code', false)
+    if (typeof code === 'string' && allowed.has(code)) return code
+    error = dataField(error, 'cause', false)
+  }
+  return undefined
+}
+
+const domExceptionName = Object.getOwnPropertyDescriptor(
+  DOMException.prototype,
+  'name',
+)?.get
+
+/** Names of errors that end a body read although its connection did not break. */
+const DELIBERATE_READ_ENDS: ReadonlySet<unknown> = new Set([
+  'AbortError',
+  'SseFrameTooLargeError',
+  'FallbackCreditResponseTooLargeError',
+])
+
+/**
+ * True when a body read failed by itself, as when its connection breaks.
+ * False for an abort, for our own size limits, and for thrown values that no
+ * runtime reports for a read. Never calls a getter or proxy trap that the
+ * value brings along.
+ */
+export function isBrokenRead(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || utilTypes.isProxy(error))
+    return false
+  if (error instanceof DOMException)
+    return !DELIBERATE_READ_ENDS.has(domExceptionName?.call(error))
+  return (
+    utilTypes.isNativeError(error) &&
+    !DELIBERATE_READ_ENDS.has(dataField(error, 'name', true))
+  )
 }
 
 export function isAllowedErrorCode(value: unknown): value is string {

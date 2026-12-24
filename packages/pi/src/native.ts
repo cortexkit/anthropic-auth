@@ -98,6 +98,7 @@ export type PiNativeAttempt = (
 export class PiNativeQuotaPolicyRefusal extends Error {
   constructor(message = 'Pi native quota policy refused the OAuth route') {
     super(message)
+    this.name = 'PiNativeQuotaPolicyRefusal'
   }
 }
 

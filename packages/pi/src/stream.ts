@@ -1275,7 +1275,7 @@ export async function* parseSse(
 
   try {
     while (true) {
-      const { done, value } = await reader.read()
+      const { done, value } = await (completion?.read(reader) ?? reader.read())
       if (done) {
         completion?.end()
         break

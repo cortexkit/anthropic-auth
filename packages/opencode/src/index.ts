@@ -377,6 +377,7 @@ import {
   fireLaneStart,
   LANE_START_REQUEST_HEADER,
   LaneStartTracker,
+  LaneStartUnsupportedError,
 } from './lane-start.ts'
 import { createNativeCommand } from './native-command.js'
 import {
@@ -2136,6 +2137,7 @@ const anthropicAuthPlugin = async (
       super(
         'OAuth account cannot serve the requested model under current quota policy',
       )
+      this.name = 'NativeModelPolicyError'
     }
   }
   class NativeUnsupportedCredentialError extends Error {
@@ -2143,6 +2145,7 @@ const anthropicAuthPlugin = async (
       super(
         'Native OAuth requires a Claude Pro/Max credential. An API key belongs in OpenCode stock Anthropic authentication.',
       )
+      this.name = 'NativeUnsupportedCredentialError'
     }
   }
   class NativeCredentialUnavailableError extends Error {
@@ -2163,9 +2166,12 @@ const anthropicAuthPlugin = async (
             ? `Claude OAuth refresh failed: ${failure.status} — ${failure.classification === 'invalid-grant' ? 'invalid_grant' : 'OAuth operation failed'}`
             : `Native OAuth authorization refused: ${status}`,
       )
+      this.name = 'NativeCredentialUnavailableError'
     }
   }
-  class NativeCredentialChangedError extends Error {}
+  class NativeCredentialChangedError extends Error {
+    override readonly name = 'NativeCredentialChangedError'
+  }
 
   type AdvisedCredentialFailure =
     | NativeCredentialChangedError
@@ -5702,7 +5708,11 @@ const anthropicAuthPlugin = async (
         await fireLaneStart(ctx.client, sessionId)
         return executeLaneStartCommand({ argumentsText }).text
       } catch (error) {
-        return `## Claude Start Failed\n\n- ${errorReason(error, 'lane start failed')}`
+        const reason =
+          error instanceof LaneStartUnsupportedError
+            ? error.message
+            : errorReason(error, 'lane start failed')
+        return `## Claude Start Failed\n\n- ${reason}`
       }
     }
     return executeLaneStartCommand({ argumentsText }).text

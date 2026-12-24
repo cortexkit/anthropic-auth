@@ -1,6 +1,5 @@
-import { types as utilTypes } from 'node:util'
 import { signRequestBody } from './cch.ts'
-import { isAllowedErrorCode } from './error-summary.ts'
+import { errorCodeInCauses, isBrokenRead } from './error-summary.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from './server-fallback-usage.ts'
 import {
   createSseFramer,
@@ -209,6 +208,12 @@ type ResponseOptions = {
   requestBodyText?: string
   /** The request's expected framing, when available. */
   framing?: 'event-stream' | 'http'
+  /**
+   * The body is filled from relay messages instead of a network read, so its
+   * errors include our own refusals, which must not be sent again. Only an
+   * error with a known connection code then counts as a lost connection.
+   */
+  relayMessages?: boolean
   maxPendingBytes?: number
   /** Delivers only a refusal's credit to the internal retry, never to host observers. */
   onRefusalCredit?: (credit: string) => void
@@ -224,8 +229,8 @@ const UNREADABLE_RESPONSE = JSON.stringify({
  * Codes a body read can fail with after response headers already arrived.
  * Codes from other kinds of failures (file I/O, TLS certificate or handshake
  * refusals, credential refusals) are deliberately absent even when they are in
- * the shared error code list: putting one on a transport read error would make
- * a host classify or retry a failure its own socket error never reports.
+ * the shared error code list: they would name a cause that a broken read can't
+ * have, and a host could act on it.
  */
 const RESPONSE_READ_ERROR_CODES: ReadonlySet<string> = new Set([
   'ECONNRESET',
@@ -243,39 +248,27 @@ const RESPONSE_READ_ERROR_CODES: ReadonlySet<string> = new Set([
 ])
 
 /**
- * Fixed read-failure text with an allowlisted broken-read code in parentheses
- * when the error carries one, and that same `code` property on the new error.
+ * The error for a reply whose connection broke, or undefined when the read
+ * ended for another reason. Pi and OpenCode 1 decide by the text whether to
+ * ask again, and both know "connection lost"; they don't know every code.
  * Never attaches the original error, its cause chain or its message, any of
- * which could repeat response bytes, paths or credentials. Hosts that treat
- * network-coded read errors as retryable then see the same code as they would
- * from an unwrapped socket failure.
+ * which could repeat response bytes, paths or credentials.
  */
-function responseReadFailure(cause: unknown): Error {
-  let code: string | undefined
-  try {
-    if (
-      cause !== null &&
-      typeof cause === 'object' &&
-      !utilTypes.isProxy(cause)
-    ) {
-      const raw = Object.getOwnPropertyDescriptor(cause, 'code')?.value
-      if (
-        typeof raw === 'string' &&
-        RESPONSE_READ_ERROR_CODES.has(raw) &&
-        isAllowedErrorCode(raw)
-      )
-        code = raw
-    }
-  } catch {
-    // A throwing descriptor or proxy trap contributes no code.
-  }
-  const error: Error & { code?: string } = new Error(
-    code
-      ? `Could not read the response (${code})`
-      : 'Could not read the response',
+function lostConnection(
+  cause: unknown,
+  onlyWithCode: boolean | undefined,
+): Error | undefined {
+  if (!isBrokenRead(cause)) return undefined
+  // Node's fetch puts the code on a cause of its "terminated" error.
+  const code = errorCodeInCauses(cause, RESPONSE_READ_ERROR_CODES)
+  if (code === undefined)
+    return onlyWithCode
+      ? undefined
+      : new Error('Connection lost before the reply was complete')
+  return Object.assign(
+    new Error(`Connection lost before the reply was complete (${code})`),
+    { code },
   )
-  if (code !== undefined) error.code = code
-  return error
 }
 
 function parseJson(text: string): unknown {
@@ -339,6 +332,7 @@ export function protectFallbackCreditResponse(
   const framer = sse ? createSseFramer({ maxFrameBytes: maxBytes }) : undefined
   let streamStart = true
   let captured = false
+  let stopped = false
   const rewriteFrame = (frame: Uint8Array): Uint8Array | undefined => {
     const text = decodeSseFrame(frame, { streamStart })
     streamStart = false
@@ -351,6 +345,7 @@ export function protectFallbackCreditResponse(
     if (parsed !== undefined) {
       collectCreditStrings(data, add)
       const payload = record(parsed)
+      if (payload?.type === 'message_stop') stopped = true
       const delta = record(payload?.delta)
       const credit = record(delta?.stop_details)?.[CREDIT_FIELD]
       if (
@@ -388,6 +383,13 @@ export function protectFallbackCreditResponse(
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
   let bodyBytes = 0
+  // A connection that breaks after the end of a reply took nothing from it.
+  // Only message_stop ends a stream, and a JSON object that parses is whole.
+  const hasWholeReply = () =>
+    framer
+      ? stopped
+      : record(parseJson(new TextDecoder().decode(Buffer.concat(chunks)))) !==
+        undefined
   const reset = () => {
     credits.clear()
     chunks.length = 0
@@ -395,9 +397,21 @@ export function protectFallbackCreditResponse(
   const body = new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
+        let lost: Error | undefined
+        const read = async () => {
+          try {
+            return await reader.read()
+          } catch (error) {
+            const failure = lostConnection(error, options.relayMessages)
+            if (failure && hasWholeReply())
+              return { done: true as const, value: undefined }
+            lost = failure
+            throw error
+          }
+        }
         try {
           for (;;) {
-            const next = await reader.read()
+            const next = await read()
             if (next.done) break
             if (framer) {
               let emitted = false
@@ -446,7 +460,7 @@ export function protectFallbackCreditResponse(
               ? new FallbackCreditResponseTooLargeError('frame', maxBytes)
               : error instanceof FallbackCreditResponseTooLargeError
                 ? error
-                : responseReadFailure(error)
+                : (lost ?? new Error('Could not read the response'))
           controller.error(safe)
           void reader.cancel(safe).catch(() => {})
           reader.releaseLock()

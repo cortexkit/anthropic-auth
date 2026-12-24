@@ -197,6 +197,7 @@ export type AuthorizeRelayAttempt = () => Promise<RelayAttemptAuthorization>
 class RelayAuthorizationError extends Error {
   constructor(readonly failure: unknown) {
     super('Relay request authorization failed')
+    this.name = 'RelayAuthorizationError'
   }
 }
 
@@ -1601,6 +1602,7 @@ class PersistentRelaySession {
       requestHeaders: new Headers(pending.payload.upstream.headers),
       requestBodyText: pending.bodyText,
       framing: pending.responseMode,
+      relayMessages: true,
       onRefusalCredit: pending.authorization?.onRefusalCredit,
     })
     pending.physicalResponseObserved = true

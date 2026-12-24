@@ -7339,7 +7339,7 @@ async function retryHost(
           request.headers
             .get('anthropic-beta')
             ?.includes('server-side-fallback-2026-07-01')
-            ? 'Could not read the response'
+            ? 'Connection lost before the reply was complete'
             : 'connection lost mid-body',
         )
       expect(output).toContain('partial')
@@ -8233,7 +8233,9 @@ describe('OC2 interrupted-read continuation (requires common-auth 0.36.0)', () =
       { code: 'ECONNRESET' },
     )
     const thrown = await host.interrupted(first, fableScope, {}, failure)
-    expect(thrown.message).toBe('Could not read the response (ECONNRESET)')
+    expect(thrown.message).toBe(
+      'Connection lost before the reply was complete (ECONNRESET)',
+    )
     expect((thrown as Error & { code?: string }).code).toBe('ECONNRESET')
     expect(Object.hasOwn(thrown, 'cause')).toBe(false)
     expect(thrown.stack ?? '').not.toContain('oc2SecretBearerToken')

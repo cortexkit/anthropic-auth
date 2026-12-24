@@ -1,6 +1,10 @@
 import { expect, test } from 'bun:test'
 import { readFile } from 'node:fs/promises'
 import { relative, resolve } from 'node:path'
+import {
+  buildRefreshOperationError,
+  formatRefreshBackoffMessage,
+} from '../accounts.ts'
 import { errorReason, errorSummary } from '../error-summary.ts'
 import {
   __setLogTestSink,
@@ -103,6 +107,54 @@ test('errorSummary and errorReason use only fixed class names and stable codes',
   })
   expect(errorSummary(null)).toEqual({ name: 'unknown', code: 'unknown' })
   expectNoSecrets(errorReason(`${PATH} ${TOKEN} ${SENTENCE}`, 'step failed'))
+})
+
+test("Bun's failure to connect is a network error in logs, messages and the refresh pause", async () => {
+  const refused = await fetch('http://127.0.0.1:1').catch(
+    (error: unknown) => error,
+  )
+  expect(errorSummary(refused).code).toBe('ConnectionRefused')
+  for (const [error, code] of [
+    [refused, 'ConnectionRefused'],
+    [
+      Object.assign(new Error('Was there a typo in the url or port?'), {
+        code: 'FailedToOpenSocket',
+      }),
+      'FailedToOpenSocket',
+    ],
+  ] as const) {
+    expect(errorReason(error, 'send failed')).toBe(`send failed (${code})`)
+    const failure = buildRefreshOperationError({
+      error,
+      now: 0,
+      accountIdentity: undefined,
+    })
+    expect(failure.nextRetryAt).toBe(5 * 60_000)
+    // The saved failure has the message, but no code.
+    const saved = JSON.parse(JSON.stringify(failure))
+    expect(formatRefreshBackoffMessage(saved, 0)).toBe(
+      'Claude OAuth refresh is backed off for 300s after: a network error',
+    )
+  }
+})
+
+test("the plugin's own refusals keep their class name", () => {
+  for (const name of [
+    'NativeCredentialUnavailableError',
+    'NativeCredentialChangedError',
+    'NativeModelPolicyError',
+    'NativeUnsupportedCredentialError',
+    'PiNativeQuotaPolicyRefusal',
+    'PiForkRefusal',
+    'RelayAuthorizationError',
+    'OpenCode2AuthError',
+    'AccountLimitError',
+    'ClaustrumUnreachableError',
+    'ClaustrumCredentialError',
+  ])
+    expect(
+      errorSummary(Object.assign(new Error(SENTENCE), { name })).name,
+    ).toBe(name)
 })
 
 test('errorSummary never runs getters, string coercion or proxy traps', () => {

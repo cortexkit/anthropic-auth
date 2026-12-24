@@ -1,7 +1,11 @@
 import { expect, test } from 'bun:test'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { SERVER_SIDE_FALLBACK_BETA } from '@cortexkit/anthropic-auth-core'
+import {
+  errorSummary,
+  protectFallbackCreditResponse,
+  SERVER_SIDE_FALLBACK_BETA,
+} from '@cortexkit/anthropic-auth-core'
 import {
   type AgentLoopConfig,
   type AgentTool,
@@ -10,8 +14,12 @@ import {
   type StreamFn,
 } from '@earendil-works/pi-agent-core'
 import type { Api, Context, Message, Model } from '@earendil-works/pi-ai'
-import { isRetryableAssistantError } from '@earendil-works/pi-ai/compat'
-import { closePiNativeRuntime } from '../native.ts'
+import {
+  isContextOverflow,
+  isRetryableAssistantError,
+} from '@earendil-works/pi-ai/compat'
+import { PiForkRefusal } from '../forks.ts'
+import { closePiNativeRuntime, PiNativeQuotaPolicyRefusal } from '../native.ts'
 import { streamCortexKitAnthropic } from '../stream.ts'
 import { saveNativePiFixture } from './native-fixture.ts'
 
@@ -52,7 +60,7 @@ const messageStart = (id: string) =>
     },
   })
 
-function textTurn(id: string, text: string) {
+function partialTextTurn(id: string, text: string) {
   return (
     messageStart(id) +
     sseEvent({
@@ -64,7 +72,13 @@ function textTurn(id: string, text: string) {
       type: 'content_block_delta',
       index: 0,
       delta: { type: 'text_delta', text },
-    }) +
+    })
+  )
+}
+
+function textTurn(id: string, text: string) {
+  return (
+    partialTextTurn(id, text) +
     sseEvent({ type: 'content_block_stop', index: 0 }) +
     sseEvent({
       type: 'message_delta',
@@ -211,7 +225,7 @@ test('Pi shows the ECONNRESET code on a broken protected reply and treats it as 
         requestHeadersOf(input, init).get('anthropic-beta') ?? ''
       ).includes(SERVER_SIDE_FALLBACK_BETA)
       return breakingStream(
-        textTurn('msg_wrapped_prefix', 'partial text'),
+        partialTextTurn('msg_wrapped_prefix', 'partial text'),
         Object.assign(
           new Error(
             `${SECRET_PATH} Bearer ${SECRET_BEARER}: ${PROVIDER_PROSE}`,
@@ -232,7 +246,7 @@ test('Pi shows the ECONNRESET code on a broken protected reply and treats it as 
   expect(wrapped.sends).toBe(1)
   expect(wrapped.result.stopReason).toBe('error')
   expect(wrapped.result.errorMessage).toBe(
-    'Could not read the response (ECONNRESET)',
+    'Connection lost before the reply was complete (ECONNRESET)',
   )
   expect(isRetryableAssistantError(wrapped.result)).toBe(true)
 
@@ -252,7 +266,7 @@ test('Pi shows the ECONNRESET code on a broken protected reply and treats it as 
         requestHeadersOf(input, init).get('anthropic-beta') ?? ''
       ).includes(SERVER_SIDE_FALLBACK_BETA)
       return breakingStream(
-        textTurn('msg_unwrapped_prefix', 'partial text'),
+        partialTextTurn('msg_unwrapped_prefix', 'partial text'),
         Object.assign(
           new Error('The socket connection was closed unexpectedly'),
           { code: 'ECONNRESET' },
@@ -278,7 +292,7 @@ test('Pi shows the ECONNRESET code on a broken protected reply and treats it as 
     isRetryableAssistantError(unwrapped.result),
   )
 
-  // A code from a non-read failure (and no code at all) gets the bare fixed text.
+  // Without a known code the text still says that the connection was lost.
   for (const failure of [
     Object.assign(new Error(`${SECRET_PATH} Bearer ${SECRET_BEARER}`), {
       code: 'EACCES',
@@ -288,7 +302,7 @@ test('Pi shows the ECONNRESET code on a broken protected reply and treats it as 
     const other = await withFixtureEnv('server', async ({ setFetch }) => {
       setFetch((async () =>
         breakingStream(
-          textTurn('msg_other_prefix', 'partial'),
+          partialTextTurn('msg_other_prefix', 'partial'),
           failure,
         )) as unknown as typeof fetch)
       return streamCortexKitAnthropic(model, plainContext('hello'), {
@@ -296,8 +310,10 @@ test('Pi shows the ECONNRESET code on a broken protected reply and treats it as 
       }).result()
     })
     expect(other.stopReason).toBe('error')
-    expect(other.errorMessage).toBe('Could not read the response')
-    expect(isRetryableAssistantError(other)).toBe(false)
+    expect(other.errorMessage).toBe(
+      'Connection lost before the reply was complete',
+    )
+    expect(isRetryableAssistantError(other)).toBe(true)
     expect(other.errorMessage).not.toContain(SECRET_PATH)
     expect(other.errorMessage).not.toContain(SECRET_BEARER)
     expect(other.errorMessage).not.toContain(PROVIDER_PROSE)
@@ -482,7 +498,97 @@ test('a reset after a finished tool call never runs tools twice on Pi, wrapped o
   expect(wrapped.completedToolResults).toHaveLength(1)
   expect(wrapped.sends).toBe(unwrapped.sends)
   expect(wrapped.brokenErrorMessage).toBe(
-    'Could not read the response (ECONNRESET)',
+    'Connection lost before the reply was complete (ECONNRESET)',
   )
   expect(unwrapped.brokenErrorMessage).toContain('ECONNRESET')
+})
+
+test('Pi asks again for a cut reply whatever its code is, also as Node reports it', async () => {
+  // What Node's fetch throws while reading: the code is on the cause.
+  const node = new TypeError('terminated', {
+    cause: Object.assign(new Error('other side closed'), {
+      code: 'UND_ERR_SOCKET',
+    }),
+  })
+  const result = await withFixtureEnv('server', async ({ setFetch }) => {
+    setFetch((async () =>
+      breakingStream(
+        partialTextTurn('msg_node', 'partial'),
+        node,
+      )) as unknown as typeof fetch)
+    return streamCortexKitAnthropic(model, plainContext('hello'), {
+      sessionId: `pi-read-node-${runCounter}`,
+    }).result()
+  })
+  expect(result.errorMessage).toBe(
+    'Connection lost before the reply was complete (UND_ERR_SOCKET)',
+  )
+  expect(isRetryableAssistantError(result)).toBe(true)
+
+  for (const code of [
+    'ECONNRESET',
+    'ECONNABORTED',
+    'EPIPE',
+    'ETIMEDOUT',
+    'ENETUNREACH',
+    'EHOSTUNREACH',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'UND_ERR_SOCKET',
+    'UND_ERR_BODY_TIMEOUT',
+    'UND_ERR_HEADERS_TIMEOUT',
+    'UND_ERR_CONNECT_TIMEOUT',
+    undefined,
+  ]) {
+    const failure: Error = await protectFallbackCreditResponse(
+      breakingStream('', Object.assign(new Error('broken'), { code })),
+      {
+        requestHeaders: new Headers({
+          'anthropic-beta': SERVER_SIDE_FALLBACK_BETA,
+        }),
+      },
+    )
+      .text()
+      .then(
+        () => Promise.reject(new Error('the reply was not cut')),
+        (error) => error,
+      )
+    if (code) expect(failure.message).toContain(`(${code})`)
+    const message = { ...result, errorMessage: failure.message }
+    expect(isRetryableAssistantError(message)).toBe(true)
+    expect(isContextOverflow(message, model.contextWindow)).toBe(false)
+  }
+})
+
+test('Pi finishes a whole reply when its connection breaks after the end', async () => {
+  for (const [mode, id] of [
+    ['server', model.id],
+    ['off', 'claude-sonnet-5'],
+  ] as const) {
+    const result = await withFixtureEnv(mode, async ({ setFetch }) => {
+      setFetch((async () =>
+        breakingStream(
+          textTurn('msg_whole', 'the whole answer'),
+          Object.assign(new Error('socket closed'), { code: 'ECONNRESET' }),
+        )) as unknown as typeof fetch)
+      return streamCortexKitAnthropic(
+        { ...model, id, name: id } as Model<Api>,
+        plainContext('hello'),
+        { sessionId: `pi-read-whole-${runCounter}` },
+      ).result()
+    })
+    expect(result.errorMessage).toBeUndefined()
+    expect(result.stopReason).toBe('stop')
+    expect(result.content).toMatchObject([
+      { type: 'text', text: 'the whole answer' },
+    ])
+    expect(result.usage.output).toBe(8)
+  }
+})
+
+test("Pi's own refusals are named in the log", () => {
+  expect(errorSummary(new PiNativeQuotaPolicyRefusal()).name).toBe(
+    'PiNativeQuotaPolicyRefusal',
+  )
+  expect(errorSummary(new PiForkRefusal('limit')).name).toBe('PiForkRefusal')
 })

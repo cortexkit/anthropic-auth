@@ -78,11 +78,20 @@ function hostContext(directory: string): PluginInput {
   }
 }
 
-function failingStream(failure: unknown): ReadableStream<Uint8Array> {
-  const prefix =
-    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_oc1_read","type":"message","role":"assistant","model":"claude-fable-5-2","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":1}}}\n\n' +
-    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n' +
-    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n'
+const partialReply =
+  'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_oc1_read","type":"message","role":"assistant","model":"claude-fable-5-2","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":1}}}\n\n' +
+  'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n' +
+  'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n'
+
+const restOfReply =
+  'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n' +
+  'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":8}}\n\n' +
+  'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+function failingStream(
+  failure: unknown,
+  prefix = partialReply,
+): ReadableStream<Uint8Array> {
   let step = 0
   return new ReadableStream<Uint8Array>(
     {
@@ -372,7 +381,10 @@ test('OpenCode 1 sees the ECONNRESET code on the response error and retries it a
       | (Error & { code?: unknown })
       | undefined
     expect(inner).toBeInstanceOf(Error)
-    expect(inner?.message).toBe('Could not read the response (ECONNRESET)')
+    expect(inner?.message).toBe(
+      'Connection lost before the reply was complete (ECONNRESET)',
+    )
+    expect(inner?.message).toMatch(OPENCODE_NETWORK_MESSAGE)
     expect(inner?.code).toBe('ECONNRESET')
     expect(inner && Object.hasOwn(inner, 'cause')).toBe(false)
     for (const text of [
@@ -387,7 +399,12 @@ test('OpenCode 1 sees the ECONNRESET code on the response error and retries it a
   }
 })
 
-test('OpenCode 1 does not treat an unallowlisted read code as a retryable network error', async () => {
+// The rule by which OpenCode 1.18.35 to 1.19.6 retries an error the AI SDK did
+// not mark itself (packages/opencode/src/session/retry.ts).
+const OPENCODE_NETWORK_MESSAGE =
+  /terminated|fetch failed|failed to fetch|network[-_\s]error|upstream connect|connection error|connection refused|connection lost|socket connection was closed|socket hang up|reset before headers|getaddrinfo|enotfound|eai_again|econnrefused|econnreset|etimedout/i
+
+test('OpenCode 1 retries a cut reply by its text when no known code is there', async () => {
   const p = await setupPlugin()
   const req = requestInit(false)
   p.setUpstreamFailure(
@@ -398,14 +415,71 @@ test('OpenCode 1 does not treat an unallowlisted read code as a retryable networ
   const response = await p.fetch(req.url, req.init)
   expect(response.status).toBe(200)
   const wrapped = await readThroughAiSdk(response)
-  const unwrapped = await readThroughAiSdk(
-    sseResponse(failingStream(new Error('body stream closed without code'))),
-  )
 
-  expect(wrapped.error.isRetryable).toBe(false)
-  expect(wrapped.error.isRetryable).toBe(unwrapped.error.isRetryable)
+  // The AI SDK in OpenCode 1 (provider-utils 4) hands on the body error as it
+  // is. The newer one used here wraps it, so look at the wrapped error.
   const inner = wrapped.error.cause as (Error & { code?: unknown }) | undefined
   expect(inner).toBeInstanceOf(Error)
-  expect(inner?.message).toBe('Could not read the response')
+  expect(inner?.message).toBe('Connection lost before the reply was complete')
+  expect(inner?.message).toMatch(OPENCODE_NETWORK_MESSAGE)
   expect(inner && Object.hasOwn(inner, 'code')).toBe(false)
+})
+
+test('OpenCode 1 gets a whole reply when its connection breaks after the end', async () => {
+  const p = await setupPlugin()
+  const lost = Object.assign(new Error('socket closed'), { code: 'ECONNRESET' })
+  const send = async (
+    model: string,
+    beta: boolean,
+    stream: boolean,
+    body: string,
+  ) => {
+    globalThis.fetch = (async (input: unknown) => {
+      const url = input instanceof Request ? input.url : String(input)
+      if (!url.includes('/v1/messages')) return Response.json({})
+      return stream
+        ? sseResponse(failingStream(lost, body))
+        : new Response(failingStream(lost, body), {
+            headers: { 'content-type': 'application/json' },
+          })
+    }) as typeof fetch
+    const { url, init } = requestInit(false)
+    const response = await p.fetch(url, {
+      ...init,
+      headers: {
+        'content-type': 'application/json',
+        ...(beta && { 'anthropic-beta': SERVER_SIDE_FALLBACK_BETA }),
+      },
+      body: JSON.stringify({ ...JSON.parse(init.body), model, stream }),
+    })
+    return response.text()
+  }
+  // Only the first model's replies go through the fallback-credit guard.
+  for (const [model, beta] of [
+    ['claude-fable-5-2', true],
+    ['claude-sonnet-5', false],
+  ] as const) {
+    const whole = await send(model, beta, true, partialReply + restOfReply)
+    expect(whole).toContain('partial')
+    expect(whole).toContain('"output_tokens":8')
+    expect(whole).toContain('event: message_stop')
+    await expect(send(model, beta, true, partialReply)).rejects.toThrow()
+
+    const json = JSON.stringify({ type: 'message', content: [], usage: {} })
+    expect(JSON.parse(await send(model, beta, false, json))).toMatchObject({
+      type: 'message',
+    })
+    await expect(send(model, beta, false, json.slice(0, -1))).rejects.toThrow()
+  }
+
+  // A final error of Claude stays the last word, and is no lost connection.
+  const refused =
+    'event: error\ndata: {"type":"error","error":{"type":"invalid_request_error","message":"no"}}\n\n'
+  for (const [model, beta] of [
+    ['claude-fable-5-2', true],
+    ['claude-sonnet-5', false],
+  ] as const)
+    expect(await send(model, beta, true, partialReply + refused)).toContain(
+      'invalid_request_error',
+    )
 })

@@ -60,15 +60,21 @@ function isLaneStartPart(part: unknown) {
   )
 }
 
+/** The running OpenCode is too old for lane starts. The message is fixed text. */
+export class LaneStartUnsupportedError extends Error {
+  constructor() {
+    super('OpenCode plugin client does not support session.promptAsync')
+    this.name = 'LaneStartUnsupportedError'
+  }
+}
+
 export async function fireLaneStart(
   client: unknown,
   sessionId: string,
 ): Promise<void> {
   const session = (client as { session?: PluginSessionClient } | null)?.session
   if (typeof session?.promptAsync !== 'function') {
-    throw new Error(
-      'OpenCode plugin client does not support session.promptAsync',
-    )
+    throw new LaneStartUnsupportedError()
   }
 
   const promptContext = await resolvePromptContext(client, sessionId)
