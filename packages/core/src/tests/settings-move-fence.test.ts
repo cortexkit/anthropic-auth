@@ -26,6 +26,7 @@ import {
   type SettingsMoveFenceOptions,
   settingsMoveHolderFiles,
 } from '../settings-move-fence.ts'
+import { noVaultPaths } from './no-vault-paths.ts'
 import { createTestLifetimeSuite } from './test-lifetime.ts'
 
 const { test, deferCleanup } = createTestLifetimeSuite()
@@ -67,7 +68,7 @@ async function fixture(): Promise<SettingsMoveFenceOptions & { home: string }> {
   deferCleanup(() => rm(home, { recursive: true, force: true }))
   return {
     home,
-    env: {},
+    env: { ...noVaultPaths },
     stores: [],
     registration: { status: 'registered' },
     floor: FLOOR,

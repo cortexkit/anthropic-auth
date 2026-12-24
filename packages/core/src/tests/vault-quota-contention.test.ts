@@ -81,7 +81,7 @@ lifetimes.test(
             ready,
             String(READINGS),
           ],
-          { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+          { env: process.env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
         ),
       )
     const reports = Promise.all(

@@ -1133,6 +1133,7 @@ test('known child lifetime gate cancels under real leases before joining body an
         })));
   `
   const child = Bun.spawn([process.execPath, '-e', script], {
+    env: process.env,
     stdout: 'pipe',
     stderr: 'pipe',
   })
@@ -1202,10 +1203,7 @@ test('known child pipe rejection joins exited and sibling read before cleanup pr
   })
   const child = Bun.spawn(
     [process.execPath, '-e', 'setInterval(() => {}, 1000)'],
-    {
-      stdout: 'pipe',
-      stderr: 'pipe',
-    },
+    { env: process.env, stdout: 'pipe', stderr: 'pipe' },
   )
   const exited = child.exited.finally(() => {
     exitSettled = true
@@ -1272,6 +1270,7 @@ test('known publication child strict pool reads and publication perform no provi
     console.log(JSON.stringify({ proof: !!next.accounts.row?.credentialValidation, http }));
   `
   const child = Bun.spawn([process.execPath, '-e', script], {
+    env: process.env,
     stdout: 'pipe',
     stderr: 'pipe',
   })

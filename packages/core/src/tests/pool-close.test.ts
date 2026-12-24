@@ -20,6 +20,7 @@ test.each(['refresh', 'settings'] as const)(
           write,
         ],
         {
+          env: process.env,
           stderr: 'inherit',
           ipc(message: { closedAfterMs: number }) {
             closedAfterMs = message.closedAfterMs

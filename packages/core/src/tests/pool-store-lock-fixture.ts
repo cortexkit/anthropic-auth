@@ -18,7 +18,7 @@ export function holdPoolStoreLocks(
       paths.config,
       paths.state,
     ],
-    { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
+    { env: process.env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
   )
   const errors = new Response(child.stderr).text()
   owner.deferCleanup(async () => {

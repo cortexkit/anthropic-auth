@@ -42,6 +42,7 @@ import {
   type StartSettingsOptions,
   startSettings,
 } from '../settings-start.ts'
+import { noVaultPaths } from './no-vault-paths.ts'
 import { settingsTestPaths } from './settings-record-paths-fixture.ts'
 
 const cleanup: (() => unknown)[] = []
@@ -271,7 +272,7 @@ test('a service open that throws after a move applies the stricter applied copy,
         return () => {}
       },
     },
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(reader.close)
   const stored = {
@@ -454,7 +455,7 @@ test('a legacy runtime whose service failed to open notices a later move by anot
         return () => {}
       },
     },
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(reader.close)
   const stored = { dump: { enabled: true } }
@@ -517,7 +518,7 @@ for (const truth of ['legacy', 'user-file'] as const) {
           return () => {}
         },
       },
-      env: {},
+      env: { ...noVaultPaths },
     })
     cleanup.push(reader.close)
     const stored = {
@@ -691,7 +692,7 @@ for (const outcome of ['passes', 'still refused'] as const) {
         settingsMode: () => started.mode,
         settingsReopen: started.reopen,
         settingsAuthority: { schedule: clock.schedule },
-        env: {},
+        env: { ...noVaultPaths },
       })
       cleanup.push(reader.close)
       // Requests resolve the legacy store from memory: nothing blocks them,
@@ -759,7 +760,7 @@ test('a running legacy host adopts a hand-made file only after importing its str
     settingsMode: () => started.mode,
     settingsService: started.service,
     settingsAuthority: { schedule: clock.schedule },
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(reader.close)
   // The user writes a settings file by hand while this host runs.
@@ -839,7 +840,7 @@ test("a running legacy host adopts another host's own-store-only move only after
     settingsMode: () => pi.mode,
     settingsService: pi.service,
     settingsAuthority: { schedule: clock.schedule },
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(reader.close)
   // OpenCode then moves only its own, weaker store.
@@ -887,7 +888,7 @@ test('an unreadable own store keeps a host legacy, writes no applied copy from t
     settingsMode: () => started.mode,
     settingsService: started.service,
     settingsAuthority: { schedule: clock.schedule },
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(reader.close)
   const stored = {
@@ -970,7 +971,7 @@ for (const unusable of ['empty', 'invalid protection'] as const) {
       settingsMode: () => started.mode,
       settingsService: started.service,
       settingsAuthority: { schedule: clock.schedule },
-      env: {},
+      env: { ...noVaultPaths },
     })
     cleanup.push(reader.close)
     const served = () => reader.resolve(strictStore) as Resolved
@@ -1063,7 +1064,7 @@ test('a running legacy host whose file turns unusable while its import check rea
     settingsMode: () => started.mode,
     settingsService: started.service,
     settingsAuthority: { schedule: clock.schedule },
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(reader.close)
   const served = () => reader.resolve(strictStore) as Resolved
@@ -1113,7 +1114,7 @@ test('a start on an empty file writes no marker or import record, and imports on
     settingsMode: () => started.mode,
     settingsService: started.service,
     settingsAuthority: { schedule: clock.schedule },
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(reader.close)
   const served = () => reader.resolve(strictStore) as Resolved
@@ -1149,7 +1150,7 @@ test('a host using a missing file it never imported checks a file that reappears
     settingsMode: () => started.mode,
     settingsService: started.service,
     settingsAuthority: { schedule: clock.schedule },
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(reader.close)
   const served = () => reader.resolve(strictStore) as Resolved
@@ -1228,7 +1229,7 @@ test('a host using a missing file it never imported keeps its own protection aft
     settingsMode: () => started.mode,
     settingsService: started.service,
     settingsAuthority: { schedule: clock.schedule },
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(reader.close)
   const served = () => reader.resolve(strictStore) as Resolved
@@ -1292,7 +1293,7 @@ test('a host using a missing file it never imported can recreate it from the men
     settingsMode: () => started.mode,
     settingsService: started.service,
     settingsAuthority: { schedule: timer().schedule },
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(reader.close)
   expect(await reader.prepareWrite()).toBeDefined()
@@ -1375,7 +1376,7 @@ for (const install of ['injected paths', 'a non-default Pi store'] as const) {
       settingsMode: () => started.mode,
       settingsReopen: started.reopen,
       settingsAuthority: { schedule: clock.schedule },
-      env: {},
+      env: { ...noVaultPaths },
     })
     cleanup.push(reader.close)
     // The preflight is repaired while the host runs.

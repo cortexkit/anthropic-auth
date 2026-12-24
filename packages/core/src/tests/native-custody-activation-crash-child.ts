@@ -6,6 +6,7 @@
  * killed setup process would. Uses synthetic files and inventory only.
  */
 import { resolveNativePoolPaths } from '../pool-paths.ts'
+import { noVaultPaths } from './no-vault-paths.ts'
 
 const [configPath, statePath, host, inventoryJson, kind, point] =
   process.argv.slice(2)
@@ -28,7 +29,7 @@ await runNativeCustodyActivation(
   {
     paths,
     host,
-    env: {},
+    env: { ...noVaultPaths },
     processFence: async () => {},
     removePiAnthropicAuth: true,
     discover: async () => inventory,

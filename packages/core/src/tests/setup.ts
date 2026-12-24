@@ -2,6 +2,7 @@ import { afterEach, beforeEach } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { noVaultPaths } from './no-vault-paths.ts'
 
 delete process.env.CORTEXKIT_VAULT_HOST
 
@@ -18,10 +19,13 @@ beforeEach(() => {
   relayAccountHome[RELAY_ACCOUNT_HOME] = 'unchecked'
 })
 
+Object.assign(process.env, noVaultPaths)
+
 let testDir: string | undefined
 
 beforeEach(async () => {
   delete process.env.CORTEXKIT_VAULT_HOST
+  Object.assign(process.env, noVaultPaths)
   testDir = await mkdtemp(join(tmpdir(), 'anthropic-auth-core-test-'))
   process.env.OPENCODE_ANTHROPIC_AUTH_FILE = join(
     testDir,

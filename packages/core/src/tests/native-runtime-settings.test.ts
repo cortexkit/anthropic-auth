@@ -38,6 +38,7 @@ import {
   type SettingsProtectionRecovery,
 } from '../settings-service.ts'
 import { initializeNativeTestAuthority } from './native-authority-fixture.ts'
+import { noVaultPaths } from './no-vault-paths.ts'
 import { settingsTestPaths } from './settings-record-paths-fixture.ts'
 
 const cleanup: (() => void | Promise<void>)[] = []
@@ -79,7 +80,7 @@ async function fixture(
     host: 'opencode',
     settingsService: service,
     settingsMode: () => mode,
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(reader.close)
   return {
@@ -195,7 +196,7 @@ test('the runtime uses its own host protection when the settings file becomes un
   const pi = createNativeRuntimeSettings({
     host: 'pi',
     settingsService: f.service,
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(pi.close)
   await writeFile(f.file, '{"refusal_fallback":')
@@ -384,7 +385,7 @@ test('environment logging wins at startup and default logging restores the envir
   const defaultReader = createNativeRuntimeSettings({
     host: 'opencode',
     settingsService: f.service,
-    env: {},
+    env: { ...noVaultPaths },
   })
   cleanup.push(defaultReader.close)
   defaultReader.applyEffects()

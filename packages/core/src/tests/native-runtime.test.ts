@@ -1231,7 +1231,7 @@ test('runtime stage ownership control preserves an existing collision sentinel',
     console.log(JSON.stringify({ outcome, uuidCalls, httpAttempts }));
   `,
     ],
-    { stdout: 'pipe', stderr: 'pipe' },
+    { env: process.env, stdout: 'pipe', stderr: 'pipe' },
   )
   expect(await child.exited).toBe(0)
   expect(await new Response(child.stderr).text()).toBe('')
@@ -1304,7 +1304,7 @@ test('runtime effective-owner control refuses foreign euid before and after open
     console.log(JSON.stringify({ initial: await run(false), opened: await run(true), httpAttempts }));
   `,
     ],
-    { stdout: 'pipe', stderr: 'pipe' },
+    { env: process.env, stdout: 'pipe', stderr: 'pipe' },
   )
   expect(await child.exited).toBe(0)
   expect(await new Response(child.stderr).text()).toBe('')
@@ -2024,7 +2024,7 @@ for (const seam of ['beforeRename', 'afterRename']) {
         `import { updateNativeRuntime } from ${JSON.stringify(module)};
       await updateNativeRuntime(${JSON.stringify(path)}, ${JSON.stringify(storageId)}, current => ({ ...current, relay: { token: 'synthetic-child-relay' } }), { ${seam}: async () => process.exit(19) });`,
       ],
-      { stdout: 'pipe', stderr: 'pipe' },
+      { env: process.env, stdout: 'pipe', stderr: 'pipe' },
     )
     expect(await child.exited).toBe(19)
     expect(await new Response(child.stderr).text()).toBe('')

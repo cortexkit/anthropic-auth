@@ -337,6 +337,7 @@ runtime.close()
 `,
   )
   const child = Bun.spawn([process.execPath, script], {
+    env: process.env,
     stdout: 'pipe',
     stderr: 'pipe',
   })

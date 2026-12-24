@@ -66,7 +66,7 @@ async function inChild(paths: StorePaths, body: string): Promise<string> {
     ${body}
   `,
     ],
-    { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+    { env: process.env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
   )
   const [exit, out, error] = await Promise.all([
     child.exited,

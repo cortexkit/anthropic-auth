@@ -987,6 +987,7 @@ function buildNativeAccountRuntime(
     const selectedStore = mode === 'claustrum' ? vaultStore : store
     // Failed checks leave these when they are saved, so take them before the
     // file is read; see holdQuotaFailures.
+    if (mode === 'local') discardExpiredLocalQuotaErrors()
     const localQuotaErrors = new Map(pendingLocalQuotaErrors)
     const vaultQuotaFailure = vault.holdQuotaFailures()
     const [read, settings, metadata] = await Promise.all([
@@ -1035,7 +1036,6 @@ function buildNativeAccountRuntime(
     check()
     const primaryPin = nativeVaultPrimaryPin(snapshot.settings)
     const primaryRouteId = nativeVaultPrimaryRow(roster, primaryPin)?.routeId
-    if (mode === 'local') discardExpiredLocalQuotaErrors()
     for (const account of snapshot.accounts) {
       const lineage =
         mode === 'local'

@@ -19,7 +19,7 @@ for (const scenario of ['main', 'fallback', 'missing']) {
         root,
         scenario,
       ],
-      { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+      { env: process.env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
     )
     const stdout = new Response(child.stdout).text()
     const stderr = new Response(child.stderr).text()

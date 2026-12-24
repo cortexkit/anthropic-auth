@@ -27,6 +27,7 @@ import {
   resetProcessStateLayoutsForTests,
 } from '../state-layout-paths.ts'
 import { requestLockProbe } from './native-request-lock-fixture.ts'
+import { noVaultPaths } from './no-vault-paths.ts'
 import { createTestLifetimeSuite } from './test-lifetime.ts'
 
 const { test, deferCleanup } = createTestLifetimeSuite()
@@ -69,7 +70,7 @@ function migrate(paths: NativePoolPaths, dir: string) {
       paths,
       {},
     ),
-    env: {},
+    env: { ...noVaultPaths },
     processFence: async () => {},
   })
 }

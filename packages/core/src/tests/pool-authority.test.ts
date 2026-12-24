@@ -712,7 +712,7 @@ test('isolated Windows semantics accept canonical drive and UNC captures without
       'windows-paths',
       'before-write',
     ],
-    { stdout: 'pipe', stderr: 'pipe' },
+    { env: process.env, stdout: 'pipe', stderr: 'pipe' },
   )
   const stdout = await new Response(child.stdout).text()
   const stderr = await new Response(child.stderr).text()
@@ -1075,7 +1075,7 @@ for (const point of ['before-write', 'after-write'] as const) {
           target,
           point,
         ],
-        { stdout: 'pipe', stderr: 'pipe' },
+        { env: process.env, stdout: 'pipe', stderr: 'pipe' },
       )
       const stderr = await new Response(child.stderr).text()
       expect(await child.exited, stderr).toBe(19)
@@ -1134,7 +1134,7 @@ for (const point of ['before-write', 'after-write'] as const) {
         'expectations',
         point,
       ],
-      { stdout: 'pipe', stderr: 'pipe' },
+      { env: process.env, stdout: 'pipe', stderr: 'pipe' },
     )
     const stderr = await new Response(child.stderr).text()
     expect(await child.exited, stderr).toBe(19)

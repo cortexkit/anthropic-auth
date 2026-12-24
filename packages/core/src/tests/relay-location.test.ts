@@ -121,7 +121,7 @@ test('relay settings use the matched canonical config without opening another po
       join(link, basename(paths.legacyConfig)),
       join(link, basename(paths.legacyState)),
     ],
-    { stdout: 'pipe', stderr: 'pipe' },
+    { env: process.env, stdout: 'pipe', stderr: 'pipe' },
   )
   const [stdout, stderr, exit] = await Promise.all([
     new Response(child.stdout).text(),
@@ -148,7 +148,7 @@ test('exhausted pool and config reads refuse retryably without replacing the las
       paths.legacyState,
       'contention',
     ],
-    { stdout: 'pipe', stderr: 'pipe' },
+    { env: process.env, stdout: 'pipe', stderr: 'pipe' },
   )
   const [stdout, stderr, exit] = await Promise.all([
     new Response(child.stdout).text(),

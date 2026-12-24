@@ -33,6 +33,7 @@ import { writeSettingsProtectionCopy } from '../settings-protection-copy.ts'
 import { legacySettingsProtection } from '../settings-protection-legacy.ts'
 import { resolveSettingsRecord } from '../settings-record.ts'
 import { openSettingsService } from '../settings-service.ts'
+import { noVaultPaths } from './no-vault-paths.ts'
 
 const folders: string[] = []
 afterEach(async () => {
@@ -88,7 +89,7 @@ async function fixture(
   folders.push(home)
   const paths = await resolveSettingsPaths(host, {
     home,
-    env: {},
+    env: { ...noVaultPaths },
     platform: 'linux',
   })
   await mkdir(dirname(paths.own.account), { recursive: true })
@@ -99,7 +100,7 @@ async function fixture(
   const options: NativeSetupSettingsOptions = {
     host,
     home,
-    env: {},
+    env: { ...noVaultPaths },
     platform: 'linux',
     settings,
     source: paths.own.account,
@@ -118,7 +119,7 @@ async function fixture(
         readPeerLegacySettingsProtection({
           host: peer,
           home,
-          env: {},
+          env: { ...noVaultPaths },
           platform: 'linux',
         }),
     },

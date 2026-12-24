@@ -900,6 +900,7 @@ test('strict native reader under both production pool leases performs zero write
 
 async function child(source: string) {
   const process = Bun.spawn([globalThis.process.execPath, '-e', source], {
+    env: globalThis.process.env,
     stdout: 'pipe',
     stderr: 'pipe',
   })

@@ -1919,6 +1919,7 @@ describe('setSidebarState cross-process writes', () => {
           await setSidebarState(${JSON.stringify(foreign)}, ${JSON.stringify(stateFile)})
         `
           child = Bun.spawn([process.execPath, '--eval', script], {
+            env: process.env,
             stdout: 'pipe',
             stderr: 'pipe',
           })
