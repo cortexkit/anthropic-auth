@@ -534,8 +534,9 @@ describe('openCommandDialog — global custody mode', () => {
       .captureSpans()
       .lines.map((l) => l.spans.map((s) => s.text).join(''))
       .join('\n')
-    expect(allText).toContain(
-      'Error: OpenCode did not answer, so the change may or may not be saved (ECONNRESET)',
+    // The dialog wraps long lines.
+    expect(allText.replace(/\s+/g, ' ')).toContain(
+      'Error: OpenCode did not answer; the change may not be saved (ECONNRESET)',
     )
     expect(allText).not.toContain('private/anthropic-auth-pool.json')
     expect(allText).not.toContain('menuSecretBearerToken')

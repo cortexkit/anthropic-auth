@@ -605,7 +605,7 @@ export function buildPrimeStatusRows(accounts: PrimeAccountStatus[]): string[] {
 
 /** The only error a menu action ends with: the server gave no answer. */
 const MENU_ACTION_UNANSWERED =
-  'OpenCode did not answer, so the change may or may not be saved'
+  'OpenCode did not answer; the change may not be saved'
 
 export function openCommandDialog(
   api: TuiPluginApi,
