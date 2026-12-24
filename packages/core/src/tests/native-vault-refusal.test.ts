@@ -9,6 +9,7 @@ import {
   NativeVaultNoAccountError,
 } from '../native-vault-admission.ts'
 import { createNativeVaultNoRouteResponse } from '../native-vault-refusal.ts'
+import { quotaRefusalDetails } from '../quota-refusal.ts'
 
 function account(id = 'main', state = 'active'): NativeAccountView {
   const checkedAt = Date.now()
@@ -125,6 +126,47 @@ test('vault provider-only stop lists exhausted windows without hiding sign-in pr
       },
     }),
   ).toThrow(NativeVaultNoAccountError)
+})
+
+test('vault refusal names and waits for the known reset of a used-up login without a complete reading', async () => {
+  const resetAt = Date.now() + 90 * 60_000
+  const refuse = (quota: NativeAccountView['quota']) => {
+    const other = account('other')
+    other.quota!.seven_day!.remainingPercent = 100
+    const view = snapshot([{ ...account(), quota }, other])
+    view.policyStorage.routing = { waitForReset: true }
+    return createNativeVaultNoRouteResponse({
+      snapshot: view,
+      providerBlockers: [
+        { limitName: '5-hour', provedBy: 'refusal', resetAt },
+        { limitName: '5-hour', provedBy: 'refusal', resetAt: resetAt + 1 },
+      ],
+      exhaustedIds: new Set(['main', 'other']),
+      fallbackToProviderExhaustion: true,
+      waitForReset: true,
+    })
+  }
+  const checkedAt = Date.now()
+  const partial = {
+    source: 'headers' as const,
+    accountIdentity: 'main',
+    checkedAt,
+    five_hour: { remainingPercent: 0, usedPercent: 100, checkedAt },
+  }
+  for (const quota of [undefined, partial]) {
+    const response = refuse(quota)
+    const timing = quotaRefusalDetails(response)?.timing
+    expect(timing?.resetAt).toBe(resetAt)
+    expect(timing?.resetWaitMs).toBeGreaterThan(80 * 60_000)
+    const { error } = (await response.json()) as { error: { message: string } }
+    expect(error.message).toMatch(/earliest reset is \d\d:\d\d UTC/)
+    expect(error.message).not.toContain('quota floor')
+  }
+  // A complete reading below the person's own floor still counts.
+  const { error } = (await refuse(account().quota).json()) as {
+    error: { message: string }
+  }
+  expect(error.message).toContain('quota floor')
 })
 
 test('vault model-scoped refusal names the model limit and uses its reset retry hint', async () => {

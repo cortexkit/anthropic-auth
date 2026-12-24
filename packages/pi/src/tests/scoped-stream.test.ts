@@ -2989,26 +2989,39 @@ const failUsageChecks = () => new Response('{}', { status: 500 })
 
 for (const route of [true, false]) {
   const title = `(CortexKit: ${route ? 'silent' : 'absent'})`
-  test(`Pi names the reset when every account was refused earlier ${title}`, async () => {
-    let failing = false
-    const f = await stickyContinueFixture({
-      mode: 'main-first',
-      shortReset: false,
-      route,
-      replies: ['proved-limit', 'proved-limit'],
-      usageReply: () => (failing ? failUsageChecks() : undefined),
+  // A reading that is not yet saved is dropped when the vault renews the login.
+  for (const readingLost of [false, true])
+    test(`Pi names the reset when every account was refused earlier ${title}${readingLost ? ' and a reading is missing' : ''}`, async () => {
+      let failing = false
+      const f = await stickyContinueFixture({
+        mode: 'main-first',
+        shortReset: false,
+        route,
+        replies: ['proved-limit', 'proved-limit'],
+        supersedeQuotaPoll: readingLost,
+        usageReply: () => (failing ? failUsageChecks() : undefined),
+      })
+      f.routing?.script.push(
+        routingMain,
+        ...Array(8).fill('no-answer' as const),
+      )
+      await f.run(false, 0, undefined, undefined, 'pi-earlier')
+      expect(f.sends).toHaveLength(2)
+      failing = true
+      if (readingLost)
+        expect(
+          (await f.native.view()).accounts.find(({ id }) => id === 'main')
+            ?.quota,
+        ).toBeUndefined()
+      const refused = await f.run()
+      expect(f.sends).toHaveLength(2)
+      expect(refused.stopReason).toBe('error')
+      expect(refused.errorMessage).not.toContain('policy refused')
+      expect(refused.errorMessage).toMatch(/earliest reset is \d\d:\d\d UTC/)
+      expect(refused.errorMessage).toContain(
+        'Claude refused an earlier request',
+      )
     })
-    f.routing?.script.push(routingMain, ...Array(8).fill('no-answer' as const))
-    await f.run(false, 0, undefined, undefined, 'pi-earlier')
-    expect(f.sends).toHaveLength(2)
-    failing = true
-    const refused = await f.run()
-    expect(f.sends).toHaveLength(2)
-    expect(refused.stopReason).toBe('error')
-    expect(refused.errorMessage).not.toContain('policy refused')
-    expect(refused.errorMessage).toMatch(/earliest reset is \d\d:\d\d UTC/)
-    expect(refused.errorMessage).toContain('Claude refused an earlier request')
-  })
 
   test(`Pi sticky-balanced starts a message on the free account, not on one that refused another chat ${title}`, async () => {
     let refuse = false
