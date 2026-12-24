@@ -894,37 +894,38 @@ describe('OC1 shared routing relay', () => {
   })
 
   test('OC1 leaves a login that refused another chat when routing is silent', async () => {
-    let limited = false
-    const f = await fixture(
-      'normal',
-      () =>
-        limited
-          ? new Response('limited', {
-              status: 429,
-              headers: {
-                'anthropic-ratelimit-unified-status': 'rejected',
-                'anthropic-ratelimit-unified-5h-status': 'rejected',
-                'anthropic-ratelimit-unified-5h-reset': String(
-                  Math.ceil(Date.now() / 1000) + 3600,
-                ),
-              },
-            })
-          : new Response('ok'),
-      undefined,
-      'main-first',
-    )
     const fallback = {
       account_id: syntheticFallbackAccountUuid(0),
       credential_id: 'local',
     }
+    let limited = false
     let answer: unknown = fallback
+    const f = await fixture(
+      'normal',
+      () => {
+        if (!limited) return new Response('ok')
+        // One refusal, and routing is silent from here on. Until then it names
+        // this login, and a login that it names again is used at once.
+        limited = false
+        answer = null
+        return new Response('limited', {
+          status: 429,
+          headers: {
+            'anthropic-ratelimit-unified-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-reset': String(
+              Math.ceil(Date.now() / 1000) + 3600,
+            ),
+          },
+        })
+      },
+      undefined,
+      'main-first',
+    )
     setRouting(() => ({ accountFor: async () => answer }))
     await (await f.send()).text()
     limited = true
     const other = f.send(undefined, { 'x-session-affinity': 'ses_other' })
-    while (f.sends.length < 2) await timers.setTimeout(5)
-    limited = false
-    answer = null
     expect(await (await other).text()).toBe('ok')
     expect(f.sends).toEqual([fallbackBearer, fallbackBearer, mainBearer])
     const reply = await f.send()
