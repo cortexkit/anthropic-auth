@@ -9,6 +9,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - Closing OpenCode or Pi while a login is being refreshed or account settings are being saved now waits up to a second for that to finish. Before, the next start could wait up to 10 seconds for a leftover lock, and a just refreshed login could be lost.
 - Messages about a paused login refresh or usage check now name a fixed reason, such as "HTTP status 429". Before, OpenCode 1 could show the raw text of the last error, including file paths.
 - With the credential vault, a usage reading or a failed usage check is no longer lost when the vault renews a login's token, or adds the organization to its account id, just before it is saved. Before, a message could be refused although a login was free.
+- Pi: a message is no longer refused, or sent into a wait, when a login that Claude refused earlier gets room again while the message is being handled. That login now takes the message. Before, only the next message used it.
 
 ## 2.30.0
 

@@ -3806,6 +3806,8 @@ type PiFallbackOptions = {
   requestRemovedLogins?: Set<string>
   /** The request already chose a login a second time. */
   choseAgain?: boolean
+  /** Logins the request sent to before that second choice, which leaves them out. */
+  triedLogins?: ReadonlySet<string>
   /** The session's stored login refused, so this choice leaves it out. */
   refusedKeptLogin?: string
 }
@@ -3848,10 +3850,49 @@ async function executeWithFallback(
     options.choseAgain || options.laneStart || sdkWarm
       ? undefined
       : native.usedUpAccounts(chosenFrom, options.model.id)
+  const heldAtStart =
+    usedUpAtStart && native.heldAccounts(chosenFrom, options.model.id)
+  const triedBefore = new Set(attemptedOAuth.keys())
+  const triedNow = (account: PiRoutingLogin) => {
+    const login = piTriedLoginKey(account)
+    return attemptedOAuth.has(login) && !triedBefore.has(login)
+  }
   /**
-   * Before a refusal: start over once if a check freed a used-up login.
-   * `chooseAgainIfRead` does the same when the usage of a login has become
-   * known that was refused only for lack of a reading.
+   * Whether a login that a limit held back at the start may serve now, for
+   * example because another chat's usage check has shown room since. Looks at
+   * the current accounts, not at the ones this request chose from.
+   */
+  const heldLoginFreed = async (onlyId?: string) => {
+    if (!heldAtStart?.size) return false
+    const { accounts } = await native.view(
+      options.streamOptions?.signal,
+      options.model.id,
+    )
+    for (const account of accounts)
+      if (
+        heldAtStart.has(account.id) &&
+        (onlyId === undefined || account.id === onlyId) &&
+        !wasRemoved(account) &&
+        !triedNow(account) &&
+        nativeReady(account) &&
+        (await sendAdmits(account.id))
+      )
+        return true
+    return false
+  }
+  const chooseAgain = () =>
+    executeWithFallback({
+      ...options,
+      choseAgain: true,
+      triedLogins: new Set(
+        [...attemptedOAuth.keys()].filter((login) => !triedBefore.has(login)),
+      ),
+    })
+  /**
+   * Before a refusal: start over once if a login that a limit held back is
+   * free. `chooseAgainIfRead` starts no check of a used-up login, but also
+   * starts over when the usage of a login has become known that was refused
+   * only for lack of a reading.
    */
   const chooseAgainIfFreed = async () =>
     usedUpAtStart &&
@@ -3861,18 +3902,22 @@ async function executeWithFallback(
       options.model.id,
       options.streamOptions?.signal,
     ))
-      ? executeWithFallback({ ...options, choseAgain: true })
+      ? chooseAgain()
       : chooseAgainIfRead()
   const chooseAgainIfRead = async () =>
     usedUpAtStart &&
-    (await readUnreadLogins({
-      read: () => native.view(options.streamOptions?.signal, options.model.id),
-      usedUp: (current) => native.usedUpAccounts(current, options.model.id),
-      quotaManager,
-      model: options.model.id,
-      signal: options.streamOptions?.signal,
-    }))
-      ? executeWithFallback({ ...options, choseAgain: true })
+    ((await heldLoginFreed()) ||
+      (await readUnreadLogins({
+        read: () =>
+          native.view(options.streamOptions?.signal, options.model.id),
+        usedUp: (current) => native.usedUpAccounts(current, options.model.id),
+        quotaManager,
+        model: options.model.id,
+        signal: options.streamOptions?.signal,
+      })) ||
+      // The usage check above can take many seconds.
+      (await heldLoginFreed()))
+      ? chooseAgain()
       : undefined
   let storage = snapshot.policyStorage
   const routingRelay = routingState.relay
@@ -3998,7 +4043,12 @@ async function executeWithFallback(
   }
   const routeReady = (id: string) => {
     const account = accountView(id)
-    return account && !wasRemoved(account) && nativeReady(account)
+    return (
+      account &&
+      !wasRemoved(account) &&
+      !options.triedLogins?.has(piTriedLoginKey(account)) &&
+      nativeReady(account)
+    )
   }
   const primaryAvailable = () => routeReady(STICKY_ROUTING_MAIN_ACCOUNT_ID)
   const warmQuotaBlocked = (
@@ -5472,7 +5522,9 @@ async function executeWithFallback(
             sdkWarm || options.laneStart ? undefined : refusalHold(route.id),
           ].find((decision) => decision?.action === 'hold')
       if (proactiveHold?.action === 'hold')
-        return holdResponse(proactiveHold.retryAfterSeconds)
+        return (await heldLoginFreed(route.id))
+          ? chooseAgain()
+          : holdResponse(proactiveHold.retryAfterSeconds)
 
       const routeChoice = route.id === advisedAccountId ? advice : undefined
       let sent: Response
@@ -5854,6 +5906,12 @@ async function executeWithFallback(
             ? await migrate()
             : undefined
         if (replacement) return replacement
+        /** The same once more, when a login that a limit held back is free now. */
+        const migrateToFreed = async () => {
+          if (!(await heldLoginFreed())) return undefined
+          routes = await buildStickyRoutes(options.model.id, true)
+          return migrate()
+        }
         if (streakMigration && !turnBudgetSpent)
           return hostRetryResponse(
             retainUnconfirmed(
@@ -5879,16 +5937,19 @@ async function executeWithFallback(
               if (step) stickyQuotaRefusals.clear(retryKey)
               return paid.response
             }
-            if (!paid.opened) return hostRetryResponse(pending)
+            if (!paid.opened)
+              return (await migrateToFreed()) ?? hostRetryResponse(pending)
           } else {
             // Without a key, only a confirmed general limit warrants replacing
             // the provider's refusal with a local pool stop or reset wait.
             await refreshRoutingSnapshot()
             if (!(await pollPrimaryQuota(true))?.generalExhausted)
-              return hostRetryResponse(pending)
+              return (await migrateToFreed()) ?? hostRetryResponse(pending)
           }
           routes = await buildStickyRoutes(options.model.id)
         }
+        const freed = await migrateToFreed()
+        if (freed) return freed
       }
       if (
         primaryResponseAllowsApiFallback(preflight) &&
@@ -6225,6 +6286,10 @@ async function executeWithFallback(
     replacement = await tryFallbackAccounts()
   } else if (getUseExtraUsage(storage)) {
     replacement = await tryFallbackAccounts(undefined, 'extra')
+  }
+  if (!replacement && (await heldLoginFreed())) {
+    await refreshRoutingSnapshot()
+    replacement = await tryFallbackAccounts((login) => !triedNow(login))
   }
   if (!replacement) return pending
 

@@ -1220,6 +1220,23 @@ export class PiNativeRuntime {
     return limited
   }
 
+  /**
+   * Every login that a limit of Claude keeps from serving a message now. With
+   * extra usage on, these are the logins that extra usage can't serve either.
+   */
+  heldAccounts(snapshot: NativeAccountSnapshot, model: string) {
+    const held = new Set(this.usedUpAccounts(snapshot, model).keys())
+    for (const account of snapshot.accounts)
+      if (
+        account.type === 'oauth' &&
+        nativeAccountCanServe(account) &&
+        (this.foregroundQuota(account, snapshot, model)?.blocked ||
+          this.confirmedQuotaBlocked(account, snapshot, model, true))
+      )
+        held.add(account.id)
+    return held
+  }
+
   confirmedQuotaBlocked(
     account: NativeAccountView,
     snapshot: NativeAccountSnapshot,

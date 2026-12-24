@@ -3073,6 +3073,181 @@ for (const route of [true, false]) {
   })
 }
 
+/** Another chat's usage check of the login, one second later. */
+const readingArrives = async (
+  f: Awaited<ReturnType<typeof stickyContinueFixture>>,
+  id: string,
+) => {
+  f.advance(1_000)
+  await (await f.native.service()).fetchQuota(id, globalThis.fetch)
+}
+
+/** Runs `then` after this request has read the accounts it chooses from. */
+const afterChoosing = (
+  f: Awaited<ReturnType<typeof stickyContinueFixture>>,
+  mode: 'main-first' | 'fallback-first' | 'sticky-balanced',
+  then: () => Promise<void>,
+) => {
+  if (mode === 'sticky-balanced') {
+    const original = StickySessionRouter.prototype.resolve
+    const resolve = spyOn(
+      StickySessionRouter.prototype,
+      'resolve',
+    ).mockImplementationOnce(async function (this: StickySessionRouter, input) {
+      const placement = await original.call(this, input)
+      await then()
+      return placement
+    })
+    deferCleanup(() => resolve.mockRestore())
+    return resolve
+  }
+  const original = f.native.requestView.bind(f.native)
+  const view = spyOn(f.native, 'requestView').mockImplementationOnce(
+    async (...args) => {
+      const snapshot = await original(...args)
+      await then()
+      return snapshot
+    },
+  )
+  deferCleanup(() => view.mockRestore())
+  return view
+}
+
+const refusedHeaders = (reset: number, overage = false) => ({
+  'anthropic-ratelimit-unified-status': 'rejected',
+  'anthropic-ratelimit-unified-5h-status': 'rejected',
+  'anthropic-ratelimit-unified-5h-reset': String(reset / 1000),
+  ...(overage && { 'anthropic-ratelimit-unified-overage-status': 'rejected' }),
+})
+
+for (const mode of ['main-first', 'fallback-first', 'sticky-balanced'] as const)
+  for (const useExtraUsage of [false, true])
+    for (const [login, used, serves] of [
+      [routingMain, 0, true],
+      [routingWork, 0, true],
+      [routingWork, 100, false],
+      // The fixture keeps 20% of each limit for the person.
+      [routingWork, 95, false],
+    ] as const) {
+      const title = `${login === routingMain ? 'main' : 'the other login'} at ${used}% (${mode}, extra usage: ${useExtraUsage})`
+      test(`Pi ${serves ? 'chooses again' : 'still refuses'} when a reading arrives before the refusal and shows ${title}`, async () => {
+        let refusing = true
+        let f: Awaited<ReturnType<typeof stickyContinueFixture>>
+        f = await stickyContinueFixture({
+          mode,
+          useExtraUsage,
+          shortReset: false,
+          route: false,
+          modelReply: () =>
+            refusing
+              ? Response.json(
+                  { type: 'error', error: { type: 'rate_limit_error' } },
+                  {
+                    status: 429,
+                    headers: refusedHeaders(f.reset, useExtraUsage),
+                  },
+                )
+              : undefined,
+          replies: [],
+          usageReply: () =>
+            refusing
+              ? undefined
+              : Response.json({
+                  five_hour: {
+                    utilization: used,
+                    resets_at: new Date(f.reset).toISOString(),
+                  },
+                  seven_day: { utilization: 0 },
+                }),
+        })
+        const id = login === routingMain ? 'main' : f.workId
+        if (!id) throw new Error('Missing fixture login')
+        await f.run(false, 0, undefined, undefined, 'pi-earlier')
+        expect(new Set(f.sends).size).toBe(2)
+        const before = f.sends.length
+        refusing = false
+        const arrival = afterChoosing(f, mode, () => readingArrives(f, id))
+        const result = await f.run(false, 1)
+        expect(arrival).toHaveBeenCalled()
+        expect(f.sends.slice(before)).toEqual(
+          serves ? [login.credential_id] : [],
+        )
+        if (serves) expect(result.stopReason).toBe('stop')
+        else expect(result.stopReason).not.toBe('stop')
+        if (serves) expect(f.waits).toEqual([])
+      })
+    }
+
+test('Pi sticky-balanced does not wait for a near reset when a reading shows room first', async () => {
+  const f = await stickyContinueFixture({
+    alternative: false,
+    route: false,
+    replies: ['proved-limit'],
+  })
+  await f.run(false, 0, undefined, undefined, 'pi-earlier')
+  expect(f.sends).toHaveLength(1)
+  const waits = f.waits.length
+  afterChoosing(f, 'sticky-balanced', () => readingArrives(f, 'main'))
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+  expect(f.waits).toHaveLength(waits)
+  expect(f.sends).toHaveLength(2)
+})
+
+for (const mode of ['main-first', 'fallback-first', 'sticky-balanced'] as const)
+  for (const freed of [true, false])
+    test(`Pi ${freed ? 'moves' : "doesn't move"} a message that its login refused to a login ${freed ? 'freed' : 'still limited'} meanwhile (${mode})`, async () => {
+      let f: Awaited<ReturnType<typeof stickyContinueFixture>>
+      f = await stickyContinueFixture({
+        mode,
+        route: false,
+        shortReset: false,
+        // In the ordered modes, usage is not checked again after an error 500.
+        fallbackOn: [500, 429],
+        replies: [],
+        modelReply: async () => {
+          if (f.sends.at(-1) !== routingMain.credential_id) return undefined
+          if (mode === 'sticky-balanced')
+            return Response.json(
+              { type: 'error', error: { type: 'rate_limit_error' } },
+              { status: 429, headers: refusedHeaders(f.reset) },
+            )
+          if (freed && f.workId) await readingArrives(f, f.workId)
+          return Response.json(
+            { type: 'error', error: { type: 'api_error' } },
+            { status: 500 },
+          )
+        },
+      })
+      const { workId } = f
+      if (!workId) throw new Error('Missing fixture work login')
+      f.native.observeConfirmedResponse(
+        await f.native.authorize(workId, undefined, model.id),
+        model.id,
+        429,
+        new Headers(refusedHeaders(f.reset)),
+      )
+      expect(await f.native.admits(workId, model.id, 'foreground')).toBe(false)
+      if (mode === 'sticky-balanced') {
+        // The last usage check before the refusal is main's own.
+        const original = core.QuotaManager.prototype.refreshMain
+        const refresh = spyOn(
+          core.QuotaManager.prototype,
+          'refreshMain',
+        ).mockImplementation(async function (this: core.QuotaManager, ...args) {
+          const quota = await original.apply(this, args)
+          if (freed && args[4]) await readingArrives(f, workId)
+          return quota
+        })
+        deferCleanup(() => refresh.mockRestore())
+      }
+      const result = await f.run(false, 1)
+      expect(f.sends).toEqual([
+        routingMain.credential_id,
+        ...(freed ? [routingWork.credential_id] : []),
+      ])
+      expect(result.stopReason === 'stop').toBe(freed)
+    })
+
 for (const change of ['a renewed token', 'an added organization'] as const)
   test(`Pi serves by an unsaved reading after ${change}`, async () => {
     let failing = false
