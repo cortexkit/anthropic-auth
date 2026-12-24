@@ -96,6 +96,7 @@ import {
   routingSend,
   runWithChildRequestSignal,
   type StickyQuotaBlocker,
+  type StickyQuotaExhaustion,
   type StickyQuotaRefusalObservation,
   StickyQuotaRefusals,
   StickyQuotaRetryCounter,
@@ -118,6 +119,7 @@ import {
   warnRelayProxyRefused,
 } from '@cortexkit/anthropic-auth-core'
 import {
+  AccountLimitError,
   type ChooseAccountInput,
   type ChooseAccountResult,
   type HeaderEdits,
@@ -362,6 +364,32 @@ function startAccountLimitHold(sessionId: string, holdMs: number): RetryHold {
     nextMs: Date.now() + delayMs,
   })
   return { hold: { delayMs } }
+}
+
+function currentExhaustedWindow(
+  proof: ReturnType<typeof provedLimitWindows>,
+  now: number,
+) {
+  // An expired reading is not an exhausted window with an unknown reset.
+  const windows = proof.windows.filter(
+    ({ resetsAtMs }) => resetsAtMs === undefined || resetsAtMs > now,
+  )
+  return chooseExhaustedWindow({ ...proof, windows }, now)
+}
+
+/** Names a limit on record as Claude's headers do, for the routing question. */
+function usedUpHeaders(limit: StickyQuotaExhaustion, modelID: string) {
+  const window =
+    limit.reason === 'five-hour'
+      ? '5h'
+      : limit.reason === 'seven-day'
+        ? '7d'
+        : `7d_${resolveClaudeModelCapabilities(modelID)?.family}`
+  const prefix = `anthropic-ratelimit-unified-${window}`
+  return new Headers({
+    [`${prefix}-status`]: 'rejected',
+    [`${prefix}-reset`]: String(Math.ceil(limit.resetAt / 1000)),
+  })
 }
 
 function retainDelayMs(headers?: Headers) {
@@ -1083,8 +1111,9 @@ export function createNativeAnthropicSource(
   >()
   const recoveries = new Map<string, Retry[]>()
   // Logins approved to go on with a cut reply, until their next credential
-  // lookup. If that lookup refuses, the turn ends without another try, so its
-  // error must tell the person why and what to do.
+  // lookup. If that lookup finds the login used up, another one takes over. Any
+  // other refusal ends the turn without another try, so its error must tell the
+  // person why and what to do.
   const continuedReads = new Set<string>()
   const sessions = new Map<string, AbortController>()
   // The account behind each session's latest authorization, for the sidebar.
@@ -1529,18 +1558,9 @@ export function createNativeAnthropicSource(
       modelID,
       now,
     )
-    // An expired reading is not an exhausted window with an unknown reset.
     const canProveWindow = responseHeaders !== undefined || !attempt
     const exhausted = canProveWindow
-      ? chooseExhaustedWindow(
-          {
-            ...proof,
-            windows: proof.windows.filter(
-              ({ resetsAtMs }) => resetsAtMs === undefined || resetsAtMs > now,
-            ),
-          },
-          now,
-        )
+      ? currentExhaustedWindow(proof, now)
       : undefined
     const holdUntilMs = holdMs === undefined ? undefined : now + holdMs
     const code: ContinueSkipCode =
@@ -2371,6 +2391,75 @@ export function createNativeAnthropicSource(
       ) === undefined
     )
   }
+  /**
+   * The limit, confirmed by Claude until its reset, that stops this login's
+   * next send. A login that is off, signed out, removed or held for this
+   * request isn't stopped by a limit, and one below only the person's own
+   * floors isn't used up.
+   */
+  const provedStop = (
+    scope: RequestScope & RequestChain,
+    account: NativeAccountView,
+    snapshot: NativeAccountSnapshot,
+    modelID: string,
+  ): StickyQuotaExhaustion | undefined => {
+    if (
+      account.type !== 'oauth' ||
+      !nativeAccountCanServe(account) ||
+      account.state === 'needs_reauth' ||
+      isRemoved(scope, account) ||
+      heldAdmission(scope, account, modelID) ||
+      extraUsageFor(scope, account, snapshot, modelID)
+    )
+      return undefined
+    const blocker =
+      confirmedBlocker(scope, account, modelID) ??
+      includedBlocker(scope, account, snapshot, modelID) ??
+      (eligible(account, snapshot, modelID, scope)
+        ? undefined
+        : exhaustionInForce(scope, account, snapshot, modelID, true))
+    return blocker?.resetAt === undefined
+      ? undefined
+      : { ...blocker, resetAt: blocker.resetAt }
+  }
+  // The proof behind each AccountLimitError. Common-auth's
+  // installer hands the error's limit back when it asks for the next login.
+  const usedUpLogins = new WeakMap<
+    LimitSignal,
+    { limit: StickyQuotaExhaustion; login: RoutingLogin }
+  >()
+  /** Makes common-auth's installer ask for another login before any send. */
+  const usedUpError = (
+    message: string,
+    account: NativeAccountView,
+    limit: StickyQuotaExhaustion,
+  ) => {
+    const signal: LimitSignal = {
+      reason: 'used-up-before-send',
+      status: 429,
+      exhausted: true,
+    }
+    usedUpLogins.set(signal, { limit, login: routingLogin(account) })
+    return new AccountLimitError(message, signal)
+  }
+  /** The text for a login that a used-up limit keeps from sending. */
+  const usedUpRefusal = (
+    scope: RequestScope & RequestChain,
+    accountId: string,
+    snapshot: NativeAccountSnapshot,
+    modelID: string,
+    limit: StickyQuotaBlocker,
+    signal: AbortSignal,
+  ) =>
+    manualRefusal(
+      createExhaustedNoRouteResponse({
+        exhausted: [limit],
+        storage: snapshot.policyStorage,
+        sessionId: scope.sessionID,
+      }),
+      signal,
+      anotherLoginIsFree(scope, snapshot, accountId, modelID),
+    )
   const recordServed = (scope: RequestScope, account: NativeAccountView) => {
     servedBy.set(scope.sessionID, account.id)
     const servedKey = key(scope, account.id)
@@ -2871,6 +2960,10 @@ export function createNativeAnthropicSource(
           ),
         }
       }
+      const anotherCanServe = () =>
+        pinned !== undefined &&
+        everyAccount !== undefined &&
+        anotherLoginIsFree(input, everyAccount, pinned, modelID)
       const quotaRefusal = async (response: Response) => {
         const error = await manualRefusal(response, signal, anotherCanServe())
         if (pinned !== undefined && input.phase === 'retry')
@@ -2957,9 +3050,37 @@ export function createNativeAnthropicSource(
         /^(vault-newer|local-newer|relay-direct):/.test(retryReason)
       )
         return undefined
+      // Only the credential lookup can release a cut reply to another login, so
+      // name the used-up one again and let that lookup refuse it.
+      const releaseReply = (accountId: string) => {
+        continuedReads.add(key(input, accountId))
+        return accountId
+      }
+      const [pinnedLogin] = pinned === undefined ? [] : snapshot.accounts
+      if (
+        pinned !== undefined &&
+        input.phase === 'request' &&
+        pinnedLogin &&
+        nativeAccountCanServe(pinnedLogin) &&
+        !heldAdmission(input, pinnedLogin, modelID) &&
+        !extraUsageFor(input, pinnedLogin, snapshot, modelID) &&
+        exhaustionInForce(input, pinnedLogin, snapshot, modelID, true)
+          ?.resetAt !== undefined &&
+        anotherCanServe()
+      )
+        return releaseReply(pinned)
+      // This login was used up before it could send. Common-auth's installer
+      // can't wait here or go back to it, so another login takes over or the
+      // turn ends.
+      const usedUp =
+        input.phase === 'request' && input.rerouteFrom
+          ? usedUpLogins.get(input.rerouteFrom.limit)
+          : undefined
+      const afterLimit = input.phase === 'retry' || usedUp !== undefined
       if (input.phase === 'request') {
         servedTurns.delete(input.sessionID)
-        clearRemovals(input)
+        // Logins that this request's retries removed stay out.
+        if (!usedUp) clearRemovals(input)
         // Callers that name no request share one record for the session.
         if (!input.hostRequestId) clearReopened(input)
       }
@@ -3001,10 +3122,6 @@ export function createNativeAnthropicSource(
         eligible(row, view, modelID, input) &&
         !exhaustionInForce(input, row, view, modelID, true) &&
         !overageBlocker(row, view, modelID)
-      const anotherCanServe = () =>
-        pinned !== undefined &&
-        everyAccount !== undefined &&
-        anotherLoginIsFree(input, everyAccount, pinned, modelID)
       // Waiting for a reset is for when no login has room. If another login can
       // take the next message, ending this turn is quicker for the person.
       const mayWaitForReset = () =>
@@ -3103,6 +3220,20 @@ export function createNativeAnthropicSource(
           passedLimitOf(input, row) !== undefined)
       const provedRemoved = proved && !mayOffer(proved.account)
       const provedCanServe = proved && nativeAccountCanServe(proved.account)
+      const usedUpAccount =
+        usedUp &&
+        snapshot.accounts.find((row) => sameRoutingLogin(row, usedUp.login))
+      const usedUpWindow =
+        sharedRouting && usedUp && usedUpAccount
+          ? currentExhaustedWindow(
+              provedLimitWindows(
+                usedUpHeaders(usedUp.limit, modelID),
+                usedUpAccount.quota,
+                modelID,
+              ),
+              Date.now(),
+            )
+          : undefined
       const continueFrom =
         proved?.exhausted &&
         proved.account.accountIdentity &&
@@ -3116,7 +3247,17 @@ export function createNativeAnthropicSource(
               startedAtMs: proved.startedAtMs,
               after: proved.after,
             }
-          : undefined
+          : usedUpWindow &&
+              usedUpAccount?.accountIdentity &&
+              nativeAccountCanServe(usedUpAccount)
+            ? {
+                ...usedUpWindow,
+                accountIdentity: usedUpAccount.accountIdentity,
+                credentialId: usedUpAccount.credentialId,
+                // The answer that put this request on the used-up login.
+                after: questionFor(input, usedUpAccount)?.requestId,
+              }
+            : undefined
       if (
         proved?.holdUntilMs !== undefined &&
         !continueFrom &&
@@ -3143,6 +3284,7 @@ export function createNativeAnthropicSource(
       // The slot may now hold another login, or the refuser may have moved.
       // Use the login that actually went out when the host identified its chain.
       const lastRefuserLogin =
+        usedUp?.login ??
         (lastRefuser === undefined
           ? undefined
           : triedFor(input)?.get(lastRefuser)) ??
@@ -3163,6 +3305,8 @@ export function createNativeAnthropicSource(
             !continueFrom &&
             (failure?.kind !== 'unconfirmed' || failure.delayMs === undefined)))
       if (removal && !streakMigration) removeLogin(input, refusedLogin)
+      if (sharedRouting && usedUpAccount && !continueFrom)
+        removeLogin(input, usedUpAccount)
       const persistStreakMigration = (account: NativeAccountView) => {
         if (
           sharedRouting &&
@@ -3182,7 +3326,7 @@ export function createNativeAnthropicSource(
           (row) => mayOffer(row) && !(streakMigration && isLastRefuser(row)),
         )
         if (
-          input.phase !== 'request' ||
+          afterLimit ||
           !offers.some(
             (row) =>
               row.accountIdentity &&
@@ -3196,6 +3340,7 @@ export function createNativeAnthropicSource(
       const candidates = offeredAccounts(snapshot)
       let answeredOffer = candidates
       let offeredFrom = snapshot
+      let refusedPinned = false
       const askOptions = {
         step,
         // OpenCode times the request middleware without aborting it and offers
@@ -3260,9 +3405,9 @@ export function createNativeAnthropicSource(
                   {
                     ...askOptions,
                     requestId: hostRequestId,
-                    afterRefusal: input.phase === 'retry',
+                    afterRefusal: afterLimit,
                     waitsForSelection:
-                      input.phase === 'request' &&
+                      !afterLimit &&
                       pinned === undefined &&
                       !routingHasHeldAccount(
                         assignment,
@@ -3290,8 +3435,29 @@ export function createNativeAnthropicSource(
                 exhaustionInForce(input, login, snapshot, modelID, true)
               // Routing was asked about one login only, so its text about every
               // login would be wrong. Name this login's own limit and reset.
-              if (blocked)
+              if (blocked) {
+                refusedPinned =
+                  input.phase === 'request' &&
+                  blocked.resetAt !== undefined &&
+                  anotherCanServe()
+                if (refusedPinned) return undefined
                 throw await quotaRefusal(exhaustedResponse([blocked]))
+              }
+              // A pause for a free login names itself. These two codes only say
+              // that no login can serve now, without the reset.
+              if (
+                usedUp &&
+                (error.code === 'account_limit_exhausted' ||
+                  error.code === 'account_selection_refused')
+              )
+                throw await quotaRefusal(
+                  exhaustedResponse([
+                    {
+                      ...usedUp.limit,
+                      resetAt: error.resetsAtMs ?? usedUp.limit.resetAt,
+                    },
+                  ]),
+                )
               if (input.phase !== 'retry') throw error
               if (streakMigration) {
                 const fresh = view(await readSnapshot(signal, modelID))
@@ -3326,6 +3492,7 @@ export function createNativeAnthropicSource(
             }
           })
       active.signal.throwIfAborted()
+      if (refusedPinned && pinned !== undefined) return releaseReply(pinned)
       waited = advice?.endedWait === true
       if (advice?.endedWait) restoreAfterWait(input, advice)
       if (advice || streakMigration) {
@@ -3378,7 +3545,7 @@ export function createNativeAnthropicSource(
           if (refusedLogin) removeLogin(input, refusedLogin)
           if (refused) oauth.splice(oauth.indexOf(refused), 1)
         }
-        const excluded = input.phase === 'retry' ? input.excluded : undefined
+        const excluded = afterLimit ? input.excluded : undefined
         const previouslyRefused = (account: NativeAccountView) =>
           account.id === lastRefuser
             ? isLastRefuser(account)
@@ -3469,6 +3636,7 @@ export function createNativeAnthropicSource(
           const reopened =
             account &&
             !advice.hold &&
+            !(usedUp && isLastRefuser(account)) &&
             !wasReopened(input, account) &&
             (justRefused ||
               overageRefused ||
@@ -3548,7 +3716,7 @@ export function createNativeAnthropicSource(
                 preserveOnNoCandidate: true,
                 routingAccountId: account.id,
                 preferWarmRetryAccount:
-                  input.phase === 'retry' &&
+                  afterLimit &&
                   !advice.hold &&
                   !reopened &&
                   implicitHoldUntil === undefined &&
@@ -3815,7 +3983,7 @@ export function createNativeAnthropicSource(
             : available
         let routes = alternatives.length ? alternatives : available
         const logLocalRetryChoice = (accountId: string) => {
-          if (input.phase === 'retry')
+          if (afterLimit)
             logRetryAccountChoice({
               sessionId: input.sessionID,
               accountId,
@@ -3910,7 +4078,7 @@ export function createNativeAnthropicSource(
                 storage: snapshot.policyStorage,
                 inputBytes: 1,
                 preferredAccountId: input.previousAccountId,
-                preferWarmRetryAccount: input.phase === 'retry',
+                preferWarmRetryAccount: afterLimit,
                 retryPool: retryPool(routes),
                 rejectedRoutingAccountId: advisedAccountId,
                 // A refusal leaves the host in charge; it must not clear its route.
@@ -3958,14 +4126,13 @@ export function createNativeAnthropicSource(
             return included.length ? included : accounts
           }
           let tier = cheapestTier(ordered)
-          const warm =
-            input.phase === 'retry'
-              ? sessionCacheActivity.warmRetryAccount(
-                  input.sessionID,
-                  tier,
-                  (account) => account.id,
-                )
-              : undefined
+          const warm = afterLimit
+            ? sessionCacheActivity.warmRetryAccount(
+                input.sessionID,
+                tier,
+                (account) => account.id,
+              )
+            : undefined
           // Routing gave no usable answer. Another login would write the
           // session's whole cache again, so its own login comes first.
           let kept = sharedRouting
@@ -4098,7 +4265,19 @@ export function createNativeAnthropicSource(
             return { hostRetry: 'veto' }
           return holdForTerminalPool(localTiming)
         }
+        const noLoginLeft = async (limit: StickyQuotaExhaustion) =>
+          // Routing ended a wait by naming a login that this request can't use,
+          // such as the used-up one after its saved reset. The limits on record
+          // are older than that answer, so don't name their reset.
+          advice?.endedWait
+            ? new RoutingRefusalError(
+                { code: 'concurrency_full', reason: 'saved_reset' },
+                Date.now(),
+                true,
+              )
+            : quotaRefusal(exhaustedResponse([...exhausted, limit]))
         if (snapshot.mode === 'claustrum') {
+          if (usedUp) throw await noLoginLeft(usedUp.limit)
           const holdForPool = poolHold()
           if (holdForPool) return holdForPool
           let response: Response
@@ -4183,6 +4362,7 @@ export function createNativeAnthropicSource(
             if (blocked) exhausted.push(blocked)
           }
         }
+        if (usedUp) throw await noLoginLeft(usedUp.limit)
         // Explain the earliest check only for a login that could otherwise serve.
         let earliestCheck = Infinity
         for (const { account, retryAt } of validationWaits)
@@ -4323,12 +4503,20 @@ export function createNativeAnthropicSource(
         const account = snapshot.accounts.find(
           (row) => row.id === input.accountId,
         )
-        if (
-          !account ||
-          !sameAccount(account, served.account) ||
-          !eligible(account, snapshot, modelID, input)
-        )
-          return undefined
+        if (!account || !sameAccount(account, served.account)) return undefined
+        if (!eligible(account, snapshot, modelID, input)) {
+          const limit = provedStop(input, account, snapshot, modelID)
+          if (!limit) return undefined
+          const refusal = await usedUpRefusal(
+            input,
+            account.id,
+            snapshot,
+            modelID,
+            limit,
+            active.signal,
+          )
+          throw usedUpError(refusal.message, account, limit)
+        }
         continuedReads.add(key(input, input.accountId))
         return { accountId: input.accountId }
       }
@@ -4438,21 +4626,24 @@ export function createNativeAnthropicSource(
         !usesExtra
       ) {
         // The cut reply can itself have used up the last of a limit.
+        const proved = provedStop(scope, account, snapshot, modelID)
         const spent =
+          proved ??
           confirmedBlocker(scope, account, modelID) ??
           (heldAdmission(scope, account, modelID)
             ? undefined
             : includedBlocker(scope, account, snapshot, modelID))
-        if (spent)
-          throw await manualRefusal(
-            createExhaustedNoRouteResponse({
-              exhausted: [spent],
-              storage: snapshot.policyStorage,
-              sessionId: scope.sessionID,
-            }),
+        if (spent) {
+          const refusal = await usedUpRefusal(
+            scope,
+            accountId,
+            snapshot,
+            modelID,
+            spent,
             signal,
-            anotherLoginIsFree(scope, snapshot, accountId, modelID),
           )
+          throw proved ? usedUpError(refusal.message, account, proved) : refusal
+        }
       }
       if (
         !account ||
