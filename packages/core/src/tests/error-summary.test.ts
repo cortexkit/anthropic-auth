@@ -120,7 +120,9 @@ test("Bun's failure to connect is a network error in logs, messages and the refr
     [refused, refusedCode],
     [
       Object.assign(
-        new Error('Unable to connect. Is the computer able to access the url?'),
+        new TypeError(
+          'Unable to connect. Is the computer able to access the url?',
+        ),
         { code: 'ConnectionRefused' },
       ),
       'ConnectionRefused',

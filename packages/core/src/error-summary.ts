@@ -423,8 +423,13 @@ export function errorReason(
   const certificate = certificateErrorReason(error)
   if (certificate) return `${reason}: ${certificate}`
   const summary = errorSummary(error)
-  // The plain class name tells a reader nothing beyond "an error".
-  if (summary.name === 'Error') summary.name = 'unknown'
+  // The plain class name tells a reader nothing beyond "an error". Nor does
+  // TypeError beside a code: Node and Bun 1.4 throw it when fetch can't connect.
+  if (
+    summary.name === 'Error' ||
+    (summary.name === 'TypeError' && summary.code !== 'unknown')
+  )
+    summary.name = 'unknown'
   if (summary.name !== 'unknown' && summary.code !== 'unknown')
     return `${reason} (${summary.name}, ${summary.code})`
   if (summary.code !== 'unknown') return `${reason} (${summary.code})`
