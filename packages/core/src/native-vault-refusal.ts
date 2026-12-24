@@ -1,3 +1,4 @@
+import { quotaSnapshotHasStandardWindows } from './accounts.ts'
 import {
   type NativeAccountPolicy,
   type NativeQuotaPolicyLimit,
@@ -63,6 +64,13 @@ export function createNativeVaultNoRouteResponse(input: {
     const policy =
       input.policies?.get(account.id) ??
       nativeAccountPolicy(account, snapshot, modelId)
+    // A login that is proven used up and has no complete reading is refused
+    // for that limit, whose reset is known, and not for the unknown rest.
+    if (
+      input.exhaustedIds?.has(account.id) &&
+      !quotaSnapshotHasStandardWindows(account.quota)
+    )
+      continue
     for (const limit of policy.quotaPolicyLimits ?? []) limits.add(limit)
     if (input.sticky && !input.exhaustedIds?.has(account.id)) {
       // New sticky placements need quota above the floor; a retained pin may

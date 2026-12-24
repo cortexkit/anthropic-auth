@@ -208,20 +208,21 @@ export function createNativeVaultUsage(options: {
     ) {
       const batch = batches.get(key)
       let error: NativeAccountMetadataPatch['lastQuotaRefreshError']
+      let clearedAt = -1
       if (batch)
         for (const item of [
           ...(batch.writing?.taken ?? []),
           ...batch.pending,
         ]) {
+          if (!isCurrent(item.receipt)) continue
           const next = item.patch.lastQuotaRefreshError
-          if (
-            next &&
-            isCurrent(item.receipt) &&
-            (!error || next.checkedAt >= error.checkedAt)
-          )
+          if (next && (!error || next.checkedAt >= error.checkedAt))
             error = next
+          clearedAt = Math.max(clearedAt, item.patch.quotaErrorClearedAt ?? -1)
         }
-      return error && structuredClone(error)
+      return error && error.checkedAt > clearedAt
+        ? structuredClone(error)
+        : undefined
     },
     enqueue(
       key: string,

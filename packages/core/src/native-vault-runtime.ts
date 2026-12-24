@@ -1618,6 +1618,16 @@ export function createNativeVaultRuntime(
       }
       if (cacheOnly && (swept?.miss || !swept?.reading))
         throw new QuotaRefreshDeferred()
+      // The last failed check can still be waiting to be saved. Take it before
+      // reading the file, so that it can't be missing from both.
+      const unsaved =
+        row?.credentialId && row.accountIdentity
+          ? runtime.pendingQuotaFailure(
+              row.routeId,
+              row.credentialId,
+              row.accountIdentity,
+            )
+          : undefined
       const state = await readNativeRuntime(paths.runtime, paths.storageId)
       const before =
         state.status === 'ready'
@@ -1700,6 +1710,7 @@ export function createNativeVaultRuntime(
         },
         (error, receipt) => {
           const matched = matchingBefore(receipt)
+          const saved = matched?.lastQuotaRefreshError
           const failure = nativeQuotaFailure(
             error,
             receipt.assertedAccountIdentity,
@@ -1707,7 +1718,12 @@ export function createNativeVaultRuntime(
               options.now?.() ?? Date.now(),
               (matched?.quotaErrorClearedAt ?? -1) + 1,
             ),
-            matched?.lastQuotaRefreshError,
+            // Failures in a row lengthen the pause, saved or not.
+            unsaved &&
+              unsaved.checkedAt >= (saved?.checkedAt ?? 0) &&
+              unsaved.checkedAt > (matched?.quotaErrorClearedAt ?? -1)
+              ? unsaved
+              : saved,
           )
           if (failure)
             void quotaObservations.trackPublication((publicationSignal) =>
