@@ -5,7 +5,6 @@ import {
   CatalogTrustRefusal,
   clampHostRetryMs,
   hostRetryResponse,
-  type RoutingRefusalError,
   runWithRequestSignal,
   withCacheKeepRealTurn,
   withCatalogTrustRefusal,
@@ -25,7 +24,7 @@ import {
   type NativeAnthropicAdapterDeps,
   type NativeAnthropicAttemptData,
 } from './adapter'
-import { isRetryRoutingRefusal, terminalPoolDelay } from './source'
+import { isRetryRefusal, terminalPoolDelay } from './source'
 
 export interface NativeAnthropicInstallation<Q, P> {
   readonly installation: OpenCode2AuthInstallation<
@@ -67,7 +66,7 @@ export async function installNativeAnthropic<Q, P>(
   const retryWait = new AsyncLocalStorage<{
     hostRequestId: string
     terminalDelay?: number
-    refusal?: RoutingRefusalError | CatalogTrustRefusal
+    refusal?: Error
     stopped: AbortSignal
   }>()
   const retryScopeKey = (input: {
@@ -154,9 +153,7 @@ export async function installNativeAnthropic<Q, P>(
         if (retry?.stopped.aborted) return { hostRetry: 'veto' }
         if (
           !retry ||
-          !(
-            isRetryRoutingRefusal(error) || error instanceof CatalogTrustRefusal
-          )
+          !(isRetryRefusal(error) || error instanceof CatalogTrustRefusal)
         )
           throw error
         // Common-auth catches chooser errors in retry hooks and leaves the

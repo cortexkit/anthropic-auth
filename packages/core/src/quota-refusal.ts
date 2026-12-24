@@ -66,6 +66,11 @@ export function createQuotaRefusalResponse(
   options: {
     retry?: 'automatic' | 'manual'
     providerLimitNames?: readonly string[]
+    /**
+     * Only the login that started a cut reply is used up, and another one can
+     * take the message when the person sends it again. For manual retries.
+     */
+    anotherLoginIsFree?: boolean
   } = {},
 ): Response {
   const resetWaitMs =
@@ -117,7 +122,9 @@ export function createQuotaRefusalResponse(
       ? `${UNCHECKED_ACCOUNT} This turn has stopped. Send the message again later. ${reason}`
       : `${UNCHECKED_ACCOUNT} Checking again in ${retryMinutes(seconds)}. ${reason}`
     : manual
-      ? `${room}This turn has stopped. ${manualAction} ${reason}`
+      ? options.anotherLoginIsFree
+        ? `The Claude login that started this reply has no room to finish it${timing.limitName ? ` (${timing.limitName} limit)` : ''}. This turn has stopped. ${resetTime ? `That login resets at ${resetTime} UTC (in ${duration}). ` : ''}Send the message again to continue on another login. ${reason}`
+        : `${room}This turn has stopped. ${manualAction} ${reason}`
       : resetWaitMs !== undefined && resetTime
         ? `${room}The earliest reset is ${resetTime} UTC (in ${duration}). Waiting until the reset before retrying. ${reason}`
         : timing.limitName && resetTime
