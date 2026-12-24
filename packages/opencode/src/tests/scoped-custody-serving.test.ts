@@ -2020,6 +2020,10 @@ for (const when of ['while OpenCode 1 runs', 'after a restart'] as const) {
     }
     expect((await host.send('ses_account_id_limit')).status).toBe(200)
     expect(f.sent.map(({ bearer }) => bearer)).toEqual([bearerOf(workRow)])
+    // Readings are saved in the background, and this test is about saved ones.
+    await getPluginTestHandles(
+      host.plugin,
+    ).nativeAccounts.drainQuotaPublications()
 
     if (when === 'after a restart') await host.dispose()
     await f.addOrganizations()
