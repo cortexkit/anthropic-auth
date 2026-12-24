@@ -655,7 +655,7 @@ test('OpenCode 2 start failure log names the step and closed code, never raw err
   expect(logged).toHaveLength(1)
   expect(logged[0]?.level).toBe('error')
   expect(logged[0]?.message).toBe(
-    'anthropic-auth could not decide where its account state is: I/O operation failed (Error, EACCES)',
+    'anthropic-auth could not decide where its account state is: I/O operation failed (EACCES)',
   )
   expect(logged[0]?.payload).toEqual({ code: 'io-failed' })
   const text = JSON.stringify(logged)
