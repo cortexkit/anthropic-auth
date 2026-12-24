@@ -113,9 +113,18 @@ test("Bun's failure to connect is a network error in logs, messages and the refr
   const refused = await fetch('http://127.0.0.1:1').catch(
     (error: unknown) => error,
   )
-  expect(errorSummary(refused).code).toBe('ConnectionRefused')
+  // Bun 1.3 has its own code; OpenCode 2's Bun 1.4.4 reports the system's.
+  const refusedCode = errorSummary(refused).code
+  expect(['ConnectionRefused', 'ECONNREFUSED']).toContain(refusedCode)
   for (const [error, code] of [
-    [refused, 'ConnectionRefused'],
+    [refused, refusedCode],
+    [
+      Object.assign(
+        new Error('Unable to connect. Is the computer able to access the url?'),
+        { code: 'ConnectionRefused' },
+      ),
+      'ConnectionRefused',
+    ],
     [
       Object.assign(new Error('Was there a typo in the url or port?'), {
         code: 'FailedToOpenSocket',
