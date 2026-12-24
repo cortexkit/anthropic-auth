@@ -185,7 +185,7 @@ test.each([
     )
 
     await expect(closeNativeTypeDeclarations(dist, producer)).rejects.toThrow(
-      `Expected published common-auth 0.77.0, got ${version}`,
+      `Expected published common-auth 0.80.0, got ${version}`,
     )
     expect(await readdir(dist)).not.toContain('internal-types')
   },
@@ -199,7 +199,7 @@ test('copies the complete published relative declaration graph including cycles 
     producer,
     'package.json',
     JSON.stringify({
-      version: '0.77.0',
+      version: '0.80.0',
       exports: { './store': { types: './dist/store/index.d.ts' } },
     }),
   )
@@ -335,7 +335,7 @@ test('packed Core types and Node runtime work in a fresh consumer without common
   const manifest = JSON.parse(
     await readFile(join(core, 'package.json'), 'utf8'),
   )
-  expect(manifest.devDependencies['@cortexkit/common-auth']).toBe('0.77.0')
+  expect(manifest.devDependencies['@cortexkit/common-auth']).toBe('0.80.0')
   expect(manifest.dependencies['@cortexkit/claustrum-client']).toBe('0.27.2')
   expect(manifest.dependencies['@cortexkit/subc-client']).toBe('^0.29.5')
   expect(manifest.dependencies['jsonc-parser']).toBe('^3.3.1')

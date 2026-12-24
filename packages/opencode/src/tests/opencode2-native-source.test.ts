@@ -65,6 +65,7 @@ import {
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import {
   type AccountHeadersResult,
+  AccountLimitError,
   type LimitSignal,
   type OpenCode2HookContext,
   placeholderSecret,
@@ -131,6 +132,7 @@ import {
 } from '../v2/setup'
 import {
   createNativeAnthropicSource,
+  isRetryRefusal,
   type NativeSourceProvenance,
 } from '../v2/source'
 import { createNativeWirePolicy } from '../v2/wire'
@@ -2244,6 +2246,235 @@ describe('OC2 shared routing relay', () => {
     )
   })
 
+  describe('a compaction next to the task', () => {
+    // OpenCode runs a compaction under the session's own agent and model.
+    const compactionInput = (input: typeof scope) =>
+      ({ ...input, kind: 'compaction' }) as unknown as typeof scope
+
+    type Fixture = Awaited<ReturnType<typeof provedRetry>>
+    const idOf = (f: Fixture, input: typeof scope) => {
+      const id = f.authorize.mock.calls.findLast(
+        ([sent]) => sent.kind === input.kind,
+      )?.[0].hostRequestId
+      if (id === undefined) throw new Error(`No ${input.kind} request`)
+      return id
+    }
+
+    /** Starts a retry hook that has begun to look for a login and now waits. */
+    async function waitingRetry(
+      f: Fixture,
+      input: typeof scope,
+      attempt?: number,
+    ) {
+      const reached = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      f.choose.mockImplementationOnce(async (...args) => {
+        reached.resolve()
+        await release.promise
+        return f.native.chooseAccount(...args)
+      })
+      const decision = f.host.retry(false, input, undefined, undefined, attempt)
+      await Promise.race([reached.promise, decision])
+      return { decision, release: release.resolve }
+    }
+
+    /**
+     * Starts a send next to a waiting retry hook. Await it only once that hook
+     * may finish: common-auth 0.78.0 chooses one session's logins in turn.
+     */
+    async function sendAlongside(f: Fixture, input: typeof scope) {
+      const sent = f.host.send(input)
+      for (let i = 0; i < 20; i++)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      return { sent }
+    }
+
+    /** The request whose retry waits, and the kind that starts meanwhile. */
+    async function overlap(
+      waiting: 'the task' | 'a compaction',
+      options: Parameters<typeof provedRetry>[0] = {},
+    ) {
+      const f = await provedRetry(options)
+      const compaction = compactionInput(f.input)
+      if (waiting === 'the task')
+        return { f, input: f.input, other: compaction, first: f.first }
+      await f.host.response(f.first, 200, f.input)
+      return {
+        f,
+        input: compaction,
+        other: f.input,
+        first: await f.host.send(compaction),
+      }
+    }
+
+    test.each([
+      ['the task', 'a compaction'],
+      ['a compaction', 'the task'],
+    ] as const)(
+      'the waiting retry of %s keeps its id and removed logins when %s starts',
+      async (waiting) => {
+        const { f, input, other, first } = await overlap(waiting, {
+          fallbackOn: [503],
+          spare: true,
+        })
+        const id = idOf(f, input)
+        const end = spyOn(f.native, 'endRequest')
+        await f.host.response(first, 503, input)
+        expect(await f.host.retry(false, input)).toEqual({
+          retry: true,
+          delay: 0,
+        })
+        const second = await f.host.send(input)
+        await f.host.response(second, 503, input)
+
+        const hook = await waitingRetry(f, input, 2)
+        const alongside = await sendAlongside(f, other)
+        hook.release()
+        expect(await hook.decision).toEqual({ retry: true, delay: 0 })
+        await alongside.sent
+        const third = await f.host.send(input)
+        expect(idOf(f, input)).toBe(id)
+        expect(idOf(f, other)).not.toBe(id)
+        expect(end.mock.calls.map(([, ended]) => ended)).not.toContain(id)
+        const logins = [first, second, third].map((request) =>
+          request.headers.get('authorization'),
+        )
+        expect(new Set(logins).size).toBe(3)
+
+        // The request still knows the two logins it removed first, so with the
+        // third one refused as well it has none left.
+        await f.host.response(third, 503, input)
+        expect(
+          await f.host.retry(false, input, undefined, undefined, 3),
+        ).toEqual({ retry: false })
+      },
+    )
+
+    test.each([
+      ['the task', 'a compaction'],
+      ['a compaction', 'the task'],
+    ] as const)(
+      'the waiting retry of %s keeps its routing hold when %s starts',
+      async (waiting) => {
+        const { f, input, other, first } = await overlap(waiting)
+        const id = idOf(f, input)
+        const delay = 2_000
+        await f.host.response(
+          first,
+          429,
+          input,
+          fiveHourRefusal(f.now + 3_600_000),
+        )
+        f.scriptAll(
+          Array(4).fill(() =>
+            f.asks.at(-1)?.mode === 'continue'
+              ? { ...defaultLogin, hold: { retry_after_ms: delay } }
+              : workLogin,
+          ),
+        )
+        const hook = await waitingRetry(f, input)
+        const alongside = await sendAlongside(f, other)
+        hook.release()
+        expect(await hook.decision).toEqual({ retry: true, delay })
+        await alongside.sent
+        // One more request of the other kind starts during the hold itself.
+        await f.host.send(other)
+
+        f.advance(delay + 1)
+        const held = await expectHeldDispatch(f.host.send(input))
+        expect(held.headers.get('authorization')).toBe(
+          `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+        )
+        expect(idOf(f, input)).toBe(id)
+      },
+    )
+
+    /** A compaction, and then the task's next request, both still open. */
+    async function bothOpen(options?: Parameters<typeof provedRetry>[0]) {
+      const f = await provedRetry(options)
+      await f.host.response(f.first, 200, f.input)
+      const compaction = compactionInput(f.input)
+      const sent = await f.host.send(compaction)
+      const task = await f.send()
+      const id = idOf(f, compaction)
+      const taskId = idOf(f, f.input)
+      expect(id).not.toBe(taskId)
+      return { f, compaction, sent, task, id, taskId }
+    }
+
+    test("a refused compaction's retry gets its own id and attempt number while the task is open", async () => {
+      const { f, compaction, sent, task, id, taskId } = await bothOpen()
+      const refusal = fiveHourRefusal(f.now + 3_600_000)
+      await f.host.response(sent, 429, compaction, refusal)
+      expect(
+        await f.host.retry(false, compaction, undefined, undefined, 4),
+      ).toEqual({ retry: true, delay: 0 })
+      expect(f.choose.mock.calls.at(-1)?.[0].kind).toBe(compaction.kind)
+      expect(f.choose.mock.calls.at(-1)?.[1]).toBe(id)
+
+      const stopMessage = spyOn(f.native, 'quotaStopMessage')
+      const attempts = () =>
+        stopMessage.mock.calls.map(([refused]) => [
+          refused.kind,
+          refused.hostRequestId,
+          refused.hostAttempt,
+        ])
+      const again = await f.host.send(compaction)
+      expect(idOf(f, compaction)).toBe(id)
+      await f.host.response(again, 429, compaction, refusal)
+      expect(attempts()).toEqual([[compaction.kind, id, 4]])
+      // The task was never retried.
+      await f.host.response(task, 429, f.input, refusal)
+      expect(attempts().at(-1)).toEqual([f.input.kind, taskId, 1])
+    })
+
+    test("a compaction refused after the task gets its retry, not the task's", async () => {
+      const { f, compaction, sent, task, id } = await bothOpen({
+        fallbackOn: [503],
+      })
+      const end = spyOn(f.native, 'endRequest')
+      // Both have failed. The hook doesn't say which one it is about, and only
+      // common-auth can tell that the compaction failed last.
+      await f.host.response(task, 503, f.input)
+      await f.host.response(sent, 503, compaction)
+      expect(await f.host.retry(false, compaction)).toEqual({
+        retry: true,
+        delay: 0,
+      })
+      expect(f.choose.mock.calls.at(-1)?.[0].kind).toBe(compaction.kind)
+      expect(f.choose.mock.calls.at(-1)?.[1]).toBe(id)
+      const again = await f.host.send(compaction)
+      expect(again.headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+      expect(idOf(f, compaction)).toBe(id)
+      expect(end).not.toHaveBeenCalled()
+      // With both logins refused the compaction ends, and only the compaction.
+      await f.host.response(again, 503, compaction)
+      expect(
+        await f.host.retry(false, compaction, undefined, undefined, 2),
+      ).toEqual({ retry: false })
+      expect(end.mock.calls).toEqual([[f.input.sessionID, id]])
+    })
+
+    test("a new request of the task stops the earlier one's waiting retry and leaves the compaction open", async () => {
+      const f = await provedRetry({ fallbackOn: [503] })
+      const compaction = compactionInput(f.input)
+      const taskId = idOf(f, f.input)
+      await f.host.send(compaction)
+      const end = spyOn(f.native, 'endRequest')
+      await f.host.response(f.first, 503, f.input)
+      const hook = await waitingRetry(f, f.input)
+      expect(idOf(f, compaction)).not.toBe(taskId)
+      const next = f.host.send(f.input)
+      expect(await hook.decision).toEqual({ retry: false })
+      hook.release()
+      await next
+      expect(idOf(f, f.input)).not.toBe(taskId)
+      expect(end.mock.calls).toEqual([[f.input.sessionID, taskId]])
+    })
+  })
+
   test('the relay direct resend of a reserved send is admitted under its hold, and the hold ends with it', async () => {
     const f = await heldRoutingRetry()
     await f.fixture.runtime.updateRelay({
@@ -3628,6 +3859,112 @@ describe('OC2 shared routing relay', () => {
       },
     )
 
+    /** A task that Claude already bills as extra usage, up to its next send. */
+    const onExtraUsage = async (
+      options: Parameters<typeof provedRetry>[0] = {},
+    ) => {
+      const money = { currency: 'USD', exponent: 2 }
+      const f = await provedRetry({
+        pauses: pauses(),
+        useExtraUsage: true,
+        ...options,
+        quotaFor: (id, now) => ({
+          ...usedUp(id, now),
+          extraUsage: {
+            used: { ...money, amountMinor: 100 },
+            limit: { ...money, amountMinor: 1000 },
+            exhausted: false,
+          },
+        }),
+      })
+      f.readQuota()
+      await f.host.response(f.first, 200, f.input)
+      f.script(defaultLogin)
+      const paid = await f.send()
+      expect(paid.headers.get('authorization')).toBe(
+        f.first.headers.get('authorization'),
+      )
+      return { ...f, paid, answered: f.asks.length }
+    }
+    const budgetSpent = {
+      'naming the included limit': (now: number) => ({
+        ...fiveHourRefusal(now + 3_600_000),
+        'anthropic-ratelimit-unified-overage-status': 'rejected',
+      }),
+      'naming only extra usage': () => ({
+        'anthropic-ratelimit-unified-status': 'rejected',
+        'anthropic-ratelimit-unified-overage-status': 'rejected',
+        'retry-after': '3600',
+      }),
+    }
+
+    for (const single of [true, false])
+      for (const [refusal, headers] of Object.entries(budgetSpent))
+        test(`a task on extra usage waits when its budget ends (refusal ${refusal}, one account: ${single})`, async () => {
+          const f = await onExtraUsage({ single })
+          await f.host.response(f.paid, 429, f.input, headers(f.now))
+          f.scriptAll([full(f), full(f), defaultLogin])
+          expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+          const questions = f.asks.slice(f.answered)
+          expect(questions).toEqual(Array(3).fill(questions[0]))
+          expect(questions[0]).toMatchObject({
+            mode: 'continue',
+            exhausted: {
+              account: defaultLogin.account_id,
+              limit_window: 'five_hour',
+              resets_at_ms: f.now + 3_600_000,
+            },
+          })
+          expectOffers(
+            questions[0],
+            single ? [defaultLogin] : [defaultLogin, workLogin],
+          )
+          const again = await f.send()
+          expect(again.headers.get('authorization')).toBe(
+            f.first.headers.get('authorization'),
+          )
+          // Refused again, the account is not taken back a second time.
+          await refuse(f, again)
+          f.scriptAll([full(f), defaultLogin])
+          const next = await f.retry(2).catch((error: unknown) => error)
+          if (single) {
+            expect(next).not.toEqual({ retry: true, delay: 0 })
+            return
+          }
+          expect(next).toEqual({ retry: true, delay: 0 })
+          expect((await f.send()).headers.get('authorization')).toBe(
+            `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+          )
+        })
+
+    test('a task on extra usage does not go on without a wait on the account whose budget ended', async () => {
+      const f = await onExtraUsage()
+      await f.host.response(
+        f.paid,
+        429,
+        f.input,
+        budgetSpent['naming only extra usage'](),
+      )
+      f.script(defaultLogin)
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+      expect(f.overrides()).toHaveLength(1)
+    })
+
+    test('a task on extra usage ends as before when routing is silent', async () => {
+      const f = await onExtraUsage({ single: true })
+      await f.host.response(
+        f.paid,
+        429,
+        f.input,
+        budgetSpent['naming the included limit'](f.now),
+      )
+      f.noAnswer()
+      expect(await f.retry()).toEqual({ retry: false })
+    })
+
     test.each(['sticky-balanced', 'main-first'] as const)(
       'the refused account that routing names again at once is used, once per request (%s)',
       async (mode) => {
@@ -3779,7 +4116,7 @@ describe('OC2 shared routing relay', () => {
         expect(f.asks.at(-1)?.mode).toBeUndefined()
       })
 
-    test('ends the turn once with the usual text when routing gives up', async () => {
+    test('ends the turn once and names the earliest reset when routing gives up', async () => {
       const f = await provedRetry({ pauses: pauses() })
       await refuse(f)
       f.scriptAll([
@@ -3787,9 +4124,10 @@ describe('OC2 shared routing relay', () => {
         full(f),
         { refused: { code: 'account_limit_exhausted' } },
       ])
+      const reset = new Date(f.now + 3_600_000).toISOString().slice(11, 16)
       await expect(f.retry()).rejects.toMatchObject({
         code: 'account_limit_exhausted',
-        message: 'Shared routing has no account for this request right now.',
+        message: `Every Claude account is at its usage limit. The earliest reset is ${reset} UTC (in 60 min).`,
       })
       expect(f.asks).toHaveLength(4)
       expect(f.authorize).toHaveBeenCalledTimes(1)
@@ -3826,10 +4164,10 @@ describe('OC2 shared routing relay', () => {
       await refuse(f)
       const start = f.clock.now()
       f.scriptAll([full(f), ...Array(240).fill(null)])
+      const reset = new Date(f.now + 3_600_000).toISOString().slice(11, 16)
       await expect(f.retry()).rejects.toMatchObject({
         code: 'concurrency_full',
-        message:
-          'Every Claude account is at its usage limit. Send the message again in a few minutes.',
+        message: `Every Claude account is at its usage limit. The earliest reset is ${reset} UTC (in 1 h). Send the message again in a few minutes.`,
       })
       expect(f.asks.length).toBeGreaterThan(200)
       expect(f.clock.now() - start).toBeLessThanOrEqual(240_000)
@@ -4397,6 +4735,277 @@ describe('OC2 shared routing relay', () => {
       rawPin(await readFile(before.routingPath!, 'utf8'), scope.sessionID),
     ).toBe(pin)
     expect(calls).toBe(2)
+  })
+
+  describe('with a login pinned by a cut reply', () => {
+    const pinnedScope = { ...scope, pinnedAccountId: 'main' }
+
+    async function shown() {
+      const f = await vaultWithFallback()
+      const clock = capacityClock()
+      const native = source(f.runtime, f.paths, cleanups, clock)
+      const asks: Record<string, unknown>[] = []
+      let answer: unknown = defaultLogin
+      bridge((request) => {
+        asks.push(request)
+        return answer
+      })
+      expect(await native.chooseAccount(scope)).toBe('main')
+      const auth = await native.authorizeAccount(scope, 'main')
+      if (!auth) throw new Error('Vault authorization refused')
+      asks.length = 0
+      return {
+        fixture: f,
+        native,
+        auth,
+        clock,
+        asks,
+        answer(next: unknown) {
+          answer = next
+        },
+        useUp: () =>
+          native.quotaFromHeaders?.(new Headers(fiveHourUsedUp()), {
+            ...context(auth.provenance),
+            status: 200,
+          }),
+      }
+    }
+
+    test('routing is offered only that login', async () => {
+      const f = await shown()
+      expect(await f.native.chooseAccount(pinnedScope)).toBe('main')
+      expect(f.asks).toHaveLength(1)
+      expectOffers(f.asks[0], [defaultLogin])
+      expect(f.asks[0]).not.toHaveProperty('waits_for_selection')
+    })
+
+    test.each(['request', 'retry'] as const)(
+      'a full pool ends the turn without a wait in the %s phase',
+      async (phase) => {
+        const f = await shown()
+        f.answer(capacityFull(f.clock.now() + 5_000))
+        await expect(
+          Promise.resolve(
+            f.native.chooseAccount({
+              ...pinnedScope,
+              phase,
+              ...(phase === 'retry' && {
+                rerouteFrom: {
+                  accountId: 'main',
+                  limit: { status: 503, reason: 'busy' },
+                },
+              }),
+            }),
+          ),
+        ).rejects.toBeInstanceOf(core.RoutingRefusalError)
+        expect(f.asks).toHaveLength(1)
+        expect(f.clock.sleep).not.toHaveBeenCalled()
+      },
+    )
+
+    test('a used-up login that routing refuses releases the reply when another login is free', async () => {
+      const f = await shown()
+      f.useUp()
+      f.answer(capacityFull(f.clock.now() + 5_000, 'saved_reset'))
+      expect(await f.native.chooseAccount(pinnedScope)).toBe('main')
+      expect(f.asks).toHaveLength(1)
+      const refused = await f.native
+        .authorizeAccount(scope, 'main')
+        .catch((error: unknown) => error)
+      expect(refused).toBeInstanceOf(AccountLimitError)
+      expect(f.clock.sleep).not.toHaveBeenCalled()
+    })
+
+    test('a used-up login is refused with its own reset time when no other login is free', async () => {
+      const f = await shown()
+      f.useUp()
+      f.fixture.setState('oauth:anthropic:work', 'needs_reauth')
+      await f.fixture.runtime.vault.refresh()
+      f.answer(capacityFull(f.clock.now() + 5_000, 'saved_reset'))
+      const refused = await Promise.resolve(
+        f.native.chooseAccount(pinnedScope),
+      ).catch((error: unknown) => error)
+      expect(refused).toBeInstanceOf(NativeVaultQuotaPolicyError)
+      expect((refused as Error).message).toMatch(noneFreeText)
+      expect(f.clock.sleep).not.toHaveBeenCalled()
+    })
+
+    test('a hold that routing names on that login stays', async () => {
+      const f = await shown()
+      f.answer({ ...defaultLogin, hold: { retry_after_ms: 60_000 } })
+      expect(
+        await f.native.chooseAccount({
+          ...pinnedScope,
+          phase: 'retry',
+          rerouteFrom: {
+            accountId: 'main',
+            limit: { status: 429, reason: 'provider-429' },
+          },
+        }),
+      ).toEqual({ hold: { delayMs: 60_000 } })
+      expectOffers(f.asks[0], [defaultLogin])
+      // While routing holds that login, its limit doesn't free the reply.
+      const limit = await f.native.limitFromResponse?.({
+        ...context(f.auth.provenance),
+        status: 429,
+        headers: new Headers(fiveHourUsedUp()),
+        body: async () => '{}',
+      })
+      expect(limit).toEqual({ reason: 'provider-429', status: 429 })
+    })
+
+    test('a proved limit asks routing which login goes on with the reply', async () => {
+      const f = await provedRetry()
+      const lostRead = continuationInput().error
+      await f.host.interrupted(f.first, f.input)
+      expect(await f.host.retry(true, f.input, lostRead)).toMatchObject({
+        retry: true,
+      })
+      await f.host.response(await f.send(), 429, f.input, fiveHourUsedUp())
+      expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
+      expect(f.asks).toHaveLength(2)
+      expect(f.asks[1]).toMatchObject({
+        mode: 'continue',
+        after: f.asks[0]?.request_id,
+        exhausted: { account: identity, limit_window: 'five_hour' },
+      })
+      expectOffers(f.asks[1], [defaultLogin, workLogin])
+      expect((await f.send()).headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-oauth:anthropic:work',
+      )
+    })
+
+    test('with extra usage on, a used-up cut reply stays on the login that routing named', async () => {
+      const f = await provedRetry({
+        mode: 'main-first',
+        useExtraUsage: true,
+        quotaFor: (id, now) => {
+          const window = (remainingPercent: number) => ({
+            usedPercent: 100 - remainingPercent,
+            remainingPercent,
+            checkedAt: now,
+            resetsAt: new Date(now + 3_600_000).toISOString(),
+          })
+          const money = { currency: 'USD', exponent: 2 }
+          return {
+            source: 'poll',
+            checkedAt: now,
+            five_hour: window(id === 'main' ? 0 : 60),
+            seven_day: window(60),
+            extraUsage: {
+              used: { ...money, amountMinor: 100 },
+              limit: { ...money, amountMinor: 1000 },
+              exhausted: false,
+            },
+          }
+        },
+      })
+      await f.host.interrupted(f.first, f.input)
+      f.readQuota()
+      expect(
+        await f.host.retry(true, f.input, continuationInput().error),
+      ).toMatchObject({ retry: true })
+      expect((await f.send()).headers.get('authorization')).toBe(
+        f.first.headers.get('authorization'),
+      )
+      expect(f.asks).toHaveLength(1)
+    })
+
+    /**
+     * A cut reply whose login another chat uses up before the reply goes on.
+     * Routing named that login, so only Claude's refusal counts against it.
+     */
+    async function usedUpByAnotherChat(
+      options?: Parameters<typeof provedRetry>[0],
+    ) {
+      const f = await provedRetry(options)
+      await f.host.interrupted(f.first, f.input)
+      expect(
+        await f.host.retry(true, f.input, continuationInput().error),
+      ).toMatchObject({ retry: true })
+      const other = { ...f.input, sessionID: 'ses_other_chat' }
+      await f.host.response(
+        await f.host.send(other),
+        429,
+        other,
+        fiveHourUsedUp(),
+      )
+      await Bun.sleep(0)
+      const { request_id } = f.asks[0] ?? {}
+      f.asks.length = 0
+      const exhaustedReports = () =>
+        f.reports.filter(
+          (row) => (row as { outcome?: string }).outcome === 'exhausted',
+        ).length
+      expect(exhaustedReports()).toBe(1)
+      return { ...f, firstQuestion: request_id, exhaustedReports }
+    }
+
+    test('a login used up before the reply goes on asks routing one continue question', async () => {
+      const f = await usedUpByAnotherChat()
+      expect((await f.send()).headers.get('authorization')).toBe(
+        'Bearer sk-ant-oat01-oauth:anthropic:work',
+      )
+      expect(f.asks).toHaveLength(1)
+      expect(f.asks[0]).toMatchObject({
+        mode: 'continue',
+        after: f.firstQuestion,
+        exhausted: {
+          account: identity,
+          credential_id: 'oauth:anthropic',
+          limit_window: 'five_hour',
+          resets_at_ms: Number(fiveHourUsedUp()[resetHeader]) * 1000,
+        },
+      })
+      expect(f.firstQuestion).toBeString()
+      expectOffers(f.asks[0], [defaultLogin, workLogin])
+      await Bun.sleep(0)
+      expect(f.exhaustedReports()).toBe(1)
+    })
+
+    test.each([
+      ['a hold on the used-up login', { hold: { retry_after_ms: 60_000 } }],
+      ['the used-up login again', {}],
+    ] as const)(
+      'routing answers with %s: the reply still moves',
+      async (_answer, extra) => {
+        const f = await usedUpByAnotherChat()
+        f.script({ ...defaultLogin, ...extra })
+        expect((await f.send()).headers.get('authorization')).toBe(
+          'Bearer sk-ant-oat01-oauth:anthropic:work',
+        )
+        expect(f.asks).toHaveLength(1)
+      },
+    )
+
+    test('a saved reset of the used-up login lets the person send the message again', async () => {
+      const f = await usedUpByAnotherChat({ pauses: [5_000], single: true })
+      f.scriptAll([
+        () => capacityFull(f.clock.now() + 5_000, 'saved_reset'),
+        defaultLogin,
+      ])
+      await expect(f.send()).rejects.toThrow(
+        'Every Claude account is at its usage limit. Send the message again in a few minutes.',
+      )
+      expect(f.asks).toHaveLength(2)
+    })
+
+    test.each(['account_limit_exhausted', 'account_selection_refused'])(
+      'routing refusal %s for a used-up cut reply ends the turn with the reset time',
+      async (code) => {
+        const f = await usedUpByAnotherChat()
+        f.script({ refused: { code } })
+        await expect(f.send()).rejects.toThrow(noneFreeText)
+        expect(f.asks).toHaveLength(1)
+      },
+    )
+
+    test('an answer that names another login does not move the session', async () => {
+      const f = await shown()
+      f.answer(workLogin)
+      expect(await f.native.chooseAccount(pinnedScope)).toBe('main')
+      expect(f.native.servedAccount(scope.sessionID)).toBe('main')
+    })
   })
 
   test('row D sticky-balanced rejects a hold on the removal answer and moves locally', async () => {
@@ -6051,6 +6660,9 @@ async function vaultWithFallback(
     removeCredential: (credentialId: string) => identities.delete(credentialId),
     setDefaultIdentity: (next: string) => setIdentity('oauth:anthropic', next),
     setIdentity,
+    /** The vault renews a credential's token: same account, newer record. */
+    renew: (credentialId: string) =>
+      versions.set(credentialId, recordVersion(credentialId) + 1),
     /** The runtime a restarted host opens on the same files and vault. */
     reopen: async () => {
       await runtime.close()
@@ -6422,6 +7034,7 @@ async function retryHost(
     wire?: ReturnType<typeof createNativeWirePolicy>
     fetch?: typeof fetch
     rounds?: core.RefusalFallbackRoundEngine
+    log?: Parameters<typeof installNativeAnthropic>[1]['log']
   } = {},
 ) {
   const callbacks = new Map<string, Array<(input: unknown) => unknown>>()
@@ -6485,7 +7098,12 @@ async function retryHost(
   }
   const installation = await installNativeAnthropic(
     { session: { hook }, event },
-    { source: native, fetch: options.fetch, rounds: options.rounds },
+    {
+      source: native,
+      fetch: options.fetch,
+      rounds: options.rounds,
+      log: options.log,
+    },
     { credential: preparedAnthropicCredential },
   )
   cleanups.push(() => installation.dispose())
@@ -6665,7 +7283,12 @@ async function retryHost(
       await draft.response.text()
     },
     /** Delivers visible output, then fails the body read rather than an SSE frame. */
-    async interrupted(request: Request, input = scope) {
+    async interrupted(
+      request: Request,
+      input = scope,
+      headers: Record<string, string> = {},
+      failure?: unknown,
+    ) {
       let sent = false
       const draft = {
         ...hostScope(input),
@@ -6675,7 +7298,11 @@ async function retryHost(
             {
               pull(controller) {
                 if (sent) {
-                  controller.error(new Error('connection lost mid-body'))
+                  controller.error(
+                    failure === undefined
+                      ? new Error('connection lost mid-body')
+                      : failure,
+                  )
                   return
                 }
                 sent = true
@@ -6689,29 +7316,34 @@ async function retryHost(
             },
             { highWaterMark: 0 },
           ),
-          { headers: { 'content-type': 'text/event-stream' } },
+          { headers: { ...headers, 'content-type': 'text/event-stream' } },
         ),
       }
       await run('http.response', draft)
       const reader = draft.response.body?.getReader()
       if (!reader) throw new Error('Missing interrupted response body')
       let output = ''
-      await expect(
-        (async () => {
-          while (true) {
-            const chunk = await reader.read()
-            if (chunk.done) return
-            output += new TextDecoder().decode(chunk.value)
-          }
-        })(),
-      ).rejects.toThrow(
-        request.headers
-          .get('anthropic-beta')
-          ?.includes('server-side-fallback-2026-07-01')
-          ? 'Could not read fallback response'
-          : 'connection lost mid-body',
-      )
+      let caught: unknown
+      try {
+        for (;;) {
+          const chunk = await reader.read()
+          if (chunk.done) break
+          output += new TextDecoder().decode(chunk.value)
+        }
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(Error)
+      if (failure === undefined)
+        expect((caught as Error).message).toContain(
+          request.headers
+            .get('anthropic-beta')
+            ?.includes('server-side-fallback-2026-07-01')
+            ? 'Connection lost before the reply was complete'
+            : 'connection lost mid-body',
+        )
       expect(output).toContain('partial')
+      return caught as Error
     },
     async retry(
       retry = true,
@@ -7159,11 +7791,11 @@ const wirePromptId = 'aabbccdd-1111-4222-8333-abcdef012345'
 const wireGolden = (digest: string, cch: string, previous = '', index = 1) => [
   digest,
   wirePromptId,
-  `x-anthropic-billing-header: cc_version=2.1.302.4df; cc_entrypoint=cli; cch=${cch};${previous} cc_prompt_id=${wirePromptId}; cc_turn_origin=human; cc_prompt_index=${index}; cc_turn_index=${index};`,
+  `x-anthropic-billing-header: cc_version=2.1.358.cc6; cc_entrypoint=cli; cch=${cch};${previous} cc_prompt_id=${wirePromptId}; cc_turn_origin=human; cc_prompt_index=${index}; cc_turn_index=${index};`,
 ]
 const directWire = wireGolden(
-  '9c61ed02eaf0eaebb118a68941230e28145ad91f022a0e2d87f7e7b7678883c5',
-  '2ad85',
+  'b0fae3ba7c8c802437fe7af418b1b3a644675cd00655a10f28c9c17e52643d98',
+  'd885c',
 )
 const wireGoldens: Record<(typeof wireCases)[number], string[][]> = {
   vault: [directWire],
@@ -7171,20 +7803,20 @@ const wireGoldens: Record<(typeof wireCases)[number], string[][]> = {
   continuation: [
     directWire,
     wireGolden(
-      '139651e4fb698c368c24ea4409cee6ccd6bc4af5cd16da213899d46579cd67b1',
-      '714aa',
+      '7d47e170dd58dd1c111c62f4101a40952ee0c860a3f49bed32741fe2bde51500',
+      'b923b',
       ' cc_prev_req=req_wireFirst01;',
       2,
     ),
   ],
   'refusal retry': [
     wireGolden(
-      'f4e5f0f5ef2386ac587181448c314d2a07b6fba0a21540687d51f5a51a7879a1',
-      '2ad85',
+      'efda9e1504cdb82d4b8300ebb64f68009433a4ec1cca81882351a6aca98a5a74',
+      'd885c',
     ),
     wireGolden(
-      '6fdcae8959726f6cc77bf778b7284b77cfdfe53c1815129dfa617bbb4f184c07',
-      '47b26',
+      '8d6566bce3dc1768627d4d6cf531bbeee7b4dde3214ba75ae0a400e87f43cbe7',
+      '9260f',
     ),
   ],
 }
@@ -7583,6 +8215,50 @@ describe('OC2 interrupted-read continuation (requires common-auth 0.36.0)', () =
     expect(await readFile(routingPath, 'utf8')).toBe(pin)
   })
 
+  test('a mid-body reset with server-side fallback names ECONNRESET and common-auth still continues the reply', async () => {
+    const fixture = await vaultWithFallback()
+    const native = source(fixture.runtime, fixture.paths)
+    const retry = spyOn(native, 'retrySameAccount')
+    const host = await retryHost(native)
+    const fableScope = { ...scope, modelID: 'claude-fable-5-2' }
+    const first = await host.send(fableScope)
+    expect(first.headers.get('anthropic-beta')).toContain(
+      core.SERVER_SIDE_FALLBACK_BETA,
+    )
+
+    const failure = Object.assign(
+      new Error(
+        "read failed at '/Users/ada/.config/pool.json' Bearer sk-ant-oat01-oc2SecretBearerToken99: provider says subscription expired",
+      ),
+      { code: 'ECONNRESET' },
+    )
+    const thrown = await host.interrupted(first, fableScope, {}, failure)
+    expect(thrown.message).toBe(
+      'Connection lost before the reply was complete (ECONNRESET)',
+    )
+    expect((thrown as Error & { code?: string }).code).toBe('ECONNRESET')
+    expect(Object.hasOwn(thrown, 'cause')).toBe(false)
+    expect(thrown.stack ?? '').not.toContain('oc2SecretBearerToken')
+    expect(thrown.stack ?? '').not.toContain('subscription expired')
+    expect(thrown.stack ?? '').not.toContain('/Users/ada/.config')
+
+    // OpenCode 2 reports a failed HTTP body read to session.retry as
+    // provider.transport with a Connection lost message; common-auth's
+    // installer continues on the same account when it saw the body read fail.
+    expect(
+      await host.retry(true, fableScope, {
+        type: 'provider.transport',
+        message: `Connection lost while reading the response: ${thrown.message}`,
+      }),
+    ).toEqual({ retry: true, delay: 1234 })
+    expect(retry).toHaveBeenCalledTimes(1)
+    expect(retry.mock.calls[0]?.[0]).toMatchObject({
+      accountId: 'main',
+      continuation: 'interrupted-read',
+    })
+    expect(retry.mock.calls[0]?.[0].limit).toBeUndefined()
+  })
+
   test.each(['disabled', 'identity', 'model-scope'] as const)(
     'the installed continuation refuses an account changed during the attempt: %s',
     async (change) => {
@@ -7650,6 +8326,1024 @@ describe('OC2 interrupted-read continuation (requires common-auth 0.36.0)', () =
       }
     },
   )
+})
+
+describe('OC2 interrupted-read chain (requires common-auth 0.78.0)', () => {
+  const defaultBearer = 'Bearer sk-ant-oat01-oauth:anthropic'
+  const workBearer = 'Bearer sk-ant-oat01-oauth:anthropic:work'
+  const lostRead = continuationInput().error
+  const approved = { retry: true, delay: 1234 }
+  const completedReply = [
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_chain","content":[{"type":"text","text":"answer"}]}}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ].join('')
+
+  /** Collects every billing row the plugin reports, without answering routing. */
+  function billingRows() {
+    const globals = globalThis as Record<symbol, unknown>
+    const key = Symbol.for('cortexkit.routing')
+    const rows: Record<string, unknown>[] = []
+    globals[key] = () => ({
+      report: (payload: Record<string, unknown>) => {
+        if (payload.kind === 'billing') rows.push(payload)
+      },
+    })
+    cleanups.push(() => {
+      delete globals[key]
+    })
+    return rows
+  }
+
+  test('a reply that loses its connection three times stays on its login, with a fresh authorization each time', async () => {
+    const fixture = await vaultWithFallback()
+    const native = source(fixture.runtime, fixture.paths)
+    const rows = billingRows()
+    const choose = spyOn(native, 'chooseAccount')
+    const authorize = spyOn(native, 'authorizeAccount')
+    const read = spyOn(fixture.client, 'getScoped')
+    const host = await retryHost(native)
+    let request = await host.send()
+    for (const attempt of [1, 2, 3]) {
+      const reads = read.mock.calls.length
+      await host.interrupted(request)
+      expect(
+        await host.retry(true, scope, lostRead, undefined, attempt),
+      ).toEqual(approved)
+      request = await host.send()
+      expect(request.headers.get('authorization')).toBe(defaultBearer)
+      expect(authorize).toHaveBeenCalledTimes(attempt + 1)
+      expect(read.mock.calls.length).toBe(reads + 1)
+    }
+    await host.streamed(request, completedReply)
+    await host.installation.drain()
+    // Reports go out in the background, one for each send.
+    while (rows.length < 4)
+      await new Promise((resolve) => setImmediate(resolve))
+    expect(choose).toHaveBeenCalledTimes(1)
+    expect(rows).toHaveLength(4)
+    expect(new Set(rows.map((row) => row.attempt_id)).size).toBe(4)
+    expect(new Set(rows.map((row) => row.credential_id))).toEqual(
+      new Set(['oauth:anthropic']),
+    )
+  })
+
+  test('the host retry limit ends a chain of lost reads', async () => {
+    const fixture = await vaultWithFallback()
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    const request = await host.send()
+    await host.interrupted(request)
+    expect(await host.retry(true, scope, lostRead, undefined, 12)).toEqual({
+      retry: false,
+    })
+  })
+
+  test('a continuation stops when its login needs a new sign-in before the second loss', async () => {
+    const fixture = await vaultWithFallback()
+    const native = source(fixture.runtime, fixture.paths)
+    const choose = spyOn(native, 'chooseAccount')
+    const host = await retryHost(native)
+    await host.interrupted(await host.send())
+    expect(await host.retry(true, scope, lostRead)).toEqual(approved)
+    const second = await host.send()
+    fixture.setState('oauth:anthropic', 'needs_reauth')
+    await fixture.runtime.vault.refresh()
+    await host.interrupted(second)
+    expect(await host.retry(true, scope, lostRead, undefined, 2)).toEqual({
+      retry: false,
+    })
+    expect(choose).toHaveBeenCalledTimes(1)
+  })
+
+  /** A cut reply that is approved to go on after its login was used up. */
+  async function usedUpReply(
+    options?: Parameters<typeof vaultWithFallback>[1],
+  ) {
+    const fixture = await vaultWithFallback(false, options)
+    const native = source(fixture.runtime, fixture.paths)
+    const choose = spyOn(native, 'chooseAccount')
+    const host = await retryHost(native)
+    await host.interrupted(await host.send(), scope, fiveHourUsedUp())
+    expect(await host.retry(true, scope, lostRead)).toEqual(approved)
+    return { fixture, native, choose, host }
+  }
+
+  test.each(['sticky-balanced', 'main-first'] as const)(
+    'a cut reply that itself used up the included limit goes on with the next login: %s',
+    async (mode) => {
+      const rows = billingRows()
+      const { host, choose } = await usedUpReply({ mode })
+      const moved = await host.send()
+      expect(moved.headers.get('authorization')).toBe(workBearer)
+      expect(choose).toHaveBeenCalledTimes(2)
+      expect(choose.mock.calls[1]?.[0]).toMatchObject({
+        phase: 'request',
+        previousAccountId: 'main',
+        excluded: ['main'],
+        rerouteFrom: { accountId: 'main', limit: { exhausted: true } },
+      })
+      expect(choose.mock.calls[1]?.[0]).not.toHaveProperty('pinnedAccountId')
+      // The second login keeps the reply after another loss.
+      await host.interrupted(moved)
+      expect(await host.retry(true, scope, lostRead, undefined, 2)).toEqual(
+        approved,
+      )
+      const last = await host.send()
+      expect(last.headers.get('authorization')).toBe(workBearer)
+      expect(choose).toHaveBeenCalledTimes(2)
+      await host.streamed(last, completedReply)
+      await host.installation.drain()
+      // Reports go out in the background, one for each send.
+      while (rows.length < 3)
+        await new Promise((resolve) => setImmediate(resolve))
+      expect(rows.map((row) => row.credential_id)).toEqual([
+        'oauth:anthropic',
+        'oauth:anthropic:work',
+        'oauth:anthropic:work',
+      ])
+    },
+  )
+
+  test.each(['used up too', 'signed out'] as const)(
+    'a used-up cut reply ends with the reset time when the other login is %s',
+    async (other) => {
+      const f = await usedUpReply()
+      if (other === 'signed out') {
+        f.fixture.setState('oauth:anthropic:work', 'needs_reauth')
+        await f.fixture.runtime.vault.refresh()
+      } else {
+        // Another chat, which starts on the login that is still free.
+        const chat = { ...scope, sessionID: 'ses_other_chat' }
+        const request = await f.host.send(chat)
+        expect(request.headers.get('authorization')).toBe(workBearer)
+        await f.host.response(request, 200, chat, fiveHourUsedUp(4))
+      }
+      await expect(f.host.send()).rejects.toThrow(noneFreeText)
+      await expect(f.host.send()).rejects.toThrow()
+    },
+  )
+
+  test.each(['signed out', 'turned off'] as const)(
+    'a login that is %s ends the turn, also when it is used up',
+    async (change) => {
+      const f = await usedUpReply()
+      if (change === 'signed out')
+        f.fixture.setState('oauth:anthropic', 'needs_reauth')
+      else await f.fixture.runtime.setEnabled('main', false)
+      await f.fixture.runtime.vault.refresh()
+      await expect(f.host.send()).rejects.toThrow()
+      expect(f.choose).toHaveBeenCalledTimes(1)
+      expect(await f.host.retry(true, scope, undefined, undefined, 2)).toEqual({
+        retry: false,
+      })
+    },
+  )
+
+  /** Changes the view of the default login once `change` is called. */
+  async function changingLogin() {
+    const fixture = await vaultWithFallback()
+    let quota: ((id: string) => core.OAuthQuotaSnapshot) | undefined
+    let floor = 0
+    const native = source(
+      {
+        ...fixture.runtime,
+        async read(model) {
+          const snapshot = await fixture.runtime.read(model)
+          return {
+            ...snapshot,
+            policyStorage: {
+              ...snapshot.policyStorage,
+              ...(floor && {
+                quota: {
+                  enabled: true,
+                  checkIntervalMinutes: 60,
+                  minimumRemaining: { five_hour: floor },
+                },
+              }),
+            },
+            accounts: snapshot.accounts.map((row) =>
+              quota ? { ...row, quota: quota(row.id) } : row,
+            ),
+          }
+        },
+      },
+      fixture.paths,
+    )
+    const host = await retryHost(native)
+    return {
+      host,
+      choose: spyOn(native, 'chooseAccount'),
+      /** Usage checks that put only the default login below the person's floor. */
+      belowFloor(left: number) {
+        const checkedAt = Date.now()
+        floor = 20
+        const window = (remainingPercent: number) => ({
+          usedPercent: 100 - remainingPercent,
+          remainingPercent,
+          checkedAt,
+          resetsAt: new Date(checkedAt + 3 * 3600_000).toISOString(),
+        })
+        quota = (id) => ({
+          accountIdentity: id === 'main' ? identity : fallbackIdentity,
+          source: 'poll',
+          checkedAt,
+          five_hour: window(id === 'main' ? left : 90),
+          seven_day: window(90),
+        })
+      },
+    }
+  }
+
+  test("a floor that stops the login of a cut reply doesn't move the reply", async () => {
+    const f = await changingLogin()
+    await f.host.interrupted(await f.host.send())
+    expect(await f.host.retry(true, scope, lostRead)).toEqual(approved)
+    f.belowFloor(5)
+    await expect(f.host.send()).rejects.toThrow()
+    expect(f.choose).toHaveBeenCalledTimes(1)
+  })
+
+  test.each([0, 5])(
+    'a usage check that shows %i percent left decides at the retry whether the reply moves',
+    async (left) => {
+      const f = await changingLogin()
+      await f.host.interrupted(await f.host.send())
+      f.belowFloor(left)
+      const decision = await f.host.retry(true, scope, lostRead)
+      if (left) {
+        expect(decision).toEqual({ retry: false })
+        return
+      }
+      expect(decision).toEqual(approved)
+      expect((await f.host.send()).headers.get('authorization')).toBe(
+        workBearer,
+      )
+      expect(f.choose).toHaveBeenCalledTimes(2)
+      expect(f.choose.mock.calls[1]?.[0]).toMatchObject({
+        phase: 'request',
+        rerouteFrom: { accountId: 'main', limit: { exhausted: true } },
+      })
+    },
+  )
+
+  test('a paid reply is never continued', async () => {
+    const fixture = await local()
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const host = await retryHost(sourceWithQuotaReply(fixture))
+    let request = await host.send()
+    if (!request.headers.has('x-api-key')) {
+      await host.response(request, 429)
+      expect(await host.retry()).toMatchObject({ retry: true })
+      request = await host.send()
+    }
+    expect(request.headers.get('x-api-key')).toBe('synthetic-api-key')
+    await host.interrupted(request)
+    expect(await host.retry(true, scope, lostRead, undefined, 2)).toEqual({
+      retry: false,
+    })
+  })
+
+  test('a send that recovered a rejected token before its output is not continued', async () => {
+    const fixture = await vault([7, 8, 9])
+    const native = source(fixture.runtime, fixture.paths)
+    const retry = spyOn(native, 'retrySameAccount')
+    const host = await retryHost(native)
+    await host.response(await host.send(), 401)
+    expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
+    const recovered = await host.send()
+    expect(recovered.headers.get('authorization')).toBe(
+      'Bearer sk-ant-oat01-vault-8',
+    )
+    await host.interrupted(recovered)
+    expect(await host.retry(true, scope, lostRead, undefined, 2)).toEqual({
+      retry: false,
+    })
+    expect(retry).toHaveBeenCalledTimes(1)
+  })
+
+  test('a continuation that fails before its own output asks only for the login that showed the reply', async () => {
+    const fixture = await vaultWithFallback()
+    const native = source(fixture.runtime, fixture.paths)
+    const choose = spyOn(native, 'chooseAccount')
+    const host = await retryHost(native)
+    await host.interrupted(await host.send())
+    expect(await host.retry(true, scope, lostRead)).toEqual(approved)
+    await host.response(await host.send(), 500)
+    expect(await host.retry(true, scope, undefined, undefined, 2)).toEqual(
+      approved,
+    )
+    expect((await host.send()).headers.get('authorization')).toBe(defaultBearer)
+    expect(choose).toHaveBeenCalledTimes(2)
+    expect(choose.mock.calls[0]?.[0]).not.toHaveProperty('pinnedAccountId')
+    expect(choose.mock.calls[1]?.[0]).toMatchObject({
+      phase: 'request',
+      pinnedAccountId: 'main',
+    })
+  })
+
+  test('a continuation that meets a proved limit goes on with another login, which then keeps the reply', async () => {
+    const fixture = await vaultWithFallback()
+    const native = source(fixture.runtime, fixture.paths)
+    const choose = spyOn(native, 'chooseAccount')
+    const host = await retryHost(native)
+    await host.interrupted(await host.send())
+    expect(await host.retry(true, scope, lostRead)).toEqual(approved)
+    await host.response(await host.send(), 429, scope, fiveHourUsedUp())
+    expect(await host.retry(false, scope, undefined, undefined, 2)).toEqual({
+      retry: true,
+      delay: 0,
+    })
+    expect(choose.mock.calls[1]?.[0]).toMatchObject({
+      phase: 'retry',
+      rerouteFrom: { accountId: 'main', limit: { exhausted: true } },
+    })
+    expect(choose.mock.calls[1]?.[0]).not.toHaveProperty('pinnedAccountId')
+    const moved = await host.send()
+    expect(moved.headers.get('authorization')).toBe(workBearer)
+    await host.interrupted(moved)
+    expect(await host.retry(true, scope, lostRead, undefined, 3)).toEqual(
+      approved,
+    )
+    expect((await host.send()).headers.get('authorization')).toBe(workBearer)
+    expect(choose).toHaveBeenCalledTimes(2)
+  })
+
+  test('a continuation that meets a short rate limit stays on its login', async () => {
+    const fixture = await vaultWithFallback()
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    await host.interrupted(await host.send())
+    expect(await host.retry(true, scope, lostRead)).toEqual(approved)
+    await host.response(await host.send(), 429, scope, { 'retry-after': '30' })
+    expect(await host.retry(false, scope, undefined, undefined, 2)).toEqual({
+      retry: true,
+      delay: 30_000,
+    })
+    expect((await host.send()).headers.get('authorization')).toBe(defaultBearer)
+  })
+
+  test('a continuation that meets a proved limit ends when no other login is free', async () => {
+    const fixture = await vaultWithFallback()
+    fixture.setState('oauth:anthropic:work', 'needs_reauth')
+    await fixture.runtime.vault.refresh()
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    await host.interrupted(await host.send())
+    expect(await host.retry(true, scope, lostRead)).toEqual(approved)
+    await host.response(await host.send(), 429, scope, fiveHourUsedUp())
+    expect(await host.retry(false, scope, undefined, undefined, 2)).toEqual({
+      retry: false,
+    })
+  })
+
+  test.each(['credential lookup', 'account choice'] as const)(
+    'a continuation whose %s fails ends the turn and never moves the reply',
+    async (step) => {
+      const fixture = await vaultWithFallback()
+      const native = source(fixture.runtime, fixture.paths)
+      const host = await retryHost(native)
+      await host.interrupted(await host.send())
+      expect(await host.retry(true, scope, lostRead)).toEqual(approved)
+      const choose = spyOn(native, 'chooseAccount')
+      if (step === 'credential lookup')
+        spyOn(native, 'authorizeAccount').mockImplementationOnce(async () => {
+          throw new Error('vault outage')
+        })
+      else {
+        await host.response(await host.send(), 500)
+        expect(await host.retry(true, scope, undefined, undefined, 2)).toEqual(
+          approved,
+        )
+        choose.mockImplementationOnce(async () => {
+          throw new Error('account file busy')
+        })
+      }
+      await expect(host.send()).rejects.toThrow()
+      expect(await host.retry(true, scope, undefined, undefined, 3)).toEqual({
+        retry: false,
+      })
+      // Only the next message asks again, and it is free to choose.
+      await host.send()
+      expect(choose.mock.calls.at(-1)?.[0]).not.toHaveProperty(
+        'pinnedAccountId',
+      )
+    },
+  )
+
+  /** A cut reply whose next credential lookups fail with these errors. */
+  async function failingLookup(failures: unknown[]) {
+    const fixture = await vaultWithFallback()
+    const pauses: number[] = []
+    let now = Date.now()
+    let onPause: ((signal?: AbortSignal) => unknown) | undefined
+    const native = source(fixture.runtime, fixture.paths, cleanups, {
+      now: () => now,
+      sleep: async (ms, signal) => {
+        pauses.push(ms)
+        now += ms
+        await onPause?.(signal)
+      },
+    })
+    const choose = spyOn(native, 'chooseAccount')
+    const host = await retryHost(native)
+    const first = await host.send()
+    const read = fixture.runtime.authorizeVault.bind(fixture.runtime)
+    const lookUp = spyOn(fixture.runtime, 'authorizeVault').mockImplementation(
+      async (...args) => {
+        if (failures.length) throw failures.shift()
+        return read(...args)
+      },
+    )
+    cleanups.push(() => lookUp.mockRestore())
+    const cut = async () => {
+      await host.interrupted(first)
+      expect(await host.retry(true, scope, lostRead)).toEqual(approved)
+    }
+    return {
+      fixture,
+      native,
+      host,
+      choose,
+      lookUp,
+      pauses,
+      cut,
+      pausing: (run: typeof onPause) => {
+        onPause = run
+      },
+    }
+  }
+  const passing = (count: number) =>
+    Array.from({ length: count }, () => new core.NativeTransientAccountError())
+
+  test('a cut reply outlasts a passing failure of its credential lookup on its own login', async () => {
+    const f = await failingLookup(passing(2))
+    await f.cut()
+    expect((await f.host.send()).headers.get('authorization')).toBe(
+      defaultBearer,
+    )
+    expect(f.pauses).toEqual([500, 1_000])
+    expect(f.lookUp.mock.calls.map(([login]) => login)).toEqual([
+      'main',
+      'main',
+      'main',
+    ])
+    expect(f.choose).toHaveBeenCalledTimes(1)
+  })
+
+  test('a credential lookup that keeps failing ends the cut reply after about ten seconds', async () => {
+    const f = await failingLookup(passing(20))
+    await f.cut()
+    await expect(f.host.send()).rejects.toBeInstanceOf(
+      core.NativeTransientAccountError,
+    )
+    expect(f.pauses).toEqual([500, 1_000, 2_000, 3_000, 3_000])
+    expect(f.choose).toHaveBeenCalledTimes(1)
+    expect(await f.host.retry(true, scope, undefined, undefined, 2)).toEqual({
+      retry: false,
+    })
+  })
+
+  test('a lookup that is no continuation, or fails for good, is not made again', async () => {
+    const f = await failingLookup([])
+    f.lookUp.mockImplementationOnce(async () => {
+      throw new core.NativeTransientAccountError()
+    })
+    await expect(
+      f.host.send({ ...scope, sessionID: 'ses_first_send' }),
+    ).rejects.toBeInstanceOf(core.NativeTransientAccountError)
+    await f.cut()
+    f.lookUp.mockImplementationOnce(async () => {
+      throw new Error('vault outage')
+    })
+    await expect(f.host.send()).rejects.toThrow('vault outage')
+    expect(f.pauses).toEqual([])
+  })
+
+  test.each(['is turned off', 'now holds another account'] as const)(
+    'a login that %s during such a pause ends the cut reply',
+    async (change) => {
+      const f = await failingLookup(passing(1))
+      await f.cut()
+      f.pausing(async () => {
+        if (change === 'is turned off')
+          await f.fixture.runtime.setEnabled('main', false)
+        else f.fixture.setDefaultIdentity(changedIdentity)
+        await f.fixture.runtime.vault.refresh()
+      })
+      await expect(f.host.send()).rejects.toThrow()
+      expect(f.pauses).toEqual([500])
+      expect(f.lookUp).toHaveBeenCalledTimes(1)
+      expect(f.choose).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  test.each(['the request is stopped', 'the plugin closes'] as const)(
+    'a pause between two credential lookups ends at once when %s',
+    async (ending) => {
+      const f = await failingLookup(passing(20))
+      await f.cut()
+      const paused = Promise.withResolvers<void>()
+      f.pausing(() => {
+        paused.resolve()
+        return new Promise(() => {})
+      })
+      const stop = new AbortController()
+      const sent = f.host.send(scope, undefined, {}, stop.signal)
+      void sent.catch(() => {})
+      await paused.promise
+      if (ending === 'the request is stopped') stop.abort()
+      else void f.native.close()
+      await expect(sent).rejects.toMatchObject({ name: 'AbortError' })
+      expect(f.pauses).toEqual([500])
+      expect(f.lookUp).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  /**
+   * Two logins with use_extra_usage on. The usage checks show how much of each
+   * login's five-hour limit is left, and that extra usage is still available.
+   */
+  async function onExtraUsage(
+    mode: 'main-first' | 'fallback-first' | 'sticky-balanced',
+    left: { work: number; floor?: number },
+  ) {
+    const fixture = await vaultWithFallback(false, {
+      mode: mode === 'sticky-balanced' ? mode : 'main-first',
+    })
+    let mainLeft = 90
+    const money = { currency: 'USD', exponent: 2 }
+    const native = source(
+      {
+        ...fixture.runtime,
+        async read(model) {
+          const snapshot = await fixture.runtime.read(model)
+          const checkedAt = Date.now()
+          const window = (remainingPercent: number) => ({
+            usedPercent: 100 - remainingPercent,
+            remainingPercent,
+            checkedAt,
+            resetsAt: new Date(checkedAt + 3 * 3600_000).toISOString(),
+          })
+          return {
+            ...snapshot,
+            policyStorage: {
+              ...snapshot.policyStorage,
+              routing: { mode, useExtraUsage: true },
+              quota: {
+                enabled: true,
+                checkIntervalMinutes: 60,
+                ...(left.floor && {
+                  minimumRemaining: { seven_day: left.floor },
+                }),
+              },
+            },
+            accounts: snapshot.accounts.map((row) => ({
+              ...row,
+              quota: {
+                accountIdentity: row.accountIdentity,
+                source: 'poll' as const,
+                checkedAt,
+                five_hour: window(row.id === 'main' ? mainLeft : left.work),
+                seven_day: window(row.id === 'main' ? 90 : 50),
+                extraUsage: {
+                  used: { ...money, amountMinor: 100 },
+                  limit: { ...money, amountMinor: 1000 },
+                  exhausted: false,
+                },
+              },
+            })),
+          }
+        },
+      },
+      fixture.paths,
+    )
+    const host = await retryHost(native)
+    const first = await host.send()
+    const cut = async () => {
+      expect(first.headers.get('authorization')).toBe(defaultBearer)
+      await host.interrupted(first)
+      mainLeft = 0
+      expect(await host.retry(true, scope, lostRead)).toEqual(approved)
+    }
+    return {
+      fixture,
+      host,
+      cut,
+      bearer: async (input = scope) =>
+        (await host.send(input)).headers.get('authorization'),
+    }
+  }
+
+  test('with extra usage on, a used-up cut reply goes on with a login that has included room', async () => {
+    const f = await onExtraUsage('main-first', { work: 60 })
+    await f.cut()
+    expect(await f.bearer()).toBe(workBearer)
+    expect(await f.bearer({ ...scope, sessionID: 'ses_new_message' })).toBe(
+      workBearer,
+    )
+  })
+
+  test('with extra usage on, such a reply also moves after its next send failed without output', async () => {
+    const f = await onExtraUsage('main-first', { work: 60 })
+    f.fixture.setState('oauth:anthropic:work', 'needs_reauth')
+    await f.fixture.runtime.vault.refresh()
+    await f.cut()
+    const again = await f.host.send()
+    expect(again.headers.get('authorization')).toBe(defaultBearer)
+    await f.host.response(again, 500)
+    expect(await f.host.retry(true, scope, undefined, undefined, 2)).toEqual(
+      approved,
+    )
+    f.fixture.setState('oauth:anthropic:work', 'active')
+    await f.fixture.runtime.vault.refresh()
+    expect(await f.bearer()).toBe(workBearer)
+  })
+
+  test.each([
+    ['the other login is used up too', { work: 0 }],
+    ["the other login is below the person's floor", { work: 60, floor: 70 }],
+    ['the other login is turned off', { work: 60 }],
+    ["the other login's credential can't be read", { work: 60 }],
+  ] as const)(
+    'with extra usage on, a used-up cut reply stays on its login when %s',
+    async (reason, left) => {
+      const f = await onExtraUsage('main-first', left)
+      const { runtime, client } = f.fixture
+      const work = (await runtime.read()).accounts.find(
+        (row) => row.id !== 'main',
+      )
+      if (!work) throw new Error('Missing second login')
+      if (reason.endsWith('turned off'))
+        await runtime.setEnabled(work.id, false)
+      if (reason.endsWith("can't be read")) {
+        const get = client.getScoped.bind(client)
+        client.getScoped = async (input) => {
+          if (input.credentialId === work.credentialId)
+            throw new Error('vault outage')
+          return get(input)
+        }
+      }
+      await f.cut()
+      expect(await f.bearer()).toBe(defaultBearer)
+    },
+  )
+
+  test('with extra usage on, a sticky-balanced chat stays on its login, as with a new message', async () => {
+    const f = await onExtraUsage('sticky-balanced', { work: 60 })
+    await f.cut()
+    expect(await f.bearer()).toBe(defaultBearer)
+    expect(await f.bearer()).toBe(defaultBearer)
+  })
+
+  test("the installer's log lines name an error by class and code, not by its text", async () => {
+    const lines: unknown[][] = []
+    const fixture = await vaultWithFallback()
+    const native = source(fixture.runtime, fixture.paths)
+    const host = await retryHost(native, {
+      log: { warn: (...line) => void lines.push(line) },
+    })
+    const secret = "open '/Users/ada/.config/opencode/pool.json'"
+    for (const error of [
+      new Error(`EACCES: permission denied, ${secret}`),
+      Object.assign(new TypeError(`failed to ${secret}`), { code: 'EBUSY' }),
+      new core.NativeTransientAccountError(),
+    ]) {
+      await host.response(await host.send(), 429)
+      spyOn(native, 'chooseAccount').mockImplementationOnce(async () => {
+        throw error
+      })
+      await host.retry()
+      await host.interruptRun()
+    }
+    const message =
+      'opencode2 auth chooseAccount threw while the retry hook looked for another account; the host decides the retry'
+    const { sessionID } = scope
+    expect(lines).toEqual([
+      [message, { sessionID, name: 'Error', code: 'EACCES' }],
+      [message, { sessionID, name: 'TypeError', code: 'EBUSY' }],
+      [
+        message,
+        {
+          sessionID,
+          name: 'NativeTransientAccountError',
+          code: 'ECONNRESET',
+        },
+      ],
+    ])
+  })
+
+  test.each(['between', 'during'] as const)(
+    'a user stop %s two continuations lets the next message choose afresh',
+    async (when) => {
+      const fixture = await vaultWithFallback()
+      const native = source(fixture.runtime, fixture.paths)
+      const choose = spyOn(native, 'chooseAccount')
+      const host = await retryHost(native)
+      await host.interrupted(await host.send())
+      expect(await host.retry(true, scope, lostRead)).toEqual(approved)
+      await host.interrupted(await host.send())
+      if (when === 'between') {
+        expect(await host.retry(true, scope, lostRead, undefined, 2)).toEqual(
+          approved,
+        )
+        await host.interruptRun()
+      } else {
+        const entered = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const original = native.retrySameAccount!.bind(native)
+        const held = spyOn(native, 'retrySameAccount').mockImplementation(
+          async (input) => {
+            entered.resolve()
+            await release.promise
+            return original(input)
+          },
+        )
+        const decision = host.retry(true, scope, lostRead, undefined, 2)
+        await entered.promise
+        await host.interruptRun()
+        release.resolve()
+        expect(await decision).toEqual({ retry: false })
+        held.mockRestore()
+      }
+      fixture.setState('oauth:anthropic', 'needs_reauth')
+      await fixture.runtime.vault.refresh()
+      expect((await host.send()).headers.get('authorization')).toBe(workBearer)
+      expect(choose).toHaveBeenCalledTimes(2)
+      expect(choose.mock.calls[1]?.[0]).not.toHaveProperty('pinnedAccountId')
+    },
+  )
+})
+
+/** The refusal when another login can take the message that is sent again. */
+const movedText =
+  /5-hour limit\).*That login resets at \d\d:\d\d UTC .*Send the message again to continue on another login\./
+
+/** The refusal when no login can take the message until a reset. */
+const noneFreeText =
+  /The earliest reset is \d\d:\d\d UTC .*Send the message again after/
+
+const resetHeader = 'anthropic-ratelimit-unified-5h-reset'
+
+/** Reply headers that show the five-hour limit used up for the next hours. */
+const fiveHourUsedUp = (hours = 3) => ({
+  'anthropic-ratelimit-unified-5h-status': 'rejected',
+  'anthropic-ratelimit-unified-5h-utilization': '1',
+  'anthropic-ratelimit-unified-5h-reset': String(
+    Math.floor(Date.now() / 1000) + hours * 3600,
+  ),
+  'anthropic-ratelimit-unified-7d-utilization': '0.5',
+})
+
+describe('OC2 login pinned by a cut reply', () => {
+  const pinnedScope = { ...scope, pinnedAccountId: 'main' }
+  const pinnedRetry = {
+    ...pinnedScope,
+    phase: 'retry' as const,
+    rerouteFrom: {
+      accountId: 'main',
+      limit: { status: 429, reason: 'provider-429' },
+    },
+  }
+
+  /** A session whose reply was shown by the default vault login. */
+  async function shown(
+    options?: Parameters<typeof vaultWithFallback>[1],
+    waitForReset?: boolean,
+  ) {
+    const fixture = await vaultWithFallback(waitForReset, options)
+    const native = source(fixture.runtime, fixture.paths)
+    expect(await native.chooseAccount(scope)).toBe('main')
+    const auth = await native.authorizeAccount(scope, 'main')
+    if (!auth) throw new Error('Vault authorization refused')
+    const pin = async () => {
+      await native.drainRoutingPublications()
+      const { routingPath } = await fixture.runtime.read()
+      // The ordered modes store no login for the session.
+      const text = await readFile(routingPath!, 'utf8').catch(() => '')
+      return text.includes(
+        createHash('sha256').update(scope.sessionID).digest('hex'),
+      )
+        ? rawPin(text, scope.sessionID)
+        : undefined
+    }
+    return {
+      fixture,
+      native,
+      pin,
+      useUp: (hours?: number, status = 200) =>
+        native.quotaFromHeaders?.(new Headers(fiveHourUsedUp(hours)), {
+          ...context(auth.provenance),
+          status,
+        }),
+    }
+  }
+
+  test('a pinned login that can serve is chosen again', async () => {
+    const f = await shown()
+    const pin = await f.pin()
+    expect(await f.native.chooseAccount(pinnedScope)).toBe('main')
+    expect(await f.pin()).toBe(pin)
+  })
+
+  test.each(['sticky-balanced', 'main-first', 'fallback-first'] as const)(
+    'a used-up pinned login is named again, and its lookup releases the reply: %s',
+    async (mode) => {
+      const f = await shown(
+        mode === 'fallback-first' ? { mode: 'main-first' } : { mode },
+      )
+      if (mode === 'fallback-first')
+        await f.fixture.runtime.updateSettings((settings) => ({
+          ...settings,
+          routing: { mode },
+        }))
+      const pin = await f.pin()
+      f.useUp()
+      expect(await f.native.chooseAccount(pinnedScope, undefined, true)).toBe(
+        'main',
+      )
+      const refused = await f.native
+        .authorizeAccount(scope, 'main')
+        .catch((error: unknown) => error)
+      expect(refused).toBeInstanceOf(AccountLimitError)
+      expect((refused as Error).message).toMatch(movedText)
+      expect(await f.pin()).toBe(pin)
+      expect(f.native.servedAccount(scope.sessionID)).toBe('main')
+      // The next message is free to move.
+      expect(await f.native.chooseAccount(scope)).not.toBe('main')
+    },
+  )
+
+  test.each(['needs a sign-in', 'now holds another account'] as const)(
+    'a pinned login that %s is not replaced',
+    async (change) => {
+      const f = await shown()
+      const pin = await f.pin()
+      if (change === 'needs a sign-in')
+        f.fixture.setState('oauth:anthropic', 'needs_reauth')
+      else f.fixture.setDefaultIdentity(changedIdentity)
+      await f.fixture.runtime.vault.refresh()
+      const choice = await Promise.resolve(
+        f.native.chooseAccount(pinnedScope),
+      ).catch((error: unknown) => error)
+      expect(typeof choice).not.toBe('string')
+      expect(await f.pin()).toBe(pin)
+      expect(f.native.servedAccount(scope.sessionID)).toBe('main')
+    },
+  )
+
+  test('a 429 on a pinned login ends the turn when another login could take the next message', async () => {
+    const f = await shown()
+    f.useUp(2, 429)
+    const refused = await Promise.resolve(
+      f.native.chooseAccount(pinnedRetry),
+    ).catch((error: unknown) => error)
+    expect(refused).toBeInstanceOf(NativeVaultQuotaPolicyError)
+    expect(isRetryRefusal(refused)).toBe(true)
+    expect((refused as Error).message).toMatch(movedText)
+  })
+
+  test('a 429 on a pinned login still waits when no other login has room', async () => {
+    const f = await shown()
+    f.useUp(2, 429)
+    f.fixture.removeCredential('oauth:anthropic:work')
+    await f.fixture.runtime.vault.refresh()
+    expect(await f.native.chooseAccount(pinnedRetry)).toEqual({
+      hold: { delayMs: MAX_HOST_RETRY_MS },
+    })
+  })
+
+  test('an unexplained 429 still gets its short wait on the pinned login', async () => {
+    const f = await shown()
+    expect(await f.native.chooseAccount(pinnedRetry)).toEqual({
+      hold: { delayMs: 60_000 },
+    })
+  })
+
+  test.each([
+    ['a used-up window with its reset', () => fiveHourUsedUp(), true],
+    ['a short rate limit', () => ({ 'retry-after': '30' }), false],
+    [
+      'a used-up window without a reset',
+      () => ({ 'anthropic-ratelimit-unified-5h-status': 'rejected' }),
+      false,
+    ],
+    ['a reset that has passed', () => fiveHourUsedUp(-1), false],
+    [
+      'the weekly limit of another model',
+      () => ({
+        'anthropic-ratelimit-unified-7d_opus-status': 'rejected',
+        'anthropic-ratelimit-unified-7d_opus-reset': String(
+          Math.floor(Date.now() / 1000) + 86_400,
+        ),
+      }),
+      false,
+    ],
+  ] as const)(
+    'a 429 with %s lets another login finish the reply: %#',
+    async (_case, headers, exhausted) => {
+      const f = await shown()
+      const auth = await f.native.authorizeAccount(scope, 'main')
+      if (!auth) throw new Error('Vault authorization refused')
+      const limit = await f.native.limitFromResponse?.({
+        ...context(auth.provenance),
+        status: 429,
+        headers: new Headers(headers() as Record<string, string>),
+        body: async () => '{}',
+      })
+      expect(limit).toMatchObject({ reason: 'provider-429', status: 429 })
+      expect(limit && 'exhausted' in limit).toBe(exhausted)
+    },
+  )
+
+  test.each(['another login is free', 'no other login is free'] as const)(
+    'a cut reply that used up its own limit is refused with the reset time: %s',
+    async (others) => {
+      const f = await shown()
+      f.useUp()
+      if (others === 'no other login is free') {
+        f.fixture.removeCredential('oauth:anthropic:work')
+        await f.fixture.runtime.vault.refresh()
+      }
+      expect(await f.native.retrySameAccount?.(continuationInput())).toEqual({
+        accountId: 'main',
+      })
+      const refused = await f.native
+        .authorizeAccount(scope, 'main')
+        .catch((error: unknown) => error)
+      expect(refused).toBeInstanceOf(AccountLimitError)
+      expect(refused).toMatchObject({
+        message: expect.stringMatching(
+          others === 'another login is free' ? movedText : noneFreeText,
+        ),
+        limit: { status: 429, exhausted: true },
+      })
+      // Only the continued reply gets this text; other sends keep their retry.
+      await expect(
+        f.native.authorizeAccount(scope, 'main'),
+      ).rejects.not.toBeInstanceOf(AccountLimitError)
+    },
+  )
+
+  test('a paid key is not chosen for a reply that is still pinned to a login', async () => {
+    const fixture = await local()
+    await fixture.runtime.addApi({
+      routeId: 'paid',
+      apiKey: 'synthetic-api-key',
+      baseURL: 'https://api-route.invalid',
+      authHeader: 'x-api-key',
+    })
+    const native = sourceWithQuotaReply(fixture)
+    const auth = await native.authorizeAccount(scope, 'main')
+    if (!auth) throw new Error('Local authorization refused')
+    native.quotaFromHeaders?.(new Headers(fiveHourUsedUp()), {
+      ...context(auth.provenance),
+      status: 200,
+    })
+    await expect(
+      Promise.resolve(native.chooseAccount(pinnedScope, 'cut-reply', true)),
+    ).rejects.toBeInstanceOf(NativeVaultQuotaPolicyError)
+    expect(await native.chooseAccount(scope, 'next-message', true)).toBe('paid')
+    expect(
+      await native.chooseAccount(
+        { ...scope, pinnedAccountId: 'paid' },
+        'paid-reply',
+      ),
+    ).toBeUndefined()
+  })
+
+  test('a quota floor that stops the pinned login names its reset', async () => {
+    const fixture = await local()
+    const native = source(fixture.runtime, fixture.paths)
+    const auth = await fixture.runtime.authorizeLocal('main')
+    if (auth.status !== 'usable') throw new Error('Missing local login')
+    await native.authorizeAccount(scope, 'main')
+    const checkedAt = Date.now()
+    const window = (usedPercent: number) => ({
+      usedPercent,
+      remainingPercent: 100 - usedPercent,
+      checkedAt,
+      resetsAt: futureQuotaReset(),
+    })
+    await fixture.runtime.publishLocal(auth.subject, {
+      quota: {
+        accountIdentity: identity,
+        source: 'poll',
+        checkedAt,
+        five_hour: window(95),
+        seven_day: window(10),
+      },
+    })
+    await fixture.store.updateSettings((settings) => ({
+      ...settings,
+      quota: { enabled: true, minimumRemaining: { five_hour: 20 } },
+    }))
+    await expect(
+      Promise.resolve(native.chooseAccount(pinnedScope, undefined, true)),
+    ).rejects.toThrow(/earliest reset is .* Your quota settings stop the login/)
+  })
 })
 
 describe('OC2 interrupted-read source admission', () => {
@@ -15845,6 +17539,26 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     }
   })
 
+  test('local: a refused title does not use up the same-account retries of its task', async () => {
+    const { host } = await localSticky()
+    const held = { retry: true, delay: 60_000 }
+    const title = {
+      ...scope,
+      kind: 'title',
+      agent: 'title',
+    } as unknown as typeof scope
+    const refuse = async (input: typeof scope) => {
+      const request = await host.send(input)
+      await host.response(request, 429, input, { 'retry-after': '432000' })
+      return host.retry(true, input)
+    }
+    expect(await refuse(scope)).toEqual(held)
+    expect(await refuse(title)).toEqual(held)
+    expect(await refuse(title)).toEqual(held)
+    expect(await refuse(scope)).toEqual(held)
+    expect(await refuse(scope)).toEqual({ retry: true, delay: 1234 })
+  })
+
   test('vault: a session pinned to a freshly exhausted account moves to the other account', async () => {
     const fixture = await vaultWithFallback()
     const native = source(fixture.runtime, fixture.paths)
@@ -16185,6 +17899,8 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       waitForReset?: boolean
       /** The second login has no reading. */
       unread?: boolean
+      /** No login has a reading. */
+      blank?: boolean
       pollLeft?: () => number
       pollWindow?: LimitWindow
     } = {},
@@ -16271,7 +17987,8 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
     }
     const accounts = (await fixture.runtime.read()).accounts
     for (const account of accounts)
-      if (!options.unread || account.id === 'main') await publish(account.id)
+      if (!options.blank && (!options.unread || account.id === 'main'))
+        await publish(account.id)
     // Local readings are saved a moment later. While the first one of a login is
     // being saved, a read can find it in neither place and take the login for
     // unread. Wait for it, so that every refusal below is a real one.
@@ -16296,32 +18013,33 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       | undefined
     const used = (window: LimitWindow) =>
       100 - (options.pollWindow === window ? (options.pollLeft?.() ?? 50) : 50)
+    const checkFetch: typeof fetch = Object.assign(
+      async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const work = (
+          new Headers(init?.headers).get('authorization') ?? ''
+        ).match(/:work|alternate/)
+        polls.push(work ? 'B' : 'A')
+        const answer = answerCheck?.(work ? 'fallback' : 'main', init?.signal)
+        if (answer) return answer
+        const reset = new Date(resetSeconds * 1000).toISOString()
+        return Response.json({
+          five_hour: {
+            utilization: work ? 50 : used('5h'),
+            resets_at: reset,
+          },
+          seven_day: {
+            utilization: work ? 50 : used('7d'),
+            resets_at: reset,
+          },
+        })
+      },
+      { preconnect: fetch.preconnect },
+    )
     const native = createNativeAnthropicSource({
       runtime: fixture.runtime,
       paths: fixture.paths,
       requestOptions: () => ({}),
-      fetch: Object.assign(
-        async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-          const work = (
-            new Headers(init?.headers).get('authorization') ?? ''
-          ).match(/:work|alternate/)
-          polls.push(work ? 'B' : 'A')
-          const answer = answerCheck?.(work ? 'fallback' : 'main', init?.signal)
-          if (answer) return answer
-          const reset = new Date(resetSeconds * 1000).toISOString()
-          return Response.json({
-            five_hour: {
-              utilization: work ? 50 : used('5h'),
-              resets_at: reset,
-            },
-            seven_day: {
-              utilization: work ? 50 : used('7d'),
-              resets_at: reset,
-            },
-          })
-        },
-        { preconnect: fetch.preconnect },
-      ),
+      fetch: checkFetch,
     })
     cleanups.push(() => native.close())
     const host = await retryHost(native, { wire: createNativeWirePolicy() })
@@ -16386,12 +18104,51 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       answerChecks: (answer: typeof answerCheck) => {
         answerCheck = answer
       },
+      checkFetch,
       headers: (window: LimitWindow, value: string) =>
         replyHeaders(window, value, resetSeconds),
     }
   }
 
   type Setup = Awaited<ReturnType<typeof limitSetup>>
+
+  test.each(['a renewed token', 'an added organization'] as const)(
+    'serves by an unsaved reading after %s',
+    async (change) => {
+      const f = await limitSetup('main-first', { single: true, blank: true })
+      const { runtime, paths } = f.fixture
+      await runtime.updateSettings((settings) => ({
+        ...settings,
+        quota: {
+          enabled: true,
+          minimumRemaining: { five_hour: 20, seven_day: 20 },
+        },
+      }))
+      const lock = await acquireRefreshFileLock({
+        name: 'native-runtime',
+        path: nativeVaultPaths(paths).runtime,
+        ttlMs: 60_000,
+      })
+      if (!lock) throw new Error('Fixture lock not acquired')
+      cleanups.push(() => lock.release())
+      await runtime.fetchQuota('main', f.checkFetch)
+      f.answerChecks(() => new Response('{}', { status: 500 }))
+      if (change === 'a renewed token') f.fixture.renew('oauth:anthropic')
+      else {
+        f.fixture.setDefaultIdentity(
+          `${identity}:aaaaaaaa-2222-4333-8444-555555555555`,
+        )
+        await runtime.vault.refresh()
+      }
+      await runtime.authorizeVault('main')
+      // An unknown reading would not pass the quota floor.
+      const { login, refused } = await f.attempt()
+      expect(refused).toBeUndefined()
+      expect(login).toBe('main')
+      await lock.release()
+    },
+  )
+
   /** Send once, answered with a 200 that shows `window` at `value`. */
   async function served(
     f: Setup,

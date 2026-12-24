@@ -11,6 +11,11 @@ import {
   CLAUDE_CODE_VERSION,
   DEFAULT_CACHE_1H_MODE,
 } from './constants.ts'
+import {
+  certificateErrorReason,
+  safeCertificateError,
+  savedCertificateErrorReason,
+} from './error-summary.ts'
 import { clampHostRetryMs } from './host-retry.ts'
 import type { LogLevel } from './logger.ts'
 import { isTransientNetworkError } from './network-errors.ts'
@@ -752,12 +757,13 @@ export function buildRefreshOperationError(input: {
       ? (input.previous?.retryCount ?? 0)
       : 0
   const retryCount = previousRetryCount + 1
+  const certificate = certificateErrorReason(input.error)
   const retryAfterFromError = (input.error as { retryAfter?: unknown })
     .retryAfter
   let delay: number
   if (typeof retryAfterFromError === 'number' && retryAfterFromError > 0) {
     delay = retryAfterFromError * 1000
-  } else if (isTransientNetworkError(input.error)) {
+  } else if (certificate || isTransientNetworkError(input.error)) {
     delay = MIN_REFRESH_RETRY_DELAY_MS
   } else if (isTransientRefreshError(input.error)) {
     delay = Math.min(
@@ -772,7 +778,7 @@ export function buildRefreshOperationError(input: {
     typeof statusFromError === 'number' && Number.isFinite(statusFromError)
       ? statusFromError
       : undefined
-  const message = formatErrorMessage(input.error)
+  const message = certificate ?? formatErrorMessage(input.error)
   // A token is permanently dead ONLY on 400 invalid_grant. The OAuth spec allows
   // other 400s (invalid_client / invalid_request / unsupported_grant_type) that
   // re-login does NOT fix — those must stay permanent=false so they are not
@@ -857,6 +863,25 @@ export function refreshBackoffActive(
   return error.accountIdentity === accountIdentity
 }
 
+/**
+ * Why the last attempt failed, in fixed words. A stored or caught message can
+ * be anything: a provider's reply, a file path from an exception, or text that
+ * an older version saved. Only the facts recognized here may be shown.
+ */
+function backoffReason(error: AccountOperationError, unknown: string): string {
+  if (error.permanent === true) return 'the login was refused'
+  const certificate = savedCertificateErrorReason(error.message)
+  if (certificate) return certificate
+  const status =
+    error.status ?? Number(/ failed: (\d{3})\b/.exec(error.message)?.[1])
+  if (Number.isInteger(status) && status >= 100 && status <= 599)
+    return `HTTP status ${status}`
+  if (isTransientNetworkError(error)) return 'a network error'
+  if (error.message.includes('Quota refresh is already in progress'))
+    return 'another usage check was still running'
+  return unknown
+}
+
 export function formatRefreshBackoffMessage(
   error: AccountOperationError,
   now: number,
@@ -865,7 +890,7 @@ export function formatRefreshBackoffMessage(
     1,
     Math.ceil(((effectiveRefreshRetryAt(error) ?? now) - now) / 1000),
   )
-  return `Claude OAuth refresh is backed off for ${seconds}s after: ${error.message}`
+  return `Claude OAuth refresh is backed off for ${seconds}s after: ${backoffReason(error, 'the last refresh failed')}`
 }
 
 export function getFallbackReauthLabels(
@@ -906,7 +931,8 @@ export function buildQuotaOperationError(input: {
       )
     : NON_TRANSIENT_QUOTA_RETRY_DELAY_MS
   return {
-    message: formatErrorMessage(input.error),
+    message:
+      certificateErrorReason(input.error) ?? formatErrorMessage(input.error),
     checkedAt: input.now,
     nextRetryAt: input.now + delay,
     retryCount,
@@ -955,7 +981,7 @@ export function formatQuotaBackoffMessage(
     1,
     Math.ceil(((error.nextRetryAt ?? now) - now) / 1000),
   )
-  return `Quota API backed off for ${seconds}s after: ${error.message}`
+  return `Quota API backed off for ${seconds}s after: ${backoffReason(error, 'the last usage check failed')}`
 }
 
 export function getQuotaCheckIntervalMs(
@@ -1698,7 +1724,9 @@ export async function fetchOAuthQuotaSnapshot(input: {
         'User-Agent': `claude-code/${CLAUDE_CODE_VERSION}`,
       },
     }),
-  )
+  ).catch((error) => {
+    throw safeCertificateError(error) ?? error
+  })
 
   if (!response.ok) {
     const body = await raceWithSignal(signal, () => response.text()).catch(

@@ -32,6 +32,7 @@ type Writing = {
 }
 
 type Batch = {
+  login: string
   pending: Pending[]
   writing?: Writing
   retry?: ReturnType<typeof setTimeout>
@@ -44,7 +45,7 @@ export function createNativeVaultUsage(options: {
   write(
     receipt: NativeCustodyReceipt,
     apply: (old: NativeRuntimeEntry) => NativeRuntimeEntry,
-    onSuperseded: () => 'skip' | 'refuse',
+    onSuperseded: () => 'skip' | 'keep',
     signal: AbortSignal,
     onLocked: () => void,
   ): Promise<boolean>
@@ -147,10 +148,17 @@ export function createNativeVaultUsage(options: {
               old,
             )
           },
-          () =>
-            take().every((item) => options.recencyOnly(item.patch))
-              ? 'skip'
-              : 'refuse',
+          () => {
+            // Usage belongs to the account, so a newer credential version
+            // doesn't end it. Only the time of last use isn't worth a write.
+            const carried =
+              writing.taken ??
+              batch.pending.slice(0, leading(batch, writing.receipt))
+            if (!carried.every((item) => options.recencyOnly(item.patch)))
+              return 'keep'
+            take()
+            return 'skip'
+          },
           AbortSignal.any([writing.cancel.signal, shutdown]),
           () => {
             writing.locked = true
@@ -201,40 +209,54 @@ export function createNativeVaultUsage(options: {
     })
   }
 
+  const unsaved = () =>
+    [...batches.values()].flatMap((batch) =>
+      [...(batch.writing?.taken ?? []), ...batch.pending].map((item) => ({
+        login: batch.login,
+        item,
+      })),
+    )
+
   return {
-    quotaFailure(
-      key: string,
-      isCurrent: (receipt: NativeCustodyReceipt) => boolean,
-    ) {
-      const batch = batches.get(key)
-      let error: NativeAccountMetadataPatch['lastQuotaRefreshError']
-      let clearedAt = -1
-      if (batch)
-        for (const item of [
-          ...(batch.writing?.taken ?? []),
-          ...batch.pending,
-        ]) {
-          if (!isCurrent(item.receipt)) continue
+    /**
+     * Holds what is not saved yet. Take it before reading the runtime file: a
+     * failed check that is saved after that read would otherwise be missing
+     * from the file's older content and from the queue. The returned function
+     * gives a login's last failed check, of any version, from what was held
+     * and what has been queued since.
+     */
+    holdQuotaFailures() {
+      const held = unsaved()
+      return (
+        login: string,
+        isCurrent: (receipt: NativeCustodyReceipt) => boolean,
+      ) => {
+        let error: NativeAccountMetadataPatch['lastQuotaRefreshError']
+        let clearedAt = -1
+        for (const { login: owner, item } of [...held, ...unsaved()]) {
+          if (owner !== login || !isCurrent(item.receipt)) continue
           const next = item.patch.lastQuotaRefreshError
           if (next && (!error || next.checkedAt >= error.checkedAt))
             error = next
           clearedAt = Math.max(clearedAt, item.patch.quotaErrorClearedAt ?? -1)
         }
-      return error && error.checkedAt > clearedAt
-        ? structuredClone(error)
-        : undefined
+        return error && error.checkedAt > clearedAt
+          ? structuredClone(error)
+          : undefined
+      }
     },
     enqueue(
-      key: string,
+      login: string,
       receipt: NativeCustodyReceipt,
       patch: NativeAccountMetadataPatch,
       signal: AbortSignal,
     ): Promise<boolean> {
       if (closed) return Promise.resolve(false)
       if (signal.aborted) return Promise.reject(signal.reason)
+      const key = JSON.stringify([login, receipt.recordVersion])
       let batch = batches.get(key)
       if (!batch) {
-        batch = { pending: [], timeouts: 0, overflow: 0 }
+        batch = { login, pending: [], timeouts: 0, overflow: 0 }
         batches.set(key, batch)
       }
       const owner = batch

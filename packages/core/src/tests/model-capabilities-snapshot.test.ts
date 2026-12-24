@@ -258,13 +258,13 @@ function renderThinkingBinding(model: string) {
       }
     }
   }
-  const withoutReplayable = {
+  const withoutThinkingHistory = {
     model,
     thinking: { ...THINKING_SHAPES.adaptive },
     messages: [{ role: 'user', content: 'only' }],
   }
   rendered.withoutReplayableThinking = applyThinkingBindingControls(
-    withoutReplayable,
+    withoutThinkingHistory,
     'error',
   )
   return rendered

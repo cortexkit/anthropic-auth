@@ -1243,7 +1243,7 @@ test('OpenCode 2 registry publication failure never rejects the live request', a
   expect(f.timers.callbacks.size).toBe(1)
 })
 
-test('an OpenCode 2 prewarm preserves thinking block binding and carries its beta', async () => {
+test('an OpenCode 2 prewarm keeps the thinking block binding, request class and betas of the turn it replays', async () => {
   const f = await fixture()
   await f.store.updateSettings((settings) => ({
     ...settings,
@@ -1276,7 +1276,17 @@ test('an OpenCode 2 prewarm preserves thinking block binding and carries its bet
   expect(body.max_tokens).toBe(0)
   expect(body.thinking).toEqual(trackedBody.thinking)
   expect(body.messages).toEqual(trackedBody.messages)
-  expect(warm.headers.get('x-claude-code-request-class')).toBe('auxiliary')
+  for (const name of [
+    'x-claude-code-request-class',
+    'x-claude-1p-request-class',
+  ]) {
+    expect(live.headers.get(name)).toBe('main')
+    expect(warm.headers.get(name)).toBe('main')
+  }
+  // A keep-warm request never uses message threads.
+  expect(`${warm.headers.get('anthropic-beta')},${MESSAGE_THREADS_BETA}`).toBe(
+    live.headers.get('anthropic-beta')!,
+  )
   expect(warm.headers.get('anthropic-beta')?.split(',')).toContain(
     'thinking-binding-controls-2026-08-01',
   )
@@ -2631,10 +2641,14 @@ async function exerciseRoundKeepWarm(
       .get('anthropic-beta')!
       .split(',')
       .filter((beta) => beta !== MESSAGE_THREADS_BETA)
-  expect(modelBetas(next.sent[0]!.headers)).toEqual([
-    ...resolveClaudeModelCapabilities(source)!.claudeCodeBetas.title,
-    SERVER_SIDE_FALLBACK_BETA,
-  ])
+  expect(modelBetas(next.sent[0]!.headers)).toEqual(
+    resolveClaudeModelCapabilities(source)!.claudeCodeBetas.main.flatMap(
+      (beta) =>
+        beta === 'effort-2025-11-24'
+          ? [beta, SERVER_SIDE_FALLBACK_BETA]
+          : [beta],
+    ),
+  )
   expect(await hasValidRequestBodySignature(wire)).toBe(true)
   expect(record).not.toHaveProperty('refusalSourceModel')
   expect(record).not.toHaveProperty('headers')

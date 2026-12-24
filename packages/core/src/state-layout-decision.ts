@@ -7,6 +7,7 @@ import { LockContentionError } from '@cortexkit/common-auth/fs'
 
 import { getOpenCodeConfigDir } from './accounts.ts'
 import { getHostClaustrumEnrollmentPaths } from './claustrum-enrollment.ts'
+import { errorReason } from './error-summary.ts'
 import {
   anthropicAuthRelease,
   buildHolderEntry,
@@ -72,6 +73,7 @@ import {
   LAYOUT_LOCK_TIMEOUT_MS,
   type LegacyDatasetFiles,
   moveDataset,
+  moveFailureReason,
   movePreconditionFailure,
   type RelocationDataset,
   recordFilesProblem,
@@ -1317,7 +1319,7 @@ async function underLayoutLock(
         logger.warn(
           'state-layout',
           'anthropic-auth could not finish removing the old copies of its state; it retries at the next start',
-          { reason: error instanceof Error ? error.message : String(error) },
+          { reason: errorReason(error, 'state cleanup step failed') },
         )
       } finally {
         await ctx.stack.releaseTo(mark)
@@ -1409,7 +1411,7 @@ async function underLayoutLock(
   } catch (error) {
     if (error instanceof StateLayoutCrash) throw error
     await ctx.stack.releaseTo(holdersMark)
-    const reason = error instanceof Error ? error.message : String(error)
+    const reason = moveFailureReason(error, 'data lock step failed')
     return stay([reason])
   }
   await ctx.onStep?.('locks-held')
@@ -1432,7 +1434,7 @@ async function underLayoutLock(
     // The record on disk says how far the move got: none (stay legacy), a
     // preparing record (rolled back next round) or a commit (admitted next
     // round, after its flush).
-    const reason = error instanceof Error ? error.message : String(error)
+    const reason = errorReason(error, 'state move failed')
     logger.error('state-layout', 'anthropic-auth could not move its state', {
       reason,
     })

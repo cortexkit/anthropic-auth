@@ -1,5 +1,6 @@
 import { win32 } from 'node:path'
 import { types as utilTypes } from 'node:util'
+import { errorReason } from './error-summary.ts'
 
 /**
  * Why a process refuses to use a dataset while deciding or serving the
@@ -191,14 +192,17 @@ export function stateLayoutConflict(
 /**
  * A file system failure while deciding or changing where the state is, such
  * as a lock file that can't be created or a folder that can't be resolved.
- * `what` says what was being done, for the log; the public text is fixed.
+ * `what` says what was being done, for the log; the public text is fixed, and
+ * the log message carries only `what` and a closed reason (never `cause`'s
+ * message, which can name paths or quote other text). The original error stays
+ * on `cause` for callers that inspect codes themselves.
  */
 export function stateLayoutIoFailure(
   what: string,
   paths: readonly string[],
   cause: unknown,
 ): StateLayoutRefusalError {
-  const reason = cause instanceof Error ? cause.message : String(cause)
+  const reason = errorReason(cause, 'I/O operation failed')
   return new StateLayoutRefusalError(
     'io-failed',
     `anthropic-auth could not ${what}: ${reason}`,

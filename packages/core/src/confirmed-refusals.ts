@@ -152,6 +152,47 @@ export class ConfirmedRefusals {
     return usedUp
   }
 
+  /**
+   * When the first login has room again, by the included resets that Claude
+   * gave. A login counts from the last reset of the limits that hold it back,
+   * and not at all while none is known. An old usage check still counts: its
+   * reset is the time Claude gave. `refusalOf` gives the headers of a refusal
+   * that the host keeps with the request.
+   */
+  earliestReset(
+    snapshot: NativeAccountSnapshot,
+    model: string | undefined,
+    now = Date.now(),
+    refusalOf?: (account: NativeAccountView) => Headers | undefined,
+  ): number | undefined {
+    const { accounts, policyStorage: storage } = snapshot
+    let earliest: number | undefined
+    for (const account of accounts) {
+      if (account.type !== 'oauth' || !nativeAccountCanServe(account)) continue
+      const { quota } = account
+      const resetAt = Math.max(
+        0,
+        ...[
+          this.includedLimitBlocker(account, { model, storage, now }),
+          this.includedWindowBlocker(
+            confirmedRefusalLogin(account),
+            model,
+            quota,
+            now,
+          ),
+          stickyQuotaBlockerInForce({
+            quota,
+            responseHeaders: refusalOf?.(account),
+            modelId: model,
+            now,
+          }),
+        ].map((limit) => limit?.resetAt ?? 0),
+      )
+      if (resetAt > now) earliest = Math.min(earliest ?? Infinity, resetAt)
+    }
+    return earliest
+  }
+
   /** The account's reading with used-up limits at 0%; see `decisionQuota`. */
   includedDecisionQuota(
     account: NativeAccountView,

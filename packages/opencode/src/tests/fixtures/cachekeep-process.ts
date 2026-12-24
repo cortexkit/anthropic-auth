@@ -97,6 +97,7 @@ export async function openKeeper(
           storage,
           cacheMode: 'hybrid',
           oauthAccountId: account.id,
+          oauthAccountIdentity: account.accountIdentity,
           hostMetadata: { restartCredential: identity },
         }),
       dispose: lease.dispose,
@@ -183,5 +184,10 @@ if (import.meta.main) {
   const finish = await Bun.stdin.text()
   if (finish === 'delete') keeper.forget()
   if (finish === 'untrack') keeper.manager.untrack(SESSION)
+  if (finish === 'unsaved turn') await keeper.prepare('Unsaved turn')
+  const closing = performance.now()
   await keeper.dispose()
+  process.send?.({ closedAfterMs: performance.now() - closing })
+  // OpenCode ends its process as soon as the plugin has closed.
+  process.exit(0)
 }

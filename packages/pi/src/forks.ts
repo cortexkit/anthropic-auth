@@ -222,6 +222,7 @@ export class PiForkRefusal extends Error {
         base: 'The retained head request is unavailable for this fork (fork_base_unavailable).',
       }[kind],
     )
+    this.name = 'PiForkRefusal'
   }
 }
 

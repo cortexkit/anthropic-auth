@@ -927,6 +927,7 @@ for (const recipe of [
         await writeNativeHostAuth({ ...${JSON.stringify(scalars)}, processFence: async () => {} },
           { ${point}: async () => { process.exit(19) } }); process.exit(2);`
       const child = Bun.spawn([process.execPath, '--eval', script], {
+        env: process.env,
         stdout: 'pipe',
         stderr: 'pipe',
       })

@@ -42,6 +42,7 @@ import {
 } from '../pool-authority.ts'
 import { type NativePoolPaths, resolveNativePoolPaths } from '../pool-paths.ts'
 import { createNativePoolStore } from '../pool-store.ts'
+import { noVaultPaths } from './no-vault-paths.ts'
 import { createTestLifetimeSuite } from './test-lifetime.ts'
 
 const { test, deferCleanup } = createTestLifetimeSuite()
@@ -180,7 +181,7 @@ async function fixture(
     hostAuthPath,
     routingSourcePath: join(root, 'legacy-routing.json'),
     routingDestinationPath: join(root, 'native-routing.json'),
-    env: {},
+    env: { ...noVaultPaths },
     processFence: async () => {},
     removePiAnthropicAuth: true,
     ...(input.requestVaultActivation ? { requestVaultActivation: true } : {}),
@@ -260,7 +261,7 @@ async function fixture(
     options: {
       paths,
       host,
-      env: {},
+      env: { ...noVaultPaths },
       processFence: async () => {},
       removePiAnthropicAuth: input.removePiAnthropicAuth ?? false,
       discover: async () => vault.value,
@@ -504,7 +505,7 @@ async function legacyVaultFixture() {
     hostAuthPath,
     routingSourcePath: join(root, 'legacy-routing.json'),
     routingDestinationPath: join(root, 'native-routing.json'),
-    env: {},
+    env: { ...noVaultPaths },
     processFence: async () => {},
     removePiAnthropicAuth: false,
     requestVaultActivation: true,
@@ -530,7 +531,7 @@ async function legacyVaultFixture() {
   const options: NativeCustodyActivationOptions = {
     paths,
     host: 'opencode',
-    env: {},
+    env: { ...noVaultPaths },
     processFence: async () => {},
     removePiAnthropicAuth: false,
     discover: async () => vault,
@@ -849,6 +850,7 @@ async function addInAnotherProcess(
     }).add(${JSON.stringify(row)})
   `
   const child = Bun.spawn([process.execPath, '-e', script], {
+    env: process.env,
     stdout: 'pipe',
     stderr: 'pipe',
   })
@@ -1270,7 +1272,7 @@ for (const [kind, point] of CHILD_POINTS) {
         kind,
         point,
       ],
-      { stdout: 'pipe', stderr: 'pipe' },
+      { env: process.env, stdout: 'pipe', stderr: 'pipe' },
     )
     // Each stream is read exactly once. If the body fails, cleanup cancels
     // the owned child first, then drains its exit status and both streams

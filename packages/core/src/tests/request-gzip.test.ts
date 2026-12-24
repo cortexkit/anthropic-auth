@@ -147,9 +147,9 @@ function expectIdentity(request: Captured | undefined, body: string) {
   expect(text(request?.body ?? new Uint8Array())).toBe(body)
 }
 
-describe('request-body gzip as Claude Code 2.1.302 sends it', () => {
+describe('request-body gzip as Claude Code 2.1.358 sends it', () => {
   test('the emulated version gzips request bodies', () => {
-    expect(CLAUDE_CODE_VERSION).toBe('2.1.302')
+    expect(CLAUDE_CODE_VERSION).toBe('2.1.358')
     expect(CLAUDE_CODE_GZIPS_REQUEST_BODIES).toBe(true)
     expect(CLAUDE_CODE_GZIP_MIN_BODY_CHARS).toBe(4096)
   })

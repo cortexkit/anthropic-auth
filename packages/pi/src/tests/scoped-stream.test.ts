@@ -2693,14 +2693,18 @@ async function stickyContinueFixture({
       await runtime.vault.refresh()
     },
     /** The vault keeps listing the login but refuses to give out its credential. */
-    withholdCredential: (credentialId: string, onRefusal?: () => void) => {
+    withholdCredential: (
+      credentialId: string,
+      onRefusal?: () => void,
+      failure: unknown = new NativeCustodyError('unavailable'),
+    ) => {
       const get = f.client.getScoped.bind(f.client)
       let refused = 0
       f.client.getScoped = async (input) => {
         if (input.credentialId !== credentialId) return get(input)
         refused++
         onRefusal?.()
-        throw new NativeCustodyError('unavailable')
+        throw failure
       }
       return () => refused
     },
@@ -2732,6 +2736,7 @@ async function stickyContinueFixture({
     retry,
     stopObserving,
     cancelled: () => cancelled,
+    records,
     overrides: () =>
       records.filter(
         (record) => record.message === 'Using local account choice',
@@ -2989,7 +2994,6 @@ const failUsageChecks = () => new Response('{}', { status: 500 })
 
 for (const route of [true, false]) {
   const title = `(CortexKit: ${route ? 'silent' : 'absent'})`
-  // A reading that is not yet saved is dropped when the vault renews the login.
   for (const readingLost of [false, true])
     test(`Pi names the reset when every account was refused earlier ${title}${readingLost ? ' and a reading is missing' : ''}`, async () => {
       let failing = false
@@ -2998,7 +3002,6 @@ for (const route of [true, false]) {
         shortReset: false,
         route,
         replies: ['proved-limit', 'proved-limit'],
-        supersedeQuotaPoll: readingLost,
         usageReply: () => (failing ? failUsageChecks() : undefined),
       })
       f.routing?.script.push(
@@ -3008,11 +3011,17 @@ for (const route of [true, false]) {
       await f.run(false, 0, undefined, undefined, 'pi-earlier')
       expect(f.sends).toHaveLength(2)
       failing = true
-      if (readingLost)
-        expect(
-          (await f.native.view()).accounts.find(({ id }) => id === 'main')
-            ?.quota,
-        ).toBeUndefined()
+      if (readingLost) {
+        const runtime = await f.native.service()
+        const read = runtime.read.bind(runtime)
+        const spy = spyOn(runtime, 'read').mockImplementation(async (model) => {
+          const view = await read(model)
+          for (const account of view.accounts)
+            if (account.id === 'main') delete account.quota
+          return view
+        })
+        deferCleanup(() => spy.mockRestore())
+      }
       const refused = await f.run()
       expect(f.sends).toHaveLength(2)
       expect(refused.stopReason).toBe('error')
@@ -3069,6 +3078,218 @@ for (const route of [true, false]) {
   })
 }
 
+/** Another chat's usage check of the login, one second later. */
+const readingArrives = async (
+  f: Awaited<ReturnType<typeof stickyContinueFixture>>,
+  id: string,
+) => {
+  f.advance(1_000)
+  await (await f.native.service()).fetchQuota(id, globalThis.fetch)
+}
+
+/** Runs `then` after this request has read the accounts it chooses from. */
+const afterChoosing = (
+  f: Awaited<ReturnType<typeof stickyContinueFixture>>,
+  mode: 'main-first' | 'fallback-first' | 'sticky-balanced',
+  then: () => Promise<void>,
+) => {
+  if (mode === 'sticky-balanced') {
+    const original = StickySessionRouter.prototype.resolve
+    const resolve = spyOn(
+      StickySessionRouter.prototype,
+      'resolve',
+    ).mockImplementationOnce(async function (this: StickySessionRouter, input) {
+      const placement = await original.call(this, input)
+      await then()
+      return placement
+    })
+    deferCleanup(() => resolve.mockRestore())
+    return resolve
+  }
+  const original = f.native.requestView.bind(f.native)
+  const view = spyOn(f.native, 'requestView').mockImplementationOnce(
+    async (...args) => {
+      const snapshot = await original(...args)
+      await then()
+      return snapshot
+    },
+  )
+  deferCleanup(() => view.mockRestore())
+  return view
+}
+
+const refusedHeaders = (reset: number, overage = false) => ({
+  'anthropic-ratelimit-unified-status': 'rejected',
+  'anthropic-ratelimit-unified-5h-status': 'rejected',
+  'anthropic-ratelimit-unified-5h-reset': String(reset / 1000),
+  ...(overage && { 'anthropic-ratelimit-unified-overage-status': 'rejected' }),
+})
+
+for (const mode of ['main-first', 'fallback-first', 'sticky-balanced'] as const)
+  for (const useExtraUsage of [false, true])
+    for (const [login, used, serves] of [
+      [routingMain, 0, true],
+      [routingWork, 0, true],
+      [routingWork, 100, false],
+      // The fixture keeps 20% of each limit for the person.
+      [routingWork, 95, false],
+    ] as const) {
+      const title = `${login === routingMain ? 'main' : 'the other login'} at ${used}% (${mode}, extra usage: ${useExtraUsage})`
+      test(`Pi ${serves ? 'chooses again' : 'still refuses'} when a reading arrives before the refusal and shows ${title}`, async () => {
+        let refusing = true
+        let f: Awaited<ReturnType<typeof stickyContinueFixture>>
+        f = await stickyContinueFixture({
+          mode,
+          useExtraUsage,
+          shortReset: false,
+          route: false,
+          modelReply: () =>
+            refusing
+              ? Response.json(
+                  { type: 'error', error: { type: 'rate_limit_error' } },
+                  {
+                    status: 429,
+                    headers: refusedHeaders(f.reset, useExtraUsage),
+                  },
+                )
+              : undefined,
+          replies: [],
+          usageReply: () =>
+            refusing
+              ? undefined
+              : Response.json({
+                  five_hour: {
+                    utilization: used,
+                    resets_at: new Date(f.reset).toISOString(),
+                  },
+                  seven_day: { utilization: 0 },
+                }),
+        })
+        const id = login === routingMain ? 'main' : f.workId
+        if (!id) throw new Error('Missing fixture login')
+        await f.run(false, 0, undefined, undefined, 'pi-earlier')
+        expect(new Set(f.sends).size).toBe(2)
+        const before = f.sends.length
+        refusing = false
+        const arrival = afterChoosing(f, mode, () => readingArrives(f, id))
+        const result = await f.run(false, 1)
+        expect(arrival).toHaveBeenCalled()
+        expect(f.sends.slice(before)).toEqual(
+          serves ? [login.credential_id] : [],
+        )
+        if (serves) expect(result.stopReason).toBe('stop')
+        else expect(result.stopReason).not.toBe('stop')
+        if (serves) expect(f.waits).toEqual([])
+      })
+    }
+
+test('Pi sticky-balanced does not wait for a near reset when a reading shows room first', async () => {
+  const f = await stickyContinueFixture({
+    alternative: false,
+    route: false,
+    replies: ['proved-limit'],
+  })
+  await f.run(false, 0, undefined, undefined, 'pi-earlier')
+  expect(f.sends).toHaveLength(1)
+  const waits = f.waits.length
+  afterChoosing(f, 'sticky-balanced', () => readingArrives(f, 'main'))
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+  expect(f.waits).toHaveLength(waits)
+  expect(f.sends).toHaveLength(2)
+})
+
+for (const mode of ['main-first', 'fallback-first', 'sticky-balanced'] as const)
+  for (const freed of [true, false])
+    test(`Pi ${freed ? 'moves' : "doesn't move"} a message that its login refused to a login ${freed ? 'freed' : 'still limited'} meanwhile (${mode})`, async () => {
+      let f: Awaited<ReturnType<typeof stickyContinueFixture>>
+      f = await stickyContinueFixture({
+        mode,
+        route: false,
+        shortReset: false,
+        // In the ordered modes, usage is not checked again after an error 500.
+        fallbackOn: [500, 429],
+        replies: [],
+        modelReply: async () => {
+          if (f.sends.at(-1) !== routingMain.credential_id) return undefined
+          if (mode === 'sticky-balanced')
+            return Response.json(
+              { type: 'error', error: { type: 'rate_limit_error' } },
+              { status: 429, headers: refusedHeaders(f.reset) },
+            )
+          if (freed && f.workId) await readingArrives(f, f.workId)
+          return Response.json(
+            { type: 'error', error: { type: 'api_error' } },
+            { status: 500 },
+          )
+        },
+      })
+      const { workId } = f
+      if (!workId) throw new Error('Missing fixture work login')
+      f.native.observeConfirmedResponse(
+        await f.native.authorize(workId, undefined, model.id),
+        model.id,
+        429,
+        new Headers(refusedHeaders(f.reset)),
+      )
+      expect(await f.native.admits(workId, model.id, 'foreground')).toBe(false)
+      if (mode === 'sticky-balanced') {
+        // The last usage check before the refusal is main's own.
+        const original = core.QuotaManager.prototype.refreshMain
+        const refresh = spyOn(
+          core.QuotaManager.prototype,
+          'refreshMain',
+        ).mockImplementation(async function (this: core.QuotaManager, ...args) {
+          const quota = await original.apply(this, args)
+          if (freed && args[4]) await readingArrives(f, workId)
+          return quota
+        })
+        deferCleanup(() => refresh.mockRestore())
+      }
+      const result = await f.run(false, 1)
+      expect(f.sends).toEqual([
+        routingMain.credential_id,
+        ...(freed ? [routingWork.credential_id] : []),
+      ])
+      expect(result.stopReason === 'stop').toBe(freed)
+    })
+
+for (const change of ['a renewed token', 'an added organization'] as const)
+  test(`Pi serves by an unsaved reading after ${change}`, async () => {
+    let failing = false
+    const f = await stickyContinueFixture({
+      mode: 'main-first',
+      alternative: false,
+      route: false,
+      replies: [],
+      usageReply: () => (failing ? failUsageChecks() : undefined),
+    })
+    const lock = await acquireRefreshFileLock({
+      name: 'native-runtime',
+      path: nativeVaultPaths(await resolveNativePoolPaths(f.path)).runtime,
+      ttlMs: 60_000,
+    })
+    if (!lock) throw new Error('Fixture lock not acquired')
+    deferCleanup(() => lock.release())
+    const runtime = await f.native.service()
+    // The killswitch lets no login serve whose usage is unknown.
+    await runtime.updateSettings((settings) => ({
+      ...settings,
+      killswitch: { enabled: true, main: { five_hour: 5, seven_day: 5 } },
+    }))
+    await runtime.fetchQuota('main', globalThis.fetch)
+    failing = true
+    if (change === 'an added organization')
+      await f.rebindMain(
+        `${routingMain.account_id}:aaaaaaaa-2222-4333-8444-555555555555`,
+      )
+    // The fixture's vault answers every request with a newer version.
+    await runtime.authorizeVault('main')
+    const reply = await f.run()
+    expect(reply.errorMessage).toBeUndefined()
+    expect(reply.stopReason).toBe('stop')
+    expect(f.sends).toEqual([routingMain.credential_id])
+  })
+
 for (const spent of [false, true])
   test(`Pi serves after the wait on an account whose extra usage was refused, and serves the next step (budget spent: ${spent})`, async () => {
     let f: Awaited<ReturnType<typeof stickyContinueFixture>>
@@ -3117,6 +3338,120 @@ for (const spent of [false, true])
     expect(f.sends).toHaveLength(3)
     expect(f.overrides()).toEqual([])
   })
+
+for (const mode of ['main-first', 'sticky-balanced'] as const)
+  for (const named of [true, false])
+    test(`Pi waits when the budget of a task on extra usage ends (${mode}, refusal names the included limit: ${named})`, async () => {
+      let f: Awaited<ReturnType<typeof stickyContinueFixture>>
+      f = await stickyContinueFixture({
+        mode,
+        alternative: false,
+        shortReset: false,
+        useExtraUsage: true,
+        replies: [],
+        modelReply: (send) => {
+          const included = {
+            'anthropic-ratelimit-unified-5h-utilization': '1.02',
+            'anthropic-ratelimit-unified-5h-reset': String(f.reset / 1000),
+          }
+          if (send !== 2) {
+            const response = success()
+            for (const [name, value] of Object.entries(included))
+              response.headers.set(name, value)
+            return response
+          }
+          return Response.json(
+            { type: 'error', error: { type: 'rate_limit_error' } },
+            {
+              status: 429,
+              headers: {
+                'anthropic-ratelimit-unified-status': 'rejected',
+                'anthropic-ratelimit-unified-overage-status': 'rejected',
+                'retry-after': '3600',
+                ...(named && {
+                  ...included,
+                  'anthropic-ratelimit-unified-5h-status': 'rejected',
+                }),
+              },
+            },
+          )
+        },
+        usageReply: () =>
+          Response.json({
+            five_hour: {
+              utilization: 100,
+              ...(f && { resets_at: new Date(f.reset).toISOString() }),
+            },
+            seven_day: { utilization: 1 },
+            extra_usage: {
+              is_enabled: true,
+              used_credits: 1,
+              monthly_limit: 10,
+            },
+          }),
+      })
+      if (!f.routing) throw new Error('Missing fixture routing')
+      f.routing.script.push(
+        routingMain,
+        routingMain,
+        full(f),
+        full(f),
+        routingMain,
+      )
+      expect((await f.run()).stopReason).toBe('stop')
+      f.advance(1_000)
+      expect((await f.run(false, 1)).stopReason).toBe('stop')
+      expect(f.sends).toEqual(Array(3).fill(routingMain.credential_id))
+      const questions = f.routing.asks().slice(2)
+      expect(questions).toEqual(Array(3).fill(questions[0]))
+      expect(questions[0]).toMatchObject({
+        mode: 'continue',
+        exhausted: { limit_window: 'five_hour', resets_at_ms: f.reset },
+      })
+      expect(f.waits).toEqual([])
+      expect(f.overrides()).toEqual([])
+      // Only the sends before the wait were on extra usage.
+      const extra = await Promise.all(
+        f.authorize.mock.results.map(
+          async ({ value }) =>
+            !!((await value) as piNative.PiNativeAttempt).extraUsage,
+        ),
+      )
+      expect(extra.slice(0, -1)).toContain(true)
+      expect(extra.at(-1)).toBe(false)
+    })
+
+test('Pi names the earliest reset when routing goes silent during a wait for a saved reset', async () => {
+  const f = await stickyContinueFixture({
+    alternative: false,
+    shortReset: false,
+    pollBlocked: true,
+  })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  const create = core.createRoutingRelay
+  const relay = spyOn(core, 'createRoutingRelay').mockImplementation((quota) =>
+    create(quota, {
+      now: f.now,
+      // The deadline that runs beside an offer refresh is not a pause.
+      sleep: async (ms) => {
+        if (ms > 10_000) return new Promise(() => {})
+        f.advance(ms)
+      },
+    }),
+  )
+  deferCleanup(() => relay.mockRestore())
+  f.routing.script.push(
+    routingMain,
+    full(f),
+    ...Array<'no-answer'>(200).fill('no-answer'),
+  )
+  const refused = await f.run()
+  const reset = new Date(f.reset).toISOString().slice(11, 16)
+  expect(refused.errorMessage).toContain(
+    `Every Claude account is at its usage limit. The earliest reset is ${reset} UTC (in 56 min). Send the message again in a few minutes.`,
+  )
+  expect(f.sends).toHaveLength(1)
+})
 
 test('Pi waits after a refusal and asks a new question when an account joins', async () => {
   const f = await stickyContinueFixture({ shortReset: false, spare: true })
@@ -3381,6 +3716,56 @@ test("Pi answers every message from local order while the vault can't give out t
   // Later messages start from the login that answered.
   expect(refused()).toBe(1)
   expect(f.routing.asks()).toHaveLength(4)
+})
+
+test('Pi kept-login fallback logs only fixed fields and codes, never the vault error text', async () => {
+  const secretPath = '/Users/vault-owner/private/roster-secret.json'
+  const bearer = 'sk-ant-oat01-piVaultSecretToken9876543210abcd'
+  const sentence =
+    'the upstream provider says this subscription was suspended for non-payment'
+  const failure = Object.assign(
+    new TypeError(`${secretPath} ${bearer}: ${sentence}`),
+    { code: 'ECONNRESET' },
+  )
+  Object.defineProperty(failure, 'name', {
+    value: 'VaultProviderCustomError',
+    configurable: true,
+  })
+  const f = await stickyContinueFixture({ mode: 'main-first', replies: [] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(
+    routingWork,
+    'no-answer',
+    'no-answer',
+    'no-answer',
+    'no-answer',
+  )
+  expect((await f.run()).stopReason).toBe('stop')
+  f.withholdCredential(routingWork.credential_id, undefined, failure)
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+
+  // The withheld credential reached Pi's vault-unreachable handling, which
+  // logged a fixed class label rather than the exception text.
+  const warnings = f.records.filter((record) => record.level === 'warn')
+  expect(
+    warnings.some(
+      (record) =>
+        record.message ===
+        'vault unreachable; Claude requests fail until it answers',
+    ),
+  ).toBe(true)
+  const text = JSON.stringify(f.records)
+  for (const secret of [
+    'vault-owner',
+    'roster-secret.json',
+    'piVaultSecretToken',
+    'suspended for non-payment',
+    'VaultProviderCustomError',
+    bearer,
+    secretPath,
+  ]) {
+    expect(text).not.toContain(secret)
+  }
 })
 
 test("Pi reports why the stored login can't send when no other login is left", async () => {
@@ -4479,8 +4864,9 @@ test('Pi sticky-balanced routing Row A surfaces the refusal that ends a wait and
   const result = await f.run()
   expect(result.stopReason).toBe('error')
   // Without an HTTP status in the text Pi ends the turn instead of retrying.
+  const reset = new Date(f.reset).toISOString().slice(11, 16)
   expect(result.errorMessage).toBe(
-    'Shared routing has no account for this request right now.',
+    `Every Claude account is at its usage limit. The earliest reset is ${reset} UTC (in 1 h).`,
   )
   expect(f.sends).toEqual([routingMain.credential_id])
   expect(f.routing.asks().map((ask) => ask.mode)).toEqual([
@@ -5221,9 +5607,8 @@ for (const quotaPoll of ['saved', 'superseded'] as const) {
     const main = (await runtime.read(model.id)).accounts.find(
       (account) => account.id === 'main',
     )
-    expect(main?.quota?.five_hour?.remainingPercent).toBe(
-      quotaPoll === 'saved' ? 100 : undefined,
-    )
+    // A newer version of the same login doesn't end the reading.
+    expect(main?.quota?.five_hour?.remainingPercent).toBe(100)
 
     const hostRetry = await f.run()
     expect(hostRetry.stopReason).toBe('error')
@@ -8293,6 +8678,136 @@ async function sendAndPrewarm(
   }
 }
 
+test('Pi keeps the thread on a tool step after the first thinking block', async () => {
+  const f = await fixture()
+  const sessionId = 'pi-thinking-thread'
+  deferCleanup(() => {
+    endPiPrimaryTurn(f.path, sessionId)
+    forgetPiMessageThread(sessionId)
+  })
+  const modelId = 'claude-opus-5-6'
+  const sent: Array<Record<string, unknown> & { messages: unknown[] }> = []
+  const thinking = { thinking: 'plan', signature: 'signed-plan' }
+  globalThis.fetch = Object.assign(
+    async (
+      input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1],
+    ) => {
+      if (!String(input).includes('/v1/messages'))
+        throw new Error('unexpected Pi request destination')
+      sent.push(JSON.parse(String(init?.body)))
+      const events = [
+        {
+          type: 'message_start',
+          message: { id: 'msg_pi_thinking', usage: { input_tokens: 1 } },
+        },
+        {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'thinking', thinking: '', signature: '' },
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'thinking_delta', thinking: thinking.thinking },
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'signature_delta', signature: thinking.signature },
+        },
+        { type: 'content_block_stop', index: 0 },
+        {
+          type: 'content_block_start',
+          index: 1,
+          content_block: {
+            type: 'tool_use',
+            id: 'toolu_1',
+            name: 'Read',
+            input: {},
+          },
+        },
+        {
+          type: 'content_block_delta',
+          index: 1,
+          delta: { type: 'input_json_delta', partial_json: '{"path":"a"}' },
+        },
+        { type: 'content_block_stop', index: 1 },
+        {
+          type: 'message_delta',
+          delta: { stop_reason: 'tool_use' },
+          usage: { output_tokens: 1 },
+        },
+        { type: 'message_stop' },
+      ]
+      return new Response(
+        events
+          .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+          .join(''),
+        { headers: { 'content-type': 'text/event-stream' } },
+      )
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const conversation: Context = {
+    systemPrompt: 'Test',
+    tools: [
+      {
+        name: 'read',
+        description: 'Read a file',
+        parameters: {
+          type: 'object',
+          properties: { path: { type: 'string' } },
+          required: ['path'],
+        },
+      },
+    ],
+    messages: [{ role: 'user', content: 'Read the file', timestamp: 0 }],
+  }
+  const send = (messages: Context['messages']) => {
+    beginPiPrimaryTurn(f.path, sessionId)
+    return streamCortexKitAnthropic(
+      { ...model, id: modelId },
+      { ...conversation, messages },
+      {
+        sessionId,
+        onPayload: (payload) => payload,
+        onResponse: () => {},
+        onProviderStreamEvent: () => {},
+      },
+      undefined,
+      undefined,
+      'agent-loop',
+    ).result()
+  }
+  const reply = await send(conversation.messages)
+  expect(reply.stopReason).toBe('toolUse')
+  await send([
+    ...conversation.messages,
+    reply,
+    {
+      role: 'toolResult',
+      toolCallId: 'toolu_1',
+      toolName: 'read',
+      content: [{ type: 'text', text: 'file' }],
+      isError: false,
+      timestamp: 1,
+    },
+  ])
+  expect(sent).toHaveLength(2)
+  expect(sent[0]?.thinking).toEqual({
+    type: 'adaptive',
+    display: 'summarized',
+    block_binding: { prefix_mismatch_behavior: 'drop_block' },
+  })
+  expect(sent[1]?.thinking).toEqual(sent[0]?.thinking)
+  expect(sent[1]?.thread).toEqual({
+    type: 'continue',
+    previous_message_id: 'msg_pi_thinking',
+  })
+  expect(sent[1]?.messages).toHaveLength(1)
+})
+
 const hasEffortMarker = (body: { messages: Array<{ role?: string }> }) =>
   body.messages.some((message) => message.role === 'system')
 
@@ -9374,7 +9889,10 @@ for (const [transport, credentialSource] of [
                 code === 'thread_not_found'
                   ? 'not_found_error'
                   : 'invalid_request_error',
-              details: { error_code: code },
+              // An API error without a thread code, in plain words.
+              ...(code.includes(' ')
+                ? { message: code }
+                : { details: { error_code: code } }),
             },
           },
           {
@@ -9506,14 +10024,18 @@ for (const [transport, credentialSource] of [
     const oneHourControl = { type: 'ephemeral', ttl: '1h' }
     expect(first.tools.at(-1)?.cache_control).toEqual(oneHourControl)
     expect(first.system.at(-1)?.cache_control).toEqual(oneHourControl)
-    expect(JSON.stringify(second.tools)).toBe(JSON.stringify(first.tools))
-    // The signature and lineage can change between user prompts. The fixed
-    // system bytes, including cache controls and the first-user version suffix, cannot.
-    const systemBytes = (system: unknown) =>
-      stripBillingLineageFields(
-        JSON.stringify(system).replace(/cch=[a-f0-9]{5}/g, 'cch=00000'),
-      )
-    expect(systemBytes(second.system)).toBe(systemBytes(first.system))
+    const expectOnlyBillingSystem = (body: any) => {
+      expect(body).not.toHaveProperty('tools')
+      expect(body.system).toEqual([
+        {
+          type: 'text',
+          text: expect.stringMatching(/^x-anthropic-billing-header: /),
+        },
+      ])
+    }
+    expectOnlyBillingSystem(second)
+    // The billing line's signature and request ids change with every request.
+    // Its version suffix comes from the first user message and stays the same.
     expect(second.system[0].text.match(/cc_version=[^;]+/)?.[0]).toBe(
       first.system[0].text.match(/cc_version=[^;]+/)?.[0],
     )
@@ -9536,6 +10058,8 @@ for (const [transport, credentialSource] of [
     const prewarm = JSON.parse(warm.ok ? warm.bodyText : '{}')
     expect(prewarm.thread).toBeUndefined()
     expect(prewarm.messages).toHaveLength(3)
+    expect(prewarm.system.slice(1)).toEqual(first.system.slice(1))
+    expect(prewarm.tools).toEqual(first.tools)
     expect(prewarm.system?.[0]?.text).not.toContain('cc_prompt_id=')
     const replay = history.messages.find(
       (message) => message.role === 'assistant',
@@ -9604,10 +10128,7 @@ for (const [transport, credentialSource] of [
     const afterTailText = sent.at(-1)?.text ?? '{}'
     const afterTail = JSON.parse(afterTailText)
     expect(afterTail.thread.type).toBe('continue')
-    expect(JSON.stringify(afterTail.system.slice(1))).toBe(
-      JSON.stringify(fullTail.system.slice(1)),
-    )
-    expect(JSON.stringify(afterTail.tools)).toBe(JSON.stringify(fullTail.tools))
+    expectOnlyBillingSystem(afterTail)
     expect(afterTailText).toBe(await signRequestBody(afterTailText))
     for (const code of [
       'thread_not_found',
@@ -9615,6 +10136,7 @@ for (const [transport, credentialSource] of [
       'thread_already_continued',
       'thread_continue_in_flight',
       'thread_unsupported_request',
+      'system and tools are required on this request',
       'unrelated',
     ]) {
       const sessionId = `pi-thread-error-${code}-${credentialSource}-${transport}`
@@ -9638,6 +10160,8 @@ for (const [transport, credentialSource] of [
         const retried = JSON.parse(sent[before + 1]?.text ?? '{}')
         expect(retried.thread).toEqual({ type: 'create' })
         expect(retried.messages).toHaveLength(current.messages.length)
+        expect(retried.system.slice(1)).toEqual(first.system.slice(1))
+        expect(retried.tools).toEqual(first.tools)
         expect(sent[before + 1]?.headers.get('x-client-request-id')).toBe(
           sent[before]?.headers.get('x-client-request-id'),
         )

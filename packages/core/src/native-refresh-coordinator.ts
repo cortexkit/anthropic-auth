@@ -30,6 +30,7 @@ import {
   CustodyTombstoneRefreshError,
   isCustodyTombstoneValue,
 } from './claustrum.ts'
+import { certificateErrorCode } from './error-summary.ts'
 import {
   nativeAccountCanServe,
   nativeLocalRowAwaitsTornWrite,
@@ -62,6 +63,7 @@ import type { NativePoolPaths } from './pool-paths.ts'
 import {
   createNativePoolStore,
   type NativePoolStoreOptions,
+  trackNativePoolWrite,
 } from './pool-store.ts'
 import { tokenFingerprint } from './token-fingerprint.ts'
 
@@ -135,6 +137,7 @@ export interface NativeRefreshFailure {
   classification: 'transient' | 'invalid-grant' | 'permanent'
   status?: number
   retryAfter?: number
+  certificateCode?: string
 }
 
 /**
@@ -435,12 +438,14 @@ function failureOf(error: Error): NativeRefreshFailure {
         : {}),
     }
   }
+  const certificateCode = certificateErrorCode(cause)
   return {
     kind,
     classification:
-      kind === 'provider' && isTransientNetworkError(cause)
+      kind === 'provider' && (certificateCode || isTransientNetworkError(cause))
         ? 'transient'
         : 'permanent',
+    ...(certificateCode && { certificateCode }),
   }
 }
 
@@ -1301,6 +1306,7 @@ export function createNativeRefreshCoordinator(
             !request.signal?.aborted &&
             failure.kind === 'provider' &&
             failure.classification === 'transient' &&
+            !failure.certificateCode &&
             failure.status !== 429 &&
             attempt < NATIVE_REFRESH_MAX_ATTEMPTS
           ) {
@@ -1468,9 +1474,12 @@ export function createNativeRefreshCoordinator(
       }
       jobs.set(key, job)
       const owner = job
-      job.promise = run(owner, request).finally(() => {
-        for (const ownedKey of owner.keys) unregister(owner, ownedKey)
-      })
+      job.promise = trackNativePoolWrite(
+        options.paths.state,
+        run(owner, request).finally(() => {
+          for (const ownedKey of owner.keys) unregister(owner, ownedKey)
+        }),
+      )
     }
     const result = await (job.cause.kind === '401' ||
     job.additionalRejections.size > 0

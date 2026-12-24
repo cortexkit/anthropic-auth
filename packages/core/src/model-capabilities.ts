@@ -20,10 +20,13 @@ export const PER_TURN_CONTROL_BETA = 'per-turn-control-2026-07-01'
 /** Beta that allows turn-scoped system messages (`clear_at`). */
 export const TURN_END_NOTE_BETA = 'mid-conversation-system-clear-at-2026-08-21'
 
+/** Beta for `output_config.effort`; the server-side fallback beta follows it. */
+export const EFFORT_BETA = 'effort-2025-11-24'
+
 const CLAUDE_CODE_BETA = 'claude-code-20250219'
 const PROMPT_CACHING_SCOPE_BETA = 'prompt-caching-scope-2026-01-05'
 
-// The lists follow Claude Code 2.1.302's main, title and quota requests.
+// The lists follow Claude Code 2.1.358's main, title and quota requests.
 // Advisor and fallback-credit betas require features these requests do not use.
 // The display-updates beta does not change the body: summarized thinking still
 // streams text, unlike Claude Code's `thinking.display: "updates"`.
@@ -31,13 +34,14 @@ export const CLAUDE_CODE_FULL_AGENT_BETAS = [
   CLAUDE_CODE_BETA,
   'oauth-2025-04-20',
   'interleaved-thinking-2025-05-14',
-  'thinking-token-count-2026-05-13',
   'context-management-2025-06-27',
   PROMPT_CACHING_SCOPE_BETA,
   'mid-conversation-tool-changes-2026-07-01',
+  'tool-provenance-2026-10-26',
+  'thinking-token-count-2026-05-13',
   'advanced-tool-use-2025-11-20',
   TURN_END_NOTE_BETA,
-  'effort-2025-11-24',
+  EFFORT_BETA,
   'thinking-binding-controls-2026-08-01',
   'thinking-display-updates-2026-08-18',
   'extended-cache-ttl-2025-04-11',
@@ -48,12 +52,14 @@ const CLAUDE_CODE_TITLE_BETAS = [
   'oauth-2025-04-20',
   'interleaved-thinking-2025-05-14',
   'redact-thinking-2026-02-12',
-  'thinking-token-count-2026-05-13',
   'context-management-2025-06-27',
   PROMPT_CACHING_SCOPE_BETA,
   'mid-conversation-tool-changes-2026-07-01',
+  'tool-provenance-2026-10-26',
+  'thinking-token-count-2026-05-13',
   TURN_END_NOTE_BETA,
-  'effort-2025-11-24',
+  'claude-code-side-query-2026-09-29',
+  EFFORT_BETA,
   'cache-diagnosis-2026-04-07',
 ] as const
 
@@ -61,7 +67,6 @@ const CLAUDE_CODE_QUOTA_BETAS = [
   'oauth-2025-04-20',
   'interleaved-thinking-2025-05-14',
   'redact-thinking-2026-02-12',
-  'thinking-token-count-2026-05-13',
   'context-management-2025-06-27',
   PROMPT_CACHING_SCOPE_BETA,
 ] as const
@@ -86,7 +91,7 @@ export const CLAUDE_CODE_DEFAULT_BETAS: ClaudeCodeBetaLists = {
 }
 
 /**
- * The default lists adjusted the way Claude Code 2.1.302 adjusts them per
+ * The default lists adjusted the way Claude Code 2.1.358 adjusts them per
  * model. `claudeCodeBetaAfterCachingScope` moves claude-code-20250219 from
  * first place to directly after the prompt-caching scope beta (Haiku 5.5).
  * `perTurnControl` inserts the per-turn control beta directly after the

@@ -4,6 +4,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 
 import { getDefaultCacheKeepRegistryDirectory } from './cachekeep-registry.ts'
+import { errorSummary } from './error-summary.ts'
 import {
   HOLDER_FILE_NAME,
   type HolderLiveness,
@@ -64,9 +65,8 @@ function errorCode(error: unknown): unknown {
 }
 
 function reasonOf(error: unknown): string {
-  const code = errorCode(error)
-  if (typeof code === 'string') return code
-  return error instanceof Error ? error.name : 'unknown'
+  const summary = errorSummary(error)
+  return summary.code !== 'unknown' ? summary.code : summary.name
 }
 
 const defaultLiveness: HolderLiveness = {

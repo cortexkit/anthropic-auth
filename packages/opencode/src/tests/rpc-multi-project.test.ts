@@ -303,18 +303,30 @@ describe('RPC server lifecycle', () => {
     // Lane start from the /claude menu prompts through the session client
     // of the plugin that owns the RPC server, for the requesting session only.
     const resultA = await fireLaneStartViaRpc(entryA, 'session-a')
-    expect(resultA.text).toContain('applied by project-a')
-    expect(resultA.text).not.toContain('applied by project-b')
+    // The host's own error text stays out of the reply.
+    expect(resultA.text).toBe('## Claude Start Failed\n\n- lane start failed')
     expect(hostA.prompts).toHaveLength(1)
     expect(hostA.prompts[0]).toBe('session-a')
     expect(hostB.prompts).toHaveLength(0)
 
     const resultB = await fireLaneStartViaRpc(entryB, 'session-b')
-    expect(resultB.text).toContain('applied by project-b')
-    expect(resultB.text).not.toContain('applied by project-a')
+    expect(resultB.text).toBe(resultA.text)
     expect(hostB.prompts).toHaveLength(1)
     expect(hostB.prompts[0]).toBe('session-b')
     expect(hostA.prompts).toHaveLength(1)
+  })
+
+  test('a lane start names an OpenCode that is too old for it', async () => {
+    await migratedProjects()
+    const directory = join(testRoot, 'project-old')
+    const host = createHost(directory)
+    Object.assign(host.context.client.session, { promptAsync: undefined })
+    await getPlugin(directory, host)
+    const entry = await discoverPortFile(getRpcDir(directory))
+    if (!entry) throw new Error('Plugin did not start its RPC server')
+    expect((await fireLaneStartViaRpc(entry, 'session-old')).text).toBe(
+      '## Claude Start Failed\n\n- OpenCode plugin client does not support session.promptAsync',
+    )
   })
 
   test('dispose stops its directory while another project remains live', async () => {

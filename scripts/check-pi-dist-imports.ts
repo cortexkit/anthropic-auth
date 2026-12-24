@@ -1,4 +1,5 @@
 import { readdir, readFile } from 'node:fs/promises'
+import { isBuiltin } from 'node:module'
 import { dirname, join, relative, resolve } from 'node:path'
 import { parse } from '@babel/parser'
 
@@ -46,6 +47,7 @@ const ALLOWED_HOST_RUNTIME_IMPORTS: Record<string, readonly string[]> = {
 // dynamic import that catches failure at the call site and returns undefined,
 // so the extension can keep its existing parsing on those hosts.
 const OPTIONAL_STREAMING_JSON = '@earendil-works/pi-ai/utils/streaming-json'
+const PI_PACKAGE_ROOT = join(import.meta.dir, '..', 'packages', 'pi')
 
 type AstNode = { type: string; [key: string]: unknown }
 
@@ -134,6 +136,16 @@ function* walk(root: AstNode): Generator<AstNode> {
   }
 }
 
+function barePackageName(specifier: string): string | undefined {
+  if (
+    isBuiltin(specifier) ||
+    /^(?:\.{1,2}(?:\/|$)|\/)/.test(specifier) ||
+    (!specifier.startsWith('node:') && /^[a-z][a-z\d+.-]*:/i.test(specifier))
+  )
+    return undefined
+  return specifier.split('/', specifier.startsWith('@') ? 2 : 1).join('/')
+}
+
 /**
  * Violations in one emitted module, found from its syntax tree rather than from
  * its import spelling, so quoted export names, repeated statements, re-exports
@@ -144,6 +156,7 @@ export function findHostImportViolations(
   source: string,
   origin: string,
   runtime: 'pi-extension' | 'standalone-cli' = 'pi-extension',
+  declaredPiPackages?: ReadonlySet<string>,
 ): string[] {
   // Walked structurally: only node `type` fields and the few properties read
   // below are relied on, so the full @babel/types surface is not needed.
@@ -151,7 +164,16 @@ export function findHostImportViolations(
   const findings: string[] = []
   const check = (specifier: string, names: string[] | 'opaque' | 'bare') => {
     const matched = HOST_PI_PACKAGE.exec(specifier)
-    if (!matched) return
+    if (!matched) {
+      if (declaredPiPackages) {
+        const name = barePackageName(specifier)
+        if (name !== undefined && !declaredPiPackages.has(name))
+          findings.push(
+            `${origin}: runtime import '${specifier}' is not in Pi's dependencies or peerDependencies`,
+          )
+      }
+      return
+    }
     if (runtime === 'standalone-cli') {
       findings.push(
         `${origin}: standalone CLI must not import host Pi SDK '${specifier}'`,
@@ -328,7 +350,7 @@ export async function verifyStandaloneCliRuntimeImports(
 }
 
 export async function verifyPiDistRuntimeImports(
-  distRoot = join(import.meta.dir, '..', 'packages', 'pi', 'dist'),
+  distRoot = join(PI_PACKAGE_ROOT, 'dist'),
 ): Promise<string> {
   let files: string[]
   try {
@@ -346,12 +368,25 @@ export async function verifyPiDistRuntimeImports(
     )
   }
 
+  const manifest = JSON.parse(
+    await readFile(join(PI_PACKAGE_ROOT, 'package.json'), 'utf8'),
+  ) as {
+    dependencies?: Record<string, string>
+    peerDependencies?: Record<string, string>
+  }
+  // Workspace and dev dependencies may resolve here but not in an installed Pi package.
+  const declared = new Set([
+    ...Object.keys(manifest.dependencies ?? {}),
+    ...Object.keys(manifest.peerDependencies ?? {}),
+  ])
   const findings: string[] = []
   for (const file of files) {
     findings.push(
       ...findHostImportViolations(
         await readFile(file, 'utf8'),
         relative(distRoot, file),
+        'pi-extension',
+        declared,
       ),
     )
   }
@@ -363,7 +398,7 @@ export async function verifyPiDistRuntimeImports(
         .join('\n')}`,
     )
   }
-  return `packages/pi/dist: ${files.length} files, host runtime imports held to the reviewed compat surface`
+  return `packages/pi/dist: ${files.length} files, runtime imports checked against package dependencies and the host SDK allowlist`
 }
 
 if (import.meta.main) {

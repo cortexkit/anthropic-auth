@@ -1164,7 +1164,7 @@ test('failure owned child publisher performs zero provider HTTP and drains pipes
     console.log(JSON.stringify({ status: result.status, http }));
   `,
     ],
-    { stdout: 'pipe', stderr: 'pipe' },
+    { env: process.env, stdout: 'pipe', stderr: 'pipe' },
   )
   const result = await joinOwnedChild(
     child,
@@ -1207,7 +1207,7 @@ test('failure child cancellation precedes body join and all three drains', async
         })));
   `,
     ],
-    { stdout: 'pipe', stderr: 'pipe' },
+    { env: process.env, stdout: 'pipe', stderr: 'pipe' },
   )
   const exited = child.exited.finally(() => {
     exitSettled = true

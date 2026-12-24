@@ -2155,8 +2155,13 @@ test('a move first drains the quota writes this process queued for the dataset, 
       )
     } else {
       expect(decision.kind).toBe('legacy')
-      if (decision.kind === 'legacy')
-        expect(decision.reasons.join(' ')).toContain('injected drain failure')
+      if (decision.kind === 'legacy') {
+        // Stay reasons are fixed phrases with closed name/code, never raw error text.
+        expect(decision.reasons).toContain('data lock step failed')
+        expect(decision.reasons.join(' ')).not.toContain(
+          'injected drain failure',
+        )
+      }
       // Nothing was locked for the move, copied or written.
       expect(order).not.toContain('native-migration')
       expect(await exists(join(m.sub, 'layout.json'))).toBe(false)

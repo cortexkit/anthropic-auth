@@ -1,5 +1,6 @@
 import {
   CatalogTrustRefusal,
+  certificateFailure,
   clampHostRetryMs,
   createQuotaRefusalResponse,
   hostRetryResponse,
@@ -188,7 +189,10 @@ export async function withPiQuotaWait(input: {
       if (input.signal?.aborted) throw error
       // A reserved send that failed in transport goes to the host's retry
       // path. A local refusal before any send keeps the manual refusal below.
-      if (hold?.refusedLoginChoice && isPiSendFailure(error)) {
+      if (
+        certificateFailure(error, 'Pi') ||
+        (hold?.refusedLoginChoice && isPiSendFailure(error))
+      ) {
         outcome = 'resumed'
         throw error
       }

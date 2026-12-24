@@ -1492,9 +1492,9 @@ test.each(['continue', 'recovery create', 'recovery stateless'] as const)(
       // retry. Parsed JSON checks would miss changes to property order.
       if (origin === 'recovery create')
         expect([wireDigest(continuation), ...sentDigests]).toEqual([
-          'f9d508b2c5c08c4130ec429a1b7280a2a67ec8f8433d77ef06c5edf4239b7296',
-          '1cf02a9338da5602814d5730ec0ca78ea9a50091b66f5ab96d8b3e5c122d6bb9',
-          '43fb87cb79707bab6a68c18d70d3bdb532e6a18b75cb38a28480f48fe8cccf20',
+          '0bf4f19423fd16b0cee3ec0ddb7c7d2cc88a0e0e22e5a499ce0181e5a48f01cd',
+          'ffc97e6da63be556045104ae9ebe4e3b5b5f9c49f2a701be2320ab890ed56ab3',
+          '01e850bc9c5adc4d8b410330dca85de5f69152b710a8e0dd58d02221f93c04a8',
         ])
       await until(() => reports.length >= sent.length + 2)
       const first = { continued: false, reason: 'first' } as const
@@ -3104,7 +3104,11 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
       expect(body.top_p).toBeUndefined()
       expect(body.top_k).toBeUndefined()
       expect(body.tool_choice).toBeUndefined()
-      expect(body.thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+      expect(body.thinking).toEqual({
+        type: 'adaptive',
+        display: 'summarized',
+        block_binding: { prefix_mismatch_behavior: 'drop_block' },
+      })
     },
   )
 
@@ -3240,6 +3244,7 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
     )
     expect(final.headers.get('x-app')).toBeNull()
     expect(final.headers.get('x-claude-code-session-id')).toBeNull()
+    expect(final.headers.get('x-claude-1p-request-class')).toBeNull()
     expect(final.headers.get('anthropic-beta')).toBe(
       'fine-grained-tool-streaming-2025-05-14',
     )
@@ -5246,6 +5251,7 @@ describe('OpenCode 2 native Anthropic adapter: request-body gzip', () => {
     const sent = await wire(final)
     expect(sent.headers.get('content-encoding')).toBe('gzip')
     expect(sent.headers.get('x-claude-code-request-class')).toBe('main')
+    expect(sent.headers.get('x-claude-1p-request-class')).toBe('main')
     const plain = new TextDecoder().decode(gunzipSync(sent.body))
     const trimmed = plain.trimEnd()
     expect(plain.slice(trimmed.length)).toMatch(/^\n[ \t]{0,256}$/)
@@ -5375,6 +5381,9 @@ describe('OpenCode 2 native Anthropic adapter: request-body gzip', () => {
     expect(envelope.upstream.headers['content-encoding']).toBeUndefined()
     expect(envelope.upstream.headers['x-claude-code-request-class']).toBe(
       'auxiliary',
+    )
+    expect(envelope.upstream.headers['x-claude-1p-request-class']).toBe(
+      'summary-extraction',
     )
     expect(await signRequestBody(envelope.body)).toBe(envelope.body)
     expect(extractBillingHeaderCCH(envelope.body)).not.toBe('00000')
@@ -5748,6 +5757,94 @@ describe.each(['direct', 'http'] as const)(
         native.dispose()
       }
     })
+    test('a tool step after the first thinking block stays on the thread', async () => {
+      const { source } = makeSource({ authorize })
+      const native = createNativeAnthropicAdapter({ source })
+      try {
+        const host = new Host(native.adapter)
+        const model = 'claude-opus-5-6'
+        const scope = scopeOf({
+          modelID: model,
+          sessionID: `ses_thinking_thread_${transport}`,
+        })
+        const payload = {
+          ...sonnetPayload(),
+          model,
+          messages: [{ role: 'user', content: 'Read the file' }],
+        }
+        const first = await host.run(scope, hostRequest(payload))
+        const thinking = {
+          type: 'thinking',
+          thinking: 'plan',
+          signature: 'signed-plan',
+        }
+        const call = { type: 'tool_use', id: 'toolu_1', input: { path: 'a' } }
+        const response = await native.adapter.rewriteResponse?.({
+          ...first.attempt,
+          request: first.final,
+          attempt: first.attempt,
+          response: new Response(
+            sse('message_start', {
+              type: 'message_start',
+              message: {
+                id: 'msg_thinking',
+                content: [thinking, { ...call, name: 'mcp_Read' }],
+              },
+            }) +
+              sse('message_delta', {
+                type: 'message_delta',
+                delta: { stop_reason: 'tool_use' },
+              }) +
+              sse('message_stop', { type: 'message_stop' }),
+            {
+              headers: {
+                'content-type': 'text/event-stream',
+                'request-id': 'req_thinking_thread',
+              },
+            },
+          ),
+        } as never)
+        await response?.text()
+        const second = await host.run(
+          scope,
+          hostRequest({
+            ...payload,
+            messages: [
+              ...payload.messages,
+              {
+                role: 'assistant',
+                content: [thinking, { ...call, name: 'read' }],
+              },
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'toolu_1',
+                    content: 'file',
+                  },
+                ],
+              },
+            ],
+          }),
+        )
+        const a = JSON.parse(upstreamText(await first.final.text()))
+        const b = JSON.parse(upstreamText(await second.final.text()))
+        expect(a.thinking).toEqual({
+          type: 'adaptive',
+          display: 'summarized',
+          block_binding: { prefix_mismatch_behavior: 'drop_block' },
+        })
+        expect(b.thinking).toEqual(a.thinking)
+        expect(b.thread).toEqual({
+          type: 'continue',
+          previous_message_id: 'msg_thinking',
+        })
+        expect(b.messages).toHaveLength(1)
+      } finally {
+        native.dispose()
+      }
+    })
     test('create then continue sends only new messages and keeps the full keep-warm body', async () => {
       const warmBodies: string[] = []
       const { source } = makeSource({
@@ -5820,11 +5917,13 @@ describe.each(['direct', 'http'] as const)(
       expect(b.messages).toEqual([
         { role: 'user', content: [{ type: 'text', text: 'Next prompt' }] },
       ])
-      expect(b.system.slice(1)).toEqual(a.system.slice(1))
+      expect(a.system.length).toBeGreaterThan(1)
+      expect(a.tools.length).toBeGreaterThan(0)
+      expect(b).not.toHaveProperty('tools')
+      expect(b.system).toHaveLength(1)
       expect(b.system[0].text.match(/cc_version=[^;]+/)?.[0]).toBe(
         a.system[0].text.match(/cc_version=[^;]+/)?.[0],
       )
-      expect(b.tools).toEqual(a.tools)
       const firstHeaders = upstreamHeaders(firstText, first.final.headers)
       const secondHeaders = upstreamHeaders(secondText, second.final.headers)
       expect(secondHeaders.get('anthropic-beta')).toBe(
@@ -5836,8 +5935,11 @@ describe.each(['direct', 'http'] as const)(
       expect(await signRequestBody(upstreamText(secondText))).toBe(
         upstreamText(secondText),
       )
-      expect(JSON.parse(warmBodies[1] ?? '{}').messages).toHaveLength(3)
-      expect(JSON.parse(warmBodies[1] ?? '{}').thread).toBeUndefined()
+      const warm = JSON.parse(warmBodies[1] ?? '{}')
+      expect(warm.messages).toHaveLength(3)
+      expect(warm.thread).toBeUndefined()
+      expect(warm.system.slice(1)).toEqual(a.system.slice(1))
+      expect(warm.tools).toEqual(a.tools)
       native.dispose()
     })
 
@@ -5991,12 +6093,13 @@ describe.each(['direct', 'http'] as const)(
             type: 'continue',
             previous_message_id: 'msg_tail_replay',
           })
-          expect(JSON.stringify(afterTail.system.slice(1))).toBe(
-            JSON.stringify(body.system.slice(1)),
-          )
-          expect(JSON.stringify(afterTail.tools)).toBe(
-            JSON.stringify(body.tools),
-          )
+          expect(afterTail).not.toHaveProperty('tools')
+          expect(afterTail.system).toEqual([
+            {
+              type: 'text',
+              text: expect.stringMatching(/^x-anthropic-billing-header: /),
+            },
+          ])
           expect(afterTailText).toBe(await signRequestBody(afterTailText))
         } finally {
           native.dispose()
@@ -6010,6 +6113,7 @@ describe.each(['direct', 'http'] as const)(
       ['thread_already_continued', undefined],
       ['thread_continue_in_flight', undefined],
       ['thread_unsupported_request', undefined],
+      ['system and tools are required on this request', undefined],
       ['unrelated', undefined],
       ['thread_not_found', 'bare retry'],
       ['thread_not_found', 'different organization'],
@@ -6083,6 +6187,8 @@ describe.each(['direct', 'http'] as const)(
         const payload = {
           model: 'claude-sonnet-5',
           stream: true,
+          system: [{ type: 'text', text: 'Stable instructions' }],
+          tools: [{ name: 'read', input_schema: { type: 'object' } }],
           messages: [{ role: 'user', content: 'first' }],
         }
         const first = await host.run(scopeOf(), hostRequest(payload))
@@ -6138,7 +6244,10 @@ describe.each(['direct', 'http'] as const)(
                   code === 'thread_not_found'
                     ? 'not_found_error'
                     : 'invalid_request_error',
-                details: { error_code: code },
+                // An API error without a thread code, in plain words.
+                ...(code?.includes(' ')
+                  ? { message: code }
+                  : { details: { error_code: code } }),
               },
             },
             {
@@ -6175,6 +6284,8 @@ describe.each(['direct', 'http'] as const)(
           const body = JSON.parse(upstreamText(text))
           expect(body.thread).toEqual({ type: 'create' })
           expect(body.messages).toEqual(messages)
+          expect(JSON.stringify(body.system)).toContain('Stable instructions')
+          expect(body.tools).toHaveLength(1)
           expect(await signRequestBody(upstreamText(text))).toBe(
             upstreamText(text),
           )

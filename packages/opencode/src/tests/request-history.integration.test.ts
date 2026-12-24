@@ -270,6 +270,10 @@ describe('OpenCode 1 OAuth and paid request shaping', () => {
       const paid = sent[1]!
       expect(new URL(paid.url).origin).toBe('https://paid.invalid')
       expect(paid.headers.get('x-api-key')).toBe('synthetic-service-tier-key')
+      expect(paid.headers.has('x-claude-1p-request-class')).toBe(false)
+      expect(paid.headers.get('anthropic-beta') ?? '').not.toContain(
+        'tool-provenance',
+      )
       expect(paid.tls?.rejectUnauthorized ?? true).toBe(true)
     } finally {
       if (baseURL === undefined) delete process.env.ANTHROPIC_BASE_URL

@@ -60,6 +60,6 @@ test('ordinary Opus 4.8 request bytes match the wire body from before its capabi
     output_config: { effort: 'high' },
   }
   expect(await rewriteRequestBody(JSON.stringify(body))).toBe(
-    `{"model":"claude-opus-4-8","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.302.804; cc_entrypoint=cli; cch=5f627;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}],"max_tokens":32000,"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"high"}}`,
+    `{"model":"claude-opus-4-8","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.358.640; cc_entrypoint=cli; cch=6e0e7;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}],"max_tokens":32000,"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"high"}}`,
   )
 })

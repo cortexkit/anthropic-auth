@@ -34,6 +34,7 @@ import {
   decodeSseFrame,
   FAST_MODE_BETA,
   type IncompleteStreamDiagnostics,
+  isBrokenRead,
   isClaudeFableOrMythos5Model,
   isClaudeHaiku55Model,
   isClaudeOpus5Model,
@@ -2520,6 +2521,14 @@ export function observeCompletedCacheReply(
   return copyStreamResponseTiming(response, new Response(body, response))
 }
 
+function isWholeJsonObject(text: string) {
+  try {
+    return asDiagnosticRecord(JSON.parse(text)) !== undefined
+  } catch {
+    return false
+  }
+}
+
 /**
  * Create a streaming response that strips the tool prefix from tool names.
  */
@@ -2632,6 +2641,23 @@ export function createStrippedStream(
         )
       : text
 
+  const readChunk = async () => {
+    if (completion) return completion.read(reader)
+    try {
+      return await reader.read()
+    } catch (error) {
+      // A JSON object that parses has arrived whole, so a connection that
+      // breaks after it must not make the host ask for the reply again.
+      if (
+        jsonMode &&
+        !responseTextOverflowed &&
+        isBrokenRead(error) &&
+        isWholeJsonObject(responseText)
+      )
+        return { done: true as const, value: undefined }
+      throw error
+    }
+  }
   const releaseReader = () => {
     if (readerReleased) return
     readerReleased = true
@@ -2681,7 +2707,7 @@ export function createStrippedStream(
       while (true) {
         const readStart = rewriteNowMs()
         try {
-          const { done, value } = await reader.read()
+          const { done, value } = await readChunk()
           const readMs = rewriteRoundMs(rewriteNowMs() - readStart)
           if (!done && value) completion?.push(value)
           if (done) {

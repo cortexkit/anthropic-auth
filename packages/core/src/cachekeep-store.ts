@@ -132,6 +132,71 @@ const CLAIM_LOCK = {
   renew: true,
 }
 
+/** How long a host waits for all of CacheKeep's shutdown work together. */
+const CLOSE_GRACE_MS = 1_000
+/** The rest of the grace is left for releasing locks and claims. */
+const CLOSE_WRITE_GRACE_MS = 750
+
+/**
+ * Wait for a host's CacheKeep shutdown, within one grace for all of it. When
+ * the time for saving is over, `abandon` gives up on unsaved warm state and
+ * returns what must still finish, such as claim releases. Work that is still
+ * running when the grace ends goes on in the background.
+ */
+export async function closeCacheKeepInTime(
+  work: Promise<unknown>,
+  abandon: () => Promise<unknown>,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const finished = async (pending: Promise<unknown>, ms: number) => {
+    try {
+      return await Promise.race([
+        pending.then(() => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), ms)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  if (await finished(work, CLOSE_WRITE_GRACE_MS)) return
+  logger.warn(
+    'cachekeep',
+    'shutdown took too long; dropped warm state that was not saved yet',
+  )
+  await finished(abandon(), CLOSE_GRACE_MS - CLOSE_WRITE_GRACE_MS)
+}
+
+/**
+ * Take a claim's lock. `signal` cancels only the wait: a lock that was
+ * acquired is always released in full, because an aborted release can leave
+ * the lock file for its whole lease time.
+ */
+async function withClaimLock<T>(
+  path: string,
+  signal: AbortSignal | undefined,
+  run: Parameters<typeof withNativeLock<T>>[2],
+): Promise<T> {
+  if (!signal) return withNativeLock(path, CLAIM_LOCK, run)
+  signal.throwIfAborted()
+  const waiting = new AbortController()
+  const cancel = () => waiting.abort(signal.reason)
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    return await withNativeLock(
+      path,
+      { ...CLAIM_LOCK, signal: waiting.signal },
+      (lease) => {
+        signal.removeEventListener('abort', cancel)
+        return run(lease)
+      },
+    )
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+}
+
 /** A process-lifetime claim, not a timer lease that can expire during a pause. */
 export class CacheKeepClaim {
   private readonly token = randomUUID()
@@ -206,14 +271,18 @@ export class CacheKeepClaim {
     }
   }
 
-  async acquire(restoreOnly = false, acceptedAt?: number) {
+  async acquire(
+    restoreOnly = false,
+    acceptedAt?: number,
+    signal?: AbortSignal,
+  ) {
     this.deleted = false
     await ensureHolderDirectory(this.directory, this.options.ownerOnly)
     const deadline = performance.now() + CLAIM_LOCK.timeoutMs
     let retriedOwnershipLoss = false
     for (;;) {
       try {
-        const result = await this.tryAcquire(restoreOnly, acceptedAt)
+        const result = await this.tryAcquire(restoreOnly, acceptedAt, signal)
         if (result !== 'sweep') return result
       } catch (error) {
         if (retriedOwnershipLoss || !(error instanceof LockOwnershipError))
@@ -313,21 +382,25 @@ export class CacheKeepClaim {
     )
   }
 
-  async sweepTombstone() {
+  async sweepTombstone(signal?: AbortSignal) {
     const expired = async () =>
       ((await this.tombstoneTime()) ?? Infinity) <=
       (this.options.now?.() ?? Date.now()) - TOMBSTONE_MS
     if (!(await expired())) return
     await ensureHolderDirectory(this.directory, this.options.ownerOnly)
-    await withNativeLock(this.path, CLAIM_LOCK, async (lease) => {
+    await withClaimLock(this.path, signal, async (lease) => {
       if (!(await expired())) return
       await lease.assertOwned()
       await rm(this.tombstonePath, { force: true })
     })
   }
 
-  private tryAcquire(restoreOnly: boolean, acceptedAt?: number) {
-    return withNativeLock(this.path, CLAIM_LOCK, async (lease) => {
+  private tryAcquire(
+    restoreOnly: boolean,
+    acceptedAt?: number,
+    signal?: AbortSignal,
+  ) {
+    return withClaimLock(this.path, signal, async (lease) => {
       const existing = await this.read()
       const owned = this.held && existing?.token === this.token
       const live = owned || (await this.live(existing))
@@ -376,11 +449,15 @@ export class CacheKeepClaim {
     return this.deleted
   }
 
-  promote(acceptedAt?: number) {
-    return this.withCurrent(async (assertOwned, current) => {
-      if (current.restoreOnly === true)
-        await this.publish({ ...current, restoreOnly: false }, assertOwned)
-    }, acceptedAt)
+  promote(acceptedAt?: number, signal?: AbortSignal) {
+    return this.withCurrent(
+      async (assertOwned, current) => {
+        if (current.restoreOnly === true)
+          await this.publish({ ...current, restoreOnly: false }, assertOwned)
+      },
+      acceptedAt,
+      signal,
+    )
   }
 
   async withCurrent(
@@ -389,9 +466,10 @@ export class CacheKeepClaim {
       current: Record<string, unknown>,
     ) => Promise<void>,
     acceptedAt?: number,
+    signal?: AbortSignal,
   ) {
     if (!this.held) return false
-    return withNativeLock(this.path, CLAIM_LOCK, async (lease) => {
+    return withClaimLock(this.path, signal, async (lease) => {
       const current = await this.read()
       if (current?.token !== this.token) {
         this.held = false
@@ -734,6 +812,8 @@ export class CacheKeepStore {
   private readonly pendingRealClaims: Map<string, RealClaimIntent>
   private switchingWriter: boolean
   private claimReleases = 0
+  /** Aborted when a host gives up on the writes that began under it. */
+  private writes = new AbortController()
 
   constructor(
     private readonly options: CacheKeepStoreOptions,
@@ -780,6 +860,7 @@ export class CacheKeepStore {
     purpose: 'session' | 'sweep',
     restoreOnly = false,
     acceptedAt?: number,
+    signal?: AbortSignal,
   ) {
     if (!this.claims || this.claims.has(key)) return
     const claim = this.newClaim(key, purpose)
@@ -788,8 +869,8 @@ export class CacheKeepStore {
       retained: false,
       restoreOnly,
       scanOnly: purpose === 'sweep' || restoreOnly,
-      acquired: claim.acquire(restoreOnly, acceptedAt).catch(() => {
-        this.writeFailed()
+      acquired: claim.acquire(restoreOnly, acceptedAt, signal).catch(() => {
+        if (!signal?.aborted) this.writeFailed()
         return 'ownership-unverified' as const
       }),
     }
@@ -850,8 +931,18 @@ export class CacheKeepStore {
     }
   }
 
-  private async scanClaim(key: string, purpose: 'session' | 'sweep') {
-    const item = this.openClaim(key, purpose, purpose === 'session')
+  private async scanClaim(
+    key: string,
+    purpose: 'session' | 'sweep',
+    signal?: AbortSignal,
+  ) {
+    const item = this.openClaim(
+      key,
+      purpose,
+      purpose === 'session',
+      undefined,
+      signal,
+    )
     if (!item) return undefined
     if ((await item.acquired) !== true) {
       await this.closeClaim(key, item)
@@ -877,6 +968,7 @@ export class CacheKeepStore {
     id: string,
     intent: RealClaimIntent,
     captured: StoreClaim | undefined,
+    signal: AbortSignal,
   ) {
     const isPending = () => this.pendingRealClaims.get(id) === intent
     if (!isPending()) return
@@ -916,7 +1008,8 @@ export class CacheKeepStore {
     const key = hash(id)
     if (captured && this.claims?.get(key) === captured) {
       if (captured.retained && !captured.retiring) {
-        if (await captured.claim.promote(when)) return acquired(captured)
+        if (await captured.claim.promote(when, signal))
+          return acquired(captured)
         if (captured.claim.wasDeleted) {
           dropStale()
           await this.closeClaim(key, captured)
@@ -928,7 +1021,7 @@ export class CacheKeepStore {
     // If the captured claim yielded, acquire our own token. Never promote a
     // scan's token just because it appeared while this real turn was queued.
     if (!isPending()) return
-    const item = this.openClaim(key, 'session', false, when)
+    const item = this.openClaim(key, 'session', false, when, signal)
     if (!item) return 'ownership-unverified' as const
     const result = await item.acquired
     if (result === true) return acquired(item)
@@ -954,8 +1047,8 @@ export class CacheKeepStore {
       return
     const intent: RealClaimIntent = {}
     this.pendingRealClaims.set(id, intent)
-    this.enqueue(async () => {
-      await this.takeRealClaim(id, intent, item)
+    this.enqueueWrite(async (signal) => {
+      await this.takeRealClaim(id, intent, item, signal)
     })
   }
 
@@ -1076,6 +1169,34 @@ export class CacheKeepStore {
       .catch(() => this.writeFailed())
   }
 
+  /** Queue work that saves warm state, which a closing host may give up on. */
+  private enqueueWrite(action: (signal: AbortSignal) => Promise<void>) {
+    const { signal } = this.writes
+    this.chain = this.chain
+      .then(async () => {
+        if (!signal.aborted && (await this.directoryReady()))
+          await action(signal)
+      })
+      .catch(() => {
+        if (!signal.aborted) this.writeFailed()
+      })
+  }
+
+  /**
+   * Give up on warm state that isn't saved yet and on a running restore scan,
+   * so a closing host can release its claims at once. A write that already
+   * holds its lock stops before it replaces the saved record. Removals and
+   * claim releases still run, and later changes are saved as usual.
+   */
+  abandonWrites() {
+    for (const timer of this.timers.values())
+      (this.options.clearTimeoutImpl ?? clearTimeout)(timer)
+    this.timers.clear()
+    this.pending.clear()
+    this.writes.abort(new Error('CacheKeep stopped saving'))
+    this.writes = new AbortController()
+  }
+
   // An undefined acceptance leaves the record untouched without counting a
   // restore, for example when its session is already tracked in this process.
   async load(
@@ -1086,8 +1207,9 @@ export class CacheKeepStore {
     mode: 'restore' | 'sweep' = 'restore',
   ) {
     const clock = this.options.now ?? Date.now
+    const { signal } = this.writes
     await this.chain
-    if (!(await this.directoryReady())) return
+    if (signal.aborted || !(await this.directoryReady())) return
     let directory = this.directory
     let names: string[]
     try {
@@ -1106,10 +1228,12 @@ export class CacheKeepStore {
     try {
       if (this.claims)
         for (const name of names) {
-          if (TOMBSTONE.test(name))
+          if (TOMBSTONE.test(name) && !signal.aborted)
             await this.newClaim(name.slice(0, 64), 'sweep')
-              .sweepTombstone()
-              .catch(() => this.writeFailed())
+              .sweepTombstone(signal)
+              .catch(() => {
+                if (!signal.aborted) this.writeFailed()
+              })
         }
       if (
         !this.options.host &&
@@ -1138,6 +1262,7 @@ export class CacheKeepStore {
         for (const [name] of candidates) yield name
       }
       for (const name of orderedNames()) {
+        if (signal.aborted) break
         const temp = TEMP.test(name)
         if (!FILE.test(name) && !temp) continue
         const key = name.slice(0, 64)
@@ -1150,6 +1275,7 @@ export class CacheKeepStore {
           ? await this.scanClaim(
               key,
               temp || mode === 'sweep' ? 'sweep' : 'session',
+              signal,
             )
           : undefined
         const release = claim ? await claim(key) : ownRelease
@@ -1425,8 +1551,8 @@ export class CacheKeepStore {
     if (!entry) return this.chain
     this.lastWrite.set(id, this.options.now?.() ?? Date.now())
     const authority = this.writeAuthority(id)
-    this.enqueue(async () => {
-      await this.persist(entry, authority)
+    this.enqueueWrite(async (signal) => {
+      await this.persist(entry, authority, signal)
     })
     return this.chain
   }
@@ -1452,13 +1578,16 @@ export class CacheKeepStore {
     this.latest.set(entry.id, entry)
     this.lastWrite.set(entry.id, this.options.now?.() ?? Date.now())
     const authority = this.writeAuthority(entry.id)
+    const { signal } = this.writes
     let result: CacheKeepWarmReservation = 'ownership-unverified'
     this.chain = this.chain
       .then(async () => {
-        if (!(await this.directoryReady())) return
-        result = await this.persist(entry, authority, true)
+        if (signal.aborted || !(await this.directoryReady())) return
+        result = await this.persist(entry, authority, signal, true)
       })
-      .catch(() => this.writeFailed())
+      .catch(() => {
+        if (!signal.aborted) this.writeFailed()
+      })
     await this.chain
     return this.memoryOnly || result
   }
@@ -1474,6 +1603,7 @@ export class CacheKeepStore {
   private async persist(
     entry: SavedCacheKeepTarget,
     authority: WriteAuthority,
+    signal: AbortSignal,
     reopen = false,
   ): Promise<CacheKeepWarmReservation> {
     const { id } = entry
@@ -1483,7 +1613,7 @@ export class CacheKeepStore {
     // A host may replace its claim while this write waits in the queue. The
     // old write can neither use the replacement nor report its loss.
     const canPublish = () =>
-      this.latest.get(id) === entry && externalStillCurrent()
+      !signal.aborted && this.latest.get(id) === entry && externalStillCurrent()
     if (!canPublish()) return 'ownership-unverified'
     const key = hash(id)
     // A write may follow the acquisition it was queued behind, but may not
@@ -1495,7 +1625,7 @@ export class CacheKeepStore {
       this.pendingRealClaims.get(id) === intent &&
       (item?.restoreOnly || (reopen && !item))
     ) {
-      const reopened = await this.takeRealClaim(id, intent, item)
+      const reopened = await this.takeRealClaim(id, intent, item, signal)
       if (reopened === 'ownership-unverified') return reopened
       item = reopened
     }
@@ -1515,19 +1645,23 @@ export class CacheKeepStore {
     }
     let result: CacheKeepWarmReservation = 'ownership-unverified'
     if (
-      await claim.withCurrent(async (assertOwned) => {
-        try {
-          if (await write(assertOwned)) result = true
-        } catch (error) {
-          if (!reopen) throw error
-          // In the local "hours" keep-warm schedule (no runner policy) a warm may
-          // go out without its count saved to disk, but never without owning the
-          // session. Check that the write failed without losing the lock.
-          await assertOwned()
-          this.writeFailed()
-          result = false
-        }
-      }, acceptedAt(entry))
+      await claim.withCurrent(
+        async (assertOwned) => {
+          try {
+            if (await write(assertOwned)) result = true
+          } catch (error) {
+            if (!reopen) throw error
+            // In the local "hours" keep-warm schedule (no runner policy) a warm may
+            // go out without its count saved to disk, but never without owning the
+            // session. Check that the write failed without losing the lock.
+            await assertOwned()
+            this.writeFailed()
+            result = false
+          }
+        },
+        acceptedAt(entry),
+        signal,
+      )
     )
       return externalStillCurrent() ? result : 'ownership-unverified'
     if (item) await this.closeClaim(key, item)
@@ -1549,6 +1683,7 @@ export class CacheKeepStore {
         bodyText: sanitizedBody(await withoutFallbackCredit(entry.bodyText)),
       }
       const bytes = await compress(JSON.stringify(safe))
+      if (stillLatest && !stillLatest()) return false
       if (!(await createWindowsOwnerOnly(temp, bytes, this.options.ownerOnly)))
         await writeFile(temp, bytes, { flag: 'wx', mode: 0o600 })
       await assertOwned?.()

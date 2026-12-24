@@ -456,6 +456,7 @@ function child(
     await service.dispose();
   `
   const process = Bun.spawn([globalThis.process.execPath, '--eval', code], {
+    env: globalThis.process.env,
     cwd: import.meta.dir,
     stdin: 'pipe',
     stdout: 'pipe',

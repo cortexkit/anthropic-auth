@@ -21,7 +21,10 @@ import {
   TARGET_SIGNATURE,
 } from './fixtures/refusal-thinking'
 import { getPluginTestHandles } from './plugin-test-handles'
-import { installLoaderSetup } from './support/opencode1-loader-setup'
+import {
+  installLoaderSetup,
+  useSettingsFile,
+} from './support/opencode1-loader-setup'
 import {
   bindPoolAccounts,
   createFallbackStorage,
@@ -207,6 +210,20 @@ describe('OC1 shared routing relay', () => {
               },
             ],
     })
+    /** The included limit is used up, and the extra budget still has room. */
+    const onExtraUsage = (reading: ReturnType<typeof quota>) => ({
+      ...reading,
+      source: 'poll' as const,
+      five_hour: {
+        ...reading.five_hour,
+        resetsAt: new Date(now + 3600_000).toISOString(),
+      },
+      extraUsage: {
+        used: { currency: 'USD', exponent: 2, amountMinor: 100 },
+        limit: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+        exhausted: false,
+      },
+    })
     const orderedFallbackQuota = () => {
       const checkedAt =
         orderedQuota?.evidence === 'stale poll' ? now - 3600_000 : now
@@ -262,6 +279,7 @@ describe('OC1 shared routing relay', () => {
                 mainExhausted ? 0 : mainKilled ? 10 : 100,
                 mode === 'reserve' ? 0 : 100,
               ),
+              ...(mode === 'extra usage' && onExtraUsage(quota(0))),
               ...((mode === 'paid backup without provider wait' ||
                 mode === 'paid backup before OAuth') && {
                 source: 'headers' as const,
@@ -350,6 +368,13 @@ describe('OC1 shared routing relay', () => {
         }),
       ),
     )
+    if (mode === 'extra usage')
+      await useSettingsFile(ctx, {
+        schema_version: 1,
+        use_extra_usage: true,
+        routing_mode: routingMode,
+        quota_enabled: 'on',
+      })
     trace.mark('pool install (migration) end')
     const sends: string[] = []
     const bodies: string[] = []
@@ -391,12 +416,20 @@ describe('OC1 shared routing relay', () => {
                   ? {}
                   : {
                       five_hour: {
-                        utilization: paidBackup ? 100 : 0,
-                        ...(paidBackup && {
+                        utilization:
+                          paidBackup || mode === 'extra usage' ? 100 : 0,
+                        ...((paidBackup || mode === 'extra usage') && {
                           resets_at: new Date(now + 3600_000).toISOString(),
                         }),
                       },
                       seven_day: { utilization: 0 },
+                      ...(mode === 'extra usage' && {
+                        extra_usage: {
+                          is_enabled: true,
+                          used_credits: 1,
+                          monthly_limit: 10,
+                        },
+                      }),
                     },
               ),
             ),
@@ -894,37 +927,38 @@ describe('OC1 shared routing relay', () => {
   })
 
   test('OC1 leaves a login that refused another chat when routing is silent', async () => {
-    let limited = false
-    const f = await fixture(
-      'normal',
-      () =>
-        limited
-          ? new Response('limited', {
-              status: 429,
-              headers: {
-                'anthropic-ratelimit-unified-status': 'rejected',
-                'anthropic-ratelimit-unified-5h-status': 'rejected',
-                'anthropic-ratelimit-unified-5h-reset': String(
-                  Math.ceil(Date.now() / 1000) + 3600,
-                ),
-              },
-            })
-          : new Response('ok'),
-      undefined,
-      'main-first',
-    )
     const fallback = {
       account_id: syntheticFallbackAccountUuid(0),
       credential_id: 'local',
     }
+    let limited = false
     let answer: unknown = fallback
+    const f = await fixture(
+      'normal',
+      () => {
+        if (!limited) return new Response('ok')
+        // One refusal, and routing is silent from here on. Until then it names
+        // this login, and a login that it names again is used at once.
+        limited = false
+        answer = null
+        return new Response('limited', {
+          status: 429,
+          headers: {
+            'anthropic-ratelimit-unified-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-reset': String(
+              Math.ceil(Date.now() / 1000) + 3600,
+            ),
+          },
+        })
+      },
+      undefined,
+      'main-first',
+    )
     setRouting(() => ({ accountFor: async () => answer }))
     await (await f.send()).text()
     limited = true
     const other = f.send(undefined, { 'x-session-affinity': 'ses_other' })
-    while (f.sends.length < 2) await timers.setTimeout(5)
-    limited = false
-    answer = null
     expect(await (await other).text()).toBe('ok')
     expect(f.sends).toEqual([fallbackBearer, fallbackBearer, mainBearer])
     const reply = await f.send()
@@ -2674,6 +2708,90 @@ describe('OC1 shared routing relay', () => {
         expect(f.sends.filter((login) => login === mainBearer)).toHaveLength(1)
       })
 
+    for (const named of [true, false])
+      test(`${mode} a task on extra usage waits when its budget ends (refusal names the included limit: ${named})`, async () => {
+        const included = {
+          'anthropic-ratelimit-unified-5h-utilization': '1.02',
+          'anthropic-ratelimit-unified-5h-reset': String(
+            Math.floor(Date.now() / 1000) + 3600,
+          ),
+        }
+        let sends = 0
+        const f = await fixture(
+          'extra usage',
+          () =>
+            ++sends === 2
+              ? new Response(
+                  '{"type":"error","error":{"type":"rate_limit_error"}}',
+                  {
+                    status: 429,
+                    headers: {
+                      'anthropic-ratelimit-unified-status': 'rejected',
+                      'anthropic-ratelimit-unified-overage-status': 'rejected',
+                      'retry-after': '3600',
+                      ...(named && {
+                        ...included,
+                        'anthropic-ratelimit-unified-5h-status': 'rejected',
+                      }),
+                    },
+                  },
+                )
+              : new Response('ok', {
+                  headers: { 'request-id': 'req_ok', ...included },
+                }),
+          undefined,
+          mode,
+        )
+        const answers: unknown[] = [main, main, full(), full(), main]
+        let asks = 0
+        setRouting(() => ({
+          accountFor: async () => {
+            asks++
+            const answer = answers.shift() ?? null
+            return typeof answer === 'function' ? answer() : answer
+          },
+        }))
+        const { policyStorage } = await f.nativeAccounts.read()
+        expect(policyStorage.routing?.useExtraUsage).toBe(true)
+        // The first step runs on extra usage and is served.
+        expect(await (await f.send()).text()).toBe('ok')
+        expect(f.sends).toEqual([mainBearer])
+        expect((await f.send()).status).toBe(200)
+        expect(f.sends).toEqual([mainBearer, mainBearer, mainBearer])
+        expect(asks).toBe(5)
+      })
+
+    test(`${mode} a task on extra usage does not go on without a wait on the account whose budget ended`, async () => {
+      const f = await fixture(
+        'extra usage',
+        () =>
+          new Response('{"type":"error","error":{"type":"rate_limit_error"}}', {
+            status: 429,
+            headers: {
+              'anthropic-ratelimit-unified-status': 'rejected',
+              'anthropic-ratelimit-unified-overage-status': 'rejected',
+            },
+          }),
+        undefined,
+        mode,
+      )
+      setRouting(() => ({ accountFor: async () => main }))
+      expect((await f.send()).status).toBe(429)
+      expect(f.sends.filter((login) => login === mainBearer)).toHaveLength(1)
+    })
+
+    test(`${mode} names the earliest reset when a wait for a saved reset runs out`, async () => {
+      const f = await waiting([main, full(5 * 60_000)])
+      const response = await f.send()
+      expect(response.status).toBe(429)
+      const { error } = (await response.json()) as {
+        error: { message: string }
+      }
+      expect(error.message).toMatch(
+        /^Every Claude account is at its usage limit\. The earliest reset is \d\d:\d\d UTC \(in (60 min|1 h)\)\. Retrying when a saved reset is done\.$/,
+      )
+    })
+
     test(`${mode} ends a wait after a refusal with routing's refusal, without a send`, async () => {
       const f = await waiting([
         main,
@@ -2683,7 +2801,12 @@ describe('OC1 shared routing relay', () => {
       const response = await f.send()
       expect(response.status).toBe(429)
       expect(await response.json()).toMatchObject({
-        error: { code: 'account_limit_exhausted' },
+        error: {
+          code: 'account_limit_exhausted',
+          message: expect.stringMatching(
+            /^Every Claude account is at its usage limit\. The earliest reset is \d\d:\d\d UTC \(in (60 min|1 h)\)\.$/,
+          ),
+        },
       })
       expect(f.sends).toEqual([mainBearer])
     })

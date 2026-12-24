@@ -1,4 +1,4 @@
-import { expect } from 'bun:test'
+import { expect, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -6,6 +6,7 @@ import {
   mutateVaultRoster,
   vaultRouteId,
 } from '@cortexkit/common-auth/claustrum'
+import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { savedAccountIs } from '../account-identity.ts'
 import {
   getKillswitchConfig,
@@ -493,6 +494,190 @@ test('a reading held in memory still counts after the change', async () => {
   expect(
     (await account(runtime, mainCredential)).quota?.five_hour?.remainingPercent,
   ).toBe(0)
+})
+
+/** Readings and failed checks stay unsaved until this is released. */
+async function holdSaves(f: Fixture) {
+  const lock = await acquireRefreshFileLock({
+    name: 'native-runtime',
+    path: f.vaultPaths.runtime,
+    ttlMs: 60_000,
+  })
+  if (!lock) throw new Error('Fixture lock not acquired')
+  deferCleanup(() => lock.release())
+  return () => lock.release()
+}
+
+const failedUsage: typeof fetch = Object.assign(
+  async () => new Response('{}', { status: 500 }),
+  { preconnect: fetch.preconnect },
+)
+
+async function savedEntry(f: Fixture, credentialId: string) {
+  const saved = await readNativeRuntime(
+    f.vaultPaths.runtime,
+    f.vaultPaths.storageId,
+  )
+  return saved.status === 'ready'
+    ? Object.values(saved.state.accounts).find(
+        ({ binding }) =>
+          binding.kind === 'custody' && binding.credentialId === credentialId,
+      )
+    : undefined
+}
+
+for (const change of ['a renewed token', 'an added organization'] as const)
+  test(`an unsaved reading and an unsaved failed check outlive ${change}`, async () => {
+    const f = await vaultAccountFixture(deferCleanup, short)
+    const runtime = f.open()
+    await runtime.vault.refresh()
+    const work = (await account(runtime, workCredential)).id
+    const release = await holdSaves(f)
+    await runtime.fetchQuota('main', usage(20, 45).send)
+    await expect(runtime.fetchQuota(work, failedUsage)).rejects.toThrow()
+
+    if (change === 'a renewed token')
+      for (const id of [mainCredential, workCredential]) f.vault.renew(id)
+    else await changeOneByOne(f, runtime, long)
+    for (const id of ['main', work])
+      expect((await runtime.vault.authorize(id)).recordVersion).toBe(8)
+
+    const reading = { five_hour: { remainingPercent: 80 } }
+    expect((await account(runtime, mainCredential)).quota).toMatchObject(
+      reading,
+    )
+    expect(
+      (await account(runtime, workCredential)).lastQuotaRefreshError,
+    ).toMatchObject({ status: 500, retryCount: 1 })
+    // The next failure in a row counts as the second one.
+    await expect(runtime.fetchQuota(work, failedUsage)).rejects.toThrow()
+
+    await release()
+    await runtime.drainQuotaPublications()
+    await runtime.close()
+    const restarted = f.open()
+    expect((await account(restarted, mainCredential)).quota).toMatchObject(
+      reading,
+    )
+    expect(
+      (await account(restarted, workCredential)).lastQuotaRefreshError,
+    ).toMatchObject({ status: 500, retryCount: 2 })
+    expect((await savedEntry(f, workCredential))?.binding).toMatchObject({
+      recordVersion: 8,
+    })
+  })
+
+test('a failed check that is saved while the accounts are being read still counts', async () => {
+  const f = await vaultAccountFixture(deferCleanup, short)
+  const runtime = f.open()
+  await runtime.vault.refresh()
+  const work = (await account(runtime, workCredential)).id
+  const release = await holdSaves(f)
+  await expect(runtime.fetchQuota(work, failedUsage)).rejects.toThrow()
+
+  // The roster is read after the runtime file, so the save lands in between.
+  const readRoster = runtime.vault.read
+  const roster = spyOn(runtime.vault, 'read').mockImplementationOnce(
+    async () => {
+      expect(await savedEntry(f, workCredential)).not.toHaveProperty(
+        'lastQuotaRefreshError',
+      )
+      await release()
+      await runtime.drainQuotaPublications()
+      expect(await savedEntry(f, workCredential)).toHaveProperty(
+        'lastQuotaRefreshError',
+      )
+      return readRoster()
+    },
+  )
+  deferCleanup(() => roster.mockRestore())
+  expect(
+    (await account(runtime, workCredential)).lastQuotaRefreshError,
+  ).toMatchObject({ status: 500, retryCount: 1 })
+  expect(roster).toHaveBeenCalled()
+})
+
+for (const change of [
+  'another account',
+  'another organization',
+  'a removed login',
+] as const)
+  test(`an unsaved reading and an unsaved failed check end with ${change}`, async () => {
+    const f = await vaultAccountFixture(deferCleanup, long)
+    const runtime = f.open()
+    await runtime.vault.refresh()
+    const work = (await account(runtime, workCredential)).id
+    const release = await holdSaves(f)
+    await runtime.fetchQuota(work, usage(20, 45).send)
+    await expect(runtime.fetchQuota(work, failedUsage)).rejects.toThrow()
+
+    const { [workCredential]: _, ...rest } = long
+    f.vault.accounts =
+      change === 'a removed login'
+        ? rest
+        : {
+            ...rest,
+            [workCredential]:
+              change === 'another account'
+                ? `33333333-2222-4333-8444-555555555555:${org}`
+                : `${other}:${org2}`,
+          }
+    await runtime.vault.refresh()
+    const now = async () =>
+      (await runtime.read()).accounts.find(
+        ({ credentialId }) => credentialId === workCredential,
+      )
+    const expectNothing = async () => {
+      const row = await now()
+      if (change === 'a removed login')
+        expect(row?.enabled && row.state === 'active').toBeFalsy()
+      else {
+        expect(row).toBeDefined()
+        expect(row?.quota).toBeUndefined()
+        expect(row?.lastQuotaRefreshError).toBeUndefined()
+      }
+    }
+    await expectNothing()
+    await release()
+    await runtime.drainQuotaPublications()
+    await expectNothing()
+    expect((await savedEntry(f, workCredential))?.quota).toBeUndefined()
+  })
+
+test('a late reading of an older version neither replaces a newer one nor takes the saved version back', async () => {
+  const f = await vaultAccountFixture(deferCleanup, short)
+  const runtime = f.open()
+  await runtime.vault.refresh()
+  const older = await runtime.vault.authorize('main')
+  f.vault.renew(mainCredential)
+  const newer = await runtime.vault.authorize('main')
+  const checkedAt = Date.now()
+  const reading = (usedPercent: number, at: number): OAuthQuotaSnapshot => ({
+    accountIdentity: person,
+    source: 'poll',
+    checkedAt: at,
+    five_hour: {
+      usedPercent,
+      remainingPercent: 100 - usedPercent,
+      checkedAt: at,
+    },
+  })
+  const publish = (
+    receipt: typeof older,
+    patch: Parameters<typeof runtime.vault.publish>[1],
+  ) => runtime.vault.publish(receipt, patch)
+  expect(await publish(newer, { quota: reading(30, checkedAt) })).toBe(true)
+  expect(await publish(older, { quota: reading(10, checkedAt - 1) })).toBe(true)
+  // The profile has no clock of its own, so the older version may not write it.
+  expect(
+    await publish(older, { profile: { tier: 'late', checkedAt } as never }),
+  ).toBe(false)
+  const entry = await savedEntry(f, mainCredential)
+  expect(entry?.binding).toMatchObject({ recordVersion: 8 })
+  expect(entry?.profile).toBeUndefined()
+  expect(
+    (await account(runtime, mainCredential)).quota?.five_hour,
+  ).toMatchObject({ remainingPercent: 70 })
 })
 
 test('the usage manager keeps usage and backoff for the same main account', async () => {

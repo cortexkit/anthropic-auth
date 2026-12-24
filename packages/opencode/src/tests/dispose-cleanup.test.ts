@@ -1,11 +1,13 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  __setLogTestSink,
   type AccountStorage,
   CacheKeepManager,
   custodyTombstoneOAuth,
+  type LogTestRecord,
   PrimeManager,
   type PrimeManagerOptions,
 } from '@cortexkit/anthropic-auth-core'
@@ -332,6 +334,57 @@ describe('dispose stops per-instance background services', () => {
       await pool.dispose(plugin)
 
       expect(activeIntervals.size).toBe(0)
+    },
+  )
+
+  lifetimes.test(
+    'dispose logs only closed error fields when closing the scoped runtime fails',
+    async () => {
+      const pool = await migratedPool({})
+      const plugin = await pool.getPlugin()
+      const nativeAccounts = getPluginTestHandles(plugin).nativeAccounts
+      const secretPath =
+        '/Users/private-user/pool/anthropic-auth-native-state.json'
+      const bearer = 'sk-ant-oat01-disposeSecretToken1234567890abcd'
+      const sentence =
+        'upstream billing says this account must pay its overdue invoice before Friday'
+      const closeError = Object.assign(
+        new TypeError(`${secretPath} Bearer ${bearer}: ${sentence}`),
+        { code: 'EACCES' },
+      )
+      // Close for real first so the shared runtime is released, then fail the step.
+      const realClose = nativeAccounts.close.bind(nativeAccounts)
+      const closeSpy = spyOn(nativeAccounts, 'close').mockImplementation(
+        async () => {
+          await realClose()
+          throw closeError
+        },
+      )
+      const records: LogTestRecord[] = []
+      __setLogTestSink((record) => records.push(record))
+      try {
+        await pool.dispose(plugin)
+      } finally {
+        closeSpy.mockRestore()
+        __setLogTestSink(null)
+      }
+
+      const failed = records.filter(
+        (record) =>
+          record.channel === 'claustrum' &&
+          record.message === 'failed to close scoped runtime',
+      )
+      expect(failed).toHaveLength(1)
+      expect(failed[0]?.payload).toEqual({ name: 'TypeError', code: 'EACCES' })
+      const text = JSON.stringify(records)
+      for (const secret of [
+        'private-user',
+        'anthropic-auth-native-state.json',
+        'disposeSecretToken',
+        'overdue invoice',
+      ]) {
+        expect(text).not.toContain(secret)
+      }
     },
   )
 })

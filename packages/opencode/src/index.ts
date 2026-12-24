@@ -60,6 +60,7 @@ import {
   cacheDiagnosticsMessageId,
   cacheKeepAccountMatches,
   catalogTrustRefusalResponse,
+  certificateFailure,
   clampHostRetryMs,
   claudeGatewayHeaderValues,
   claudeGatewayModelUrl,
@@ -92,6 +93,8 @@ import {
   dumpResponseArtifact,
   effectiveRelayStatus,
   effectiveRelayTransport,
+  errorReason,
+  errorSummary,
   exchange,
   executeAccountCommand,
   executeCache1hCommand,
@@ -374,6 +377,7 @@ import {
   fireLaneStart,
   LANE_START_REQUEST_HEADER,
   LaneStartTracker,
+  LaneStartUnsupportedError,
 } from './lane-start.ts'
 import { createNativeCommand } from './native-command.js'
 import {
@@ -620,7 +624,7 @@ async function resolveFreshSidebarRouting(
   } catch (error) {
     if (isNativeTransientAccountError(error)) throw error
     logger.warn('sidebar', 'account storage reload failed; routing preserved', {
-      message: error instanceof Error ? error.message : String(error),
+      ...errorSummary(error),
     })
     const preservedRouting = existing.activeId
       ? { activeId: existing.activeId, route: existing.route }
@@ -2133,6 +2137,7 @@ const anthropicAuthPlugin = async (
       super(
         'OAuth account cannot serve the requested model under current quota policy',
       )
+      this.name = 'NativeModelPolicyError'
     }
   }
   class NativeUnsupportedCredentialError extends Error {
@@ -2140,6 +2145,7 @@ const anthropicAuthPlugin = async (
       super(
         'Native OAuth requires a Claude Pro/Max credential. An API key belongs in OpenCode stock Anthropic authentication.',
       )
+      this.name = 'NativeUnsupportedCredentialError'
     }
   }
   class NativeCredentialUnavailableError extends Error {
@@ -2160,9 +2166,12 @@ const anthropicAuthPlugin = async (
             ? `Claude OAuth refresh failed: ${failure.status} — ${failure.classification === 'invalid-grant' ? 'invalid_grant' : 'OAuth operation failed'}`
             : `Native OAuth authorization refused: ${status}`,
       )
+      this.name = 'NativeCredentialUnavailableError'
     }
   }
-  class NativeCredentialChangedError extends Error {}
+  class NativeCredentialChangedError extends Error {
+    override readonly name = 'NativeCredentialChangedError'
+  }
 
   type AdvisedCredentialFailure =
     | NativeCredentialChangedError
@@ -2365,6 +2374,13 @@ const anthropicAuthPlugin = async (
             : intent,
       })
       if (authorization.status !== 'usable') {
+        if (
+          authorization.status === 'failed' &&
+          authorization.failure.certificateCode
+        )
+          throw Object.assign(new Error('Claude OAuth certificate error'), {
+            code: authorization.failure.certificateCode,
+          })
         if (intent === 'cachekeep') {
           const refusal = nativeLocalAccountRefusal(authorization)
           if (refusal) throw refusal
@@ -3130,7 +3146,7 @@ const anthropicAuthPlugin = async (
           hydration.failed = requested
           logger.debug('quota', 'failed to hydrate account profile', {
             account: account.id,
-            error: error instanceof Error ? error.message : String(error),
+            ...errorSummary(error),
           })
           if (!requested && profileHydrations.get(key) === hydration)
             profileHydrations.delete(key)
@@ -3396,18 +3412,17 @@ const anthropicAuthPlugin = async (
 
   function logPersistFailure(error: unknown) {
     logger.warn('quota', 'failed to persist harvested response quota', {
-      error: error instanceof Error ? error.message : String(error),
+      ...errorSummary(error),
     })
   }
 
   function warnQuotaNormalizeOnce(error: unknown) {
-    const name = error instanceof Error ? error.name : typeof error
-    const message = error instanceof Error ? error.message : String(error)
-    const shape = `${name}:${message}`
+    const summary = errorSummary(error)
+    const shape = `${summary.name}:${summary.code}`
     if (warnedQuotaNormalizeErrors.has(shape)) return
     warnedQuotaNormalizeErrors.add(shape)
     logger.warn('quota', 'failed to normalize response quota headers', {
-      error: message,
+      ...summary,
     })
   }
 
@@ -4046,7 +4061,7 @@ const anthropicAuthPlugin = async (
     } catch (error) {
       logger.debug('cache-diagnostics', 'response observation failed', {
         status: input.status,
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
   }
@@ -4973,8 +4988,7 @@ const anthropicAuthPlugin = async (
     holderRegistration?.close()
     profileHydrationShutdown.abort()
     try {
-      await cacheKeepRestart.dispose()
-      await cacheKeepRegistry.dispose()
+      await cacheKeepRestart.dispose(() => cacheKeepRegistry.dispose())
     } catch {
       logger.warn('cachekeep', 'failed to stop')
     }
@@ -4983,7 +4997,7 @@ const anthropicAuthPlugin = async (
       await closeOpenCodeScopedRuntime(accountStoragePath)
     } catch (error) {
       logger.warn('claustrum', 'failed to close scoped runtime', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
     await settingsStartup.service?.dispose()
@@ -5001,7 +5015,7 @@ const anthropicAuthPlugin = async (
       }
     } catch (error) {
       logger.warn('main-background', 'failed to stop', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
     try {
@@ -5009,7 +5023,7 @@ const anthropicAuthPlugin = async (
         runtimeTimers.clearInterval(fallbackRefreshTimer)
     } catch (error) {
       logger.warn('fallback-background', 'failed to stop', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
     try {
@@ -5018,7 +5032,7 @@ const anthropicAuthPlugin = async (
       }
     } catch (error) {
       logger.warn('cachekeep', 'failed to stop aggregate refresh', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
     // Bounded: waits at most about a second for the recovery record's
@@ -5030,7 +5044,7 @@ const anthropicAuthPlugin = async (
       primeManagerAdoption.release()
     } catch (error) {
       logger.warn('prime', 'failed to release slot', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
     if (!rpcServerAdoption) return
@@ -5038,7 +5052,7 @@ const anthropicAuthPlugin = async (
       await rpcServerAdoption.release()
     } catch (error) {
       logger.warn('rpc', 'failed to stop', {
-        error: error instanceof Error ? error.message : String(error),
+        ...errorSummary(error),
       })
     }
   }
@@ -5694,7 +5708,11 @@ const anthropicAuthPlugin = async (
         await fireLaneStart(ctx.client, sessionId)
         return executeLaneStartCommand({ argumentsText }).text
       } catch (error) {
-        return `## Claude Start Failed\n\n- ${error instanceof Error ? error.message : String(error)}`
+        const reason =
+          error instanceof LaneStartUnsupportedError
+            ? error.message
+            : errorReason(error, 'lane start failed')
+        return `## Claude Start Failed\n\n- ${reason}`
       }
     }
     return executeLaneStartCommand({ argumentsText }).text
@@ -5777,7 +5795,7 @@ const anthropicAuthPlugin = async (
           })
         } catch (error) {
           logger.warn('sidebar', 'prime-toggle sidebar write failed', {
-            error: error instanceof Error ? error.message : String(error),
+            ...errorSummary(error),
           })
         }
       }
@@ -5965,12 +5983,14 @@ const anthropicAuthPlugin = async (
           updatedStorage ?? createEmptyStorage(),
         )
         return { text: `OAuth account added.`, accounts }
-      } catch {
+      } catch (error) {
         const accounts = buildAccountList(
           (await loadAccounts(accountStoragePath)) ?? createEmptyStorage(),
         )
         return {
-          text: 'OAuth exchange failed due to a network error. Please try again.',
+          text:
+            certificateFailure(error, 'OpenCode')?.message ??
+            'OAuth exchange failed due to a network error. Please try again.',
           accounts,
         }
       } finally {
@@ -7268,6 +7288,7 @@ const anthropicAuthPlugin = async (
             )
           } catch (error) {
             if (error instanceof NativeUnsupportedCredentialError) throw error
+            if (certificateFailure(error, 'OpenCode')) throw error
             // Main is still being saved by another writer: retry the request
             // rather than treat main as unavailable and route elsewhere.
             if (isNativeTransientAccountError(error)) throw error
@@ -7326,6 +7347,8 @@ const anthropicAuthPlugin = async (
                   )
                   denied = undefined
                 } catch (retryError) {
+                  if (certificateFailure(retryError, 'OpenCode'))
+                    throw retryError
                   if (isNativeTransientAccountError(retryError))
                     throw retryError
                   if (retryError instanceof NativeModelPolicyError)
@@ -9027,7 +9050,8 @@ const anthropicAuthPlugin = async (
                     if (error === replan) throw error
                     const safe = scope.redactError(error)
                     scope.dispose()
-                    if (billing) reportAnthropicBillingFailure(billing)
+                    if (billing && !certificateFailure(error, 'OpenCode'))
+                      reportAnthropicBillingFailure(billing)
                     throw safe
                   }
                   const dispatch =
@@ -9524,6 +9548,7 @@ const anthropicAuthPlugin = async (
                 try {
                   replacement = await authorizePhysical(rejectedAccess)
                 } catch (error) {
+                  if (certificateFailure(error, 'OpenCode')) throw error
                   nativeLocalRefreshFailures.set(response, error)
                 }
                 if (replacement && replacement.accessToken !== rejectedAccess) {
@@ -10565,6 +10590,11 @@ const anthropicAuthPlugin = async (
                   return fetch(input, init, refusal, choseAgain)
                 })
               } catch (error) {
+                const certificate = certificateFailure(error, 'OpenCode')
+                // OpenCode retries an ECONNRESET or a message such as "fetch
+                // failed", including on otherwise final errors. Only pass on
+                // the fixed sentence, not the runtime's code, cause or name.
+                if (certificate) throw new Error(certificate.message)
                 if (!(error instanceof CatalogTrustRefusal)) throw error
                 const response = catalogTrustRefusalResponse(error)
                 localInvalidRequestResponses.add(response)
@@ -11504,6 +11534,9 @@ const anthropicAuthPlugin = async (
                     )
                 }
                 let sharedRoutingDecision = false
+                // Each login's latest refusal in this request, for the text of a
+                // wait that runs out.
+                const refusalHeaders = new Map<string, Headers>()
                 // The OpenCode 1 host (the app this plugin's fetch runs inside)
                 // abandons a model request that has no response after 5 minutes.
                 // The first ask may wait up to 4 minutes for an account. An ask
@@ -11530,6 +11563,7 @@ const anthropicAuthPlugin = async (
                   const assignment =
                     await routing.router.readAssignment(routingSessionId)
                   const candidates = offers(snapshot)
+                  let offeredFrom = snapshot
                   init?.signal?.throwIfAborted()
                   const probed = hasSharedRouting()
                   const advice = await routingRelay.accountFor(
@@ -11553,6 +11587,7 @@ const anthropicAuthPlugin = async (
                       refreshSelectionOffer: async () => {
                         const fresh = await nativeAccounts.read(routingModelId)
                         const candidates = offers(fresh)
+                        offeredFrom = fresh
                         return {
                           candidates,
                           warmCredentialId: routingWarmCredential(
@@ -11565,6 +11600,13 @@ const anthropicAuthPlugin = async (
                         }
                       },
                       signal: init?.signal ?? undefined,
+                      earliestReset: () =>
+                        confirmedForegroundRefusals.earliestReset(
+                          offeredFrom,
+                          routingModelId,
+                          runtimeNow(),
+                          (account) => refusalHeaders.get(account.id),
+                        ),
                       warmCredentialId: routingWarmCredential(
                         omit ? candidates : snapshot.accounts,
                         assignment,
@@ -11626,7 +11668,8 @@ const anthropicAuthPlugin = async (
                  * Whether routing's answer can take back a login that already
                  * refused this request: never after another refusal than a rate
                  * limit. A delay that Claude asked for without naming a limit is
-                 * waited out, because no reset ends it.
+                 * waited out, because no reset ends it. A refusal of extra usage
+                 * needs no name: the send had gone past a used-up limit.
                  */
                 function mayReturnTo(
                   account: NativeAccountView,
@@ -11635,12 +11678,18 @@ const anthropicAuthPlugin = async (
                   storage: AccountStorage,
                 ) {
                   const { status, headers } = refusal
+                  const login = confirmedRefusalLogin(account)
+                  const extraUsageRefused =
+                    status === 429 &&
+                    !!login &&
+                    !!overageRefusedThisRequest.get(trace)?.has(login)
                   return (
                     provesUsedUpLimit(refusal, account, storage) ||
                     (advice.endedWait === true &&
                       (status === 429 || status === 200) &&
-                      !headers.has('retry-after') &&
-                      !headers.has('retry-after-ms'))
+                      (extraUsageRefused ||
+                        (!headers.has('retry-after') &&
+                          !headers.has('retry-after-ms'))))
                   )
                 }
                 function rememberReopened(advice: RoutingChoice) {
@@ -11882,6 +11931,8 @@ const anthropicAuthPlugin = async (
                       const ownRefusal = account && refused.get(account.id)
                       // Without a wait, routing's answer outweighs only used-up
                       // included limits, never a refusal of extra usage.
+                      // A login that goes on with extra usage passes no limit, so
+                      // it can still be taken back once after a wait.
                       const limitOnRecord =
                         !!account &&
                         !recordedUsage?.blocked &&
@@ -11892,10 +11943,11 @@ const anthropicAuthPlugin = async (
                             ?.has(advisedLogin)
                         ) &&
                         (!!ownRefusal ||
-                          (lastRefuser !== undefined &&
-                            blockedOnRetry(account, snapshot)) ||
-                          (account.id === 'main' &&
-                            providerRestriction?.exhausted === true))
+                          (!recordedUsage?.extra &&
+                            ((lastRefuser !== undefined &&
+                              blockedOnRetry(account, snapshot)) ||
+                              (account.id === 'main' &&
+                                providerRestriction?.exhausted === true))))
                       const reopened =
                         !!advice &&
                         !!account &&
@@ -12041,6 +12093,7 @@ const anthropicAuthPlugin = async (
                         const unsentKept = !!kept && !sentRequests.has(trace)
                         if (
                           init?.signal?.aborted ||
+                          certificateFailure(error, 'OpenCode') ||
                           (!unsentKept && !isAdvisedCredentialFailure(error))
                         ) {
                           init?.signal?.throwIfAborted()
@@ -12089,6 +12142,7 @@ const anthropicAuthPlugin = async (
                       }
                       judged.add(response)
                       refused.set(account.id, response)
+                      refusalHeaders.set(account.id, response.headers)
                       requestRouting.refusedOAuth.add(account.id)
                       lastRefuser = account.id
                       refusal.keep(response, account.id === 'main')
@@ -12105,6 +12159,7 @@ const anthropicAuthPlugin = async (
                       if (!replayableRequest || judged.has(response)) return
                       judged.add(response)
                       refused.set(id, response)
+                      refusalHeaders.set(id, response.headers)
                       try {
                         return await consult(id)
                       } catch (error) {
@@ -13095,6 +13150,10 @@ const anthropicAuthPlugin = async (
                         refusal.keep(inspected.response)
                         init?.signal?.throwIfAborted()
                         const failedRouteId = route.id
+                        refusalHeaders.set(
+                          failedRouteId,
+                          inspected.response.headers,
+                        )
                         const failed = servedLogin
                         // The vault can rebind a route while the failed response
                         // is in flight. Compare the login that actually served.
@@ -13372,14 +13431,14 @@ const anthropicAuthPlugin = async (
                     }
                   } catch (error) {
                     trace.mark('sticky_balanced_error', {
-                      error:
-                        error instanceof Error ? error.message : String(error),
+                      ...errorSummary(error),
                     })
                     if (error instanceof RoutingRefusalError)
                       return error.response()
                     init?.signal?.throwIfAborted()
                     if (
                       stickyRouteSelected ||
+                      certificateFailure(error, 'OpenCode') ||
                       isNativeTransientAccountError(error) ||
                       (error instanceof NativeCredentialUnavailableError &&
                         error.validationRetryAt !== undefined)
@@ -13525,9 +13584,9 @@ const anthropicAuthPlugin = async (
                     preselectedFallbackAccounts = undefined
                   } catch (error) {
                     trace.mark('fallback_first_error', {
-                      error:
-                        error instanceof Error ? error.message : String(error),
+                      ...errorSummary(error),
                     })
+                    if (certificateFailure(error, 'OpenCode')) throw error
                     // A fallback still being saved by another writer must not
                     // be replaced by main for this request.
                     init?.signal?.throwIfAborted()
@@ -13666,6 +13725,7 @@ const anthropicAuthPlugin = async (
                       )
                       return wrapResponse(response)
                     } catch (error) {
+                      if (certificateFailure(error, 'OpenCode')) throw error
                       const fallbackAccounts = replayableRequest
                         ? await getRoutableFallbackAccounts(storage, {
                             modelId: requestModelId,
@@ -13995,9 +14055,9 @@ const anthropicAuthPlugin = async (
                     }
                   } catch (error) {
                     trace.mark('main_quota_for_routing_error', {
-                      error:
-                        error instanceof Error ? error.message : String(error),
+                      ...errorSummary(error),
                     })
+                    if (certificateFailure(error, 'OpenCode')) throw error
                     // A fallback still being saved by another writer must not
                     // be replaced by main for this request.
                     init?.signal?.throwIfAborted()
@@ -14101,10 +14161,7 @@ const anthropicAuthPlugin = async (
                       ])
                     } catch (error) {
                       log('[quota] killswitch refresh failed', {
-                        error:
-                          error instanceof Error
-                            ? error.message
-                            : String(error),
+                        ...errorSummary(error),
                         backedOff: quotaManager.isBackedOff(),
                       })
                     }

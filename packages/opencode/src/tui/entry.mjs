@@ -18,7 +18,7 @@ async function loadLegacyTui() {
     await import(runtimeProbe)
   } catch (error) {
     if (!isMissingRuntimeRegistry(error)) {
-      console.error('Anthropic Auth TUI runtime registry probe failed', error)
+      console.error('Anthropic Auth TUI runtime registry probe failed')
       throw error
     }
     // Older hosts and bare Bun do not provide the virtual registry. Their source
@@ -30,7 +30,7 @@ async function loadLegacyTui() {
     try {
       mod = await import('../tui-compiled/tui.tsx')
     } catch (error) {
-      console.error('Anthropic Auth compiled TUI failed to load', error)
+      console.error('Anthropic Auth compiled TUI failed to load')
       throw error
     }
   }

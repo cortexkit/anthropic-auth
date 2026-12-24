@@ -1,5 +1,6 @@
 import { computeXxhash64Hex } from './cch.ts'
 import { setBounded } from './claude-code.ts'
+import { withOmittedCacheMarkers } from './thread-cache-markers.ts'
 
 export const CACHE_DIAGNOSTICS_BETA = 'cache-diagnosis-2026-04-07'
 export const CACHE_DIAGNOSTICS_LOG_PREFIX = 'MC-CACHE-DIAG '
@@ -142,8 +143,9 @@ function appendArrayBreakpoints(value: unknown, output: Array<'1h' | '5m'>) {
   }
 }
 
-export function summarizeCacheTtl(body: unknown): '1h' | '5m' | null {
-  if (!isRecord(body)) return null
+export function summarizeCacheTtl(sent: unknown): '1h' | '5m' | null {
+  if (!isRecord(sent)) return null
+  const body = withOmittedCacheMarkers(sent)
   const breakpoints: Array<'1h' | '5m'> = []
   appendBreakpoint(body.cache_control, breakpoints)
   appendArrayBreakpoints(body.system, breakpoints)

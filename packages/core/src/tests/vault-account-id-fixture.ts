@@ -72,6 +72,8 @@ export async function vaultAccountFixture(
           versions.set(id, versionOf(id) + 1)
       accounts = next
     },
+    /** The vault renews a credential's token: same account, newer record. */
+    renew: (id: string) => versions.set(id, versionOf(id) + 1),
     /** Credentials whose sign-in lapsed, so the vault can't refresh them. */
     lapsed: new Set<string>(),
     /** Awaited before each credential answer. */

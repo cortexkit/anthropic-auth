@@ -250,10 +250,10 @@ describe('billing header helpers', () => {
     )
   })
 
-  test('appends the 2.1.302 turn fields after the prompt id, and only with one', () => {
+  test('appends the turn fields after the prompt id, and only with one', () => {
     const messages = [{ role: 'user', content: 'hello world test message' }]
     expect(
-      buildBillingHeaderValue(messages, '2.1.302', 'cli', undefined, {
+      buildBillingHeaderValue(messages, '2.1.358', 'cli', undefined, {
         previousRequestId: 'req_011111111111111111111111',
         promptId: '00000000-0000-4000-8000-000000000001',
         promptIndex: 2,
@@ -263,13 +263,13 @@ describe('billing header helpers', () => {
     )
     // No prompt id (a background request): no turn fields either.
     expect(
-      buildBillingHeaderValue(messages, '2.1.302', 'cli', undefined, {
+      buildBillingHeaderValue(messages, '2.1.358', 'cli', undefined, {
         promptIndex: 2,
       }),
     ).toEndWith('; cch=00000;')
     for (const promptIndex of [0, -1, 1.5]) {
       expect(
-        buildBillingHeaderValue(messages, '2.1.302', 'cli', undefined, {
+        buildBillingHeaderValue(messages, '2.1.358', 'cli', undefined, {
           promptId: '00000000-0000-4000-8000-000000000001',
           promptIndex,
         }),

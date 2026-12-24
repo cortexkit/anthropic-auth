@@ -206,17 +206,25 @@ test.each(['error', 'drop_block'] as const)(
   },
 )
 
-test('Pi Haiku first turns, account-default replay and API-key replay receive no binding opt-in', async () => {
+test('Pi Haiku sends the configured binding control on the first turn', async () => {
+  const { body } = await buildAnthropicRequest(
+    CLAUDE_HAIKU_5_5_MODEL_ID,
+    context,
+    undefined,
+    cache,
+    false,
+    syntheticIdentity,
+    { thinkingPrefixMismatchBehavior: 'drop_block' },
+  )
+  expect(body.thinking).toEqual({
+    type: 'adaptive',
+    display: 'summarized',
+    block_binding: { prefix_mismatch_behavior: 'drop_block' },
+  })
+})
+
+test('Pi Haiku account-default replay and API-key replay receive no binding opt-in', async () => {
   const requests = [
-    await buildAnthropicRequest(
-      CLAUDE_HAIKU_5_5_MODEL_ID,
-      context,
-      undefined,
-      cache,
-      false,
-      syntheticIdentity,
-      { thinkingPrefixMismatchBehavior: 'drop_block' },
-    ),
     await buildAnthropicRequest(
       CLAUDE_HAIKU_5_5_MODEL_ID,
       history(false),

@@ -1,3 +1,4 @@
+import { isBrokenRead } from './error-summary.ts'
 import { logger } from './logger.ts'
 import {
   createSseFramer,
@@ -171,6 +172,20 @@ export function createAnthropicStreamCompletion(response: Response) {
   }
   return {
     end,
+    /**
+     * Read the next chunk. When the connection breaks after message_stop, or
+     * after the error event that ended the reply, the host already has all of
+     * it. The stream then just ends, so the host does not ask for it again.
+     */
+    async read(reader: Pick<ReadableStreamDefaultReader<Uint8Array>, 'read'>) {
+      try {
+        return await reader.read()
+      } catch (error) {
+        if ((stopped || failed) && isBrokenRead(error))
+          return { done: true as const, value: undefined }
+        throw error
+      }
+    },
     push(chunk: Uint8Array) {
       bytes += chunk.byteLength
       for (const frame of framer.push(chunk)) inspect(frame)

@@ -8,6 +8,7 @@ import {
   type CacheKeepStoreOptions,
   type CacheKeepTarget,
   cacheKeepAccountMatches,
+  closeCacheKeepInTime,
   currentCacheKeepRealTurn,
   type HolderLiveness,
   isCacheKeepSubagentsEnabled,
@@ -65,6 +66,8 @@ export class PiCacheKeep {
   private readonly restored = new Map<string, number>()
   private readonly tracking = new Set<Promise<unknown>>()
   private stopping = false
+  /** Counts stops. Work left over from an earlier one may not touch the next. */
+  private generation = 0
   private cleaning?: Promise<void>
   private cleanupTimer?: ReturnType<typeof setInterval>
   private readonly schedule: typeof setInterval
@@ -218,13 +221,16 @@ export class PiCacheKeep {
     sessionId: string,
     realTurn = false,
   ): Promise<Session | undefined> {
+    const { generation } = this
     const existing = this.claims.get(sessionId)
     if (existing) {
       if (!realTurn) return existing
       return existing
         .then(async (session) => {
+          if (generation !== this.generation) return undefined
           if (!session) return this.claim(storagePath, sessionId, true)
           if (await session.claim.promote()) return session
+          if (generation !== this.generation) return undefined
           if (this.claims.get(sessionId) !== existing)
             return this.claim(storagePath, sessionId, true)
           if (session.claim.wasDeleted) {
@@ -255,6 +261,11 @@ export class PiCacheKeep {
         liveness: this.options.liveness,
       })
       if (!(await claim.acquire(!realTurn))) return undefined
+      // A stop that didn't wait for this claim can no longer release it.
+      if (generation !== this.generation) {
+        await claim.releaseEventually()
+        return undefined
+      }
       const session: Session = { storagePath, claim, store }
       this.sessions.set(sessionId, session)
       return session
@@ -354,6 +365,8 @@ export class PiCacheKeep {
     const existing = this.starts.get(sessionId)
     if (existing) return existing
     this.stopping = false
+    const { generation } = this
+    const stopped = () => this.stopping || generation !== this.generation
     let completed = false
     let starting: Promise<void>
     starting = (async () => {
@@ -369,7 +382,7 @@ export class PiCacheKeep {
         (entry) => {
           if (this.manager.trackedRequest(entry?.id)) return undefined
           if (this.realTurns.has(entry.id)) return 'invalid'
-          if (this.stopping) return undefined
+          if (stopped()) return undefined
           if (entry.cacheExpiresAt <= now) return 'expired'
           if (!session || entry.id !== sessionId) return undefined
           if (!snapshot) return 'invalid'
@@ -418,6 +431,7 @@ export class PiCacheKeep {
         },
         (hash) => this.access(store, hash, true),
       )
+      if (generation !== this.generation) return
       if (!this.stopping && this.manager.trackedCount()) this.manager.start()
       this.startCleanup()
       completed = !!session
@@ -509,9 +523,10 @@ export class PiCacheKeep {
     const storagePath = input.accountStoragePath
     const acceptedAt = this.now()
     if (turn) this.pendingTurns.add(turn)
+    const { generation } = this
     const tracking = (async () => {
       const bodyText = prepare ? await prepare(input.bodyText) : input.bodyText
-      if (!isFresh()) return
+      if (!isFresh() || generation !== this.generation) return
       const session = await this.claim(storagePath, sessionId, true)
       if (!session || !isFresh()) return
       const account =
@@ -565,17 +580,31 @@ export class PiCacheKeep {
     this.cleanupTimer = undefined
     this.manager.stop()
     this.manager.abortWarms()
-    await Promise.all(this.starts.values())
-    await Promise.all(this.claims.values())
-    await Promise.all(this.tracking)
-    this.manager.stop()
-    await this.manager.drain()
-    await this.cleaning
-    // Drain before releasing claims so a successor can never read an older body.
-    for (const store of this.stores.values()) await (await store).drain()
-    for (const session of this.sessions.values())
-      await session.claim.releaseEventually()
-    await this.manager.dispose()
+    const { generation } = this
+    const work = (async () => {
+      await Promise.all(this.starts.values())
+      await Promise.all(this.claims.values())
+      await Promise.all(this.tracking)
+      if (generation !== this.generation) return
+      this.manager.stop()
+      await this.manager.drain()
+      await this.cleaning
+      // Drain before releasing claims so a successor can never read an older body.
+      for (const store of this.stores.values()) await (await store).drain()
+      if (generation === this.generation) await this.release()
+    })()
+    await closeCacheKeepInTime(work, () => {
+      if (generation !== this.generation) return work
+      for (const store of this.stores.values())
+        void store.then((opened) => opened.abandonWrites()).catch(() => {})
+      return this.release()
+    })
+  }
+
+  /** Forget every session and release its claim. Pi may start new ones later. */
+  private async release() {
+    this.generation++
+    const claims = [...this.sessions.values()].map(({ claim }) => claim)
     this.realTurns.clear()
     this.turnStarts.clear()
     this.pendingTurns.clear()
@@ -584,5 +613,9 @@ export class PiCacheKeep {
     this.starts.clear()
     this.stores.clear()
     this.restored.clear()
+    await Promise.all([
+      this.manager.dispose(),
+      ...claims.map((claim) => claim.releaseEventually()),
+    ])
   }
 }

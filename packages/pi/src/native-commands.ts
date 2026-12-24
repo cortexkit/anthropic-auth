@@ -3,6 +3,7 @@ import {
   authorize,
   buildClaudeQuotaSummary,
   buildPrimeAccountStatuses,
+  certificateFailure,
   claudeGatewayStatusNotes,
   DEFAULT_KILLSWITCH_THRESHOLDS,
   exchange,
@@ -223,7 +224,13 @@ export function createPiNativeCommands(
           flow.authorization.verifier,
           flow.authorization.redirectUri,
           flow.authorization.state,
-        )
+        ).catch((error) => {
+          const certificate = certificateFailure(error, 'Pi')
+          if (!certificate) throw error
+          return { type: 'certificate' as const, text: certificate.message }
+        })
+        if (result.type === 'certificate')
+          return { ok: false, text: result.text }
         if (result.type !== 'success')
           return { ok: false, text: 'Anthropic OAuth exchange failed.' }
         const account = await runtime.loginOAuth({
@@ -261,6 +268,11 @@ export function createPiNativeCommands(
             runtime.fetchQuota(account.id, fetchPiOAuth, options.signal),
           ),
         )
+        for (const result of results) {
+          if (result.status !== 'rejected') continue
+          const certificate = certificateFailure(result.reason, 'Pi')
+          if (certificate) return { ok: false, text: certificate.message }
+        }
         const refreshed = results.filter(
           (result) => result.status === 'fulfilled',
         ).length

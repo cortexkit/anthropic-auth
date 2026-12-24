@@ -22,6 +22,11 @@ import { nativeAccountSettings } from '../../../core/src/native-account-view.ts'
 import { nativeQuotaCodec } from '../../../core/src/native-quota-codec.ts'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
 import { promptCacheSnapshot } from '../../../core/src/tests/prompt-cache-snapshot.ts'
+import {
+  recordedBillingAs358,
+  recordedBodyAs358,
+  recordedHeadersAs358,
+} from '../../../core/src/tests/recorded-persona'
 import { settingsTestPaths } from '../../../core/src/tests/settings-record-paths-fixture.ts'
 import { buildAnthropicRequest } from '../convert.ts'
 import {
@@ -1209,36 +1214,58 @@ for (const mode of ['local', 'claustrum'] as const)
         const release = releaseSnapshots[fixture]
         const { quota_header_feed_enabled: _removed, ...readers } =
           release.readers
+        // Release 2.11.2 sent the configured binding control only after signed
+        // thinking. The first turn here, and the warm that replays it, carry it too.
+        const binding = { prefix_mismatch_behavior: 'drop_block' }
         const conversationBytes = (
           send: (typeof release.sends)[number],
           expectedMaxTokens?: number,
         ) => {
           const body = JSON.parse(send.body)
-          if (expectedMaxTokens !== undefined)
+          if (expectedMaxTokens !== undefined) {
             body.max_tokens = expectedMaxTokens
+            body.thinking.block_binding = binding
+          }
           return { ...send, body: promptCacheSnapshot(body) }
         }
         const clientFallbackHeaders = <T extends { headers: string[][] }>(
           request: T,
         ) => ({
           ...request,
-          headers: request.headers.map(([name, value]) => [
-            name,
-            name === 'anthropic-beta'
-              ? `${value},server-side-fallback-2026-07-01`
-              : value,
-          ]),
+          headers: recordedHeadersAs358(
+            request.headers.map(([name = '', value = '']) => [
+              name,
+              name === 'anthropic-beta'
+                ? `${value},server-side-fallback-2026-07-01`
+                : value,
+            ]),
+          ),
         })
         const expected = JSON.stringify({
           ...release,
           readers,
           // The capture predates the model-specific reply allowance. Expect
           // today's Opus 5.5 limit while keeping the historical fixture intact.
-          sends: release.sends.map((send) =>
-            clientFallbackHeaders(conversationBytes(send, 128_000)),
-          ),
+          sends: release.sends.map((send) => {
+            const expectedSend = clientFallbackHeaders(
+              conversationBytes(send, 128_000),
+            )
+            return {
+              ...expectedSend,
+              body: recordedBillingAs358(expectedSend.body),
+            }
+          }),
           // Client mode carries the beta on both sends without opting in on the body.
-          warms: release.warms.map(clientFallbackHeaders),
+          warms: await Promise.all(
+            release.warms.map(async (warm) => {
+              const body = JSON.parse(warm.body)
+              body.thinking.block_binding = binding
+              return clientFallbackHeaders({
+                ...warm,
+                body: await recordedBodyAs358(JSON.stringify(body)),
+              })
+            }),
+          ),
         })
         for (const [phase, storage] of [
           ['before', before],

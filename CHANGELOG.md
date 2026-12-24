@@ -2,6 +2,28 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- The first request after Claude's first thinking in a chat no longer uploads the whole conversation again. On a slow connection with a long chat, that could add minutes to the turn. This concerns Opus 5.6 and Sonnet 5.6, and other models from 5.1 on if you set how changed history is handled (`thinking_binding_prefix_mismatch_behavior`). Reported by @iceteaSA (#1115).
+- Closing OpenCode or Pi no longer hangs for many seconds because of keep-warm when the disk is slow or another process holds a session's lock. After about a second, keep-warm state that isn't saved yet is dropped, and the next start uses what was saved before.
+- Closing OpenCode or Pi while a login is being refreshed or account settings are being saved now waits up to a second for that to finish. Before, the next start could wait up to 10 seconds for a leftover lock, and a just refreshed login could be lost.
+- Messages about a paused login refresh or usage check now name a fixed reason, such as "HTTP status 429" or "a network error". Before, OpenCode 1 could show the raw text of the last error, including file paths.
+- With the credential vault, a usage reading or a failed usage check is no longer lost when the vault renews a login's token, or adds the organization to its account id, just before it is saved. Before, a message could be refused although a login was free.
+- Pi: a message is no longer refused, or sent into a wait, when a login that Claude refused earlier gets room again while the message is being handled. That login now takes the message. Before, only the next message used it.
+- OpenCode 2: when a reply loses its connection, it is now asked for again after every loss, not only after the first, as long as each part brought new output. A connection that breaks after the end of a reply no longer starts the reply again. The same Claude login finishes the reply. Another one takes over only when Claude says that the first one's limit is used up until a reset, also when the cut reply itself used up that limit. With `use_extra_usage` on, a login that still has included room then goes first, before extra usage. As with a new message, `sticky-balanced` chats and logins that CortexKit chose stay where they are. If the login's credential can't be read for a moment, for example while another process renews it, the reply waits up to about ten seconds for it. If no login is free, the message names the reset.
+- Updated common-auth to 0.80.0.
+- When a reply breaks off because of a connection problem, the message now says so and names the cause when it is known, such as "Connection lost before the reply was complete (ECONNRESET)". Before, it said "Could not read fallback response", also when no fallback was involved. OpenCode 1 and Pi now try again after such a break, as they do without the plugin. When the connection breaks after the end of a reply, they keep the reply instead of failing or asking for it again. Reported by @iceteaSA (#1118).
+- With `use_extra_usage` on: when the extra usage budget ends in the middle of a task and CortexKit uses a saved reset, the task now waits for it and goes on by itself, like any other task. Before, OpenCode 2 and Pi ended the task, and OpenCode 1 could move it to another login. The login is then used on its own limit, not on extra usage.
+- When CortexKit says that every Claude login is used up, the message now names the earliest reset that Claude gave, for example "The earliest reset is 16:44 UTC (in 57 min)."
+- OpenCode 2: when Claude refuses the request for a chat's title, that no longer shortens the wait of the task in the same chat, nor the other way round.
+- The troubleshooting page now says what to do when every request fails with a certificate error, as behind a company network that inspects HTTPS.
+- Subscription requests now follow Claude Code 2.1.358 instead of 2.1.302. After the update, Claude may write each running chat's prompt cache once more.
+- Within a conversation, follow-up requests no longer repeat the system prompt and the tool list, as in Claude Code. In a real session that is often more than 100 KB less to upload on every step, so replies start sooner on a slow connection.
+- OpenCode 2: when a chat is being compacted while its task is still running, the two no longer disturb each other's retries after Claude refuses one of them. Before, the task could stop in the middle, or go back to a login that had just refused it.
+- When OpenCode 1 or Pi can't trust an HTTPS certificate, the request now tells you what to fix instead of trying again. Sign-in, refresh and usage checks also name certificate errors.
+- OpenCode 2: when choosing a login fails, the log now names the kind of error, such as `EACCES`, instead of its raw text, which could contain file paths.
+- When a login can't be refreshed because there is no connection to Claude, the plugin now tries again after at most five minutes. Before, OpenCode could wait up to a day.
+
 ## 2.30.0
 
 - Updated OpenTUI to 0.9.19 and the OpenCode plugin SDK to 2.6.6.

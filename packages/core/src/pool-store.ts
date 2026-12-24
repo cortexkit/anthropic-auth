@@ -47,6 +47,65 @@ export function nativePoolStoreLocks(paths: NativePoolStorePaths) {
   ] as const
 }
 
+/** Account writes this process has started, by the state file they lock. */
+const activeWrites = new Map<string, Set<Promise<unknown>>>()
+
+/** Let a closing runtime wait for work that takes this dataset's locks. */
+export function trackNativePoolWrite<T>(
+  statePath: string,
+  write: Promise<T>,
+): Promise<T> {
+  let writes = activeWrites.get(statePath)
+  if (!writes) {
+    writes = new Set()
+    activeWrites.set(statePath, writes)
+  }
+  const active = writes
+  const settled = write.then(
+    () => {},
+    () => {},
+  )
+  active.add(settled)
+  void settled.then(() => {
+    active.delete(settled)
+    if (active.size === 0 && activeWrites.get(statePath) === active)
+      activeWrites.delete(statePath)
+  })
+  return write
+}
+
+/**
+ * Wait up to `timeoutMs` for account writes that are still running. A process
+ * that exits in the middle of one leaves its locks behind, and the next start
+ * then waits up to 10 seconds for them to expire.
+ */
+export async function settleNativePoolWrites(
+  statePaths: readonly string[],
+  timeoutMs: number,
+): Promise<void> {
+  const active = () =>
+    statePaths.flatMap((path) => [...(activeWrites.get(path) ?? [])])
+  if (active().length === 0) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let expired = false
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(
+      () => {
+        expired = true
+        resolve()
+      },
+      Math.max(0, timeoutMs),
+    )
+  })
+  try {
+    // A write can start another one, such as saving why a refresh failed.
+    while (!expired && active().length > 0)
+      await Promise.race([Promise.all(active()), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 type DrainableStore = { close(): Promise<void> }
 
 /**
@@ -117,7 +176,33 @@ export async function drainNativePoolStores(
  * authority or vault enrollment authority before using these files.
  */
 export function createNativePoolStore(options: NativePoolStoreOptions) {
-  return trackStore(options.paths.state, openNativePoolStore(options))
+  return trackStore(
+    options.paths.state,
+    trackStoreWrites(options.paths.state, openNativePoolStore(options)),
+  )
+}
+
+type NativePoolStore = ReturnType<typeof openNativePoolStore>
+
+function trackStoreWrites(
+  statePath: string,
+  store: NativePoolStore,
+): NativePoolStore {
+  const track =
+    <A extends unknown[], R>(write: (...args: A) => Promise<R>) =>
+    (...args: A) =>
+      trackNativePoolWrite(statePath, write(...args))
+  return {
+    ...store,
+    add: track(store.add),
+    replace: track(store.replace),
+    enable: track(store.enable),
+    disable: track(store.disable),
+    remove: track(store.remove),
+    reorder: track(store.reorder),
+    updateSettings: track(store.updateSettings),
+    refresh: track(store.refresh),
+  }
 }
 
 function openNativePoolStore(options: NativePoolStoreOptions) {

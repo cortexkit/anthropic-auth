@@ -98,6 +98,7 @@ export type PiNativeAttempt = (
 export class PiNativeQuotaPolicyRefusal extends Error {
   constructor(message = 'Pi native quota policy refused the OAuth route') {
     super(message)
+    this.name = 'PiNativeQuotaPolicyRefusal'
   }
 }
 
@@ -808,6 +809,10 @@ export class PiNativeRuntime {
       },
     })
     if (admission.status !== 'usable') {
+      if (admission.status === 'failed' && admission.failure.certificateCode)
+        throw Object.assign(new Error('Claude OAuth certificate error'), {
+          code: admission.failure.certificateCode,
+        })
       const refusal = background && nativeLocalAccountRefusal(admission)
       if (refusal) throw refusal
       if (admission.status === 'refused' && quotaRefused)
@@ -974,6 +979,10 @@ export class PiNativeRuntime {
       signal,
       policy,
     })
+    if (admission.status === 'failed' && admission.failure.certificateCode)
+      throw Object.assign(new Error('Claude OAuth certificate error'), {
+        code: admission.failure.certificateCode,
+      })
     if (
       admission.status !== 'usable' ||
       !admission.binding.identity ||
@@ -1190,6 +1199,11 @@ export class PiNativeRuntime {
     )
   }
 
+  /** When the first login has room again, by the resets that Claude gave. */
+  earliestReset(snapshot: NativeAccountSnapshot, model: string | undefined) {
+    return this.confirmedRefusals.earliestReset(snapshot, model)
+  }
+
   /** The included limit that Claude's own refusal of this login named. */
   confirmedLimit(account: NativeAccountView, model: string | undefined) {
     return this.confirmedRefusals.blocker(
@@ -1218,6 +1232,23 @@ export class PiNativeRuntime {
         limited.set(account.id, { ...limit, provedBy: 'refusal' })
     }
     return limited
+  }
+
+  /**
+   * Every login that a limit of Claude keeps from serving a message now. With
+   * extra usage on, these are the logins that extra usage can't serve either.
+   */
+  heldAccounts(snapshot: NativeAccountSnapshot, model: string) {
+    const held = new Set(this.usedUpAccounts(snapshot, model).keys())
+    for (const account of snapshot.accounts)
+      if (
+        account.type === 'oauth' &&
+        nativeAccountCanServe(account) &&
+        (this.foregroundQuota(account, snapshot, model)?.blocked ||
+          this.confirmedQuotaBlocked(account, snapshot, model, true))
+      )
+        held.add(account.id)
+    return held
   }
 
   confirmedQuotaBlocked(

@@ -1459,7 +1459,7 @@ describe('buildAnthropicRequest — Fable/Mythos thinking', () => {
     ).toBeUndefined()
   })
 
-  test('does not add Fable 5.1 binding controls on a first turn', async () => {
+  test('does not add Fable 5.1 binding controls without a setting', async () => {
     const { body } = await buildAnthropicRequest(
       'claude-fable-5-1',
       { messages: [userMsg('hello')], systemPrompt: 'test', tools: [] } as any,

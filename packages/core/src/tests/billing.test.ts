@@ -427,6 +427,49 @@ test('server fallback billing omits fallback facts when the final model is unkno
   expect(billing.facts()).toBeUndefined()
 })
 
+test('a connection that breaks after message_stop reports the usage once, as completed', async () => {
+  const reports = capture()
+  const chunks = [
+    { type: 'message_start', message: { usage: { input_tokens: 5 } } },
+    {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn' },
+      usage: { output_tokens: 3 },
+    },
+    { type: 'message_stop' },
+  ].map((event) => new TextEncoder().encode(frame(event)))
+  const text = await observeAnthropicBillingResponse(
+    request,
+    protectFallbackCreditResponse(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            const chunk = chunks.shift()
+            if (chunk) controller.enqueue(chunk)
+            else
+              controller.error(
+                Object.assign(new Error('reset'), { code: 'ECONNRESET' }),
+              )
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      ),
+      {
+        requestHeaders: new Headers({
+          'anthropic-beta': SERVER_SIDE_FALLBACK_BETA,
+        }),
+      },
+    ),
+  ).text()
+  await Bun.sleep(10)
+  expect(text).toContain('message_stop')
+  expect(reports).toHaveLength(1)
+  expect(reports[0]).toMatchObject({
+    outcome: 'completed',
+    usage: { input: 5, output: 3 },
+  })
+})
+
 test('redacted responses keep reply text out of server events, logs, and billing reports', async () => {
   const reports = capture()
   const records: LogTestRecord[] = []

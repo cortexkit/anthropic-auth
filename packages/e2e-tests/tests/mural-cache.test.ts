@@ -117,7 +117,8 @@ export default async () => ({
     )
     const thread = body.thread as { previous_message_id: string }
     expect(body.diagnostics).toMatchObject({ previous_message_id: thread.previous_message_id })
-    expect(body.tools).toEqual(create?.tools)
+    expect(create?.tools).toBeArray()
+    expect(body).not.toHaveProperty('tools')
     const messages = create?.messages as Array<{
       role: string
       content: WireBlock[]
@@ -156,10 +157,16 @@ export default async () => ({
     expect(latest?.content).toHaveLength(1)
     expect(latest?.content[0]?.text).toBe(prompt)
     expect(latest?.content[0]?.cache_control).toEqual(control)
-    const systems = body.system as Array<{ cache_control?: unknown }>
-    expect(systems.filter((block) => block.cache_control)).toHaveLength(1)
+    // Of the system prompt, the continue repeats only the billing line. The
+    // create's system marker still counts towards the four of the thread.
+    const marked = (system: unknown) =>
+      (system as Array<{ cache_control?: unknown }>).filter((block) => block.cache_control)
+    expect(marked(create?.system)).toHaveLength(1)
+    expect(body.system).toEqual([
+      { type: 'text', text: expect.stringMatching(/^x-anthropic-billing-header: /) },
+    ])
     expect(content.slice(0, -1).filter((block) => block.cache_control)).toHaveLength(2)
-    expect((JSON.stringify(body).match(/"cache_control":/g) ?? []).length).toBeLessThanOrEqual(4)
+    expect((JSON.stringify(body).match(/"cache_control":/g) ?? []).length).toBeLessThanOrEqual(3)
     expect(create?.cache_control).toBeUndefined()
     expect(body.cache_control).toBeUndefined()
   }

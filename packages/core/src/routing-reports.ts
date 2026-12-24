@@ -8,12 +8,13 @@ import {
   quotaFieldSource,
 } from './accounts.ts'
 import { logger } from './logger.ts'
+import { resolveClaudeModelCapabilities } from './model-capabilities.ts'
 import {
   classifyQuotaExhaustionFromHeaders,
   hasScopedQuotaExhaustionHeaders,
 } from './quota-headers.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
-import type { QuotaState } from './sticky-routing.ts'
+import type { QuotaState, StickyQuotaBlocker } from './sticky-routing.ts'
 
 export type RoutingReportSubject = {
   accountIdentity?: string
@@ -360,4 +361,25 @@ export function provedLimitWindows(
   }
   const retryAfterS = retryAfterSeconds(headers, now)
   return { windows, ...(retryAfterS !== undefined && { retryAfterS }) }
+}
+
+/**
+ * The used-up included limit that a send on extra usage went past, as a window
+ * for a routing question. Claude's refusal of extra usage need not name that
+ * limit again. Undefined for a scoped limit that routing has no pool name for.
+ */
+export function passedLimitWindow(
+  limit: StickyQuotaBlocker,
+  quota: OAuthQuotaSnapshot | undefined,
+  modelId: string | undefined,
+): ProvedLimitWindow | undefined {
+  const reset = limit.resetAt === undefined ? {} : { resetsAtMs: limit.resetAt }
+  if (limit.reason === 'five-hour') return { window: 'five_hour', ...reset }
+  if (limit.reason === 'seven-day') return { window: 'seven_day', ...reset }
+  const pool =
+    storedRoutingPool(storedScopedWindow(quota, modelId)) ??
+    (resolveClaudeModelCapabilities(modelId)?.family === 'fable'
+      ? FABLE_POOL
+      : undefined)
+  return pool ? { window: 'scoped', pool, ...reset } : undefined
 }

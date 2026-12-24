@@ -9,7 +9,7 @@ import {
 } from '../fallback-credit.ts'
 import { sendViaRelay } from '../relay.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from '../server-fallback-usage.ts'
-import { DEFAULT_SSE_MAX_FRAME_BYTES } from '../sse.ts'
+import { DEFAULT_SSE_MAX_FRAME_BYTES, SseFrameTooLargeError } from '../sse.ts'
 
 const credit = 'sentinel_one_use_credit_4cf162b9'
 const content = 'sentinel_private_reply_f532100c'
@@ -291,3 +291,288 @@ test.each([
     expect(direct).toBe(Number(fallbackToDirect))
   },
 )
+
+function streamThenFailure(prefix: string, failure: unknown) {
+  let step = 0
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (step === 0) {
+          step++
+          controller.enqueue(encoder.encode(prefix))
+          return
+        }
+        controller.error(failure)
+      },
+    }),
+    { headers: { 'content-type': 'text/event-stream' } },
+  )
+}
+
+test.each([
+  ['ECONNRESET', 'ECONNRESET'],
+  ['ECONNABORTED', 'ECONNABORTED'],
+  ['EPIPE', 'EPIPE'],
+  ['ETIMEDOUT', 'ETIMEDOUT'],
+  ['ENETUNREACH', 'ENETUNREACH'],
+  ['EHOSTUNREACH', 'EHOSTUNREACH'],
+  ['ENOTFOUND', 'ENOTFOUND'],
+  ['EAI_AGAIN', 'EAI_AGAIN'],
+  ['UND_ERR_SOCKET', 'UND_ERR_SOCKET'],
+  ['UND_ERR_BODY_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'],
+  ['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT'],
+  ['UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT'],
+] as const)(
+  'a broken body read with %s reports its code without copying original text',
+  async (inputCode, expectedCode) => {
+    const original = Object.assign(
+      new Error(
+        `read failed at /Users/ada/private/socket.json with Bearer ${credit}: ${content} (code ${inputCode})`,
+      ),
+      { code: inputCode },
+    )
+    const guarded = protectFallbackCreditResponse(
+      streamThenFailure(frame({ type: 'ping' }), original),
+      { requestHeaders: headers },
+    )
+    const reader = guarded.body?.getReader()
+    if (!reader) throw new Error('missing response stream')
+    const first = await reader.read()
+    expect(first.done).toBe(false)
+    const failure = await reader.read().catch((caught: unknown) => caught)
+    expect(failure).toBeInstanceOf(Error)
+    const error = failure as Error & { code?: unknown }
+    expect(error.message).toBe(
+      `Connection lost before the reply was complete (${expectedCode})`,
+    )
+    expect(error.code).toBe(expectedCode)
+    expect(Object.hasOwn(error, 'code')).toBe(true)
+    expect(Object.hasOwn(error, 'cause')).toBe(false)
+    expect(error.cause).toBeUndefined()
+    expect(error.stack ?? '').not.toContain('/Users/ada/private')
+    expect(error.stack ?? '').not.toContain(credit)
+    expect(error.stack ?? '').not.toContain(content)
+    expect(JSON.stringify(error)).not.toContain('private/socket.json')
+  },
+)
+
+test.each([
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'ERR_TLS_HANDSHAKE_TIMEOUT',
+  'UND_ERR_HEADERS_OVERFLOW',
+  'UND_ERR_PRX_TLS',
+  'UND_ERR_ABORTED',
+  'ENOENT',
+  'EACCES',
+  'ECONNREFUSED',
+  'ERR_PRIVATE_FILES_SECURITY',
+  'FALLBACK_CREDIT_RESPONSE_TOO_LARGE',
+  'UNLISTED_CODE',
+] as const)(
+  'a broken body read with non-read code %s gets no code property or code text',
+  async (inputCode) => {
+    const original = Object.assign(
+      new Error(
+        `failure /private/var/secret path Bearer ${credit}: ${content}`,
+      ),
+      { code: inputCode },
+    )
+    const guarded = protectFallbackCreditResponse(
+      streamThenFailure(frame({ type: 'ping' }), original),
+      { requestHeaders: headers },
+    )
+    const failure = await guarded.text().catch((caught: unknown) => caught)
+    expect(failure).toBeInstanceOf(Error)
+    const error = failure as Error & { code?: unknown }
+    expect(error.message).toBe('Connection lost before the reply was complete')
+    expect(Object.hasOwn(error, 'code')).toBe(false)
+    expect(error.code).toBeUndefined()
+    expect(Object.hasOwn(error, 'cause')).toBe(false)
+    expect(JSON.stringify(error)).not.toContain('/private/var/secret')
+    expect(error.stack ?? '').not.toContain(credit)
+    expect(error.stack ?? '').not.toContain(content)
+  },
+)
+
+test('a broken body read without an own data code never reads accessors or attaches the original', async () => {
+  let codeGetterCalls = 0
+  const withGetter = new Error(
+    `/Users/ada/secrets Bearer ${credit} ${content}`,
+  ) as Error & { code?: unknown }
+  Object.defineProperty(withGetter, 'code', {
+    get() {
+      codeGetterCalls++
+      return 'ECONNRESET'
+    },
+  })
+  const proxyFailure = new Proxy(new Error(`${content} ${credit}`), {
+    getOwnPropertyDescriptor() {
+      throw new Error(`${credit} trap`)
+    },
+  })
+
+  const lost = 'Connection lost before the reply was complete'
+  // No runtime rejects a read with these values, so they aren't a lost connection.
+  const unknown = 'Could not read the response'
+  for (const [thrown, message] of [
+    [withGetter, lost],
+    [new Error(`plain ${content}`), lost],
+    [new TypeError('terminated', { cause: proxyFailure }), lost],
+    [new TypeError('terminated', { cause: withGetter }), lost],
+    [proxyFailure, unknown],
+    [`string thrown with ${credit}`, unknown],
+    [null, unknown],
+    [{ code: 123, message: content }, unknown],
+  ] as const) {
+    const guarded = protectFallbackCreditResponse(
+      streamThenFailure(frame({ type: 'ping' }), thrown),
+      { requestHeaders: headers },
+    )
+    const failure = (await guarded
+      .text()
+      .catch((caught: unknown) => caught)) as Error
+    expect(failure).toBeInstanceOf(Error)
+    expect(failure.message).toBe(message)
+    expect(Object.hasOwn(failure, 'code')).toBe(false)
+    expect(Object.hasOwn(failure, 'cause')).toBe(false)
+  }
+  expect(codeGetterCalls).toBe(0)
+})
+
+const readError = async (response: Response) => {
+  const reader = response.body?.getReader()
+  if (!reader) throw new Error('missing response stream')
+  let text = ''
+  try {
+    for (;;) {
+      const next = await reader.read()
+      if (next.done) return { text }
+      text += new TextDecoder().decode(next.value)
+    }
+  } catch (error) {
+    return { text, error: error as Error & { code?: string } }
+  }
+}
+
+const brokenBy = (cause: unknown) =>
+  readError(
+    protectFallbackCreditResponse(
+      streamThenFailure(frame({ type: 'ping' }), cause),
+      { requestHeaders: headers },
+    ),
+  )
+
+test('a broken body read finds its code on a cause, as Node reports it', async () => {
+  const socket = Object.assign(new Error(`other side closed ${content}`), {
+    code: 'UND_ERR_SOCKET',
+  })
+  const nested = (depth: number) => {
+    let error: Error = socket
+    for (let index = 0; index < depth; index++)
+      error = new TypeError('terminated', { cause: error })
+    return error
+  }
+  for (const depth of [0, 1, 3]) {
+    const { error } = await brokenBy(nested(depth))
+    expect(error).toMatchObject({
+      message: 'Connection lost before the reply was complete (UND_ERR_SOCKET)',
+      code: 'UND_ERR_SOCKET',
+    })
+    expect(error && Object.hasOwn(error, 'cause')).toBe(false)
+  }
+  expect((await brokenBy(nested(4))).error?.code).toBeUndefined()
+})
+
+test('an abort and an oversized frame are not a lost connection', async () => {
+  for (const aborted of [
+    AbortSignal.abort().reason,
+    Object.assign(new Error('stopped'), { name: 'AbortError' }),
+    Object.assign(new Error('stopped', { cause: { code: 'ECONNRESET' } }), {
+      name: 'AbortError',
+    }),
+  ]) {
+    const { error } = await brokenBy(aborted)
+    expect(error?.message).toBe('Could not read the response')
+    expect(error?.code).toBeUndefined()
+  }
+  expect((await brokenBy(new SseFrameTooLargeError(10))).error).toBeInstanceOf(
+    FallbackCreditResponseTooLargeError,
+  )
+  // Bun reports a read that waited too long this way; no one stopped it.
+  expect(
+    (
+      await brokenBy(
+        new DOMException('The operation timed out.', 'TimeoutError'),
+      )
+    ).error?.message,
+  ).toBe('Connection lost before the reply was complete')
+})
+
+test('our own refusal in a reply from relay messages is not a lost connection', async () => {
+  const read = (failure: Error) =>
+    readError(
+      protectFallbackCreditResponse(
+        streamThenFailure(frame({ type: 'ping' }), failure),
+        { requestHeaders: headers, relayMessages: true },
+      ),
+    )
+  expect((await read(new Error('refused'))).error?.message).toBe(
+    'Could not read the response',
+  )
+  expect(
+    (await read(Object.assign(new Error('closed'), { code: 'ECONNRESET' })))
+      .error?.message,
+  ).toBe('Connection lost before the reply was complete (ECONNRESET)')
+})
+
+const reset = () => Object.assign(new Error('reset'), { code: 'ECONNRESET' })
+
+test('a connection that breaks after message_stop ends the reply without losing any of it', async () => {
+  const text = frame({ type: 'ping' }) + frame({ type: 'message_stop' })
+  const read = (reply: string, failure: unknown = reset()) =>
+    readError(
+      protectFallbackCreditResponse(streamThenFailure(reply, failure), {
+        requestHeaders: headers,
+      }),
+    )
+  expect(await read(text)).toEqual({ text })
+  expect(await read(text, new Error('no code'))).toEqual({ text })
+
+  // Everything short of a whole message_stop event is still a cut reply.
+  const mention = frame({
+    type: 'content_block_delta',
+    delta: { type: 'text_delta', text: '{"type":"message_stop"}' },
+  })
+  const failed = frame({ type: 'error', error: { type: 'api_error' } })
+  for (const cut of [mention, failed]) {
+    const { text, error } = await read(cut)
+    expect(text).toBe(cut)
+    expect(error?.code).toBe('ECONNRESET')
+  }
+  const unfinished = await read(text.slice(0, -1))
+  expect(unfinished.text).toBe(frame({ type: 'ping' }))
+  expect(unfinished.error?.code).toBe('ECONNRESET')
+
+  // Stopping a reply stays a stop, also at its very end.
+  expect(
+    (await read(text, new DOMException('stopped', 'AbortError'))).error
+      ?.message,
+  ).toBe('Could not read the response')
+})
+
+test('a JSON reply is whole when its object is, although the connection breaks', async () => {
+  const reply = JSON.stringify({ type: 'message', usage: { output_tokens: 3 } })
+  const read = (text: string) =>
+    readError(
+      protectFallbackCreditResponse(
+        new Response(streamThenFailure(text, reset()).body, {
+          headers: { 'content-type': 'application/json' },
+        }),
+        { requestHeaders: headers, framing: 'http' },
+      ),
+    )
+  expect(await read(reply)).toEqual({ text: reply })
+  const cut = await read(reply.slice(0, -1))
+  expect(cut.text).toBe('')
+  expect(cut.error?.code).toBe('ECONNRESET')
+})

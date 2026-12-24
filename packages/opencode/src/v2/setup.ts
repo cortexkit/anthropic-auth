@@ -325,7 +325,7 @@ async function decideNativePaths(options: AnthropicAuthV2Options): Promise<{
  * for any other error, such as a file system error whose message names a
  * path, a refusal with the fixed text of `io-failed`. OpenCode 2 may show a
  * plugin's setup error where its output is shared, so no raw message may
- * reach it; the plugin log keeps the original error.
+ * reach it or the plugin log; the log records only the step and closed code.
  */
 export function startFailure(error: unknown): Error {
   const refusal = stateRefusalFrom(error)

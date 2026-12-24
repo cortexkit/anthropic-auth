@@ -8,6 +8,8 @@ export type CacheKeepFailureStage = 'authorization' | 'send' | 'response'
 
 const ERROR_NAMES = ['AbortError', 'TimeoutError', 'TypeError'] as const
 const NETWORK_CODES = [
+  'ConnectionRefused',
+  'FailedToOpenSocket',
   'ECONNRESET',
   'ECONNREFUSED',
   'ETIMEDOUT',

@@ -2,6 +2,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { CUSTODY_HANDLE_PATTERN } from './constants.ts'
+import { errorSummary } from './error-summary.ts'
 import {
   type DefaultFilePathInputs,
   linuxDefaultFileRoot,
@@ -184,6 +185,7 @@ function isRedactableValue(value: unknown): boolean {
 export function redactPayload(
   payload?: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
+  if (payload instanceof Error) return errorSummary(payload)
   if (payload == null || Object.keys(payload).length === 0) return undefined
 
   const seen = new WeakSet<object>()
@@ -196,6 +198,9 @@ export function redactPayload(
     if (seen.has(value)) return '[Circular]'
     seen.add(value)
     try {
+      // Whole Error objects carry message, stack and enumerable fields such as
+      // `path` or `body`; logs keep only their closed name and code.
+      if (value instanceof Error) return errorSummary(value)
       if (Array.isArray(value)) return value.map(walk)
 
       const obj = value as Record<string, unknown>
@@ -482,9 +487,7 @@ export function log(message: string, data?: unknown): void {
     let payload: Record<string, unknown> | undefined
     if (data != null) {
       if (data instanceof Error) {
-        payload = {
-          error: `${data.message}${data.stack ? `\n${data.stack}` : ''}`,
-        }
+        payload = { error: errorSummary(data) }
       } else if (typeof data === 'object') {
         payload = data as Record<string, unknown>
       }

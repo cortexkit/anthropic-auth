@@ -14,6 +14,10 @@ import type {
   OAuthAccountProfile,
   PrimeUsageCounters,
 } from './accounts.ts'
+import {
+  type CertificateErrorReason,
+  certificateErrorReason,
+} from './error-summary.ts'
 import { parseJsonRedacted } from './json.ts'
 import {
   isNativeLocalCredentialValidation,
@@ -1552,6 +1556,7 @@ export type NativeLocalFailureAttribution =
       readonly message:
         | 'Local refresh failed'
         | 'Local account-check recovery required'
+        | CertificateErrorReason
       readonly status?: number
     }
   | {
@@ -1690,7 +1695,7 @@ function classifyCapturedLocalFailure(
       !keys(
         event.failure,
         ['kind', 'classification'],
-        ['status', 'retryAfter'],
+        ['status', 'retryAfter', 'certificateCode'],
       ) ||
       !text(event.failure.kind) ||
       !['transient', 'invalid-grant', 'permanent'].includes(
@@ -1702,6 +1707,8 @@ function classifyCapturedLocalFailure(
           event.failure.status > 599)) ||
       (event.failure.retryAfter !== undefined &&
         !time(event.failure.retryAfter)) ||
+      (event.failure.certificateCode !== undefined &&
+        !certificateErrorReason({ code: event.failure.certificateCode })) ||
       typeof event.persisted !== 'boolean')
   )
     throw new NativeRuntimeError('publication-refused')
@@ -1801,7 +1808,9 @@ function classifyCapturedLocalFailure(
     subject,
     permanent:
       event.failure.classification === 'invalid-grant' && status === 400,
-    message: 'Local refresh failed',
+    message:
+      certificateErrorReason({ code: event.failure.certificateCode }) ??
+      'Local refresh failed',
     ...(status !== undefined ? { status } : {}),
   }
 }

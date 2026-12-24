@@ -15,7 +15,7 @@ for (const operation of ['refresh', 'exchange', 'bootstrap']) {
           operation,
           String(status),
         ],
-        { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+        { env: process.env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
       )
       const stdout = new Response(child.stdout).text()
       const stderr = new Response(child.stderr).text()

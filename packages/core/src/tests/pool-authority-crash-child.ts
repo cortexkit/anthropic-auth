@@ -4,6 +4,7 @@ import type {
   NativeMigrationPhase,
 } from '../pool-authority.ts'
 import { type NativePoolPaths, resolveNativePoolPaths } from '../pool-paths.ts'
+import { noVaultPaths } from './no-vault-paths.ts'
 
 async function checkWindowsPaths(): Promise<void> {
   const { mock } = await import('bun:test')
@@ -179,7 +180,7 @@ if (action === 'native-controller') {
       hostAuthPath: join(root, 'host-auth.json'),
       routingSourcePath: join(root, 'legacy-routing.json'),
       routingDestinationPath: join(root, 'native-routing.json'),
-      env: {},
+      env: { ...noVaultPaths },
       removePiAnthropicAuth: true,
       processFence: async () => {},
     },

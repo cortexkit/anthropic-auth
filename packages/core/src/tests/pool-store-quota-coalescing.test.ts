@@ -730,7 +730,12 @@ for (const lane of lanes) {
               String(readings),
               ready,
             ],
-            { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+            {
+              env: process.env,
+              stdin: 'ignore',
+              stdout: 'pipe',
+              stderr: 'pipe',
+            },
           ),
         )
         try {

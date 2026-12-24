@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { createHash, randomBytes } from 'node:crypto'
+import { certificateFailure } from '@cortexkit/common-auth/certificates'
 import type { AccountStorage } from './accounts.ts'
 import {
   type AnthropicBillingRequest,
@@ -196,6 +197,7 @@ export type AuthorizeRelayAttempt = () => Promise<RelayAttemptAuthorization>
 class RelayAuthorizationError extends Error {
   constructor(readonly failure: unknown) {
     super('Relay request authorization failed')
+    this.name = 'RelayAuthorizationError'
   }
 }
 
@@ -1221,11 +1223,19 @@ class PersistentRelaySession {
         }
       })
 
-      socket.addEventListener('error', () => {
+      socket.addEventListener('error', (event) => {
         this.timers.clearTimeout(timeout)
-        const error = new RelayWebSocketConnectionResetError(
-          'relay websocket error',
+        // Some runtimes hide the cause of a failed handshake. If the socket
+        // gives no certificate code, the HTTP relay send over TLS can reveal it.
+        const failure = certificateFailure(
+          (event as ErrorEvent).error,
+          'OpenCode',
         )
+        const error = failure
+          ? Object.assign(new Error('Relay certificate error'), {
+              code: failure.code,
+            })
+          : new RelayWebSocketConnectionResetError('relay websocket error')
         reject(error)
         this.failPending(error)
       })
@@ -1592,6 +1602,7 @@ class PersistentRelaySession {
       requestHeaders: new Headers(pending.payload.upstream.headers),
       requestBodyText: pending.bodyText,
       framing: pending.responseMode,
+      relayMessages: true,
       onRefusalCredit: pending.authorization?.onRefusalCredit,
     })
     pending.physicalResponseObserved = true
@@ -2324,7 +2335,8 @@ export async function sendViaRelay(options: {
         init?.signal?.throwIfAborted()
         if (
           error instanceof RelayAuthorizationError ||
-          error instanceof RelayResponseMetadataError
+          error instanceof RelayResponseMetadataError ||
+          certificateFailure(error, 'OpenCode')
         )
           throw error
         relayLog(

@@ -12,6 +12,10 @@ import {
   type PrimeUsageCounters,
   type ProviderAccountUuid,
 } from './accounts.ts'
+import {
+  certificateErrorCode,
+  savedCertificateErrorReason,
+} from './error-summary.ts'
 import { localMessageThreadCredential } from './message-threads.ts'
 import { nativeLocalRefreshRestriction } from './native-local-runtime-readers.ts'
 import {
@@ -285,6 +289,7 @@ export function nativeQuotaFailure(
   checkedAt: number,
   previous?: AccountOperationError,
 ): AccountOperationError | undefined {
+  if (certificateErrorCode(error)) return undefined
   const safe = new Error('OAuth quota check failed')
   if (error && typeof error === 'object' && !types.isProxy(error)) {
     for (const key of ['status', 'retryAfter']) {
@@ -555,7 +560,8 @@ function safeError(
 ): AccountOperationError | undefined {
   if (!error) return undefined
   return {
-    message: 'OAuth operation failed',
+    message:
+      savedCertificateErrorReason(error.message) ?? 'OAuth operation failed',
     checkedAt: error.checkedAt,
     nextRetryAt: error.nextRetryAt,
     retryCount: error.retryCount,

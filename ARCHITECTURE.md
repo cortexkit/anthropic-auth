@@ -1,6 +1,6 @@
 # Architecture
 
-anthropic-auth lets coding agents use a Claude Pro, Max or Ultra subscription the way Claude Code does. It signs in with Claude's OAuth flow and keeps the tokens fresh. It reshapes each subscription request into the shape Claude Code 2.1.302 sends, and it spreads sessions across several subscription accounts while respecting their quota. Beyond that, it keeps the provider's prompt cache stable and warm, because on a long session the cached prefix is most of the cost.
+anthropic-auth lets coding agents use a Claude Pro, Max or Ultra subscription the way Claude Code does. It signs in with Claude's OAuth flow and keeps the tokens fresh. It reshapes each subscription request into the shape Claude Code 2.1.358 sends, and it spreads sessions across several subscription accounts while respecting their quota. Beyond that, it keeps the provider's prompt cache stable and warm, because on a long session the cached prefix is most of the cost.
 
 It runs in three hosts and shares one core:
 
@@ -22,7 +22,7 @@ Accounts are kept either in a **local pool** on disk or in the **Claustrum vault
 - **Killswitch / quota floor:** a user-set minimum remaining quota below which an account is refused locally.
 - **Prompt cache, TTL:** Anthropic caches a request prefix for 5 minutes or 1 hour. Changing any byte in the prefix makes everything after it a cache write again.
 - **CacheKeep (keep-warm):** resending a session's last accepted request with `max_tokens: 0` shortly before its cache expires, so an idle session keeps its cache.
-- **Message thread:** Anthropic's `message-threads-2026-08-12` beta. After a full `create` request, later requests send only the new messages and point at the previous response.
+- **Message thread:** Anthropic's `message-threads-2026-08-12` beta. After a full `create` request, later requests (follow-ups) send only the new messages and the billing line, without the rest of the system prompt or the tools, and point at the previous response.
 - **Server-side fallback:** Anthropic's safety fallback (`fallbacks: "default"` with beta `server-side-fallback-2026-07-01`). When a model refuses for safety, Anthropic reruns the request on a fallback model in the same response.
 - **Client fallback round:** a temporary switch to a fallback model after an eligible refusal. Core shares the retry and round policy across OpenCode 1, OpenCode 2 and Pi.
 - **Effort marker:** an empty system message carrying a changed reasoning effort mid-conversation, so the top-level effort (part of the cached prefix) never changes.
@@ -88,6 +88,22 @@ The OAuth order is the same on every host. Only the hook that runs each step dif
 - **Pricing:** OAuth models show zero token prices by default. `cost_zeroing_enabled: false` restores catalogue prices. API-key prices are unchanged.
 - **Command:** `/claude` emits a menu-open event. Without a TUI subscriber it posts no text fallback.
 
+**After a cut reply.** When the connection breaks in the middle of a reply that has shown output, common-auth asks `retrySameAccount` and the host continues the reply in a new request.
+
+- **Same login:** the reply is pinned to the login that showed its first part. Each loss gets a fresh check of that login and a fresh credential, as long as each part brought new output, up to the host's ten retries. A login that is off, signed out, removed, replaced by another account or below the user's own floor ends the turn; nothing else takes over.
+- **Another login:** only a limit that Claude proved used up until a known reset releases the reply, before the next send or when that send gets a 429. The normal routing rules then choose, without the used-up login. If no login is free, the turn ends with the reset time.
+- **Extra usage:** with `use_extra_usage` on, a reply whose login has used up its included limit leaves for a login that still has included room, as a new message would. It stays, on extra usage, in `sticky-balanced` routing, when shared routing named the login, and when no other login has both included room and a usable credential (`limitToLeave` in `v2/source.ts`).
+- **Credential lookup:** when it fails only for a moment (`NativeTransientAccountError`, for example while another process saves the accounts), it is tried again on the same login with short pauses, for about ten seconds. No lock is held in between, and the request's abort signal or shutdown ends a pause at once. After that, and for any other failure, the turn ends.
+
+The hosts differ here:
+
+| Situation | OpenCode 2 | OpenCode 1 and Pi |
+|---|---|---|
+| A reply is cut | The same login goes on, as described above. | The host sends the request again as a new one, and routing may choose any login. |
+| A cut reply from a paid key | Never continued; the turn ends. | The host can send it again. |
+| The connection breaks after the end of the reply | The reply counts as complete. | The same. |
+| The credential lookup fails after a cut | Tried again on the same login for about ten seconds, then the turn ends. | The host retries. |
+
 ### Pi
 
 - **Provider:** `registerProvider('anthropic', …)` with `streamSimple`.
@@ -145,8 +161,10 @@ Modes are `main-first` (default), `fallback-first` and `sticky-balanced` (`routi
 - **Stopping:** OpenCode 1 and Pi pass their abort signal. OpenCode 2's `retry` hook gets none, so `v2/install.ts` gives each running hook its own signal from the hook's first step. `session.execution.interrupted`, a deleted session and anything else that ends the request abort it, whatever the hook is doing at that moment. A stopped hook answers "no retry".
 - **Changed accounts:** after a refusal the offer is rebuilt before every repeated question. A changed offer gets a new request id.
 - **The answer:** silence during a wait never leads to a local choice. A login named after a wait (`endedWait`) is used even if it just refused the request with a 429, or this host has a confirmed refusal, a refusal of its extra usage or a reading at 100% for it. When this host recorded those doesn't matter: a request that left before the reset can be refused after it, and only routing knows when each refused request started and when each limit was reset. Each request takes a login back this way once; the next refusal follows the usual rules. The mark is also set when the logins were only busy. Such an answer promises no newer reading, so at worst one more request is refused. A login that answered 401 or 403 is never taken back, and neither is one whose 429 named no limit but asked for a delay: that delay is waited out first. The mark travels with the choice and its send, never with the session, so no other request passes a limit with it. A login that is missing, disabled, signed out or removed from the request stays unused, and the user's own quota rules apply as they do to an answer without a wait.
+- **Extra usage that ends:** when Claude refuses a send that was on extra usage, the request leaves that login out, but with shared routing it stays in the offer. The `continue` question names the included limit the send had gone past (`passedLimitWindow`), because the refusal need not name it again. Only an answer after a wait brings the login back, once, and that send is not on extra usage. OpenCode 1 always offers every login, so there the same rule only decides whether the answer counts.
 - **Without a wait:** a login that routing names at once, although this host has a used-up included limit on record for it, is used too, on all three hosts and with the same once-per-request bound: a saved reset can finish between a send and its refusal. The just-refused login is taken back only when its refusal proves a used-up limit. A refusal of extra usage still blocks here.
 - **Afterwards:** a served request also ends the records of refused extra usage that cover its model, if it left after them. Otherwise the next step would be refused again.
+- **The text at the end:** it follows routing's last answer. For busy logins it names the concurrent-request limit. For used-up logins (`saved_reset`, or a final `account_limit_exhausted`) it names the usage limit and the earliest reset that Claude gave (`ConfirmedRefusals.earliestReset`). A final answer without a known reset keeps the general text.
 - **Reports:** a wait for a saved reset is reported to Thalamus as `account_limit`, a wait on busy logins is not reported.
 
 **Thalamus billing.** Ordinary model sends and CacheKeep warms report their payer, request kind and token usage on every host. Prime does not emit a session billing report. Thalamus bills Pi fork answers itself.
@@ -159,6 +177,7 @@ Modes are `main-first` (default), `fallback-first` and `sticky-balanced` (`routi
 - **Insula:** in vault mode, quota comes from Insula first. A reading Insula marks as failed upstream is used as-is, without re-polling the endpoint that is refusing.
 - **Ultra:** a successful reading with a weekly window but no 5-hour window means the account has no 5-hour limit.
 - **Writes:** quota is written through common-auth's coalescing pool writer, fenced by account and credential epoch. Stored formats stay readable by the last published release, so a rollback never disables an account.
+- **Unsaved vault usage:** a reading or failed check of a vault login counts before it is saved. A newer record version of the same account doesn't end it, and `sameAccount` decides what the same account is. Another account, a removed login or a newer reading ends it. Profile, auth lineage, Prime counters and backoff resets carry no clock of their own to merge by, so an older record version may not write them.
 
 ## Prompt cache
 
@@ -185,15 +204,17 @@ Modes are `main-first` (default), `fallback-first` and `sticky-balanced` (`routi
 - every earlier message matches its canonical thread-history hash, ignoring protocol `cache_control` annotations;
 - exactly one new assistant reply matches the reply fingerprint the stream recorded.
 
+**What a follow-up sends:** as in Claude Code, `system` holds only the billing line, which changes with every request, and `tools` is left out. Anthropic keeps both from the `create` request. Every other field is sent as on a full request, `tool_choice` included. The comparison above always uses the full request, so a changed system block or tool still starts a new thread. The fields are removed after that decision and before signing, so `cch` and gzip cover the body as sent. Everything else keeps the full request: resends, the refusal-fallback retry, keep-warm and its restart copy. Request dumps show the body as sent.
+
 Anything else sends a full `create` request. Title, summary, compaction, keep-warm, Prime and WebSocket relay requests stay stateless. Each full request inside a session logs one debug line with a fixed reason code (for example `reply_changed` or `identity_changed`) and no content.
 
 **Full-after-thread cache boundary:** after at least one continuation has been accepted since the last full request, a new full request may reuse that full request's last message marker, including one nested inside a tool result. Core retains only the marker's position, lifetime, accepted time and hashes of its prefix and account/credential identity. The prefix, beta list and speed must still match, and the entry must not have expired. The marker replaces one other marker, never exceeding four. In `hybrid` on OpenCode it is the system/lookback marker. In `explicit` on OpenCode, or whenever the host's own markers stand, it is the first marked system block: hosts usually mark a later system block too, whose entry covers the first one, and the tools marker survives any change of the system prompt. On Pi it is the system marker. It cannot replace a refusal-fallback return marker. If no slot is offered, Core skips the prefix hash and body clone. Every failed condition leaves the ordinary full body untouched and logs one content-free tail reason such as `prefix_changed`, `slot_taken` or `layout_unrecordable`. A create directly after a create, and a session that has only sent stateless requests, never gets this extra boundary.
 
 All three hosts persist the full-after-thread cache-boundary metadata across restarts. A restart does not preserve a live continuation anchor.
 
-**Wire safety:** 1-hour markers must precede every 5-minute marker. Core checks the final continuation after restoring fixed fields and budgeting message markers; invalid order falls back to the untouched full request rather than repairing the accepted fixed fields. Every accepted create records the fingerprint and last message marker from the body actually sent. Fixed annotation layouts must be recordable before a tail marker can replace another marker.
+**Wire safety:** 1-hour markers must precede every 5-minute marker, across the whole thread. Anthropic counts the markers on the created system prompt and tools again on every follow-up, although the follow-up doesn't send them. So Core budgets and checks the continuation while it still has them, and also refuses a 1-hour marker once the thread has sent a 5-minute one; invalid order falls back to the untouched full request rather than repairing the accepted fixed fields. Every accepted create records the fingerprint and last message marker from the body actually sent. Fixed annotation layouts must be recordable before a tail marker can replace another marker. `thread-cache-markers.ts` remembers the left-out markers, so billing reports, cache touches and cache diagnostics still see the lifetimes that apply to a follow-up.
 
-**Recovery:** if Anthropic rejects a continue, the plugin resends once with the full conversation as a new thread. If that create is rejected for using threads, it resends once more statelessly and turns threads off for that account until restart. Removing the thread beta for that last retry changes the cache-prefix identity, so the retry keeps the ordinary full body's cache markers. A thread problem never reaches the user as an error when a stateless send would work.
+**Recovery:** if Anthropic rejects a continue, with a thread error code or with a 400 that names `system`, `tools` or `tool_choice`, the plugin resends once with the full conversation as a new thread. If that create is rejected for using threads, it resends once more statelessly and turns threads off for that account until restart. Removing the thread beta for that last retry changes the cache-prefix identity, so the retry keeps the ordinary full body's cache markers. A thread problem never reaches the user as an error when a stateless send would work.
 
 ## Content-filter fallback
 
@@ -225,13 +246,13 @@ OpenCode 2 watches its config folder, so OpenCode's machine-written state moves 
 
 - **Requests never wait on bookkeeping.** Quota, lastUsed, metadata, sidebar and keep-warm writes are detached. A request proceeds, or refuses only for a real reason (custody, auth, quota policy).
 - **Locks:** cross-process writes use common-auth file locks. On Linux and macOS a lock file is published atomically with its owner record. A served response never holds the vault roster lock while waiting on another lock. Locks that guard credential refresh or custody change only with OAIAUTH's approval.
-- **Shutdown:** disposal drains bookkeeping, cancels lock waits still pending after a one-second grace, and closes vault connections. Work on a runtime shared with other plugin instances is cancelled only when that shared runtime itself closes.
+- **Shutdown:** disposal drains bookkeeping, cancels lock waits still pending after a one-second grace, and closes vault connections. Within the same second, the runtime lets account writes that are already running finish and release their locks. Keep-warm has one second for all of its shutdown work: after 750 ms it drops warm state that isn't saved yet and uses the rest to release its claims. Work on a runtime shared with other plugin instances is cancelled only when that shared runtime itself closes.
 
 ## Failure handling
 
 - **Parse failures:** request bodies that can't be parsed pass through unchanged. Structural history errors and effort-plan mismatches refuse locally with a non-retryable 400, before cache shaping, signing, dumping or sending.
 - **Stream errors:** a transient `api_error` inside a 200 SSE stream becomes a connection-reset error, so the host retries it instead of storing it.
-- **Redaction:** logs, sidebar state, RPC and menus never carry tokens, raw provider bodies or prompt text. Errors use fixed messages and a fixed set of error codes.
+- **Redaction:** logs, sidebar state, RPC and menus never carry tokens, raw provider bodies or prompt text. Errors use fixed messages and a fixed set of error codes. On OpenCode 2, `v2/installer-log.ts` applies this to the lines that common-auth's installer logs.
 - **Dumps:** request `.body.json` files contain the outgoing request body and can contain prompts and tool content. Response `.response.json` files keep an allowlisted summary without response text. `OPENCODE_ANTHROPIC_AUTH_DUMP_DIR` overrides the [default per-user folder](docs/transports.md#diagnostics-and-dumps), `<data>/cortexkit/anthropic-auth/dumps/`.
 - **Logging:** on Linux, `opencode-anthropic-auth.log` goes in the state root, because every account on the computer shares the temp folder. Elsewhere it goes in the temp folder. `OPENCODE_ANTHROPIC_AUTH_LOG_FILE` overrides it.
 

@@ -1,5 +1,5 @@
 /**
- * Request-body gzip as Claude Code 2.1.302 sends it.
+ * Request-body gzip as Claude Code 2.1.358 sends it.
  *
  * Claude Code gzips a request body of at least 4,096 characters when it talks
  * straight to api.anthropic.com. Before compressing it resets `cch`, the

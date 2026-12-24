@@ -14,6 +14,7 @@ import {
   THINKING_BINDING_CONTROLS_BETA,
 } from '@cortexkit/anthropic-auth-core'
 import type { OpenCode2HookContext } from '@cortexkit/common-auth/opencode2'
+import * as opencode2 from '@cortexkit/common-auth/opencode2'
 import {
   isPlaceholderCredential,
   placeholderSecret,
@@ -1696,4 +1697,287 @@ test('hosted OC2 activation awaits and tolerates probe-client close rejection', 
     if (previous === undefined) delete globals[key]
     else globals[key] = previous
   }
+})
+
+describe('the OpenCode 2 retry hook names no request kind', () => {
+  type Kind = 'primary' | 'compaction'
+  type InstallArgs = Parameters<typeof opencode2.installOpenCode2Auth>
+  type Adapter = InstallArgs[1]
+  type RetryDraft = SessionHooks['retry']
+
+  /**
+   * Replaces common-auth's hooks, so that a test decides when the retry hook
+   * calls the adapter, for which kind, or that it never does.
+   */
+  async function standIn() {
+    const hooks = new Hooks()
+    const choices: { kind: string; id?: string; stopped: boolean }[] = []
+    const ended: string[] = []
+    let adapter: Adapter | undefined
+    let onRetry: (draft: RetryDraft) => Promise<void> = async () => {}
+    let sends = 0
+    const scopeFor = (kind: Kind) => ({
+      providerID: scope.model.providerID,
+      modelID: scope.model.id,
+      sessionID: scope.sessionID,
+      agent: scope.agent,
+      kind,
+    })
+    type Attempt = Parameters<NonNullable<Adapter['onAttemptEnd']>>[0]
+    const open = new Map<string, Attempt>()
+    const install = spyOn(opencode2, 'installOpenCode2Auth').mockImplementation(
+      (async (ctx: InstallArgs[0], installed: InstallArgs[1]) => {
+        adapter = installed
+        await ctx.session.hook('http.request', async (draft) => {
+          const requested = scopeFor(draft.kind as Kind)
+          const accountId = await installed.chooseAccount({
+            ...requested,
+            phase: 'request',
+          })
+          if (typeof accountId !== 'string') throw new Error('No account')
+          const prepared = await installed.accountHeaders({
+            ...requested,
+            accountId,
+          })
+          const attempt = {
+            ...requested,
+            accountId,
+            attemptId: `attempt-${++sends}`,
+            transport: 'http',
+            data: 'attempt' in prepared ? prepared.attempt : undefined,
+          } as Attempt
+          open.set(draft.kind, attempt)
+          await installed.rewriteRequest?.({
+            ...requested,
+            accountId,
+            attempt,
+            request: draft.request,
+          })
+        })
+        await ctx.session.hook('retry', (draft) => onRetry(draft))
+        return {
+          dispose: async () => {},
+          forgetSession: () => {},
+        }
+      }) as unknown as typeof opencode2.installOpenCode2Auth,
+    )
+    const events = Promise.withResolvers<void>()
+    const idle = Promise.withResolvers<void>()
+    const native = await installNativeAnthropic(
+      {
+        session: hooks,
+        event: {
+          subscribe: async function* (options?: {
+            types?: readonly string[]
+            signal?: AbortSignal
+          }) {
+            if (!options?.types?.includes('session.idle')) return
+            const aborted = new Promise<void>((resolve) =>
+              options.signal?.addEventListener('abort', () => resolve(), {
+                once: true,
+              }),
+            )
+            await Promise.race([events.promise, aborted])
+            if (options.signal?.aborted) return
+            yield { type: 'session.idle', data: { sessionID } }
+            idle.resolve()
+          } as NonNullable<OpenCode2HookContext['event']>['subscribe'],
+        },
+      },
+      {
+        source: source({
+          chooseAccount: (input, id) => {
+            choices.push({
+              kind: input.kind,
+              id,
+              stopped: input.signal?.aborted ?? false,
+            })
+            return 'main'
+          },
+          endRequest: (_, id) => void ended.push(id),
+        }),
+      },
+      { credential: preparedAnthropicCredential },
+    ).finally(() => install.mockRestore())
+    const installed = adapter
+    if (!installed) throw new Error('The stand-in was not installed')
+    return {
+      native,
+      choices,
+      ended,
+      choose: (kind: Kind) =>
+        installed.chooseAccount({ ...scopeFor(kind), phase: 'retry' }),
+      onRetry(run: typeof onRetry) {
+        onRetry = run
+      },
+      /** Sends a request and returns the id its login was chosen for. */
+      async send(kind: Kind) {
+        await hooks.run('http.request', {
+          ...scope,
+          kind,
+          request: request(),
+        } as SessionHooks['http.request'])
+        const id = choices.at(-1)?.id
+        if (id === undefined) throw new Error('The send named no request')
+        return id
+      },
+      async fail(kind: Kind, how: 'status' | 'broken' | 'cancelled') {
+        const attempt = open.get(kind)
+        if (!attempt) throw new Error(`No ${kind} attempt`)
+        await installed.onAttemptEnd?.(
+          attempt,
+          how === 'status'
+            ? { status: 529, outputStarted: false }
+            : {
+                status: 200,
+                outputStarted: true,
+                error: {
+                  reason: how === 'broken' ? 'failed' : 'cancelled',
+                  message: how,
+                },
+              },
+        )
+      },
+      async retry(retry: boolean) {
+        const draft: RetryDraft = {
+          sessionID: scope.sessionID,
+          agent: scope.agent,
+          model: scope.model,
+          attempt: 1,
+          error: { type: 'unknown', message: 'refused' },
+          decision: retry ? { retry: true, delay: 10 } : { retry: false },
+        }
+        await hooks.run('retry', draft)
+        return draft.decision
+      },
+      async goIdle() {
+        events.resolve()
+        await idle.promise
+      },
+    }
+  }
+
+  test.each([
+    ['status', 'compaction'],
+    ['broken', 'compaction'],
+    ['cancelled', 'primary'],
+  ] as const)(
+    'without a word from common-auth, a compaction that ended as %s next to a healthy task gives the retry to the %s',
+    async (how, retried) => {
+      const f = await standIn()
+      try {
+        const task = await f.send('primary')
+        const compaction = await f.send('compaction')
+        await f.fail('compaction', how)
+        await f.retry(true)
+        expect([await f.send('primary'), await f.send('compaction')]).toEqual(
+          retried === 'compaction'
+            ? [expect.not.stringMatching(task), compaction]
+            : [task, expect.not.stringMatching(compaction)],
+        )
+      } finally {
+        await f.native.dispose()
+      }
+    },
+  )
+
+  test('a compaction sent again after a failure no longer counts as failed', async () => {
+    const f = await standIn()
+    try {
+      const task = await f.send('primary')
+      const compaction = await f.send('compaction')
+      await f.fail('compaction', 'status')
+      await f.retry(true)
+      expect(await f.send('compaction')).toBe(compaction)
+      await f.retry(true)
+      expect(await f.send('primary')).toBe(task)
+    } finally {
+      await f.native.dispose()
+    }
+  })
+
+  test('a second hook is about the request whose hook is not running yet', async () => {
+    const f = await standIn()
+    try {
+      const task = await f.send('primary')
+      const compaction = await f.send('compaction')
+      const release = Promise.withResolvers<void>()
+      f.onRetry(() => release.promise)
+      const first = f.retry(true)
+      f.onRetry(async () => {})
+      await f.retry(true)
+      release.resolve()
+      await first
+      expect(await f.send('compaction')).toBe(compaction)
+      expect(await f.send('primary')).toBe(task)
+      expect(f.ended).toEqual([])
+    } finally {
+      await f.native.dispose()
+    }
+  })
+
+  test('common-auth moves the hook to the compaction, and the end of the wrongly guessed task does not stop it', async () => {
+    const f = await standIn()
+    try {
+      const compaction = await f.send('compaction')
+      const task = await f.send('primary')
+      const decided = Promise.withResolvers<void>()
+      f.onRetry(async () => {
+        await decided.promise
+        expect(await f.choose('compaction')).toBe('main')
+      })
+      // Neither is known to have failed, so the task is the first guess.
+      const retry = f.retry(true)
+      await f.goIdle()
+      expect(f.ended).toEqual([task])
+      decided.resolve()
+      expect(await retry).toMatchObject({ retry: true })
+      expect(f.choices.at(-1)).toEqual({
+        kind: 'compaction',
+        id: compaction,
+        stopped: false,
+      })
+      expect(await f.send('compaction')).toBe(compaction)
+      expect(await f.send('primary')).not.toBe(task)
+    } finally {
+      await f.native.dispose()
+    }
+  })
+
+  test('a declined retry that common-auth decided for the compaction ends only the compaction', async () => {
+    const f = await standIn()
+    try {
+      await f.send('primary')
+      const compaction = await f.send('compaction')
+      f.onRetry(async () => void (await f.choose('compaction')))
+      expect(await f.retry(false)).toEqual({ retry: false })
+      expect(f.ended).toEqual([compaction])
+    } finally {
+      await f.native.dispose()
+    }
+  })
+
+  test('a compaction that ended before common-auth named it stops the hook', async () => {
+    const f = await standIn()
+    try {
+      const task = await f.send('primary')
+      const compaction = await f.send('compaction')
+      const decided = Promise.withResolvers<void>()
+      f.onRetry(async () => {
+        await decided.promise
+        await f.choose('compaction')
+      })
+      const retry = f.retry(true)
+      const next = await f.send('compaction')
+      expect(next).not.toBe(compaction)
+      decided.resolve()
+      expect(await retry).toEqual({ retry: false })
+      expect(f.ended).toEqual([compaction])
+      // The newer compaction and the task keep their records.
+      expect(await f.send('primary')).not.toBe(task)
+      expect(f.ended).toEqual([compaction, task])
+    } finally {
+      await f.native.dispose()
+    }
+  })
 })

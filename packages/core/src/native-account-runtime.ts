@@ -139,7 +139,12 @@ import {
   resolveLocalRoutingDestination,
   stateLayoutOfPaths,
 } from './pool-paths.ts'
-import { createNativePoolStore, nativePoolStoreLocks } from './pool-store.ts'
+import {
+  createNativePoolStore,
+  nativePoolStoreLocks,
+  settleNativePoolWrites,
+  trackNativePoolWrite,
+} from './pool-store.ts'
 import { joinQuota } from './quota-join.ts'
 import {
   QuotaRefreshDeferred,
@@ -391,6 +396,7 @@ export interface NativeAccountRuntime {
 }
 
 const sharedAccounts = new NativeRuntimeRegistry<NativeAccountRuntime>()
+const POOL_WRITE_CLOSE_GRACE_MS = 1_000
 
 /** Host instances own leases, while stores and the vault connection live until the last release. */
 export function acquireNativeAccountRuntime(
@@ -740,7 +746,7 @@ function buildNativeAccountRuntime(
     const [config, state] = nativePoolStoreLocks(paths)
     const unchanged = new NativeRuntimeError('publication-refused')
     try {
-      return await withLock(
+      const write = withLock(
         config.path,
         {
           ...POOL_LOCK_DEFAULTS,
@@ -797,6 +803,7 @@ function buildNativeAccountRuntime(
             },
           ),
       )
+      return await trackNativePoolWrite(paths.state, write)
     } catch (error) {
       if (error === unchanged) return true
       if (
@@ -978,6 +985,11 @@ function buildNativeAccountRuntime(
     }
     const selectedPaths = mode === 'claustrum' ? vaultPaths : paths
     const selectedStore = mode === 'claustrum' ? vaultStore : store
+    // Failed checks leave these when they are saved, so take them before the
+    // file is read; see holdQuotaFailures.
+    if (mode === 'local') discardExpiredLocalQuotaErrors()
+    const localQuotaErrors = new Map(pendingLocalQuotaErrors)
+    const vaultQuotaFailure = vault.holdQuotaFailures()
     const [read, settings, metadata] = await Promise.all([
       readNativePool(selectedStore.read()),
       readNativePoolSettings(selectedStore.readSettings()),
@@ -1024,7 +1036,6 @@ function buildNativeAccountRuntime(
     check()
     const primaryPin = nativeVaultPrimaryPin(snapshot.settings)
     const primaryRouteId = nativeVaultPrimaryRow(roster, primaryPin)?.routeId
-    if (mode === 'local') discardExpiredLocalQuotaErrors()
     for (const account of snapshot.accounts) {
       const lineage =
         mode === 'local'
@@ -1046,9 +1057,11 @@ function buildNativeAccountRuntime(
       const vaultRouteId = account.id === 'main' ? primaryRouteId : account.id
       const heldError =
         mode === 'local'
-          ? lineage && pendingLocalQuotaErrors.get(lineage)
+          ? lineage &&
+            (pendingLocalQuotaErrors.get(lineage) ??
+              localQuotaErrors.get(lineage))
           : vaultRouteId
-            ? vault.pendingQuotaFailure(
+            ? vaultQuotaFailure(
                 vaultRouteId,
                 account.credentialId,
                 account.accountIdentity,
@@ -1532,6 +1545,7 @@ function buildNativeAccountRuntime(
               input.observation.status === 'failed' &&
               failure?.kind === 'provider' &&
               failure.classification === 'transient' &&
+              !failure.certificateCode &&
               failure.status !== 429 &&
               !input.observation.persisted &&
               !input.observation.committed &&
@@ -2357,6 +2371,7 @@ function buildNativeAccountRuntime(
     },
     close() {
       if (closing) return closing
+      const deadline = performance.now() + POOL_WRITE_CLOSE_GRACE_MS
       const draining = Promise.all([
         runtimeSettings.close(),
         quotaPublications.close(),
@@ -2369,9 +2384,17 @@ function buildNativeAccountRuntime(
         .finally(() => Promise.all([store.close(), vaultStore.close()]))
         .then(() => {})
         .finally(() => {
+          // From here on no new token refresh contacts Claude. Those that
+          // already did must save the new token and release their locks.
           shutdown.abort(new NativeCustodyError('closed'))
           metadataPublications.release()
         })
+        .finally(() =>
+          settleNativePoolWrites(
+            [paths.state, vaultPaths.state],
+            deadline - performance.now(),
+          ),
+        )
       return closing
     },
   }

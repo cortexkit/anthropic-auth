@@ -1436,9 +1436,7 @@ describe('full-tail state and wire invariants', () => {
         variant === 'same lifetime' ? 'continue' : 'create',
       )
       if (prepared.decision.type === 'continue')
-        expect(JSON.stringify(prepared.body.system)).toBe(
-          JSON.stringify(full.body.system),
-        )
+        expect(prepared.body).not.toHaveProperty('system')
     },
   )
 
@@ -1470,7 +1468,7 @@ describe('full-tail state and wire invariants', () => {
   })
 
   test.each(['block keys', 'control keys', 'restored control keys'] as const)(
-    'accepted fixed wire preserves %s',
+    'accepted fixed layout is restored for the comparison with %s',
     (variant) => {
       const first = initial()
       first.body.system = [
@@ -1489,9 +1487,7 @@ describe('full-tail state and wire invariants', () => {
         delete (request.body.system as Block[])[0]!.cache_control
       const prepared = tracker.prepare(request)
       expect(prepared.decision.type).toBe('continue')
-      expect(JSON.stringify(prepared.body.system)).toBe(
-        JSON.stringify(first.body.system),
-      )
+      expect(prepared.body).not.toHaveProperty('system')
     },
   )
 

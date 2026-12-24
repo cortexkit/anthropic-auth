@@ -7,6 +7,7 @@ import {
   type CacheKeepTarget,
   CacheKeepWarmRefusal,
   cacheKeepAccountMatches,
+  closeCacheKeepInTime,
   isCacheKeepSubagentsEnabled,
   localMessageThreadCredential,
   logger,
@@ -257,13 +258,11 @@ export function adoptCacheKeepRestart(storageId: string, lease: Lease) {
       if (target.cacheExpiresAt <= lease.now())
         throw new CacheKeepWarmRefusal('expired')
     },
-    async dispose() {
+    /** `finish` runs last, within the same time limit. */
+    async dispose(finish?: () => Promise<void>) {
       if (!shared.leases.delete(lease)) return
       shared.closing++
-      try {
-        await lease.manager.dispose()
-        const loading = shared.loading
-        await loading
+      const disown = () => {
         let released = false
         for (const [hash, owner] of shared.owners) {
           if (owner !== lease) continue
@@ -271,15 +270,41 @@ export function adoptCacheKeepRestart(storageId: string, lease: Lease) {
           shared.restored.delete(hash)
           released = true
         }
-        await shared.store.drain()
-        await shared.store.releaseClaims((hash) => !shared.owners.has(hash))
-        if ((released || loading) && shared.leases.size > 0)
-          await restore(shared)
-      } finally {
-        shared.closing--
-        if (shared.leases.size === 0 && shared.closing === 0)
-          slots.delete(storageId)
+        return released
       }
+      const releaseClaims = () =>
+        shared.store.releaseClaims((hash) => !shared.owners.has(hash))
+      const work = (async () => {
+        try {
+          // Begin saving at once, so a slow last warm doesn't use up the time.
+          const saving = shared.store.drain()
+          await lease.manager.dispose()
+          const loading = shared.loading
+          await loading
+          await saving
+          const released = disown()
+          await shared.store.drain()
+          await releaseClaims()
+          if ((released || loading) && shared.leases.size > 0)
+            await restore(shared)
+        } finally {
+          shared.closing--
+          if (shared.leases.size === 0 && shared.closing === 0)
+            slots.delete(storageId)
+        }
+        await finish?.()
+      })()
+      await closeCacheKeepInTime(work, async () => {
+        // Another open project still uses the store, so its work goes on.
+        if (shared.leases.size > 0) return
+        disown()
+        // The first plugin version loaded in this process created the store.
+        // Older versions have no abandonWrites.
+        shared.store.abandonWrites?.()
+        // Release claims first: the manager or the scan may be what hangs.
+        await releaseClaims()
+        await work
+      })
     },
   }
 }

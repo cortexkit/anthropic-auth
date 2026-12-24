@@ -203,6 +203,8 @@ const ERROR_FIELD_VALUES = {
     'ENOTEMPTY',
     'EBUSY',
     'ETIMEDOUT',
+    'ConnectionRefused',
+    'FailedToOpenSocket',
     'ECONNREFUSED',
     'ECONNRESET',
     'ECANCELED',

@@ -401,7 +401,8 @@ function expectOnlyVaultToken(
 async function waitFor(
   predicate: () => boolean,
   message: string,
-  attempts = 50,
+  // A slow CI machine can need more than half a second for one roster round.
+  attempts = 400,
 ) {
   for (let attempt = 0; attempt < attempts; attempt++) {
     // Stop polling once teardown has cancelled this body.

@@ -56,6 +56,7 @@ import {
 import { createNativePoolStore } from '../pool-store.ts'
 import { resolveSettingsPaths } from '../settings-paths.ts'
 import { tokenFingerprint } from '../token-fingerprint.ts'
+import { noVaultPaths } from './no-vault-paths.ts'
 import { createTestLifetimeSuite } from './test-lifetime.ts'
 
 const { test, deferCleanup, gate, trackDetached } = createTestLifetimeSuite()
@@ -83,7 +84,7 @@ async function fixture(
     hostAuthPath: join(root, 'host-auth.json'),
     routingSourcePath: join(root, 'legacy-routing.json'),
     routingDestinationPath: join(root, 'native-routing.json'),
-    env: {},
+    env: { ...noVaultPaths },
     processFence: async () => {},
     removePiAnthropicAuth: true,
   }
@@ -261,7 +262,7 @@ for (const binding of ['matching', 'mismatched', 'conflicting full hash']) {
     const runtime = createNativeAccountRuntime({
       paths: f.paths,
       host: 'opencode',
-      vault: { env: {} },
+      vault: { env: { ...noVaultPaths } },
       local: {
         now: () => now,
         refreshToken: async () => {
@@ -322,7 +323,7 @@ test('empty-init publishes only authority and repeats byte-identically after nat
   const runtime = createNativeAccountRuntime({
     paths: f.paths,
     host: 'opencode',
-    vault: { env: {} },
+    vault: { env: { ...noVaultPaths } },
     local: {
       resolveIdentity: async () => ({
         deviceId: 'synthetic-device',
@@ -1169,7 +1170,7 @@ test('crash after the first v5 building write blocks login and empty-init public
   const runtime = createNativeAccountRuntime({
     paths: f.paths,
     host: 'opencode',
-    vault: { env: {} },
+    vault: { env: { ...noVaultPaths } },
   })
   deferCleanup(() => runtime.close())
   await expectRefusal(
@@ -1254,7 +1255,7 @@ test('snapshot predicate accepts a new local OAuth login and rejects every non-s
           '00000000-0000-4000-8000-000000000001' as ProviderAccountUuid,
       }),
     },
-    vault: { env: {} },
+    vault: { env: { ...noVaultPaths } },
   })
   deferCleanup(() => runtime.close())
   await runtime.loginOAuth({
@@ -1566,7 +1567,7 @@ test('prepared host-replacement recovery refuses public descriptor, epoch, ident
           'native-readd',
           'before-write',
         ],
-        { stdout: 'pipe', stderr: 'pipe' },
+        { env: process.env, stdout: 'pipe', stderr: 'pipe' },
       )
       deferCleanup(async () => {
         if (child.exitCode === null) child.kill()
@@ -2025,7 +2026,7 @@ for (const [point, host] of crashCases)
         point,
         host,
       ],
-      { stdout: 'pipe', stderr: 'pipe' },
+      { env: process.env, stdout: 'pipe', stderr: 'pipe' },
     )
     deferCleanup(async () => {
       if (child.exitCode === null) child.kill()

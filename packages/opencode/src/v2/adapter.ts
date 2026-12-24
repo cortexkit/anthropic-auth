@@ -443,6 +443,16 @@ export interface NativeAnthropicAttemptOutcome extends AttemptOutcome {
 }
 
 /**
+ * `pinnedAccountId` names the login that showed the first part of a cut reply
+ * that this request asks for again; any other login's answer ends the turn. It
+ * is missing once that login has answered with a limit marked `exhausted`.
+ * common-auth sets it from 0.78.0 on.
+ */
+export type AccountChoiceInput = ChooseAccountInput & {
+  readonly pinnedAccountId?: string
+}
+
+/**
  * The Core-owned source of accounts and policy. Every member is a function
  * property, so under `strictFunctionTypes` a callback that accepts less than
  * the adapter passes it is rejected at compile time.
@@ -461,7 +471,7 @@ export interface NativeAnthropicSource<Q, P> {
    * A source can explain an undefined choice with a fixed local message.
    */
   readonly chooseAccount: (
-    input: ChooseAccountInput,
+    input: AccountChoiceInput,
     hostRequestId?: string,
     canAnswerLocalLimit?: boolean,
     explainNoAccount?: (message: string) => void,
@@ -1917,8 +1927,11 @@ export function createNativeAnthropicAdapter<Q, P>(
             body: finalBody,
             refusalFallbackMode,
             ...(identity ? { identity } : {}),
+            // A keep-warm request replays a conversation request, so it goes
+            // out with the same class and betas, as on OpenCode 1 and Pi.
             requestClass:
-              attempt.kind !== 'primary' || isAuxiliaryAgent(attempt.agent)
+              attempt.agent !== 'cachekeep' &&
+              (attempt.kind !== 'primary' || isAuxiliaryAgent(attempt.agent))
                 ? 'auxiliary'
                 : 'main',
           })
@@ -3973,6 +3986,9 @@ export function createNativeAnthropicAdapter<Q, P>(
       const type = typeof parsed.type === 'string' ? parsed.type : event
       // Mark output at the first text, thinking or tool block so a later
       // quota error cannot trigger account migration and replay that output.
+      // An empty block counts too. Hidden thinking can take minutes before any
+      // visible text, and a connection lost in that time must still let the
+      // reply go on. The host's retry limit bounds how often that happens.
       if (type === 'content_block_start' || type === 'content_block_delta') {
         return { outputStarted: true }
       }

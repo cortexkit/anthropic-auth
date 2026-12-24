@@ -65,6 +65,7 @@ import { effectiveRelayStatus, effectiveRelayTransport } from '../relay.ts'
 import { StickySessionRouter } from '../sticky-routing.ts'
 import { initializeNativeTestAuthority } from './native-authority-fixture.ts'
 import { holdNativeRelayLock } from './native-relay-lock-fixture.ts'
+import { noVaultPaths } from './no-vault-paths.ts'
 import { createTestLifetimeSuite } from './test-lifetime.ts'
 
 const { test, deferCleanup, gate, trackDetached } = createTestLifetimeSuite()
@@ -773,7 +774,7 @@ async function fixture(
   if (initialization === 'empty-init') {
     await publishNativeEmptyInit({
       paths,
-      env: {},
+      env: { ...noVaultPaths },
       routingDestinationPath: resolveLocalRoutingDestination(
         'opencode',
         paths,
@@ -2677,7 +2678,7 @@ test('cross-process remove and readd same native route and UUID creates new Prim
     console.log('removed existing native route through public store');
   `,
     ],
-    { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+    { env: process.env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
   )
   const stdout = new Response(child.stdout).text()
   const stderr = new Response(child.stderr).text()

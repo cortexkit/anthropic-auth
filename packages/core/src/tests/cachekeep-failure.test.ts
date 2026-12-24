@@ -21,6 +21,8 @@ test.each([
     }),
   ],
   ['UND_ERR_SOCKET', { code: 'UND_ERR_SOCKET', message: 'SECRET' }],
+  ['ConnectionRefused', { code: 'ConnectionRefused', message: 'SECRET' }],
+  ['FailedToOpenSocket', { code: 'FailedToOpenSocket', message: 'SECRET' }],
   ['unknown', { code: 'UND_ERR_SECRET', name: 'SECRET', message: 'SECRET' }],
   ['unknown', new Error('SECRET ECONNRESET AbortError')],
 ] as const)(

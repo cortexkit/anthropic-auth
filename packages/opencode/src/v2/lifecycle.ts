@@ -60,8 +60,8 @@ export function startNativeAnthropicLifecycle(
                 ...(quota?.scoped ?? []).map((window) => window.checkedAt),
               )
         const due = Date.now() - checkedAt >= interval
-        // Each quota reading or failure is bound to the credential version
-        // used for its request, so a late result cannot affect a newer login.
+        // Each quota reading or failure is bound to the login and account of
+        // its request, so a late result cannot affect another account.
         if (due || vault)
           await runtime
             .fetchQuota(

@@ -91,11 +91,15 @@ type Step = (
 function script() {
   const queue: Step[] = []
   const primary: CapturedAnthropicRequest[] = []
+  // Like Anthropic, keep the tools of the request that created the thread.
+  // Follow-ups don't repeat them, but a step still needs a tool name to call.
+  let tools: unknown
   const server = new MockAnthropicServer({
     respond(body, request) {
       primary.push(request)
+      tools = body.tools ?? tools
       const next = queue.shift()
-      if (next) return next(body, request)
+      if (next) return next({ ...body, tools }, request)
       return Response.json(
         {
           error: {

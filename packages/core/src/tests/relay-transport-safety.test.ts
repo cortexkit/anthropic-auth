@@ -3,6 +3,7 @@
 // session that keeps using the relay URL or token it was created with.
 import { afterEach, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
+import { certificateErrorCode } from '../error-summary.ts'
 import {
   RELAY_PROXY_REFUSAL,
   type RelayConfig,
@@ -90,6 +91,59 @@ async function send(
 function startProxy() {
   // An address nothing listens on: the proxy must never be reached.
   process.env.HTTP_PROXY = 'http://127.0.0.1:9'
+}
+
+for (const exposesCode of [true, false]) {
+  for (const fallbackToDirect of [true, false]) {
+    test(`relay TLS failure (WebSocket exposes code: ${exposesCode}, direct fallback: ${fallbackToDirect})`, async () => {
+      clearProxy()
+      const originalSocket = globalThis.WebSocket
+      const originalFetch = globalThis.fetch
+      const attempts: string[] = []
+      const code = 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'
+      const certificate = Object.assign(new Error('private relay address'), {
+        code,
+      })
+      globalThis.WebSocket = class extends EventTarget {
+        constructor() {
+          super()
+          attempts.push('websocket')
+          queueMicrotask(() =>
+            this.dispatchEvent(
+              new ErrorEvent('error', {
+                error: exposesCode ? certificate : new TypeError(),
+              }),
+            ),
+          )
+        }
+        close() {}
+      } as unknown as typeof WebSocket
+      globalThis.fetch = Object.assign(
+        async () => {
+          attempts.push('https')
+          throw new TypeError('fetch failed', { cause: certificate })
+        },
+        { preconnect: originalFetch.preconnect },
+      )
+      try {
+        const result = await send(
+          config('wss://relay.invalid', {
+            transport: 'websocket',
+            fallbackToDirect,
+          }),
+        ).catch((error: unknown) => error)
+        expect(attempts).toEqual(
+          exposesCode ? ['websocket'] : ['websocket', 'https'],
+        )
+        if (fallbackToDirect)
+          expect(result).toEqual({ text: 'direct', direct: ['direct'] })
+        else expect(certificateErrorCode(result)).toBe(code)
+      } finally {
+        globalThis.WebSocket = originalSocket
+        globalThis.fetch = originalFetch
+      }
+    })
+  }
 }
 
 test('a plain relay URL counts as proxied exactly when a proxy setting would carry it', () => {

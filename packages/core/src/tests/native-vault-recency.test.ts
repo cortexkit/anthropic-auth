@@ -480,18 +480,18 @@ async function fixtureWithRuntimeDeadline(extraRows: readonly Row[] = []) {
         restore()
       }
     },
-    async timeout(): Promise<unknown> {
+    async timeout(
+      patch: NativeAccountMetadataPatch = {
+        lastUsed: now + 5,
+        lastQuotaRefreshError: quotaFailure(429),
+      },
+    ): Promise<unknown> {
       jump = true
       try {
-        return await runtime
-          .publish(receipt, {
-            lastUsed: now + 5,
-            lastQuotaRefreshError: quotaFailure(429),
-          })
-          .then(
-            () => undefined,
-            (error: unknown) => error,
-          )
+        return await runtime.publish(receipt, patch).then(
+          () => undefined,
+          (error: unknown) => error,
+        )
       } finally {
         restore()
       }
@@ -526,10 +526,10 @@ test('vault publication batch isolates the held failure and retry by account', a
   expect(receipt.recordVersion).toBe(t.receipt.recordVersion)
   expect(await t.timeout()).toMatchObject({ code: 'runtime-busy' })
   expect(
-    t.runtime.pendingQuotaFailure(main.routeId, t.receipt.credentialId, uuid),
+    t.runtime.holdQuotaFailures()(main.routeId, t.receipt.credentialId, uuid),
   ).toMatchObject({ status: 429 })
   expect(
-    t.runtime.pendingQuotaFailure(other.routeId, receipt.credentialId, uuid2),
+    t.runtime.holdQuotaFailures()(other.routeId, receipt.credentialId, uuid2),
   ).toBeUndefined()
 
   await t.lock.release()
@@ -657,7 +657,7 @@ test('vault publication batch exposes the newest held quota failure before writi
     const queued = Promise.all(publications)
     trackDetached(queued)
     expect(
-      f.runtime.pendingQuotaFailure(routeId, receipt.credentialId, uuid),
+      f.runtime.holdQuotaFailures()(routeId, receipt.credentialId, uuid),
     ).toMatchObject({ checkedAt: now + 100, status: 429 })
     held.release()
     expect(await inFlight).toBe(true)
@@ -683,9 +683,25 @@ test('a vault usage lock deadline reports runtime-busy and does not report an I/
   ])
 })
 
-test('a superseded vault usage retry stops without acquiring the runtime lock', async () => {
+test('a superseded vault usage retry still saves a failed check', async () => {
   const t = await fixtureWithRuntimeDeadline()
   expect(await t.timeout()).toBeInstanceOf(NativeRuntimeError)
+  await t.f.advance(2, t.runtime)
+  expect((await t.runtime.authorize('main')).recordVersion).toBe(2)
+  await t.lock.release()
+  t.clock.run(2_000)
+  await t.runtime.quotaObservations.drain()
+  expect(await runtimeEntry(t.f)).toMatchObject({
+    lastUsed: now + 5,
+    lastQuotaRefreshError: { status: 429 },
+  })
+})
+
+test('a superseded retry of only a last use stops without acquiring the runtime lock', async () => {
+  const t = await fixtureWithRuntimeDeadline()
+  expect(await t.timeout({ lastUsed: now + 5 })).toBeInstanceOf(
+    NativeRuntimeError,
+  )
   const pending = t.runtime.publish(t.receipt, { lastUsed: now + 10 })
   trackDetached(pending)
   await t.f.advance(2, t.runtime)
@@ -797,7 +813,7 @@ test('vault usage overflow keeps pending quota and backoff ahead of recency patc
     trackDetached(quota)
     trackDetached(pending)
     expect(
-      f.runtime.pendingQuotaFailure(routeId, receipt.credentialId, uuid),
+      f.runtime.holdQuotaFailures()(routeId, receipt.credentialId, uuid),
     ).toEqual(error)
   } finally {
     held.release()
@@ -1474,11 +1490,28 @@ for (const replacement of ['account', 'credential', 'removed'] as const)
     ).toBeUndefined()
   })
 
-test('mixed metadata overtaken before its final rename still refuses publication', async () => {
+test('a usage change overtaken before its final rename is still saved', async () => {
   const f = await fixture()
   const held = await recencyOvertakenBeforeRename(f, {
     lastUsed: now + 5,
     quotaErrorClearedAt: now,
+  })
+  expect(held.outcome).toMatchObject({
+    status: 'fulfilled',
+    value: { recorded: true },
+  })
+  expect(await runtimeEntry(f)).toMatchObject({
+    lastUsed: now + 5,
+    quotaErrorClearedAt: now,
+  })
+  expect(await stagingLeftovers(f.vaultPaths.runtime)).toEqual([])
+})
+
+test('other metadata overtaken before its final rename still refuses publication', async () => {
+  const f = await fixture()
+  const held = await recencyOvertakenBeforeRename(f, {
+    lastUsed: now + 5,
+    authLineageId: 'late-lineage',
   })
   expectRefused(held.outcome)
   expect(await readBytes(f.vaultPaths.runtime)).toEqual(held.runtimeBefore)

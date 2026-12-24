@@ -15,6 +15,7 @@ import {
   PROMPT_CACHE_1H_TTL_MS,
   PROMPT_CACHE_DEFAULT_TTL_MS,
 } from './session-cache-activity.ts'
+import { withOmittedCacheMarkers } from './thread-cache-markers.ts'
 
 export type {
   SessionCachePolicy,
@@ -192,7 +193,7 @@ function visitRequestCacheLifetimes(
     }
   }
   if (!record(body)) return
-  cacheHolders(body, (holder) => {
+  cacheHolders(withOmittedCacheMarkers(body), (holder) => {
     for (const key of ['cache_control', 'cacheControl']) {
       const control = holder[key]
       if (!record(control) || control.type !== 'ephemeral') continue

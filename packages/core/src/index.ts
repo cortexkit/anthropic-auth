@@ -1,4 +1,9 @@
 export {
+  type CertificateFailure,
+  type CertificateProblem,
+  certificateFailure,
+} from '@cortexkit/common-auth/certificates'
+export {
   connectVaultHost,
   VAULT_HOST_CONNECT_REFUSAL,
   VAULT_HOST_STATUS,
@@ -64,6 +69,7 @@ export * from './confirmed-refusals.ts'
 export * from './constants.ts'
 export * from './custom-headers.ts'
 export * from './dump.ts'
+export * from './error-summary.ts'
 export * from './fallback-credit.ts'
 export * from './fast.ts'
 export * from './gateway.ts'
