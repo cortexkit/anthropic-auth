@@ -3,7 +3,6 @@ import { selectClaudeCodeBetas } from '../claude-code.ts'
 import {
   applyThinkingBindingControls,
   getThinkingPrefixMismatchBehavior,
-  hasReplayableThinkingBlocks,
   hasThinkingBindingControls,
   THINKING_BINDING_CONTROLS_BETA,
 } from '../thinking-binding.ts'
@@ -47,7 +46,6 @@ test.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
     expect(explicitError.thinking.block_binding).toEqual({
       prefix_mismatch_behavior: 'error',
     })
-    expect(applyThinkingBindingControls(bodyWith(model))).toBe(false)
   },
 )
 
@@ -61,14 +59,41 @@ test('Opus 5.5 still leaves replay behavior to the account by default', () => {
   expect(body.thinking.block_binding).toBeUndefined()
 })
 
+// `thinking` is a fixed field of a message thread, so its value must not change
+// when the history gains or loses a signed thinking block.
+test.each([
+  ['claude-opus-5-6', 'account-default', 'drop_block'],
+  ['claude-sonnet-5-6', 'account-default', 'drop_block'],
+  ['claude-fable-5-2', 'drop_block', 'drop_block'],
+  ['claude-mythos-5-2', 'drop_block', 'drop_block'],
+  ['claude-opus-5-5', 'error', 'error'],
+  ['claude-sonnet-5-5', 'drop_block', 'drop_block'],
+  ['claude-haiku-5-5', 'error', 'error'],
+  ['claude-opus-5-5', 'account-default', undefined],
+  ['claude-opus-5', 'drop_block', undefined],
+] as const)(
+  '%s with %s sends the same thinking field with and without signed history',
+  (model, behavior, value) => {
+    const thinkingFor = (block?: Record<string, unknown>) => {
+      const body = bodyWith(model, block)
+      applyThinkingBindingControls(body, behavior)
+      return body.thinking
+    }
+    const first = thinkingFor()
+    expect(first).toEqual({
+      type: 'adaptive',
+      display: 'summarized',
+      ...(value && { block_binding: { prefix_mismatch_behavior: value } }),
+    })
+    for (const block of [
+      { type: 'thinking', thinking: 'plan', signature: 'sig-1' },
+      { type: 'redacted_thinking', data: 'redacted' },
+    ])
+      expect(thinkingFor(block)).toEqual(first)
+  },
+)
+
 describe('Fable 5.1 thinking binding controls', () => {
-  test('does nothing when no replayable thinking block exists', () => {
-    const body = bodyWith('claude-fable-5-1')
-
-    expect(applyThinkingBindingControls(body, 'drop_block')).toBe(false)
-    expect(hasThinkingBindingControls(body)).toBe(false)
-  })
-
   test('leaves replay behavior to the account by default', () => {
     const body = bodyWith('claude-fable-5-1', {
       type: 'thinking',
@@ -76,7 +101,6 @@ describe('Fable 5.1 thinking binding controls', () => {
       signature: 'signature',
     })
 
-    expect(hasReplayableThinkingBlocks(body)).toBe(true)
     expect(applyThinkingBindingControls(body, 'account-default')).toBe(false)
     expect(body.thinking.block_binding).toBeUndefined()
     expect(hasThinkingBindingControls(body)).toBe(false)
@@ -132,12 +156,9 @@ describe('Fable 5.1 thinking binding controls', () => {
     }
   })
 
-  test('Mythos 5.1 and 5.2 binding requires adaptive thinking, signed history and an explicit choice', () => {
+  test('Mythos 5.1 and 5.2 binding requires adaptive thinking and an explicit choice', () => {
     for (const model of ['claude-mythos-5-1', 'claude-mythos-5-2']) {
       const signed = { type: 'thinking', thinking: 'plan', signature: 'sig-1' }
-      expect(applyThinkingBindingControls(bodyWith(model), 'drop_block')).toBe(
-        false,
-      )
       const accountDefault = bodyWith(model, signed)
       expect(applyThinkingBindingControls(accountDefault)).toBe(false)
       expect(hasThinkingBindingControls(accountDefault)).toBe(false)
@@ -177,7 +198,7 @@ describe('Fable 5.1 thinking binding controls', () => {
 })
 
 describe('Sonnet 5.5 thinking binding controls', () => {
-  test('only explicit behavior with replayed thinking on adaptive requests adds the control', () => {
+  test('only explicit behavior on adaptive requests adds the control', () => {
     for (const block of [
       { type: 'thinking', thinking: '', signature: 'signed' },
       { type: 'redacted_thinking', data: 'redacted-payload' },
@@ -226,7 +247,7 @@ test('Opus 5.5 uses the same explicit adaptive-thinking prefix control', () => {
 
 describe('Haiku 5.5 thinking binding controls', () => {
   test.each(['error', 'drop_block'] as const)(
-    'adds %s only for replayed signed or redacted thinking',
+    'adds %s for replayed signed or redacted thinking',
     (behavior) => {
       for (const block of [
         { type: 'thinking', thinking: 'reason', signature: 'signed' },
@@ -250,11 +271,6 @@ describe('Haiku 5.5 thinking binding controls', () => {
     const before = JSON.stringify(body)
     expect(applyThinkingBindingControls(body)).toBe(false)
     expect(JSON.stringify(body)).toBe(before)
-  })
-  test('first Haiku turns receive no prefix control', () => {
-    const body = bodyWith('claude-haiku-5-5')
-    expect(applyThinkingBindingControls(body, 'drop_block')).toBe(false)
-    expect(hasThinkingBindingControls(body)).toBe(false)
   })
   test('disabled Haiku thinking receives no unsupported block_binding field', () => {
     const body = bodyWith('claude-haiku-5-5', {

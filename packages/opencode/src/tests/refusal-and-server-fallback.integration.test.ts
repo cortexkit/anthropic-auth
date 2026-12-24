@@ -1,5 +1,5 @@
 import { describe, expect, mock, spyOn } from 'bun:test'
-import { readdir, readFile } from 'node:fs/promises'
+import { readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import {
@@ -24,6 +24,7 @@ import {
   refusalThinkingReply,
   SOURCE_MODEL,
   TARGET_DIGEST,
+  TARGET_MODEL,
   TARGET_SIGNATURE,
 } from './fixtures/refusal-thinking'
 import { getPluginTestHandles } from './plugin-test-handles'
@@ -567,6 +568,88 @@ describe('auth.loader', () => {
     expect(restarted.peek(sessionID, RECOVERY_FAMILY)?.has(TARGET_DIGEST)).toBe(
       true,
     )
+  })
+
+  // A retry copies the refused body, so Opus 5 and Opus 4.8 receive a field the
+  // plugin doesn't add for them. Anthropic accepts it there, but only with its
+  // beta (checked live in December 2026).
+  test('a refused first turn sends the retry the same binding control and beta as a signed history', async () => {
+    await useTempAccountFile(
+      createFallbackStorage({
+        accounts: [],
+        quota: { enabled: false },
+      }),
+    )
+    await setUserRefusalFallbackMode(testContext, 'client')
+    await writeFile(
+      process.env.ANTHROPIC_AUTH_SETTINGS_FILE!,
+      JSON.stringify({
+        refusal_fallback: 'client',
+        thinking_binding_prefix_mismatch_behavior: 'drop_block',
+      }),
+    )
+    const sends: Array<{
+      body: Record<string, unknown>
+      headers: Headers
+    }> = []
+    globalThis.fetch = mock(
+      withNativeAdmission(
+        (input: string | URL | Request, init?: RequestInit) => {
+          if (!extractUrl(input).includes('/v1/messages'))
+            return Response.json({})
+          const body = JSON.parse(String(init?.body))
+          sends.push({ body, headers: new Headers(init?.headers) })
+          return refusalThinkingReply(body.model)
+        },
+      ),
+    ) as unknown as typeof fetch
+    const plugin = await getPlugin()
+    const host = await plugin.auth.loader(
+      () => Promise.resolve({ type: 'oauth', ...syntheticMainHostAuth() }),
+      { models: {} },
+    )
+    const retryFor = async (sessionID: string, messages: unknown[]) => {
+      const before = sends.length
+      const response = await host.fetch(MESSAGES_URL, {
+        method: 'POST',
+        headers: { 'x-session-affinity': sessionID },
+        body: JSON.stringify({
+          model: SOURCE_MODEL,
+          max_tokens: 256,
+          stream: true,
+          messages,
+        }),
+      })
+      await response.text()
+      const [source, retry] = sends.slice(before)
+      expect(source?.body.model).toBe(SOURCE_MODEL)
+      expect(retry?.body).toMatchObject({
+        model: TARGET_MODEL,
+        thinking: {
+          type: 'adaptive',
+          block_binding: { prefix_mismatch_behavior: 'drop_block' },
+        },
+      })
+      return retry?.headers.get('anthropic-beta')
+    }
+    const question = { role: 'user', content: 'Hello' }
+    const firstTurn = await retryFor('ses_binding_first', [question])
+    expect(firstTurn?.split(',')).toContain(
+      'thinking-binding-controls-2026-08-01',
+    )
+    expect(
+      await retryFor('ses_binding_signed', [
+        question,
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'plan', signature: 'signed-plan' },
+            { type: 'text', text: 'Answer' },
+          ],
+        },
+        { role: 'user', content: 'Next' },
+      ]),
+    ).toBe(firstTurn)
   })
 
   test.each([

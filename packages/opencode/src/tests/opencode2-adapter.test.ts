@@ -3104,7 +3104,11 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
       expect(body.top_p).toBeUndefined()
       expect(body.top_k).toBeUndefined()
       expect(body.tool_choice).toBeUndefined()
-      expect(body.thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+      expect(body.thinking).toEqual({
+        type: 'adaptive',
+        display: 'summarized',
+        block_binding: { prefix_mismatch_behavior: 'drop_block' },
+      })
     },
   )
 
@@ -5744,6 +5748,94 @@ describe.each(['direct', 'http'] as const)(
             ? { type: 'continue', previous_message_id: 'msg_refresh' }
             : { type: 'create' },
         )
+      } finally {
+        native.dispose()
+      }
+    })
+    test('a tool step after the first thinking block stays on the thread', async () => {
+      const { source } = makeSource({ authorize })
+      const native = createNativeAnthropicAdapter({ source })
+      try {
+        const host = new Host(native.adapter)
+        const model = 'claude-opus-5-6'
+        const scope = scopeOf({
+          modelID: model,
+          sessionID: `ses_thinking_thread_${transport}`,
+        })
+        const payload = {
+          ...sonnetPayload(),
+          model,
+          messages: [{ role: 'user', content: 'Read the file' }],
+        }
+        const first = await host.run(scope, hostRequest(payload))
+        const thinking = {
+          type: 'thinking',
+          thinking: 'plan',
+          signature: 'signed-plan',
+        }
+        const call = { type: 'tool_use', id: 'toolu_1', input: { path: 'a' } }
+        const response = await native.adapter.rewriteResponse?.({
+          ...first.attempt,
+          request: first.final,
+          attempt: first.attempt,
+          response: new Response(
+            sse('message_start', {
+              type: 'message_start',
+              message: {
+                id: 'msg_thinking',
+                content: [thinking, { ...call, name: 'mcp_Read' }],
+              },
+            }) +
+              sse('message_delta', {
+                type: 'message_delta',
+                delta: { stop_reason: 'tool_use' },
+              }) +
+              sse('message_stop', { type: 'message_stop' }),
+            {
+              headers: {
+                'content-type': 'text/event-stream',
+                'request-id': 'req_thinking_thread',
+              },
+            },
+          ),
+        } as never)
+        await response?.text()
+        const second = await host.run(
+          scope,
+          hostRequest({
+            ...payload,
+            messages: [
+              ...payload.messages,
+              {
+                role: 'assistant',
+                content: [thinking, { ...call, name: 'read' }],
+              },
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'toolu_1',
+                    content: 'file',
+                  },
+                ],
+              },
+            ],
+          }),
+        )
+        const a = JSON.parse(upstreamText(await first.final.text()))
+        const b = JSON.parse(upstreamText(await second.final.text()))
+        expect(a.thinking).toEqual({
+          type: 'adaptive',
+          display: 'summarized',
+          block_binding: { prefix_mismatch_behavior: 'drop_block' },
+        })
+        expect(b.thinking).toEqual(a.thinking)
+        expect(b.thread).toEqual({
+          type: 'continue',
+          previous_message_id: 'msg_thinking',
+        })
+        expect(b.messages).toHaveLength(1)
       } finally {
         native.dispose()
       }

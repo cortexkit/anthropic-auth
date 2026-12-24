@@ -11,17 +11,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function isReplayableThinkingBlock(block: unknown) {
-  if (!isRecord(block)) return false
-  if (block.type === 'thinking') {
-    return typeof block.signature === 'string' && block.signature.length > 0
-  }
-  if (block.type === 'redacted_thinking') {
-    return typeof block.data === 'string' && block.data.length > 0
-  }
-  return false
-}
-
 export function getThinkingPrefixMismatchBehavior(
   storage: Pick<AccountStorage, 'thinkingBinding'> | null | undefined,
 ): ThinkingPrefixMismatchBehavior {
@@ -31,17 +20,14 @@ export function getThinkingPrefixMismatchBehavior(
     : 'account-default'
 }
 
-export function hasReplayableThinkingBlocks(body: Record<string, unknown>) {
-  if (!Array.isArray(body.messages)) return false
-  return body.messages.some((message) => {
-    if (!isRecord(message) || message.role !== 'assistant') return false
-    return (
-      Array.isArray(message.content) &&
-      message.content.some(isReplayableThinkingBlock)
-    )
-  })
-}
-
+/**
+ * Set `thinking.block_binding` on every adaptive request that a setting or the
+ * model's own rule asks for it, whether or not the history replays thinking.
+ * `thinking` must stay the same for a message thread to continue, so a field
+ * that appeared with the first thinking block would end the thread there and
+ * upload the whole history again. Anthropic accepts the field on requests
+ * without thinking blocks (checked live in December 2026).
+ */
 export function applyThinkingBindingControls(
   body: Record<string, unknown>,
   behavior: ThinkingPrefixMismatchBehavior = 'account-default',
@@ -53,7 +39,6 @@ export function applyThinkingBindingControls(
       ? model.defaultPrefixMismatchBehavior
       : behavior
   if (!resolvedBehavior) return false
-  if (!hasReplayableThinkingBlocks(body)) return false
   // block_binding is only defined for adaptive thinking. In particular,
   // Sonnet 5.5's between_tools mode rejects this field with HTTP 400.
   if (!isRecord(body.thinking) || body.thinking.type !== 'adaptive')

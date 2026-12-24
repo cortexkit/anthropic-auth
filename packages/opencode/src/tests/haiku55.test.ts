@@ -161,9 +161,20 @@ test.each(['error', 'drop_block'] as const)(
   },
 )
 
-test('OpenCode Haiku advertises binding support without opting first turns, account-default replay or disabled thinking into a binding field', async () => {
+test('OpenCode Haiku sends the configured binding control on the first turn', async () => {
+  const body = await rewrite(
+    {},
+    { thinkingPrefixMismatchBehavior: 'drop_block' },
+  )
+  expect(body.thinking).toEqual({
+    type: 'adaptive',
+    display: 'summarized',
+    block_binding: { prefix_mismatch_behavior: 'drop_block' },
+  })
+})
+
+test('OpenCode Haiku advertises binding support without opting account-default replay or disabled thinking into a binding field', async () => {
   const bodies = [
-    await rewrite({}, { thinkingPrefixMismatchBehavior: 'drop_block' }),
     await rewrite(
       { messages: replayedMessages },
       { thinkingPrefixMismatchBehavior: 'account-default' },

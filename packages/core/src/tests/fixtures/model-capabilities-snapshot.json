@@ -930,7 +930,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-mythos-5-1": {
@@ -1229,7 +1229,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-fable-5-2": {
@@ -1540,7 +1540,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-fable-5-2-20261109[1m]": {
@@ -1851,7 +1851,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-mythos-5-2": {
@@ -2150,7 +2150,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-mythos-5-2-20261109[1m]": {
@@ -2449,7 +2449,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-opus-5": {
@@ -2977,7 +2977,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-opus-5-6": {
@@ -3253,7 +3253,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-sonnet-5": {
@@ -3751,7 +3751,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-sonnet-5-6": {
@@ -4027,7 +4027,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-haiku-5-5": {
@@ -4300,7 +4300,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-fable-5[1m]": {
@@ -4836,7 +4836,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-fable-5-1-20260901": {
@@ -5147,7 +5147,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-mythos-5-1[1m]": {
@@ -5446,7 +5446,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-opus-5[1m]": {
@@ -6484,7 +6484,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-opus-5-5-20260918": {
@@ -6757,7 +6757,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-sonnet-5[1m]": {
@@ -7255,7 +7255,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-sonnet-5-5-20260928": {
@@ -7528,7 +7528,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-haiku-5-5[1m]": {
@@ -7801,7 +7801,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-haiku-5-5-20261007": {
@@ -8074,7 +8074,7 @@
           "applied": false,
           "thinking": null
         },
-        "withoutReplayableThinking": false
+        "withoutReplayableThinking": true
       }
     },
     "claude-haiku-5-5-fast": {

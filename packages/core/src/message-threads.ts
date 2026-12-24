@@ -52,6 +52,8 @@ export interface MessageThreadSnapshot {
   accountIdentity: string
   credentialIdentity: string
   fingerprint: string
+  // One short digest per fixed field, to name the fields that changed.
+  fixedFields: FixedFieldDigests
   messages: string[]
   prefix: string
 }
@@ -62,6 +64,7 @@ export interface MessageThreadAnchor extends MessageThreadSnapshot {
   replySummary?: ReplySummary
   fixedCacheLayout?: FixedCacheLayout
 }
+type FixedFieldDigests = Readonly<Record<string, string>>
 type AnchorMetadata = Pick<MessageThreadAnchor, 'identity' | 'completedAt'>
 type ConsumedAnchor = AnchorMetadata & {
   reason: MessageThreadCreateReason | undefined
@@ -719,7 +722,9 @@ function fixedCacheHolders(body: Body): Body[] {
   )
 }
 
-function fixedThreadFingerprint(input: MessageThreadInput): string {
+function fixedThreadFields(
+  input: MessageThreadInput,
+): Pick<MessageThreadSnapshot, 'fingerprint' | 'fixedFields'> {
   const { body } = input
   const system = Array.isArray(body.system)
     ? body.system.filter(
@@ -730,26 +735,33 @@ function fixedThreadFingerprint(input: MessageThreadInput): string {
           ),
       )
     : body.system
-  const fixed = Object.fromEntries(
-    [
-      'model',
-      'thinking',
-      'output_config',
-      'tool_choice',
-      'context_management',
-    ].map((key) => [key, body[key]]),
+  const values = {
+    ...Object.fromEntries(
+      [
+        'model',
+        'thinking',
+        'output_config',
+        'tool_choice',
+        'context_management',
+      ].map((key) => [key, canonicalValue(body[key])]),
+    ),
+    // Preserve fixed-field wire order and cache annotations in the digest.
+    tools: body.tools,
+    system,
+    cache_control: body.cache_control,
+    fallbacks: body.fallbacks,
+    betas: input.betas,
+  }
+  const digests = Object.entries(values).map(
+    // The wrapper keeps an absent field distinct from an explicit null.
+    ([key, value]) => [key, hash({ value })] as const,
   )
-  return hash(
-    canonicalValue({
-      ...fixed,
-      // Preserve fixed-field wire order and cache annotations in the digest.
-      tools: JSON.stringify(body.tools),
-      system: JSON.stringify(system),
-      cache_control: JSON.stringify(body.cache_control),
-      fallbacks: JSON.stringify(body.fallbacks),
-      betas: input.betas,
-    }),
-  )
+  return {
+    fingerprint: hash(digests),
+    fixedFields: Object.fromEntries(
+      digests.map(([key, digest]) => [key, digest.slice(0, 12)]),
+    ),
+  }
 }
 
 /** Canonical cacheable prefix through one content block, using thread history rules. */
@@ -835,7 +847,7 @@ function cachePrefixContent(
 export function messageThreadSnapshot(
   input: MessageThreadInput,
   identity = hash([input.account, input.credential]),
-  fingerprint = fixedThreadFingerprint(input),
+  fixed = fixedThreadFields(input),
 ): MessageThreadSnapshot {
   const messages = (
     Array.isArray(input.body.messages) ? input.body.messages : []
@@ -844,7 +856,7 @@ export function messageThreadSnapshot(
     identity,
     accountIdentity: hash(input.account),
     credentialIdentity: hash(input.credential),
-    fingerprint,
+    ...fixed,
     messages,
     prefix: hash(messages),
   }
@@ -1275,6 +1287,7 @@ export class MessageThreadTracker {
     anchor?: MessageThreadAnchor,
     input?: Pick<MessageThreadInput, 'account' | 'credential' | 'request'>,
     now = this.now(),
+    fixedFields?: FixedFieldDigests,
   ): void {
     logger.debug('message-threads', 'message_thread_create', {
       event: 'message_thread_create',
@@ -1282,6 +1295,13 @@ export class MessageThreadTracker {
       request: input?.request ?? null,
       instance: this.instance,
       reason,
+      // Names only: field values can hold prompts and tool definitions.
+      changed_fields:
+        reason === 'fixed_changed' && anchor && fixedFields
+          ? Object.keys(fixedFields).filter(
+              (key) => fixedFields[key] !== anchor.fixedFields[key],
+            )
+          : null,
       anchor_present: !!anchor,
       anchor_age_ms: anchor ? now - anchor.completedAt : null,
       account_equal:
@@ -1328,6 +1348,7 @@ export class MessageThreadTracker {
         : undefined
     let snapshot: MessageThreadSnapshot | undefined
     let threadInput = input
+    let fixedFields: FixedFieldDigests | undefined
     let reason: MessageThreadCreateReason | undefined = input.stateless
       ? 'stateless'
       : continuationBlocker(anchor, input, identity, now)
@@ -1343,9 +1364,10 @@ export class MessageThreadTracker {
           ...input,
           body: withFixedCacheLayout(input.body, anchor.fixedCacheLayout),
         }
-      const fingerprint = fixedThreadFingerprint(threadInput)
-      if (fingerprint === anchor.fingerprint)
-        snapshot = messageThreadSnapshot(threadInput, identity, fingerprint)
+      const fixed = fixedThreadFields(threadInput)
+      fixedFields = fixed.fixedFields
+      if (fixed.fingerprint === anchor.fingerprint)
+        snapshot = messageThreadSnapshot(threadInput, identity, fixed)
       else reason = 'fixed_changed'
     }
     let decision: MessageThreadDecision =
@@ -1388,7 +1410,14 @@ export class MessageThreadTracker {
           createReason)
         : createReason
     if (createReason)
-      this.logCreate(input.session, createReason, anchor, input, now)
+      this.logCreate(
+        input.session,
+        createReason,
+        anchor,
+        input,
+        now,
+        fixedFields,
+      )
     if (reason === 'reply_changed' && anchor && shouldEmit('debug')) {
       const messages = input.body.messages
       if (Array.isArray(messages)) {
@@ -1522,7 +1551,7 @@ export class MessageThreadTracker {
         const completedSnapshot =
           decision.type === 'create'
             ? snapshot
-              ? { ...snapshot, fingerprint: fixedThreadFingerprint(sentInput) }
+              ? { ...snapshot, ...fixedThreadFields(sentInput) }
               : messageThreadSnapshot(sentInput, identity)
             : (snapshot ?? messageThreadSnapshot(threadInput, identity))
         this.messageHashes += completedSnapshot.messages.length

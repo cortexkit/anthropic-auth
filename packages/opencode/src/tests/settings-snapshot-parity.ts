@@ -2,6 +2,12 @@ import { expect } from 'bun:test'
 import { promptCacheSnapshot } from '../../../core/src/tests/prompt-cache-snapshot'
 import releaseSnapshots from './fixtures/settings-2.11.2.json'
 
+// Release 2.11.2 sent the configured binding control only after signed thinking.
+// The first turn in these samples carries it too, so its warm request does as well.
+function addFirstTurnBinding(body: { thinking: Record<string, unknown> }) {
+  body.thinking.block_binding = { prefix_mismatch_behavior: 'drop_block' }
+}
+
 export function cacheKeepWarmSnapshot<T extends { body: string }>(
   warm: T,
   source: 'release' | 'current',
@@ -12,6 +18,7 @@ export function cacheKeepWarmSnapshot<T extends { body: string }>(
   else {
     expect(body.diagnostics).toEqual({ previous_message_id: null })
     delete body.fallbacks
+    addFirstTurnBinding(body)
   }
   return { ...warm, body: promptCacheSnapshot(body) }
 }
@@ -33,10 +40,12 @@ export function expectedReleaseSnapshot(
   const { laneStart, ...wire } = released.readers.wire
 
   // Client mode keeps `server-side-fallback-2026-07-01` but no longer opts into server routing.
-  // These checksums sign the frozen request bytes without the `fallbacks` field.
+  // These checksums sign the frozen request bytes without the `fallbacks` field
+  // and with the binding control.
   const body = JSON.parse(request.body)
   delete body.fallbacks
-  const cch = sample === 'explicit' ? 'c1eaa' : '00d39'
+  addFirstTurnBinding(body)
+  const cch = sample === 'explicit' ? '48cb8' : 'fa9f8'
   body.system[0].text = body.system[0].text.replace(
     /\bcch=[0-9a-f]{5};/,
     `cch=${cch};`,

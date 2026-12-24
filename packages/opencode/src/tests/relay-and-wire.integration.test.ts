@@ -1251,6 +1251,7 @@ describe('message threads wire', () => {
     })
     const sent: Array<{ body: any; text: string; headers: Headers }> = []
     let rejection: string | undefined
+    let reply: unknown[] = [{ type: 'text', text: 'Answer' }]
     let relayBody = ''
     const applyPatch = new Function(
       Core.WORKER_SCRIPT.replace(
@@ -1315,7 +1316,7 @@ describe('message threads wire', () => {
         return Promise.resolve(
           new Response(
             [
-              `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_thread_${sent.length}","content":[{"type":"text","text":"Answer"}]}}\n\n`,
+              `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_thread_${sent.length}","content":${JSON.stringify(reply)}}}\n\n`,
               'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
               'event: message_stop\ndata: {"type":"message_stop"}\n\n',
             ].join(''),
@@ -1339,6 +1340,7 @@ describe('message threads wire', () => {
       session = 'ses_message_thread',
       auxiliary = false,
       subagent = false,
+      model = 'claude-sonnet-5',
     ) => {
       const response = await auth.fetch(MESSAGES_URL, {
         method: 'POST',
@@ -1349,7 +1351,7 @@ describe('message threads wire', () => {
           ...(subagent ? { 'x-parent-session-id': 'parent-session' } : {}),
         },
         body: JSON.stringify({
-          model: 'claude-sonnet-5',
+          model,
           max_tokens: 32,
           stream: true,
           system: 'Stable instructions',
@@ -1367,8 +1369,53 @@ describe('message threads wire', () => {
       rejectNext(code: string) {
         rejection = code
       },
+      replyWith(content: unknown[]) {
+        reply = content
+      },
     }
   }
+
+  test.each(transports)(
+    'a tool step after the first thinking block stays on the thread over %s',
+    async (transport) => {
+      const { send, sent, replyWith } = await setup(transport)
+      const session = `thinking-thread-${transport}`
+      const model = 'claude-opus-5-6'
+      const thinking = {
+        type: 'thinking',
+        thinking: 'plan',
+        signature: 'signed-plan',
+      }
+      const call = { type: 'tool_use', id: 'toolu_1', input: { path: 'a' } }
+      replyWith([thinking, { ...call, name: 'mcp_Read' }])
+      await send([first], session, false, false, model)
+      expect(sent[0]?.body.tools[0].name).toBe('mcp_Read')
+      const result = { type: 'tool_result', tool_use_id: 'toolu_1' }
+      await send(
+        [
+          first,
+          { role: 'assistant', content: [thinking, { ...call, name: 'read' }] },
+          { role: 'user', content: [{ ...result, content: 'file' }] },
+        ],
+        session,
+        false,
+        false,
+        model,
+      )
+      expect(sent).toHaveLength(2)
+      expect(sent[0]?.body.thinking).toEqual({
+        type: 'adaptive',
+        display: 'summarized',
+        block_binding: { prefix_mismatch_behavior: 'drop_block' },
+      })
+      expect(sent[1]?.body.thinking).toEqual(sent[0]?.body.thinking)
+      expect(sent[1]?.body.thread).toEqual({
+        type: 'continue',
+        previous_message_id: 'msg_thread_1',
+      })
+      expect(sent[1]?.body.messages).toHaveLength(1)
+    },
+  )
 
   test.each(transports)(
     'create then continue survives local refresh and sends only new messages over %s',

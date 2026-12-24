@@ -54,7 +54,7 @@ Anthropic associates replayed reasoning blocks with the messages, instructions a
 | `error` | Ask Anthropic to reject a prefix mismatch |
 | `drop_block` | Ask Anthropic to discard mismatched thinking blocks |
 
-For an explicit `error` or `drop_block` value, the plugin sends the selected server policy as `thinking.block_binding`, but only when adaptive thinking replays a signed `thinking` or nonempty `redacted_thinking` block. The field does not apply to Sonnet's `between_tools` mode or a first turn without replayed thinking. OAuth main requests advertise the thinking-binding beta even without a binding field, matching Claude Code 2.1.302; advertising support alone does not select a server policy. See [settings ownership](configuration.md#settings).
+For an explicit `error` or `drop_block` value, the plugin sends the selected server policy as `thinking.block_binding` on every request with adaptive thinking, from the first turn on. The value doesn't depend on whether the history has thinking blocks yet, because a changed `thinking` field ends the message thread (where a request sends only the new messages) and uploads the whole history again. The field does not apply to Sonnet's `between_tools` mode or to disabled thinking. OAuth main requests advertise the thinking-binding beta even without a binding field, matching Claude Code 2.1.302; advertising support alone does not select a server policy. See [settings ownership](configuration.md#settings).
 
 ## OAuth beta lists
 

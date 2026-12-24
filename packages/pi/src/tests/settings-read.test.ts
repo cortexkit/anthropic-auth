@@ -1209,13 +1209,18 @@ for (const mode of ['local', 'claustrum'] as const)
         const release = releaseSnapshots[fixture]
         const { quota_header_feed_enabled: _removed, ...readers } =
           release.readers
+        // Release 2.11.2 sent the configured binding control only after signed
+        // thinking. The first turn here, and the warm that replays it, carry it too.
+        const binding = { prefix_mismatch_behavior: 'drop_block' }
         const conversationBytes = (
           send: (typeof release.sends)[number],
           expectedMaxTokens?: number,
         ) => {
           const body = JSON.parse(send.body)
-          if (expectedMaxTokens !== undefined)
+          if (expectedMaxTokens !== undefined) {
             body.max_tokens = expectedMaxTokens
+            body.thinking.block_binding = binding
+          }
           return { ...send, body: promptCacheSnapshot(body) }
         }
         const clientFallbackHeaders = <T extends { headers: string[][] }>(
@@ -1238,7 +1243,16 @@ for (const mode of ['local', 'claustrum'] as const)
             clientFallbackHeaders(conversationBytes(send, 128_000)),
           ),
           // Client mode carries the beta on both sends without opting in on the body.
-          warms: release.warms.map(clientFallbackHeaders),
+          warms: await Promise.all(
+            release.warms.map(async (warm) => {
+              const body = JSON.parse(warm.body)
+              body.thinking.block_binding = binding
+              return clientFallbackHeaders({
+                ...warm,
+                body: await core.signRequestBody(JSON.stringify(body)),
+              })
+            }),
+          ),
         })
         for (const [phase, storage] of [
           ['before', before],

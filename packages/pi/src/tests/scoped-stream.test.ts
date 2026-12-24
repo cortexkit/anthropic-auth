@@ -8293,6 +8293,136 @@ async function sendAndPrewarm(
   }
 }
 
+test('Pi keeps the thread on a tool step after the first thinking block', async () => {
+  const f = await fixture()
+  const sessionId = 'pi-thinking-thread'
+  deferCleanup(() => {
+    endPiPrimaryTurn(f.path, sessionId)
+    forgetPiMessageThread(sessionId)
+  })
+  const modelId = 'claude-opus-5-6'
+  const sent: Array<Record<string, unknown> & { messages: unknown[] }> = []
+  const thinking = { thinking: 'plan', signature: 'signed-plan' }
+  globalThis.fetch = Object.assign(
+    async (
+      input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1],
+    ) => {
+      if (!String(input).includes('/v1/messages'))
+        throw new Error('unexpected Pi request destination')
+      sent.push(JSON.parse(String(init?.body)))
+      const events = [
+        {
+          type: 'message_start',
+          message: { id: 'msg_pi_thinking', usage: { input_tokens: 1 } },
+        },
+        {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'thinking', thinking: '', signature: '' },
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'thinking_delta', thinking: thinking.thinking },
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'signature_delta', signature: thinking.signature },
+        },
+        { type: 'content_block_stop', index: 0 },
+        {
+          type: 'content_block_start',
+          index: 1,
+          content_block: {
+            type: 'tool_use',
+            id: 'toolu_1',
+            name: 'Read',
+            input: {},
+          },
+        },
+        {
+          type: 'content_block_delta',
+          index: 1,
+          delta: { type: 'input_json_delta', partial_json: '{"path":"a"}' },
+        },
+        { type: 'content_block_stop', index: 1 },
+        {
+          type: 'message_delta',
+          delta: { stop_reason: 'tool_use' },
+          usage: { output_tokens: 1 },
+        },
+        { type: 'message_stop' },
+      ]
+      return new Response(
+        events
+          .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+          .join(''),
+        { headers: { 'content-type': 'text/event-stream' } },
+      )
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const conversation: Context = {
+    systemPrompt: 'Test',
+    tools: [
+      {
+        name: 'read',
+        description: 'Read a file',
+        parameters: {
+          type: 'object',
+          properties: { path: { type: 'string' } },
+          required: ['path'],
+        },
+      },
+    ],
+    messages: [{ role: 'user', content: 'Read the file', timestamp: 0 }],
+  }
+  const send = (messages: Context['messages']) => {
+    beginPiPrimaryTurn(f.path, sessionId)
+    return streamCortexKitAnthropic(
+      { ...model, id: modelId },
+      { ...conversation, messages },
+      {
+        sessionId,
+        onPayload: (payload) => payload,
+        onResponse: () => {},
+        onProviderStreamEvent: () => {},
+      },
+      undefined,
+      undefined,
+      'agent-loop',
+    ).result()
+  }
+  const reply = await send(conversation.messages)
+  expect(reply.stopReason).toBe('toolUse')
+  await send([
+    ...conversation.messages,
+    reply,
+    {
+      role: 'toolResult',
+      toolCallId: 'toolu_1',
+      toolName: 'read',
+      content: [{ type: 'text', text: 'file' }],
+      isError: false,
+      timestamp: 1,
+    },
+  ])
+  expect(sent).toHaveLength(2)
+  expect(sent[0]?.thinking).toEqual({
+    type: 'adaptive',
+    display: 'summarized',
+    block_binding: { prefix_mismatch_behavior: 'drop_block' },
+  })
+  expect(sent[1]?.thinking).toEqual(sent[0]?.thinking)
+  expect(sent[1]?.thread).toEqual({
+    type: 'continue',
+    previous_message_id: 'msg_pi_thinking',
+  })
+  expect(sent[1]?.messages).toHaveLength(1)
+})
+
 const hasEffortMarker = (body: { messages: Array<{ role?: string }> }) =>
   body.messages.some((message) => message.role === 'system')
 

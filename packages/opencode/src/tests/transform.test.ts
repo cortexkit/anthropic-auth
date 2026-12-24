@@ -1114,7 +1114,7 @@ describe('setOAuthHeaders', () => {
     )
   })
 
-  test('adds Fable 5.1 thinking binding controls only when replaying signed thinking', async () => {
+  test('adds configured Fable 5.1 thinking binding controls with and without signed thinking', async () => {
     const firstTurnBody = JSON.parse(
       await rewriteRequestBody(
         JSON.stringify({
@@ -1128,6 +1128,7 @@ describe('setOAuthHeaders', () => {
     expect(firstTurnBody.thinking).toEqual({
       type: 'adaptive',
       display: 'summarized',
+      block_binding: { prefix_mismatch_behavior: 'drop_block' },
     })
     const firstTurnHeaders = new Headers()
     setOAuthHeaders(firstTurnHeaders, 'token', { body: firstTurnBody })
@@ -1233,7 +1234,7 @@ describe('setOAuthHeaders', () => {
     )
   })
 
-  test('binds adaptive Sonnet 5.5 and Opus 5.5 thinking only on replay, never on between_tools', async () => {
+  test('binds adaptive Sonnet 5.5 and Opus 5.5 thinking from the first turn, never on between_tools', async () => {
     const signedHistory = [
       { role: 'user', content: 'hello' },
       {
@@ -1255,7 +1256,6 @@ describe('setOAuthHeaders', () => {
           { thinkingPrefixMismatchBehavior: 'drop_block' },
         ),
       )
-      expect(first.thinking.block_binding).toBeUndefined()
       const adaptive = JSON.parse(
         await rewriteRequestBody(
           JSON.stringify({ model, messages: signedHistory }),
@@ -1267,6 +1267,7 @@ describe('setOAuthHeaders', () => {
         display: 'summarized',
         block_binding: { prefix_mismatch_behavior: 'drop_block' },
       })
+      expect(first.thinking).toEqual(adaptive.thinking)
       const headers = new Headers()
       setOAuthHeaders(headers, 'token', { body: adaptive })
       expect(headers.get('anthropic-beta')).toContain(
@@ -5754,7 +5755,11 @@ test.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
           { serverSideFallbackEnabled: true },
         ),
       )
-      expect(body.thinking).toEqual({ type: 'adaptive', display: 'summarized' })
+      expect(body.thinking).toEqual({
+        type: 'adaptive',
+        display: 'summarized',
+        block_binding: { prefix_mismatch_behavior: 'drop_block' },
+      })
       expect(body.tool_choice).toBeUndefined()
       expect(body.temperature).toBeUndefined()
       expect(body.top_p).toBeUndefined()

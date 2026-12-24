@@ -119,6 +119,44 @@ function tailMarkerInput(): MessageThreadInput {
   }
 }
 
+test('a changed fixed field is logged by name, never by value', () => {
+  const created = (changes: Partial<MessageThreadInput>) => {
+    const tracker = new MessageThreadTracker()
+    const request = advance(anchor(tracker))
+    const log = spyOn(logger, 'debug')
+    try {
+      tracker.prepare({
+        ...request,
+        ...changes,
+        body: { ...request.body, ...changes.body },
+      })
+      return log.mock.calls.find(
+        (call) => call[1] === 'message_thread_create',
+      )?.[2]
+    } finally {
+      log.mockRestore()
+    }
+  }
+  expect(created({ body: { thinking: { type: 'adaptive' } } })).toMatchObject({
+    reason: 'fixed_changed',
+    changed_fields: ['thinking'],
+  })
+  const secret = 'private instructions'
+  const several = created({
+    betas: ['base', 'private-beta'],
+    body: { system: [{ type: 'text', text: secret }], tool_choice: null },
+  })
+  expect(several).toMatchObject({
+    reason: 'fixed_changed',
+    changed_fields: ['tool_choice', 'system', 'betas'],
+  })
+  expect(JSON.stringify(several)).not.toContain('private')
+  expect(created({ account: 'another' })).toMatchObject({
+    reason: 'identity_changed',
+    changed_fields: null,
+  })
+})
+
 describe('full request tail marker', () => {
   function anchorWithContinuation(
     tracker: MessageThreadTracker,
@@ -3681,6 +3719,7 @@ describe('message thread create diagnostics', () => {
           'account_equal',
           'anchor_age_ms',
           'anchor_present',
+          'changed_fields',
           'credential_equal',
           'event',
           'instance',
