@@ -2146,19 +2146,20 @@ test('OpenCode 1 does not wait for a running check when a login can serve', asyn
 
 for (const saved of [true, false])
   test(`OpenCode 1 messages share one check during a backoff, and its failure ends that (first failure ${saved ? 'saved' : 'still unsaved'})`, async () => {
-    let lock: Awaited<ReturnType<typeof acquireRefreshFileLock>> = null
+    let release = async () => {}
     const seat = Promise.withResolvers<NativeOpencodeFixture>()
     const f = await firstMessageSeat(
       'main-first',
       async () => {
         if (!saved) {
           const { paths } = await seat.promise
-          lock = await acquireRefreshFileLock({
+          const lock = await acquireRefreshFileLock({
             name: 'native-runtime',
             path: nativeVaultPaths(paths).runtime,
             ttlMs: 60_000,
           })
           if (!lock) throw new Error('Fixture lock not acquired')
+          release = () => lock.release()
         }
         return new Response('{}', { status: 500 })
       },
@@ -2179,7 +2180,7 @@ for (const saved of [true, false])
         expect(waitSeconds(refusal)).toBeGreaterThan(40)
         expect(waitSeconds(refusal)).toBeLessThanOrEqual(120)
       }
-      await lock?.release()
+      await release()
       const { nativeAccounts } = getPluginTestHandles(f.host.plugin)
       await nativeAccounts.drainQuotaPublications()
       // Once it is saved, every refusal names the second one, two minutes, and
@@ -2193,7 +2194,7 @@ for (const saved of [true, false])
       expect(f.checks).toHaveLength(2)
       expect(f.sent).toEqual([])
     } finally {
-      await lock?.release()
+      await release()
     }
   })
 
