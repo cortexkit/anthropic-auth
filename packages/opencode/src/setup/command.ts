@@ -1,6 +1,7 @@
 import { types } from 'node:util'
 import {
   assertHostsStopped,
+  claudePlanWarningOn,
   createProcessFence,
   decideOpenCodeStateLayoutOnce,
   decidePiStateLayout,
@@ -25,6 +26,7 @@ import {
   VAULT_HOST_CONNECT_REFUSAL,
 } from '@cortexkit/anthropic-auth-core'
 import { confirm } from '@cortexkit/common-auth/auth-menu'
+import { askClaudePlan } from '../claude-plan-prompt.ts'
 import {
   knownFailureMessage,
   reportThrownFailure,
@@ -79,6 +81,8 @@ export interface SetupCommandOptions extends SetupIO {
   localLogin?: typeof loginNativeOffline
   vaultPreflight?: typeof preflightNativeVaultForHost
   vaultActivate?: typeof completeNativeVaultActivation
+  /** Replaces the switch for the Claude plan warning; tests only. */
+  claudePlanWarningOn?: typeof claudePlanWarningOn
   /** Replaces the restore of the legacy layout; tests only. */
   restoreLegacy?: typeof restoreLegacyLayout
 }
@@ -195,6 +199,8 @@ export async function runSetupCommand(
     Awaited<ReturnType<typeof resolveNativeSetupPaths>>
   >()
   const consent = new Map<HarnessKind, boolean>()
+  /** Hosts whose sign-in the person declined; setup continues without it. */
+  const signInDeclined = new Set<HarnessKind>()
   const holderRegistrations: NativeHolderRegistration[] = []
   let classified = false
   let phase: Parameters<typeof reportThrownFailure>[0] = 'setup-process-check'
@@ -406,6 +412,18 @@ export async function runSetupCommand(
         if (plan.generation2) print(CLAUDE_POOL_LOGIN_STEP)
         return
       }
+      // Asked before this step writes anything. A person who prefers an API
+      // key gets the rest of setup as if --login had not been given.
+      if (
+        (options.claudePlanWarningOn ?? claudePlanWarningOn)() &&
+        (await askClaudePlan(terminal)) === 'api-key'
+      ) {
+        signInDeclined.add(host)
+        print(
+          `No sign-in was started. To add an API key, open /claude in ${host === 'pi' ? 'Pi' : 'OpenCode'} after setup and choose "Add API-key fallback" in Accounts.`,
+        )
+        return
+      }
       await revalidateNativeLocalPlan(plan, localOptions(host))
       await migrateLocal(host, {
         ...localOptions(host),
@@ -450,7 +468,7 @@ export async function runSetupCommand(
       }
       const plan = hostPlan(local, host)
       await revalidateNativeLocalPlan(plan, localOptions(host))
-      if (login) return
+      if (login && !signInDeclined.has(host)) return
       if (plan.action === 'migration')
         await migrateLocal(host, {
           ...localOptions(host),

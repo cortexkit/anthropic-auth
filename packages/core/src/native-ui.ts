@@ -13,6 +13,11 @@ import {
   parseApplyRequest,
   type SectionSlot,
 } from '@cortexkit/common-auth/commands'
+import {
+  CLAUDE_PLAN_CHOICES,
+  CLAUDE_PLAN_NOTICE,
+  claudePlanWarningOn,
+} from './claude-plan-warning.ts'
 import { isVaultHosted } from './native-vault-host.ts'
 
 export type {
@@ -99,6 +104,8 @@ export interface NativeUiOptions {
   readonly disconnectVault: NativeVaultDisconnect
   /** The host sets this flag; RPC callers cannot declare themselves interactive. */
   readonly interactive: boolean
+  /** Replaces the switch for the Claude plan warning; tests only. */
+  readonly claudePlanWarningOn?: typeof claudePlanWarningOn
 }
 
 /** Shown in Accounts while the vault owns this host's accounts. */
@@ -150,6 +157,15 @@ function isDataRecord(value: unknown): boolean {
 function knob(parameter: NativeMenuParameter): MenuKnob {
   switch (parameter.kind) {
     case 'choice':
+      // Hosts show a choice input as a page of its own, with the label above
+      // the choices, so the warning needs no code in any host.
+      if (parameter.id === 'claudePlan')
+        return {
+          kind: 'choice',
+          id: parameter.id,
+          label: CLAUDE_PLAN_NOTICE,
+          choices: [...CLAUDE_PLAN_CHOICES],
+        }
       return {
         kind: 'choice',
         id: parameter.id,
@@ -294,9 +310,17 @@ function showSignInLink(
  * `authorizationUrl` carries the one checked sign-in link from `text` as its
  * own field, so a host can show it in a dialog of its own instead of finding
  * it in the message text. Every other result leaves it out.
+ *
+ * `nextAction` names the menu entry the person asked for with this action:
+ * adding an API key, after they chose that over a Claude plan. A host that
+ * knows the field opens the entry at once; for others, `text` names it.
  */
 export type NativeCommandApplyResult = CommandApplyResult & {
   readonly authorizationUrl?: string
+  readonly nextAction?: {
+    readonly sectionId: string
+    readonly actionId: string
+  }
 }
 
 /** What a person sees for each result of a vault disconnect. */
@@ -346,8 +370,20 @@ function outcome(
   text: string
   code?: string
   needsConfirmation?: boolean
+  nextAction?: NativeCommandApplyResult['nextAction']
 } {
   switch (result.status) {
+    case 'use-api-key': {
+      const entry = listNativeMenuActions(host).find(
+        (action) => action.id === 'add-apikey',
+      )
+      if (!entry) throw new Error('The menu has no entry for an API key')
+      return {
+        ok: true,
+        text: `No sign-in was started. To add an API key, choose "${entry.label}" in ${entry.group}.`,
+        nextAction: { sectionId: entry.group, actionId: entry.id },
+      }
+    }
     case 'executed':
       return {
         ok: result.ok,
@@ -416,15 +452,17 @@ export function createNativeUi(options: NativeUiOptions): CommandMenu {
     throw new TypeError('Native UI requires a custody mode reader')
   if (typeof disconnectVault !== 'function')
     throw new TypeError('Native UI requires a vault disconnect callback')
+  const warningOn = (options.claudePlanWarningOn ?? claudePlanWarningOn)()
   // Look up submitted actions in every action the host supports under either
   // custody mode, not just the ones currently shown. A hidden or stale action
   // is then still recognised, and its secret input keys (an API key or OAuth
   // code) are known, so the refusal and any status notification redact them.
-  const catalog = listNativeMenuActions(host)
+  const catalog = listNativeMenuActions(host, warningOn)
   const executor = createNativeMenuExecutor({
     host,
     dispatch,
     disconnectVault,
+    claudePlanWarning: warningOn,
   })
   const protectedIds = new Set(
     catalog.flatMap((action) =>
@@ -479,7 +517,7 @@ export function createNativeUi(options: NativeUiOptions): CommandMenu {
     // files. Account enable, disable, reset-backoff, plugin settings and
     // vault disconnect remain, so a host whose enrollment is corrupt can
     // still disconnect and return to local accounts.
-    const offered = getNativeMenuModel(host, custody ?? 'claustrum')
+    const offered = getNativeMenuModel(host, custody ?? 'claustrum', warningOn)
     const sections = []
     for (const group of offered.groups) {
       const lines: string[] = []
@@ -719,8 +757,19 @@ export function createNativeUi(options: NativeUiOptions): CommandMenu {
       )
       // Only the checked OAuth start that the host reports as successful may
       // show its sign-in link. Status lines and notifications stay scrubbed.
+      const reported = outcome(result, host)
+      // A menu opened from an older version never showed the warning, so the
+      // sign-in's own text starts with it.
+      if (
+        warningOn &&
+        result.status === 'executed' &&
+        result.action === 'add-oauth-start' &&
+        result.ok &&
+        (values.claudePlan === undefined || values.claudePlan === null)
+      )
+        reported.text = `${CLAUDE_PLAN_NOTICE}\n\n${reported.text}`
       return finish(
-        outcome(result, host),
+        reported,
         result.status === 'executed' &&
           result.action === 'add-oauth-start' &&
           result.ok &&

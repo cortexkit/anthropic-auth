@@ -3,6 +3,10 @@ import {
   type CommandMenuModel,
   createNativeUi,
   disconnectNativeVaultForHost,
+  type KnobValue,
+  type KnobValues,
+  type MenuAction,
+  type NativeCommandApplyResult,
   type NativeMenuCommandId,
   type NativeMenuDispatch,
   type NativeUiOptions,
@@ -10,7 +14,11 @@ import {
   readNativeEnrollmentMode,
   runPiCommandMenu,
 } from '@cortexkit/anthropic-auth-core'
-import { type ExtensionAPI, getAgentDir } from '@earendil-works/pi-coding-agent'
+import {
+  type ExtensionAPI,
+  type ExtensionUIContext,
+  getAgentDir,
+} from '@earendil-works/pi-coding-agent'
 import { queuePiLaneStart } from './lane-start.ts'
 import { getPiAccountStoragePath } from './paths.ts'
 import { CORTEXKIT_ANTHROPIC_MESSAGES_API } from './provider-api.ts'
@@ -37,6 +45,8 @@ export interface PiNativeCommands {
    * placeholder, restores no sign-in, then ends Pi's enrollment.
    */
   disconnectVault?: NativeUiOptions['disconnectVault']
+  /** Replaces the switch for the Claude plan warning; tests only. */
+  claudePlanWarningOn?: NativeUiOptions['claudePlanWarningOn']
 }
 
 /**
@@ -53,6 +63,37 @@ const disconnectPi: NativeUiOptions['disconnectVault'] = () =>
       authPath: join(getAgentDir(), 'auth.json'),
     }),
   })
+
+/**
+ * Asks for the inputs of the menu entry a result points to. The shared Pi menu
+ * renderer only opens entries a person picks from its lists. Undefined when
+ * the person backs out.
+ */
+async function askInputs(
+  ui: Pick<ExtensionUIContext, 'select' | 'input'>,
+  action: MenuAction,
+): Promise<KnobValues | undefined> {
+  const values: Record<string, KnobValue> = {}
+  for (const knob of action.knobs) {
+    if (knob.kind === 'choice') {
+      const picked = await ui.select(
+        knob.label,
+        knob.choices.map((choice) => choice.label),
+      )
+      const choice = knob.choices.find((entry) => entry.label === picked)
+      if (!choice) return undefined
+      values[knob.id] = choice.value
+    } else {
+      const typed = await ui.input(
+        knob.label,
+        knob.kind === 'text' ? knob.placeholder : undefined,
+      )
+      if (typed === undefined) return undefined
+      values[knob.id] = typed.trim() || null
+    }
+  }
+  return values
+}
 
 export function registerCommands(pi: ExtensionAPI, backend: PiNativeCommands) {
   pi.registerCommand('claude', {
@@ -106,6 +147,7 @@ export function registerCommands(pi: ExtensionAPI, backend: PiNativeCommands) {
           return result
         },
         interactive: ctx.hasUI,
+        claudePlanWarningOn: backend.claudePlanWarningOn,
       })
       const withRoundStatus = (menu: CommandMenuModel): CommandMenuModel => {
         const status = piRefusalRoundStatus(sessionId)
@@ -133,7 +175,22 @@ export function registerCommands(pi: ExtensionAPI, backend: PiNativeCommands) {
           return { ...result, menu: withRoundStatus(result.menu) }
         },
         async apply(request, invocation) {
-          const result = await nativeMenu.apply(request, invocation)
+          let result: NativeCommandApplyResult = await nativeMenu.apply(
+            request,
+            invocation,
+          )
+          const next = result.nextAction
+          const action = result.menu.sections
+            .find((section) => section.id === next?.sectionId)
+            ?.actions.find((entry) => entry.id === next?.actionId)
+          if (next && action) {
+            const values = await askInputs(ctx.ui, action)
+            if (values)
+              result = await nativeMenu.apply(
+                { ...request, ...next, values },
+                invocation,
+              )
+          }
           return { ...result, menu: withRoundStatus(result.menu) }
         },
       }

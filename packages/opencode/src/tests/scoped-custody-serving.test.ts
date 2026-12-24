@@ -7,6 +7,7 @@ import {
   createNativeAccountRuntime,
   custodyTombstoneOAuth,
   type NativeCustodyClient,
+  QuotaManager,
 } from '@cortexkit/anthropic-auth-core'
 import type { ScopedInventoryRow } from '@cortexkit/claustrum-client'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
@@ -1892,7 +1893,9 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
     reply: undefined as
       | ((bearer: string | null) => Response | undefined | Promise<Response>)
       | undefined,
-    usage: undefined as ((bearer: string | null) => Response) | undefined,
+    usage: undefined as
+      | ((bearer: string | null) => Response | Promise<Response>)
+      | undefined,
   }
   const answer =
     'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_ok","content":[{"type":"text","text":"Answer"}],"usage":{"input_tokens":1,"cache_creation_input_tokens":1000}}}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n'
@@ -1912,11 +1915,14 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
       new Response(answer, { headers: { 'content-type': 'text/event-stream' } })
     )
   }) as typeof fetch
+  // Instances of the plugin share one account runtime, as in one OpenCode
+  // server, only when they are given the same functions.
+  const shared = { connect: async () => client, now: () => now }
   const open = async () => {
     const plugin = await createPlugin(plugins, fixture, {
-      claustrumScopedConnect: async () => client,
+      claustrumScopedConnect: shared.connect,
       scopedRosterPollIntervalMs: 0,
-      now: () => now,
+      now: shared.now,
     })
     const loader = await (plugin as any).auth.loader(
       migratedActivation(fixture),
@@ -1924,8 +1930,11 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
     )
     // Saved warm-ups are restored in the background after the plugin starts.
     await getPluginTestHandles(plugin).drainDispatchWork()
+    let lastText = ''
     return {
       plugin,
+      /** The body of the last reply that arrived. */
+      lastText: () => lastText,
       async send(session: string) {
         const response: Response = await loader.fetch(MESSAGES_URL, {
           method: 'POST',
@@ -1938,7 +1947,7 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
             messages: [{ role: 'user', content: 'Question' }],
           }),
         })
-        await response.text()
+        lastText = await response.text()
         return response
       },
       async warmAfter(minutes: number) {
@@ -2024,6 +2033,161 @@ for (const when of ['while OpenCode 1 runs', 'after a restart'] as const) {
     ])
   })
 }
+
+/** Main at 98% of its 5-hour limit, the other login at 10%. */
+function usageReply(bearer: string | null) {
+  const resets_at = new Date(Date.now() + 7_200_000).toISOString()
+  return Response.json({
+    five_hour: {
+      utilization: bearer?.includes(`${mainRow.id}-v`) ? 98 : 10,
+      resets_at,
+    },
+    seven_day: { utilization: 10, resets_at },
+  })
+}
+
+/**
+ * A seat whose start-up check of the other login is under the test's control.
+ * `checks` lists every usage check of that login.
+ */
+async function firstMessageSeat(
+  routing: 'main-first' | 'fallback-first' | 'sticky-balanced',
+  startUpReply: () => Response | Promise<Response>,
+) {
+  const f = await accountIdSeat('opencode-first-message-', routing, true)
+  const started = Promise.withResolvers<void>()
+  const checks: string[] = []
+  const later = { reply: usageReply as (bearer: string | null) => Response }
+  f.net.usage = (bearer) => {
+    if (!bearer?.includes(`${workRow.id}-v`)) return usageReply(bearer)
+    checks.push(bearer)
+    if (checks.length > 1) return later.reply(bearer)
+    started.resolve()
+    return startUpReply()
+  }
+  const host = await f.open()
+  await started.promise
+  return { ...f, host, checks, later }
+}
+
+/** Resolves when a request that found no login begins its last check. */
+function lastCheckBegins() {
+  const begins = Promise.withResolvers<void>()
+  const check = QuotaManager.prototype.checkForRefusedMessage
+  const spy = spyOn(
+    QuotaManager.prototype,
+    'checkForRefusedMessage',
+  ).mockImplementation(function (this: QuotaManager, ...args) {
+    begins.resolve()
+    return check.apply(this, args)
+  })
+  lifetimes.deferCleanup(() => spy.mockRestore())
+  return begins.promise
+}
+
+async function startUpCheckFailed(host: { plugin: PluginHooks }) {
+  // The failed check is in the account view once its result has arrived.
+  const { nativeAccounts } = getPluginTestHandles(host.plugin)
+  for (;;) {
+    const failed = (await nativeAccounts.read()).accounts.some(
+      ({ id, lastQuotaRefreshError }) => id !== 'main' && lastQuotaRefreshError,
+    )
+    if (failed) return
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+}
+
+for (const routing of [
+  'main-first',
+  'fallback-first',
+  'sticky-balanced',
+] as const) {
+  test(`OpenCode 1 checks the other login itself when its start-up check failed (${routing})`, async () => {
+    const f = await firstMessageSeat(
+      routing,
+      () => new Response('{}', { status: 500 }),
+    )
+    await startUpCheckFailed(f.host)
+    expect((await f.host.send('ses_first_message')).status).toBe(200)
+    expect(f.sent.map(({ bearer }) => bearer)).toEqual([bearerOf(workRow)])
+    expect(f.checks).toHaveLength(2)
+  })
+
+  test(`OpenCode 1 waits for the check that another project is running (${routing})`, async () => {
+    const reply = Promise.withResolvers<Response>()
+    const f = await firstMessageSeat(routing, () => reply.promise)
+    const other = await f.open()
+    const waits = lastCheckBegins()
+    const response = other.send('ses_first_message')
+    await Promise.race([waits, response])
+    reply.resolve(usageReply(bearerOf(workRow)))
+    expect((await response).status).toBe(200)
+    expect(f.sent.map(({ bearer }) => bearer)).toEqual([bearerOf(workRow)])
+    expect(f.checks).toHaveLength(1)
+  })
+}
+
+test('OpenCode 1 does not wait for a running check when a login can serve', async () => {
+  const reply = Promise.withResolvers<Response>()
+  const f = await firstMessageSeat('main-first', () => reply.promise)
+  const usage = f.net.usage
+  // Main has room here.
+  f.net.usage = (bearer) =>
+    bearer?.includes(`${mainRow.id}-v`)
+      ? usageReply(null)
+      : (usage?.(bearer) ?? usageReply(bearer))
+  const other = await f.open()
+  expect((await other.send('ses_first_message')).status).toBe(200)
+  expect(f.sent.map(({ bearer }) => bearer)).toEqual([bearerOf(mainRow)])
+  reply.resolve(usageReply(bearerOf(workRow)))
+})
+
+test('OpenCode 1 messages share one check during a backoff, and its failure ends that', async () => {
+  const f = await firstMessageSeat(
+    'main-first',
+    () => new Response('{}', { status: 500 }),
+  )
+  await startUpCheckFailed(f.host)
+  f.later.reply = () => new Response('{}', { status: 503 })
+  const refusals = await Promise.all([
+    f.host.send('ses_first_message_a'),
+    f.host.send('ses_first_message_b'),
+  ])
+  const waitSeconds = (refusal: Response) =>
+    Number(refusal.headers.get('retry-after'))
+  // The failure is saved in the background, so a refusal can still name the
+  // first backoff of one minute. Soon every refusal names the second one, two
+  // minutes, and no further message checks again.
+  const deadline = Date.now() + 3_000
+  do refusals.push(await f.host.send('ses_first_message_c'))
+  while (waitSeconds(refusals.at(-1)!) <= 60 && Date.now() < deadline)
+  expect(new Set(refusals.map(({ status }) => status))).toEqual(new Set([429]))
+  expect(f.checks).toHaveLength(2)
+  expect(f.sent).toEqual([])
+  for (const refusal of refusals) {
+    expect(waitSeconds(refusal)).toBeGreaterThan(40)
+    expect(waitSeconds(refusal)).toBeLessThanOrEqual(120)
+  }
+  expect(waitSeconds(refusals.at(-1)!)).toBeGreaterThan(100)
+})
+
+test('OpenCode 1 leaves a rate-limited usage check alone and says when it checks again', async () => {
+  const f = await firstMessageSeat(
+    'main-first',
+    () => new Response('{}', { status: 429 }),
+  )
+  await startUpCheckFailed(f.host)
+  const refusal = await f.host.send('ses_first_message')
+  expect(refusal.status).toBe(429)
+  expect(f.checks).toHaveLength(1)
+  const seconds = Number(refusal.headers.get('retry-after'))
+  expect(seconds).toBeGreaterThan(40)
+  expect(seconds).toBeLessThanOrEqual(60)
+  const { error } = JSON.parse(f.host.lastText())
+  expect(error.message).toBe(
+    'The usage of a Claude account could not be checked, so it cannot serve this request yet. Checking again in 1 minute. Killswitch: no routable accounts.',
+  )
+})
 
 test('OpenCode 1 does not recheck a rate-limited main when the vault adds its organization', async () => {
   const f = await accountIdSeat('opencode-account-id-', 'main-first', true)

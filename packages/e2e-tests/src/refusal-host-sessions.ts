@@ -9,6 +9,7 @@ import {
   cacheKeepStoreDirectory,
   createNativeAccountRuntime,
   getStickyRoutingStatePath,
+  LANE_START_TEXT,
   type ProviderAccountUuid,
   resolveNativePoolPaths,
   runNativeMigration,
@@ -22,6 +23,8 @@ import { loginOc2 } from './opencode2-login'
 import {
   fixturePolicy,
   replacementFixtureToken,
+  secondFixtureIdentity,
+  secondFixtureToken,
 } from './refusal-fixture-policy'
 import {
   type Env,
@@ -150,6 +153,7 @@ export async function startOc2(fixture: HostFixture): Promise<HostSession> {
     env.ANTHROPIC_AUTH_SETTINGS_FILE,
   )
   if (fixture.relay) await policy.relay(fixture.relay)
+  if (fixture.secondAccount) await policy.addSecondAccount()
   const newer = fixture.overlap ? newerPrimaryControl(directory) : undefined
   const native = pathToFileURL(
     join(repo, 'packages/opencode/dist/v2/server.js'),
@@ -168,7 +172,7 @@ export async function startOc2(fixture: HostFixture): Promise<HostSession> {
     `import native, { setupAnthropicAuth } from ${JSON.stringify(native)};
 import { appendFileSync } from 'node:fs';
 ${newer?.source ?? ''}
- ${routingCaptureSource(fixture.routingCapture)}
+ ${routingCaptureSource(fixture.routingCapture, fixture.routingAnswers)}
  globalThis[Symbol.for('cortexkit.anthropic-auth.test-oauth-loopback-origin')] = ${JSON.stringify(origin)};
  globalThis[Symbol.for('cortexkit.anthropic-auth.test-only.relay-account-home')] = 'unchecked';
  export default { ...native, async setup(ctx) {
@@ -218,6 +222,7 @@ ${newer?.source ?? ''}
     local: {
       refreshToken: async () => { throw new Error('Unexpected fixture refresh'); },
       resolveIdentity: async token => {
+         if (token === ${JSON.stringify(secondFixtureToken)}) return { accountUuid: ${JSON.stringify(secondFixtureIdentity)}, deviceId: 'fixture', sessionId: 'fixture' };
          if (!${JSON.stringify([oc2Token, replacementFixtureToken])}.includes(token)) throw new Error('Unexpected fixture token');
         return { accountUuid: ${JSON.stringify(oc2Identity)}, deviceId: 'fixture', sessionId: 'fixture' };
       },
@@ -357,14 +362,92 @@ ${newer?.source ?? ''}
         requireHostEnv(env, 'OPENCODE_ANTHROPIC_AUTH_LOG_FILE'),
         'utf8',
       ).catch(() => '')
+    const readOutcome = async (raw: unknown) => {
+      if (!id)
+        throw new Error(`OC2 did not create a session: ${JSON.stringify(raw)}`)
+      const db = new Database(requireHostEnv(env, 'OPENCODE_DB'), {
+        readonly: true,
+      })
+      try {
+        return {
+          raw,
+          stored: db
+            .query<Oc2Row, [string]>(
+              `SELECT message.type, message.data, (
+                   SELECT json_group_array(json(part.data) ORDER BY part.ordinal)
+                   FROM session_part AS part WHERE part.message_id = message.id
+                 ) AS parts
+                 FROM session_message AS message
+                 WHERE message.session_id = ? ORDER BY message.seq`,
+            )
+            .all(id),
+          sessionCost: db
+            .query<{ cost: number }, [string]>(
+              'SELECT cost FROM session_v2 WHERE id = ?',
+            )
+            .get(id)?.cost,
+          diagnostics: await readDiagnostics(),
+        }
+      } finally {
+        db.close()
+      }
+    }
+    const post = async (path: string, body?: unknown) => {
+      const response = await fetch(`${hostUrl}${path}`, {
+        method: 'POST',
+        headers: { authorization, 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(30_000),
+      })
+      if (!response.ok)
+        throw new Error(
+          `OC2 ${response.status} ${path}: ${await response.text()}`,
+        )
+    }
+    // Queue work in the session, then wait until OpenCode has stored its first
+    // finished `type` message and stopped running, continuations included.
+    const queue = async (path: string, body: unknown, type: string) => {
+      const count = async () =>
+        (await readOutcome(undefined)).stored.filter((row) => {
+          const data = JSON.parse(row.data)
+          return (
+            row.type === type &&
+            (data.finish || data.error || data.status === 'completed')
+          )
+        }).length
+      const before = await count()
+      await post(`/api/session/${id}/${path}`, body)
+      const deadline = Date.now() + 20_000
+      while ((await count()) === before) {
+        if (Date.now() >= deadline)
+          throw new Error(
+            `OC2 did not finish ${path}: ${JSON.stringify(await readOutcome(undefined))}`,
+          )
+        await Bun.sleep(50)
+      }
+      await post(`/api/experimental/session/${id}/wait`)
+      return readOutcome(undefined)
+    }
     return {
       readDiagnostics,
       readDumps: () =>
         readFixtureDumps(
           requireHostEnv(env, 'OPENCODE_ANTHROPIC_AUTH_DUMP_DIR'),
         ),
+      laneStart: () =>
+        queue(
+          'synthetic',
+          {
+            text: LANE_START_TEXT,
+            description: 'Claude lane start',
+            resume: true,
+          },
+          'assistant',
+        ),
+      compact: () => queue('compact', {}, 'compaction'),
       newerPrimary: newer?.send,
       policy,
+      interrupt: () => post(`/api/session/${id}/interrupt`),
       async prompt(text) {
         const raw = await run(
           [
@@ -384,37 +467,8 @@ ${newer?.source ?? ''}
           env,
           55_000,
         )
-        const db = new Database(requireHostEnv(env, 'OPENCODE_DB'), {
-          readonly: true,
-        })
-        try {
-          id ??= raw.stdout.match(/"sessionID":"(ses_[^"]+)"/)?.[1]
-          if (!id)
-            throw new Error(
-              `OC2 did not create a session: ${JSON.stringify(raw)}`,
-            )
-          return {
-            raw,
-            stored: db
-              .query<Oc2Row, [string]>(
-                `SELECT message.type, message.data, (
-                   SELECT json_group_array(json(part.data) ORDER BY part.ordinal)
-                   FROM session_part AS part WHERE part.message_id = message.id
-                 ) AS parts
-                 FROM session_message AS message
-                 WHERE message.session_id = ? ORDER BY message.seq`,
-              )
-              .all(id),
-            sessionCost: db
-              .query<{ cost: number }, [string]>(
-                'SELECT cost FROM session_v2 WHERE id = ?',
-              )
-              .get(id)?.cost,
-            diagnostics: await readDiagnostics(),
-          }
-        } finally {
-          db.close()
-        }
+        id ??= raw.stdout.match(/"sessionID":"(ses_[^"]+)"/)?.[1]
+        return readOutcome(raw)
       },
       async editReply(from, to) {
         if (!id) throw new Error('OpenCode 2 fixture has no session yet')
@@ -487,7 +541,7 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
 `
         : "import { existsSync, readFileSync, unlinkSync } from 'node:fs';"
     }
- ${routingCaptureSource(fixture.routingCapture)}
+ ${routingCaptureSource(fixture.routingCapture, fixture.routingAnswers)}
   export default async function (pi) {
    globalThis[Symbol.for('cortexkit.anthropic-auth.test-only.relay-account-home')] = 'unchecked';
    const file = ${JSON.stringify(edit)};
@@ -509,7 +563,7 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
     ${fixture.relay ? `if (url.origin === ${JSON.stringify(fixture.relay.url)} && url.pathname === '/' && headers.get('x-relay-token') === ${JSON.stringify(fixture.relay.token)}) return send(input, init);` : ''}
     const official = url.origin === 'https://api.anthropic.com' && url.pathname === '/v1/messages';
     const auth = headers.get('authorization');
-    if (!official || !${JSON.stringify(['Bearer sk-ant-oat01-pi-host-fixture-access', `Bearer ${replacementFixtureToken}`])}.includes(auth))
+    if (!official || !${JSON.stringify(['Bearer sk-ant-oat01-pi-host-fixture-access', `Bearer ${replacementFixtureToken}`, `Bearer ${secondFixtureToken}`])}.includes(auth))
       throw new Error('Unexpected non-fixture Pi fetch: ' + url.href);
     return send(new URL(url.pathname + url.search, mock), init);
   };
@@ -564,6 +618,7 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
   )
   const policy = fixturePolicy(paths, 'pi', env.ANTHROPIC_AUTH_SETTINGS_FILE)
   if (fixture.relay) await policy.relay(fixture.relay)
+  if (fixture.secondAccount) await policy.addSecondAccount()
   const waitForTrackedPrefix = async () => {
     const store = cacheKeepStoreDirectory(
       paths.storageId,
@@ -679,6 +734,10 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
           if (event.type === 'agent_end') return readOutcome(events)
         }
       },
+      async interrupt() {
+        await child.stdin.write(`${JSON.stringify({ type: 'abort' })}\n`)
+        await child.stdin.flush()
+      },
       close,
     }
   }
@@ -692,6 +751,7 @@ import auth from ${JSON.stringify(pathToFileURL(extension).href)};
       await writeFile(edit, JSON.stringify([from, to]))
     },
     prompt: (text) => rpc.prompt(text),
+    interrupt: () => rpc.interrupt(),
     waitForTrackedPrefix,
     close: () => rpc.close(),
     async restart() {

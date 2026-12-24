@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock } from 'bun:test'
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -1385,7 +1385,7 @@ describe('claude-start integration', () => {
     }
   })
 
-  test('claude-start keeps a fallback-first API-key send ordinary', async () => {
+  test('claude-start caps a fallback-first API-key lane start without OAuth shaping and matches login reply handling', async () => {
     const previousDumpDir = process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR
     const dumpDir = await mkdtemp(join(tmpdir(), 'anthropic-api-start-dump-'))
     process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = dumpDir
@@ -1408,12 +1408,25 @@ describe('claude-start integration', () => {
       )
       const sent: Array<{ body: Record<string, unknown>; headers: Headers }> =
         []
+      const paidStream = [
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_paid_lane","model":"claude-opus-4-8","usage":{"input_tokens":5,"output_tokens":0}}}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":1}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ].join('')
       globalThis.fetch = mock(
         withNativeAdmission(
           (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
             if (extractUrl(input) === QUOTA_URL) return exhaustedQuotaReply()
             const headers = new Headers(init?.headers)
             sent.push({ body: JSON.parse(String(init?.body)), headers })
+            if (headers.get('x-api-key') === 'api-start-key') {
+              return Promise.resolve(
+                new Response(paidStream, {
+                  status: 200,
+                  headers: { 'content-type': 'text/event-stream' },
+                }),
+              )
+            }
             return Promise.resolve(
               new Response('{}', {
                 status: 200,
@@ -1451,6 +1464,8 @@ describe('claude-start integration', () => {
           stream: true,
           max_tokens: maxTokens,
           thinking: { type: 'enabled', budget_tokens: 10 },
+          system: [{ type: 'text', text: 'Paid system prompt.' }],
+          tools: [{ name: 'bash', input_schema: { type: 'object' } }],
           messages: [{ role: 'user', content: 'start' }],
         })
       await result.fetch(MESSAGES_URL, { method: 'POST', body: body(50) })
@@ -1470,32 +1485,38 @@ describe('claude-start integration', () => {
         },
         { headers },
       )
-      await result.fetch(MESSAGES_URL, {
+      const laneResponse = await result.fetch(MESSAGES_URL, {
         method: 'POST',
         headers: { 'x-session-affinity': 'ses-api-start', ...headers },
         body: body(99),
       })
+      const laneReply = await laneResponse.text()
 
-      const apiSend = sent.find(
+      expect(laneReply).toContain('msg_paid_lane')
+      const paidSends = sent.filter(
         (entry) => entry.headers.get('x-api-key') === 'api-start-key',
       )
-      expect(apiSend?.body).toMatchObject({ max_tokens: 99 })
-      expect(apiSend?.body.thinking).toEqual({
-        type: 'enabled',
-        budget_tokens: 10,
-      })
+      const apiSend = paidSends.at(-1)
+      expect(apiSend).toBeDefined()
+      // The lane start on the paid key sends at most one output token and
+      // carries no Claude Code identity, tool prefix or signature.
+      expect(apiSend?.body.max_tokens).toBe(1)
+      expect(apiSend?.body).not.toHaveProperty('thinking')
+      expect(apiSend?.body.system).toEqual([
+        { type: 'text', text: 'Paid system prompt.' },
+      ])
+      expect(apiSend?.body.tools).toEqual([
+        { name: 'bash', input_schema: { type: 'object' } },
+      ])
+      expect(JSON.stringify(apiSend?.body)).not.toContain(CLAUDE_CODE_IDENTITY)
       expect(apiSend?.headers.has(LANE_START_REQUEST_HEADER)).toBe(false)
-      const metadata = await Promise.all(
-        (await readdir(dumpDir))
-          .filter((file) => file.endsWith('.meta.json'))
-          .map(
-            async (file) =>
-              JSON.parse(await readFile(join(dumpDir, file), 'utf8')) as {
-                tag?: string
-              },
-          ),
-      )
-      expect(metadata.some((entry) => entry.tag === 'start')).toBe(false)
+      // OpenCode 1's login route turns the one-token stop into end_turn and
+      // leaves an empty reply empty (OpenCode 1 does not retry empty replies).
+      expect(laneReply).toContain('"stop_reason":"end_turn"')
+      expect(laneReply).not.toContain('"stop_reason":"max_tokens"')
+      expect(
+        (await readdir(dumpDir)).some((file) => file.includes('-start-')),
+      ).toBe(true)
     } finally {
       if (previousDumpDir === undefined) {
         delete process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR
@@ -1617,10 +1638,105 @@ describe('claude-start integration', () => {
     expect(sent).toHaveLength(1)
     const [apiSend] = sent
     expect(apiSend?.headers.get('x-api-key')).toBe('api-fails-key')
-    expect(apiSend?.body).toMatchObject({ max_tokens: 99 })
-    expect(apiSend?.body.thinking).toEqual({
+    expect(apiSend?.body.max_tokens).toBe(1)
+    expect(apiSend?.body).not.toHaveProperty('thinking')
+    expect(apiSend?.headers.has(LANE_START_REQUEST_HEADER)).toBe(false)
+  })
+
+  test('claude-start caps a non-OAuth host API-key passthrough lane start and rewrites its finish', async () => {
+    const sent: Array<{ body: Record<string, unknown>; headers: Headers }> = []
+    const paidStream = [
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_passthrough","model":"claude-opus-4-8","usage":{"input_tokens":5,"output_tokens":0}}}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hm"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":1}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ].join('')
+    globalThis.fetch = mock(
+      withNativeAdmission((_input: unknown, init?: RequestInit) => {
+        sent.push({
+          body: JSON.parse(String(init?.body)),
+          headers: new Headers(init?.headers),
+        })
+        return Promise.resolve(
+          new Response(paidStream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          }),
+        )
+      }),
+    ) as unknown as typeof fetch
+    let hostAuth: Record<string, unknown> = {
+      type: 'oauth',
+      access: 'sk-ant-oat01-main-access',
+      refresh: 'main-refresh',
+      expires: Date.now() + 100_000,
+    }
+    const plugin = await getPlugin()
+    const result = await plugin.auth.loader(() => Promise.resolve(hostAuth), {
+      models: {},
+    })
+    // Switch the host's own credential to a paid API key after the loader ran.
+    hostAuth = { type: 'api', key: 'host-paid-key' }
+    const laneHeaders: Record<string, string> = {}
+    await plugin['chat.message'](
+      { sessionID: 'ses-passthrough-lane' },
+      {
+        message: { id: 'msg-passthrough-lane' },
+        parts: [{ type: 'text', text: LANE_START_TEXT, synthetic: true }],
+      },
+    )
+    await plugin['chat.headers'](
+      {
+        sessionID: 'ses-passthrough-lane',
+        message: { id: 'msg-passthrough-lane' },
+        model: { providerID: 'anthropic' },
+      },
+      { headers: laneHeaders },
+    )
+    const body = JSON.stringify({
+      model: 'claude-opus-4-8',
+      stream: true,
+      max_tokens: 64_000,
+      thinking: { type: 'enabled', budget_tokens: 8_000 },
+      system: [{ type: 'text', text: 'Passthrough system.' }],
+      messages: [{ role: 'user', content: 'start' }],
+    })
+    const response = await result.fetch(MESSAGES_URL, {
+      method: 'POST',
+      headers: {
+        'x-api-key': 'host-paid-key',
+        'x-session-affinity': 'ses-passthrough-lane',
+        ...laneHeaders,
+      },
+      body,
+    })
+    const text = await response.text()
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.body.max_tokens).toBe(1)
+    expect(sent[0]?.body).not.toHaveProperty('thinking')
+    expect(sent[0]?.body.system).toEqual([
+      { type: 'text', text: 'Passthrough system.' },
+    ])
+    expect(sent[0]?.headers.get('x-api-key')).toBe('host-paid-key')
+    expect(sent[0]?.headers.has(LANE_START_REQUEST_HEADER)).toBe(false)
+    expect(text).toContain('"stop_reason":"end_turn"')
+    expect(text).not.toContain('"stop_reason":"max_tokens"')
+
+    const ordinary = await result.fetch(MESSAGES_URL, {
+      method: 'POST',
+      headers: {
+        'x-api-key': 'host-paid-key',
+        'x-session-affinity': 'ses-passthrough-lane',
+      },
+      body,
+    })
+    expect(await ordinary.text()).toContain('"stop_reason":"max_tokens"')
+    expect(sent[1]?.body.max_tokens).toBe(64_000)
+    expect(sent[1]?.body.thinking).toEqual({
       type: 'enabled',
-      budget_tokens: 10,
+      budget_tokens: 8_000,
     })
   })
 

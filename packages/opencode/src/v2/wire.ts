@@ -19,7 +19,12 @@ import {
   type BillingLineageContext,
   BillingLineageTracker,
 } from '../billing-lineage'
-import { LANE_START_REQUEST_HEADER, LANE_START_TEXT } from '../lane-start'
+import {
+  LANE_START_EMPTY_REPLY_TEXT,
+  LANE_START_REQUEST_HEADER,
+  LANE_START_TEXT,
+  withoutLaneStartEmptyReplies,
+} from '../lane-start'
 import type {
   NativeAnthropicRequestContext,
   NativeAnthropicResponseContext,
@@ -102,10 +107,23 @@ export function createNativeWirePolicy(
                 laneStarts.add(draft.sessionID)
               else laneStarts.delete(draft.sessionID)
               bound(latest)
+              draft.messages = withoutLaneStartEmptyReplies(draft.messages)
             },
             { providerID: 'anthropic' },
           ),
         )
+        // A summary or side request repeats the chat's history. It must match
+        // what the chat itself sent, or it can't read the chat's prompt cache.
+        for (const name of ['compaction', 'generate'] as const)
+          registrations.push(
+            await ctx.session.hook(
+              name,
+              (draft) => {
+                draft.messages = withoutLaneStartEmptyReplies(draft.messages)
+              },
+              { providerID: 'anthropic' },
+            ),
+          )
         registrations.push(
           await ctx.session.hook(
             'model.request',
@@ -291,6 +309,7 @@ export function createNativeWirePolicy(
           if (fallbackModel) logServedServerFallback(input.sessionID, outcome)
         },
         laneStart,
+        laneStartEmptyReplyText: LANE_START_EMPTY_REPLY_TEXT,
         onMessageStart: observe,
         onMessageResponse: observe,
         onStreamEnd() {

@@ -2,6 +2,10 @@ import {
   acquireNativeAccountRuntime,
   assertUnmanagedInjectedPaths,
   authorize,
+  CLAUDE_PLAN_CHOICE_ID,
+  CLAUDE_PLAN_CHOICES,
+  CLAUDE_PLAN_NOTICE,
+  claudePlanWarningOn,
   connectVaultHost,
   createEmptyStorage,
   createNativeAccountRuntime,
@@ -23,6 +27,7 @@ import {
   type NativeUiOptions,
   nativeVaultRuntimeKey,
   openCodeHolderKind,
+  readClaudePlanChoice,
   readModelFacts,
   readNativeEnrollmentMode,
   readPeerLegacySettingsProtection,
@@ -46,6 +51,7 @@ import {
 import type { Plugin } from '@opencode/plugin'
 import type { Registration } from '@opencode/plugin/promise/registration'
 import {
+  CLAUDE_POOL_LOGIN_API_KEY_STEP,
   CLAUDE_POOL_LOGIN_METHOD_ID,
   CLAUDE_POOL_LOGIN_METHOD_LABEL,
   CLAUDE_VAULT_ACTIVATION_METHOD_ID,
@@ -113,6 +119,8 @@ export interface ClaudeLoginMethodsInput {
   readonly runtime: Pick<NativeAccountRuntime, 'loginOAuth'>
   readonly authorize?: typeof authorize
   readonly exchange?: typeof exchange
+  /** Replaces the switch for the Claude plan warning; tests only. */
+  readonly claudePlanWarningOn?: typeof claudePlanWarningOn
 }
 
 /**
@@ -130,6 +138,7 @@ export function claudeLoginMethods(
 ): RegisterOpenCode2AuthMethodsOptions<ClaudeOAuthLogin> {
   const start = input.authorize ?? authorize
   const finish = input.exchange ?? exchange
+  const warningOn = (input.claudePlanWarningOn ?? claudePlanWarningOn)()
   const ensureActive = () => {
     if (!input.isActive())
       throw new Error('Claude authentication setup is closed')
@@ -154,16 +163,40 @@ export function claudeLoginMethods(
         id: CLAUDE_POOL_LOGIN_METHOD_ID,
         type: 'oauth',
         label: CLAUDE_POOL_LOGIN_METHOD_LABEL,
+        ...(warningOn && {
+          form: [
+            {
+              key: CLAUDE_PLAN_CHOICE_ID,
+              type: 'string',
+              // The whole warning is the title: OpenCode's dialog shows only
+              // the title of a field with options, not its description.
+              title: CLAUDE_PLAN_NOTICE,
+              // Not required: OpenCode refuses a web API sign-in that leaves
+              // out a required answer. Without an answer the sign-in goes on
+              // and its instructions start with the warning.
+              required: false,
+              options: CLAUDE_PLAN_CHOICES.map((choice) => ({ ...choice })),
+            },
+          ],
+        }),
       },
-      async authorize() {
+      async authorize(answer) {
         ensureActive()
+        const choice = warningOn ? readClaudePlanChoice(answer) : 'sign-in'
+        if (choice === 'api-key')
+          throw new Error(CLAUDE_POOL_LOGIN_API_KEY_STEP)
         await requireLocal()
         const auth = await start('max')
         ensureActive()
         return {
           mode: 'code',
           url: auth.url,
-          instructions: 'Paste the authorization code returned by Claude.',
+          instructions: `${
+            // A host that can't show the form, or a web API client that
+            // skips it, passes no answer. The sign-in goes on, with the
+            // warning first in the text that is shown.
+            choice === undefined ? `${CLAUDE_PLAN_NOTICE}\n\n` : ''
+          }Paste the authorization code returned by Claude.`,
           callback: async (code) => {
             ensureActive()
             const result = await finish(

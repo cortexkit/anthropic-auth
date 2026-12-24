@@ -1,14 +1,17 @@
-import { afterEach, expect, mock } from 'bun:test'
+import { afterEach, expect, mock, spyOn } from 'bun:test'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { authorize, exchange } from '@cortexkit/anthropic-auth-core'
+import { CLAUDE_PLAN_WARNING } from '@cortexkit/anthropic-auth-core'
+import { warningOn } from '../../../core/src/tests/claude-plan-gate.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { addApiRoute, login, relaySetup } from '../cli.ts'
 import {
   CLAUDE_POOL_LOGIN_METHOD_LABEL,
   CLAUDE_POOL_LOGIN_STEP,
 } from '../v2/activation.ts'
+import { ENTER, scriptedTerminal } from './support/scripted-terminal.ts'
 
 const envKeys = [
   'OPENCODE_ANTHROPIC_AUTH_FILE',
@@ -147,6 +150,27 @@ test('CLI OAuth login refuses an unmigrated store before prompting or creating t
       exchange: exchangeImpl,
     }),
   ).rejects.toThrow('migration')
+  await expectNoMutationOrExternalWork()
+})
+
+test('CLI login ends without an error or a file change when the person prefers an API key', async () => {
+  const { terminal, screen } = scriptedTerminal(ENTER)
+  const log = spyOn(console, 'log').mockImplementation(() => {})
+  try {
+    await login('synthetic-label', {
+      ...warningOn,
+      terminal,
+      prompt,
+      authorize: authorizeImpl,
+      exchange: exchangeImpl,
+    })
+    expect(log.mock.calls.flat().join('\n')).toContain(
+      'opencode-anthropic-auth api add',
+    )
+  } finally {
+    log.mockRestore()
+  }
+  expect(screen().replaceAll('\n', ' ')).toContain(CLAUDE_PLAN_WARNING)
   await expectNoMutationOrExternalWork()
 })
 

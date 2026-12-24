@@ -29,6 +29,7 @@ import {
   type NativeMenuActionId,
   type NativeMenuHost,
 } from '../native-menu-model.ts'
+import { warningOff, warningOn } from './claude-plan-gate.ts'
 
 type Assert<T extends true> = T
 type Equal<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
@@ -391,13 +392,21 @@ const full: NativeMenuExecutionContext = {
 function harness(
   host: NativeMenuHost = 'opencode',
   outcome: NativeMenuCapabilityOutcome = { ok: true, text: 'done' },
+  gate = warningOff,
 ) {
   const calls: [NativeMenuDispatchRequest, NativeMenuDispatchOptions][] = []
   const dispatch: NativeMenuDispatch = async (request, options) => {
     calls.push([request, options])
     return outcome
   }
-  return { calls, executor: createNativeMenuExecutor({ host, dispatch }) }
+  return {
+    calls,
+    executor: createNativeMenuExecutor({
+      host,
+      dispatch,
+      claudePlanWarning: gate.claudePlanWarningOn?.(),
+    }),
+  }
 }
 
 /** IDs of every action this host offers under local or claustrum custody. */
@@ -581,6 +590,61 @@ test('interactive-only actions are refused in headless contexts', async () => {
       })
     ).status,
   ).toBe('executed')
+})
+
+test('only "Sign in anyway", or no answer from an older menu, starts an OAuth sign-in', async () => {
+  const { calls, executor } = harness('opencode', undefined, warningOn)
+  expect(
+    await executor.execute(
+      { action: 'add-oauth-start', values: { claudePlan: 'api-key' } },
+      full,
+    ),
+  ).toEqual({ status: 'use-api-key', action: 'add-oauth-start' })
+  expect(
+    await executeRaw(
+      executor,
+      { action: 'add-oauth-start', values: { claudePlan: 'yes' } },
+      full,
+    ),
+  ).toEqual({
+    status: 'refused',
+    code: 'invalid-parameter',
+    action: 'add-oauth-start',
+    parameter: 'claudePlan',
+  })
+  expect(calls).toHaveLength(0)
+  for (const claudePlan of ['sign-in', null] as const)
+    expect(
+      await executor.execute(
+        { action: 'add-oauth-start', values: { claudePlan } },
+        full,
+      ),
+    ).toMatchObject({ status: 'executed', action: 'add-oauth-start' })
+  // The host capability receives the same request as before the question.
+  expect(calls.map(([request]) => request.values)).toEqual([{}, {}])
+})
+
+test('without the Claude plan warning an OAuth sign-in takes no answer and starts at once', async () => {
+  const { calls, executor } = harness()
+  for (const claudePlan of ['api-key', 'sign-in'] as const)
+    expect(
+      await executor.execute(
+        { action: 'add-oauth-start', values: { claudePlan } },
+        full,
+      ),
+    ).toEqual({
+      status: 'refused',
+      code: 'unknown-parameter',
+      action: 'add-oauth-start',
+    })
+  expect(calls).toHaveLength(0)
+  expect(await executor.execute({ action: 'add-oauth-start' }, full)).toEqual({
+    status: 'executed',
+    action: 'add-oauth-start',
+    ok: true,
+    text: 'done',
+  })
+  expect(calls.map(([request]) => request.values)).toEqual([{}])
 })
 
 test('destructive actions require explicit confirmation', async () => {
@@ -1485,7 +1549,10 @@ test('the emitted declaration carries no common-auth reference', async () => {
   const specifiers = moduleReferences(declaration).map(
     ({ specifier }) => specifier,
   )
-  expect(specifiers.sort()).toEqual(['./native-menu-model.ts'])
+  expect(specifiers.sort()).toEqual([
+    './claude-plan-warning.ts',
+    './native-menu-model.ts',
+  ])
 })
 
 test('claustrum custody refuses local-custody actions before checking or dispatching them', async () => {

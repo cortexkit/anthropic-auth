@@ -38,6 +38,7 @@ import {
 import { logger, shouldEmit } from './logger.ts'
 import { isClaudeFableOrMythos5Model } from './models.ts'
 import type { NativeQuotaPolicyLimit } from './native-account-runtime.ts'
+import type { NativeAccountSnapshot } from './native-account-view.ts'
 import {
   type NativeLockEvent,
   nativeLockObserver,
@@ -53,9 +54,14 @@ import {
   createQuotaRefusalResponse,
   UNREAD_ACCOUNT_NOTE,
 } from './quota-refusal.ts'
-import { commitRequestChange, requestSignal } from './request-abort.ts'
+import {
+  commitRequestChange,
+  requestSignal,
+  runWithRequestSignal,
+} from './request-abort.ts'
 import { parseQuotaResetTime } from './reset-time.ts'
 import { sessionCacheActivity } from './session-cache-activity.ts'
+import type { UnreadUsage } from './unread-logins.ts'
 
 export const STICKY_ROUTING_MAIN_ACCOUNT_ID = 'main'
 export const STICKY_ROUTING_ASSIGNMENT_TTL_MS = 7 * 24 * 60 * 60_000
@@ -388,8 +394,8 @@ export function createStickyNoRouteResponse(input: {
   providerLimitNames?: readonly string[]
   routingMode?: 'main-first' | 'fallback-first' | 'sticky-balanced'
   waitForReset?: boolean
-  /** See `hasUnreadAccount`. */
-  unreadAccount?: boolean
+  /** See `unreadUsage`. */
+  unread?: UnreadUsage
   modelId?: string
   now?: number
 }): Response {
@@ -422,7 +428,7 @@ export function createStickyNoRouteResponse(input: {
     now,
     sessionTtlMs: sessionCacheActivity.ttlMs(input.sessionId),
     waitForReset: input.waitForReset,
-    unreadAccount: input.unreadAccount,
+    unread: input.unread,
     sessionId: input.sessionId,
   })
   const limitNames = input.vaultPolicyLimits?.map((limit) =>
@@ -438,7 +444,7 @@ export function createStickyNoRouteResponse(input: {
       ? `${modelName} weekly limit reached, no routable OAuth accounts.`
       : `No OAuth account currently satisfies ${input.routingMode ?? 'sticky-balanced'} quota policy.`
   return createQuotaRefusalResponse(
-    input.unreadAccount ? `${reason} ${UNREAD_ACCOUNT_NOTE}` : reason,
+    input.unread?.besideUsedUp ? `${reason} ${UNREAD_ACCOUNT_NOTE}` : reason,
     timing,
     now,
     { providerLimitNames: input.providerLimitNames },
@@ -936,8 +942,11 @@ export type StickyQuotaExhaustion = {
   readonly reason: 'five-hour' | 'seven-day' | 'model-scoped'
   /** The window's name as quota refusals show it, such as "weekly". */
   readonly limitName: string
-  /** What proved it, when that wasn't a refusal from Claude. */
-  readonly provedBy?: 'reply' | 'check'
+  /**
+   * What proved it. Without it, a refusal of this request or a reading did.
+   * `refusal` is Claude's refusal of an earlier request.
+   */
+  readonly provedBy?: 'reply' | 'check' | 'refusal'
 }
 
 /**
@@ -1040,8 +1049,8 @@ export function createExhaustedNoRouteResponse(input: {
   sessionId?: string | null
   /** The host supports waits as long as the reset, and nothing else can serve. */
   waitForReset?: boolean
-  /** See `hasUnreadAccount`. */
-  unreadAccount?: boolean
+  /** See `unreadUsage`. */
+  unread?: UnreadUsage
   /** One more sentence for the person, after the reason. */
   note?: string
   now?: number
@@ -1057,22 +1066,26 @@ export function createExhaustedNoRouteResponse(input: {
       > => row.resetAt !== undefined,
     )
     .sort((a, b) => a.resetAt - b.resetAt)[0]
+  const provedBy = (earliest ?? input.exhausted[0])?.provedBy
   const reason = input.providerRefused
     ? 'Claude refused this request because its quota limit was reached.'
-    : (earliest ?? input.exhausted[0])?.provedBy === 'reply'
+    : provedBy === 'reply'
       ? 'Claude’s last reply showed the included limit used up.'
-      : 'The plugin’s last usage check found the included limit used up.'
+      : provedBy === 'refusal'
+        ? 'Claude refused an earlier request because the included limit was used up.'
+        : 'The plugin’s last usage check found the included limit used up.'
   const resetAt = earliest?.resetAt
   return createQuotaRefusalResponse(
-    [reason, input.unreadAccount && UNREAD_ACCOUNT_NOTE, input.note]
+    [reason, input.unread && UNREAD_ACCOUNT_NOTE, input.note]
       .filter(Boolean)
       .join(' '),
     {
       resetAt,
-      unreadAccount: input.unreadAccount,
+      unread: input.unread,
       limitName: earliest?.limitName ?? input.exhausted[0]?.limitName,
       ...(input.waitForReset &&
         earliest &&
+        !((input.unread?.nextCheckAt ?? Infinity) < earliest.resetAt) &&
         input.exhausted.every((row) => row.resetAt !== undefined) && {
           resetWaitMs:
             stickyRetryAfterWithJitter(
@@ -1082,6 +1095,7 @@ export function createExhaustedNoRouteResponse(input: {
         }),
       retryAfterSeconds: quotaRefusalRetryAfterSeconds({
         resetAt,
+        nextCheckAt: input.unread?.nextCheckAt,
         storage: input.storage,
         sessionTtlMs: sessionCacheActivity.ttlMs(input.sessionId),
         now,
@@ -2311,6 +2325,61 @@ export class StickySessionRouter {
         current &&
           (identityChanged || current.accountId !== selected.accountId),
       ),
+    }
+  }
+
+  /**
+   * Store the login that just served a session, unless its assignment already
+   * names that login. Shared routing's answers are stored when they are taken,
+   * but a login chosen by local order after routing gave no answer is not. The
+   * next choice and the keep-warm check would otherwise still see the old one.
+   * This never rejects, and runs apart from the request that calls it.
+   */
+  async recordServed(input: {
+    sessionId: string
+    accountId: string
+    modelId?: string
+    snapshot: Pick<NativeAccountSnapshot, 'mode' | 'accounts'>
+  }) {
+    const { accountId, sessionId, modelId, snapshot } = input
+    const accountIdentities =
+      snapshot.mode === 'claustrum'
+        ? new Map(
+            snapshot.accounts.flatMap((account) =>
+              account.accountIdentity
+                ? [[account.id, account.accountIdentity] as const]
+                : [],
+            ),
+          )
+        : undefined
+    try {
+      await runWithRequestSignal(undefined, async () => {
+        const pin = await this.readAssignment(sessionId)
+        if (
+          pin?.accountId === accountId &&
+          (!accountIdentities ||
+            stickyRouteMatchesIdentity(
+              pin,
+              accountIdentities.get(accountId),
+              accountIdentities.values(),
+            ))
+        )
+          return
+        await this.resolve({
+          sessionId,
+          modelId,
+          accountIdentities,
+          family: stickyRouteFamilyForModel(modelId),
+          candidates: [{ accountId, order: 0, quota: { kind: 'unknown' } }],
+          retainAccountIds: new Set([accountId]),
+          routingAccountId: accountId,
+          storage: null,
+          inputBytes: 1,
+          preserveOnNoCandidate: true,
+        })
+      })
+    } catch {
+      logger.warn('sticky-routing', 'served login could not be stored')
     }
   }
 

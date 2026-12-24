@@ -102,7 +102,11 @@ import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.t
 import { vaultOutageClock } from '../../../core/src/tests/vault-outage-clock.ts'
 import { tokenFingerprint } from '../../../core/src/token-fingerprint'
 import { BILLING_LINEAGE_REQUEST_HEADER } from '../billing-lineage'
-import { LANE_START_REQUEST_HEADER, LANE_START_TEXT } from '../lane-start'
+import {
+  LANE_START_EMPTY_REPLY_TEXT,
+  LANE_START_REQUEST_HEADER,
+  LANE_START_TEXT,
+} from '../lane-start'
 import { ROUTING_HOLD_LIMIT_MS } from '../routing-relay'
 import {
   CLAUDE_POOL_LOGIN_METHOD_ID,
@@ -572,7 +576,12 @@ describe('OC2 shared routing relay', () => {
     fallbackOn,
     rounds,
     fetch: hostFetch,
+    pauses,
+    useExtraUsage,
   }: {
+    useExtraUsage?: boolean
+    // Routing pauses that pass at once instead of waiting for advance().
+    pauses?: number[]
     mode?: 'sticky-balanced' | 'main-first'
     maxSameAccountWait?: 'max'
     spare?: boolean
@@ -594,10 +603,10 @@ describe('OC2 shared routing relay', () => {
       mode,
       spare: spare || unavailableSpare,
     })
-    if (maxSameAccountWait)
+    if (maxSameAccountWait || useExtraUsage)
       await fixture.runtime.updateSettings((settings) => ({
         ...settings,
-        routing: { mode, maxSameAccountWait },
+        routing: { mode, maxSameAccountWait, useExtraUsage },
       }))
     if (fallbackOn)
       await fixture.runtime.updateSettings((settings) => ({
@@ -627,7 +636,7 @@ describe('OC2 shared routing relay', () => {
           : snapshot
       },
     }
-    const clock = capacityClock()
+    const clock = capacityClock(pauses)
     const order: string[] = []
     const createRelay = core.createRoutingRelay
     const relay = createRelay(
@@ -662,6 +671,7 @@ describe('OC2 shared routing relay', () => {
     const asks: Record<string, unknown>[] = []
     const reports: unknown[] = []
     let scripted: (() => unknown) | undefined
+    let queued: (() => unknown)[] = []
     const runs = new Map<string, RoutingLogin>()
     const sameLogin = (a: RoutingLogin, b?: RoutingLogin) =>
       a.account_id === b?.account_id && a.credential_id === b.credential_id
@@ -689,7 +699,7 @@ describe('OC2 shared routing relay', () => {
               ) ?? candidates[0])
             : (candidates.find((candidate) => sameLogin(candidate, run)) ??
               candidates[0])
-        scripted = undefined
+        scripted = queued.shift()
         if (answer && typeof answer === 'object' && 'account_id' in answer)
           runs.set(sessionId, answer as RoutingLogin)
         return answer
@@ -730,6 +740,15 @@ describe('OC2 shared routing relay', () => {
       },
       script(answer: unknown) {
         scripted = () => answer
+      },
+      /** Answers for the next questions, in order. A function runs when asked. */
+      scriptAll(answers: unknown[]) {
+        queued = answers.map((answer) =>
+          typeof answer === 'function'
+            ? (answer as () => unknown)
+            : () => answer,
+        )
+        scripted = queued.shift()
       },
       scriptRemovedLogin(login: RoutingLogin) {
         scripted = async () => {
@@ -948,7 +967,7 @@ describe('OC2 shared routing relay', () => {
       [529],
       'sticky-balanced',
     ],
-    ['row B main-first unconfirmed 429', 429, undefined, 'main-first'],
+    ['row B #3 main-first unconfirmed 429', 429, undefined, 'main-first'],
   ] as const
 
   for (const [label, status, fallbackOn, mode] of removalRows) {
@@ -960,7 +979,7 @@ describe('OC2 shared routing relay', () => {
           spare: !single,
           fallbackOn: fallbackOn && [...fallbackOn],
         })
-        const third = status === 429 && mode === 'sticky-balanced'
+        const third = status === 429
         const request = third ? await thirdUnconfirmed(f) : f.first
         f.warm()
         const before = f.asks.length
@@ -988,7 +1007,8 @@ describe('OC2 shared routing relay', () => {
         expect(ask?.warm_credential).toBeUndefined()
         expect(ask?.exhausted).toBeUndefined()
         expect(f.accountFor.mock.calls.at(-1)?.[3]?.capacityWait).toEqual({
-          maxInRequestMs: 0,
+          maxInRequestMs: 240_000,
+          stopWithinBudget: true,
         })
         const next = await f.send()
         expect(next.headers.get('authorization')).toBe(
@@ -1005,10 +1025,10 @@ describe('OC2 shared routing relay', () => {
     }
   }
 
-  test('row D sticky-balanced surfaces a removal capacity refusal without a second ask', async () => {
+  test('row D sticky-balanced surfaces a removal capacity refusal beyond the wait bound without a second ask', async () => {
     const f = await provedRetry()
     await f.host.response(f.first, 403, f.input)
-    f.script(capacityFull(f.now + 10_000))
+    f.script(capacityFull(f.now + 300_000))
     await expect(f.retry()).rejects.toMatchObject({
       code: 'concurrency_full',
       message: capacityRefusalText,
@@ -1024,7 +1044,7 @@ describe('OC2 shared routing relay', () => {
     const f = await provedRetry()
     f.warm()
     await f.host.response(f.first, 429, f.input, { 'retry-after-ms': '2000' })
-    f.script(capacityFull(f.now + 10_000))
+    f.script(capacityFull(f.now + 300_000))
     await expect(f.host.retry(true, f.input)).rejects.toMatchObject({
       code: 'concurrency_full',
       message: capacityRefusalText,
@@ -1178,7 +1198,8 @@ describe('OC2 shared routing relay', () => {
       expect(asks[1]?.warm_credential).toBeUndefined()
       expect(asks[1]?.exhausted).toBeUndefined()
       expect(accountFor.mock.calls.at(-1)?.[3]?.capacityWait).toEqual({
-        maxInRequestMs: 0,
+        maxInRequestMs: 240_000,
+        stopWithinBudget: true,
       })
       expect(clock.sleep).not.toHaveBeenCalled()
       expect((await host.send()).headers.get('authorization')).toBe(
@@ -2736,7 +2757,7 @@ describe('OC2 shared routing relay', () => {
     ['unknown reset', undefined],
     ['reset past budget', 3_600_000],
   ] as const)(
-    'row A sticky-balanced overrides a scripted failed login with %s',
+    'row A sticky-balanced sends again on the scripted failed login with %s',
     async (_label, interval) => {
       const f = await provedRetry()
       f.warm()
@@ -2756,10 +2777,10 @@ describe('OC2 shared routing relay', () => {
         started_at_ms: f.now,
         ...(reset !== undefined && { resets_at_ms: reset }),
       })
-      expect(f.overrides()).toHaveLength(1)
-      expect(f.relay.shouldReport(f.input.sessionID)).toBe(false)
+      expect(f.overrides()).toEqual([])
+      expect(f.relay.shouldReport(f.input.sessionID)).toBe(true)
       expect((await f.send()).headers.get('authorization')).toBe(
-        'Bearer sk-ant-oat01-oauth:anthropic:work',
+        'Bearer sk-ant-oat01-oauth:anthropic',
       )
     },
   )
@@ -2790,12 +2811,22 @@ describe('OC2 shared routing relay', () => {
       f.input,
       fiveHourRefusal(),
     )
-    expect(await f.retry()).toEqual({ retry: false })
-    expect(response.status).toBe(429)
+    // Routing's word counts once; the second refusal then ends the turn.
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
     expectContinue(f, { limit_window: 'five_hour' }, [defaultLogin])
+    expect(f.overrides()).toEqual([])
+    f.script(defaultLogin)
+    const again = await f.host.response(
+      await f.send(),
+      429,
+      f.input,
+      fiveHourRefusal(),
+    )
+    expect(await f.retry(2)).toEqual({ retry: false })
+    expect([response.status, again.status]).toEqual([429, 429])
     expect(f.overrides()).toHaveLength(1)
     expect(f.relay.shouldReport(f.input.sessionID)).toBe(false)
-    expect(f.authorize).toHaveBeenCalledTimes(1)
+    expect(f.authorize).toHaveBeenCalledTimes(2)
   })
 
   test.each(['hold', 'migrate', 'refuse'] as const)(
@@ -2879,7 +2910,7 @@ describe('OC2 shared routing relay', () => {
     'blockerFor',
     'hold on another login',
   ] as const)(
-    'row A sticky-balanced rejects a continue answer for %s',
+    'row A sticky-balanced judges a continue answer naming another login (%s)',
     async (reason) => {
       const f = await provedRetry({
         unavailableSpare: reason === 'unoffered',
@@ -2926,6 +2957,15 @@ describe('OC2 shared routing relay', () => {
         )
       const reset = f.now + 5_000
       await f.host.response(f.first, 429, f.input, fiveHourRefusal(reset))
+      if (reason === 'confirmedBlocker' || reason === 'blockerFor') {
+        // Routing knows the used-up limits of the login it names.
+        expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+        expect(f.overrides()).toEqual([])
+        expect((await f.send()).headers.get('authorization')).toBe(
+          'Bearer sk-ant-oat01-oauth:anthropic:work',
+        )
+        return
+      }
       expect(await f.retry()).toEqual({
         retry: true,
         delay: stickyRetryAfterWithJitter(f.input.sessionID, 5) * 1000,
@@ -2987,8 +3027,10 @@ describe('OC2 shared routing relay', () => {
       'Bearer sk-ant-oat01-oauth:anthropic',
     )
   })
-  function capacityFull(resetsAtMs: number) {
-    return { refused: { code: 'concurrency_full', resets_at_ms: resetsAtMs } }
+  function capacityFull(resetsAtMs: number, reason?: string) {
+    return {
+      refused: { code: 'concurrency_full', resets_at_ms: resetsAtMs, reason },
+    }
   }
 
   test('OC2 sends the login selected from a refreshed routing offer', async () => {
@@ -3319,12 +3361,14 @@ describe('OC2 shared routing relay', () => {
     }
   })
 
-  test('OC2 retry-phase selection does not wait for capacity', async () => {
+  test('OC2 retry-phase selection waits for capacity like the first ask', async () => {
     const f = await vaultWithFallback()
-    const clock = capacityClock()
+    const clock = capacityClock([60_000])
     const native = source(f.runtime, f.paths, cleanups, clock)
     let asks = 0
-    bridge(() => (++asks === 1 ? capacityFull(clock.now() + 60_000) : null))
+    bridge(() =>
+      ++asks === 1 ? capacityFull(clock.now() + 60_000) : workLogin,
+    )
 
     await expect(
       native.chooseAccount({
@@ -3335,9 +3379,503 @@ describe('OC2 shared routing relay', () => {
           limit: { status: 429, reason: 'provider-429' },
         },
       }),
-    ).rejects.toMatchObject({ code: 'concurrency_full' })
-    expect(clock.sleep).not.toHaveBeenCalled()
-    expect(asks).toBe(1)
+    ).resolves.toStartWith(vaultRouteId(workLogin.credential_id))
+    expect(asks).toBe(2)
+  })
+
+  describe('a wait after a refusal, in the middle of a task', () => {
+    const pauses = () => Array<number>(4).fill(5_000)
+    const usedUp = (_id: string, now: number) => {
+      const spent = {
+        usedPercent: 100,
+        remainingPercent: 0,
+        checkedAt: now,
+        resetsAt: new Date(now + 3_600_000).toISOString(),
+      }
+      return {
+        source: 'poll' as const,
+        checkedAt: now,
+        five_hour: spent,
+        seven_day: { usedPercent: 0, remainingPercent: 100, checkedAt: now },
+      }
+    }
+    const full = (f: Awaited<ReturnType<typeof provedRetry>>) => () =>
+      capacityFull(f.clock.now() + 5_000, 'saved_reset')
+    const refuse = (
+      f: Awaited<ReturnType<typeof provedRetry>>,
+      request = f.first,
+      resetIn = 3_600_000,
+    ) =>
+      f.host.response(request, 429, f.input, {
+        ...fiveHourRefusal(f.now + resetIn),
+      })
+
+    test.each([
+      ['a far reset', 3_600_000, undefined],
+      ['a reset the local rule would wait for', 120_000, 'max'],
+    ] as const)(
+      'sends again at once on the same account after three questions (%s)',
+      async (_case, resetIn, maxSameAccountWait) => {
+        const f = await provedRetry({
+          pauses: pauses(),
+          quotaFor: usedUp,
+          maxSameAccountWait,
+        })
+        f.warm()
+        f.readQuota()
+        await refuse(f, f.first, resetIn)
+        f.scriptAll([full(f), full(f), full(f), defaultLogin])
+        expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+        const questions = f.asks.slice(1)
+        expect(questions).toHaveLength(4)
+        // The same question each time, offering used-up accounts too.
+        expect(questions).toEqual(Array(4).fill(questions[0]))
+        expect(questions[0]?.mode).toBe('continue')
+        expectOffers(questions[0], [defaultLogin, workLogin])
+        expect(f.authorize).toHaveBeenCalledTimes(1)
+
+        const again = await f.send()
+        expect(again.headers.get('authorization')).toBe(
+          f.first.headers.get('authorization'),
+        )
+        expect(f.asks).toHaveLength(5)
+        await f.host.response(again, 200, f.input)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(f.reports).toContainEqual(
+          expect.objectContaining({
+            outcome: 'served',
+            ...defaultLogin,
+            request_id: questions[0]?.request_id,
+          }),
+        )
+        expect(
+          f.reports.filter(
+            (report) => (report as { kind?: string }).kind === 'wait',
+          ),
+        ).toEqual([
+          expect.objectContaining({
+            phase: 'start',
+            reason: 'account_limit',
+            message: core.SAVED_RESET_WAIT_MESSAGE,
+          }),
+          expect.objectContaining({ phase: 'end', outcome: 'resumed' }),
+        ])
+        expect(f.overrides()).toEqual([])
+      },
+    )
+
+    test('sends on another account despite its confirmed refusal and its reading at 100%', async () => {
+      const f = await provedRetry({ pauses: pauses(), quotaFor: usedUp })
+      f.readQuota()
+      await refuse(f)
+      f.script(workLogin)
+      // The reading at 100% keeps work out until routing says it was reset.
+      f.scriptAll([full(f), workLogin])
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      const work = await f.send()
+      expect(work.headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+      await refuse(f, work)
+      // The first account was refused by this very request.
+      f.scriptAll([full(f), full(f), full(f), defaultLogin])
+      expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
+      const again = await f.send()
+      expect(again.headers.get('authorization')).toBe(
+        f.first.headers.get('authorization'),
+      )
+      expect((await f.host.response(again, 200, f.input)).ok).toBe(true)
+      expect(f.overrides()).toEqual([])
+    })
+
+    test('takes an account back once per request; its next refusal follows the usual rules', async () => {
+      const f = await provedRetry({ pauses: pauses(), quotaFor: usedUp })
+      f.readQuota()
+      await refuse(f)
+      f.scriptAll([full(f), defaultLogin])
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      await refuse(f, await f.send())
+      f.scriptAll([full(f), defaultLogin])
+      const decision = await f.retry(2).catch((error: unknown) => error)
+      expect(decision).not.toEqual({ retry: true, delay: 0 })
+      expect(f.authorize).toHaveBeenCalledTimes(2)
+    })
+
+    test.each([
+      ['the refused account', defaultLogin],
+      ['another account', workLogin],
+    ] as const)(
+      "routing's answer after a wait counts although another session's refusal of %s arrived meanwhile",
+      async (_case, login) => {
+        const f = await provedRetry({ pauses: pauses(), spare: true })
+        const other = { ...f.input, sessionID: 'ses_other_wait' }
+        f.script(login)
+        const busy = await f.host.send(other)
+        await refuse(f)
+        f.scriptAll([
+          full(f),
+          async () => {
+            setSystemTime(new Date(f.now + 1_000))
+            await f.host.response(busy, 429, other, {
+              ...fiveHourRefusal(f.now + 3_600_000),
+            })
+            return login
+          },
+        ])
+        expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+        expect((await f.send()).headers.get('authorization')).toBe(
+          `Bearer sk-ant-oat01-${login.credential_id}`,
+        )
+        expect(f.overrides()).toEqual([])
+      },
+    )
+
+    test('an account that was signed out during the wait is not used', async () => {
+      const f = await provedRetry({ pauses: pauses(), spare: true })
+      await refuse(f)
+      f.scriptAll([
+        full(f),
+        async () => {
+          f.fixture.setState(workLogin.credential_id, 'needs_reauth')
+          await f.fixture.runtime.vault.refresh()
+          return workLogin
+        },
+      ])
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${spareLogin.credential_id}`,
+      )
+      expect(f.overrides()).toHaveLength(1)
+    })
+
+    test('the next request of the session does not pass a limit because of an earlier wait', async () => {
+      const f = await provedRetry({
+        pauses: pauses(),
+        useExtraUsage: true,
+        quotaFor: (id, now) => ({
+          ...usedUp(id, now),
+          five_hour: { usedPercent: 1, remainingPercent: 99, checkedAt: now },
+          extraUsage: {
+            used: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+            limit: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+            exhausted: true,
+          },
+        }),
+      })
+      f.readQuota()
+      await refuse(f)
+      f.scriptAll([full(f), defaultLogin])
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      await f.host.response(await f.send(), 200, f.input)
+      const other = { ...f.input, sessionID: 'ses_other_wait' }
+      f.script(defaultLogin)
+      await f.host.response(await f.host.send(other), 429, other, {
+        ...fiveHourRefusal(f.now + 3_600_000),
+        'anthropic-ratelimit-unified-overage-status': 'rejected',
+      })
+      f.script(defaultLogin)
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+      expect(f.overrides()).toHaveLength(1)
+    })
+
+    test.each([false, true])(
+      'an account whose extra usage was refused serves after the wait, and serves the next step (budget spent: %p)',
+      async (exhausted) => {
+        const money = { currency: 'USD', exponent: 2 }
+        let served = false
+        const f = await provedRetry({
+          pauses: pauses(),
+          useExtraUsage: true,
+          single: true,
+          quotaFor: (id, now) => {
+            const checkedAt = Date.now()
+            const open = { usedPercent: 1, remainingPercent: 99, checkedAt }
+            return {
+              ...usedUp(id, now),
+              checkedAt,
+              ...(served && { five_hour: open }),
+              seven_day: open,
+              extraUsage: {
+                used: { ...money, amountMinor: exhausted ? 1000 : 100 },
+                limit: { ...money, amountMinor: 1000 },
+                exhausted,
+              },
+            }
+          },
+        })
+        f.readQuota()
+        await f.host.response(f.first, 429, f.input, {
+          ...fiveHourRefusal(f.now + 3_600_000),
+          'anthropic-ratelimit-unified-overage-status': 'rejected',
+        })
+        f.scriptAll([full(f), defaultLogin])
+        expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+        const again = await f.send()
+        expect(again.headers.get('authorization')).toBe(
+          f.first.headers.get('authorization'),
+        )
+        setSystemTime(new Date(f.now + 1_000))
+        served = true
+        await f.host.response(again, 200, f.input)
+        f.script(defaultLogin)
+        const next = await f.send()
+        expect(next.headers.get('authorization')).toBe(
+          f.first.headers.get('authorization'),
+        )
+        expect(f.overrides()).toEqual([])
+      },
+    )
+
+    test.each(['sticky-balanced', 'main-first'] as const)(
+      'the refused account that routing names again at once is used, once per request (%s)',
+      async (mode) => {
+        const f = await provedRetry({ mode, pauses: pauses() })
+        await refuse(f)
+        f.script(defaultLogin)
+        expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+        const again = await f.send()
+        expect(again.headers.get('authorization')).toBe(
+          f.first.headers.get('authorization'),
+        )
+        expect(f.overrides()).toEqual([])
+        await refuse(f, again)
+        f.script(defaultLogin)
+        expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
+        expect((await f.send()).headers.get('authorization')).toBe(
+          `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+        )
+        expect(f.overrides()).toHaveLength(1)
+      },
+    )
+
+    test('an account that refused another session is used when routing names it, but not after a refusal of extra usage', async () => {
+      const f = await provedRetry({
+        useExtraUsage: true,
+        quotaFor: (id, now) => ({
+          ...usedUp(id, now),
+          five_hour: { usedPercent: 1, remainingPercent: 99, checkedAt: now },
+          extraUsage: {
+            used: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+            limit: { currency: 'USD', exponent: 2, amountMinor: 1000 },
+            exhausted: true,
+          },
+        }),
+      })
+      f.readQuota()
+      await refuse(f)
+      const send = (sessionID: string) => {
+        f.script(defaultLogin)
+        return f.host.send({ ...f.input, sessionID })
+      }
+      const other = { ...f.input, sessionID: 'ses_named_one' }
+      const named = await send(other.sessionID)
+      expect(named.headers.get('authorization')).toBe(
+        f.first.headers.get('authorization'),
+      )
+      expect(f.overrides()).toEqual([])
+      await f.host.response(named, 429, other, {
+        ...fiveHourRefusal(f.now + 3_600_000),
+        'anthropic-ratelimit-unified-overage-status': 'rejected',
+      })
+      expect(
+        (await send('ses_named_two')).headers.get('authorization'),
+      ).not.toBe(f.first.headers.get('authorization'))
+      expect(f.overrides()).toHaveLength(1)
+    })
+
+    test("a delay that Claude asked for without naming a limit is waited out after routing's wait", async () => {
+      const f = await provedRetry({ pauses: pauses() })
+      await f.host.response(f.first, 429, f.input, { 'retry-after': '30' })
+      f.scriptAll([
+        () => capacityFull(f.clock.now() + 5_000),
+        () => {
+          setSystemTime(new Date(f.now + 5_000))
+          return defaultLogin
+        },
+      ])
+      // Five of the thirty seconds have passed during the wait.
+      expect(await f.retry()).toEqual({ retry: true, delay: 25_000 })
+      expect(f.overrides()).toEqual([])
+    })
+
+    const endings = {
+      'the user stops the run': (f) => f.host.interruptRun(),
+      'the session is deleted': (f) =>
+        f.host.installation.forgetSession(f.input.sessionID),
+      'the plugin is reloaded': (f) => f.host.installation.dispose(),
+    } satisfies Record<
+      string,
+      (f: Awaited<ReturnType<typeof provedRetry>>) => unknown
+    >
+    for (const ending of Object.keys(endings) as (keyof typeof endings)[])
+      test.each([
+        'before the account choice starts',
+        'while the accounts are read before the first question',
+        'while routing is about to be asked again',
+        'while the offer is rebuilt for the next question',
+      ] as const)(`stops when ${ending} %s`, async (moment) => {
+        const rebuilding =
+          moment === 'while the offer is rebuilt for the next question'
+        const f = await provedRetry({ pauses: rebuilding ? pauses() : [] })
+        await refuse(f)
+        const reached = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const holdRead = () => {
+          spyOn(f.fixture.runtime, 'read').mockImplementationOnce(
+            async (model) => {
+              reached.resolve()
+              await release.promise
+              return f.fixture.runtime.read(model)
+            },
+          )
+        }
+        const askedLate = Promise.withResolvers<'asked routing'>()
+        let ended = false
+        f.scriptAll(
+          Array(4).fill(() => {
+            if (ended) askedLate.resolve('asked routing')
+            else if (rebuilding) holdRead()
+            return full(f)()
+          }),
+        )
+        if (moment === 'before the account choice starts')
+          f.choose.mockImplementationOnce(async (...args) => {
+            reached.resolve()
+            await release.promise
+            return f.native.chooseAccount(...args)
+          })
+        if (moment === 'while the accounts are read before the first question')
+          holdRead()
+
+        const retry = f.retry().catch((error: unknown) => error)
+        if (moment === 'while routing is about to be asked again') {
+          while (!f.clock.sleep.mock.calls.length)
+            await new Promise<void>((resolve) => setImmediate(resolve))
+          reached.resolve()
+        }
+        await reached.promise
+        ended = true
+        const asked = f.asks.length
+        const done = endings[ending](f)
+        release.resolve()
+        const outcome = await Promise.race([retry, askedLate.promise])
+        if (ending === 'the user stops the run')
+          expect(outcome).toEqual({ retry: false })
+        // The hook of a deleted session or a disposed plugin only has to end.
+        else expect(outcome).not.toBe('asked routing')
+        await done
+        f.advance(60_000)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(f.asks).toHaveLength(asked)
+        expect(f.authorize).toHaveBeenCalledTimes(1)
+        if (ending !== 'the user stops the run') return
+        // The next prompt is served at once, by a question of its own.
+        f.scriptAll([workLogin])
+        expect((await f.send()).headers.get('authorization')).toBe(
+          `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+        )
+        expect(f.asks.at(-1)?.mode).toBeUndefined()
+      })
+
+    test('ends the turn once with the usual text when routing gives up', async () => {
+      const f = await provedRetry({ pauses: pauses() })
+      await refuse(f)
+      f.scriptAll([
+        full(f),
+        full(f),
+        { refused: { code: 'account_limit_exhausted' } },
+      ])
+      await expect(f.retry()).rejects.toMatchObject({
+        code: 'account_limit_exhausted',
+        message: 'Shared routing has no account for this request right now.',
+      })
+      expect(f.asks).toHaveLength(4)
+      expect(f.authorize).toHaveBeenCalledTimes(1)
+      expect(f.overrides()).toEqual([])
+    })
+
+    test('stops asking and queues nothing when the user stops the run', async () => {
+      // No pause passes by itself here: the wait lasts until the stop ends it.
+      const f = await provedRetry({ pauses: [] })
+      await refuse(f)
+      f.script(full(f)())
+      const retry = f.retry()
+      while (!f.clock.sleep.mock.calls.length)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      await f.host.interruptRun()
+      expect(await retry).toEqual({ retry: false })
+      f.advance(60_000)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(f.asks).toHaveLength(2)
+      expect(f.authorize).toHaveBeenCalledTimes(1)
+      expect(f.overrides()).toEqual([])
+      // The next prompt asks afresh instead of taking a queued retry.
+      f.script(workLogin)
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+      expect(f.asks[2]?.mode).toBeUndefined()
+    })
+
+    test('keeps asking when routing goes silent, and ends at the four-minute bound', async () => {
+      const f = await provedRetry({
+        pauses: [5_000, ...Array<number>(240).fill(1_000)],
+      })
+      await refuse(f)
+      const start = f.clock.now()
+      f.scriptAll([full(f), ...Array(240).fill(null)])
+      await expect(f.retry()).rejects.toMatchObject({
+        code: 'concurrency_full',
+        message:
+          'Every Claude account is at its usage limit. Send the message again in a few minutes.',
+      })
+      expect(f.asks.length).toBeGreaterThan(200)
+      expect(f.clock.now() - start).toBeLessThanOrEqual(240_000)
+      expect(f.authorize).toHaveBeenCalledTimes(1)
+      expect(f.overrides()).toEqual([])
+    })
+
+    test('asks a new question when the accounts change during the wait, and uses the one that joined', async () => {
+      const f = await provedRetry({ pauses: pauses(), unavailableSpare: true })
+      await refuse(f)
+      f.scriptAll([
+        full(f),
+        async () => {
+          f.fixture.setState(spareLogin.credential_id, 'active')
+          await f.fixture.runtime.vault.refresh()
+          return full(f)()
+        },
+        spareLogin,
+      ])
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      const [first, second, third] = f.asks.slice(1)
+      expect(second?.request_id).toBe(first?.request_id)
+      expect(third?.request_id).not.toBe(first?.request_id)
+      expect(third).toMatchObject({
+        mode: 'continue',
+        exhausted: first?.exhausted,
+        after: first?.after,
+      })
+      expectOffers(third, [defaultLogin, workLogin, spareLogin])
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${spareLogin.credential_id}`,
+      )
+    })
+
+    test('the ask after a removed login waits too', async () => {
+      const f = await provedRetry({ pauses: pauses(), quotaFor: usedUp })
+      f.readQuota()
+      await f.host.response(f.first, 403, f.input)
+      f.scriptAll([full(f), workLogin])
+      expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+      expect(f.asks[1]?.mode).toBeUndefined()
+      expect(f.asks[2]?.request_id).toBe(f.asks[1]?.request_id)
+      expect((await f.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+    })
   })
 
   test.each([
@@ -3476,9 +4014,9 @@ describe('OC2 shared routing relay', () => {
     },
   )
 
-  test('row A sticky-balanced surfaces continue capacity refusal without waiting or rewriting the provider 429', async () => {
+  test('row A sticky-balanced surfaces a continue capacity refusal beyond the wait bound without waiting or rewriting the provider 429', async () => {
     const f = await provedRetry()
-    f.script(capacityFull(f.now + 60_000))
+    f.script(capacityFull(f.now + 300_000))
     const before = JSON.stringify({
       type: 'error',
       error: { type: 'rate_limit_error', message: 'Provider quota exceeded' },
@@ -5402,7 +5940,8 @@ async function vaultWithFallback(
     mode = 'sticky-balanced',
     spare = false,
   }: {
-    mode?: 'sticky-balanced' | 'fallback-first' | 'main-first'
+    /** `unset` leaves routing at its default, as with no settings file. */
+    mode?: 'sticky-balanced' | 'fallback-first' | 'main-first' | 'unset'
     spare?: boolean
   } = {},
 ) {
@@ -5419,7 +5958,7 @@ async function vaultWithFallback(
   await store.initialize()
   await store.updateSettings(() => ({
     quota: { enabled: false },
-    routing: { mode },
+    ...(mode !== 'unset' && { routing: { mode } }),
   }))
   const identities = new Map([
     ['oauth:anthropic', identity],
@@ -8426,14 +8965,24 @@ describe('OC2 installed quota reroutes', () => {
       const request = await host.send(fable)
       expect(request.headers.get('authorization')).toBe(vaultBearer(main))
       if (condition === 'warm') expect(asks.at(-1)?.warm_credential).toBe(spare)
-      await host.response(request, 429, fable, {
+      const limit = {
         'anthropic-ratelimit-unified-7d-utilization': '0.64',
         'anthropic-ratelimit-unified-7d_fable-utilization': '1',
         'anthropic-ratelimit-unified-7d_fable-status': 'rejected',
         'anthropic-ratelimit-unified-7d_fable-reset': String(
           Math.floor(Date.now() / 1000) + 86_400,
         ),
+      }
+      await host.response(request, 429, fable, limit)
+      // Routing names the refused account again, which counts only once.
+      const attempt = condition === 'already refused' ? 2 : 1
+      expect(await host.retry(false, fable, undefined, 1234, attempt)).toEqual({
+        retry: true,
+        delay: 0,
       })
+      const again = await host.send(fable)
+      expect(again.headers.get('authorization')).toBe(vaultBearer(main))
+      await host.response(again, 429, fable, limit)
       const previousAskCount = asks.length
       const records: LogTestRecord[] = []
       const previousLogLevel = getLogLevel()
@@ -8446,13 +8995,7 @@ describe('OC2 installed quota reroutes', () => {
         setLogLevel(previousLogLevel)
       })
       expect(
-        await host.retry(
-          false,
-          fable,
-          undefined,
-          1234,
-          condition === 'already refused' ? 2 : 1,
-        ),
+        await host.retry(false, fable, undefined, 1234, attempt + 1),
       ).toEqual({ retry: true, delay: 0 })
       const retry = await host.send(fable)
       expect(retry.headers.get('authorization')).toBe(
@@ -8641,7 +9184,7 @@ describe('OC2 installed quota reroutes', () => {
   })
 
   test.each([false, true])(
-    'vault: a retry skips another account with confirmed exhaustion (shared advice: %s)',
+    'vault: a retry skips another account with confirmed exhaustion, unless routing names it (shared advice: %s)',
     async (sharedAdvice) => {
       const fixture = await vaultRetryPool('fallback-first')
       const host = await retryHost(source(fixture.runtime, fixture.paths))
@@ -8659,7 +9202,9 @@ describe('OC2 installed quota reroutes', () => {
       }
       expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
       const second = await host.send()
-      expect(second.headers.get('authorization')).toBe(vaultBearer(spare))
+      expect(second.headers.get('authorization')).toBe(
+        vaultBearer(sharedAdvice ? main : spare),
+      )
       await host.response(second, 200)
     },
   )
@@ -10379,6 +10924,140 @@ describe('OC2 source over actual native services', () => {
       )
     },
   )
+
+  test('OC2 lane start served by a paid API key sends one token and gets the login route reply handling', async () => {
+    const laneBody = {
+      stream: true,
+      max_tokens: 8192,
+      thinking: { type: 'enabled', budget_tokens: 4096 },
+      system: [{ type: 'text', text: 'Host system prompt.' }],
+      tools: [
+        {
+          name: 'bash',
+          description: 'Run a command',
+          input_schema: { type: 'object', properties: {} },
+        },
+      ],
+      tool_choice: { type: 'auto' },
+    }
+    const messageStart =
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_lane_reply","model":"claude-sonnet-5","content":[],"stop_reason":null,"usage":{"input_tokens":40,"output_tokens":0}}}\n\n'
+    const thinkingOnlyStream =
+      messageStart +
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}\n\n' +
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Considering"}}\n\n' +
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n' +
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":1}}\n\n' +
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    const sseReply = (body: string) =>
+      new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    const makeWiredSource = (
+      fixture: Awaited<ReturnType<typeof localWithPaidRoute>>,
+      utilization: number,
+      wire: ReturnType<typeof createNativeWirePolicy>,
+    ) => {
+      const native = createNativeAnthropicSource({
+        runtime: fixture.runtime,
+        paths: fixture.paths,
+        isLaneStart: wire.isLaneStart,
+        requestOptions: wire.requestOptions,
+        responseOptions: wire.responseOptions,
+        onRequestId: wire.onRequestId,
+        onForgetSession: (sessionID) => wire.forgetSession(sessionID),
+        fetch: Object.assign(
+          async (input: Parameters<typeof fetch>[0]) => {
+            expect(String(input)).toBe(core.QUOTA_URL)
+            return Response.json({
+              five_hour: { utilization, resets_at: futureQuotaReset() },
+              seven_day: { utilization: 50 },
+            })
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      })
+      cleanups.push(() => native.close())
+      return native
+    }
+
+    // Login route baseline: main OAuth serves the lane start.
+    const oauthFixture = await localWithPaidRoute()
+    const oauthWire = createNativeWirePolicy()
+    const oauthHost = await retryHost(
+      makeWiredSource(oauthFixture, 0, oauthWire),
+      { wire: oauthWire },
+    )
+    const oauthScope = { ...scope, sessionID: 'ses_oc2_lane_oauth' }
+    await oauthHost.observe(
+      [contextText('user', LANE_START_TEXT, 'msg_lane_oauth')],
+      oauthScope,
+    )
+    const oauthSent = await oauthHost.send(
+      oauthScope,
+      placeholderSecret('anthropic'),
+      laneBody,
+    )
+    expect(oauthSent.headers.get('x-api-key')).toBeNull()
+    expect(oauthSent.headers.get(LANE_START_REQUEST_HEADER)).toBeNull()
+    const oauthRequestBody = JSON.parse(await oauthSent.clone().text())
+    expect(oauthRequestBody.max_tokens).toBe(1)
+    expect(oauthRequestBody.thinking).toBeUndefined()
+    const oauthThinkingReply = await (
+      await oauthHost.rewriteResponse(
+        oauthSent,
+        sseReply(thinkingOnlyStream),
+        oauthScope,
+      )
+    ).text()
+    expect(oauthThinkingReply).toContain(LANE_START_EMPTY_REPLY_TEXT)
+    expect(oauthThinkingReply).toContain('"stop_reason":"end_turn"')
+    await oauthHost.installation.drain()
+
+    // Paid route: main's general quota is exhausted, so a paid API key serves.
+    const paidFixture = await localWithPaidRoute()
+    const paidWire = createNativeWirePolicy()
+    const paidHost = await retryHost(
+      makeWiredSource(paidFixture, 100, paidWire),
+      { wire: paidWire },
+    )
+    const paidLaneScope = { ...scope, sessionID: 'ses_oc2_lane_paid' }
+    await paidHost.observe(
+      [contextText('user', LANE_START_TEXT, 'msg_lane_paid')],
+      paidLaneScope,
+    )
+    let paidSent = await paidHost.send(paidLaneScope, undefined, laneBody)
+    if (paidSent.headers.get('x-api-key') !== 'synthetic-api-key') {
+      await paidHost.response(paidSent, 429, paidLaneScope)
+      expect(await paidHost.retry(true, paidLaneScope)).toMatchObject({
+        retry: true,
+      })
+      paidSent = await paidHost.send(paidLaneScope, undefined, laneBody)
+    }
+    expect(paidSent.headers.get('x-api-key')).toBe('synthetic-api-key')
+    expect(paidSent.headers.get(LANE_START_REQUEST_HEADER)).toBeNull()
+    const paidRawBody = await paidSent.clone().text()
+    const paidRequestBody = JSON.parse(paidRawBody)
+    expect(paidRequestBody.max_tokens).toBe(1)
+    expect(paidRequestBody).not.toHaveProperty('thinking')
+    expect(paidRequestBody.system).toEqual(laneBody.system)
+    expect(paidRequestBody.tools).toEqual(laneBody.tools)
+    expect(paidRequestBody.tool_choice).toEqual(laneBody.tool_choice)
+    expect(paidRawBody).not.toContain(core.CLAUDE_CODE_IDENTITY)
+    expect(paidRawBody).not.toContain('x-anthropic-billing-header')
+    expect(paidRawBody).not.toContain('cch=')
+
+    const paidThinkingReply = await (
+      await paidHost.rewriteResponse(
+        paidSent,
+        sseReply(thinkingOnlyStream),
+        paidLaneScope,
+      )
+    ).text()
+    expect(paidThinkingReply).toBe(oauthThinkingReply)
+    await paidHost.installation.drain()
+  })
 
   test('OC2 checks unavailable paid keys under the host model when probing quota stop text', async () => {
     const fixture = await localWithPaidRoute()
@@ -14066,6 +14745,68 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
     )
   })
 
+  test.each(['failed', 'running'] as const)(
+    'OC2 checks the other login itself while a background check of it has %s',
+    async (state) => {
+      const fixture = await local(undefined, cleanups, false, {
+        quota_enabled: 'on',
+        killswitch_enabled: true,
+      })
+      await publishQuota(fixture.runtime, 2, wholeSecond() + hour)
+      await fixture.store.add({
+        id: 'alternate',
+        identity: fallbackIdentity,
+        credential: {
+          type: 'oauth',
+          access: 'sk-ant-oat01-native-alternate',
+          refresh: 'native-alternate-refresh',
+          expires: Date.now() + hour,
+        },
+      })
+      await seedLocalAuthRefusal(fixture.paths, 'proven', 'alternate')
+      const reply = Promise.withResolvers<Response>()
+      const started = Promise.withResolvers<void>()
+      const background = fixture.runtime.fetchQuota(
+        'alternate',
+        Object.assign(
+          () => {
+            started.resolve()
+            return reply.promise
+          },
+          { preconnect: fetch.preconnect },
+        ),
+        undefined,
+        undefined,
+        'background',
+      )
+      await started.promise
+      const fail = async () => {
+        reply.resolve(new Response('{}', { status: 500 }))
+        await expect(background).rejects.toThrow()
+      }
+      if (state === 'failed') await fail()
+      // Another process holds the lock that OpenCode 1 and Pi poll under.
+      const lock = await acquireRefreshFileLock({
+        name: 'opencode-fallback-quota-refresh-alternate',
+        path: core.getAccountStoragePath(),
+        ttlMs: 30_000,
+      })
+      if (!lock) throw new Error('Fixture failed to hold the quota lock')
+      let checks = 0
+      const native = sourceWithQuotaReply(fixture, () => {
+        checks++
+        return {
+          five_hour: { utilization: 10, resets_at: futureQuotaReset() },
+          seven_day: { utilization: 10, resets_at: futureQuotaReset() },
+        }
+      })
+      expect(await native.chooseAccount(scope)).toBe('alternate')
+      expect(checks).toBe(1)
+      if (state === 'running') await fail()
+      await lock.release()
+    },
+  )
+
   test('OC2 keeps an extra-usage pin but places a new session on included quota', async () => {
     const fixture = await local(undefined, cleanups, false, {
       use_extra_usage: true,
@@ -14498,7 +15239,7 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
   )
 
   test.each([true, false])(
-    'OC2 overrides shared routing advice for a refused login (alternate: %s)',
+    'OC2 still sends when shared routing names the refused login (alternate: %s)',
     async (alternate) => {
       const fixture = await (alternate ? vaultWithFallback() : vault())
       waitRecorder(() => ({
@@ -14514,13 +15255,12 @@ describe('OC2 confirmed exhaustion is never sent again', () => {
         weeklyRejected(wholeSecond() + 3 * 60 * 60_000),
       )
       const other = { ...scope, sessionID: 'sess_advised_quota' }
-      if (!alternate) {
-        await expect(host.send(other)).rejects.toThrow('This turn has stopped.')
-        return
-      }
       const next = await host.send(other)
-      expect(next.headers.get('authorization')).toBe(
-        'Bearer sk-ant-oat01-oauth:anthropic:work',
+      // Without a second login, the fixture's vault hands out a newer token.
+      expect(next.headers.get('authorization')).toMatch(
+        alternate
+          ? /^Bearer sk-ant-oat01-oauth:anthropic$/
+          : /^Bearer sk-ant-oat01-vault-\d+$/,
       )
     },
   )
@@ -16084,5 +16824,213 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
     expect(hold).toMatchObject({
       waitThenReselect: { kind: 'terminal', delayMs: expect.any(Number) },
     })
+  })
+})
+
+describe('OC2 shared routing with no routing mode set', () => {
+  const main = 'Bearer sk-ant-oat01-oauth:anthropic'
+  const work = `${main}:work`
+  const workLogin = {
+    account_id: fallbackIdentity,
+    credential_id: 'oauth:anthropic:work',
+  }
+  const serve = async (
+    host: Awaited<ReturnType<typeof retryHost>>,
+    input = scope,
+  ) => {
+    const request = await host.send(input)
+    await host.response(request, 200, input)
+    return request.headers.get('authorization')
+  }
+  /** Routing answers with `answer()`; null stands for no answer in time. */
+  const answering = (answer: () => unknown) => {
+    const asked: Record<string, unknown>[] = []
+    waitRecorder((request) => {
+      asked.push(request)
+      return answer()
+    })
+    return asked
+  }
+
+  test('a silent answer keeps the session on the login that serves it, also after a restart', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const native = source(fixture.runtime, fixture.paths)
+    const host = await retryHost(native)
+    expect(await serve(host)).toBe(work)
+    silent = true
+    expect(await serve(host)).toBe(work)
+    // A session that routing never placed still follows the local order.
+    expect(await serve(host, { ...scope, sessionID: 'ses_unplaced' })).toBe(
+      main,
+    )
+    await native.close()
+    const restarted = await retryHost(
+      source(await fixture.reopen(), fixture.paths),
+    )
+    expect(await serve(restarted)).toBe(work)
+  })
+
+  test('a login that can no longer serve gives way to local order, which the session then keeps', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    silent = true
+    fixture.setState(workLogin.credential_id, 'needs_reauth')
+    await fixture.runtime.vault.refresh()
+    expect(await serve(host)).toBe(main)
+    fixture.setState(workLogin.credential_id, 'active')
+    await fixture.runtime.vault.refresh()
+    // Main holds the cache now. In fallback-first, local order names the other.
+    await fixture.runtime.updateSettings((settings) => ({
+      ...settings,
+      routing: { mode: 'fallback-first' },
+    }))
+    expect(await serve(host)).toBe(main)
+  })
+
+  test('a silent answer does not keep a login that refused another chat', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    const other = { ...scope, sessionID: 'ses_other_chat' }
+    const refused = await host.send(other)
+    expect(refused.headers.get('authorization')).toBe(work)
+    await host.response(refused, 429, other, {
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-5h-status': 'rejected',
+      'anthropic-ratelimit-unified-5h-reset': String(
+        Math.ceil(Date.now() / 1000) + 3600,
+      ),
+    })
+    silent = true
+    expect(await serve(host)).toBe(main)
+  })
+
+  /** The vault keeps listing `work` but refuses to give out its credential. */
+  const withholdWork = (
+    fixture: Awaited<ReturnType<typeof vaultWithFallback>>,
+    onRefusal?: () => void,
+  ) => {
+    const get = fixture.client.getScoped
+    fixture.client.getScoped = async (input) => {
+      if (input.credentialId !== workLogin.credential_id) return get(input)
+      onRefusal?.()
+      throw new core.NativeCustodyError('unavailable')
+    }
+    return () => {
+      fixture.client.getScoped = get
+    }
+  }
+
+  test("every message is answered from local order while the vault can't give out the stored login", async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    silent = true
+    withholdWork(fixture)
+    for (let message = 0; message < 3; message++)
+      expect(await serve(host)).toBe(main)
+  })
+
+  test('a message cancelled while the vault is asked for the stored login ends', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    silent = true
+    const abort = new AbortController()
+    withholdWork(fixture, () => abort.abort())
+    await expect(
+      host.send(scope, undefined, undefined, abort.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' })
+  })
+
+  test('a title answered on another login does not move the stored login', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    silent = true
+    const restore = withholdWork(fixture)
+    const title = { ...scope, kind: 'title', agent: 'title' }
+    expect(await serve(host, title as unknown as typeof scope)).toBe(main)
+    // Storing a login runs beside the request.
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    restore()
+    expect(await serve(host)).toBe(work)
+  })
+
+  test('a silent answer does not bring back a login this request removed', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let silent = false
+    answering(() => (silent ? null : workLogin))
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    silent = true
+    const refused = await host.send()
+    expect(refused.headers.get('authorization')).toBe(work)
+    await host.response(refused, 403)
+    expect((await host.retry(false)).retry).toBe(true)
+    expect(await serve(host)).toBe(main)
+  })
+
+  test('an explicit routing refusal is not replaced by the stored login', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    let refuse = false
+    answering(() =>
+      refuse ? { refused: { code: 'account_limit_exhausted' } } : workLogin,
+    )
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    expect(await serve(host)).toBe(work)
+    refuse = true
+    await expect(host.send()).rejects.toThrow(
+      'Shared routing has no account for this request right now.',
+    )
+  })
+
+  test.each(['answers', 'is silent'] as const)(
+    'two 429s that name no limit stay on the login while routing %s, and the third leaves it',
+    async (routing) => {
+      const fixture = await vaultWithFallback(false, { mode: 'unset' })
+      let silent = false
+      const asked = answering(() => (silent ? null : workLogin))
+      const host = await retryHost(source(fixture.runtime, fixture.paths))
+      expect(await serve(host)).toBe(work)
+      silent = routing === 'is silent'
+      for (const delay of [60_000, 60_000]) {
+        const refused = await host.send()
+        expect(refused.headers.get('authorization')).toBe(work)
+        await host.response(refused, 429)
+        expect(await host.retry(false)).toEqual({ retry: true, delay })
+      }
+      const third = await host.send()
+      expect(third.headers.get('authorization')).toBe(work)
+      await host.response(third, 429)
+      silent = true
+      expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
+      expect(JSON.stringify(asked.at(-1))).not.toContain(fallbackIdentity)
+      expect(await serve(host)).toBe(main)
+    },
+  )
+
+  test('without shared routing the local order and the immediate move stay', async () => {
+    const fixture = await vaultWithFallback(false, { mode: 'unset' })
+    const host = await retryHost(source(fixture.runtime, fixture.paths))
+    const refused = await host.send()
+    expect(refused.headers.get('authorization')).toBe(main)
+    await host.response(refused, 429)
+    expect(await host.retry(false)).toEqual({ retry: true, delay: 0 })
+    expect(await serve(host)).toBe(work)
+    expect(await serve(host)).toBe(main)
   })
 })

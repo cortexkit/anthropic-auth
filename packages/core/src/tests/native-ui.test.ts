@@ -8,6 +8,7 @@ import type {
   KnobValues,
 } from '@cortexkit/common-auth/commands'
 import { authorize, exchange } from '../auth.ts'
+import { CLAUDE_PLAN_NOTICE } from '../claude-plan-warning.ts'
 import { getHostClaustrumEnrollmentPaths } from '../claustrum-enrollment.ts'
 import { TOKEN_URL } from '../constants.ts'
 import { readNativeEnrollmentMode } from '../native-enrollment-authority.ts'
@@ -23,11 +24,13 @@ import type {
 import {
   type CommandMenu,
   createNativeUi,
+  type NativeCommandApplyResult,
   type NativeUiOptions,
   runPiCommandMenu,
 } from '../native-ui.ts'
 import { disconnectNativeVaultForHost } from '../native-vault-connection.ts'
 import { resolveNativePoolPaths } from '../pool-paths.ts'
+import { warningOff, warningOn } from './claude-plan-gate.ts'
 
 const opaqueId = 'vault:oauth:team:person'
 const entries = [{ account: opaqueId, fh: 5, sd: 10, scoped: 23 }]
@@ -785,9 +788,11 @@ describe('OAuth sign-in link', () => {
   // code#state against that pending state.
   function signInMenu(
     statusText: (url: string | undefined) => string = () => 'public',
+    gate = warningOff,
   ) {
     let pending: Awaited<ReturnType<typeof authorize>> | undefined
     const menu = createNativeUi({
+      ...gate,
       host: 'opencode',
       interactive: true,
       readMode: localCustody,
@@ -900,6 +905,7 @@ describe('OAuth sign-in link', () => {
   function fixedOutcome(outcome: { ok: boolean; text: string }) {
     let dispatches = 0
     const menu = createNativeUi({
+      ...warningOff,
       host: 'opencode',
       interactive: true,
       readMode: localCustody,
@@ -933,6 +939,93 @@ describe('OAuth sign-in link', () => {
     if (named !== undefined) expect(result.text).toContain(named)
     return result.text
   }
+
+  test('the menu asks about the Claude plan first and only "Sign in anyway" creates a URL', async () => {
+    const { menu, pending } = signInMenu(undefined, warningOn)
+    const { menu: opened } = await menu.open(invocation)
+    const start = opened.sections
+      .find((section) => section.id === 'Accounts')
+      ?.actions.find((action) => action.id === 'add-oauth-start')
+    expect(start?.knobs).toEqual([
+      {
+        kind: 'choice',
+        id: 'claudePlan',
+        label: CLAUDE_PLAN_NOTICE,
+        choices: [
+          { value: 'api-key', label: 'Use an API key instead' },
+          { value: 'sign-in', label: 'Sign in anyway' },
+        ],
+      },
+    ])
+
+    const request = {
+      command: 'claude',
+      sectionId: 'Accounts',
+      actionId: 'add-oauth-start',
+    }
+    const declined = (await menu.apply(
+      { ...request, values: { claudePlan: 'api-key' } },
+      invocation,
+    )) as NativeCommandApplyResult
+    expect(pending()).toBeUndefined()
+    expect(declined).toMatchObject({
+      ok: true,
+      text: 'No sign-in was started. To add an API key, choose "Add API-key fallback" in Accounts.',
+      nextAction: { sectionId: 'Accounts', actionId: 'add-apikey' },
+    })
+    expect(declined.authorizationUrl).toBeUndefined()
+
+    // A menu opened from an older version sends no answer: the sign-in still
+    // starts, and its text begins with the warning.
+    const unanswered = (await menu.apply(
+      { ...request, values: {} },
+      invocation,
+    )) as NativeCommandApplyResult
+    expect(unanswered.text).toBe(
+      `${CLAUDE_PLAN_NOTICE}\n\nOpen this URL in your browser:\n${pending()?.url}`,
+    )
+    expect(unanswered.authorizationUrl).toBe(pending()?.url)
+  })
+
+  test('without the Claude plan warning the menu asks nothing and adds nothing to the result', async () => {
+    const { menu, pending } = signInMenu()
+    const { menu: opened } = await menu.open(invocation)
+    expect(
+      opened.sections
+        .find((section) => section.id === 'Accounts')
+        ?.actions.find((action) => action.id === 'add-oauth-start'),
+    ).toEqual({
+      id: 'add-oauth-start',
+      label: 'Start OAuth sign-in',
+      knobs: [],
+    })
+
+    const request = {
+      command: 'claude',
+      sectionId: 'Accounts',
+      actionId: 'add-oauth-start',
+    }
+    expect(
+      await menu.apply(
+        { ...request, values: { claudePlan: 'api-key' } },
+        invocation,
+      ),
+    ).toMatchObject({ ok: false, code: 'unknown-parameter' })
+    expect(pending()).toBeUndefined()
+
+    const { menu: _menu, ...started } = (await menu.apply(
+      { ...request, values: {} },
+      invocation,
+    )) as NativeCommandApplyResult
+    const url = pending()?.url
+    expect(url).toBeString()
+    expect<unknown>(started).toEqual({
+      command: 'claude',
+      ok: true,
+      text: `Open this URL in your browser:\n${url}`,
+      authorizationUrl: url,
+    })
+  })
 
   test('text around a valid link and any changed or untrusted link stay redacted', async () => {
     const auth = await authorize('max')

@@ -25,6 +25,7 @@ import {
   readThreeWayBoolean,
   type ThreeWayBoolean,
 } from './settings-three-way.ts'
+import type { UnreadUsage } from './unread-logins.ts'
 
 export type { ProviderAccountUuid } from './claude-code.ts'
 
@@ -915,6 +916,29 @@ export function buildQuotaOperationError(input: {
   }
 }
 
+/**
+ * Whether a usage check failed at the server or on the way: a 5xx, a lost
+ * connection, a timeout, or another check that was still running. A 429 and a
+ * refused login are answers, and checking again at once can't change them.
+ *
+ * A saved error keeps no error code. Without a status, its delay tells the two
+ * apart: buildQuotaOperationError gives every error of the second kind one
+ * fixed delay, and none of the first kind.
+ */
+export function quotaCheckFailedOnTheWay(
+  error: AccountOperationError,
+): boolean {
+  const status =
+    error.status ?? Number(/ failed: (\d{3})\b/.exec(error.message)?.[1])
+  // With a 2xx, the reply's body is what got lost.
+  if (Number.isFinite(status) && (status < 200 || status > 299))
+    return status >= 500
+  return (
+    error.nextRetryAt !== undefined &&
+    error.nextRetryAt - error.checkedAt !== NON_TRANSIENT_QUOTA_RETRY_DELAY_MS
+  )
+}
+
 export function quotaBackoffActive(
   error: AccountOperationError | undefined,
   now: number,
@@ -1256,14 +1280,14 @@ export function quotaRefusalTiming(input: {
   includePlacementFloorEquality?: boolean
   /** The caller found no other route and this host supports reset-sized waits. */
   waitForReset?: boolean
-  /** See `hasUnreadAccount`. */
-  unreadAccount?: boolean
+  /** See `unreadUsage`. */
+  unread?: UnreadUsage
   sessionId?: string | null
   now?: number
 }): {
   resetAt: number | undefined
   /** `resetAt` may guide a wait, but a refusal must not show it as the earliest. */
-  unreadAccount?: boolean
+  unread?: UnreadUsage
   retryAfterSeconds: number | undefined
   limitName?: string
   resetWaitMs?: number
@@ -1360,6 +1384,7 @@ export function quotaRefusalTiming(input: {
     input.waitForReset &&
     getWaitForReset(storage) &&
     resetAt !== undefined &&
+    !((input.unread?.nextCheckAt ?? Infinity) < resetAt) &&
     input.readings.length > 0 &&
     resetTimes.length === input.readings.length
       ? (Math.ceil((resetAt - now) / 1000) +
@@ -1372,11 +1397,12 @@ export function quotaRefusalTiming(input: {
       : undefined
   return {
     resetAt,
-    ...(input.unreadAccount && { unreadAccount: true }),
+    ...(input.unread && { unread: input.unread }),
     ...(resetWaitMs === undefined ? {} : { resetWaitMs }),
     ...(earliest ? { limitName: earliest.limitName } : {}),
     retryAfterSeconds: quotaRefusalRetryAfterSeconds({
       resetAt,
+      nextCheckAt: input.unread?.nextCheckAt,
       storage: input.storage,
       sessionTtlMs: input.sessionTtlMs,
       now,
@@ -1385,12 +1411,15 @@ export function quotaRefusalTiming(input: {
 }
 
 /**
- * The retry delay a quota refusal advertises: the time until `resetAt` (five
- * minutes when it is unknown), capped by the longest same-account wait and the
- * host's retry cap. The "0" wait setting advertises no retry at all.
+ * The retry delay a quota refusal advertises: the time until `resetAt` or
+ * `nextCheckAt`, whichever is first (five minutes when both are unknown),
+ * capped by the longest same-account wait and the host's retry cap. The "0"
+ * wait setting advertises no retry at all.
  */
 export function quotaRefusalRetryAfterSeconds(input: {
   resetAt: number | undefined
+  /** When a login without a usage reading may be checked again. */
+  nextCheckAt?: number
   storage?: AccountSettingsReaderInput | null
   sessionTtlMs?: number
   now?: number
@@ -1405,13 +1434,14 @@ export function quotaRefusalRetryAfterSeconds(input: {
       ? input.sessionTtlMs
       : 300_000
   const capMs = clampHostRetryMs(wait === 'max' ? ttlMs : Number(wait) * 60_000)
+  const freeAt = Math.min(
+    input.resetAt ?? Infinity,
+    input.nextCheckAt ?? Infinity,
+  )
   return Math.max(
     1,
     Math.ceil(
-      Math.min(
-        input.resetAt === undefined ? 300_000 : input.resetAt - now,
-        capMs,
-      ) / 1000,
+      Math.min(freeAt === Infinity ? 300_000 : freeAt - now, capMs) / 1000,
     ),
   )
 }

@@ -1,4 +1,11 @@
-import { afterEach, expect, mock, setSystemTime, spyOn } from 'bun:test'
+import {
+  afterEach,
+  describe,
+  expect,
+  mock,
+  setSystemTime,
+  spyOn,
+} from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
   chmod,
@@ -21,6 +28,7 @@ import {
   ANTHROPIC_OAUTH_ORIGIN_REFUSAL,
   type authorize,
   CacheKeepManager,
+  CLAUDE_PLAN_NOTICE,
   createNativeAccountRuntime,
   createNativePoolStore,
   custodyTombstoneOAuth,
@@ -66,6 +74,10 @@ import {
   UNCHECKED,
   WITHDRAWN,
 } from '../../../core/src/tests/catalog-trust-fixture.ts'
+import {
+  warningOff,
+  warningOn,
+} from '../../../core/src/tests/claude-plan-gate.ts'
 import {
   holdRefreshJoin,
   observeRefreshJoin,
@@ -2969,6 +2981,65 @@ test('an unenrolled host with a leftover vault mode setting still starts Pro/Max
   expect(network).not.toHaveBeenCalled()
 })
 
+test('Pro/Max sign-in asks first and creates a URL only after "Sign in anyway"', async () => {
+  const fixture = await migrateServingFixture('local')
+  const authorizeImpl = syntheticAuthorize()
+  const plugin = await createPlugin({ ...warningOn, authorize: authorizeImpl })
+  network.mockClear()
+  const method = proMaxMethod(plugin)
+  expect(method.prompts).toMatchObject([
+    {
+      type: 'select',
+      key: 'claudePlan',
+      message: CLAUDE_PLAN_NOTICE,
+      options: [
+        { value: 'api-key', label: 'Use an API key instead' },
+        { value: 'sign-in', label: 'Sign in anyway' },
+      ],
+    },
+  ])
+  const stored = await readFile(fixture.paths.config, 'utf8')
+
+  const declined = await method.authorize({ claudePlan: 'api-key' })
+  expect(declined.url).toBe('')
+  expect(declined.instructions).toContain('"Manually enter API Key"')
+  expect(authorizeImpl).not.toHaveBeenCalled()
+
+  const accepted = await method.authorize({ claudePlan: 'sign-in' })
+  expect(accepted.url).toBe('https://example.test/oauth')
+  expect(accepted.instructions).toBe('Paste the authorization code here:')
+
+  const unanswered = await method.authorize()
+  expect(unanswered.url).toBe('https://example.test/oauth')
+  expect(unanswered.instructions).toBe(
+    `${CLAUDE_PLAN_NOTICE}\n\nPaste the authorization code here:`,
+  )
+  expect(authorizeImpl).toHaveBeenCalledTimes(2)
+  expect(network).not.toHaveBeenCalled()
+  expect(await readFile(fixture.paths.config, 'utf8')).toBe(stored)
+})
+
+test('Pro/Max sign-in without the warning has no prompts and starts at once', async () => {
+  await migrateServingFixture('local')
+  const authorizeImpl = syntheticAuthorize()
+  const plugin = await createPlugin({ ...warningOff, authorize: authorizeImpl })
+  network.mockClear()
+  const method = proMaxMethod(plugin)
+  expect(Object.keys(method)).toEqual(['label', 'type', 'authorize'])
+  // Even an answer that would stop the sign-in is not read.
+  for (const answers of [undefined, { claudePlan: 'api-key' }]) {
+    const started = await method.authorize(answers)
+    expect(started).toEqual({
+      url: 'https://example.test/oauth',
+      instructions: 'Paste the authorization code here:',
+      method: 'code',
+      callback: expect.any(Function),
+    })
+  }
+  expect(authorizeImpl).toHaveBeenCalledTimes(2)
+  expect(network).not.toHaveBeenCalled()
+})
+
 test('OAuth SDK callback commits native credentials and returns only inert activation', async () => {
   const fixture = await migrateServingFixture('local')
   const authorization: typeof authorize = mock(async () => ({
@@ -4817,6 +4888,183 @@ for (const fallback of [false, true]) {
   })
 }
 
+describe('OC1 a wait for an account with extra usage refused', () => {
+  const main = { account_id: mainIdentity, credential_id: 'oauth:anthropic' }
+  const full = () => ({
+    refused: {
+      code: 'concurrency_full',
+      resets_at_ms: Date.now() + 10,
+      reason: 'saved_reset',
+    },
+  })
+  /** The first send meets the limit, and its extra usage is refused too. */
+  const setup = async (routingMode: RoutingMode) => {
+    const resetSeconds = Math.floor(Date.now() / 1000) + 3600
+    const f = await stickyVaultRejectedFirstSend(false, undefined, {
+      fallback: false,
+      useExtraUsage: true,
+      routingMode,
+      quota: () => ({ source: 'poll', extraUsage: extraUsageBudget }),
+      firstRefusal: (headers) =>
+        Response.json(
+          {
+            type: 'error',
+            error: { type: 'rate_limit_error', message: 'Weekly limit' },
+          },
+          {
+            status: 429,
+            headers: {
+              ...headers,
+              'anthropic-ratelimit-unified-7d-status': 'rejected',
+              'anthropic-ratelimit-unified-7d-reset': String(resetSeconds),
+              'anthropic-ratelimit-unified-overage-status': 'rejected',
+            },
+          },
+        ),
+    })
+    const key = Symbol.for('cortexkit.routing')
+    const globals = globalThis as Record<symbol, unknown>
+    const prior = globals[key]
+    lifetimes.deferCleanup(() => {
+      if (prior === undefined) delete globals[key]
+      else globals[key] = prior
+    })
+    const base = network.getMockImplementation()
+    if (!base) throw new Error('Missing network')
+    network.mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      if (!url.includes('/api/oauth/usage')) return base(input, init)
+      return Response.json({
+        five_hour: { utilization: 0 },
+        seven_day: {
+          utilization: f.served.length === 1 ? 100 : 1,
+          resets_at: new Date(resetSeconds * 1000).toISOString(),
+        },
+        extra_usage: { is_enabled: true, used_credits: 1, monthly_limit: 10 },
+      })
+    })
+    const answers: (() => unknown)[] = []
+    let asks = 0
+    globals[key] = () => ({
+      accountFor: async () => {
+        asks++
+        return (await answers.shift()?.()) ?? null
+      },
+      report() {},
+    })
+    const send = async (session: string) => {
+      const response = await sendNative(f.plugin, undefined, session)
+      await response.text()
+      return response.status
+    }
+    return { ...f, answers, asks: () => asks, send }
+  }
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    test(`${mode} serves after the wait, and serves the next step`, async () => {
+      const f = await setup(mode)
+      f.answers.push(
+        () => main,
+        full,
+        () => main,
+        () => main,
+      )
+      expect(await f.send('oc1-extra-wait')).toBe(200)
+      expect(f.served).toHaveLength(2)
+      expect(await f.send('oc1-extra-wait')).toBe(200)
+      expect(f.served).toHaveLength(3)
+    })
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    test(`${mode} without a wait, a refusal of extra usage still blocks the account that routing names`, async () => {
+      const f = await setup(mode)
+      f.answers.push(
+        () => main,
+        () => main,
+        () => main,
+      )
+      expect(await f.send('oc1-extra-named').catch(() => 'refused')).not.toBe(
+        200,
+      )
+      expect(await f.send('oc1-extra-other').catch(() => 'refused')).not.toBe(
+        200,
+      )
+      expect(f.served).toHaveLength(1)
+    })
+
+  test("a request does not pass a limit with the answer to another request's wait", async () => {
+    const f = await setup('main-first')
+    const session = 'oc1-extra-overlap'
+    // Another session meets the limit, so main can't serve without a wait.
+    f.answers.push(
+      () => main,
+      () => ({ refused: { code: 'account_limit_exhausted' } }),
+    )
+    expect(await f.send('oc1-extra-refused')).toBe(429)
+    const afterWait = Promise.withResolvers<unknown>()
+    const withoutWait = Promise.withResolvers<unknown>()
+    f.answers.push(
+      full,
+      () => afterWait.promise,
+      () => withoutWait.promise,
+    )
+    // A served request ends the refusal on record, so Claude answers the waiting
+    // request only once the overlapping one is judged: refused, or sent as well.
+    const judged = Promise.withResolvers<void>()
+    const base = network.getMockImplementation()
+    if (!base) throw new Error('Missing network')
+    let messages = 0
+    network.mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      if (url.includes('/v1/messages')) {
+        if (++messages === 2) judged.resolve()
+        await judged.promise
+      }
+      return base(input, init)
+    })
+    const waiting = f.send(session)
+    while (f.asks() < 4) await Bun.sleep(1)
+    const overlapping = f
+      .send(session)
+      .catch(() => 'refused')
+      .finally(() => judged.resolve())
+    while (f.asks() < 5) await Bun.sleep(1)
+    // The session's record of its latest answer ends up being the waited one.
+    withoutWait.resolve(main)
+    afterWait.resolve(main)
+    expect(await overlapping).not.toBe(200)
+    expect(await waiting).toBe(200)
+    expect(f.served).toHaveLength(2)
+  })
+
+  test('the next request of the session does not pass a limit because of an earlier wait', async () => {
+    const f = await setup('main-first')
+    const session = 'oc1-extra-later'
+    f.answers.push(
+      () => main,
+      () => ({ refused: { code: 'account_limit_exhausted' } }),
+    )
+    expect(await f.send('oc1-extra-refused')).toBe(429)
+    const network = globalThis.fetch
+    // The waited request itself never gets an answer from Claude, so the
+    // account's refusal stays in force.
+    globalThis.fetch = Object.assign(
+      async (...[input, init]: Parameters<typeof fetch>) => {
+        const url = input instanceof Request ? input.url : String(input)
+        if (url.includes('/v1/messages')) throw new TypeError('fetch failed')
+        return network(input, init)
+      },
+      { preconnect: network.preconnect },
+    )
+    f.answers.push(full, () => main)
+    await expect(f.send(session)).rejects.toThrow()
+    globalThis.fetch = network
+    f.answers.push(() => main)
+    expect(await f.send(session).catch(() => 'refused')).not.toBe(200)
+    expect(f.served).toHaveLength(1)
+  })
+})
+
 test('vault sticky weekly 429 headers skip the usage endpoint and migrate main in the same request', async () => {
   const { fixture, plugin, served, sessionId, routingPath } =
     await weeklyStickyRefusal()
@@ -6062,6 +6310,62 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
     })
     return checks
   }
+
+  for (const local of [false, true])
+    for (const mode of MODES)
+      for (const [rule, settings] of [
+        ['the killswitch', { killswitch_enabled: true }],
+        [
+          'a strict floor',
+          {
+            quota_minimum_remaining_five_hour: 5,
+            quota_fail_closed_on_unknown_quota: 'on',
+          },
+        ],
+      ] as const)
+        test(`OC1 a message checks a login whose start-up check failed (${local ? 'local' : 'vault'}, ${mode}, ${rule})`, async () => {
+          // The start-up check fails too, so it can't bring the reading.
+          const provider = globalThis.fetch
+          const checks: string[] = []
+          const failed = Promise.withResolvers<void>()
+          let fails = true
+          globalThis.fetch = Object.assign(
+            async (...[input, init]: Parameters<typeof fetch>) => {
+              const url = input instanceof Request ? input.url : String(input)
+              const bearer = new Headers(init?.headers).get('authorization')
+              if (
+                url.includes('/api/oauth/usage') &&
+                bearer?.includes('fallback')
+              ) {
+                checks.push(bearer)
+                if (fails) {
+                  failed.resolve()
+                  return new Response('{}', { status: 503 })
+                }
+              }
+              return provider(input, init)
+            },
+            { preconnect: provider.preconnect },
+          )
+          const f = await limitSetup(mode, {
+            window: '7d',
+            value: '0.5',
+            unread: true,
+            local,
+            settings,
+          })
+          await f.publishPoll('main', { '5h': 2 })
+          await failed.promise
+          fails = false
+          // A floor orders the logins but refuses nothing in these modes: main
+          // serves below its floor, so the request doesn't check again.
+          const mainServes =
+            rule === 'a strict floor' && mode !== 'sticky-balanced'
+          expect((await f.attempt(session)).show).toBe(
+            mainServes ? 'main' : 'fallback',
+          )
+          expect(checks).toHaveLength(mainServes ? 1 : 2)
+        })
 
   for (const proof of ['reply', 'check'] as const)
     for (const local of [false, true])

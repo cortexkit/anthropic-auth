@@ -92,12 +92,18 @@ async function waitForReset(
 
 /**
  * A refusal whose earliest reset lies beyond the longest ordinary wait: stop
- * the turn at once, because checking again after that wait can't help.
+ * the turn at once, because checking again after that wait can't help. It can
+ * when the usage of a login is unknown and may be checked again before.
  */
 export function refuseDistantReset(response: Response, now = Date.now()) {
   const refusal = quotaRefusalDetails(response)
   const resetAt = refusal?.timing.resetAt
-  if (!refusal || resetAt === undefined || resetAt - now <= MAX_HOST_RETRY_MS)
+  if (
+    !refusal ||
+    resetAt === undefined ||
+    Math.min(resetAt, refusal.timing.unread?.nextCheckAt ?? Infinity) - now <=
+      MAX_HOST_RETRY_MS
+  )
     return response
   return createQuotaRefusalResponse(
     refusal.reason,
@@ -149,6 +155,7 @@ export async function withPiQuotaWait(input: {
   if (!hold && refusal && refusal.timing.resetAt === undefined)
     return createQuotaRefusalResponse(refusal.reason, {
       resetAt: undefined,
+      unread: refusal.timing.unread,
       retryAfterSeconds: undefined,
     })
   const endWait = startRoutingWait({
@@ -165,7 +172,7 @@ export async function withPiQuotaWait(input: {
         hold?.resetAt ?? refusal?.timing.resetAt,
         input.signal,
         options,
-        !refusal?.timing.unreadAccount,
+        !refusal?.timing.unread,
       )
     input.signal?.throwIfAborted()
     let next: Response | undefined
@@ -196,7 +203,7 @@ export async function withPiQuotaWait(input: {
       {
         resetAt:
           latest?.timing.resetAt ?? refusal?.timing.resetAt ?? hold?.resetAt,
-        unreadAccount: (latest ?? refusal)?.timing.unreadAccount,
+        unread: (latest ?? refusal)?.timing.unread,
         limitName: latest?.timing.limitName ?? refusal?.timing.limitName,
         retryAfterSeconds: undefined,
       },

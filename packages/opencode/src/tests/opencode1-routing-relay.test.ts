@@ -3,6 +3,7 @@ import * as timers from 'node:timers/promises'
 import { gunzipSync } from 'node:zlib'
 import {
   custodyTombstoneOAuth,
+  NativeCustodyError,
   SELECTION_WAIT_ENDED_MESSAGE,
   sessionCacheActivity,
   tokenFingerprint,
@@ -447,12 +448,14 @@ describe('OC1 shared routing relay', () => {
     const send = async (
       payload?: Record<string, unknown> | ReadableStream<Uint8Array>,
       headers?: Record<string, string>,
+      signal?: AbortSignal,
     ): Promise<Response> => {
       const request = ++requests
       trace.mark(`request ${request} start`)
       try {
         return await loader.fetch(MESSAGES_URL, {
           method: 'POST',
+          signal,
           headers: { 'x-session-affinity': sessionId, ...headers },
           body:
             payload instanceof ReadableStream
@@ -702,11 +705,11 @@ describe('OC1 shared routing relay', () => {
         'ses_relay_oc1_warm_retry',
       )
       let accountId = syntheticFallbackAccountUuid(1)
+      let asks = 0
       setRouting(() => ({
-        accountFor: async () => ({
-          account_id: accountId,
-          credential_id: 'local',
-        }),
+        // Silent after the refusal, so the local order chooses the retry.
+        accountFor: async () =>
+          ++asks > 2 ? null : { account_id: accountId, credential_id: 'local' },
       }))
       const payload = {
         model: 'claude-fable-5-2',
@@ -848,6 +851,87 @@ describe('OC1 shared routing relay', () => {
       expect(f.sends).toEqual([`Bearer sk-ant-oat01-${token}-access`])
     })
   }
+
+  test('OC1 main-first stays on the serving login while routing is silent, and follows a login that takes over', async () => {
+    let status = 200
+    const f = await fixture(
+      'normal',
+      () => new Response('ok', { status }),
+      undefined,
+      'main-first',
+    )
+    const session = 'ses_relay_oc1'
+    // Where a keep-warm expects the session to be.
+    const warmsOn = () =>
+      Reflect.get(f.cacheKeepManager, 'options').peekRoutingAccount(
+        {},
+        { sessionId: session, modelId: 'claude-sonnet-5' },
+      )
+    let answer: unknown = {
+      account_id: syntheticFallbackAccountUuid(0),
+      credential_id: 'local',
+    }
+    setRouting(() => ({ accountFor: async () => answer }))
+    await (await f.send()).text()
+    expect(f.sends).toEqual([fallbackBearer])
+    expect(warmsOn()).toBe('fallback-1')
+    answer = null
+    await (await f.send()).text()
+    expect(f.sends).toEqual([fallbackBearer, fallbackBearer])
+    // A session that routing never placed still follows the local order.
+    await (await f.send(undefined, { 'x-session-affinity': 'ses_new' })).text()
+    expect(f.sends.at(-1)).toBe(mainBearer)
+    // The login refuses this request, so the local order takes over.
+    status = 403
+    const pending = f.send()
+    while (f.sends.length < 4) await timers.setTimeout(5)
+    status = 200
+    await (await pending).text()
+    expect(f.sends.slice(3)).toEqual([fallbackBearer, mainBearer])
+    while (warmsOn() !== 'main') await timers.setTimeout(5)
+    await (await f.send()).text()
+    expect(f.sends.at(-1)).toBe(mainBearer)
+  })
+
+  test('OC1 leaves a login that refused another chat when routing is silent', async () => {
+    let limited = false
+    const f = await fixture(
+      'normal',
+      () =>
+        limited
+          ? new Response('limited', {
+              status: 429,
+              headers: {
+                'anthropic-ratelimit-unified-status': 'rejected',
+                'anthropic-ratelimit-unified-5h-status': 'rejected',
+                'anthropic-ratelimit-unified-5h-reset': String(
+                  Math.ceil(Date.now() / 1000) + 3600,
+                ),
+              },
+            })
+          : new Response('ok'),
+      undefined,
+      'main-first',
+    )
+    const fallback = {
+      account_id: syntheticFallbackAccountUuid(0),
+      credential_id: 'local',
+    }
+    let answer: unknown = fallback
+    setRouting(() => ({ accountFor: async () => answer }))
+    await (await f.send()).text()
+    limited = true
+    const other = f.send(undefined, { 'x-session-affinity': 'ses_other' })
+    while (f.sends.length < 2) await timers.setTimeout(5)
+    limited = false
+    answer = null
+    expect(await (await other).text()).toBe('ok')
+    expect(f.sends).toEqual([fallbackBearer, fallbackBearer, mainBearer])
+    const reply = await f.send()
+    expect(reply.status).toBe(200)
+    expect(await reply.text()).toBe('ok')
+    expect(f.sends.slice(3)).toEqual([mainBearer])
+  })
 
   test('ordered routing overrides main advice before acquiring its bearer during a provider wait', async () => {
     const f = await fixture(
@@ -1556,7 +1640,7 @@ describe('OC1 shared routing relay', () => {
     ['main-first', 'paid backup without provider wait'],
     ['fallback-first', 'paid backup without provider wait'],
   ] as const) {
-    test(`${mode} preselection skips paid fallback after overridden advice (${quotaMode})`, async () => {
+    test(`${mode} preselection skips paid fallback after routing named main (${quotaMode})`, async () => {
       const f = await fixture(quotaMode, undefined, undefined, mode)
       const accountFor = mock(async () => ({
         account_id: syntheticMainAccountUuid,
@@ -1570,12 +1654,7 @@ describe('OC1 shared routing relay', () => {
       const response = await f.send()
       await response.text()
       expect(accountFor).toHaveBeenCalledTimes(1)
-      if (quotaMode === 'paid backup with provider wait') {
-        expect(response.status).toBe(429)
-        expect(f.sends).toEqual([])
-      } else {
-        expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
-      }
+      expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
     })
   }
 
@@ -1597,11 +1676,14 @@ describe('OC1 shared routing relay', () => {
       }))
       const response = await f.send()
       expect(asks).toBe(2)
-      expect(response.status).toBe(advised ? 429 : 200)
+      expect(response.status).toBe(200)
       await response.text()
       expect(f.sends).toEqual(
         advised
-          ? ['Bearer sk-ant-oat01-main-access']
+          ? [
+              'Bearer sk-ant-oat01-main-access',
+              'Bearer sk-ant-oat01-main-access',
+            ]
           : ['Bearer sk-ant-oat01-main-access', 'Bearer paid-key'],
       )
     },
@@ -1774,6 +1856,211 @@ describe('OC1 shared routing relay', () => {
       error: { code: 'account_selection_final' },
     })
     expect(f.sends).toEqual(['Bearer sk-ant-oat01-main-access'])
+  })
+
+  describe('the stored vault login of a chat', () => {
+    const work = {
+      account_id: syntheticFallbackAccountUuid(0),
+      credential_id: 'oauth:anthropic:work',
+    }
+    const bearer = (credentialId: string) =>
+      `Bearer sk-ant-oat01-${credentialId}`
+
+    /** One message already served by the work login; routing is silent after it. */
+    async function servedByWork(
+      settings: Parameters<typeof createFallbackStorage>[0] = {},
+    ) {
+      let withheld = false
+      let usageFails = false
+      const usageChecks: Array<string | null> = []
+      // Installed first, so that every part of the plugin reads this clock.
+      const clock = Date.now.bind(Date)
+      let idleMs = 0
+      const now = spyOn(Date, 'now').mockImplementation(() => clock() + idleMs)
+      getBodyLifetime(ctx).deferCleanup(() => now.mockRestore())
+      let refused = 0
+      let onRefusal: (() => void) | undefined
+      const base = mainOnlyVault()
+      const vault: typeof base = {
+        ...base,
+        async listScoped() {
+          const listed = await base.listScoped()
+          return {
+            ...listed,
+            rows: listed.rows.flatMap((row) => [
+              row,
+              { ...row, id: work.credential_id, accountId: work.account_id },
+            ]),
+          }
+        },
+        async getScoped({ credentialId }) {
+          if (withheld && credentialId === work.credential_id) {
+            refused++
+            onRefusal?.()
+            throw new NativeCustodyError('unavailable')
+          }
+          return {
+            credentialId,
+            accountId:
+              credentialId === work.credential_id
+                ? work.account_id
+                : syntheticMainIdentity,
+            material: bearer(credentialId).slice(7),
+            recordVersion: 1,
+            expiresAtMs: Date.now() + 3600_000,
+          }
+        },
+        async reportAuthFailureScoped() {},
+      }
+      await useVaultAccountFile(
+        ctx,
+        createFallbackStorage({
+          routing: { mode: 'main-first' },
+          ...settings,
+          accounts: [],
+        }),
+        vault,
+      )
+      const sends: Array<string | null> = []
+      globalThis.fetch = mock(
+        withNativeAdmission(
+          ctx,
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const url = extractUrl(input)
+            if (url.includes('/api/oauth/usage')) {
+              const login = new Headers(init?.headers).get('authorization')
+              usageChecks.push(login)
+              return usageFails && login === bearer(work.credential_id)
+                ? new Response('usage check failed', { status: 500 })
+                : Response.json({
+                    five_hour: { utilization: 0 },
+                    seven_day: { utilization: 0 },
+                  })
+            }
+            if (!url.includes('/v1/messages'))
+              throw new Error(`Unexpected request: ${url}`)
+            sends.push(new Headers(init?.headers).get('authorization'))
+            return new Response('served')
+          },
+        ),
+      ) as unknown as typeof fetch
+      const plugin = await getPlugin(ctx, undefined, undefined, {
+        claustrumScopedConnect: async () => vault,
+      })
+      const handles = getPluginTestHandles(plugin)
+      getBodyLifetime(ctx).trackDetached(handles.fallbackRefreshReady)
+      const loader = (await plugin.auth!.loader!(
+        async () => custodyTombstoneOAuth('anthropic'),
+        { models: {} } as any,
+      )) as any
+      await handles.fallbackRefreshReady
+      await handles.scopedRuntime.refresh()
+      let answer: unknown = work
+      setRouting(() => ({ accountFor: async () => answer }))
+      const send = (
+        signal?: AbortSignal,
+        headers: Record<string, string> = {},
+      ): Promise<Response> =>
+        loader.fetch(MESSAGES_URL, {
+          method: 'POST',
+          signal,
+          headers: {
+            'x-session-affinity': 'ses_relay_oc1_vault_kept',
+            ...headers,
+          },
+          body: JSON.stringify({
+            model: 'claude-sonnet-5',
+            messages: [{ role: 'user', content: 'hello' }],
+            max_tokens: 10,
+          }),
+        })
+      expect(await (await send()).text()).toBe('served')
+      expect(sends).toEqual([bearer(work.credential_id)])
+      answer = null
+      return {
+        sends,
+        send,
+        withhold: (next: boolean) => {
+          withheld = next
+        },
+        idle: (ms: number) => {
+          idleMs = ms
+        },
+        failUsage: () => {
+          usageFails = true
+        },
+        workChecks: () =>
+          usageChecks.filter((login) => login === bearer(work.credential_id))
+            .length,
+        warmsOn: () =>
+          Reflect.get(handles.cacheKeepManager, 'options').peekRoutingAccount(
+            {},
+            {
+              sessionId: 'ses_relay_oc1_vault_kept',
+              modelId: 'claude-sonnet-5',
+            },
+          ),
+        refused: () => refused,
+        onRefusal: (run: () => void) => {
+          onRefusal = run
+        },
+      }
+    }
+
+    test("OC1 answers every message from local order while the vault can't give out the stored login", async () => {
+      const f = await servedByWork()
+      f.withhold(true)
+      for (let message = 0; message < 3; message++)
+        expect(await (await f.send()).text()).toBe('served')
+      expect(f.refused()).toBeGreaterThan(0)
+      expect(f.sends.slice(1)).toEqual(Array(3).fill(bearer('oauth:anthropic')))
+    })
+
+    test('OC1 keeps the stored login when a title is answered on another one', async () => {
+      const f = await servedByWork()
+      const chatLogin = f.warmsOn()
+      f.withhold(true)
+      const title = await f.send(undefined, {
+        [REQUEST_CLASS_REQUEST_HEADER]: 'auxiliary',
+        [BILLING_REQUEST_KIND_HEADER]: 'title',
+      })
+      expect(await title.text()).toBe('served')
+      expect(f.sends.at(-1)).toBe(bearer('oauth:anthropic'))
+      // Storing a login runs beside the request.
+      await timers.setTimeout(200)
+      expect(f.warmsOn()).toBe(chatLogin)
+      f.withhold(false)
+      expect(await (await f.send()).text()).toBe('served')
+      expect(f.sends.at(-1)).toBe(bearer(work.credential_id))
+    })
+
+    test.each(['works', 'fails'])(
+      'OC1 reads the usage of the stored login once after an idle hour with the killswitch on, and the check %s',
+      async (check) => {
+        const f = await servedByWork({
+          killswitch: { enabled: true, main: { five_hour: 5, seven_day: 5 } },
+        })
+        f.idle(3600_000)
+        if (check === 'fails') f.failUsage()
+        const before = f.workChecks()
+        expect(await (await f.send()).text()).toBe('served')
+        expect(f.sends.slice(1)).toEqual([
+          bearer(check === 'works' ? work.credential_id : 'oauth:anthropic'),
+        ])
+        expect(f.workChecks()).toBe(before + 1)
+      },
+    )
+
+    test('OC1 ends a message that is cancelled while the vault is asked for the stored login', async () => {
+      const f = await servedByWork()
+      f.withhold(true)
+      const abort = new AbortController()
+      f.onRefusal(() => abort.abort())
+      await expect(f.send(abort.signal)).rejects.toMatchObject({
+        name: 'AbortError',
+      })
+      expect(f.sends).toHaveLength(1)
+    })
   })
 
   describe('sticky vault main retry', () => {
@@ -2188,19 +2475,18 @@ describe('OC1 shared routing relay', () => {
     expect(ids[1]).not.toBe(ids[0])
   })
 
-  // A retry ask comes after a failed attempt has used part of OpenCode 1's
-  // 5-minute response budget, so a full pool must become a host retry at once
-  // rather than a wait inside the request (a 2-minute wait here would also
-  // outlast the test's timeout).
+  // OpenCode 1 gives a request five minutes to answer. An ask after a refusal
+  // waits for what is left of four minutes; a full pool that stays full longer
+  // becomes a host retry at once.
   for (const mode of ['sticky-balanced', 'main-first'] as const) {
-    test(`${mode} retry ask hands a full pool to the host without waiting`, async () => {
+    test(`${mode} retry ask hands a pool that stays full past its budget to the host without waiting`, async () => {
       const f = await fixture(
         'normal',
         () => new Response(null, { status: 403 }),
         undefined,
         mode === 'sticky-balanced' ? undefined : mode,
       )
-      const reset = Date.now() + 2 * 60_000
+      const reset = Date.now() + 5 * 60_000
       let choices = 0
       setRouting(() => ({
         accountFor: async () =>
@@ -2221,6 +2507,273 @@ describe('OC1 shared routing relay', () => {
       expect(f.sends).toHaveLength(1)
     })
   }
+
+  for (const mode of ['sticky-balanced', 'main-first'] as const) {
+    const main = {
+      account_id: syntheticMainAccountUuid,
+      credential_id: 'local',
+    }
+    const fallback = {
+      account_id: syntheticFallbackAccountUuid(0),
+      credential_id: 'local',
+    }
+    const limit = () =>
+      new Response(
+        JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }),
+        {
+          status: 429,
+          headers: {
+            'anthropic-ratelimit-unified-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-reset': String(
+              Math.floor(Date.now() / 1000) + 3600,
+            ),
+          },
+        },
+      )
+    /** The first `refusals` sends hit the limit; `answers` follow in order. */
+    const waiting = async (
+      answers: unknown[],
+      refusals = 1,
+      orderedQuota?: Parameters<typeof fixture>[6],
+    ) => {
+      let sends = 0
+      const f = await fixture(
+        'normal',
+        () =>
+          ++sends > refusals
+            ? new Response('ok', { headers: { 'request-id': 'req_ok' } })
+            : limit(),
+        undefined,
+        mode,
+        false,
+        'ses_relay_oc1',
+        orderedQuota,
+      )
+      const asks: Record<string, unknown>[] = []
+      setRouting(() => ({
+        accountFor: async (request: Record<string, unknown>) => {
+          asks.push(request)
+          const answer = answers.shift()
+          return typeof answer === 'function' ? answer() : answer
+        },
+      }))
+      return { ...f, asks }
+    }
+    const full =
+      (waitMs = 20) =>
+      () => ({
+        refused: {
+          code: 'concurrency_full',
+          resets_at_ms: Date.now() + waitMs,
+          reason: 'saved_reset',
+        },
+      })
+
+    test(`${mode} waits after a refusal and sends again on the same account`, async () => {
+      const f = await waiting([main, full(), full(), full(), main])
+      expect((await f.send()).status).toBe(200)
+      expect(f.sends).toEqual([mainBearer, mainBearer])
+      expect(f.asks).toHaveLength(5)
+      expect(f.asks.slice(2)).toEqual(Array(3).fill(f.asks[1]))
+      expect(
+        (f.asks[1]?.candidates as { accounts: unknown[] } | undefined)
+          ?.accounts,
+      ).toEqual(expect.arrayContaining([main, fallback]))
+    })
+
+    test(`${mode} waits after a refusal and sends on another account whose reading is at 100%`, async () => {
+      const f = await waiting([main, full(), fallback], 1, { evidence: 'poll' })
+      expect((await f.send()).status).toBe(200)
+      expect(f.sends).toEqual([mainBearer, fallbackBearer])
+    })
+
+    test(`${mode} trusts routing's answer after a wait although another session's refusal and a usage check at 100% arrived meanwhile`, async () => {
+      const late = Promise.withResolvers<Response>()
+      let sends = 0
+      const f = await fixture(
+        'normal',
+        () => {
+          sends++
+          return sends === 1
+            ? late.promise
+            : sends === 2
+              ? limit()
+              : new Response('ok', { headers: { 'request-id': 'req_ok' } })
+        },
+        undefined,
+        mode,
+      )
+      const otherSession = 'ses_relay_oc1_other'
+      let other: Promise<Response> | undefined
+      const otherAnswers: unknown[] = [main]
+      const answers: unknown[] = [
+        main,
+        full(),
+        async () => {
+          late.resolve(limit())
+          await (await other)?.text()
+          // A usage check that was read just before the reset ends now too.
+          const { nativeAccounts } = f
+          const admitted = await nativeAccounts.authorizeLocal('main')
+          if (admitted.status !== 'usable') throw new Error(admitted.status)
+          const checkedAt = Date.now()
+          await nativeAccounts.publishLocal(admitted.subject, {
+            quota: {
+              source: 'poll',
+              checkedAt,
+              accountIdentity: admitted.subject.binding.identity,
+              five_hour: {
+                usedPercent: 100,
+                remainingPercent: 0,
+                checkedAt,
+                resetsAt: new Date(checkedAt + 3_600_000).toISOString(),
+              },
+              seven_day: { usedPercent: 0, remainingPercent: 100, checkedAt },
+            },
+          })
+          return main
+        },
+      ]
+      setRouting((sessionId) => ({
+        accountFor: async () => {
+          if (sessionId === otherSession)
+            return (
+              otherAnswers.shift() ?? {
+                refused: { code: 'account_limit_exhausted' },
+              }
+            )
+          const answer = answers.shift()
+          return typeof answer === 'function' ? answer() : answer
+        },
+      }))
+      other = f.send(undefined, { 'x-session-affinity': otherSession })
+      while (!sends) await Bun.sleep(1)
+      expect((await f.send()).status).toBe(200)
+      expect(f.sends).toEqual([mainBearer, mainBearer, mainBearer])
+    })
+
+    for (const [refusal, response] of [
+      ['a 403', () => new Response('{}', { status: 403 })],
+      [
+        'a 429 with only a delay',
+        () =>
+          new Response('{}', { status: 429, headers: { 'retry-after': '30' } }),
+      ],
+    ] as const)
+      test(`${mode} does not take back after a wait a login that answered ${refusal}`, async () => {
+        const f = await fixture('normal', response, undefined, mode)
+        const answers: unknown[] = [main, full(), main]
+        setRouting(() => ({
+          accountFor: async () => {
+            const answer = answers.shift() ?? null
+            return typeof answer === 'function' ? answer() : answer
+          },
+        }))
+        await (await f.send()).text()
+        expect(f.sends.filter((login) => login === mainBearer)).toHaveLength(1)
+      })
+
+    test(`${mode} ends a wait after a refusal with routing's refusal, without a send`, async () => {
+      const f = await waiting([
+        main,
+        full(),
+        { refused: { code: 'account_limit_exhausted' } },
+      ])
+      const response = await f.send()
+      expect(response.status).toBe(429)
+      expect(await response.json()).toMatchObject({
+        error: { code: 'account_limit_exhausted' },
+      })
+      expect(f.sends).toEqual([mainBearer])
+    })
+
+    test(`${mode} ends a wait after a refusal when the request is aborted`, async () => {
+      const controller = new AbortController()
+      const f = await waiting([
+        main,
+        () => {
+          setTimeout(() => controller.abort(), 10)
+          return full(60_000)()
+        },
+      ])
+      await expect(
+        f.send(undefined, undefined, controller.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' })
+      expect(f.asks).toHaveLength(2)
+      expect(f.sends).toEqual([mainBearer])
+    })
+  }
+
+  for (const mode of ['main-first', 'sticky-balanced'] as const)
+    test(`${mode} uses the refused account that routing names again at once, once per request`, async () => {
+      const f = await fixture(
+        'normal',
+        () =>
+          new Response('{"type":"error","error":{"type":"rate_limit_error"}}', {
+            status: 429,
+            headers: {
+              'anthropic-ratelimit-unified-status': 'rejected',
+              'anthropic-ratelimit-unified-5h-status': 'rejected',
+              'anthropic-ratelimit-unified-5h-reset': String(
+                Math.floor(Date.now() / 1000) + 3600,
+              ),
+            },
+          }),
+        undefined,
+        mode,
+      )
+      setRouting(() => ({
+        accountFor: async () => ({
+          account_id: syntheticMainAccountUuid,
+          credential_id: 'local',
+        }),
+      }))
+      expect((await f.send()).status).toBe(429)
+      expect(f.sends.slice(0, 2)).toEqual([mainBearer, mainBearer])
+      expect(f.sends.slice(2)).not.toContain(mainBearer)
+    })
+
+  test('main-first takes an account back only once per request', async () => {
+    const main = {
+      account_id: syntheticMainAccountUuid,
+      credential_id: 'local',
+    }
+    let sends = 0
+    const f = await fixture(
+      'normal',
+      () => {
+        sends++
+        return new Response('{}', {
+          status: 429,
+          headers: {
+            'anthropic-ratelimit-unified-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-status': 'rejected',
+            'anthropic-ratelimit-unified-5h-reset': String(
+              Math.floor(Date.now() / 1000) + 3600,
+            ),
+          },
+        })
+      },
+      undefined,
+      'main-first',
+    )
+    let asks = 0
+    setRouting(() => ({
+      accountFor: async () =>
+        ++asks % 2
+          ? main
+          : {
+              refused: {
+                code: 'concurrency_full',
+                resets_at_ms: Date.now() + 10,
+              },
+            },
+    }))
+    expect((await f.send()).status).toBe(429)
+    expect(f.sends.filter((bearer) => bearer === mainBearer)).toHaveLength(2)
+    expect(sends).toBeLessThanOrEqual(3)
+  })
 
   test.each(['floor', 'reserve', 'unknown quota'])(
     'routing quota trust serves OC1 advice despite %s',

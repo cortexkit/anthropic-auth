@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   CacheKeepSessionRegistry,
+  CLAUDE_PLAN_NOTICE,
   createNativeMenuExecutor,
   createNativePoolStore,
   getHostClaustrumEnrollmentPaths,
@@ -22,6 +23,10 @@ import type {
 import { nativeQuotaCodec } from '../../../core/src/native-quota-codec.ts'
 import { readNativeRuntime } from '../../../core/src/native-runtime.ts'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
+import {
+  warningOff,
+  warningOn,
+} from '../../../core/src/tests/claude-plan-gate.ts'
 import { type PiNativeCommands, registerCommands } from '../commands.ts'
 import { closePiNativeRuntime, getPiNativeRuntime } from '../native.ts'
 import { createPiNativeCommands } from '../native-commands.ts'
@@ -108,6 +113,7 @@ function registration(
   ui: Record<string, unknown> = {},
   disconnectVault?: PiNativeCommands['disconnectVault'],
   refreshRegistry?: () => Promise<void>,
+  gate = warningOff,
 ) {
   const commands = new Map<
     string,
@@ -142,6 +148,7 @@ function registration(
   registerCommands(pi, {
     ...createPiNativeCommands(storagePath),
     readMode,
+    ...gate,
     ...(disconnectVault !== undefined ? { disconnectVault } : {}),
   })
   return { commands, ctx, notified, noticeLevels, refreshes }
@@ -240,6 +247,77 @@ describe('native account command persistence', () => {
     expect(text).not.toContain('sk-ant-oat01-fixture-fallback-access')
     expect(text).not.toContain('fixture-fallback-refresh')
     expect(await bytes()).toEqual(before)
+  })
+})
+
+describe('adding a Claude login', () => {
+  const withUi = (ui: Record<string, unknown>, gate = warningOn) =>
+    registration(undefined, ui, undefined, undefined, gate)
+
+  /** Walks Accounts, Start OAuth sign-in, then answers with `choice`. */
+  function menuUi(choice: string, authHeader?: string) {
+    const titles: string[] = []
+    const picks = ['Accounts', 'Start OAuth sign-in', choice, authHeader]
+    return {
+      titles,
+      ui: {
+        async select(title: string, choices: string[]) {
+          titles.push(title)
+          const pick = picks.shift()
+          return choices.find((entry) => pick && entry.startsWith(pick))
+        },
+        input: async (title: string) =>
+          title === 'apiKey' ? 'synthetic-pi-key' : '',
+      },
+    }
+  }
+
+  test('shows the warning, and the API-key choice asks for the key without a sign-in URL', async () => {
+    const { titles, ui } = menuUi('Use an API key instead', 'x-api-key')
+    const { commands, ctx, notified } = withUi(ui)
+    await commands.get('claude')?.handler('', ctx)
+    expect(titles[2]).toBe(CLAUDE_PLAN_NOTICE)
+    expect(notified.join('\n')).not.toContain('https://claude')
+    expect(notified).toEqual([
+      expect.stringContaining('API-key fallback saved in the native pool.'),
+    ])
+    expect((await readNativePiFixture(storagePath)).accounts).toContainEqual(
+      expect.objectContaining({ type: 'api' }),
+    )
+    expect((await bytes()).join('\n')).toContain('synthetic-pi-key')
+  })
+
+  test('leaving the API-key entry changes nothing and names it', async () => {
+    const before = await bytes()
+    const { ui } = menuUi('Use an API key instead')
+    const { commands, ctx, notified } = withUi({
+      ...ui,
+      input: async () => undefined,
+    })
+    await commands.get('claude')?.handler('', ctx)
+    expect(notified).toEqual([
+      'No sign-in was started. To add an API key, choose "Add API-key fallback" in Accounts.',
+    ])
+    expect(await bytes()).toEqual(before)
+  })
+
+  test('"Sign in anyway" shows the sign-in URL', async () => {
+    const { ui } = menuUi('Sign in anyway')
+    const { commands, ctx, notified } = withUi(ui)
+    await commands.get('claude')?.handler('', ctx)
+    expect(notified).toEqual([
+      expect.stringMatching(/^Open this OAuth URL.*\nhttps:\/\//),
+    ])
+  })
+
+  test('without the warning the sign-in URL comes at once', async () => {
+    const { titles, ui } = menuUi('Use an API key instead')
+    const { commands, ctx, notified } = withUi(ui, warningOff)
+    await commands.get('claude')?.handler('', ctx)
+    expect(titles.join('\n')).not.toContain(CLAUDE_PLAN_NOTICE)
+    expect(notified).toEqual([
+      expect.stringMatching(/^Open this OAuth URL.*\nhttps:\/\//),
+    ])
   })
 })
 

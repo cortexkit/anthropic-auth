@@ -450,3 +450,45 @@ test('an accepted reply below the limit that arrives late does not end the block
     resetAt: reset,
   })
 })
+
+test('a served request ends the refusals of extra usage that cover its model, unless it left before them', () => {
+  const ledger = new ConfirmedRefusals()
+  const send = (
+    status: number,
+    headers: Record<string, string>,
+    startedAt: number | undefined,
+    at: number,
+  ) =>
+    ledger.observeSend({
+      login: 'login',
+      model: modelId,
+      status,
+      headers: new Headers(headers),
+      extraUsageEnabled: true,
+      startedAt,
+      now: at,
+    })
+  const refused = (model = modelId) =>
+    !!ledger.extraUsageBlocker('login', now + 10, model)
+  for (const window of ['5h', '7d_fable', undefined]) {
+    send(
+      429,
+      {
+        'anthropic-ratelimit-unified-overage-status': 'rejected',
+        ...(window && {
+          [`anthropic-ratelimit-unified-${window}-status`]: 'rejected',
+          [`anthropic-ratelimit-unified-${window}-reset`]: String(reset / 1000),
+        }),
+      },
+      now,
+      now + 2,
+    )
+    expect(refused()).toBe(true)
+    // A reply to a request that left before the refusal, or at an unknown time.
+    send(200, {}, now + 1, now + 3)
+    send(200, {}, undefined, now + 3)
+    expect(refused()).toBe(true)
+    send(200, {}, now + 3, now + 4)
+    expect(refused()).toBe(false)
+  }
+})

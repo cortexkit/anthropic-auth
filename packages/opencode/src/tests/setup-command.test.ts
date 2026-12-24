@@ -19,6 +19,8 @@ import { basename, dirname, join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import * as core from '@cortexkit/anthropic-auth-core'
 import {
+  CLAUDE_PLAN_RULES_URL,
+  CLAUDE_PLAN_WARNING,
   createNativeAccountRuntime,
   createNativePoolStore,
   custodyTombstoneOAuth,
@@ -60,6 +62,10 @@ import {
 } from '../../../core/src/native-quota-codec.ts'
 import { decideOpenCodeStateLayout } from '../../../core/src/state-layout-decision.ts'
 import { StateLayoutCrash } from '../../../core/src/state-layout-move.ts'
+import {
+  warningOff,
+  warningOn,
+} from '../../../core/src/tests/claude-plan-gate.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
 import { cliDiagnosticsDirectory } from '../cli-failure.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
@@ -2945,6 +2951,90 @@ lifetimes.test(
     ).toBe(1)
     expect(await setupBytes(f.plan)).toEqual(before)
     await expect(stat(f.plan.hostAuthPath)).rejects.toThrow()
+  },
+)
+
+for (const [choice, keys] of [
+  ['Use an API key instead', '\r'],
+  ['Sign in anyway', '\x1b[B\r'],
+] as const) {
+  lifetimes.test(
+    `setup --login asks about the Claude plan before it signs in: ${choice}`,
+    async () => {
+      const f = await callbackFixture()
+      const before = await setupBytes(f.plan)
+      const session = scriptedSetupTerminal(f.output, [
+        ['Up/Down to select', keys],
+      ])
+      const localLogin = async () => {
+        throw new Error('Fixture sign-in started')
+      }
+      const migrations: Array<{ signsIn: boolean; unchanged: boolean }> = []
+      try {
+        expect(
+          await runSetupCommand(['--yes', '--login', '--opencode=1'], {
+            ...f.io,
+            ...warningOn,
+            terminal: session.terminal,
+            localLogin,
+            migrateLocal: async (_host, options) => {
+              migrations.push({
+                signsIn: options.login === localLogin,
+                unchanged:
+                  JSON.stringify(await setupBytes(f.plan)) ===
+                  JSON.stringify(before),
+              })
+            },
+          }),
+        ).toBe(0)
+      } finally {
+        session.close()
+      }
+      expect(session.remaining).toEqual([])
+      expect(f.screen().replaceAll('\n', ' ')).toContain(CLAUDE_PLAN_WARNING)
+      // Declining runs the migration that setup does without --login.
+      expect(migrations).toEqual([
+        { signsIn: choice === 'Sign in anyway', unchanged: true },
+      ])
+      expect(f.screen().includes('Add API-key fallback')).toBe(
+        choice === 'Use an API key instead',
+      )
+    },
+  )
+}
+
+lifetimes.test(
+  'setup --login without the Claude plan warning signs in without a question',
+  async () => {
+    const f = await callbackFixture()
+    // Enter answers any selector, so an unwanted question cannot hang the run.
+    const session = scriptedSetupTerminal(f.output, [
+      ['Up/Down to select', '\r'],
+    ])
+    const localLogin = async () => {
+      throw new Error('Fixture sign-in started')
+    }
+    const logins: boolean[] = []
+    try {
+      expect(
+        await runSetupCommand(['--yes', '--login', '--opencode=1'], {
+          ...f.io,
+          ...warningOff,
+          terminal: session.terminal,
+          localLogin,
+          migrateLocal: async (_host, options) => {
+            logins.push(options.login === localLogin)
+          },
+        }),
+      ).toBe(0)
+    } finally {
+      session.close()
+    }
+    expect(logins).toEqual([true])
+    expect(session.prompts).toEqual([])
+    expect(f.screen()).not.toContain('Claude plan')
+    expect(f.screen()).not.toContain(CLAUDE_PLAN_RULES_URL)
+    expect(f.screen()).not.toContain('No sign-in was started')
   },
 )
 

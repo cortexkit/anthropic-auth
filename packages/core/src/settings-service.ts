@@ -325,6 +325,32 @@ export function settingsFileLevels(
   )
 }
 
+/**
+ * True when the `use_extra_usage` value this host would use is invalid. Extra
+ * usage costs money, so such a value counts as off: neither the last good
+ * value nor the file's `default` replaces it. The setting takes no model
+ * keys, so only the host's own entry or `default` can decide it.
+ */
+function invalidExtraUsage(
+  raw: Record<string, unknown>,
+  report: readonly ReportEntry[],
+  host: SettingsHost,
+): boolean {
+  const value = raw.use_extra_usage
+  const level =
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.hasOwn(value, host)
+        ? host
+        : 'default'
+      : undefined
+  return report.some(
+    (entry) =>
+      entry.reason === 'invalid-value' &&
+      entry.keyPath[0] === 'use_extra_usage' &&
+      entry.keyPath[1] === level,
+  )
+}
+
 function protection(values: SettingsValues): SettingsProtectionValues {
   return Object.fromEntries(
     SETTINGS_PROTECTION_KEYS.map((key) => [key, values[key]]),
@@ -954,6 +980,7 @@ class SharedSettingsService {
       }
     }
     for (const host of hosts) {
+      const extraUsageInvalid = invalidExtraUsage(raw, report, host)
       const previous = this.current?.contexts[host]
       for (const [model, values] of [
         [undefined, contexts[host].noModel],
@@ -966,6 +993,7 @@ class SharedSettingsService {
           if (
             entry.reason !== 'invalid-value' ||
             !keys.includes(key) ||
+            key === 'use_extra_usage' ||
             isGatewayKey(key) ||
             SETTINGS_PROTECTION_KEYS.some(
               (protectedKey) => protectedKey === key,
@@ -989,6 +1017,7 @@ class SharedSettingsService {
             continue
           if (lastGood) values[key] = lastGood[key] as never
         }
+        if (extraUsageInvalid) values.use_extra_usage = false
         if (gatewayInvalid || gatewayIgnored) {
           values.gateway_url = ''
           values.gateway_headers = {}

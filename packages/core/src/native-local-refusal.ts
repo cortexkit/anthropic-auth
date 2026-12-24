@@ -97,7 +97,7 @@ export function createNativeLocalNoRouteError(input: {
 }
 
 /**
- * Whether a login that is not used up can't serve only because its usage was
+ * Whether, beside used-up logins, one can't serve only because its usage was
  * never read. The next successful check may let it serve, so the reset of a
  * used-up login is then not the earliest time that a request can be served.
  */

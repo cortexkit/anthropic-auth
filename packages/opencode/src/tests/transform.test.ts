@@ -7,6 +7,7 @@ import {
   spyOn,
   test,
 } from 'bun:test'
+import { createHash } from 'node:crypto'
 import {
   CLAUDE_CODE_FULL_AGENT_BETAS,
   CLAUDE_CODE_IDENTITY,
@@ -35,6 +36,7 @@ import {
   encodeOpenCodeEffortPlan,
   markOpenCodeEffortTransitions,
 } from '../effort-history'
+import { LANE_START_EMPTY_REPLY_TEXT } from '../lane-start'
 import {
   addFastModeBetaHeader,
   CC_VERSION_SUFFIX_SESSION_LIMIT,
@@ -48,6 +50,7 @@ import {
   prefixToolNames,
   prependClaudeCodeIdentity,
   resetPinnedFirstUserTextsForTest,
+  rewriteLaneStartResponse,
   rewriteRequestBody,
   rewriteUrl,
   sanitizeSystemText,
@@ -69,6 +72,228 @@ async function toolMapFor(...names: string[]): Promise<ToolNameMap> {
   if (!map) throw new Error('Request did not produce a tool-name map')
   return map
 }
+
+describe('explicit full-after-thread slot', () => {
+  type Json = Record<string, any>
+  type Slot = Parameters<MessageThreadTracker['prepare']>[0]['cacheSlot']
+  const mark = { cache_control: { type: 'ephemeral' } }
+  const text = (value: string, extra: Json = {}) => ({
+    type: 'text',
+    text: value,
+    ...extra,
+  })
+  const reply = { role: 'assistant', content: [text('reply')] }
+  const user = (value: string) => ({ role: 'user', content: [text(value)] })
+  const filler = (name: string, tokens: number) =>
+    `${name} ${'x'.repeat(tokens * 4)}`
+  /** The markers a host sets: last tool, two system blocks, last user block. */
+  const hostBody = (messages: Json[], change: Json = {}): Json => ({
+    model: 'claude-opus-4-8',
+    tools: [
+      { name: 'read', description: 'read a file', input_schema: {} },
+      {
+        name: 'bash',
+        description: change.tools ?? filler('tools', 15_000),
+        input_schema: {},
+        ...mark,
+      },
+    ],
+    system: [
+      text(change.prompt ?? filler('prompt', 3_000), mark),
+      text(change.instructions ?? filler('instructions', 4_000), mark),
+    ],
+    messages: messages.map((message, index) =>
+      index === messages.length - 1
+        ? {
+            ...message,
+            content: message.content.map((block: Json, at: number) =>
+              at === message.content.length - 1 ? { ...block, ...mark } : block,
+            ),
+          }
+        : message,
+    ),
+  })
+  const rewrite = async (
+    body: Json,
+    options: Parameters<typeof rewriteRequestBody>[1] = {},
+  ) => {
+    let slot: Slot
+    const result = JSON.parse(
+      await rewriteRequestBody(JSON.stringify(body), {
+        cache1hEnabled: true,
+        deferSigning: true,
+        ...options,
+        onThreadCacheSlot: (value) => {
+          slot = value
+        },
+      }),
+    ) as Json
+    return { body: result, slot }
+  }
+  /** Every block in cache order, with its size and whether it has a marker. */
+  const blocks = (body: Json) => {
+    const all: Json[] = [
+      ...body.tools,
+      // Anthropic reads the billing header apart from the cached prompt.
+      ...body.system.filter(
+        (block: Json) => !block.text.startsWith('x-anthropic-billing'),
+      ),
+      ...body.messages.flatMap((message: Json) => message.content),
+    ]
+    let prefix = ''
+    return all.map(({ cache_control, ...block }) => {
+      const value = JSON.stringify(block)
+      prefix = createHash('sha256').update(`${prefix}${value}`).digest('hex')
+      return { prefix, tokens: value.length / 4, marked: !!cache_control }
+    })
+  }
+  /**
+   * Anthropic's cache for one request: each marker finds an entry at most 20
+   * blocks back, the longest one is read, and the rest up to the last marker is
+   * written. Returns the written tokens and the entries the request leaves.
+   */
+  const send = (body: Json, cache: ReadonlySet<string>) => {
+    const list = blocks(body)
+    let read = -1
+    list.forEach((block, at) => {
+      if (!block.marked) return
+      for (let back = at; back >= Math.max(0, at - 19); back--)
+        if (cache.has(list[back]!.prefix)) {
+          read = Math.max(read, back)
+          break
+        }
+    })
+    const last = list.findLastIndex((block) => block.marked)
+    return {
+      written: list
+        .slice(read + 1, last + 1)
+        .reduce((total, block) => total + block.tokens, 0),
+      entries: new Set(
+        list.filter((block) => block.marked).map((block) => block.prefix),
+      ),
+    }
+  }
+  const history = (turns: number) => [
+    user(filler('first question', 2_000)),
+    ...Array.from({ length: turns }, (_, index) => [
+      reply,
+      user(filler(`turn ${index}`, 500)),
+    ]).flat(),
+  ]
+  /** A full request, continuations until 25 blocks later, then a full request. */
+  async function afterThread(
+    options: Parameters<typeof rewriteRequestBody>[1] = {},
+    chooseSlot?: (body: Json) => Json | undefined,
+  ) {
+    let now = 0
+    const tracker = new MessageThreadTracker(10, () => now)
+    const cache = new Set<string>()
+    const step = async (turns: number) => {
+      const { body, slot } = await rewrite(hostBody(history(turns)), options)
+      return {
+        body,
+        prepared: tracker.prepare({
+          body,
+          betas: [],
+          session: 'explicit-tail',
+          account: 'account',
+          credential: 'credential',
+          cacheSlot: chooseSlot ?? slot,
+        }),
+      }
+    }
+    for (const turns of [1, 2]) {
+      const { body, prepared } = await step(turns)
+      expect(prepared.decision.type).toBe(turns === 1 ? 'create' : 'continue')
+      if (turns === 1)
+        for (const entry of send(prepared.body as Json, cache).entries)
+          cache.add(entry)
+      expect(body.messages).toHaveLength(turns * 2 + 1)
+      prepared.complete({
+        messageId: `msg_${turns}`,
+        stopped: true,
+        stopReason: 'end_turn',
+        reply,
+      })
+    }
+    now = 301_000
+    const { body, prepared } = await step(14)
+    return { host: body, sent: prepared.body as Json, cache }
+  }
+
+  test.each([undefined, 'explicit'] as const)(
+    'a full request after a thread reads up to the previous full request (mode=%s)',
+    async (cache1hMode) => {
+      const { host, sent, cache } = await afterThread({ cache1hMode })
+      const marks = JSON.stringify(sent).match(/"cache_control"/g)
+      expect(marks).toHaveLength(4)
+      expect(sent.tools.at(-1).cache_control).toBeDefined()
+      const system = (body: Json) =>
+        body.system.map((block: Json) => !!block.cache_control)
+      expect(system(host).slice(-2)).toEqual([true, true])
+      expect(system(sent).slice(-2)).toEqual([false, true])
+      expect(sent.messages[2].content[0].cache_control).toEqual({
+        type: 'ephemeral',
+        ttl: '1h',
+      })
+      expect(sent.messages.at(-1).content.at(-1).cache_control).toBeDefined()
+      // The new turns only, instead of the first question and first turn too.
+      const saved = send(host, cache).written - send(sent, cache).written
+      expect(saved).toBeGreaterThan(2_500)
+    },
+  )
+
+  test('the five-minute default offers the slot too, but automatic mode does not', async () => {
+    const body = hostBody(history(1))
+    const short = await rewrite(body, { cache1hEnabled: false })
+    expect(short.slot?.(short.body)?.text).toContain('prompt')
+    const automatic = await rewrite(body, { cache1hMode: 'automatic' })
+    expect(automatic.slot).toBeUndefined()
+  })
+
+  test('with one marked system block that block is the slot, and without any there is none', async () => {
+    const body = hostBody(history(1))
+    delete body.system[0].cache_control
+    const one = await rewrite(body)
+    expect(one.slot?.(one.body)?.text).toContain('instructions')
+    delete body.system[1].cache_control
+    const none = await rewrite(body)
+    expect(none.slot?.(none.body)).toBeUndefined()
+  })
+
+  test('the first system marker costs least to give up', async () => {
+    // What each marker is for: the next request changed one part of the body,
+    // and only the last full request's entries are still alive.
+    const next = {
+      conversation: hostBody([user('compacted summary')]),
+      instructions: hostBody(history(14), { instructions: 'new date' }),
+      prompt: hostBody(history(14), { prompt: 'another agent' }),
+      tools: hostBody(history(14), { tools: 'another tool' }),
+    }
+    const markers: Record<string, (body: Json) => Json | undefined> = {
+      tools: (body) => body.tools.at(-1),
+      firstSystem: (body) => body.system.at(-2),
+      lastSystem: (body) => body.system.at(-1),
+    }
+    const cost: Record<string, Record<string, number>> = {}
+    for (const [name, slot] of Object.entries(markers)) {
+      const { sent } = await afterThread({}, slot)
+      const { entries } = send(sent, new Set())
+      cost[name] = {}
+      for (const [change, body] of Object.entries(next))
+        cost[name][change] = send((await rewrite(body)).body, entries).written
+    }
+    // A changed conversation is by far the most common case: compaction, undo.
+    expect(cost.firstSystem!.conversation).toBeLessThan(
+      cost.lastSystem!.conversation!,
+    )
+    expect(cost.firstSystem!.conversation).toBe(cost.tools!.conversation!)
+    const total = (name: string) =>
+      Object.values(cost[name]!).reduce((sum, value) => sum + value, 0)
+    expect(total('firstSystem')).toBeLessThan(total('lastSystem'))
+    expect(total('firstSystem')).toBeLessThan(total('tools'))
+  })
+})
 
 describe('hybrid full-after-thread slot', () => {
   test.each(['lookback', 'standby'] as const)(
@@ -1881,19 +2106,178 @@ describe('createStrippedStream', () => {
     expect(finishReasons).toEqual(['end_turn'])
   })
 
-  test('leaves API-key-served lane-start max_tokens finish unchanged', async () => {
-    const body = sse('message_delta', {
-      type: 'message_delta',
-      delta: { stop_reason: 'max_tokens' },
-      usage: { output_tokens: 1 },
+  describe('lane-start reply without text', () => {
+    const start = (index: number, block: Record<string, unknown>) =>
+      sse('content_block_start', {
+        type: 'content_block_start',
+        index,
+        content_block: block,
+      })
+    const delta = (index: number, value: Record<string, unknown>) =>
+      sse('content_block_delta', {
+        type: 'content_block_delta',
+        index,
+        delta: value,
+      })
+    const stop = (index: number) =>
+      sse('content_block_stop', { type: 'content_block_stop', index })
+    const finish = (stopReason: string) =>
+      sse('message_delta', {
+        type: 'message_delta',
+        delta: { stop_reason: stopReason },
+        usage: { output_tokens: 1 },
+      })
+    const text = (index: number, value: string) =>
+      start(index, { type: 'text', text: '' }) +
+      delta(index, { type: 'text_delta', text: value }) +
+      stop(index)
+    const thinking =
+      start(0, { type: 'thinking', thinking: '' }) +
+      delta(0, { type: 'thinking_delta', thinking: 'The' }) +
+      stop(0)
+    const rewrite = (body: string, options = {}) =>
+      createStrippedStream(new Response(body), {
+        laneStart: true,
+        laneStartEmptyReplyText: 'Done.',
+        ...options,
+      }).text()
+
+    test.each([
+      ['no blocks', '', 0],
+      ['only thinking', thinking, 1],
+      ['only whitespace', text(0, ' \n'), 1],
+    ])('adds the text after %s', async (_label, blocks, index) => {
+      expect(await rewrite(blocks + finish('max_tokens'))).toBe(
+        blocks + text(index, 'Done.') + finish('end_turn'),
+      )
     })
 
-    const text = await createStrippedStream(new Response(body), {
-      laneStart: true,
-      laneStartOAuthServed: false,
-    }).text()
+    test.each([
+      ['text', text(0, 'O'), 'end_turn'],
+      [
+        'a tool call',
+        start(0, { type: 'tool_use', id: 't', name: 'read', input: {} }) +
+          stop(0),
+        'end_turn',
+      ],
+      ['a refusal', '', 'refusal'],
+    ])('leaves %s as it is', async (_label, blocks, stopReason) => {
+      const body = blocks + finish(stopReason)
+      expect(await rewrite(body)).toBe(body)
+    })
 
-    expect(text).toBe(body)
+    test('leaves an ordinary reply without text as it is', async () => {
+      const body = finish('end_turn')
+      expect(await rewrite(body, { laneStart: false })).toBe(body)
+    })
+  })
+
+  describe('rewriteLaneStartResponse on paid routes', () => {
+    const start = (index: number, block: Record<string, unknown>) =>
+      sse('content_block_start', {
+        type: 'content_block_start',
+        index,
+        content_block: block,
+      })
+    const delta = (index: number, value: Record<string, unknown>) =>
+      sse('content_block_delta', {
+        type: 'content_block_delta',
+        index,
+        delta: value,
+      })
+    const stop = (index: number) =>
+      sse('content_block_stop', { type: 'content_block_stop', index })
+    const finish = (stopReason: string) =>
+      sse('message_delta', {
+        type: 'message_delta',
+        delta: { stop_reason: stopReason },
+        usage: { output_tokens: 1 },
+      })
+    const text = (index: number, value: string) =>
+      start(index, { type: 'text', text: '' }) +
+      delta(index, { type: 'text_delta', text: value }) +
+      stop(index)
+    const thinking =
+      start(0, { type: 'thinking', thinking: '' }) +
+      delta(0, { type: 'thinking_delta', thinking: 'The' }) +
+      stop(0)
+    const messageStop = sse('message_stop', { type: 'message_stop' })
+
+    test.each([
+      ['no blocks', '', 0],
+      ['only thinking', thinking, 1],
+      ['only whitespace', text(0, ' \n'), 1],
+    ])(
+      'matches the login route for a lane start with %s',
+      async (_label, blocks, index) => {
+        const body = blocks + finish('max_tokens') + messageStop
+        const login = await createStrippedStream(new Response(body), {
+          laneStart: true,
+          laneStartEmptyReplyText: LANE_START_EMPTY_REPLY_TEXT,
+          requireMessageStop: true,
+        }).text()
+        const paid = await rewriteLaneStartResponse(new Response(body), {
+          emptyReplyText: LANE_START_EMPTY_REPLY_TEXT,
+        }).text()
+
+        expect(paid).toBe(login)
+        expect(paid).toBe(
+          blocks +
+            text(index, LANE_START_EMPTY_REPLY_TEXT) +
+            finish('end_turn') +
+            messageStop,
+        )
+      },
+    )
+
+    test('rewrites a lane-start max_tokens finish to end_turn without a sentence when none is configured', async () => {
+      const body = finish('max_tokens') + messageStop
+      expect(await rewriteLaneStartResponse(new Response(body)).text()).toBe(
+        finish('end_turn') + messageStop,
+      )
+    })
+
+    test('passes paid tool calls, thinking signatures and mid-stream error frames through byte for byte', async () => {
+      const tool =
+        start(0, {
+          type: 'tool_use',
+          id: 'toolu_paid',
+          name: 'bash',
+          input: {},
+        }) +
+        delta(0, {
+          type: 'input_json_delta',
+          partial_json: '{"command":"ls"}',
+        }) +
+        stop(0)
+      const body = tool + finish('tool_use') + messageStop
+      expect(
+        await rewriteLaneStartResponse(new Response(body), {
+          emptyReplyText: LANE_START_EMPTY_REPLY_TEXT,
+        }).text(),
+      ).toBe(body)
+
+      const streamError = sse('error', {
+        type: 'error',
+        error: { type: 'overloaded_error', message: 'Overloaded' },
+      })
+      const replyWithError =
+        text(0, 'O') + finish('max_tokens') + streamError + messageStop
+      // Paid error frames pass through instead of becoming a retryable
+      // connection error, while the lane start still finishes as end_turn.
+      expect(
+        await rewriteLaneStartResponse(new Response(replyWithError), {
+          emptyReplyText: LANE_START_EMPTY_REPLY_TEXT,
+        }).text(),
+      ).toBe(text(0, 'O') + finish('end_turn') + streamError + messageStop)
+    })
+
+    test('leaves non-OK responses untouched', async () => {
+      const response = new Response('{"type":"error"}', { status: 429 })
+      expect(await rewriteLaneStartResponse(response).text()).toBe(
+        '{"type":"error"}',
+      )
+    })
   })
 
   test('passes through dropped-thinking input transformations', async () => {

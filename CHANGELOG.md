@@ -4,9 +4,25 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- Updated OpenTUI to 0.9.19 and the OpenCode plugin SDK to 2.6.6.
+- Updated subc-client to 0.29.5.
 - On Linux, the log and the sidebar state are now kept in your own account instead of the shared `/tmp`, so several people can use the plugin on one computer: `~/.local/state/cortexkit/anthropic-auth/opencode-anthropic-auth.log` and `~/.local/state/cortexkit/anthropic-auth/sidebar-state.json` (under `$XDG_STATE_HOME` when set). Old files in `/tmp` are ignored. On macOS and Linux, only your account can read a new log.
 - The account menu in OpenCode 1 no longer shows the credential vault as available when its connection file belongs to another account or can be read by others. Connections already refused such a file.
-- Updated common-auth to 0.76.3. After a session, the locks of the account file are released at once, so the next start doesn't wait for them. A new usage reading is no longer missed when it's read at the moment it is being saved.
+- Updated common-auth to 0.77.0. After a session, the locks of the account file are released at once, so the next start doesn't wait for them. A new usage reading is no longer missed when it's read at the moment it is being saved. An account whose `enabled` was set to an invalid value by hand, such as `"off"`, now counts as off.
+- An invalid `use_extra_usage` value in the settings file, such as `"off"` or `0`, now turns extra usage off at once. Before, a running OpenCode or Pi kept extra usage on if it was on before the edit, and an invalid `opencode` or `pi` override used the file's `default`, which could be on. Status still names the invalid entry.
+- OpenCode 2.6.6 and later: when Claude's reply to a lane start from `/claude` has no text, OpenCode no longer sends up to two more full, paid requests and adds a stray message to the chat. The chat then shows "Cache warm-up finished.", which is not sent to Claude.
+- OpenCode: streamed replies use less computing time, because text and thinking no longer go through the check for tool names. (#935, thanks to @iceteaSA)
+- With the killswitch or a strict quota floor on, OpenCode 1 and Pi no longer refuse a message for 15 minutes just because the usage check of a free login had failed or was still running, for example right after the start. The message waits for that check or makes one itself. If the usage stays unknown, the refusal says so and names the time of the next check.
+- When CortexKit chooses the Claude login, idle chats on your second or a later login are now kept warm without setting a routing mode, also after a restart. Before, the next message after an idle hour paid for the whole conversation again.
+- Without CortexKit, a chat is also kept warm on the login that serves it while the login before it in your order has used up its 5-hour, weekly or model limit.
+- When CortexKit doesn't say in time which Claude login to use, a chat stays on the login it is on. Before, with main-first or fallback-first it could switch to another login for one message and back again, and paid for the whole conversation both times.
+- OpenCode 2: when CortexKit chooses the login and Claude refuses a message once without naming a limit, the chat now retries on the same login up to two times in every routing mode, instead of moving to another login at once.
+- OpenCode: with the default cache mode `explicit`, returning to a chat after more than five minutes, or after an edited reply, no longer pays for the whole conversation again after a run of tool steps while the one-hour cache is still valid. Only `hybrid` did this before.
+- The first start without older settings no longer logs warnings that settings were skipped.
+- A lane start from `/claude` that falls back to a paid API key now sends at most one output token on OpenCode 1 and OpenCode 2 instead of paying for a full reply, and on OpenCode 2 an empty reply to it ends the turn with "Cache warm-up finished." instead of sending more paid requests.
+- When Claude reports an error in the middle of a reply and leaves the connection open, the plugin now closes that connection at once. Before, it stayed open for a while. Thanks to @iceteaSA (#1113).
+- When CortexKit chooses the Claude login and every login that a task may use reaches its limit in the middle of the task, the task now waits while a saved reset is being used, and then goes on by itself. Before, the task stopped. OpenCode 1 and OpenCode 2 wait up to 4 minutes, Pi waits until CortexKit answers, and stopping the reply ends the wait at once. Pi shows "Every Claude account is at its limit. Waiting up to a minute for a saved reset."
+- When CortexKit chooses the Claude login and names one that was refused moments before, for example because a saved reset has just finished, the plugin now uses it instead of moving to another login or ending the task. Pi with `sticky-balanced` no longer ends a message on a used-up login while another one is free, and when every login is used up, Pi names the time of the reset instead of "Pi native quota policy refused the OAuth route".
 
 ## 2.29.0
 

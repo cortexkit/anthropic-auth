@@ -1,3 +1,9 @@
+import {
+  CLAUDE_PLAN_CHOICES,
+  type ClaudePlanChoice,
+  claudePlanWarningOn,
+} from './claude-plan-warning.ts'
+
 /** Public menu metadata only; host adapters collect input and apply commands. */
 export const NATIVE_MENU_GROUP_IDS = Object.freeze([
   'Accounts',
@@ -38,6 +44,7 @@ export type NativeMenuParameterId =
   | 'baseURL'
   | 'authHeader'
   | 'code'
+  | 'claudePlan'
   | 'mode'
   | 'maxSameAccountWait'
   | 'entries'
@@ -69,6 +76,7 @@ export type NativeMenuParameter =
       readonly required: boolean
       readonly protectedEntry: boolean
     }
+  | NativeMenuChoiceParameter<'claudePlan', ClaudePlanChoice>
   | NativeMenuChoiceParameter<'mode', NativeMenuCustodyMode>
   | NativeMenuChoiceParameter<'mode', NativeMenuRoutingMode>
   | NativeMenuChoiceParameter<
@@ -743,9 +751,32 @@ function offeredUnder(
     : !isNativeMenuLocalCustodyAction(id)
 }
 
+/** The same actions, with the Claude plan question before the OAuth sign-in. */
+const actionsWithWarning: readonly NativeMenuAction[] = Object.freeze(
+  actions.map((action) =>
+    action.id === 'add-oauth-start'
+      ? freezeAction({
+          ...action,
+          // Not required: a menu opened from an older version submits this
+          // action without an answer, and its sign-in must still work. The
+          // result then starts with the warning instead.
+          parameters: [
+            {
+              id: 'claudePlan',
+              kind: 'choice',
+              required: false,
+              choices: CLAUDE_PLAN_CHOICES.map((choice) => choice.value),
+            },
+          ],
+        })
+      : action,
+  ),
+)
+
 function buildModel(
   host: NativeMenuHost,
   custody: NativeMenuCustodyMode,
+  offered: readonly NativeMenuAction[],
 ): NativeMenuModel {
   return Object.freeze({
     host,
@@ -754,7 +785,7 @@ function buildModel(
         Object.freeze({
           id,
           actions: Object.freeze(
-            actions.filter(
+            offered.filter(
               (action) =>
                 action.group === id && offeredUnder(custody, action.id),
             ),
@@ -768,26 +799,33 @@ function buildModel(
   })
 }
 
-const models = Object.freeze({
-  opencode: Object.freeze({
-    local: buildModel('opencode', 'local'),
-    claustrum: buildModel('opencode', 'claustrum'),
-  }),
-  pi: Object.freeze({
-    local: buildModel('pi', 'local'),
-    claustrum: buildModel('pi', 'claustrum'),
-  }),
-})
+function buildModels(offered: readonly NativeMenuAction[]) {
+  return Object.freeze({
+    opencode: Object.freeze({
+      local: buildModel('opencode', 'local', offered),
+      claustrum: buildModel('opencode', 'claustrum', offered),
+    }),
+    pi: Object.freeze({
+      local: buildModel('pi', 'local', offered),
+      claustrum: buildModel('pi', 'claustrum', offered),
+    }),
+  })
+}
+
+const models = buildModels(actions)
+const modelsWithWarning = buildModels(actionsWithWarning)
 
 /**
  * Every action the host supports under either custody mode, in menu order.
  * Request checking uses this list so it can recognise an action the current
- * custody mode no longer offers and refuse it by name.
+ * custody mode no longer offers and refuse it by name. `claudePlanWarning`
+ * says whether the OAuth sign-in asks about the Claude plan first.
  */
 export function listNativeMenuActions(
   _host: NativeMenuHost,
+  claudePlanWarning = claudePlanWarningOn(),
 ): readonly NativeMenuAction[] {
-  return actions
+  return claudePlanWarning ? actionsWithWarning : actions
 }
 
 /**
@@ -799,11 +837,12 @@ export function listNativeMenuActions(
  * enrolled in the vault, which owns its accounts. The mode is required so no
  * caller can fall back to the full action set by omission and offer local
  * credential changes (sign-in, API keys, removal, reordering) to a host
- * enrolled in the vault.
+ * enrolled in the vault. `claudePlanWarning` is as in listNativeMenuActions.
  */
 export function getNativeMenuModel(
   host: NativeMenuHost,
   custody: NativeMenuCustodyMode,
+  claudePlanWarning = claudePlanWarningOn(),
 ): NativeMenuModel {
-  return models[host][custody]
+  return (claudePlanWarning ? modelsWithWarning : models)[host][custody]
 }

@@ -347,6 +347,18 @@ test('hosted custody is treated as vault mode by the authority reader', async ()
   expect(f.seeds()).toBe(1)
 })
 
+for (const mode of ['local', 'claustrum'] as const) {
+  test(`a first start with nothing to move says nothing: ${mode}`, async () => {
+    const f = await fixture()
+    f.modes.opencode = mode
+    f.modes.pi = mode
+    const moved = await f.move()
+    expect(moved.result?.outcome).toBe('moved')
+    expect(moved.document).toEqual({ schema_version: 1 })
+    expect(f.messages).toEqual([])
+  })
+}
+
 for (const failure of ['mode', 'seed'] as const) {
   test(`own ${failure} failure returns no sources, leaving the start in legacy with no marker`, async () => {
     const f = await fixture()

@@ -350,10 +350,11 @@ export function nativeAccountReadError(
   const retryAfter = fields.retryAfter
   const code =
     status === undefined &&
-    isTransientNetworkError({
-      code: typeof fields.code === 'string' ? fields.code : '',
-      message: typeof fields.message === 'string' ? fields.message : '',
-    })
+    ((error instanceof DOMException && error.name === 'TimeoutError') ||
+      isTransientNetworkError({
+        code: typeof fields.code === 'string' ? fields.code : '',
+        message: typeof fields.message === 'string' ? fields.message : '',
+      }))
       ? 'ECONNRESET'
       : undefined
   return new NativeAccountReadError(

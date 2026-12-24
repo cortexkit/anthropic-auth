@@ -7,7 +7,6 @@ import {
   type NativeAccountSnapshot,
   nativeAccountCanServe,
 } from './native-account-view.ts'
-import { hasUnreadAccount } from './native-local-refusal.ts'
 import { NativeVaultNoAccountError } from './native-vault-admission.ts'
 import { describeUsedUpAccounts } from './quota-refusal.ts'
 import {
@@ -17,6 +16,7 @@ import {
   stickyRouteCandidateWeight,
   stickyRouteFamilyForModel,
 } from './sticky-routing.ts'
+import { unreadUsage } from './unread-logins.ts'
 
 /** Preserve authentication precedence, then explain the shared policy's exclusions. */
 export function createNativeVaultNoRouteResponse(input: {
@@ -37,9 +37,13 @@ export function createNativeVaultNoRouteResponse(input: {
 }): Response {
   const { snapshot, modelId } = input
   // Refusals by Claude alone keep naming the reset that they came with.
-  const unreadAccount =
-    !!input.providerBlockers?.some((blocker) => blocker.provedBy) &&
-    hasUnreadAccount(snapshot, input.exhaustedIds ?? new Set())
+  const unread =
+    !input.providerBlockers?.length ||
+    input.providerBlockers.some(
+      ({ provedBy }) => provedBy && provedBy !== 'refusal',
+    )
+      ? unreadUsage(snapshot, input.exhaustedIds ?? new Set(), modelId)
+      : undefined
   const accounts = snapshot.accounts.filter(
     (account) => account.type === 'oauth',
   )
@@ -51,7 +55,7 @@ export function createNativeVaultNoRouteResponse(input: {
     )
   )
     throw new NativeVaultNoAccountError(
-      describeUsedUpAccounts(input.providerBlockers ?? [], unreadAccount),
+      describeUsedUpAccounts(input.providerBlockers ?? [], !!unread),
     )
   const active = accounts.filter(nativeAccountCanServe)
   const limits = new Set<NativeQuotaPolicyLimit>()
@@ -86,7 +90,7 @@ export function createNativeVaultNoRouteResponse(input: {
         providerLimitNames,
         storage: snapshot.policyStorage,
         sessionId: input.sessionId,
-        unreadAccount,
+        unread,
         // Only a pool whose every account is proven used up has a time to wait for.
         waitForReset:
           input.waitForReset &&
@@ -109,7 +113,7 @@ export function createNativeVaultNoRouteResponse(input: {
     storage: snapshot.policyStorage,
     sessionId: input.sessionId,
     vaultPolicyLimits: [...limits],
-    unreadAccount,
+    unread,
     providerLimitNames,
     waitForReset:
       input.waitForReset && active.every((account) => account.quota),

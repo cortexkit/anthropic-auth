@@ -774,7 +774,7 @@ test('a 36-column sidebar keeps an exhausted window used-up line on one row', as
   expect(pace).toBeDefined()
 })
 
-test('scoped rows whose models share a short name extend it as the collapsed line does', async () => {
+function shortNameScopedSidebarState() {
   const now = Date.now()
   const window = (used: number) => ({
     usedPercent: used,
@@ -782,7 +782,7 @@ test('scoped rows whose models share a short name extend it as the collapsed lin
     checkedAt: now,
     resetsAt: new Date(now + 3 * 86_400_000).toISOString(),
   })
-  const state = {
+  return {
     main: {
       quota: {
         five_hour: window(10),
@@ -816,8 +816,13 @@ test('scoped rows whose models share a short name extend it as the collapsed lin
     route: 'main',
     lastUpdated: now,
   }
+}
+
+// Two separate probe processes each take ~2.5-3s to start and settle, which
+// together exceed Bun's default 5s test limit. Render once per test instead.
+test('scoped rows whose models share a short name extend it in expanded rows', async () => {
   const expanded = await renderSidebar(
-    state,
+    shortNameScopedSidebarState(),
     ['Fabl', 'Fabr', 'work', 'Routing'],
     false,
     { width: 36, height: 40 },
@@ -833,9 +838,17 @@ test('scoped rows whose models share a short name extend it as the collapsed lin
   ])
   // Each account's gutter fits its own longest window name.
   expect(rows.map((row) => row.search(/[█░▓▒]/))).toEqual([5, 5, 5, 5, 3, 3])
-  const collapsed = await renderSidebar(state, ['Fabr 10% left'], true, {
-    width: 36,
-  })
+})
+
+test('scoped rows whose models share a short name extend it in the collapsed line', async () => {
+  const collapsed = await renderSidebar(
+    shortNameScopedSidebarState(),
+    ['Fabr 10% left'],
+    true,
+    {
+      width: 36,
+    },
+  )
   expect(collapsed).toContain('5h 90% · 7d 80% · Fabr 10% left')
 })
 

@@ -56,6 +56,7 @@ export * from './cachekeep-store.ts'
 export * from './catalog-trust-guard.ts'
 export * from './cch.ts'
 export * from './claude-code.ts'
+export * from './claude-plan-warning.ts'
 export * from './claustrum.ts'
 export * from './claustrum-enrollment.ts'
 export * from './commands/account.ts'
@@ -454,3 +455,8 @@ export {
 } from './stream-completion.ts'
 export * from './thinking-binding.ts'
 export * from './turn-end-note.ts'
+export {
+  readUnreadLogins,
+  type UnreadUsage,
+  unreadUsage,
+} from './unread-logins.ts'

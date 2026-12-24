@@ -1219,6 +1219,22 @@ export function hybridThreadCacheSlot(
       : undefined
 }
 
+/**
+ * The marker an explicit-mode full request after a thread may give up for the
+ * previous full request's cache boundary: the first marked system block. Hosts
+ * usually mark a later system block as well, whose cache entry covers this one,
+ * so losing it costs a write only when that later block changes and this one
+ * doesn't. The tools marker is worth more, because it survives any change of
+ * the system prompt.
+ */
+export function explicitThreadCacheSlot(
+  body: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  return Array.isArray(body.system)
+    ? body.system.find((block) => isRecord(block) && getCacheControl(block))
+    : undefined
+}
+
 function stripNonAnthropicThinkingBlocks(parsed: Record<string, unknown>) {
   if (!Array.isArray(parsed.messages)) return 0
 
@@ -1753,10 +1769,14 @@ export async function rewriteRequestBody(
     const toolNameMap = responseToolNames(parsed.tools, parsed.messages)
     const prefixed = prefixToolNames(parsed, { isOAuth: options.isOAuth })
     const standbyAnchor = options.hybridStandbyAnchor
+    // Without one-hour caching the host's own markers stand, whatever the mode.
+    const layout = cacheEnabled ? options.cache1hMode : 'explicit'
     options.onThreadCacheSlot?.(
-      cacheEnabled && options.cache1hMode === 'hybrid'
+      layout === 'hybrid'
         ? (body) => hybridThreadCacheSlot(body, standbyAnchor)
-        : undefined,
+        : layout === 'automatic'
+          ? undefined
+          : explicitThreadCacheSlot,
     )
     options.perf?.('prefix_tools_stringify', {
       ms: rewriteRoundMs(rewriteNowMs() - prefixStart),
@@ -2098,21 +2118,81 @@ function updateSseFinishState(
 type SseLaneStartFinishRewriteState = {
   pending: string
   disabled: boolean
+  /** Text to add when the reply has none; unset leaves an empty reply empty. */
+  emptyReplyText: string | undefined
+  hasVisibleOutput: boolean
+  nextBlockIndex: number
 }
 
-function createSseLaneStartFinishRewriteState(): SseLaneStartFinishRewriteState {
-  return { pending: '', disabled: false }
-}
-
-function rewriteLaneStartFinishEvent(rawEvent: string) {
-  const summary = summarizeSseEvent(rawEvent)
-  if (
-    summary?.type !== 'message_delta' ||
-    summary.stopReason !== 'max_tokens'
-  ) {
-    return rawEvent
+function createSseLaneStartFinishRewriteState(
+  emptyReplyText: string | undefined,
+): SseLaneStartFinishRewriteState {
+  return {
+    pending: '',
+    disabled: false,
+    emptyReplyText,
+    hasVisibleOutput: false,
+    nextBlockIndex: 0,
   }
-  return rawEvent.replace(/("stop_reason"\s*:\s*)"max_tokens"/, '$1"end_turn"')
+}
+
+// Finishes OpenCode 2 treats as a normal end of the reply. A lane start's
+// `max_tokens` is one of them because it is rewritten to `end_turn`.
+const LANE_START_NORMAL_FINISHES = new Set([
+  'end_turn',
+  'max_tokens',
+  'pause_turn',
+  'stop_sequence',
+])
+
+function rewriteLaneStartFinishEvent(
+  state: SseLaneStartFinishRewriteState,
+  rawEvent: string,
+) {
+  const summary = summarizeSseEvent(rawEvent, (event) => {
+    const block = asDiagnosticRecord(event.content_block)
+    const delta = asDiagnosticRecord(event.delta)
+    if (
+      stringField(block, 'type')?.endsWith('tool_use') ||
+      stringField(block, 'text')?.trim() ||
+      stringField(delta, 'text')?.trim()
+    )
+      state.hasVisibleOutput = true
+  })
+  if (summary?.type === 'content_block_start' && summary.index !== undefined)
+    state.nextBlockIndex = Math.max(state.nextBlockIndex, summary.index + 1)
+  if (summary?.type !== 'message_delta' || !summary.stopReason) return rawEvent
+  const finish =
+    summary.stopReason === 'max_tokens'
+      ? rawEvent.replace(/("stop_reason"\s*:\s*)"max_tokens"/, '$1"end_turn"')
+      : rawEvent
+  if (
+    !state.emptyReplyText ||
+    state.hasVisibleOutput ||
+    !LANE_START_NORMAL_FINISHES.has(summary.stopReason)
+  )
+    return finish
+  state.hasVisibleOutput = true
+  const index = state.nextBlockIndex
+  return (
+    [
+      {
+        type: 'content_block_start',
+        index,
+        content_block: { type: 'text', text: '' },
+      },
+      {
+        type: 'content_block_delta',
+        index,
+        delta: { type: 'text_delta', text: state.emptyReplyText },
+      },
+      { type: 'content_block_stop', index },
+    ]
+      .map(
+        (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+      )
+      .join('') + finish
+  )
 }
 
 function updateSseLaneStartFinishRewriteState(
@@ -2142,11 +2222,11 @@ function updateSseLaneStartFinishRewriteState(
       boundary.index + boundary.length,
     )
     state.pending = state.pending.slice(boundary.index + boundary.length)
-    rewritten += rewriteLaneStartFinishEvent(rawEvent)
+    rewritten += rewriteLaneStartFinishEvent(state, rawEvent)
     rewritten += separator
   }
   if (flush && state.pending) {
-    rewritten += rewriteLaneStartFinishEvent(state.pending)
+    rewritten += rewriteLaneStartFinishEvent(state, state.pending)
     state.pending = ''
   }
   return rewritten
@@ -2470,7 +2550,8 @@ export function createStrippedStream(
       diagnostics: IncompleteStreamDiagnostics,
     ) => void | Promise<void>
     laneStart?: boolean
-    laneStartOAuthServed?: boolean
+    /** Text the host gets when a lane start's reply has no text of its own. */
+    laneStartEmptyReplyText?: string
   } = {},
 ): Response {
   const completion =
@@ -2520,10 +2601,9 @@ export function createStrippedStream(
   }
   const sseErrors = createSseErrorState()
   const sseFinish = options.onComplete ? createSseFinishState() : undefined
-  const laneStartFinish =
-    options.laneStart && options.laneStartOAuthServed !== false
-      ? createSseLaneStartFinishRewriteState()
-      : undefined
+  const laneStartFinish = options.laneStart
+    ? createSseLaneStartFinishRewriteState(options.laneStartEmptyReplyText)
+    : undefined
   const serverSideFallback = options.serverSideFallbackModel
     ? createServerSideFallbackStreamRewriter({
         requestedModel: options.serverSideFallbackModel,
@@ -2834,4 +2914,96 @@ export function createStrippedStream(
     statusText: response.statusText,
     headers: response.headers,
   })
+}
+
+/**
+ * A lane start's reply handling without OAuth stream rewriting: a one-token
+ * `max_tokens` stop becomes `end_turn`, and a reply with no text or tool call
+ * gets `emptyReplyText` when one is given. Paid tool names, thinking blocks and
+ * mid-stream error frames pass through byte for byte instead of being mapped or
+ * turned into retryable stream errors.
+ */
+export function rewriteLaneStartResponse(
+  response: Response,
+  options: {
+    emptyReplyText?: string
+    onIncompleteStream?: (
+      diagnostics: IncompleteStreamDiagnostics,
+    ) => void | Promise<void>
+  } = {},
+): Response {
+  if (!response.ok || !response.body) return response
+  const completion = createAnthropicStreamCompletion(response)
+  const laneStartFinish = createSseLaneStartFinishRewriteState(
+    options.emptyReplyText,
+  )
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+  const encoder = new TextEncoder()
+  let readerReleased = false
+  const releaseReader = () => {
+    if (readerReleased) return
+    readerReleased = true
+    reader.releaseLock()
+  }
+
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      while (true) {
+        try {
+          const { done, value } = await reader.read()
+          if (!done && value) completion.push(value)
+          if (done) {
+            const incomplete = completion.finish()
+            if (incomplete) {
+              await options.onIncompleteStream?.(incomplete.diagnostics)
+              releaseReader()
+              controller.error(incomplete)
+              return
+            }
+            const flushed = updateSseLaneStartFinishRewriteState(
+              laneStartFinish,
+              decoder.decode(),
+              NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
+              true,
+            )
+            releaseReader()
+            if (flushed) controller.enqueue(encoder.encode(flushed))
+            controller.close()
+            return
+          }
+          const rewritten = updateSseLaneStartFinishRewriteState(
+            laneStartFinish,
+            decoder.decode(value, { stream: true }),
+            NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
+          )
+          if (rewritten) {
+            controller.enqueue(encoder.encode(rewritten))
+            return
+          }
+        } catch (error) {
+          releaseReader()
+          await reader.cancel(error).catch(() => {})
+          controller.error(error)
+          return
+        }
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason)
+      } finally {
+        releaseReader()
+      }
+    },
+  })
+
+  return copyStreamResponseTiming(
+    response,
+    new Response(stream, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    }),
+  )
 }

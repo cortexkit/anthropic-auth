@@ -4,6 +4,7 @@ import type {
   KnobValues,
   MenuAction,
   MenuSection,
+  NativeCommandApplyResult,
 } from '@cortexkit/anthropic-auth-core'
 import type { Plugin as Tui } from '@opencode/plugin/tui'
 import type { KeyEvent, PasteEvent } from '@opentui/core'
@@ -152,14 +153,18 @@ export async function setupAnthropicTui(
     for (const knob of action.knobs) {
       if (!active) return undefined
       if (knob.kind === 'choice') {
-        const value = await ctx.ui.dialog.select({
+        const question = {
           title: knob.label,
           options: knob.choices.map((choice) => ({
             title: choice.label,
             value: choice.value,
           })),
           current: knob.value,
-        })
+        }
+        // The Claude plan warning is a long text and needs the wide dialog.
+        const value = await (knob.id === 'claudePlan'
+          ? wideSelect(question)
+          : ctx.ui.dialog.select(question))
         if (value === undefined) return undefined
         values[knob.id] = value
       } else if (knob.kind === 'toggle') {
@@ -285,17 +290,23 @@ export async function setupAnthropicTui(
     if (!active || rendering || currentSession() !== sessionId) return
     rendering = true
     let payload = initial
+    // The entry the last result asked to open, instead of the menu's lists.
+    let next: NativeCommandApplyResult['nextAction']
     try {
       while (active && currentSession() === sessionId) {
+        const opened = next
+        next = undefined
         // Section names only, as on OpenCode 1: a section's status can run
         // to many lines, which "View status" shows in a wide dialog.
-        const section = await wideSelect({
-          title: payload.menu.title,
-          options: payload.menu.sections.map((entry) => ({
-            title: entry.title,
-            value: entry,
-          })),
-        })
+        const section = opened
+          ? payload.menu.sections.find((entry) => entry.id === opened.sectionId)
+          : await wideSelect({
+              title: payload.menu.title,
+              options: payload.menu.sections.map((entry) => ({
+                title: entry.title,
+                value: entry,
+              })),
+            })
         if (!section || !active || currentSession() !== sessionId) return
         const actions = [
           ...section.actions.map((action) => ({ action, itemId: undefined })),
@@ -303,19 +314,21 @@ export async function setupAnthropicTui(
             item.actions.map((action) => ({ action, itemId: item.id })),
           ),
         ]
-        const selected = await wideSelect<(typeof actions)[number] | 'status'>({
-          title: section.title,
-          options: [
-            ...(section.lines.length
-              ? [{ title: 'View status', value: 'status' as const }]
-              : []),
-            ...actions.map((entry) => ({
-              title: entry.action.label,
-              description: entry.action.description,
-              value: entry,
-            })),
-          ],
-        })
+        const selected = opened
+          ? actions.find((entry) => entry.action.id === opened.actionId)
+          : await wideSelect<(typeof actions)[number] | 'status'>({
+              title: section.title,
+              options: [
+                ...(section.lines.length
+                  ? [{ title: 'View status', value: 'status' as const }]
+                  : []),
+                ...actions.map((entry) => ({
+                  title: entry.action.label,
+                  description: entry.action.description,
+                  value: entry,
+                })),
+              ],
+            })
         if (!selected) continue
         if (selected === 'status') {
           await showStatus(sessionId, section)
@@ -352,6 +365,7 @@ export async function setupAnthropicTui(
         // stay alerts.
         if (result.authorizationUrl !== undefined)
           await signIn(result.authorizationUrl)
+        else if (result.nextAction !== undefined) next = result.nextAction
         else
           await ctx.ui.dialog.alert({
             title: result.ok ? 'Claude' : 'Claude action refused',

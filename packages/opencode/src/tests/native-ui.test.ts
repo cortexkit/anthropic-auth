@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  CLAUDE_PLAN_NOTICE,
   getHostClaustrumEnrollmentPaths,
   readNativeEnrollmentMode,
 } from '@cortexkit/anthropic-auth-core'
@@ -24,6 +25,10 @@ import {
   createNativeUi,
   type NativeUiOptions,
 } from '../../../core/src/native-ui.ts'
+import {
+  warningOff,
+  warningOn,
+} from '../../../core/src/tests/claude-plan-gate.ts'
 import { createNativeCommand } from '../native-command.ts'
 import { openNativeMenuDialog } from '../tui/command-dialogs.tsx'
 import { expectLinkOnOwnRows, SIGN_IN_URL } from './fixtures/sign-in-link'
@@ -58,8 +63,10 @@ test('dual TUI entry exposes both default host methods without eagerly loading O
 
 async function harness(
   readMode: NativeUiOptions['readMode'] = async () => 'local',
+  gate = warningOff,
 ) {
   const menu = createNativeUi({
+    ...gate,
     host: 'opencode',
     interactive: true,
     readMode,
@@ -411,6 +418,10 @@ test('a successful OAuth start shows its link in a lasting dialog, whole at a na
   await h.draw()
   h.choose('action:add-oauth-start')
   await h.settle()
+  // Nothing is asked before the sign-in starts.
+  expect(h.requests).toMatchObject([
+    { actionId: 'add-oauth-start', values: {} },
+  ])
   // No toast: the link stays on screen in the dialog until Back.
   expect(h.toasts).toEqual([])
   const frame = await h.draw({ width: 48, height: 40 })
@@ -420,6 +431,31 @@ test('a successful OAuth start shows its link in a lasting dialog, whole at a na
   h.choose('__back')
   await h.draw()
   expect(h.select?.title).toBe('Accounts')
+})
+
+test('adding a Claude login shows the warning, and the API-key choice opens the API-key entry', async () => {
+  const h = await harness(undefined, warningOn)
+  await h.draw()
+  h.choose('Accounts')
+  await h.draw()
+  h.choose('action:add-oauth-start')
+  await h.draw()
+  expect(h.select?.title).toBe(CLAUDE_PLAN_NOTICE)
+  expect(h.select?.options.map((option) => option.title)).toEqual([
+    'Use an API key instead',
+    'Sign in anyway',
+    'Cancel',
+  ])
+  expect(h.requests).toEqual([])
+  h.choose('api-key')
+  await h.settle()
+  expect(h.requests.map((request) => request.values)).toEqual([
+    { claudePlan: 'api-key' },
+  ])
+  // The entry's first input, without a message in between.
+  await h.draw()
+  expect(h.prompt?.title).toBe('apiKey')
+  expect(h.toasts).toEqual([])
 })
 
 test('an ordinary result still toasts', async () => {

@@ -375,7 +375,13 @@ test('external policy callback must accept sparse refresh subjects under strict 
     stderr: 'pipe',
   })
   expect(version.exitCode).toBe(0)
-  expect(version.stdout.toString().trim()).toBe('Version 7.0.2')
+  const tsManifest = JSON.parse(
+    await files.readFile(
+      join(import.meta.dir, '../../../../node_modules/typescript/package.json'),
+      'utf8',
+    ),
+  ) as { version: string }
+  expect(version.stdout.toString().trim()).toBe(`Version ${tsManifest.version}`)
   console.log(version.stdout.toString().trim())
   await files.writeFile(
     path,
@@ -425,7 +431,8 @@ test('external policy callback must accept sparse refresh subjects under strict 
   console.log(
     `External policy narrow callback: ${tsc} -p ${config}, exit ${negative.exitCode}\n${diagnostics}`,
   )
-  expect(negative.exitCode).toBe(1)
+  // TypeScript 7.1's native CLI exits 2 rather than 1 on type errors; only failure matters here.
+  expect(negative.exitCode).not.toBe(0)
   expect(diagnostics).toContain('policy.ts')
   expect(diagnostics.match(/TS2322/g)).toHaveLength(2)
   expect(diagnostics).toContain('NativeRefreshSubject')

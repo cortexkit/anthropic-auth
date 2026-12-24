@@ -16,8 +16,11 @@ import {
   apiKeyRequestBetas,
   applyClaudeGatewayHeaders,
   applyCustomHeaders,
+  applyLaneStartRequestCap,
   assertNotCustodyTombstone,
+  assignedRoutingAccount,
   authorize,
+  auxiliaryRequestSignal,
   backgroundExtraUsageBlocked,
   buildAccountList,
   buildClaudeQuotaSummary,
@@ -45,6 +48,7 @@ import {
   CLAUDE_OPUS_5_5_PRICING,
   CLAUDE_OPUS_5_5_RELEASE_DATE,
   CLAUDE_OPUS_SONNET_5_6_MODEL_IDS,
+  CLAUDE_PLAN_NOTICE,
   CLAUDE_SONNET_5_5_CONTEXT_WINDOW,
   CLAUDE_SONNET_5_5_MAX_OUTPUT_TOKENS,
   CLAUDE_SONNET_5_5_MODEL_ID,
@@ -60,6 +64,8 @@ import {
   claudeGatewayHeaderValues,
   claudeGatewayModelUrl,
   claudeGatewayStatusNotes,
+  claudePlanWarningOn,
+  commitRequestChange,
   confirmedRefusalLogin,
   createDumpResponseObserver,
   createEmptyStorage,
@@ -129,7 +135,6 @@ import {
   getThinkingPrefixMismatchBehavior,
   getUseExtraUsage,
   getWaitForReset,
-  hasUnreadAccount,
   hostRetryResponse,
   type IdentityState,
   type IncludedLimitBlocker,
@@ -186,6 +191,7 @@ import {
   NativeVaultNoAccountError,
   type NativeVaultRuntimeOptions,
   nativeAccountCanServe,
+  nativeAccountPolicy,
   nativeAccountRefusal,
   nativeLocalAccountRefusal,
   nativeLocalQuotaLineage,
@@ -226,6 +232,7 @@ import {
   primeAccountEvidence,
   primeAccountMatches,
   protectFallbackCreditResponse,
+  provedLimitWindows,
   type QuotaAccountSummary,
   type QuotaEntry,
   QuotaManager,
@@ -249,6 +256,8 @@ import {
   RefusalFallbackRoundEngine,
   type RefusalFallbackRoundInput,
   type RefusalFallbackRoundPlan,
+  raceWithSignal,
+  readClaudePlanChoice,
   readClaustrumEnrollmentStatus,
   readNativeAccountsForRequest,
   readNativeEnrollmentMode,
@@ -257,6 +266,7 @@ import {
   readPeerLegacySettingsProtection,
   readSessionCachePolicy,
   readThreeWayBoolean,
+  readUnreadLogins,
   refreshBackoffActive,
   remapModelId,
   remapRequestBodyModel,
@@ -276,6 +286,7 @@ import {
   type StickyQuotaBlocker,
   StickyQuotaRefusals,
   StickyQuotaRetryCounter,
+  type StickyRouteAssignment,
   type StickyRouteCandidate,
   StickySessionRouter,
   sameAccount,
@@ -303,6 +314,7 @@ import {
   TrailingAssistantHistoryError,
   tokenFingerprint,
   UNREAD_ACCOUNT_NOTE,
+  unreadUsage,
   usedUpWindowsFromReply,
   VAULT_HOST_CONNECT_REFUSAL,
   VAULT_HOST_STATUS,
@@ -337,6 +349,10 @@ import {
   adoptCacheKeepRestart,
   cacheKeepRestartCredential,
 } from './cachekeep-restart.ts'
+import {
+  API_KEY_METHOD_LABEL,
+  createClaudePlanPrompt,
+} from './claude-plan-method.js'
 import {
   custodyStateFor,
   fallbackCustodyDimensions,
@@ -1316,6 +1332,12 @@ function isOpenCodeDesktop(): boolean {
 
 type PluginRuntimeOverrides = Partial<{
   authorize: typeof authorize
+  /**
+   * Replaces the switch for the Claude plan warning. A function, because
+   * OpenCode 1 also passes a plugin's JSON options here and no user setting
+   * may turn the warning on.
+   */
+  claudePlanWarningOn: typeof claudePlanWarningOn
   /** Domain clock for recovery, cache lifetimes and quota, never filesystem leases. */
   now: () => number
   setTimeout: typeof globalThis.setTimeout
@@ -1526,7 +1548,10 @@ const anthropicAuthPlugin = async (
     string,
     { cache: number; primary: number }
   >()
+  /** Requests of which at least one OAuth send has left for Claude. */
+  const sentRequests = new WeakSet<PerfTrace>()
   function noteSessionRequestSent(trace: PerfTrace | undefined) {
+    if (trace) sentRequests.add(trace)
     const request = trace && cacheRequestByTrace.get(trace)
     if (!request) return
     const latest = latestSessionSends.get(request.sessionId)
@@ -1987,6 +2012,7 @@ const anthropicAuthPlugin = async (
     model: string | undefined,
     status: number,
     headers: Headers,
+    startedAt?: number,
   ) {
     if (!authorization.extraUsageEnabled && !authorization.extraUsage) {
       confirmedForegroundRefusals.includedLimits.observeReply({
@@ -2026,6 +2052,7 @@ const anthropicAuthPlugin = async (
       extraUsageEnabled: authorization.extraUsageEnabled,
       quota: authorization.extraUsageQuota,
       attemptedOverage: authorization.extraUsage,
+      startedAt,
     })
   }
   function hasSharedRouting() {
@@ -2165,6 +2192,12 @@ const anthropicAuthPlugin = async (
     foreground?: boolean,
     vaultOptions?: NativeCustodyAuthorizeOptions,
     spentVaultRetries?: Set<string>,
+    /**
+     * Routing's answer, when it chose this login for this send. It comes with
+     * the send, not from the session's record, so that no other request of the
+     * session can pass a limit with it.
+     */
+    routingChoice?: RoutingChoice,
   ): Promise<NativeOAuthAuthorization> {
     assertNativeEnvironment()
     signal?.throwIfAborted()
@@ -2214,7 +2247,13 @@ const anthropicAuthPlugin = async (
         throw intent === 'cachekeep'
           ? new NativeAccountRefusal('account-policy')
           : new NativeModelPolicyError(view, getQuotaCheckIntervalMs(storage))
-      if (foreground && getUseExtraUsage(storage)) {
+      if (
+        foreground &&
+        getUseExtraUsage(storage) &&
+        // An answer that ended a wait outweighs the included limits and the
+        // refused extra usage this process recorded before it.
+        !(routingChoice?.endedWait && routingChoiceMatches(routingChoice, view))
+      ) {
         const usage = foregroundQuota(
           view,
           storage,
@@ -2555,6 +2594,17 @@ const anthropicAuthPlugin = async (
     }
     router.setVaultSeed(snapshot.routingSeed)
     return { router, ...(accountIdentities && { accountIdentities }) }
+  }
+  async function recordServedLogin(
+    sessionId: string,
+    accountId: string,
+    modelId: string | undefined,
+  ) {
+    try {
+      const { router } = await currentStickyRouting()
+      const snapshot = await nativeAccounts.read()
+      await router.recordServed({ sessionId, accountId, modelId, snapshot })
+    } catch {}
   }
   // The runtime stores quota readings for the account and tokens used to fetch
   // them. QuotaManager caches those readings and when they were checked.
@@ -4151,6 +4201,11 @@ const anthropicAuthPlugin = async (
         throw new Error('Vault authority changed; retry the vault login.')
     }
   }
+  const claudePlanPrompt = (
+    runtimeOverrides.claudePlanWarningOn ?? claudePlanWarningOn
+  )()
+    ? createClaudePlanPrompt()
+    : undefined
   const vaultLoginMethod = {
     label: 'Claude via credential vault',
     type: 'oauth' as const,
@@ -4209,6 +4264,13 @@ const anthropicAuthPlugin = async (
           : undefined,
         sessionId,
         modelId: modelId ? remapModelId(modelId) : undefined,
+        usedUpAccountIds:
+          snapshot &&
+          confirmedForegroundRefusals.usedUpAccounts(
+            snapshot,
+            modelId ? remapModelId(modelId) : undefined,
+            runtimeNow(),
+          ),
       })
     },
     // Prewarms carry an OAuth bearer: recheck the destination, no redirects.
@@ -7602,7 +7664,7 @@ const anthropicAuthPlugin = async (
             route: string,
           ) {
             const start = nowMs()
-            const { trace } = routing
+            const { trace, laneStartRequest } = routing
             const requestHeaders = mergeHeaders(input, init)
             const directAffinity =
               requestHeaders.get('x-session-affinity') ||
@@ -7624,6 +7686,7 @@ const anthropicAuthPlugin = async (
             requestHeaders.delete('x-opencode-parent-session-id')
             requestHeaders.delete(EFFORT_PLAN_REQUEST_HEADER)
             requestHeaders.delete(BILLING_LINEAGE_REQUEST_HEADER)
+            requestHeaders.delete(LANE_START_REQUEST_HEADER)
             // The API-key route sends no Claude Code headers; drop the marker.
             requestHeaders.delete(REQUEST_CLASS_REQUEST_HEADER)
             const billingRequestKind = takeBillingRequestKind(requestHeaders)
@@ -7640,6 +7703,7 @@ const anthropicAuthPlugin = async (
                 body = rewriteApiKeyRequestBody(body, {
                   sessionId: directAffinity || undefined,
                   modelId: parseRequestModel(body) ?? '',
+                  laneStart: laneStartRequest,
                   // OpenCode 1 carries effort transitions in its transcript.
                   // Validate and consume them without sending OAuth effort messages.
                   scrubHostMarkers: (payload) => {
@@ -7766,6 +7830,7 @@ const anthropicAuthPlugin = async (
                     rewritten.url?.toString() ?? fetchInputUrl(rewritten.input),
                   method: fetchMethod(input, init),
                   headers: requestHeaders,
+                  tag: laneStartRequest ? 'start' : undefined,
                 })
               }
               throw error
@@ -7780,12 +7845,13 @@ const anthropicAuthPlugin = async (
                   rewritten.url?.toString() ?? fetchInputUrl(rewritten.input),
                 method: fetchMethod(input, init),
                 headers: requestHeaders,
+                tag: laneStartRequest ? 'start' : undefined,
               })
             }
             attachCacheDiagnosticsResponse(response, {
-              source: 'turn',
+              source: laneStartRequest ? 'start' : 'turn',
               accountId: account.id,
-              synthetic: false,
+              synthetic: laneStartRequest,
               betaInfo,
               requestedModel: parseRequestModel(body),
               dump,
@@ -7936,6 +8002,7 @@ const anthropicAuthPlugin = async (
             requestHeaders.delete('x-opencode-parent-session-id')
             requestHeaders.delete(EFFORT_PLAN_REQUEST_HEADER)
             requestHeaders.delete(BILLING_LINEAGE_REQUEST_HEADER)
+            requestHeaders.delete(LANE_START_REQUEST_HEADER)
             const requestClass = takeRequestClassHeader(requestHeaders)
             const cacheRequest = trace && cacheRequestByTrace.get(trace)
             const primary =
@@ -7995,9 +8062,11 @@ const anthropicAuthPlugin = async (
               !laneStartRequest,
               undefined,
               spentVaultRetries,
+              routingChoice,
             )
             if (
               trace &&
+              !routingChoice?.endedWait &&
               overageRefusedThisRequest
                 .get(trace)
                 ?.has(nativeAuthorization.credentialId)
@@ -8298,6 +8367,7 @@ const anthropicAuthPlugin = async (
                 !laneStartRequest,
                 retryFromVault ? { refreshRetry: false } : undefined,
                 spentVaultRetries,
+                routingChoice,
               )
               await requireCurrentNativeActivation(separateLocalLogin)
               init?.signal?.throwIfAborted()
@@ -8945,6 +9015,7 @@ const anthropicAuthPlugin = async (
                       modelForIdentity,
                       response.status,
                       response.headers,
+                      lastSend.startedAtMs,
                     )
                     observeStickyReply(
                       payer,
@@ -9306,6 +9377,7 @@ const anthropicAuthPlugin = async (
                         modelForIdentity,
                         status,
                         headers,
+                        lastSend?.startedAtMs,
                       )
                       observeStickyReply(
                         nextAuthorization,
@@ -9705,6 +9777,27 @@ const anthropicAuthPlugin = async (
                     'true'
                 )
                   trackAcceptedRequest(relayCacheAcceptance)
+                // Local order chose this login. Later choices and cache
+                // warm-ups must follow it. A title or another side request
+                // doesn't hold the conversation's cache.
+                if (
+                  relayAffinity &&
+                  requestClass === 'main' &&
+                  billingRequestKind === 'primary' &&
+                  !routingChoice &&
+                  !init?.signal?.aborted &&
+                  hasSharedRouting() &&
+                  getRoutingMode(currentStorage ?? null) !== 'sticky-balanced'
+                ) {
+                  const sessionId = relayAffinity
+                  commitRequestChange(() => {
+                    void recordServedLogin(
+                      sessionId,
+                      oauthAccountId,
+                      modelForIdentity,
+                    )
+                  })
+                }
                 usagePublications.publish(async (signal) => {
                   if (served.scopedAttempt)
                     await nativeAccounts.vault.publish(
@@ -10145,6 +10238,8 @@ const anthropicAuthPlugin = async (
                         stored.id,
                         '',
                         stored,
+                        undefined,
+                        true,
                       )
                     } catch {}
                   }
@@ -10189,6 +10284,8 @@ const anthropicAuthPlugin = async (
                       account.id,
                       account.access ?? '',
                       account,
+                      undefined,
+                      true,
                     )
                   } catch {}
                 }
@@ -10413,7 +10510,6 @@ const anthropicAuthPlugin = async (
             }
           }
 
-          const responseRouteKinds = new WeakMap<Response, 'oauth' | 'api'>()
           const serverFallbackResponses = new WeakMap<Response, string>()
           function cancelAbandonedResponse(response?: Response) {
             void response?.body?.cancel().catch(() => {})
@@ -10527,6 +10623,7 @@ const anthropicAuthPlugin = async (
             providerBlockers: Map<string, StickyQuotaBlocker>
             sessionId: string | null
             modelId: string | undefined
+            laneStartRequest: boolean
             hostRequestId: string
             shared?: {
               afterRefusal: (
@@ -10707,7 +10804,6 @@ const anthropicAuthPlugin = async (
                         trace,
                       )
                       if (!result.rateLimited) {
-                        responseRouteKinds.set(result.response, 'oauth')
                         return result.response
                       }
                       refusal.keep(result.response, true)
@@ -10799,11 +10895,6 @@ const anthropicAuthPlugin = async (
                 fallbackAgain = rateLimited = inspected.rateLimited
               }
               if (!fallbackAgain) {
-                responseRouteKinds.set(
-                  response,
-                  isApiKeyAccount(account) ? 'api' : 'oauth',
-                )
-
                 options?.onSuccess?.(account)
                 if (isOAuthAccount(account))
                   scheduleServedFallbackQuotaRefresh(account, storage)
@@ -10983,6 +11074,7 @@ const anthropicAuthPlugin = async (
             fetch: withRefusalOwner(
               async (input, init, refusal, choseAgain) => {
                 const hostRequestId = randomUUID()
+                const requestStartedAt = Date.now()
                 const requestSequence = ++sidebarRequestSequence
                 if (input instanceof Request && init?.signal === undefined)
                   init = { ...init, signal: input.signal }
@@ -11025,6 +11117,7 @@ const anthropicAuthPlugin = async (
                   // The requested model: a refusal round's serving model is
                   // chosen later, per send, and checks its own quota there.
                   modelId: requestModel ?? undefined,
+                  laneStartRequest,
                 }
                 if (sessionId && requestClass === 'main') {
                   cacheRequestByTrace.set(trace, {
@@ -11077,8 +11170,6 @@ const anthropicAuthPlugin = async (
                     onResponseFailure: diagnosticsContext?.failThread,
                     perf: (stage, data) => trace.mark(stage, data),
                     laneStart: laneStartRequest,
-                    laneStartOAuthServed:
-                      responseRouteKinds.get(response) !== 'api',
                     ...(diagnosticsContext
                       ? diagnosticsContext.streaming
                         ? {
@@ -11154,7 +11245,37 @@ const anthropicAuthPlugin = async (
                     credentialModelId,
                     runtimeNow(),
                   )
-                /** Before a refusal; at most once per request. */
+                /** Read logins whose usage is unknown, or only the one named. */
+                const readUnread = (onlyId?: string) =>
+                  readUnreadLogins({
+                    read: async () => {
+                      const snapshot =
+                        await nativeAccounts.read(credentialModelId)
+                      return onlyId === undefined
+                        ? snapshot
+                        : {
+                            ...snapshot,
+                            accounts: snapshot.accounts.filter(
+                              ({ id }) => id === onlyId,
+                            ),
+                          }
+                    },
+                    usedUp: (snapshot) =>
+                      confirmedForegroundRefusals.usedUpAccounts(
+                        snapshot,
+                        credentialModelId,
+                        runtimeNow(),
+                      ),
+                    quotaManager,
+                    model: credentialModelId,
+                    signal: init?.signal,
+                    now: runtimeNow,
+                  })
+                /**
+                 * Before a refusal, at most once per request: choose again when
+                 * a used-up login is free, or when the usage of a login has
+                 * become known that was refused only for lack of a reading.
+                 */
                 const chooseAgainIfFreed = async () => {
                   if (
                     usageCheck &&
@@ -11164,6 +11285,8 @@ const anthropicAuthPlugin = async (
                       usageCheck,
                     ))
                   )
+                    throw new ChooseLoginAgain()
+                  if (!choseAgain && !laneStartRequest && (await readUnread()))
                     throw new ChooseLoginAgain()
                 }
                 const auth = await getAuth(
@@ -11182,16 +11305,30 @@ const anthropicAuthPlugin = async (
                   const rewritten = rewriteUrl(input)
                   const passthroughHeaders = mergeHeaders(input, init)
                   passthroughHeaders.delete(BILLING_REQUEST_KIND_HEADER)
+                  passthroughHeaders.delete(LANE_START_REQUEST_HEADER)
                   applyCustomHeaders(passthroughHeaders)
                   let passthroughBody = await fetchBody(input, init)
+                  const originalPassthroughBody = passthroughBody
                   if (typeof passthroughBody === 'string') {
                     try {
                       const parsed = JSON.parse(passthroughBody)
-                      if (remapRequestBodyModel(parsed)) {
-                        passthroughBody = JSON.stringify(parsed)
+                      let changed = remapRequestBodyModel(parsed)
+                      if (
+                        laneStartRequest &&
+                        parsed !== null &&
+                        typeof parsed === 'object' &&
+                        !Array.isArray(parsed)
+                      ) {
+                        changed = applyLaneStartRequestCap(parsed) || changed
                       }
+                      if (changed) passthroughBody = JSON.stringify(parsed)
                     } catch {}
                   }
+                  if (
+                    passthroughBody !== originalPassthroughBody &&
+                    typeof passthroughBody === 'string'
+                  )
+                    passthroughHeaders.delete('content-length')
                   await requireCatalogTrust()
                   init?.signal?.throwIfAborted()
                   const response = await fetch(rewritten.input, {
@@ -11202,7 +11339,9 @@ const anthropicAuthPlugin = async (
                   trace.done('non_oauth_passthrough', {
                     status: response.status,
                   })
-                  return hostRetryResponse(response)
+                  return hostRetryResponse(
+                    laneStartRequest ? wrapResponse(response) : response,
+                  )
                 }
                 const storage = await loadAccounts(
                   accountStoragePath,
@@ -11367,17 +11506,19 @@ const anthropicAuthPlugin = async (
                 let sharedRoutingDecision = false
                 // The OpenCode 1 host (the app this plugin's fetch runs inside)
                 // abandons a model request that has no response after 5 minutes.
-                // The first ask may wait up to 4 minutes for a free account slot.
-                // An ask after a failed attempt has already spent part of that
-                // budget, so it doesn't wait in the request: a full pool becomes
-                // a host retry instead.
+                // The first ask may wait up to 4 minutes for an account. An ask
+                // after a refusal may wait for what is left of 4 minutes since
+                // the request began; then a full pool becomes a host retry.
                 async function askSharedRouting(
                   routingSessionId: string,
-                  maxInRequestMs = 240_000,
+                  afterRefusal = false,
                   omit?: (
                     snapshot: NativeAccountSnapshot,
                   ) => ReadonlySet<string>,
                 ) {
+                  const maxInRequestMs = afterRefusal
+                    ? Math.max(0, requestStartedAt + 240_000 - Date.now())
+                    : 240_000
                   const offers = (view: NativeAccountSnapshot) => {
                     const omitted = omit?.(view)
                     return routingCandidates(view.accounts).filter(
@@ -11399,8 +11540,9 @@ const anthropicAuthPlugin = async (
                       requestId: hostRequestId,
                       step: mainStep ? 'main' : undefined,
                       capacityWait: { maxInRequestMs },
+                      afterRefusal,
                       waitsForSelection:
-                        maxInRequestMs > 0 &&
+                        !afterRefusal &&
                         !routingHasHeldAccount(
                           assignment,
                           candidates,
@@ -11440,7 +11582,71 @@ const anthropicAuthPlugin = async (
                     offers(current).find((row) =>
                       routingChoiceMatches(advice, row),
                     )
-                  return { advice, account, snapshot: current, routing, probed }
+                  return {
+                    advice,
+                    account,
+                    snapshot: current,
+                    routing,
+                    probed,
+                    assignment,
+                  }
+                }
+                const reopenedLogins = new Set<string>()
+                /**
+                 * Whether this request can still take the named login back
+                 * although limits are on record for it: routing knows them and
+                 * named it. A second refusal is new, so a request takes each
+                 * login back only once.
+                 */
+                function reopens(advice: RoutingChoice) {
+                  return (
+                    !advice.hold &&
+                    !reopenedLogins.has(
+                      `${advice.account_id} ${advice.credential_id}`,
+                    )
+                  )
+                }
+                /** A 200 is a stream that began with a rate limit error. */
+                function provesUsedUpLimit(
+                  { status, headers }: Pick<Response, 'status' | 'headers'>,
+                  account: NativeAccountView,
+                  storage: AccountStorage,
+                ) {
+                  return (
+                    (status === 429 || status === 200) &&
+                    provedLimitWindows(
+                      headers,
+                      routingAccountQuota(account, storage),
+                      routingModelId,
+                      runtimeNow(),
+                    ).windows.length > 0
+                  )
+                }
+                /**
+                 * Whether routing's answer can take back a login that already
+                 * refused this request: never after another refusal than a rate
+                 * limit. A delay that Claude asked for without naming a limit is
+                 * waited out, because no reset ends it.
+                 */
+                function mayReturnTo(
+                  account: NativeAccountView,
+                  refusal: Pick<Response, 'status' | 'headers'>,
+                  advice: RoutingChoice,
+                  storage: AccountStorage,
+                ) {
+                  const { status, headers } = refusal
+                  return (
+                    provesUsedUpLimit(refusal, account, storage) ||
+                    (advice.endedWait === true &&
+                      (status === 429 || status === 200) &&
+                      !headers.has('retry-after') &&
+                      !headers.has('retry-after-ms'))
+                  )
+                }
+                function rememberReopened(advice: RoutingChoice) {
+                  reopenedLogins.add(
+                    `${advice.account_id} ${advice.credential_id}`,
+                  )
                 }
                 function retryQuotaBlocked(
                   account: NativeAccountView,
@@ -11463,16 +11669,17 @@ const anthropicAuthPlugin = async (
                 }
 
                 let sharedRoutingFailed = false
-                let mainSharedCredentialError:
-                  | AdvisedCredentialFailure
-                  | undefined
+                let mainSharedCredentialError: unknown
                 if (
                   sessionId &&
                   getRoutingMode(storage) !== 'sticky-balanced' &&
                   hasSharedRouting()
                 ) {
                   const routingSessionId = sessionId
-                  const refused = new Map<string, Headers>()
+                  const refused = new Map<
+                    string,
+                    Pick<Response, 'status' | 'headers'>
+                  >()
                   const revisited = new Set<string>()
                   const unavailable = new Set<string>()
                   let triedSharedAccount = false
@@ -11492,7 +11699,7 @@ const anthropicAuthPlugin = async (
                         ))
                     )
                       return true
-                    const responseHeaders = refused.get(account.id)
+                    const responseHeaders = refused.get(account.id)?.headers
                     const quota = routingAccountQuota(
                       account,
                       snapshot.policyStorage,
@@ -11553,6 +11760,92 @@ const anthropicAuthPlugin = async (
                     }
                     return false
                   }
+                  /**
+                   * Routing gave no usable answer. Another login would write
+                   * the session's whole cache again, so its own login comes
+                   * before the local order when it can serve.
+                   */
+                  function storedAccount(
+                    snapshot: NativeAccountSnapshot,
+                    assignment: StickyRouteAssignment | undefined,
+                  ) {
+                    const account = assignedRoutingAccount(
+                      assignment,
+                      routingCandidates(snapshot.accounts),
+                      snapshot.mode,
+                      snapshot.accounts,
+                    )
+                    const { policyStorage } = snapshot
+                    const usage =
+                      account &&
+                      foregroundQuota(account, policyStorage, routingModelId)
+                    return account &&
+                      !usage?.blocked &&
+                      !usage?.extra &&
+                      !blockedOnRetry(account, snapshot) &&
+                      !includedBlocker(account, policyStorage, routingModelId)
+                      ? account
+                      : undefined
+                  }
+                  async function checkStoredUsage(
+                    id: string,
+                    { policyStorage }: NativeAccountSnapshot,
+                  ) {
+                    const deadline = auxiliaryRequestSignal(init?.signal)
+                    try {
+                      await raceWithSignal(deadline, () =>
+                        id === 'main'
+                          ? quotaManager.refreshMain(
+                              requestMainQuotaIdentity?.quotaKey,
+                              auth.access,
+                              requestMainQuotaIdentity?.generation,
+                              'admission',
+                            )
+                          : quotaManager.refreshFallback(
+                              id,
+                              '',
+                              policyStorage.accounts.find(
+                                (row): row is OAuthAccount =>
+                                  row.id === id && isOAuthAccount(row),
+                              ),
+                              'admission',
+                            ),
+                      )
+                    } catch {
+                      init?.signal?.throwIfAborted()
+                      // Another process may be checking this login; wait for
+                      // it. After a failed check, this sends no second one.
+                      await readUnread(id)
+                    }
+                  }
+                  async function keepAccount(
+                    snapshot: NativeAccountSnapshot,
+                    assignment: StickyRouteAssignment | undefined,
+                  ) {
+                    let account = storedAccount(snapshot, assignment)
+                    const current = () =>
+                      !isKillswitchEnabled(snapshot.policyStorage) ||
+                      stickyQuotaSnapshotIsFresh(
+                        account?.quota,
+                        snapshot.policyStorage,
+                        runtimeNow(),
+                        routingModelId,
+                      )
+                    // The killswitch needs a current reading, which an idle
+                    // session's login may lack. One usage check costs less
+                    // than writing the whole cache on another login.
+                    if (account && requestClass === 'main' && !current()) {
+                      await checkStoredUsage(account.id, snapshot)
+                      snapshot = await nativeAccounts.read(routingModelId)
+                      account = storedAccount(snapshot, assignment)
+                    }
+                    return account &&
+                      current() &&
+                      nativeAccountPolicy(account, snapshot, routingModelId)
+                        .status === 'allowed'
+                      ? { account, snapshot }
+                      : undefined
+                  }
                   async function consult(
                     lastRefuser?: string,
                   ): Promise<Response | undefined> {
@@ -11561,19 +11854,23 @@ const anthropicAuthPlugin = async (
                       try {
                         pick = await askSharedRouting(
                           routingSessionId,
-                          lastRefuser === undefined ? undefined : 0,
+                          lastRefuser !== undefined,
                         )
                       } catch (error) {
                         if (error instanceof RoutingRefusalError)
                           return error.response()
                         throw error
                       }
-                      const { advice, account, snapshot, routing, probed } =
-                        pick
+                      const { advice, routing, probed } = pick
                       // A missing shared-routing hook is not a routing probe that returned no advice.
                       allowPaidFallback = probed && !advice
-                      if (!advice) return
-                      const advisedUsage = foregroundQuota(
+                      const kept =
+                        advice || lastRefuser !== undefined
+                          ? undefined
+                          : await keepAccount(pick.snapshot, pick.assignment)
+                      if (!advice && !kept) return
+                      const { account, snapshot } = kept ?? pick
+                      const recordedUsage = foregroundQuota(
                         account,
                         snapshot.policyStorage,
                         routingModelId,
@@ -11582,11 +11879,45 @@ const anthropicAuthPlugin = async (
                       )
                       const advisedLogin =
                         account && confirmedRefusalLogin(account)
+                      const ownRefusal = account && refused.get(account.id)
+                      // Without a wait, routing's answer outweighs only used-up
+                      // included limits, never a refusal of extra usage.
+                      const limitOnRecord =
+                        !!account &&
+                        !recordedUsage?.blocked &&
+                        !(
+                          advisedLogin &&
+                          overageRefusedThisRequest
+                            .get(trace)
+                            ?.has(advisedLogin)
+                        ) &&
+                        (!!ownRefusal ||
+                          (lastRefuser !== undefined &&
+                            blockedOnRetry(account, snapshot)) ||
+                          (account.id === 'main' &&
+                            providerRestriction?.exhausted === true))
+                      const reopened =
+                        !!advice &&
+                        !!account &&
+                        reopens(advice) &&
+                        (advice.endedWait || limitOnRecord) &&
+                        (!ownRefusal ||
+                          mayReturnTo(
+                            account,
+                            ownRefusal,
+                            advice,
+                            snapshot.policyStorage,
+                          ))
+                      const advisedUsage =
+                        reopened && advice?.endedWait
+                          ? undefined
+                          : recordedUsage
                       if (
                         account?.id === 'main' &&
                         providerRestriction &&
                         (!providerRestriction.exhausted ||
-                          (!providerRestriction.included &&
+                          (!reopened &&
+                            !providerRestriction.included &&
                             !advisedUsage?.extra))
                       ) {
                         routingRelay.override(
@@ -11598,14 +11929,16 @@ const anthropicAuthPlugin = async (
                       if (
                         !account ||
                         advisedUsage?.blocked ||
-                        (advisedLogin &&
+                        (!reopened &&
+                          advisedLogin &&
                           overageRefusedThisRequest
                             .get(trace)
                             ?.has(advisedLogin)) ||
                         unavailable.has(account.id) ||
-                        (advice.hold
+                        (advice?.hold
                           ? account.id !== lastRefuser
-                          : lastRefuser !== undefined &&
+                          : !reopened &&
+                            lastRefuser !== undefined &&
                             (account.id === lastRefuser ||
                               (!advisedUsage?.extra &&
                                 blockedOnRetry(account, snapshot)) ||
@@ -11623,7 +11956,11 @@ const anthropicAuthPlugin = async (
                       }
                       // This fetch loop sends retries without a host retry limit.
                       // Allow one revisit per account so alternating advice ends.
-                      if (!advice.hold && revisited.has(account.id)) {
+                      if (
+                        !advice?.hold &&
+                        !reopened &&
+                        revisited.has(account.id)
+                      ) {
                         routingRelay.override(
                           routingSessionId,
                           'account retry budget spent',
@@ -11648,7 +11985,9 @@ const anthropicAuthPlugin = async (
                         preserveOnNoCandidate: true,
                         routingAccountId: account.id,
                         preferWarmRetryAccount:
-                          lastRefuser !== undefined && !advice.hold,
+                          lastRefuser !== undefined &&
+                          !advice?.hold &&
+                          !reopened,
                         accountIdentities: routing.accountIdentities,
                       })
                       if (!selected) {
@@ -11658,12 +11997,18 @@ const anthropicAuthPlugin = async (
                         )
                         return
                       }
-                      if (advice.hold) {
+                      if (advice?.hold) {
                         return routingHoldResponse(advice.hold.retry_after_ms)
                       }
                       countSessionRequest()
                       triedSharedAccount = true
                       if (refused.has(account.id)) revisited.add(account.id)
+                      if (
+                        advice &&
+                        reopened &&
+                        (lastRefuser !== undefined || !advice.endedWait)
+                      )
+                        rememberReopened(advice)
                       let response: Response
                       try {
                         response = await sendWithAccessToken(
@@ -11684,12 +12029,19 @@ const anthropicAuthPlugin = async (
                             : undefined,
                           undefined,
                           undefined,
-                          advice,
+                          // A login already taken back follows the usual rules.
+                          advice && !reopened
+                            ? { ...advice, endedWait: undefined }
+                            : advice,
                         )
                       } catch (error) {
+                        // The plugin itself kept the session's stored login.
+                        // While nothing has reached Claude, any failure of it
+                        // leaves the message to the local order.
+                        const unsentKept = !!kept && !sentRequests.has(trace)
                         if (
                           init?.signal?.aborted ||
-                          !isAdvisedCredentialFailure(error)
+                          (!unsentKept && !isAdvisedCredentialFailure(error))
                         ) {
                           init?.signal?.throwIfAborted()
                           throw error
@@ -11699,7 +12051,9 @@ const anthropicAuthPlugin = async (
                           mainSharedCredentialError = error
                         routingRelay.override(
                           routingSessionId,
-                          'advised credential could not serve',
+                          unsentKept
+                            ? 'stored login could not send'
+                            : 'advised credential could not serve',
                         )
                         return
                       }
@@ -11734,7 +12088,7 @@ const anthropicAuthPlugin = async (
                         return response
                       }
                       judged.add(response)
-                      refused.set(account.id, response.headers)
+                      refused.set(account.id, response)
                       requestRouting.refusedOAuth.add(account.id)
                       lastRefuser = account.id
                       refusal.keep(response, account.id === 'main')
@@ -11750,7 +12104,7 @@ const anthropicAuthPlugin = async (
                     async afterRefusal(id, response) {
                       if (!replayableRequest || judged.has(response)) return
                       judged.add(response)
-                      refused.set(id, response.headers)
+                      refused.set(id, response)
                       try {
                         return await consult(id)
                       } catch (error) {
@@ -11837,6 +12191,7 @@ const anthropicAuthPlugin = async (
                     return quotaRefusal(
                       'No OAuth account currently satisfies quota policy.',
                     )
+                  await chooseAgainIfFreed()
                   return reportHostWait(
                     new Response(
                       JSON.stringify({
@@ -11866,7 +12221,9 @@ const anthropicAuthPlugin = async (
                   scopedModelId?: string,
                 ) {
                   await chooseAgainIfFreed()
-                  const current = await nativeAccounts.read()
+                  const current = quotaManager.withQuotaErrors(
+                    await nativeAccounts.read(),
+                  )
                   const model = scopedModelId ?? credentialModelId
                   const waitForReset =
                     getWaitForReset(current.policyStorage) &&
@@ -11876,10 +12233,15 @@ const anthropicAuthPlugin = async (
                     model,
                     runtimeNow(),
                   )
-                  const unreadAccount = hasUnreadAccount(current, usedUp)
+                  const unread = unreadUsage(
+                    current,
+                    usedUp,
+                    model,
+                    runtimeNow(),
+                  )
                   const usedUpReason = describeUsedUpAccounts(
                     [...usedUp.values()],
-                    unreadAccount,
+                    !!unread,
                   )
                   const reauth = createNativeLocalNoRouteError({
                     snapshot: current,
@@ -11903,7 +12265,8 @@ const anthropicAuthPlugin = async (
                     )
                   )
                     reason = `${reason} Open /claude to see which account needs signing in again.`
-                  if (unreadAccount) reason = `${reason} ${UNREAD_ACCOUNT_NOTE}`
+                  if (unread?.besideUsedUp)
+                    reason = `${reason} ${UNREAD_ACCOUNT_NOTE}`
                   return reportHostWait(
                     createQuotaRefusalResponse(
                       reason,
@@ -11928,7 +12291,7 @@ const anthropicAuthPlugin = async (
                         sessionTtlMs: sessionCacheActivity.ttlMs(sessionId),
                         sessionId,
                         waitForReset,
-                        unreadAccount,
+                        unread,
                       }),
                       Date.now(),
                       {
@@ -11950,7 +12313,9 @@ const anthropicAuthPlugin = async (
                 const modelDeniedResponse = async () => {
                   await chooseAgainIfFreed()
                   if (isScopedCustodyActive(storage)) {
-                    const snapshot = await nativeAccounts.read()
+                    const snapshot = quotaManager.withQuotaErrors(
+                      await nativeAccounts.read(),
+                    )
                     const exhausted = new Map<string, StickyQuotaBlocker>([
                       ...requestRouting.providerBlockers,
                       ...usedUpAccounts(snapshot),
@@ -12084,7 +12449,7 @@ const anthropicAuthPlugin = async (
                         : new Set<string>()
                     }
                     const { snapshot, advice, account } =
-                      await askSharedRouting(sessionId, 240_000, omitSpentLogin)
+                      await askSharedRouting(sessionId, false, omitSpentLogin)
                     const omittedOnRequest = omitSpentLogin(snapshot)
                     const credentialCanServe = (account: NativeAccountView) =>
                       // Advice can override local quota policy, not a missing credential.
@@ -12208,7 +12573,9 @@ const anthropicAuthPlugin = async (
                     const noRouteResponse = async () => {
                       if (auth.modelDenied) return modelDeniedResponse()
                       if (isScopedCustodyActive(storage)) {
-                        const current = await nativeAccounts.read()
+                        const current = quotaManager.withQuotaErrors(
+                          await nativeAccounts.read(),
+                        )
                         const usedUp = usedUpAccounts(current)
                         return reportHostWait(
                           createNativeVaultNoRouteResponse({
@@ -12237,10 +12604,17 @@ const anthropicAuthPlugin = async (
                         )
                       }
                       const usedUp = usedUpAccounts(snapshot)
-                      const unreadAccount = hasUnreadAccount(snapshot, usedUp)
+                      const unread = unreadUsage(
+                        quotaManager.withQuotaErrors(
+                          await nativeAccounts.read(),
+                        ),
+                        usedUp,
+                        routingModelId,
+                        runtimeNow(),
+                      )
                       const usedUpReason = describeUsedUpAccounts(
                         [...usedUp.values()],
-                        unreadAccount,
+                        !!unread,
                       )
                       const reauth = createNativeLocalNoRouteError({
                         otherReasons: usedUpReason ? [usedUpReason] : undefined,
@@ -12284,7 +12658,7 @@ const anthropicAuthPlugin = async (
                         storage: stickyRoutes.storage,
                         sessionId,
                         modelId: routingModelId,
-                        unreadAccount,
+                        unread,
                         waitForReset: getWaitForReset(storage) && !advice,
                       })
                       trace.done('return_sticky_no_route', {
@@ -12327,6 +12701,10 @@ const anthropicAuthPlugin = async (
                       ) => {
                         servedLogin = undefined
                         observedRefusal = undefined
+                        const choice =
+                          selected.id === advisedAccountId
+                            ? advisedChoice
+                            : undefined
                         const chosen = snapshot.accounts.find(
                           (row) => row.id === selected.id,
                         )
@@ -12355,6 +12733,7 @@ const anthropicAuthPlugin = async (
                             !laneStartRequest,
                             undefined,
                             requestRouting.spentVaultRetries,
+                            choice,
                           )
                           scopedAttempt = credential.scopedAttempt
                           if (!scopedAttempt)
@@ -12437,9 +12816,7 @@ const anthropicAuthPlugin = async (
                               }
                             }
                           },
-                          selected.id === advisedAccountId
-                            ? advisedChoice
-                            : undefined,
+                          choice,
                         )
                       }
                       const sendSelectedRoute = async (
@@ -12786,9 +13163,12 @@ const anthropicAuthPlugin = async (
                             probed,
                           } = await askSharedRouting(
                             sessionId,
-                            0,
+                            true,
                             leaveUnconfirmed ? omitSpentLogin : undefined,
                           )
+                          // Accounts and tokens can have changed during a wait.
+                          if (retryAdvice?.endedWait)
+                            stickyRoutes = await rebuildRetryRoutes()
                           retrySnapshot = snapshot
                           allowPaidFallback = probed && !retryAdvice
                           if (retryAdvice) {
@@ -12803,10 +13183,18 @@ const anthropicAuthPlugin = async (
                                   retryAdvice.hold.retry_after_ms,
                                 )
                               }
+                              // Routing knows which limits are used up, so
+                              // its answer outweighs the readings here. This
+                              // path sends only one replacement per request.
                               if (
                                 !retryAdvice.hold &&
-                                !failed &&
-                                !retryQuotaBlocked(account, snapshot)
+                                (!failed ||
+                                  mayReturnTo(
+                                    account,
+                                    inspected.response,
+                                    retryAdvice,
+                                    snapshot.policyStorage,
+                                  ))
                               )
                                 advisedAccountId = account.id
                             }
@@ -12853,7 +13241,13 @@ const anthropicAuthPlugin = async (
                             !excludedRouteIds.has(candidate.accountId),
                         )
                         if (advisedAccountId || alternatives.length > 0) {
-                          resolution = await resolveRoute(excludedRouteIds)
+                          resolution = await resolveRoute(
+                            new Set(
+                              [...excludedRouteIds].filter(
+                                (id) => id !== advisedAccountId,
+                              ),
+                            ),
+                          )
                           if (advisedAccountId && !resolution) {
                             routingRelay.override(
                               sessionId,
@@ -13513,6 +13907,8 @@ const anthropicAuthPlugin = async (
                           auth.access,
                           requestMainQuotaIdentity?.generation,
                           expiredScope ? 'admission' : undefined,
+                          undefined,
+                          true,
                         )
                         routingQuotaEntry = routingMainQuotaEntry(
                           requestMainQuotaIdentity,
@@ -13631,6 +14027,7 @@ const anthropicAuthPlugin = async (
                 ) {
                   const kept = keptRefusalResponse()
                   if (kept) return kept
+                  await chooseAgainIfFreed()
                   const lastError = quotaManager.getLastApiError()
                   const msg = lastError
                     ? formatQuotaBackoffMessage(lastError, Date.now())
@@ -13690,6 +14087,8 @@ const anthropicAuthPlugin = async (
                           )
                             ? 'admission'
                             : undefined,
+                          undefined,
+                          true,
                         ),
                         // Fallback-first may have just polled these accounts.
                         // Keep those fresh readings rather than polling twice.
@@ -13949,7 +14348,13 @@ const anthropicAuthPlugin = async (
           {
             label: 'Claude Pro/Max',
             type: 'oauth',
-            authorize: async () => {
+            ...(claudePlanPrompt && { prompts: [claudePlanPrompt.prompt] }),
+            authorize: async (inputs?: Record<string, string>) => {
+              const choice = claudePlanPrompt
+                ? readClaudePlanChoice(inputs)
+                : 'sign-in'
+              if (claudePlanPrompt && choice === 'api-key')
+                return claudePlanPrompt.useApiKey(inputs)
               // Enrollment alone decides whether this host signs in locally;
               // check it before the browser sign-in starts. Saving the new
               // login is refused again by the native runtime if the host
@@ -13972,7 +14377,10 @@ const anthropicAuthPlugin = async (
               const result = await authorizeImpl('max')
               return {
                 url: result.url,
-                instructions: 'Paste the authorization code here:',
+                // A host that can't show the prompt passes no answer. Its
+                // sign-in goes on, with the warning first in the text it does
+                // show.
+                instructions: `${choice === undefined ? `${CLAUDE_PLAN_NOTICE}\n\n` : ''}Paste the authorization code here:`,
                 method: 'code',
                 callback: async (code: string) => {
                   const exchanged = await exchange(
@@ -14038,7 +14446,7 @@ const anthropicAuthPlugin = async (
           },
           {
             provider: 'anthropic',
-            label: 'Manually enter API Key',
+            label: API_KEY_METHOD_LABEL,
             type: 'api',
           },
         ]

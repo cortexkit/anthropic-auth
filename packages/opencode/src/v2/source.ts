@@ -1,5 +1,6 @@
 import {
   type AnthropicBillingWarming,
+  assignedRoutingAccount,
   backgroundExtraUsageBlocked,
   type ClaudeGateway,
   ConfirmedRefusals,
@@ -27,6 +28,7 @@ import {
   getScopedQuotaWindowForModel,
   getUseExtraUsage,
   getWaitForReset,
+  hasSharedRouting,
   hasUnreadAccount,
   isDumpPersistentlyEnabled,
   isKillswitchEnabled,
@@ -371,17 +373,6 @@ function startRateLimitHold(
     attempt,
   })
   return { hold: { delayMs } }
-}
-
-function hasSharedRouting() {
-  try {
-    return (
-      typeof Reflect.get(globalThis, Symbol.for('cortexkit.routing')) ===
-      'function'
-    )
-  } catch {
-    return false
-  }
 }
 
 function isRemovalStatus(
@@ -759,6 +750,10 @@ export function createNativeAnthropicSource(
     readonly login?: string
     readonly routingWaitUntilMs: number
     readonly scopeKey: string
+    // Routing named this login although limits are on record for it, and they
+    // don't count against the send: every limit after a wait for an account,
+    // but without one only a used-up included limit.
+    readonly reopened?: 'after wait' | 'included limit'
     // The host attempt that claimed the hold at final admission.
     claimedBy?: string
     // Set once the claiming send is handed to the host. The hold then admits
@@ -820,6 +815,34 @@ export function createNativeAnthropicSource(
     const chains = routingReservations.get(chain.sessionID)
     chains?.delete(chainKey(chain))
     if (chains?.size === 0) routingReservations.delete(chain.sessionID)
+  }
+  // Logins a request already took back on routing's word. A second refusal is
+  // new, so the same request doesn't take them back again.
+  const reopenedLogins = new Map<string, Map<string, RoutingLogin[]>>()
+  const wasReopened = (chain: RequestChain, account: RoutingLogin) =>
+    reopenedLogins
+      .get(chain.sessionID)
+      ?.get(chainKey(chain))
+      ?.some((login) => sameRoutingLogin(login, account)) === true
+  const rememberReopened = (chain: RequestChain, account: RoutingLogin) => {
+    let chains = reopenedLogins.get(chain.sessionID)
+    if (!chains) {
+      chains = new Map()
+      reopenedLogins.set(chain.sessionID, chains)
+    }
+    chains.set(chainKey(chain), [
+      ...(chains.get(chainKey(chain)) ?? []),
+      routingLogin(account),
+    ])
+    if (chains.size > MAX_CHAINS_PER_SESSION) {
+      const oldest = chains.keys().next().value
+      if (oldest !== undefined) chains.delete(oldest)
+    }
+  }
+  const clearReopened = (chain: RequestChain) => {
+    const chains = reopenedLogins.get(chain.sessionID)
+    chains?.delete(chainKey(chain))
+    if (chains?.size === 0) reopenedLogins.delete(chain.sessionID)
   }
   // A raw usage poll authorizes just one choice. Use the same handoff as
   // subscription routing to pass that choice to credential lookup.
@@ -912,6 +935,7 @@ export function createNativeAnthropicSource(
   const endRequest = (chain: RequestChain) => {
     refusalChoices.delete(refusalChoiceKey(chain))
     clearRemovals(chain)
+    clearReopened(chain)
     dropReservation(chain)
     dropRoutingChoice(chain)
     dropPaidChoice(chain)
@@ -974,7 +998,10 @@ export function createNativeAnthropicSource(
     string,
     {
       sessionID: string
+      /** The conversation's own request, not a title or another side request. */
+      conversation: boolean
       accountId: string
+      requestedModelID: string
       signal?: AbortSignal
       cacheTtlMs: number
       ttlOverridden: boolean
@@ -1351,9 +1378,7 @@ export function createNativeAnthropicSource(
       ? currentRefusalHeaders(refusal, account, modelID, Date.now())
       : undefined
     const unconfirmedRetry =
-      chooseUnconfirmedRetry &&
-      getRoutingMode(snapshot.policyStorage) === 'sticky-balanced' &&
-      eligible(account, snapshot, modelID, input)
+      chooseUnconfirmedRetry && eligible(account, snapshot, modelID, input)
     const legacy = unconfirmedRetry ? turnRetryScope(input, account) : undefined
     const useStreak =
       unconfirmedRetry &&
@@ -1374,6 +1399,10 @@ export function createNativeAnthropicSource(
         : undefined,
       legacy,
     )
+    const askedDelay =
+      !!responseHeaders &&
+      (responseHeaders.has('retry-after') ||
+        responseHeaders.has('retry-after-ms'))
     const noWindow: ContinueSkipCode = responseHeaders
       ? 'window_unnamed'
       : 'no_proof'
@@ -1383,6 +1412,7 @@ export function createNativeAnthropicSource(
         code: noWindow,
         account,
         delayMs: unconfirmedRetry ? retainDelayMs(responseHeaders) : undefined,
+        askedDelay,
         attempt: useStreak
           ? stickyQuotaRefusals.attempt(refusalScope(input, account))
           : legacy?.counter.attempt(input.sessionID),
@@ -1396,6 +1426,7 @@ export function createNativeAnthropicSource(
         code: noWindow,
         account,
         delayMs: undefined,
+        askedDelay,
         attempt: undefined,
         streakMigration: useStreak,
         turnDelayMs,
@@ -1492,6 +1523,22 @@ export function createNativeAnthropicSource(
       hasRoutingReservation(scope, account, modelID, login, extra.attemptId)
     )
   }
+  /**
+   * Which limits on record don't count, because this send takes the login back
+   * on routing's word. Credential lookup and final admission must agree on it.
+   */
+  const reopenedAdmission = (
+    scope: RequestScope & RequestChain,
+    account: NativeAccountView,
+    modelID: string,
+    login: string | undefined,
+    attemptId: string | undefined,
+    underHold: boolean,
+  ) =>
+    underHold ||
+    hasRoutingReservation(scope, account, modelID, login, attemptId)
+      ? reservationFor(scope)?.reopened
+      : undefined
   /**
    * `reservation` names the model the request was authorized for, when body
    * rewriting sends a different one, and the send asking at final admission.
@@ -1866,6 +1913,27 @@ export function createNativeAnthropicSource(
     }
     return { oauth, policies, validationWaits, declines }
   }
+  const vaultCanServe = async (
+    account: NativeAccountView,
+    input: RequestScope,
+    signal: AbortSignal,
+  ) => {
+    try {
+      const receipt = await raceWithSignal(signal, () =>
+        runtime.authorizeVault(
+          account.id,
+          signal,
+          options.isLaneStart?.(input.sessionID)
+            ? { refreshRetry: false }
+            : undefined,
+        ),
+      )
+      return !!receipt.accountIdentity && !!receipt.assertedAccountIdentity
+    } catch {
+      signal.throwIfAborted()
+      return false
+    }
+  }
   const primaryOAuth = (snapshot: NativeAccountSnapshot) =>
     snapshot.accounts.find((row) => row.id === 'main' && row.type === 'oauth')
   const paidProbe = (active: { signal: AbortSignal }) => {
@@ -2200,9 +2268,21 @@ export function createNativeAnthropicSource(
         send?.login,
       )
     const extraRules = underHold ? undefined : scope.extraSend
+    const afterWait =
+      !!account &&
+      sameLogin &&
+      reopenedAdmission(
+        scope,
+        account,
+        reservation?.modelID ?? modelID,
+        send?.login ?? confirmedRefusalLogin(account),
+        reservation?.attemptId,
+        underHold,
+      ) === 'after wait'
     const usesExtra =
       account &&
       sameLogin &&
+      !afterWait &&
       !scope.extraSend &&
       extraUsageFor(scope, account, current, modelID)
     if (
@@ -2210,7 +2290,7 @@ export function createNativeAnthropicSource(
       account.type !== route ||
       !eligible(account, current, modelID, scope, extraRules) ||
       (send && isRemoved(scope, send.routingLogin)) ||
-      overageBlocker(account, current, modelID) ||
+      (!afterWait && overageBlocker(account, current, modelID)) ||
       (!usesExtra &&
         !underHold &&
         confirmedBlocker(
@@ -2685,6 +2765,8 @@ export function createNativeAnthropicSource(
       if (input.phase === 'request') {
         servedTurns.delete(input.sessionID)
         clearRemovals(input)
+        // Callers that name no request share one record for the session.
+        if (!input.hostRequestId) clearReopened(input)
       }
       const lastRefuser = input.rerouteFrom?.accountId
       const sharedRouting = hasSharedRouting()
@@ -2741,7 +2823,6 @@ export function createNativeAnthropicSource(
         input.phase === 'retry' &&
         input.rerouteFrom?.limit.status === 429 &&
         input.rerouteFrom.limit.reason !== 'provider-rate-limit' &&
-        getRoutingMode(snapshot.policyStorage) === 'sticky-balanced' &&
         refusedAccount &&
         stickyQuotaRefusals.shouldLeave(refusalScope(input, refusedAccount)) &&
         mayLeave(refusedAccount) &&
@@ -2767,9 +2848,14 @@ export function createNativeAnthropicSource(
       let streakMigration =
         failure?.kind === 'unconfirmed' && !!failure.streakMigration
       const proved = failure?.kind === 'proved' ? failure : undefined
+      const judgedAt = Date.now()
+      let waited = false
       const retainDelay = (account: NativeAccountView) =>
-        failure?.kind === 'unconfirmed' && sameAccount(account, failure.account)
-          ? failure.delayMs
+        failure?.kind === 'unconfirmed' &&
+        failure.delayMs !== undefined &&
+        sameAccount(account, failure.account)
+          ? // A wait for routing's answer has already used up part of the delay.
+            Math.max(0, failure.delayMs - (waited ? Date.now() - judgedAt : 0))
           : undefined
       const localLimitHold = (
         account: NativeAccountView,
@@ -2882,17 +2968,30 @@ export function createNativeAnthropicSource(
       let answeredOffer = candidates
       const askOptions = {
         step,
-        // OpenCode times this middleware without aborting it and offers no
-        // pre-send retry. Waiting longer leaves the routing wait running
-        // after the host returns a generic header timeout.
-        capacityWait:
-          input.phase === 'retry'
-            ? { maxInRequestMs: 0 }
-            : {
-                maxInRequestMs: CAPACITY_WAIT_BUDGET_MS,
-                stopWithinBudget: true as const,
-              },
-        signal: active.signal,
+        // OpenCode times the request middleware without aborting it and offers
+        // no pre-send retry. Waiting longer leaves the routing wait running
+        // after the host returns a generic header timeout. Its retry hook has
+        // no time limit; it keeps the same bound so that a turn never waits
+        // longer in the middle than at its start.
+        capacityWait: {
+          maxInRequestMs: CAPACITY_WAIT_BUDGET_MS,
+          stopWithinBudget: true as const,
+        },
+        refreshSelectionOffer: async () => {
+          const fresh = await readSnapshot(signal, modelID)
+          assertTransport(fresh, gateway())
+          // Routing can answer with a login that joined during the wait.
+          answeredOffer = offeredAccounts(fresh)
+          return {
+            candidates: answeredOffer,
+            warmCredentialId: routingWarmCredential(
+              answeredOffer,
+              routerFor(fresh).peekAssignment(input.sessionID),
+              input.sessionID,
+            ),
+          }
+        },
+        signal,
         warmCredentialId: routingWarmCredential(
           candidates,
           assignment,
@@ -2927,6 +3026,7 @@ export function createNativeAnthropicSource(
                   {
                     ...askOptions,
                     requestId: hostRequestId,
+                    afterRefusal: input.phase === 'retry',
                     waitsForSelection:
                       input.phase === 'request' &&
                       !routingHasHeldAccount(
@@ -2936,20 +3036,6 @@ export function createNativeAnthropicSource(
                         modelID,
                         input.modelID,
                       ),
-                    refreshSelectionOffer: async () => {
-                      const fresh = await readSnapshot(signal, modelID)
-                      assertTransport(fresh, gateway())
-                      // Routing can answer with a login that joined during the wait.
-                      answeredOffer = offeredAccounts(fresh)
-                      return {
-                        candidates: answeredOffer,
-                        warmCredentialId: routingWarmCredential(
-                          answeredOffer,
-                          routerFor(fresh).peekAssignment(input.sessionID),
-                          input.sessionID,
-                        ),
-                      }
-                    },
                   },
                 )
               // Response handling has already scheduled the exhausted report.
@@ -2984,6 +3070,7 @@ export function createNativeAnthropicSource(
                   ? new RoutingRefusalError(
                       {
                         code: error.code,
+                        reason: error.capacityCause,
                         resetsAtMs: error.resetsAtMs,
                         retryAfterSecs: error.retryAfterSecs,
                       },
@@ -2997,6 +3084,7 @@ export function createNativeAnthropicSource(
             }
           })
       active.signal.throwIfAborted()
+      waited = advice?.endedWait === true
       if (advice || streakMigration) {
         snapshot = await readSnapshot(signal, modelID)
         active.signal.throwIfAborted()
@@ -3017,7 +3105,14 @@ export function createNativeAnthropicSource(
           sharedRouting &&
           streakMigration &&
           !oauth.some(
-            (row) => !isLastRefuser(row) && eligibleSubscription(row, snapshot),
+            (row) =>
+              !isLastRefuser(row) &&
+              (eligibleSubscription(row, snapshot) ||
+                (!!advice &&
+                  !advice.hold &&
+                  routingChoiceMatches(advice, row) &&
+                  (advice.endedWait === true ||
+                    !overageBlocker(row, snapshot, modelID)))),
           )
         ) {
           streakMigration = false
@@ -3117,16 +3212,50 @@ export function createNativeAnthropicSource(
           const supportedHold =
             !advice.hold ||
             (input.phase === 'retry' && !!account && isLastRefuser(account))
+          // Routing named a login that this host would leave because of limits
+          // on record. Routing knows those limits, so its answer counts. When the
+          // reset is near enough to hold for, the login isn't left, and only the
+          // end of a wait skips that hold. Without a wait, a refusal of extra
+          // usage still blocks. The login that just refused is taken back only
+          // after a 429, and not before a delay that Claude asked for without
+          // naming a limit: no reset ends that one.
+          const overageRefused =
+            account && overageBlocker(account, snapshot, modelID)
+          const justRefused =
+            input.phase === 'retry' && !!account && isLastRefuser(account)
+          const reopened =
+            account &&
+            !advice.hold &&
+            !wasReopened(input, account) &&
+            (justRefused ||
+              overageRefused ||
+              (confirmedBlocker(input, account, modelID, true) &&
+                !extraUsageFor(input, account, snapshot, modelID)) ||
+              (input.phase === 'retry' && blockerFor(account)))
+              ? advice.endedWait
+                ? !justRefused ||
+                  (refusedStatus === 429 &&
+                    !(failure?.kind === 'unconfirmed' && failure.askedDelay))
+                  ? ('after wait' as const)
+                  : undefined
+                : !overageRefused &&
+                    (!justRefused ||
+                      (proved && proved.holdUntilMs === undefined))
+                  ? ('included limit' as const)
+                  : undefined
+              : undefined
           const implicitHoldUntil =
+            !reopened &&
             continueFrom &&
             !advice.hold &&
             routingChoiceMatches(advice, continueFrom)
               ? proved?.holdUntilMs
               : undefined
           const retainMs =
-            account && isLastRefuser(account) ? retainDelay(account) : undefined
-          const overageDenied =
-            account && overageBlocker(account, snapshot, modelID)
+            account && !reopened && isLastRefuser(account)
+              ? retainDelay(account)
+              : undefined
+          const overageDenied = !reopened && overageRefused
           if (overageDenied) refusedRoutingPick = true
           const acceptsRoutingPick = (pick: NativeAccountView) => {
             if (
@@ -3147,6 +3276,7 @@ export function createNativeAnthropicSource(
             supportedHold &&
             !overageDenied &&
             (advice.hold ||
+              reopened ||
               implicitHoldUntil !== undefined ||
               acceptsRoutingPick(account))
           ) {
@@ -3177,6 +3307,7 @@ export function createNativeAnthropicSource(
                 preferWarmRetryAccount:
                   input.phase === 'retry' &&
                   !advice.hold &&
+                  !reopened &&
                   implicitHoldUntil === undefined &&
                   retainMs === undefined,
                 retryPool: retryPool([account]),
@@ -3189,6 +3320,25 @@ export function createNativeAnthropicSource(
                 turnQuotaRetries.clear(input.sessionID)
               selectLogin(account)
               rememberRoutingChoice(input, advice)
+              if (reopened) {
+                // The login's old limits still stand in this host's records.
+                // Reserve one send past them, as after a hold from routing.
+                rememberReopened(input, account)
+                grantedHolds.delete(input.sessionID)
+                reserve(input, {
+                  accountId: account.id,
+                  accountIdentity: account.accountIdentity,
+                  login: confirmedRefusalLogin(account),
+                  routingWaitUntilMs: Date.now(),
+                  scopeKey: key({ ...input, modelID }, account.id),
+                  reopened,
+                })
+                // The host resends at once on the login that just refused only
+                // as a hold; naming the login would add the host's own delay.
+                return input.phase === 'retry' && isLastRefuser(account)
+                  ? { hold: { delayMs: 0 } }
+                  : selected.accountId
+              }
               if (implicitHoldUntil !== undefined)
                 return localLimitHold(account, implicitHoldUntil)
               if (advice.hold) {
@@ -3448,7 +3598,7 @@ export function createNativeAnthropicSource(
         const exhaustedRefusal = () =>
           createExhaustedNoRouteResponse({
             exhausted,
-            unreadAccount: unreadAccount(),
+            unread: unreadAccount() ? { besideUsedUp: true } : undefined,
             providerRefused:
               input.phase === 'retry' &&
               input.rerouteFrom?.limit.status === 429,
@@ -3576,10 +3726,13 @@ export function createNativeAnthropicSource(
                   ...routes.filter((account) => account.id === 'main'),
                   ...routes.filter((account) => account.id !== 'main'),
                 ]
-          const included = ordered.filter(
-            (account) => !extraUsageFor(input, account, snapshot, modelID),
-          )
-          const tier = included.length ? included : ordered
+          const cheapestTier = (accounts: NativeAccountView[]) => {
+            const included = accounts.filter(
+              (account) => !extraUsageFor(input, account, snapshot, modelID),
+            )
+            return included.length ? included : accounts
+          }
+          let tier = cheapestTier(ordered)
           const warm =
             input.phase === 'retry'
               ? sessionCacheActivity.warmRetryAccount(
@@ -3588,7 +3741,33 @@ export function createNativeAnthropicSource(
                   (account) => account.id,
                 )
               : undefined
-          const selected = warm ?? tier[0]
+          // Routing gave no usable answer. Another login would write the
+          // session's whole cache again, so its own login comes first.
+          let kept = sharedRouting
+            ? assignedRoutingAccount(
+                assignment,
+                tier,
+                snapshot.mode,
+                snapshot.accounts,
+              )
+            : undefined
+          // Once a login is chosen, a vault that can't give out its credential
+          // ends the message. Find that out while another login can still serve.
+          if (
+            kept?.source === 'vault' &&
+            input.phase === 'request' &&
+            ordered.length > 1 &&
+            !(await vaultCanServe(kept, input, signal))
+          ) {
+            const { id } = kept
+            routingRelay.override(
+              input.sessionID,
+              'stored login could not be authorized',
+            )
+            kept = undefined
+            tier = cheapestTier(ordered.filter((account) => account.id !== id))
+          }
+          const selected = kept ?? warm ?? tier[0]
           if (selected) {
             selectLogin(selected)
             logLocalRetryChoice(selected.id)
@@ -3995,14 +4174,25 @@ export function createNativeAnthropicSource(
       // is checked as that attempt's first send was.
       const underHold = !!account && heldExtraSend(scope, account, modelID)
       const extraRules = underHold ? undefined : extraSend
+      const afterWait =
+        !!account &&
+        reopenedAdmission(
+          scope,
+          account,
+          modelID,
+          confirmedRefusalLogin(account),
+          heldClaim,
+          underHold,
+        ) === 'after wait'
       const usesExtra =
         account &&
+        !afterWait &&
         !extraSend &&
         extraUsageFor(scope, account, snapshot, modelID)
       if (
         !account ||
         !eligible(account, snapshot, modelID, scope, extraRules) ||
-        overageBlocker(account, snapshot, modelID) ||
+        (!afterWait && overageBlocker(account, snapshot, modelID)) ||
         (!usesExtra &&
           !underHold &&
           confirmedBlocker(
@@ -4451,7 +4641,10 @@ export function createNativeAnthropicSource(
       ) {
         cacheAttempts.set(input.attemptId, {
           sessionID: input.sessionID,
+          conversation: isMainAnthropicStep(input, false),
           accountId: input.accountId,
+          requestedModelID:
+            states.get(input.provenance)?.requestedModelID ?? input.modelID,
           signal: input.signal,
           cacheTtlMs: requestCacheLifetimeMs(bodyText),
           ttlOverridden:
@@ -4527,6 +4720,17 @@ export function createNativeAnthropicSource(
             : cached.finalWire.ttlMs,
           accepted.at,
         )
+        const snapshot =
+          cached.conversation && hasSharedRouting()
+            ? runtime.peek?.()
+            : undefined
+        if (snapshot?.routingPath)
+          void routerFor(snapshot).recordServed({
+            sessionId: cached.sessionID,
+            accountId: cached.accountId,
+            modelId: cached.requestedModelID,
+            snapshot,
+          })
         if (cached.usage)
           options.onCacheUsage?.(
             cached.sessionID,
@@ -4576,11 +4780,7 @@ export function createNativeAnthropicSource(
       const proved = failure?.kind === 'proved' ? failure : undefined
       if (proved?.holdUntilMs !== undefined) return undefined
       // Only the retry hook acts on the unconfirmed refusal streak.
-      if (
-        failure?.kind === 'unconfirmed' &&
-        getRoutingMode(snapshot.policyStorage) === 'sticky-balanced'
-      )
-        return undefined
+      if (failure?.kind === 'unconfirmed') return undefined
       // Only the retry chooser sends a continue or asks with the login removed.
       // A response-text ask would clear the admission before either operation.
       const advice = sharedRouting
@@ -4757,6 +4957,7 @@ export function createNativeAnthropicSource(
             extraUsageEnabled: state.extraUsageEnabled,
             quota: state.account.quota,
             attemptedOverage: state.extraUsage,
+            startedAt: sent?.startedAtMs,
             now: receivedAt,
           })
           if (input.status === 429 && state.extraUsage) {
@@ -5192,6 +5393,7 @@ export function createNativeAnthropicSource(
           refusalAttempts.delete(attemptId)
       servedTurns.delete(sessionID)
       removedLogins.delete(sessionID)
+      reopenedLogins.delete(sessionID)
       grantedHolds.delete(sessionID)
       routingReservations.delete(sessionID)
       routingChoices.delete(sessionID)
@@ -5217,6 +5419,10 @@ export function createNativeAnthropicSource(
           : undefined,
         sessionId,
         modelId: modelId ? remapModelId(modelId) : undefined,
+        usedUpAccountIds: confirmedRefusals.usedUpAccounts(
+          snapshot,
+          modelId ? remapModelId(modelId) : undefined,
+        ),
       }),
     servedAccount: (sessionID) => servedBy.get(sessionID),
     resetRouting: async (sessionID) => {
@@ -5263,6 +5469,7 @@ export function createNativeAnthropicSource(
       wireRequests.clear()
       cacheAttempts.clear()
       removedLogins.clear()
+      reopenedLogins.clear()
       routingReservations.clear()
       routingChoices.clear()
       paidChoices.clear()

@@ -3,8 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+interface SpawnedProcess {
+  child: Bun.Subprocess<'pipe', 'pipe', 'pipe'>
+  opened: Promise<{ tracked: boolean }>
+  result: Promise<{ live: number; warm: number }>
+}
+
 async function withProcesses(
-  run: (spawn: (phase: string) => ReturnType<typeof start>) => Promise<void>,
+  run: (spawn: (phase: string) => SpawnedProcess) => Promise<void>,
 ) {
   function start(phase: string, env: NodeJS.ProcessEnv) {
     const opened = Promise.withResolvers<{ tracked: boolean }>()

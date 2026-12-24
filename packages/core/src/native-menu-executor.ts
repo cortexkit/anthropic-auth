@@ -1,4 +1,5 @@
 import { types as utilTypes } from 'node:util'
+import type { ClaudePlanChoice } from './claude-plan-warning.ts'
 import {
   isNativeMenuLocalCustodyAction,
   isNativeMenuVaultCustodyAction,
@@ -70,7 +71,14 @@ export type NativeMenuActionValues = {
     readonly baseURL?: string | null
     readonly authHeader?: 'authorization-bearer' | 'x-api-key' | null
   }
-  readonly 'add-oauth-start': NativeMenuNoValues
+  /**
+   * The answer to the warning shown before a sign-in with a Claude plan. Only
+   * `sign-in`, or no answer from an older menu, reaches the host capability.
+   * While the warning is off, the action takes no values and refuses this one.
+   */
+  readonly 'add-oauth-start': {
+    readonly claudePlan?: ClaudePlanChoice | null
+  }
   readonly 'add-oauth-finish': {
     readonly code: string
     readonly label?: string | null
@@ -110,7 +118,10 @@ export type NativeMenuActionValues = {
 
 /** A menu request as the shared UI hands it over, before any checking. */
 export type NativeMenuRequest = {
-  [Id in NativeMenuActionId]: NativeMenuActionValues[Id] extends NativeMenuNoValues
+  [Id in NativeMenuActionId]: Record<
+    never,
+    never
+  > extends NativeMenuActionValues[Id]
     ? { readonly action: Id; readonly values?: NativeMenuActionValues[Id] }
     : { readonly action: Id; readonly values: NativeMenuActionValues[Id] }
 }[NativeMenuActionId]
@@ -179,6 +190,11 @@ export type NativeMenuExecutorOptions = {
    * vault-disconnect and refuses it as unsupported.
    */
   readonly disconnectVault?: NativeVaultDisconnect
+  /**
+   * Whether the OAuth sign-in asks about the Claude plan first. Left out, the
+   * menu model decides.
+   */
+  readonly claudePlanWarning?: boolean
 }
 
 /**
@@ -265,6 +281,14 @@ export type NativeMenuExecutionResult =
       readonly action: 'custody-mode'
       readonly mode: NativeMenuCustodyMode
       readonly instructions: readonly string[]
+    }
+  | {
+      /**
+       * The person chose an API key over signing in with a Claude plan.
+       * Nothing was dispatched.
+       */
+      readonly status: 'use-api-key'
+      readonly action: 'add-oauth-start'
     }
   | {
       /** Nothing was dispatched. */
@@ -656,6 +680,13 @@ function plan(
     return done(refused('session-required', action.id))
   if (isAborted(context.signal)) return done(refused('aborted', action.id))
 
+  if (action.id === 'add-oauth-start') {
+    if (checked.claudePlan === 'api-key')
+      return done(Object.freeze({ status: 'use-api-key', action: action.id }))
+    // The answer is settled here; the host only starts the sign-in.
+    delete checked.claudePlan
+  }
+
   if (action.kind === 'setup-guidance') {
     return done(
       Object.freeze({
@@ -745,7 +776,12 @@ function disconnectFailureCode(
 export function createNativeMenuExecutor(
   options: NativeMenuExecutorOptions,
 ): NativeMenuExecutor {
-  const fields = readPlain(options, ['host', 'dispatch', 'disconnectVault'])
+  const fields = readPlain(options, [
+    'host',
+    'dispatch',
+    'disconnectVault',
+    'claudePlanWarning',
+  ])
   if (!(fields instanceof Map))
     throw new TypeError('Native menu executor options are invalid')
   const host = fields.get('host')
@@ -760,13 +796,19 @@ export function createNativeMenuExecutor(
       utilTypes.isProxy(disconnectVault))
   )
     throw invalidOption('disconnectVault')
+  const claudePlanWarning = fields.get('claudePlanWarning')
+  if (claudePlanWarning !== undefined && typeof claudePlanWarning !== 'boolean')
+    throw invalidOption('claudePlanWarning')
 
   const actions = new Map<string, NativeMenuAction>()
   // Index every action the host supports in either custody mode; plan()
   // refuses the ones the request's custody mode does not offer before any
   // capability runs. Without a disconnect capability, vault-disconnect is not
   // offered at all.
-  for (const action of listNativeMenuActions(host as NativeMenuHost))
+  for (const action of listNativeMenuActions(
+    host as NativeMenuHost,
+    claudePlanWarning,
+  ))
     if (action.kind !== 'vault-disconnect' || disconnectVault !== undefined)
       actions.set(action.id, action)
 

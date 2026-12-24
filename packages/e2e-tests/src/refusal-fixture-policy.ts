@@ -8,6 +8,10 @@ import {
 } from '@cortexkit/anthropic-auth-core'
 
 export const replacementFixtureToken = 'sk-ant-oat01-fixture-replacement-only'
+/** A second account, for tests in which a request can move. */
+export const secondFixtureToken = 'sk-ant-oat01-fixture-second-only'
+export const secondFixtureIdentity =
+  '99999999-2222-4333-8444-555555555555' as ProviderAccountUuid
 
 export function fixturePolicy(
   paths: NativePoolPaths,
@@ -27,6 +31,12 @@ export function fixturePolicy(
           throw new Error('Unexpected fixture refresh')
         },
         async resolveIdentity(token) {
+          if (token === secondFixtureToken)
+            return {
+              accountUuid: secondFixtureIdentity,
+              deviceId: 'fixture',
+              sessionId: 'fixture',
+            }
           const identity = replacementIdentity?.()
           if (token !== replacementFixtureToken || !identity)
             throw new Error('Unexpected fixture identity lookup')
@@ -83,6 +93,23 @@ export function fixturePolicy(
           'Synthetic quota was not persisted for the fixture account',
         )
     },
+    addSecondAccount: () =>
+      usingRuntime(async (runtime) => {
+        await runtime.loginOAuth({
+          routeId: 'second',
+          accountIdentity: secondFixtureIdentity,
+          credential: {
+            access: secondFixtureToken,
+            refresh: 'fixture-second-refresh',
+            expires: Date.now() + 3600_000,
+          },
+        })
+        const admission = await runtime.authorizeLocal('second', {
+          intent: 'serve',
+        })
+        if (admission.status !== 'usable')
+          throw new Error(`Second fixture account: ${admission.status}`)
+      }),
     logout: () => usingRuntime((runtime) => runtime.remove('main')),
     relay: ({ url, token }: { url: string; token: string }) =>
       usingRuntime((runtime) =>

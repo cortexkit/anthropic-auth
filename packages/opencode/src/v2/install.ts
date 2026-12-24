@@ -68,6 +68,7 @@ export async function installNativeAnthropic<Q, P>(
     hostRequestId: string
     terminalDelay?: number
     refusal?: RoutingRefusalError | CatalogTrustRefusal
+    stopped: AbortSignal
   }>()
   const retryScopeKey = (input: {
     sessionID: string
@@ -86,6 +87,15 @@ export async function installNativeAnthropic<Q, P>(
   type HostRequest = { sessionID: string; id: string; kind: string }
   const nextHostAttempts = new Map<string, HostRequest & { attempt: number }>()
   const hostRequests = new Map<string, HostRequest>()
+  // OpenCode's retry hook gets no abort signal, and choosing an account in it
+  // can wait for minutes. A running hook is listed here from its first
+  // synchronous step, so ending its request stops the choice at any point.
+  const runningRetries = new Set<HostRequest & { stop: AbortController }>()
+  const endRequest = (sessionID: string, id: string) => {
+    for (const running of runningRetries)
+      if (running.id === id) running.stop.abort()
+    deps.source.endRequest?.(sessionID, id)
+  }
   // The host will not send these requests again, so the source drops the
   // removed logins and routing hold that only their retries could use.
   const endRequests = (
@@ -103,9 +113,14 @@ export async function installNativeAnthropic<Q, P>(
         hostRequests.delete(key)
         ended.add(request.id)
       }
-    for (const id of ended) deps.source.endRequest?.(sessionID, id)
+    for (const running of runningRetries)
+      if (running.sessionID === sessionID && ends(running))
+        ended.add(running.id)
+    for (const id of ended) endRequest(sessionID, id)
   }
   const forgetHostAttempts = (sessionID: string) => {
+    for (const running of runningRetries)
+      if (running.sessionID === sessionID) running.stop.abort()
     for (const [key, next] of nextHostAttempts)
       if (next.sessionID === sessionID) nextHostAttempts.delete(key)
     for (const [key, request] of hostRequests)
@@ -120,7 +135,14 @@ export async function installNativeAnthropic<Q, P>(
       const request = requestFinisher.getStore()
       try {
         const choice = await native.adapter.chooseAccount(
-          input,
+          retry
+            ? {
+                ...input,
+                signal: input.signal
+                  ? AbortSignal.any([input.signal, retry.stopped])
+                  : retry.stopped,
+              }
+            : input,
           request?.hostRequestId ?? retry?.hostRequestId,
           request?.canAnswerLocalLimit,
         )
@@ -129,6 +151,7 @@ export async function installNativeAnthropic<Q, P>(
           request.localReply = true
         return choice
       } catch (error) {
+        if (retry?.stopped.aborted) return { hostRetry: 'veto' }
         if (
           !retry ||
           !(
@@ -257,11 +280,28 @@ export async function installNativeAnthropic<Q, P>(
           const previous = 'decision' in draft ? draft.decision : undefined
           const key = 'decision' in draft ? retryScopeKey(draft) : undefined
           const request = key ? hostRequests.get(key) : undefined
+          const stop = new AbortController()
           const wait: NonNullable<ReturnType<typeof retryWait.getStore>> = {
             hostRequestId: request?.id || randomUUID(),
+            stopped: stop.signal,
           }
-          const result = await retryWait.run(wait, () => callback(draft))
+          const running = {
+            sessionID: 'sessionID' in draft ? draft.sessionID : '',
+            id: wait.hostRequestId,
+            kind: request?.kind ?? 'primary',
+            stop,
+          }
+          runningRetries.add(running)
+          let result: Awaited<ReturnType<typeof callback>>
+          try {
+            result = await retryWait.run(wait, () => callback(draft))
+          } finally {
+            runningRetries.delete(running)
+          }
           if ('decision' in draft) {
+            // The host sends nothing more for a stopped run. Without a recorded
+            // retry, the next prompt starts a request of its own.
+            if (stop.signal.aborted) draft.decision = { retry: false }
             const key = retryScopeKey(draft)
             nextHostAttempts.delete(key)
             if (draft.decision.retry) {
@@ -339,7 +379,7 @@ export async function installNativeAnthropic<Q, P>(
         // the host can no longer retry.
         const replaced = hostRequests.get(key)
         if (replaced && replaced.id !== hostRequestId)
-          deps.source.endRequest?.(replaced.sessionID, replaced.id)
+          endRequest(replaced.sessionID, replaced.id)
         // Account selection and its eventual HTTP send share the same id;
         // the retry hook keeps it when the host asks to send the request again.
         hostRequests.delete(key)

@@ -55,7 +55,10 @@ import {
   encodeOpenCodeEffortPlan,
   markOpenCodeEffortTransitions,
 } from '../effort-history'
-import { LANE_START_REQUEST_HEADER } from '../lane-start'
+import {
+  LANE_START_EMPTY_REPLY_TEXT,
+  LANE_START_REQUEST_HEADER,
+} from '../lane-start'
 import {
   hasPinnedFirstUserTextForTest,
   NON_STREAMING_DIAGNOSTICS_MAX_BYTES,
@@ -3438,6 +3441,200 @@ describe('OpenCode 2 native Anthropic adapter: request shape', () => {
   })
 })
 
+describe('OpenCode 2 paid API-key lane start', () => {
+  const laneHeaders = { [LANE_START_REQUEST_HEADER]: '1' }
+
+  const runLane = async (
+    payload: Record<string, unknown>,
+    laneStart = true,
+  ) => {
+    const { source, seen } = makeSource({
+      authorize: () =>
+        apiKey('sk-ant-api03-paid-lane', { custody: 'api', receipt: 'api:1' }),
+    })
+    const native = createNativeAnthropicAdapter({ source })
+    const host = new Host(native.adapter)
+    try {
+      const run = await host.run(
+        scopeOf({ modelID: String(payload.model) }),
+        hostRequest(payload, {
+          headers: laneStart ? laneHeaders : {},
+        }),
+      )
+      return { native, run, seen }
+    } catch (error) {
+      native.dispose()
+      throw error
+    }
+  }
+
+  test('caps a paid lane start at one token without OAuth shaping and shapes its reply like the login route', async () => {
+    const thinkingShapes: Array<[string, unknown]> = [
+      ['claude-opus-4-8', { type: 'enabled', budget_tokens: 16_000 }],
+      ['claude-sonnet-5', { type: 'enabled', budget_tokens: 1_024 }],
+      ['claude-opus-5-5', { type: 'adaptive' }],
+    ]
+    for (const [model, thinking] of thinkingShapes) {
+      const payload = {
+        ...sonnetPayload(),
+        model,
+        thinking,
+      }
+      const { native, run, seen } = await runLane(payload)
+      try {
+        const rawBody = await run.final.clone().text()
+        const sentBody = JSON.parse(rawBody)
+        expect(sentBody.max_tokens).toBe(1)
+        expect(sentBody).not.toHaveProperty('thinking')
+        // Paid requests keep their own system prompt, tool names and tool
+        // choice: no Claude Code identity, tool prefix or signature.
+        expect(sentBody.system).toEqual(payload.system)
+        expect(sentBody.tools).toEqual(payload.tools)
+        expect(sentBody.tool_choice).toEqual(payload.tool_choice)
+        expect(sentBody.messages).toEqual(payload.messages)
+        expect(rawBody).not.toContain(CLAUDE_CODE_IDENTITY)
+        expect(rawBody).not.toContain('x-anthropic-billing-header')
+        expect(rawBody).not.toContain('cch=')
+        expect(run.final.headers.get(LANE_START_REQUEST_HEADER)).toBeNull()
+        expect(run.final.headers.get('x-api-key')).toBe(
+          'sk-ant-api03-paid-lane',
+        )
+        expect(run.final.headers.get('authorization')).toBeNull()
+        expect(seen.requestOptions).toEqual([])
+
+        const sseText =
+          sse('message_start', {
+            type: 'message_start',
+            message: {
+              id: 'msg_paid_lane',
+              model,
+              content: [],
+              stop_reason: null,
+              usage: { input_tokens: 40, output_tokens: 0 },
+            },
+          }) +
+          sse('content_block_start', {
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'thinking', thinking: '' },
+          }) +
+          sse('content_block_delta', {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'thinking_delta', thinking: 'The' },
+          }) +
+          sse('content_block_stop', {
+            type: 'content_block_stop',
+            index: 0,
+          }) +
+          sse('message_delta', {
+            type: 'message_delta',
+            delta: { stop_reason: 'max_tokens' },
+            usage: { output_tokens: 1 },
+          }) +
+          sse('message_stop', { type: 'message_stop' })
+
+        const response = await native.adapter.rewriteResponse?.({
+          ...run.attempt,
+          attempt: run.attempt,
+          request: run.final,
+          response: sseResponse(sseText),
+        })
+        const rewritten = await response?.text()
+        expect(rewritten).toContain(LANE_START_EMPTY_REPLY_TEXT)
+        expect(rewritten).toContain('"stop_reason":"end_turn"')
+        expect(rewritten).not.toContain('"stop_reason":"max_tokens"')
+        expect(rewritten).toContain('"thinking":"The"')
+        expect(rewritten).toContain('"type":"message_stop"')
+      } finally {
+        native.dispose()
+      }
+    }
+  })
+
+  test('keeps paid lane-start text replies without the empty-reply sentence and passes paid error frames through', async () => {
+    const { native, run } = await runLane(sonnetPayload())
+    try {
+      const textReply =
+        sse('content_block_start', {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'text', text: '' },
+        }) +
+        sse('content_block_delta', {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: 'O' },
+        }) +
+        sse('content_block_stop', { type: 'content_block_stop', index: 0 }) +
+        sse('message_delta', {
+          type: 'message_delta',
+          delta: { stop_reason: 'max_tokens' },
+          usage: { output_tokens: 1 },
+        }) +
+        sse('message_stop', { type: 'message_stop' })
+      const textResponse = await native.adapter.rewriteResponse?.({
+        ...run.attempt,
+        attempt: run.attempt,
+        request: run.final,
+        response: sseResponse(textReply),
+      })
+      const rewrittenText = await textResponse?.text()
+      expect(rewrittenText).toContain('"text":"O"')
+      expect(rewrittenText).toContain('"stop_reason":"end_turn"')
+      expect(rewrittenText).not.toContain(LANE_START_EMPTY_REPLY_TEXT)
+
+      const { native: errorNative, run: errorRun } = await runLane(
+        sonnetPayload(),
+      )
+      try {
+        const errorEvent = sse('error', {
+          type: 'error',
+          error: { type: 'overloaded_error', message: 'Overloaded' },
+        })
+        const errorResponse = await errorNative.adapter.rewriteResponse?.({
+          ...errorRun.attempt,
+          attempt: errorRun.attempt,
+          request: errorRun.final,
+          response: sseResponse(errorEvent),
+        })
+        expect(await errorResponse?.text()).toBe(errorEvent)
+      } finally {
+        errorNative.dispose()
+      }
+    } finally {
+      native.dispose()
+    }
+  })
+
+  test('leaves an ordinary paid request uncapped and its max_tokens finish unchanged', async () => {
+    const payload = sonnetPayload()
+    const { native, run } = await runLane(payload, false)
+    try {
+      const sentBody = JSON.parse(await run.final.clone().text())
+      expect(sentBody.max_tokens).toBe(32000)
+      expect(sentBody.thinking).toEqual(payload.thinking)
+      expect(run.final.headers.get(LANE_START_REQUEST_HEADER)).toBeNull()
+
+      const finish =
+        sse('message_delta', {
+          type: 'message_delta',
+          delta: { stop_reason: 'max_tokens' },
+          usage: { output_tokens: 100 },
+        }) + sse('message_stop', { type: 'message_stop' })
+      const response = await native.adapter.rewriteResponse?.({
+        ...run.attempt,
+        attempt: run.attempt,
+        request: run.final,
+        response: sseResponse(finish),
+      })
+      expect(await response?.text()).toBe(finish)
+    } finally {
+      native.dispose()
+    }
+  })
+})
+
 describe('OpenCode 2 native Anthropic adapter: refusals', () => {
   test('a meaningful assistant tail is refused locally with zero sends and no reroute', async () => {
     const { source, seen } = makeSource()
@@ -5644,128 +5841,168 @@ describe.each(['direct', 'http'] as const)(
       native.dispose()
     })
 
-    test('full replay after a thread restores the full-render tail on the signed final body', async () => {
-      const { source } = makeSource({
-        authorize,
-        options: { cache1hEnabled: true, cache1hMode: 'hybrid' },
-      })
-      const native = createNativeAnthropicAdapter({ source })
-      try {
-        const host = new Host(native.adapter)
-        const text = (value: string) => ({ type: 'text', text: value })
-        const reply = { role: 'assistant', content: [text('Answer')] }
-        const payload = {
-          ...sonnetPayload(),
-          messages: [
-            {
-              role: 'user',
-              content: [text('stable prefix'), text('stable history')],
-            },
-            reply,
-            {
-              role: 'user',
-              content: [text('old full tail'), text('old tail block')],
-            },
-          ],
-        }
-        const complete = async (
-          run: Awaited<ReturnType<Host['run']>>,
-          id: string,
-        ) => {
-          const response = await native.adapter.rewriteResponse?.({
-            ...run.attempt,
-            request: run.final,
-            attempt: run.attempt,
-            response: new Response(
-              sse('message_start', {
-                type: 'message_start',
-                message: { id, content: reply.content },
-              }) +
-                sse('message_delta', {
-                  type: 'message_delta',
-                  delta: { stop_reason: 'end_turn' },
-                }) +
-                sse('message_stop', { type: 'message_stop' }),
-              {
-                headers: {
-                  'content-type': 'text/event-stream',
-                  'request-id': 'req_thread_tail_success',
-                },
-              },
-            ),
-          } as never)
-          await response?.text()
-        }
-        const first = await host.run(scopeOf(), hostRequest(payload))
-        await complete(first, 'msg_full_tail')
-        const secondPayload = {
-          ...payload,
-          messages: [
-            ...payload.messages,
-            reply,
-            { role: 'user', content: [text('Next')] },
-          ],
-        }
-        const second = await host.run(scopeOf(), hostRequest(secondPayload))
-        expect(
-          JSON.parse(upstreamText(await second.final.clone().text())).thread
-            .type,
-        ).toBe('continue')
-        await complete(second, 'msg_continue_tail')
-        const thirdPayload = {
-          ...payload,
-          messages: [
-            ...secondPayload.messages,
-            reply,
-            { role: 'user', content: [text('Third')] },
-            reply,
-            { role: 'user', content: [text('Fourth')] },
-          ],
-        }
-        const third = await host.run(scopeOf(), hostRequest(thirdPayload))
-        const wire = upstreamText(await third.final.clone().text())
-        const body = JSON.parse(wire)
-        expect(body.thread.type).toBe('create')
-        expect(body.messages[2].content[1].cache_control).toEqual({
-          type: 'ephemeral',
-          ttl: '1h',
+    test.each(['hybrid', 'explicit'] as const)(
+      'full replay after a thread restores the full-render tail on the signed final body: %s',
+      async (cache1hMode) => {
+        const { source } = makeSource({
+          authorize,
+          options: { cache1hEnabled: true, cache1hMode },
         })
-        expect(body.messages.at(-1).content.at(-1).cache_control).toEqual({
-          type: 'ephemeral',
-          ttl: '1h',
-        })
-        expect(body.system.every((block: any) => !block.cache_control)).toBe(
-          true,
-        )
-        expect(wire.match(/"cache_control"/g)).toHaveLength(4)
-        expect(wire).toBe(await signRequestBody(wire))
-        await complete(third, 'msg_tail_replay')
-        const fourth = await host.run(
-          scopeOf(),
-          hostRequest({
-            ...thirdPayload,
+        const native = createNativeAnthropicAdapter({ source })
+        try {
+          const host = new Host(native.adapter)
+          const text = (value: string) => ({ type: 'text', text: value })
+          const reply = { role: 'assistant', content: [text('Answer')] }
+          const mark = { cache_control: { type: 'ephemeral' } }
+          // In explicit mode the host's own markers stand: the last tool, two
+          // system blocks and the last user block.
+          const marked = <T extends { messages: any[] }>(body: T) =>
+            cache1hMode === 'hybrid'
+              ? body
+              : {
+                  ...body,
+                  tools: [{ name: 'read', input_schema: {}, ...mark }],
+                  system: [
+                    { ...text('prompt'), ...mark },
+                    { ...text('instructions'), ...mark },
+                  ],
+                  messages: body.messages.map((message, index) =>
+                    index < body.messages.length - 1
+                      ? message
+                      : {
+                          ...message,
+                          content: message.content.map(
+                            (block: object, at: number) =>
+                              at < message.content.length - 1
+                                ? block
+                                : { ...block, ...mark },
+                          ),
+                        },
+                  ),
+                }
+          const payload = {
+            ...sonnetPayload(),
             messages: [
-              ...thirdPayload.messages,
+              {
+                role: 'user',
+                content: [text('stable prefix'), text('stable history')],
+              },
               reply,
-              { role: 'user', content: [text('After full replay')] },
+              {
+                role: 'user',
+                content: [text('old full tail'), text('old tail block')],
+              },
             ],
-          }),
-        )
-        const afterTailText = upstreamText(await fourth.final.text())
-        const afterTail = JSON.parse(afterTailText)
-        expect(afterTail.thread).toEqual({
-          type: 'continue',
-          previous_message_id: 'msg_tail_replay',
-        })
-        expect(JSON.stringify(afterTail.system.slice(1))).toBe(
-          JSON.stringify(body.system.slice(1)),
-        )
-        expect(JSON.stringify(afterTail.tools)).toBe(JSON.stringify(body.tools))
-        expect(afterTailText).toBe(await signRequestBody(afterTailText))
-      } finally {
-        native.dispose()
-      }
-    })
+          }
+          const complete = async (
+            run: Awaited<ReturnType<Host['run']>>,
+            id: string,
+          ) => {
+            const response = await native.adapter.rewriteResponse?.({
+              ...run.attempt,
+              request: run.final,
+              attempt: run.attempt,
+              response: new Response(
+                sse('message_start', {
+                  type: 'message_start',
+                  message: { id, content: reply.content },
+                }) +
+                  sse('message_delta', {
+                    type: 'message_delta',
+                    delta: { stop_reason: 'end_turn' },
+                  }) +
+                  sse('message_stop', { type: 'message_stop' }),
+                {
+                  headers: {
+                    'content-type': 'text/event-stream',
+                    'request-id': 'req_thread_tail_success',
+                  },
+                },
+              ),
+            } as never)
+            await response?.text()
+          }
+          const first = await host.run(scopeOf(), hostRequest(marked(payload)))
+          await complete(first, 'msg_full_tail')
+          const secondPayload = {
+            ...payload,
+            messages: [
+              ...payload.messages,
+              reply,
+              { role: 'user', content: [text('Next')] },
+            ],
+          }
+          const second = await host.run(
+            scopeOf(),
+            hostRequest(marked(secondPayload)),
+          )
+          expect(
+            JSON.parse(upstreamText(await second.final.clone().text())).thread
+              .type,
+          ).toBe('continue')
+          await complete(second, 'msg_continue_tail')
+          const thirdPayload = {
+            ...payload,
+            messages: [
+              ...secondPayload.messages,
+              reply,
+              { role: 'user', content: [text('Third')] },
+              reply,
+              { role: 'user', content: [text('Fourth')] },
+            ],
+          }
+          const third = await host.run(
+            scopeOf(),
+            hostRequest(marked(thirdPayload)),
+          )
+          const wire = upstreamText(await third.final.clone().text())
+          const body = JSON.parse(wire)
+          expect(body.thread.type).toBe('create')
+          expect(body.messages[2].content[1].cache_control).toEqual({
+            type: 'ephemeral',
+            ttl: '1h',
+          })
+          expect(body.messages.at(-1).content.at(-1).cache_control).toEqual({
+            type: 'ephemeral',
+            ttl: '1h',
+          })
+          expect(
+            body.system.map((block: any) => !!block.cache_control).slice(-2),
+          ).toEqual([false, cache1hMode === 'explicit'])
+          expect(wire.match(/"cache_control"/g)).toHaveLength(4)
+          expect(wire).toBe(await signRequestBody(wire))
+          await complete(third, 'msg_tail_replay')
+          const fourth = await host.run(
+            scopeOf(),
+            hostRequest(
+              marked({
+                ...thirdPayload,
+                messages: [
+                  ...thirdPayload.messages,
+                  reply,
+                  { role: 'user', content: [text('After full replay')] },
+                ],
+              }),
+            ),
+          )
+          const afterTailText = upstreamText(await fourth.final.text())
+          const afterTail = JSON.parse(afterTailText)
+          expect(afterTail.thread).toEqual({
+            type: 'continue',
+            previous_message_id: 'msg_tail_replay',
+          })
+          expect(JSON.stringify(afterTail.system.slice(1))).toBe(
+            JSON.stringify(body.system.slice(1)),
+          )
+          expect(JSON.stringify(afterTail.tools)).toBe(
+            JSON.stringify(body.tools),
+          )
+          expect(afterTailText).toBe(await signRequestBody(afterTailText))
+        } finally {
+          native.dispose()
+        }
+      },
+    )
 
     test.each([
       ['thread_not_found', undefined],

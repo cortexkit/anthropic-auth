@@ -53,6 +53,7 @@ async function fixture() {
   }
   const sends: Array<{ session: string; body: Record<string, unknown> }> = []
   const delays: number[] = []
+  let router: StickySessionRouter | undefined
   const create = (
     liveness?: HolderLiveness,
     send?: (init?: RequestInit) => Promise<Response>,
@@ -92,7 +93,7 @@ async function fixture() {
       },
       {
         read: async () => snapshot,
-        routing: () => ({ snapshot }),
+        routing: () => ({ snapshot, router }),
         storageId: async () => 'shared-storage',
         persistence: { root },
         liveness,
@@ -138,6 +139,9 @@ async function fixture() {
     input,
     sends,
     delays,
+    setRouter: (next: StickySessionRouter) => {
+      router = next
+    },
     now: () => now,
     advance: (ms: number) => {
       now += ms
@@ -786,6 +790,72 @@ test.each([false, true])(
     ).toBe('routing-moved')
   },
 )
+
+for (const restored of [false, true])
+  for (const usedUp of [false, true])
+    test(`Pi with no settings warms the second login that shared routing chose (restored=${restored}, first login used up=${usedUp})`, async () => {
+      const key = Symbol.for('cortexkit.routing')
+      const globals = globalThis as Record<symbol, unknown>
+      const original = globals[key]
+      const stops: Record<string, unknown>[] = []
+      globals[key] = () => ({
+        cache: () => ({ ttl: 'long', keep_warm: 'auto' }),
+        report: (payload: Record<string, unknown>) => {
+          if (payload.kind === 'cache_warm_stopped') stops.push(payload)
+        },
+      })
+      cleanups.push(() => {
+        if (original === undefined) delete globals[key]
+        else globals[key] = original
+      })
+      const f = await fixture()
+      const reading = (remainingPercent: number) => {
+        const window = {
+          remainingPercent,
+          usedPercent: 100 - remainingPercent,
+          checkedAt: f.now(),
+          resetsAt: new Date(f.now() + 3 * 24 * 3600_000).toISOString(),
+        }
+        return { source: 'poll' as const, five_hour: window, seven_day: window }
+      }
+      f.snapshot.policyStorage = createEmptyStorage()
+      f.snapshot.accounts[0]!.quota = reading(80)
+      f.snapshot.accounts.push({
+        id: 'main',
+        type: 'oauth',
+        source: 'local',
+        enabled: true,
+        quota: reading(usedUp ? 0 : 80),
+      })
+      const path = join(f.root, 'pins.json')
+      const router = new StickySessionRouter({ path })
+      cleanups.push(() => router.drain())
+      // The choice routing made is stored in every routing mode.
+      await router.recordServed({
+        sessionId: 'session-S',
+        accountId: 'oauth',
+        modelId: 'claude-sonnet-4-6',
+        snapshot: f.snapshot,
+      })
+      f.setRouter(router)
+      const first = f.create()
+      await first.process.startSession('pi-storage', 'session-S')
+      await first.process.trackAccepted(
+        { ...f.input('session-S'), storage: f.snapshot.policyStorage },
+        f.snapshot,
+      )
+      if (restored) {
+        await first.process.stop()
+        await router.drain()
+        f.setRouter(new StickySessionRouter({ path }))
+      }
+      const active = restored ? f.create() : first
+      if (restored) await active.process.startSession('pi-storage', 'session-S')
+      f.advance(CACHE_KEEP_TTL_MS - 30_000)
+      await active.tick()
+      expect(f.sends.map(({ session }) => session)).toEqual(['session-S'])
+      expect(stops).toEqual([])
+    })
 
 test.each(['unchanged', 'unknown-reading'] as const)(
   'Pi routing peek keeps warming on A: %s',

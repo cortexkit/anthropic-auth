@@ -34,9 +34,12 @@ function formatReset(resetAt: number, now: number) {
   }
 }
 
-/** For a refusal that can't name the earliest reset; see `hasUnreadAccount`. */
+/** For a refusal beside used-up logins that can't name the earliest reset. */
 export const UNREAD_ACCOUNT_NOTE =
   'The usage of another account could not be read, so it is not known when that one can serve.'
+
+const UNCHECKED_ACCOUNT =
+  'The usage of a Claude account could not be checked, so it cannot serve this request yet.'
 
 /** For a refusal about another login's sign-in: why the rest can't serve either. */
 export function describeUsedUpAccounts(
@@ -76,7 +79,7 @@ export function createQuotaRefusalResponse(
           ? undefined
           : clampHostRetryMs(timing.retryAfterSeconds * 1000) / 1000,
   }
-  const shownReset = timing.unreadAccount ? undefined : timing.resetAt
+  const shownReset = timing.unread ? undefined : timing.resetAt
   const reset =
     shownReset === undefined
       ? 'Reset time is unknown.'
@@ -90,7 +93,7 @@ export function createQuotaRefusalResponse(
         }).format(shownReset)}.`
   const seconds = timing.retryAfterSeconds
   const retry =
-    seconds === undefined || (timing.unreadAccount && resetWaitMs !== undefined)
+    seconds === undefined || (timing.unread && resetWaitMs !== undefined)
       ? ''
       : ` Retry in ${Math.floor(seconds / 60)}m ${seconds % 60}s.`
   const { time: resetTime, duration } =
@@ -106,8 +109,14 @@ export function createQuotaRefusalResponse(
   const manualAction = resetTime
     ? `The earliest reset is ${resetTime} UTC (in ${duration}). Send the message again after ${resetTime} UTC.`
     : 'Reset time is unknown. Check account availability before sending the message again.'
-  const message =
-    options.retry === 'manual' || seconds === undefined
+  const manual = options.retry === 'manual' || seconds === undefined
+  // Whether an account has room is unknown here, so the text doesn't deny it.
+  const unchecked = timing.unread && !timing.unread.besideUsedUp
+  const message = unchecked
+    ? manual
+      ? `${UNCHECKED_ACCOUNT} This turn has stopped. Send the message again later. ${reason}`
+      : `${UNCHECKED_ACCOUNT} Checking again in ${retryMinutes(seconds)}. ${reason}`
+    : manual
       ? `${room}This turn has stopped. ${manualAction} ${reason}`
       : resetWaitMs !== undefined && resetTime
         ? `${room}The earliest reset is ${resetTime} UTC (in ${duration}). Waiting until the reset before retrying. ${reason}`

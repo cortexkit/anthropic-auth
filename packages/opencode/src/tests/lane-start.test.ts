@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import {
   fireLaneStart,
+  LANE_START_EMPTY_REPLY_TEXT,
   LANE_START_REQUEST_HEADER,
   LANE_START_TEXT,
   LaneStartTracker,
+  withoutLaneStartEmptyReplies,
 } from '../lane-start'
 
 function startParts() {
@@ -52,6 +54,39 @@ describe('fireLaneStart', () => {
       'OpenCode plugin client does not support session.promptAsync',
     )
   })
+})
+
+test('withoutLaneStartEmptyReplies removes only the sentence that answers a lane start', () => {
+  const text = (role: string, ...values: string[]) => ({
+    role,
+    content: values.map((value) => ({ type: 'text', text: value })),
+  })
+  const thinking = { type: 'reasoning', text: 'The' }
+  const lane = text('user', LANE_START_TEXT)
+  const filler = text('assistant', LANE_START_EMPTY_REPLY_TEXT)
+  const answered = text('assistant', 'OK')
+  const prompt = text('user', 'Which sentence did the menu show?')
+
+  expect(
+    withoutLaneStartEmptyReplies([
+      lane,
+      filler,
+      lane,
+      { role: 'assistant', content: [thinking, ...filler.content] },
+      lane,
+      answered,
+      prompt,
+      filler,
+    ]),
+  ).toEqual([
+    lane,
+    lane,
+    { role: 'assistant', content: [thinking] },
+    lane,
+    answered,
+    prompt,
+    filler,
+  ])
 })
 
 describe('LaneStartTracker', () => {

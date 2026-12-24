@@ -173,6 +173,10 @@ function confirmedQuotaBlocked(
   )
 }
 
+/** An answer that ended a wait for an account, not a hold on one. */
+const endedWait = (choice?: RoutingChoice) =>
+  choice?.endedWait === true && !choice.hold
+
 function requestPolicy(
   routeId: string,
   modelId?: string,
@@ -197,15 +201,18 @@ function requestPolicy(
       backgroundQuotaBlocked(confirmedRefusals, account, current, modelId)
     )
       return { status: 'blocked', reason: 'quota-ineligible' }
-    const usage = foreground
-      ? foregroundQuota(
-          confirmedRefusals,
-          account,
-          current,
-          modelId,
-          routingChoice,
-        )
-      : undefined
+    // The answer that ended the wait outweighs an earlier refusal of the
+    // login's extra usage too.
+    const usage =
+      foreground && !endedWait(heldChoice)
+        ? foregroundQuota(
+            confirmedRefusals,
+            account,
+            current,
+            modelId,
+            routingChoice,
+          )
+        : undefined
     if (usage?.blocked) return { status: 'blocked', reason: 'quota-ineligible' }
     if (usage?.extra) return { status: 'allowed' }
     if (
@@ -656,9 +663,7 @@ export class PiNativeRuntime {
   ): Promise<PiNativeAttempt> {
     const background = intent === 'cachekeep'
     const heldChoice =
-      !background && resumeRoutingHold && routingChoice?.hold
-        ? routingChoice
-        : undefined
+      !background && resumeRoutingHold ? routingChoice : undefined
     const runtime = await this.service()
     const snapshot = await runtime.read()
     const account = snapshot.accounts.find(
@@ -692,7 +697,8 @@ export class PiNativeRuntime {
         }),
         ...(useExtraUsage &&
           intent === 'foreground' &&
-          sameLogin && {
+          sameLogin &&
+          !endedWait(heldChoice) && {
             extraUsage: this.foregroundQuota(row, view, modelId, routingChoice)
               ?.extra,
           }),
@@ -836,6 +842,36 @@ export class PiNativeRuntime {
     }
   }
 
+  /**
+   * Whether `authorize` would accept this login for a request that shared
+   * routing did not place. Uses the same policy and current account reading,
+   * without asking for a token.
+   */
+  async admits(
+    routeId: string,
+    modelId: string,
+    intent: 'foreground' | 'background',
+  ): Promise<boolean> {
+    const runtime = await this.service()
+    const snapshot = await runtime.read()
+    const account = snapshot.accounts.find(
+      (candidate) => candidate.id === routeId,
+    )
+    const policy = requestPolicy(
+      routeId,
+      modelId,
+      undefined,
+      this.confirmedRefusals,
+      undefined,
+      intent === 'foreground',
+      intent === 'background',
+    )
+    return (
+      account?.type === 'oauth' &&
+      policy(account, snapshot).status === 'allowed'
+    )
+  }
+
   async retry(
     routeId: string,
     served: PiNativeAttempt,
@@ -846,8 +882,7 @@ export class PiNativeRuntime {
   ): Promise<PiNativeAttempt | undefined> {
     // A rotated credential for a send under an accepted routing hold is still
     // that send's login, so it is admitted under the hold like authorize().
-    const heldChoice =
-      resumeRoutingHold && routingChoice?.hold ? routingChoice : undefined
+    const heldChoice = resumeRoutingHold ? routingChoice : undefined
     const runtime = await this.service()
     const policy = requestPolicy(
       routeId,
@@ -1003,6 +1038,8 @@ export class PiNativeRuntime {
     model: string,
     status: number,
     headers: Headers,
+    /** When the request left. */
+    startedAt?: number,
   ): void {
     this.confirmedRefusals.observeSend({
       login: servingLogin(attempt),
@@ -1013,6 +1050,7 @@ export class PiNativeRuntime {
       extraUsageEnabled: attempt.extraUsageEnabled,
       quota: attempt.extraUsageQuota,
       attemptedOverage: attempt.extraUsage,
+      startedAt,
     })
     const runtime = this.closed ? undefined : this.publishedRuntime
     const snapshot =
@@ -1131,7 +1169,7 @@ export class PiNativeRuntime {
     })
   }
 
-  usedUpAccounts(snapshot: NativeAccountSnapshot, model: string) {
+  usedUpAccounts(snapshot: NativeAccountSnapshot, model: string | undefined) {
     return this.confirmedRefusals.usedUpAccounts(snapshot, model)
   }
 
@@ -1150,6 +1188,36 @@ export class PiNativeRuntime {
       routingChoice,
       quota,
     )
+  }
+
+  /** The included limit that Claude's own refusal of this login named. */
+  confirmedLimit(account: NativeAccountView, model: string | undefined) {
+    return this.confirmedRefusals.blocker(
+      confirmedRefusalLogin(account),
+      model,
+      account.quota,
+    )
+  }
+
+  /**
+   * Every login that an included limit keeps from serving, for a refusal that
+   * names the reset: `usedUpAccounts` and, with extra usage off, the logins
+   * that Claude refused earlier in this process.
+   */
+  limitedAccounts(snapshot: NativeAccountSnapshot, model: string | undefined) {
+    const limited = new Map<string, StickyQuotaBlocker>(
+      this.usedUpAccounts(snapshot, model),
+    )
+    if (getUseExtraUsage(snapshot.policyStorage)) return limited
+    for (const account of snapshot.accounts) {
+      if (account.type !== 'oauth' || !nativeAccountCanServe(account)) continue
+      const limit = this.confirmedLimit(account, model)
+      const known = limited.get(account.id)
+      // The login can serve only after the later reset.
+      if (limit && !(known?.resetAt && known.resetAt >= limit.resetAt))
+        limited.set(account.id, { ...limit, provedBy: 'refusal' })
+    }
+    return limited
   }
 
   confirmedQuotaBlocked(

@@ -166,6 +166,7 @@ export function openNativeMenuDialog(
       // dialog instead of a toast, which would vanish before it could be
       // copied and sit behind the menu.
       let signInUrl: string | undefined
+      let nextAction: NativeCommandApplyResult['nextAction']
       try {
         const result: NativeCommandApplyResult = await apply({
           command: menu.command,
@@ -179,6 +180,7 @@ export function openNativeMenuDialog(
         menu = result.menu
         if (typeof result.authorizationUrl === 'string')
           signInUrl = result.authorizationUrl
+        else if (result.nextAction) nextAction = result.nextAction
         else api.ui.toast({ message: result.text })
       } catch {
         if (isCurrentSession())
@@ -191,7 +193,14 @@ export function openNativeMenuDialog(
             (entry) => entry.id === section.id,
           )
           const back = () => (refreshed ? showSection(refreshed) : root())
+          const nextSection = menu.sections.find(
+            (entry) => entry.id === nextAction?.sectionId,
+          )
+          const following = nextSection?.actions.find(
+            (entry) => entry.id === nextAction?.actionId,
+          )
           if (signInUrl !== undefined) showSignIn(signInUrl, back)
+          else if (nextSection && following) collect(nextSection, following)
           else back()
         }
       }
