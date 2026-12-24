@@ -19,6 +19,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - The troubleshooting page now says what to do when every request fails with a certificate error, as behind a company network that inspects HTTPS.
 - Subscription requests now follow Claude Code 2.1.358 instead of 2.1.302. After the update, Claude may write each running chat's prompt cache once more.
 - Within a conversation, follow-up requests no longer repeat the system prompt and the tool list, as in Claude Code. In a real session that is often more than 100 KB less to upload on every step, so replies start sooner on a slow connection.
+- OpenCode 2: when a chat is being compacted while its task is still running, the two no longer disturb each other's retries after Claude refuses one of them. Before, the task could stop in the middle, or go back to a login that had just refused it.
 
 ## 2.30.0
 

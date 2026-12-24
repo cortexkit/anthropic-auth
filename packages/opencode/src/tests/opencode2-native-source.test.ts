@@ -2246,6 +2246,235 @@ describe('OC2 shared routing relay', () => {
     )
   })
 
+  describe('a compaction next to the task', () => {
+    // OpenCode runs a compaction under the session's own agent and model.
+    const compactionInput = (input: typeof scope) =>
+      ({ ...input, kind: 'compaction' }) as unknown as typeof scope
+
+    type Fixture = Awaited<ReturnType<typeof provedRetry>>
+    const idOf = (f: Fixture, input: typeof scope) => {
+      const id = f.authorize.mock.calls.findLast(
+        ([sent]) => sent.kind === input.kind,
+      )?.[0].hostRequestId
+      if (id === undefined) throw new Error(`No ${input.kind} request`)
+      return id
+    }
+
+    /** Starts a retry hook that has begun to look for a login and now waits. */
+    async function waitingRetry(
+      f: Fixture,
+      input: typeof scope,
+      attempt?: number,
+    ) {
+      const reached = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      f.choose.mockImplementationOnce(async (...args) => {
+        reached.resolve()
+        await release.promise
+        return f.native.chooseAccount(...args)
+      })
+      const decision = f.host.retry(false, input, undefined, undefined, attempt)
+      await Promise.race([reached.promise, decision])
+      return { decision, release: release.resolve }
+    }
+
+    /**
+     * Starts a send next to a waiting retry hook. Await it only once that hook
+     * may finish: common-auth 0.78.0 chooses one session's logins in turn.
+     */
+    async function sendAlongside(f: Fixture, input: typeof scope) {
+      const sent = f.host.send(input)
+      for (let i = 0; i < 20; i++)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      return { sent }
+    }
+
+    /** The request whose retry waits, and the kind that starts meanwhile. */
+    async function overlap(
+      waiting: 'the task' | 'a compaction',
+      options: Parameters<typeof provedRetry>[0] = {},
+    ) {
+      const f = await provedRetry(options)
+      const compaction = compactionInput(f.input)
+      if (waiting === 'the task')
+        return { f, input: f.input, other: compaction, first: f.first }
+      await f.host.response(f.first, 200, f.input)
+      return {
+        f,
+        input: compaction,
+        other: f.input,
+        first: await f.host.send(compaction),
+      }
+    }
+
+    test.each([
+      ['the task', 'a compaction'],
+      ['a compaction', 'the task'],
+    ] as const)(
+      'the waiting retry of %s keeps its id and removed logins when %s starts',
+      async (waiting) => {
+        const { f, input, other, first } = await overlap(waiting, {
+          fallbackOn: [503],
+          spare: true,
+        })
+        const id = idOf(f, input)
+        const end = spyOn(f.native, 'endRequest')
+        await f.host.response(first, 503, input)
+        expect(await f.host.retry(false, input)).toEqual({
+          retry: true,
+          delay: 0,
+        })
+        const second = await f.host.send(input)
+        await f.host.response(second, 503, input)
+
+        const hook = await waitingRetry(f, input, 2)
+        const alongside = await sendAlongside(f, other)
+        hook.release()
+        expect(await hook.decision).toEqual({ retry: true, delay: 0 })
+        await alongside.sent
+        const third = await f.host.send(input)
+        expect(idOf(f, input)).toBe(id)
+        expect(idOf(f, other)).not.toBe(id)
+        expect(end.mock.calls.map(([, ended]) => ended)).not.toContain(id)
+        const logins = [first, second, third].map((request) =>
+          request.headers.get('authorization'),
+        )
+        expect(new Set(logins).size).toBe(3)
+
+        // The request still knows the two logins it removed first, so with the
+        // third one refused as well it has none left.
+        await f.host.response(third, 503, input)
+        expect(
+          await f.host.retry(false, input, undefined, undefined, 3),
+        ).toEqual({ retry: false })
+      },
+    )
+
+    test.each([
+      ['the task', 'a compaction'],
+      ['a compaction', 'the task'],
+    ] as const)(
+      'the waiting retry of %s keeps its routing hold when %s starts',
+      async (waiting) => {
+        const { f, input, other, first } = await overlap(waiting)
+        const id = idOf(f, input)
+        const delay = 2_000
+        await f.host.response(
+          first,
+          429,
+          input,
+          fiveHourRefusal(f.now + 3_600_000),
+        )
+        f.scriptAll(
+          Array(4).fill(() =>
+            f.asks.at(-1)?.mode === 'continue'
+              ? { ...defaultLogin, hold: { retry_after_ms: delay } }
+              : workLogin,
+          ),
+        )
+        const hook = await waitingRetry(f, input)
+        const alongside = await sendAlongside(f, other)
+        hook.release()
+        expect(await hook.decision).toEqual({ retry: true, delay })
+        await alongside.sent
+        // One more request of the other kind starts during the hold itself.
+        await f.host.send(other)
+
+        f.advance(delay + 1)
+        const held = await expectHeldDispatch(f.host.send(input))
+        expect(held.headers.get('authorization')).toBe(
+          `Bearer sk-ant-oat01-${defaultLogin.credential_id}`,
+        )
+        expect(idOf(f, input)).toBe(id)
+      },
+    )
+
+    /** A compaction, and then the task's next request, both still open. */
+    async function bothOpen(options?: Parameters<typeof provedRetry>[0]) {
+      const f = await provedRetry(options)
+      await f.host.response(f.first, 200, f.input)
+      const compaction = compactionInput(f.input)
+      const sent = await f.host.send(compaction)
+      const task = await f.send()
+      const id = idOf(f, compaction)
+      const taskId = idOf(f, f.input)
+      expect(id).not.toBe(taskId)
+      return { f, compaction, sent, task, id, taskId }
+    }
+
+    test("a refused compaction's retry gets its own id and attempt number while the task is open", async () => {
+      const { f, compaction, sent, task, id, taskId } = await bothOpen()
+      const refusal = fiveHourRefusal(f.now + 3_600_000)
+      await f.host.response(sent, 429, compaction, refusal)
+      expect(
+        await f.host.retry(false, compaction, undefined, undefined, 4),
+      ).toEqual({ retry: true, delay: 0 })
+      expect(f.choose.mock.calls.at(-1)?.[0].kind).toBe(compaction.kind)
+      expect(f.choose.mock.calls.at(-1)?.[1]).toBe(id)
+
+      const stopMessage = spyOn(f.native, 'quotaStopMessage')
+      const attempts = () =>
+        stopMessage.mock.calls.map(([refused]) => [
+          refused.kind,
+          refused.hostRequestId,
+          refused.hostAttempt,
+        ])
+      const again = await f.host.send(compaction)
+      expect(idOf(f, compaction)).toBe(id)
+      await f.host.response(again, 429, compaction, refusal)
+      expect(attempts()).toEqual([[compaction.kind, id, 4]])
+      // The task was never retried.
+      await f.host.response(task, 429, f.input, refusal)
+      expect(attempts().at(-1)).toEqual([f.input.kind, taskId, 1])
+    })
+
+    test("a compaction refused after the task gets its retry, not the task's", async () => {
+      const { f, compaction, sent, task, id } = await bothOpen({
+        fallbackOn: [503],
+      })
+      const end = spyOn(f.native, 'endRequest')
+      // Both have failed. The hook doesn't say which one it is about, and only
+      // common-auth can tell that the compaction failed last.
+      await f.host.response(task, 503, f.input)
+      await f.host.response(sent, 503, compaction)
+      expect(await f.host.retry(false, compaction)).toEqual({
+        retry: true,
+        delay: 0,
+      })
+      expect(f.choose.mock.calls.at(-1)?.[0].kind).toBe(compaction.kind)
+      expect(f.choose.mock.calls.at(-1)?.[1]).toBe(id)
+      const again = await f.host.send(compaction)
+      expect(again.headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+      expect(idOf(f, compaction)).toBe(id)
+      expect(end).not.toHaveBeenCalled()
+      // With both logins refused the compaction ends, and only the compaction.
+      await f.host.response(again, 503, compaction)
+      expect(
+        await f.host.retry(false, compaction, undefined, undefined, 2),
+      ).toEqual({ retry: false })
+      expect(end.mock.calls).toEqual([[f.input.sessionID, id]])
+    })
+
+    test("a new request of the task stops the earlier one's waiting retry and leaves the compaction open", async () => {
+      const f = await provedRetry({ fallbackOn: [503] })
+      const compaction = compactionInput(f.input)
+      const taskId = idOf(f, f.input)
+      await f.host.send(compaction)
+      const end = spyOn(f.native, 'endRequest')
+      await f.host.response(f.first, 503, f.input)
+      const hook = await waitingRetry(f, f.input)
+      expect(idOf(f, compaction)).not.toBe(taskId)
+      const next = f.host.send(f.input)
+      expect(await hook.decision).toEqual({ retry: false })
+      hook.release()
+      await next
+      expect(idOf(f, f.input)).not.toBe(taskId)
+      expect(end.mock.calls).toEqual([[f.input.sessionID, taskId]])
+    })
+  })
+
   test('the relay direct resend of a reserved send is admitted under its hold, and the hold ends with it', async () => {
     const f = await heldRoutingRetry()
     await f.fixture.runtime.updateRelay({

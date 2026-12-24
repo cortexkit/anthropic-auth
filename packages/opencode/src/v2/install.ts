@@ -18,6 +18,8 @@ import {
   type OpenCode2AuthInstallation,
   type OpenCode2HookContext,
   placeholderSecret,
+  type RequestKind,
+  type RequestScope,
 } from '@cortexkit/common-auth/opencode2'
 import type { Plugin } from '@opencode/plugin'
 import {
@@ -37,6 +39,10 @@ export interface NativeAnthropicInstallation<Q, P> {
   readonly dispose: () => Promise<void>
 }
 
+/** The request kinds that OpenCode asks its retry hook about. */
+const RETRIED_KINDS = ['primary', 'compaction'] as const
+const REQUEST_KINDS = [...RETRIED_KINDS, 'title', 'generate'] as const
+
 /**
  * The shared installer removes request records on session deletion. Also cancel
  * the adapter's pending credential lookup and body preparation: removing a
@@ -55,6 +61,7 @@ export async function installNativeAnthropic<Q, P>(
     finish: () => void
     hostAttempt: number
     hostRequestId: string
+    hostRequest: HostRequest
     canAnswerLocalLimit: boolean
     localReply?: boolean
     confirmPersistence?: () => void
@@ -64,43 +71,114 @@ export async function installNativeAnthropic<Q, P>(
     attemptId?: string
   }
   const requestFinisher = new AsyncLocalStorage<RequestCompletion>()
-  const retryWait = new AsyncLocalStorage<{
-    hostRequestId: string
-    terminalDelay?: number
-    refusal?: Error
-    stopped: AbortSignal
-  }>()
-  const retryScopeKey = (input: {
-    sessionID: string
-    agent: string
-    model: { providerID: string; id: string }
-  }) =>
+  const retryWait = new AsyncLocalStorage<RunningRetry>()
+  // OpenCode runs a compaction and generated text under the session's own agent
+  // and usually its model, and a compaction can be open next to the main task.
+  // The kind keeps their records apart.
+  const retryScopeKey = (
+    input: {
+      sessionID: string
+      agent: string
+      model: { providerID: string; id: string }
+    },
+    kind: RequestKind,
+  ) =>
     JSON.stringify([
       input.sessionID,
       input.agent,
       input.model.providerID,
       input.model.id,
+      kind,
     ])
   // A request's identity, kept per retry scope so the host's retries of it
   // reuse its id. `kind` is the host's request kind: only a primary request
-  // belongs to the run whose end the session's idle status reports.
-  type HostRequest = { sessionID: string; id: string; kind: string }
+  // belongs to the run whose end the session's idle status reports. Every send
+  // gets a new record, so `failed` always speaks of the latest one.
+  type HostRequest = {
+    sessionID: string
+    id: string
+    kind: RequestKind
+    failed?: boolean
+  }
   const nextHostAttempts = new Map<string, HostRequest & { attempt: number }>()
   const hostRequests = new Map<string, HostRequest>()
+  // Tells which record a finished attempt was sent for.
+  const attemptRequests = new WeakMap<object, HostRequest>()
   // OpenCode's retry hook gets no abort signal, and choosing an account in it
   // can wait for minutes. A running hook is listed here from its first
   // synchronous step, so ending its request stops the choice at any point.
-  const runningRetries = new Set<HostRequest & { stop: AbortController }>()
+  //
+  // The hook doesn't name the request kind either. `request` starts as a guess
+  // and changes when common-auth calls the adapter for another kind. Each kind
+  // therefore has its own stop signal from the start: an end that arrives before
+  // that call stops the hook only when it was about the hook's real request.
+  type RetriedRequest = {
+    readonly kind: RequestKind
+    readonly id: string
+    readonly record?: HostRequest
+    readonly stop: AbortController
+  }
+  type RetriedRequests = Readonly<Record<RequestKind, RetriedRequest>>
+  type RunningRetry = {
+    readonly sessionID: string
+    readonly agent: string
+    readonly modelID: string
+    readonly requests: RetriedRequests
+    request: RetriedRequest
+    terminalDelay?: number
+    refusal?: Error
+  }
+  const runningRetries = new Set<RunningRetry>()
+  /** Guesses which of the scope's requests a starting retry hook is about. */
+  const guessRetriedKind = (requests: RetriedRequests): RequestKind => {
+    const record = (kind: RequestKind) => requests[kind].record
+    if (!RETRIED_KINDS.some(record))
+      return REQUEST_KINDS.find(record) ?? 'primary'
+    const deciding = new Set(
+      [...runningRetries].map((running) => running.request.id),
+    )
+    const waiting = RETRIED_KINDS.filter((kind) => {
+      const id = record(kind)?.id
+      return id !== undefined && !deciding.has(id)
+    })
+    if (waiting.length === 2)
+      return record('compaction')?.failed && !record('primary')?.failed
+        ? 'compaction'
+        : 'primary'
+    // When a hook already runs for every recorded request, this one is about a
+    // request without a record. It must not take over a recorded one's id.
+    return (
+      waiting[0] ?? RETRIED_KINDS.find((kind) => !record(kind)) ?? 'primary'
+    )
+  }
+  /**
+   * The running retry hook an adapter callback belongs to, now set to the
+   * request kind that common-auth decided on. A callback for another agent or
+   * model can't be about the request this hook was called for, so it changes
+   * nothing.
+   */
+  const retryFor = (scope: RequestScope) => {
+    const retry = retryWait.getStore()
+    if (
+      retry &&
+      scope.sessionID === retry.sessionID &&
+      scope.agent === retry.agent &&
+      scope.modelID === retry.modelID
+    )
+      retry.request = retry.requests[scope.kind]
+    return retry
+  }
   const endRequest = (sessionID: string, id: string) => {
     for (const running of runningRetries)
-      if (running.id === id) running.stop.abort()
+      for (const request of Object.values(running.requests))
+        if (request.id === id) request.stop.abort()
     deps.source.endRequest?.(sessionID, id)
   }
   // The host will not send these requests again, so the source drops the
   // removed logins and routing hold that only their retries could use.
   const endRequests = (
     sessionID: string,
-    ends: (request: HostRequest) => boolean,
+    ends: (request: { kind: RequestKind }) => boolean,
   ) => {
     const ended = new Set<string>()
     for (const [key, next] of nextHostAttempts)
@@ -113,14 +191,19 @@ export async function installNativeAnthropic<Q, P>(
         hostRequests.delete(key)
         ended.add(request.id)
       }
-    for (const running of runningRetries)
-      if (running.sessionID === sessionID && ends(running))
-        ended.add(running.id)
+    for (const running of runningRetries) {
+      if (running.sessionID !== sessionID) continue
+      for (const request of Object.values(running.requests))
+        if (ends(request)) request.stop.abort()
+      if (ends(running.request)) ended.add(running.request.id)
+    }
     for (const id of ended) endRequest(sessionID, id)
   }
   const forgetHostAttempts = (sessionID: string) => {
     for (const running of runningRetries)
-      if (running.sessionID === sessionID) running.stop.abort()
+      if (running.sessionID === sessionID)
+        for (const request of Object.values(running.requests))
+          request.stop.abort()
     for (const [key, next] of nextHostAttempts)
       if (next.sessionID === sessionID) nextHostAttempts.delete(key)
     for (const [key, request] of hostRequests)
@@ -131,19 +214,20 @@ export async function installNativeAnthropic<Q, P>(
   const adapter: typeof native.adapter = {
     ...native.adapter,
     async chooseAccount(input) {
-      const retry = retryWait.getStore()
+      const retry = retryFor(input)
+      const stopped = retry?.request.stop.signal
       const request = requestFinisher.getStore()
       try {
         const choice = await native.adapter.chooseAccount(
-          retry
+          stopped
             ? {
                 ...input,
                 signal: input.signal
-                  ? AbortSignal.any([input.signal, retry.stopped])
-                  : retry.stopped,
+                  ? AbortSignal.any([input.signal, stopped])
+                  : stopped,
               }
             : input,
-          request?.hostRequestId ?? retry?.hostRequestId,
+          request?.hostRequestId ?? retry?.request.id,
           request?.canAnswerLocalLimit,
         )
         if (retry) retry.terminalDelay = terminalPoolDelay(choice)
@@ -151,7 +235,7 @@ export async function installNativeAnthropic<Q, P>(
           request.localReply = true
         return choice
       } catch (error) {
-        if (retry?.stopped.aborted) return { hostRetry: 'veto' }
+        if (stopped?.aborted) return { hostRetry: 'veto' }
         if (
           !retry ||
           !(isRetryRefusal(error) || error instanceof CatalogTrustRefusal)
@@ -169,8 +253,26 @@ export async function installNativeAnthropic<Q, P>(
       native.adapter.accountHeaders(
         request,
         requestFinisher.getStore()?.hostRequestId ??
-          retryWait.getStore()?.hostRequestId,
+          retryFor(request)?.request.id,
       ),
+    // These callbacks don't take the request id, but one of them can be the
+    // first that names the kind the running retry hook is about.
+    limitFromError(error, attempt, hook) {
+      retryFor(attempt)
+      return native.adapter.limitFromError?.(error, attempt, hook)
+    },
+    async retrySameAccount(input) {
+      retryFor(input)
+      return native.adapter.retrySameAccount?.(input)
+    },
+    dropChoice(input) {
+      retryFor(input)
+      return native.adapter.dropChoice?.(input)
+    },
+    dropSameAccountRetry(input) {
+      retryFor(input)
+      return native.adapter.dropSameAccountRetry?.(input)
+    },
     rewriteRequest(input) {
       const request = requestFinisher.getStore()
       if (request) {
@@ -180,6 +282,7 @@ export async function installNativeAnthropic<Q, P>(
           request.hostAttempt,
           request.hostRequestId,
         )
+        attemptRequests.set(input.attempt, request.hostRequest)
         const data = input.attempt.data
         if (data) {
           request.discardQuotaStop = () => native.discardQuotaStopMessage(data)
@@ -192,6 +295,13 @@ export async function installNativeAnthropic<Q, P>(
       return native.adapter.rewriteRequest?.(input)
     },
     onAttemptEnd(attempt, outcome, hook) {
+      const request = attemptRequests.get(attempt)
+      if (
+        request &&
+        ((outcome.status !== undefined && outcome.status >= 400) ||
+          outcome.error?.reason === 'failed')
+      )
+        request.failed = true
       const pending = (async () => {
         try {
           await native.adapter.onAttemptEnd?.(attempt, outcome, hook)
@@ -275,55 +385,68 @@ export async function installNativeAnthropic<Q, P>(
           })()
         }
         if (name === 'retry') {
-          const previous = 'decision' in draft ? draft.decision : undefined
-          const key = 'decision' in draft ? retryScopeKey(draft) : undefined
-          const request = key ? hostRequests.get(key) : undefined
-          const stop = new AbortController()
-          const wait: NonNullable<ReturnType<typeof retryWait.getStore>> = {
-            hostRequestId: request?.id || randomUUID(),
-            stopped: stop.signal,
+          if (!('decision' in draft)) return callback(draft)
+          const previous = draft.decision
+          const candidate = (kind: RequestKind): RetriedRequest => {
+            const record = hostRequests.get(retryScopeKey(draft, kind))
+            return {
+              kind,
+              id: record?.id ?? randomUUID(),
+              record,
+              stop: new AbortController(),
+            }
           }
-          const running = {
-            sessionID: 'sessionID' in draft ? draft.sessionID : '',
-            id: wait.hostRequestId,
-            kind: request?.kind ?? 'primary',
-            stop,
+          const requests: RetriedRequests = {
+            primary: candidate('primary'),
+            compaction: candidate('compaction'),
+            title: candidate('title'),
+            generate: candidate('generate'),
           }
-          runningRetries.add(running)
+          const wait: RunningRetry = {
+            sessionID: draft.sessionID,
+            agent: draft.agent,
+            modelID: draft.model.id,
+            requests,
+            request: requests[guessRetriedKind(requests)],
+          }
+          runningRetries.add(wait)
           let result: Awaited<ReturnType<typeof callback>>
           try {
             result = await retryWait.run(wait, () => callback(draft))
           } finally {
-            runningRetries.delete(running)
+            runningRetries.delete(wait)
           }
-          if ('decision' in draft) {
-            // The host sends nothing more for a stopped run. Without a recorded
-            // retry, the next prompt starts a request of its own.
-            if (stop.signal.aborted) draft.decision = { retry: false }
-            const key = retryScopeKey(draft)
-            nextHostAttempts.delete(key)
-            if (draft.decision.retry) {
-              // The installer must have accepted the locally marked pool hold.
-              if (
-                draft.decision === previous ||
-                draft.decision.delay !== wait.terminalDelay
-              )
-                draft.decision.delay = clampHostRetryMs(draft.decision.delay)
-              nextHostAttempts.set(key, {
-                sessionID: draft.sessionID,
-                attempt: draft.attempt,
-                id: wait.hostRequestId,
-                kind: request?.kind ?? 'primary',
-              })
-              while (nextHostAttempts.size > 512) {
-                const first = nextHostAttempts.keys().next().value
-                if (first !== undefined) nextHostAttempts.delete(first)
-              }
-            } else if (request && hostRequests.get(key) === request) {
-              // The host sends this request no more.
-              hostRequests.delete(key)
-              deps.source.endRequest?.(draft.sessionID, request.id)
+          // Common-auth may have moved the hook to another request kind.
+          const { request } = wait
+          // The host sends nothing more for a stopped run. Without a recorded
+          // retry, the next prompt starts a request of its own.
+          if (request.stop.signal.aborted) draft.decision = { retry: false }
+          const key = retryScopeKey(draft, request.kind)
+          nextHostAttempts.delete(key)
+          if (draft.decision.retry) {
+            // The installer must have accepted the locally marked pool hold.
+            if (
+              draft.decision === previous ||
+              draft.decision.delay !== wait.terminalDelay
+            )
+              draft.decision.delay = clampHostRetryMs(draft.decision.delay)
+            nextHostAttempts.set(key, {
+              sessionID: draft.sessionID,
+              attempt: draft.attempt,
+              id: request.id,
+              kind: request.kind,
+            })
+            while (nextHostAttempts.size > 512) {
+              const first = nextHostAttempts.keys().next().value
+              if (first !== undefined) nextHostAttempts.delete(first)
             }
+          } else if (
+            request.record &&
+            hostRequests.get(key) === request.record
+          ) {
+            // The host sends this request no more.
+            hostRequests.delete(key)
+            deps.source.endRequest?.(draft.sessionID, request.id)
           }
           if (wait.refusal) throw wait.refusal
           return result
@@ -338,7 +461,7 @@ export async function installNativeAnthropic<Q, P>(
         const input = draft as {
           sessionID: string
           agent: string
-          kind: 'primary'
+          kind: RequestKind
           model: { providerID: string; id: string }
           request: Request
         }
@@ -368,24 +491,25 @@ export async function installNativeAnthropic<Q, P>(
         }
         // Retry hooks expose the host count; response hooks do not. Consume
         // it once for the next send, including retries unrelated to quota.
-        const key = retryScopeKey(input)
+        const key = retryScopeKey(input, input.kind)
         const next = nextHostAttempts.get(key)
         const hostAttempt = next?.attempt ?? 1
         const hostRequestId = next?.id ?? randomUUID()
         nextHostAttempts.delete(key)
-        // A new request in this retry scope replaces the one before it, which
-        // the host can no longer retry.
+        // A new request replaces the one of its own kind before it, which the
+        // host can no longer retry. Requests of other kinds stay open.
         const replaced = hostRequests.get(key)
         if (replaced && replaced.id !== hostRequestId)
           endRequest(replaced.sessionID, replaced.id)
         // Account selection and its eventual HTTP send share the same id;
         // the retry hook keeps it when the host asks to send the request again.
         hostRequests.delete(key)
-        hostRequests.set(key, {
+        const hostRequest: HostRequest = {
           sessionID: input.sessionID,
           id: hostRequestId,
           kind: input.kind,
-        })
+        }
+        hostRequests.set(key, hostRequest)
         if (hostRequests.size > 512) {
           const oldest = hostRequests.keys().next()
           if (!oldest.done) hostRequests.delete(oldest.value)
@@ -394,7 +518,13 @@ export async function installNativeAnthropic<Q, P>(
         // property as the installer before allowing the chooser to answer.
         const canAnswerLocalLimit =
           Object.hasOwn(draft, 'response') && !hasVaultHost()
-        completion = { finish, hostAttempt, hostRequestId, canAnswerLocalLimit }
+        completion = {
+          finish,
+          hostAttempt,
+          hostRequestId,
+          hostRequest,
+          canAnswerLocalLimit,
+        }
         try {
           // common-auth scopes these hooks to Anthropic. Other providers never
           // reach this observer, so their turns cannot invalidate a warm target.
