@@ -309,7 +309,7 @@ test('vault quota lineage looks up only the current primary binding', async () =
     }).toEqual({
       iterations: 0,
       departedLineages: 0,
-      currentLineage: JSON.stringify([id, identity, version]),
+      currentLineage: JSON.stringify([id, identity]),
     })
 
     f.version(version + 1)
@@ -328,8 +328,7 @@ for (const [name, change] of [
     const roster = await f.runtime.refresh(undefined, 'ready')
     const row = roster?.rows[0]
     if (!roster?.complete || !row) throw new Error('Missing fixture roster')
-    const receipt = await f.runtime.authorize('main')
-    const lineage = JSON.stringify([id, uuid, receipt.recordVersion])
+    const lineage = JSON.stringify([id, uuid])
     expect(
       f.runtime.quotaLineage(row.routeId, id, uuid, roster, undefined),
     ).toBe(lineage)

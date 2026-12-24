@@ -1288,32 +1288,25 @@ export function createNativeVaultRuntime(
           !row.aliases?.includes(credentialId))
       )
         return undefined
-      const version =
-        versions.get(versionKey(routeId, credentialId, accountIdentity)) ??
-        (routeId !== row.routeId
-          ? versions.get(versionKey(row.routeId, credentialId, accountIdentity))
-          : undefined)
-      return version === undefined
-        ? undefined
-        : nativeVaultQuotaLineage({
-            credentialId,
-            accountIdentity,
-            recordVersion: version,
-          })
+      return nativeVaultQuotaLineage({ credentialId, accountIdentity })
     },
     pendingQuotaFailure(routeId, credentialId, accountIdentity) {
-      const key = versionKey(routeId, credentialId, accountIdentity)
-      const version = versions.get(key)
-      if (version === undefined) return undefined
-      return usage.quotaFailure(JSON.stringify([key, version]), (receipt) => {
-        const route = issued.get(receipt)
-        return (
-          !!route &&
-          route.owner === custody &&
-          !custody.closed &&
-          route.generation === (custody.generation ?? 0)
-        )
-      })
+      return usage.quotaFailure(
+        versionKey(routeId, credentialId, accountIdentity),
+        (receipt) => {
+          const route = issued.get(receipt)
+          return (
+            !!route &&
+            // The key names only the person, who can have two organizations.
+            !!accountIdentity &&
+            !!receipt.assertedAccountIdentity &&
+            sameAccount(receipt.assertedAccountIdentity, accountIdentity) &&
+            route.owner === custody &&
+            !custody.closed &&
+            route.generation === (custody.generation ?? 0)
+          )
+        },
+      )
     },
     watch(options) {
       check()
@@ -1514,16 +1507,13 @@ export function createNativeVaultRuntime(
       const patch = captureNativeMetadataPatch(rawPatch)
       const route = issued.get(receipt)
       if (route && usageOnly(patch)) {
-        const key = JSON.stringify([
-          versionKey(
-            route.routeId,
-            receipt.credentialId,
-            receipt.assertedAccountIdentity,
-          ),
-          receipt.recordVersion,
-        ])
+        const login = versionKey(
+          route.routeId,
+          receipt.credentialId,
+          receipt.assertedAccountIdentity,
+        )
         const enqueue = (publicationSignal: AbortSignal) =>
-          usage.enqueue(key, receipt, patch, publicationSignal)
+          usage.enqueue(login, receipt, patch, publicationSignal)
         return signal
           ? enqueue(signal)
           : quotaObservations.trackPublication(enqueue)
@@ -1642,11 +1632,7 @@ export function createNativeVaultRuntime(
           binding.routeId === route.routeId &&
           binding.credentialId === receipt.credentialId &&
           receipt.assertedAccountIdentity &&
-          sameAccount(
-            binding.accountIdentity,
-            receipt.assertedAccountIdentity,
-          ) &&
-          binding.recordVersion <= receipt.recordVersion
+          sameAccount(binding.accountIdentity, receipt.assertedAccountIdentity)
           ? before && rebindVaultEntry(before, receipt.assertedAccountIdentity)
           : undefined
       }
@@ -1656,7 +1642,7 @@ export function createNativeVaultRuntime(
         signal,
         async (receipt, transport) => {
           // A served receipt is still needed with an insula reading: the
-          // reading is published bound to this credential version.
+          // reading is published bound to this login and account.
           let lookup: InsulaQuotaResult<InsulaClaudeQuota> = {
             miss: 'unreachable',
           }
@@ -1711,19 +1697,25 @@ export function createNativeVaultRuntime(
         (error, receipt) => {
           const matched = matchingBefore(receipt)
           const saved = matched?.lastQuotaRefreshError
+          const accountIdentity = receipt.assertedAccountIdentity
+          // Failures in a row lengthen the pause, saved or not. The vault may
+          // have added the organization to the account id since the last one.
+          const previous =
+            unsaved &&
+            accountIdentity &&
+            sameAccount(unsaved.accountIdentity ?? '', accountIdentity) &&
+            unsaved.checkedAt >= (saved?.checkedAt ?? 0) &&
+            unsaved.checkedAt > (matched?.quotaErrorClearedAt ?? -1)
+              ? { ...unsaved, accountIdentity }
+              : saved
           const failure = nativeQuotaFailure(
             error,
-            receipt.assertedAccountIdentity,
+            accountIdentity,
             Math.max(
               options.now?.() ?? Date.now(),
               (matched?.quotaErrorClearedAt ?? -1) + 1,
             ),
-            // Failures in a row lengthen the pause, saved or not.
-            unsaved &&
-              unsaved.checkedAt >= (saved?.checkedAt ?? 0) &&
-              unsaved.checkedAt > (matched?.quotaErrorClearedAt ?? -1)
-              ? unsaved
-              : saved,
+            previous,
           )
           if (failure)
             void quotaObservations.trackPublication((publicationSignal) =>
@@ -1949,14 +1941,15 @@ export function createNativeVaultRuntime(
 
   /**
    * `onSuperseded` chooses what happens when this process issues a newer
-   * version of the receipt's credential while the write is staged: 'refuse'
-   * fails the write, 'skip' resolves false without writing. Account, custody
-   * and lease checks refuse the write in both cases.
+   * version of the receipt's credential, or finds one saved: 'refuse' fails
+   * the write, 'skip' resolves false without writing, and 'keep' writes all the
+   * same. 'keep' is only for fields that merge by their own clock. Account,
+   * custody and lease checks refuse the write in every case.
    */
   async function mutateReceipt(
     receipt: NativeCustodyReceipt,
     change: (old: NativeRuntimeEntry) => NativeRuntimeEntry,
-    onSuperseded: 'refuse' | 'skip' | (() => 'refuse' | 'skip') = 'refuse',
+    onSuperseded: 'refuse' | 'skip' | (() => 'keep' | 'skip') = 'refuse',
     signal?: AbortSignal,
     onLocked?: () => void,
   ): Promise<boolean> {
@@ -1965,7 +1958,10 @@ export function createNativeVaultRuntime(
     const asserted = receipt.assertedAccountIdentity
     if (!asserted) return false
     const key = versionKey(route.routeId, receipt.credentialId, asserted)
-    if ((versions.get(key) ?? 0) > receipt.recordVersion) return false
+    const superseded = () => (versions.get(key) ?? 0) > receipt.recordVersion
+    const supersededWrite = () =>
+      typeof onSuperseded === 'function' ? onSuperseded() : onSuperseded
+    if (superseded() && supersededWrite() !== 'keep') return false
     const row = await rowFor(
       await readVaultRoster(paths.roster),
       route.logicalId,
@@ -1991,7 +1987,8 @@ export function createNativeVaultRuntime(
             binding?.kind === 'custody' &&
             binding.credentialId === receipt.credentialId &&
             sameAccount(binding.accountIdentity, asserted) &&
-            binding.recordVersion > receipt.recordVersion
+            binding.recordVersion > receipt.recordVersion &&
+            supersededWrite() !== 'keep'
           )
             throw new NativeRuntimeError('runtime-conflict')
           const same =
@@ -2010,7 +2007,13 @@ export function createNativeVaultRuntime(
                 routeId: route.routeId,
                 credentialId: receipt.credentialId,
                 accountIdentity,
-                recordVersion: receipt.recordVersion,
+                // A late reading must not take the saved version back.
+                recordVersion: Math.max(
+                  receipt.recordVersion,
+                  same && binding.credentialId === receipt.credentialId
+                    ? binding.recordVersion
+                    : 0,
+                ),
               },
             }),
             accountIdentity,
@@ -2042,16 +2045,11 @@ export function createNativeVaultRuntime(
                 !pinned.aliases?.includes(receipt.credentialId))
             )
               throw new NativeRuntimeError('publication-refused')
-            const superseded = (versions.get(key) ?? 0) > receipt.recordVersion
-            if (
-              superseded &&
-              (typeof onSuperseded === 'function'
-                ? onSuperseded()
-                : onSuperseded) === 'refuse'
-            )
+            const late = superseded() ? supersededWrite() : 'keep'
+            if (late === 'refuse')
               throw new NativeRuntimeError('runtime-conflict')
             assertCustodyOwner(route.owner, route.generation)
-            return superseded ? 'skip' : 'publish'
+            return late === 'skip' ? 'skip' : 'publish'
           },
         },
       )
@@ -2218,8 +2216,8 @@ export function createNativeVaultRuntime(
  * True when a metadata patch records only when the account was last used.
  * That time is advisory: if a newer credential version is issued while the
  * write is staged, dropping the write loses nothing a later write needs, so
- * such a write is skipped rather than failed. Any other field keeps the strict
- * behaviour, even when combined with lastUsed.
+ * such a write is skipped rather than failed. Combined with a reading or a
+ * failed check, which such a version doesn't end, it is saved with them.
  */
 function recencyOnly(patch: NativeAccountMetadataPatch): boolean {
   const keys = Object.keys(patch)

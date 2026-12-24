@@ -2989,7 +2989,6 @@ const failUsageChecks = () => new Response('{}', { status: 500 })
 
 for (const route of [true, false]) {
   const title = `(CortexKit: ${route ? 'silent' : 'absent'})`
-  // A reading that is not yet saved is dropped when the vault renews the login.
   for (const readingLost of [false, true])
     test(`Pi names the reset when every account was refused earlier ${title}${readingLost ? ' and a reading is missing' : ''}`, async () => {
       let failing = false
@@ -2998,7 +2997,6 @@ for (const route of [true, false]) {
         shortReset: false,
         route,
         replies: ['proved-limit', 'proved-limit'],
-        supersedeQuotaPoll: readingLost,
         usageReply: () => (failing ? failUsageChecks() : undefined),
       })
       f.routing?.script.push(
@@ -3008,11 +3006,17 @@ for (const route of [true, false]) {
       await f.run(false, 0, undefined, undefined, 'pi-earlier')
       expect(f.sends).toHaveLength(2)
       failing = true
-      if (readingLost)
-        expect(
-          (await f.native.view()).accounts.find(({ id }) => id === 'main')
-            ?.quota,
-        ).toBeUndefined()
+      if (readingLost) {
+        const runtime = await f.native.service()
+        const read = runtime.read.bind(runtime)
+        const spy = spyOn(runtime, 'read').mockImplementation(async (model) => {
+          const view = await read(model)
+          for (const account of view.accounts)
+            if (account.id === 'main') delete account.quota
+          return view
+        })
+        deferCleanup(() => spy.mockRestore())
+      }
       const refused = await f.run()
       expect(f.sends).toHaveLength(2)
       expect(refused.stopReason).toBe('error')
@@ -3068,6 +3072,43 @@ for (const route of [true, false]) {
     expect(f.sends.slice(before)).not.toContain(routingMain.credential_id)
   })
 }
+
+for (const change of ['a renewed token', 'an added organization'] as const)
+  test(`Pi serves by an unsaved reading after ${change}`, async () => {
+    let failing = false
+    const f = await stickyContinueFixture({
+      mode: 'main-first',
+      alternative: false,
+      route: false,
+      replies: [],
+      usageReply: () => (failing ? failUsageChecks() : undefined),
+    })
+    const lock = await acquireRefreshFileLock({
+      name: 'native-runtime',
+      path: nativeVaultPaths(await resolveNativePoolPaths(f.path)).runtime,
+      ttlMs: 60_000,
+    })
+    if (!lock) throw new Error('Fixture lock not acquired')
+    deferCleanup(() => lock.release())
+    const runtime = await f.native.service()
+    // The killswitch lets no login serve whose usage is unknown.
+    await runtime.updateSettings((settings) => ({
+      ...settings,
+      killswitch: { enabled: true, main: { five_hour: 5, seven_day: 5 } },
+    }))
+    await runtime.fetchQuota('main', globalThis.fetch)
+    failing = true
+    if (change === 'an added organization')
+      await f.rebindMain(
+        `${routingMain.account_id}:aaaaaaaa-2222-4333-8444-555555555555`,
+      )
+    // The fixture's vault answers every request with a newer version.
+    await runtime.authorizeVault('main')
+    const reply = await f.run()
+    expect(reply.errorMessage).toBeUndefined()
+    expect(reply.stopReason).toBe('stop')
+    expect(f.sends).toEqual([routingMain.credential_id])
+  })
 
 for (const spent of [false, true])
   test(`Pi serves after the wait on an account whose extra usage was refused, and serves the next step (budget spent: ${spent})`, async () => {
@@ -5221,9 +5262,8 @@ for (const quotaPoll of ['saved', 'superseded'] as const) {
     const main = (await runtime.read(model.id)).accounts.find(
       (account) => account.id === 'main',
     )
-    expect(main?.quota?.five_hour?.remainingPercent).toBe(
-      quotaPoll === 'saved' ? 100 : undefined,
-    )
+    // A newer version of the same login doesn't end the reading.
+    expect(main?.quota?.five_hour?.remainingPercent).toBe(100)
 
     const hostRetry = await f.run()
     expect(hostRetry.stopReason).toBe('error')

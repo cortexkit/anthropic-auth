@@ -2038,6 +2038,40 @@ for (const when of ['while OpenCode 1 runs', 'after a restart'] as const) {
   })
 }
 
+for (const change of ['a renewed token', 'an added organization'] as const)
+  test(`OpenCode 1 serves by an unsaved reading after ${change}`, async () => {
+    const f = await accountIdSeat('opencode-unsaved-', 'main-first', true)
+    f.vault.rows = [mainRow]
+    f.net.usage = () => usageReply(null)
+    const host = await f.open()
+    const { nativeAccounts } = getPluginTestHandles(host.plugin)
+    await nativeAccounts.vault.refresh()
+    const lock = await acquireRefreshFileLock({
+      name: 'native-runtime',
+      path: nativeVaultPaths(f.fixture.paths).runtime,
+      ttlMs: 60_000,
+    })
+    if (!lock) throw new Error('Fixture lock not acquired')
+    try {
+      await nativeAccounts.fetchQuota('main')
+      // From here every usage check fails, so only that reading can decide.
+      f.net.usage = undefined
+      if (change === 'an added organization') await f.addOrganizations()
+      else
+        f.vault.rows = f.vault.rows.map((row) => ({
+          ...row,
+          recordVersion: row.recordVersion + 1,
+        }))
+      await nativeAccounts.authorizeVault('main')
+      expect((await host.send('ses_unsaved_reading')).status).toBe(200)
+      expect(f.sent.map(({ bearer }) => bearer)).toEqual([
+        bearerOf(f.vault.rows[0]!),
+      ])
+    } finally {
+      await lock.release()
+    }
+  })
+
 /** Main at 98% of its 5-hour limit, the other login at 10%. */
 function usageReply(bearer: string | null) {
   const resets_at = new Date(Date.now() + 7_200_000).toISOString()

@@ -6051,6 +6051,9 @@ async function vaultWithFallback(
     removeCredential: (credentialId: string) => identities.delete(credentialId),
     setDefaultIdentity: (next: string) => setIdentity('oauth:anthropic', next),
     setIdentity,
+    /** The vault renews a credential's token: same account, newer record. */
+    renew: (credentialId: string) =>
+      versions.set(credentialId, recordVersion(credentialId) + 1),
     /** The runtime a restarted host opens on the same files and vault. */
     reopen: async () => {
       await runtime.close()
@@ -16185,6 +16188,8 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       waitForReset?: boolean
       /** The second login has no reading. */
       unread?: boolean
+      /** No login has a reading. */
+      blank?: boolean
       pollLeft?: () => number
       pollWindow?: LimitWindow
     } = {},
@@ -16271,7 +16276,8 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
     }
     const accounts = (await fixture.runtime.read()).accounts
     for (const account of accounts)
-      if (!options.unread || account.id === 'main') await publish(account.id)
+      if (!options.blank && (!options.unread || account.id === 'main'))
+        await publish(account.id)
     // Local readings are saved a moment later. While the first one of a login is
     // being saved, a read can find it in neither place and take the login for
     // unread. Wait for it, so that every refusal below is a real one.
@@ -16296,32 +16302,33 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       | undefined
     const used = (window: LimitWindow) =>
       100 - (options.pollWindow === window ? (options.pollLeft?.() ?? 50) : 50)
+    const checkFetch: typeof fetch = Object.assign(
+      async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const work = (
+          new Headers(init?.headers).get('authorization') ?? ''
+        ).match(/:work|alternate/)
+        polls.push(work ? 'B' : 'A')
+        const answer = answerCheck?.(work ? 'fallback' : 'main', init?.signal)
+        if (answer) return answer
+        const reset = new Date(resetSeconds * 1000).toISOString()
+        return Response.json({
+          five_hour: {
+            utilization: work ? 50 : used('5h'),
+            resets_at: reset,
+          },
+          seven_day: {
+            utilization: work ? 50 : used('7d'),
+            resets_at: reset,
+          },
+        })
+      },
+      { preconnect: fetch.preconnect },
+    )
     const native = createNativeAnthropicSource({
       runtime: fixture.runtime,
       paths: fixture.paths,
       requestOptions: () => ({}),
-      fetch: Object.assign(
-        async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-          const work = (
-            new Headers(init?.headers).get('authorization') ?? ''
-          ).match(/:work|alternate/)
-          polls.push(work ? 'B' : 'A')
-          const answer = answerCheck?.(work ? 'fallback' : 'main', init?.signal)
-          if (answer) return answer
-          const reset = new Date(resetSeconds * 1000).toISOString()
-          return Response.json({
-            five_hour: {
-              utilization: work ? 50 : used('5h'),
-              resets_at: reset,
-            },
-            seven_day: {
-              utilization: work ? 50 : used('7d'),
-              resets_at: reset,
-            },
-          })
-        },
-        { preconnect: fetch.preconnect },
-      ),
+      fetch: checkFetch,
     })
     cleanups.push(() => native.close())
     const host = await retryHost(native, { wire: createNativeWirePolicy() })
@@ -16386,12 +16393,51 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
       answerChecks: (answer: typeof answerCheck) => {
         answerCheck = answer
       },
+      checkFetch,
       headers: (window: LimitWindow, value: string) =>
         replyHeaders(window, value, resetSeconds),
     }
   }
 
   type Setup = Awaited<ReturnType<typeof limitSetup>>
+
+  test.each(['a renewed token', 'an added organization'] as const)(
+    'serves by an unsaved reading after %s',
+    async (change) => {
+      const f = await limitSetup('main-first', { single: true, blank: true })
+      const { runtime, paths } = f.fixture
+      await runtime.updateSettings((settings) => ({
+        ...settings,
+        quota: {
+          enabled: true,
+          minimumRemaining: { five_hour: 20, seven_day: 20 },
+        },
+      }))
+      const lock = await acquireRefreshFileLock({
+        name: 'native-runtime',
+        path: nativeVaultPaths(paths).runtime,
+        ttlMs: 60_000,
+      })
+      if (!lock) throw new Error('Fixture lock not acquired')
+      cleanups.push(() => lock.release())
+      await runtime.fetchQuota('main', f.checkFetch)
+      f.answerChecks(() => new Response('{}', { status: 500 }))
+      if (change === 'a renewed token') f.fixture.renew('oauth:anthropic')
+      else {
+        f.fixture.setDefaultIdentity(
+          `${identity}:aaaaaaaa-2222-4333-8444-555555555555`,
+        )
+        await runtime.vault.refresh()
+      }
+      await runtime.authorizeVault('main')
+      // An unknown reading would not pass the quota floor.
+      const { login, refused } = await f.attempt()
+      expect(refused).toBeUndefined()
+      expect(login).toBe('main')
+      await lock.release()
+    },
+  )
+
   /** Send once, answered with a 200 that shows `window` at `value`. */
   async function served(
     f: Setup,

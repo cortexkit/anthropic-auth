@@ -89,20 +89,18 @@ export function nativeLocalQuotaLineage(
 }
 
 /**
- * One version of one vault login. The vault can name a login by its person or
- * by its person and organization; either way the credential record is the same,
- * so readings taken under both forms belong together.
+ * One vault login. The vault can name a login by its person or by its person
+ * and organization, and it renews the login's token under a new record version.
+ * Usage belongs to the account, so readings taken under either name and any
+ * version belong together. Two organizations of one person share this key;
+ * compare the accounts with `sameAccount` as well.
  */
 export function nativeVaultQuotaLineage(
-  receipt: Pick<
-    NativeCustodyReceipt,
-    'credentialId' | 'accountIdentity' | 'recordVersion'
-  >,
+  receipt: Pick<NativeCustodyReceipt, 'credentialId' | 'accountIdentity'>,
 ): string {
   return JSON.stringify([
     receipt.credentialId,
     receipt.accountIdentity && personUuidOf(receipt.accountIdentity),
-    receipt.recordVersion,
   ])
 }
 

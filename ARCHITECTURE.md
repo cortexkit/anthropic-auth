@@ -159,6 +159,7 @@ Modes are `main-first` (default), `fallback-first` and `sticky-balanced` (`routi
 - **Insula:** in vault mode, quota comes from Insula first. A reading Insula marks as failed upstream is used as-is, without re-polling the endpoint that is refusing.
 - **Ultra:** a successful reading with a weekly window but no 5-hour window means the account has no 5-hour limit.
 - **Writes:** quota is written through common-auth's coalescing pool writer, fenced by account and credential epoch. Stored formats stay readable by the last published release, so a rollback never disables an account.
+- **Unsaved vault usage:** a reading or failed check of a vault login counts before it is saved. A newer record version of the same account doesn't end it, and `sameAccount` decides what the same account is. Another account, a removed login or a newer reading ends it. Profile, auth lineage, Prime counters and backoff resets carry no clock of their own to merge by, so an older record version may not write them.
 
 ## Prompt cache
 
