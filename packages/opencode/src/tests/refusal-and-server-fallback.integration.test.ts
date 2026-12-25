@@ -6,14 +6,21 @@ import {
   type AccountStorage,
   cacheKeepStoreDirectory,
   createNativeAccountRuntime,
+  decideOpenCodeStateLayoutOnce,
+  extractBillingHeaderCCH,
+  getAccountStoragePath,
+  getRequestGzipLatch,
+  getRequestGzipLatchPath,
   hasValidRequestBodySignature,
   logger,
   MESSAGE_THREADS_BETA,
   nativePoolStoreLocks,
   type ProviderAccountUuid,
   RecoveryThinkingStore,
+  resetBillingHeaderCCH,
   SERVER_FALLBACK_SIGNATURE_PREFIX,
   SERVER_SIDE_FALLBACK_BETA,
+  signRequestBody,
   startCatalogTrust,
 } from '@cortexkit/anthropic-auth-core'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
@@ -1287,6 +1294,155 @@ describe('auth.loader', () => {
     expect(text).toContain(
       permitted ? TARGET_SIGNATURE : '"stop_reason":"refusal"',
     )
+  })
+
+  test('OC1 refusal retries decide gzip from their own body and environment', async () => {
+    await useTempAccountFile(
+      createFallbackStorage({ accounts: [], quota: { enabled: false } }),
+    )
+    await setUserRefusalFallbackMode(testContext, 'client')
+    const envKeys = [
+      'NODE_EXTRA_CA_CERTS',
+      'CLAUDE_CODE_GZIP_REQUEST_BODIES',
+      'HTTPS_PROXY',
+      'https_proxy',
+      'HTTP_PROXY',
+      'http_proxy',
+      'NO_PROXY',
+      'no_proxy',
+    ]
+    const saved = envKeys.map((key) => [key, process.env[key]] as const)
+    const sent: Array<{
+      model: string
+      headers: Headers
+      wireBody: unknown
+      plain: string
+    }> = []
+    let afterOrigin: (() => void) | undefined
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = mock(
+      withNativeAdmission(
+        (input: string | URL | Request, init?: RequestInit) => {
+          const url = extractUrl(input)
+          if (url.includes('/api/oauth/usage'))
+            return Response.json({
+              five_hour: { utilization: 0 },
+              seven_day: { utilization: 0 },
+            })
+          if (!url.includes('/v1/messages')) return Response.json({})
+          const headers = new Headers(init?.headers)
+          const gzipped = headers.get('content-encoding') === 'gzip'
+          const bytes =
+            typeof init?.body === 'string'
+              ? new TextEncoder().encode(init.body)
+              : new Uint8Array(init?.body as Uint8Array)
+          const decoded = new TextDecoder().decode(
+            gzipped ? gunzipSync(bytes) : bytes,
+          )
+          const body = JSON.parse(decoded)
+          if (body.max_tokens !== 0) {
+            sent.push({
+              model: body.model,
+              headers,
+              wireBody: init?.body,
+              plain: decoded,
+            })
+            if (body.model === SOURCE_MODEL) afterOrigin?.()
+          }
+          return refusalThinkingReply(body.model)
+        },
+      ),
+    ) as unknown as typeof fetch
+    const largePayload = () => ({
+      model: SOURCE_MODEL,
+      max_tokens: 128_000,
+      stream: true,
+      system: [{ type: 'text', text: 'context '.repeat(2000) }],
+      messages: [{ role: 'user', content: 'hello' }],
+    })
+    try {
+      for (const key of envKeys) delete process.env[key]
+      const plugin = await getPlugin()
+      const host = await plugin.auth.loader(
+        () => Promise.resolve({ type: 'oauth', ...syntheticMainHostAuth() }),
+        { models: {} },
+      )
+      const sendOnce = async (session: string, payload: unknown) => {
+        sent.length = 0
+        const response: Response = await host.fetch(MESSAGES_URL, {
+          method: 'POST',
+          headers: { 'x-session-affinity': session },
+          body: JSON.stringify(payload),
+        })
+        return response.text()
+      }
+
+      // A large retry to Anthropic goes out gzipped. Unpacking it gives the plain
+      // request with its body signature reset to zeros; signing that plain text
+      // yields the real signature.
+      const text1 = await sendOnce('ses_oc1_gzip_retry_1', largePayload())
+      expect(text1).toContain(TARGET_SIGNATURE)
+      expect(sent.map((entry) => entry.model)).toEqual([
+        SOURCE_MODEL,
+        'claude-opus-5',
+      ])
+      expect(sent[0]!.headers.get('content-encoding')).toBe('gzip')
+      expect(sent[1]!.headers.get('content-encoding')).toBe('gzip')
+      expect(sent[1]!.headers.get('content-length')).toBeNull()
+      const unsigned = sent[1]!.plain.trimEnd()
+      expect(extractBillingHeaderCCH(unsigned)).toBe('00000')
+      const signed = await signRequestBody(unsigned)
+      expect(extractBillingHeaderCCH(signed)).not.toBe('00000')
+      expect(resetBillingHeaderCCH(signed)).toBe(unsigned)
+
+      // Origin went out gzipped; NODE_EXTRA_CA_CERTS turns gzip off for the retry.
+      afterOrigin = () => {
+        process.env.NODE_EXTRA_CA_CERTS = '/tmp/oc1-company-ca.pem'
+      }
+      await sendOnce('ses_oc1_gzip_retry_2', largePayload())
+      expect(sent[0]!.headers.get('content-encoding')).toBe('gzip')
+      expect(sent[1]!.headers.get('content-encoding')).toBeNull()
+      expect(sent[1]!.headers.get('content-length')).toBeNull()
+      expect(typeof sent[1]!.wireBody).toBe('string')
+      expect(sent[1]!.wireBody).toBe(sent[1]!.plain)
+      expect(await signRequestBody(sent[1]!.plain)).toBe(sent[1]!.plain)
+
+      // Small plain follow-up and its small retry both go out plain.
+      delete process.env.NODE_EXTRA_CA_CERTS
+      afterOrigin = undefined
+      await sendOnce('ses_oc1_gzip_retry_3', {
+        model: SOURCE_MODEL,
+        max_tokens: 128_000,
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+      })
+      expect(sent[0]!.headers.get('content-encoding')).toBeNull()
+      expect(sent[1]!.headers.get('content-encoding')).toBeNull()
+      expect(sent[1]!.plain.length).toBeLessThan(4096)
+      expect(await signRequestBody(sent[1]!.plain)).toBe(sent[1]!.plain)
+
+      // Origin went out gzipped; OpenCode 1's ordinary-send latch was switched
+      // off before the retry: the large retry goes out plain.
+      const accountStoragePath = getAccountStoragePath()
+      const { layout } = await decideOpenCodeStateLayoutOnce({
+        role: 'opencode1',
+      })
+      const latch = getRequestGzipLatch(
+        getRequestGzipLatchPath(accountStoragePath, layout),
+      )
+      afterOrigin = () => latch.latchProcess()
+      await sendOnce('ses_oc1_gzip_retry_4', largePayload())
+      expect(sent[0]!.headers.get('content-encoding')).toBe('gzip')
+      expect(sent[1]!.headers.get('content-encoding')).toBeNull()
+      expect(sent[1]!.plain.length).toBeGreaterThan(4096)
+      expect(await signRequestBody(sent[1]!.plain)).toBe(sent[1]!.plain)
+    } finally {
+      globalThis.fetch = originalFetch
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
   })
 
   test.each(['killswitch', 'model scope'] as const)(

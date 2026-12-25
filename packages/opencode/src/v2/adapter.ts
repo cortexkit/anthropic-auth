@@ -2887,6 +2887,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           fullBodyText,
         },
         isFresh,
+        requestGzipLatch: gzipLatch,
         lifecycle,
         signal,
         billing: billing?.input ?? {

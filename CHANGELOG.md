@@ -2,6 +2,10 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- When Claude refuses a message for safety and another model answers, that large request is compressed again. Since 2.31.0 it could go out uncompressed, which is slow on a slow connection.
+
 ## 2.31.0
 
 - The first request after Claude's first thinking in a chat no longer uploads the whole conversation again. On a slow connection with a long chat, that could add minutes to the turn. This concerns Opus 5.6 and Sonnet 5.6, and other models from 5.1 on if you set how changed history is handled (`thinking_binding_prefix_mismatch_behavior`). Reported by @iceteaSA (#1115).
@@ -17,7 +21,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - When CortexKit says that every Claude login is used up, the message now names the earliest reset that Claude gave, for example "The earliest reset is 16:44 UTC (in 57 min)."
 - OpenCode 2: when Claude refuses the request for a chat's title, that no longer shortens the wait of the task in the same chat, nor the other way round.
 - The troubleshooting page now says what to do when every request fails with a certificate error, as behind a company network that inspects HTTPS.
-- Subscription requests now follow Claude Code 2.1.358 instead of 2.1.302. After the update, Claude may write each running chat's prompt cache once more.
+- Subscription requests now follow Claude Code 2.1.358 instead of 2.1.302. Running chats keep their prompt cache.
 - Within a conversation, follow-up requests no longer repeat the system prompt and the tool list, as in Claude Code. In a real session that is often more than 100 KB less to upload on every step, so replies start sooner on a slow connection.
 - OpenCode 2: when a chat is being compacted while its task is still running, the two no longer disturb each other's retries after Claude refuses one of them. Before, the task could stop in the middle, or go back to a login that had just refused it.
 - When OpenCode 1 or Pi can't trust an HTTPS certificate, the request now tells you what to fix instead of trying again. Sign-in, refresh and usage checks also name certificate errors.

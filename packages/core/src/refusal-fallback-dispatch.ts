@@ -30,7 +30,12 @@ import {
   foldRefusalFallbackEffort,
   selectRefusalFallbackTarget,
 } from './refusal-fallback-targets.ts'
-import { classifyGzipRejection } from './request-gzip.ts'
+import {
+  classifyGzipRejection,
+  getRequestGzipLatch,
+  type RequestGzipLatch,
+  sendWithRequestGzip,
+} from './request-gzip.ts'
 import { requestCacheLifetimeMs } from './session-cache-policy.ts'
 
 export type RefusalFallbackBinding = Readonly<{
@@ -115,6 +120,16 @@ export type RefusalFallbackDispatchOptions = {
    * billing row. Without this, every rejection counts as a failed send.
    */
   wasSent?: (error: unknown) => boolean
+  /**
+   * The latch shared with ordinary direct sends, or a function resolving it.
+   * Each retry decides whether to gzip from its own signed plain body and
+   * destination with `request-gzip.ts`'s rule, and latches gzip off there after
+   * a rejection. Defaults to an in-memory latch shared within this process
+   * (not persisted across restarts) when omitted.
+   */
+  requestGzipLatch?:
+    | RequestGzipLatch
+    | (() => RequestGzipLatch | Promise<RequestGzipLatch>)
   /** Report context of the original request. Core sets the sent model and identity. */
   billing: Omit<
     AnthropicBillingRequest,
@@ -342,12 +357,6 @@ export function dispatchRefusalFallback(
         }
       }
       retryBody = await signRequestBody(retryBody)
-      // The origin's encoding is retained, but gzip must not reset the final
-      // signature or trigger the ordinary transport's uncompressed replay.
-      const body =
-        originHeaders.get('content-encoding')?.toLowerCase() === 'gzip'
-          ? await gzipAsync(retryBody)
-          : retryBody
 
       if (!isFresh()) break
       const decision = await options.authorize({
@@ -385,9 +394,14 @@ export function dispatchRefusalFallback(
         ),
         refusalBilling: billingContext ? retryFacts : undefined,
       }
+      const gzipLatch =
+        typeof options.requestGzipLatch === 'function'
+          ? await options.requestGzipLatch()
+          : (options.requestGzipLatch ?? getRequestGzipLatch())
       if (!isFresh()) break
       triedTargets.add(choice.model)
       let raw: Response
+      let sentHeaders = headers
       try {
         if (billingContext)
           reportClientFallbackAttempt(
@@ -395,12 +409,21 @@ export function dispatchRefusalFallback(
             billingContext.hostRequestId,
             'refused_here',
           )
-        raw = await options.send({
+        raw = await sendWithRequestGzip({
           url: origin.url,
+          body: retryBody,
           headers,
-          body,
-          bodyText: retryBody,
-          signal,
+          latch: gzipLatch,
+          send: (wireBody, wireHeaders) => {
+            sentHeaders = wireHeaders
+            return options.send({
+              url: origin.url,
+              headers: wireHeaders,
+              body: wireBody,
+              bodyText: retryBody,
+              signal,
+            })
+          },
         })
       } catch (error) {
         if (
@@ -412,7 +435,7 @@ export function dispatchRefusalFallback(
       }
       let guarded: Response
       try {
-        guarded = protect(raw, headers, retryBody)
+        guarded = protect(raw, sentHeaders, retryBody)
       } catch {
         reportAnthropicBillingFailure(billing)
         void raw.body?.cancel().catch(() => {})
@@ -465,7 +488,7 @@ export function dispatchRefusalFallback(
           }),
         }
       try {
-        if (!folded && (await wrongModel(billed, headers))) continue
+        if (!folded && (await wrongModel(billed, sentHeaders))) continue
         return { kind: 'none', reason: 'retry-rejected' }
       } finally {
         void billed.body?.cancel().catch(() => {})

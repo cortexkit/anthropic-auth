@@ -535,6 +535,193 @@ describe('Pi client refusal fallback', () => {
       }
     },
   )
+
+  test('Pi refusal retries decide gzip from their own body, latch and environment', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'pi-refusal-gzip-'))
+    const storagePath = join(tempDir, 'accounts.json')
+    process.env.PI_ANTHROPIC_AUTH_FILE = storagePath
+    await saveNativePiFixture({ version: 1, accounts: [] }, storagePath)
+    const native = getPiNativeRuntime(storagePath)
+    const runtime = await native.service()
+    await runtime.updateSettings((settings) => ({
+      ...settings,
+      quota: { enabled: false },
+      cacheKeep: { enabled: false },
+    }))
+    const read = runtime.read.bind(runtime)
+    const readSpy = spyOn(runtime, 'read').mockImplementation(
+      async (...args) => ({
+        ...(await read(...args)),
+        refusalFallbackMode: 'client',
+      }),
+    )
+    const latch = core.getRequestGzipLatch(
+      core.getRequestGzipLatchPath(storagePath),
+    )
+    const envKeys = [
+      'NODE_EXTRA_CA_CERTS',
+      'CLAUDE_CODE_GZIP_REQUEST_BODIES',
+      'HTTPS_PROXY',
+      'https_proxy',
+      'HTTP_PROXY',
+      'http_proxy',
+      'NO_PROXY',
+      'no_proxy',
+    ]
+    const savedEnv = envKeys.map((key) => [key, process.env[key]] as const)
+    const source = { ...anthropicModel, id: 'claude-fable-5-2' }
+    const target = 'claude-opus-4-8'
+    const sent: Array<{
+      model: string
+      gzipped: boolean
+      text: string
+      headers: Headers
+    }> = []
+    let afterOrigin: (() => void) | undefined
+    globalThis.fetch = mock(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        if (!String(input).includes('/v1/messages')) return Response.json({})
+        const headers = new Headers(init?.headers)
+        const gzipped = headers.get('content-encoding') === 'gzip'
+        const bytes =
+          typeof init?.body === 'string'
+            ? new TextEncoder().encode(init.body)
+            : new Uint8Array(init?.body as Uint8Array)
+        const rawText = new TextDecoder().decode(
+          gzipped ? gunzipSync(bytes) : bytes,
+        )
+        const body = JSON.parse(rawText)
+        sent.push({
+          model: body.model,
+          gzipped,
+          text: rawText,
+          headers,
+        })
+        if (body.model === source.id) afterOrigin?.()
+        const retry = body.model === target
+        return new Response(
+          [
+            {
+              type: 'message_start',
+              message: {
+                id: retry ? 'msg_pi_gzip_retry' : 'msg_pi_gzip_origin',
+                model: body.model,
+                usage: { input_tokens: 20 },
+              },
+            },
+            ...(retry
+              ? [
+                  {
+                    type: 'content_block_start',
+                    index: 0,
+                    content_block: { type: 'text', text: '' },
+                  },
+                  {
+                    type: 'content_block_delta',
+                    index: 0,
+                    delta: { type: 'text_delta', text: 'retry answer' },
+                  },
+                  { type: 'content_block_stop', index: 0 },
+                ]
+              : []),
+            {
+              type: 'message_delta',
+              delta: retry
+                ? { stop_reason: 'end_turn' }
+                : {
+                    stop_reason: 'refusal',
+                    stop_details: {
+                      type: 'refusal',
+                      category: 'cyber',
+                      fallback_credit_token: 'pi-gzip-credit',
+                    },
+                  },
+              usage: { output_tokens: 5 },
+            },
+            { type: 'message_stop' },
+          ]
+            .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+            .join(''),
+          { headers: { 'content-type': 'text/event-stream' } },
+        )
+      },
+    ) as unknown as typeof fetch
+    const largeContext = {
+      ...anthropicContext,
+      messages: [{ role: 'user', content: 'x'.repeat(12_000), timestamp: 0 }],
+    } as any
+    const run = async (index: number, context: typeof anthropicContext) => {
+      sent.length = 0
+      const sessionId = `ses_pi_refusal_gzip_${index}`
+      beginPiPrimaryTurn(storagePath, sessionId)
+      try {
+        const result = await streamCortexKitAnthropic(
+          source,
+          context,
+          { sessionId },
+          undefined,
+          undefined,
+          'agent-loop',
+        ).result()
+        expect(result.stopReason).toBe('stop')
+      } finally {
+        endPiPrimaryTurn(storagePath, sessionId)
+        forgetPiMessageThread(sessionId)
+      }
+    }
+    try {
+      for (const key of envKeys) delete process.env[key]
+
+      // 1. Large retry to Anthropic goes out gzipped with cch=00000 on the wire.
+      afterOrigin = undefined
+      await run(0, largeContext)
+      expect(sent.map((entry) => entry.model)).toEqual([source.id, target])
+      expect(sent[0]!.gzipped).toBe(true)
+      expect(sent[1]!.gzipped).toBe(true)
+      expect(sent[1]!.headers.get('content-encoding')).toBe('gzip')
+      expect(sent[1]!.headers.has('content-length')).toBe(false)
+      const unsigned = sent[1]!.text.trimEnd()
+      expect(core.extractBillingHeaderCCH(unsigned)).toBe('00000')
+      const signed = await signRequestBody(unsigned)
+      expect(core.extractBillingHeaderCCH(signed)).not.toBe('00000')
+      expect(resetBillingHeaderCCH(signed)).toBe(unsigned)
+
+      // 2. Small plain origin and its small retry both go out plain.
+      afterOrigin = undefined
+      await run(1, anthropicContext)
+      expect(sent[0]!.gzipped).toBe(false)
+      expect(sent[1]!.gzipped).toBe(false)
+      expect(sent[1]!.headers.get('content-encoding')).toBeNull()
+      expect(sent[1]!.headers.has('content-length')).toBe(false)
+      expect(sent[1]!.text.length).toBeLessThan(4096)
+      expect(await signRequestBody(sent[1]!.text)).toBe(sent[1]!.text)
+
+      // 3. Origin gzipped; NODE_EXTRA_CA_CERTS appears before the retry -> plain.
+      afterOrigin = () => {
+        process.env.NODE_EXTRA_CA_CERTS = '/tmp/pi-company-ca.pem'
+      }
+      await run(2, largeContext)
+      expect(sent[0]!.gzipped).toBe(true)
+      expect(sent[1]!.gzipped).toBe(false)
+      expect(sent[1]!.headers.get('content-encoding')).toBeNull()
+      expect(await signRequestBody(sent[1]!.text)).toBe(sent[1]!.text)
+
+      // 4. Origin gzipped; the shared latch latches before the retry -> plain.
+      delete process.env.NODE_EXTRA_CA_CERTS
+      afterOrigin = () => latch.latchProcess()
+      await run(3, largeContext)
+      expect(sent[0]!.gzipped).toBe(true)
+      expect(sent[1]!.gzipped).toBe(false)
+      expect(sent[1]!.headers.get('content-encoding')).toBeNull()
+      expect(await signRequestBody(sent[1]!.text)).toBe(sent[1]!.text)
+    } finally {
+      readSpy.mockRestore()
+      for (const [key, value] of savedEnv) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  })
 })
 
 const serverFallbackSource = { ...anthropicModel, id: 'claude-fable-5-2' }
