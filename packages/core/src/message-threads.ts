@@ -1144,6 +1144,12 @@ function betasBefore2310(betas: readonly string[]): string[] {
   return list
 }
 
+function withoutBlockBinding(body: Body): Body {
+  if (!isBody(body.thinking)) return body
+  const { block_binding: _binding, ...thinking } = body.thinking
+  return { ...body, thinking }
+}
+
 function restoreFullCacheTail(
   input: MessageThreadInput,
   history: FullTailHistory | undefined,
@@ -1162,22 +1168,19 @@ function restoreFullCacheTail(
   const holders = tailCacheHolders(input.body)
   const slotIndex = holders.indexOf(slot)
   if (slotIndex < 0 || holders.length > 4) return { reason: 'slot_taken' }
-  const prefixWith = (betas?: readonly string[]) =>
-    messageThreadCachePrefix(
-      input.body,
-      tail.messageIndex,
-      tail.blockPath,
-      betas,
+  const matches = (body: Body, betas?: readonly string[]) =>
+    tail.prefix ===
+    messageThreadCachePrefix(body, tail.messageIndex, tail.blockPath, betas)
+  const matchesOlderVersion = () => {
+    const betas = betasBefore2310(input.betas)
+    return (
+      matches(input.body, input.betas) ||
+      matches(input.body, betas) ||
+      // 2.30.0 and older sent `block_binding` only once a chat had thinking.
+      matches(withoutBlockBinding(input.body), betas)
     )
-  if (
-    tail.prefix !== prefixWith() &&
-    !(
-      tail.savedWithBetas &&
-      [input.betas, betasBefore2310(input.betas)].some(
-        (betas) => tail.prefix === prefixWith(betas),
-      )
-    )
-  )
+  }
+  if (!matches(input.body) && !(tail.savedWithBetas && matchesOlderVersion()))
     return { reason: 'prefix_changed' }
   const body = structuredClone(input.body)
   const message = (body.messages as Body[])[tail.messageIndex]

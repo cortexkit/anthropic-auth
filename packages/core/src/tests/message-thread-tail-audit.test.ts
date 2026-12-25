@@ -1318,12 +1318,21 @@ describe('full tails across a host restart', () => {
         )
         expect(withoutBetas).toBe(true)
         record.tail.prefix = messageThreadCachePrefix(
-          f.first.body,
+          {
+            ...f.first.body,
+            ...(saved === betas2300 && { thinking: { type: 'adaptive' } }),
+          },
           2,
           [0],
           messageThreadBetas(new Headers({ 'anthropic-beta': saved })),
         )
         await writeFile(path, JSON.stringify(record))
+        // 2.31.0 and newer add `block_binding` before a chat's first thinking.
+        if (saved === betas2300)
+          f.request.body.thinking = {
+            type: 'adaptive',
+            block_binding: { prefix_mismatch_behavior: 'drop_block' },
+          }
         const outgoing = JSON.parse(
           (await f.render(f.request, betas2310)).bodyText,
         )
