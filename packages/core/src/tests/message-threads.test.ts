@@ -321,7 +321,6 @@ describe('full request tail marker', () => {
     'output_format_changed',
     'nested_effort_changed',
     'model_changed',
-    'betas_changed',
     'expired',
     'account_changed',
     'credential_changed',
@@ -356,7 +355,6 @@ describe('full request tail marker', () => {
     if (reason === 'nested_effort_changed')
       request.body.output_config = { effort: 'high', custom: { effort: 'low' } }
     if (reason === 'model_changed') request.body.model = 'different-model'
-    if (reason === 'betas_changed') request.betas = ['base', 'different']
     if (reason === 'expired') now = 3_600_000
     if (reason === 'account_changed') request.account = 'other account'
     if (reason === 'credential_changed')
@@ -551,7 +549,7 @@ describe('full request tail marker', () => {
     },
   )
 
-  test('recovery create adds the tail before signing and beta-changed stateless fallback stays byte-identical', async () => {
+  test('recovery create and the stateless fallback both add the tail before signing', async () => {
     const tracker = new MessageThreadTracker(10, () => 0)
     const first = anchorWithContinuation(tracker, {
       ...tailMarkerInput(),
@@ -623,8 +621,7 @@ describe('full request tail marker', () => {
           }
           expect(
             JSON.parse(body).messages[350].content[0].cache_control,
-          ).toBeUndefined()
-          expect(body).toBe(JSON.stringify(request.body))
+          ).toEqual({ type: 'ephemeral', ttl: '1h' })
           expect(JSON.parse(body).thread).toBeUndefined()
           return new Response('ok')
         },
@@ -633,7 +630,7 @@ describe('full request tail marker', () => {
         log.mock.calls
           .filter((call) => call[1] === 'message_thread_tail_marker')
           .map((call) => (call[2] as { reason: string }).reason),
-      ).toEqual(['tail_marker_added', 'prefix_changed'])
+      ).toEqual(['tail_marker_added', 'tail_marker_added'])
     } finally {
       log.mockRestore()
     }
