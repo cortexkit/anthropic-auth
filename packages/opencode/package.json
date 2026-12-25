@@ -43,6 +43,7 @@
   },
   "files": [
     "dist",
+    "models.json",
     "src/tui.tsx",
     "src/tui",
     "src/tui-compiled",
