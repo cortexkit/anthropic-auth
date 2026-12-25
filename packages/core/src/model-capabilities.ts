@@ -734,6 +734,26 @@ export function resolveClaudeModelCapabilities(
   return resolved
 }
 
+/** Older models that work without a row, because they need no special handling. */
+const CLAUDE_MODELS_WITHOUT_ROW = [
+  'claude-opus-4-5',
+  'claude-opus-4-6',
+  'claude-opus-4-7',
+  'claude-sonnet-4-5',
+  'claude-sonnet-4-6',
+  'claude-haiku-4-5',
+]
+
+/**
+ * Every Claude model this version can serve, without dated forms such as
+ * `claude-haiku-4-5-20251001`. The OpenCode and Pi packages ship it as
+ * `models.json`, so that CortexKit offers only models the running version knows.
+ */
+export const KNOWN_CLAUDE_MODELS: readonly string[] = [
+  ...CLAUDE_MODELS_WITHOUT_ROW,
+  ...CLAUDE_MODEL_CAPABILITIES.map((row) => row.id),
+].sort()
+
 /** The row for an exact model id; throws when the table has no such row. */
 export function getClaudeModelCapabilities(
   id: string,

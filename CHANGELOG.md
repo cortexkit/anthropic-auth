@@ -2,6 +2,10 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- The OpenCode and Pi packages contain `models.json`, the list of Claude models that this version knows. CortexKit uses it to offer only those.
+
 ## 2.31.1
 
 - After an update of the plugin, a long running chat no longer has to be written to Claude's cache once more because the list of beta features changed. This also covers the update from 2.30.0 and 2.31.0.
