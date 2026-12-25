@@ -17,7 +17,10 @@ import {
 } from './message-thread-tail-store.ts'
 import type { NativeLocalPoolBinding } from './pool-binding.ts'
 import { raceWithSignal } from './request-abort.ts'
-import { isServerFallbackUsageMarker } from './server-fallback-usage.ts'
+import {
+  isServerFallbackUsageMarker,
+  SERVER_SIDE_FALLBACK_BETA,
+} from './server-fallback-usage.ts'
 import {
   createSseFramer,
   decodeSseFrame,
@@ -785,7 +788,12 @@ function fixedThreadFields(
   }
 }
 
-/** Canonical cacheable prefix through one content block, using thread history rules. */
+/**
+ * Canonical cacheable prefix through one content block, using thread history
+ * rules. Betas don't count: Anthropic was measured reading an entry that was
+ * written with another beta list. Only records saved by 2.31.0 and older
+ * include them; see `savedWithBetas`.
+ */
 export function messageThreadCachePrefix(
   body: Body,
   messageIndex: number,
@@ -1038,7 +1046,6 @@ function fullCacheTail(
     input.body,
     tail.messageIndex,
     tail.blockPath,
-    input.betas,
   )
   return prefix
     ? {
@@ -1109,6 +1116,40 @@ function tailCacheHolders(body: Body): Body[] {
   return [...fixed, ...messages, ...(body.cache_control ? [body] : [])]
 }
 
+/**
+ * The list that 2.30.0 and older, which followed Claude Code 2.1.302, sent for
+ * the same request. Without it, a chat's first request after an update would
+ * lose its saved cache boundary and write most of the chat again.
+ */
+function betasBefore2310(betas: readonly string[]): string[] {
+  const list = betas.filter(
+    (beta) =>
+      beta !== 'tool-provenance-2026-10-26' &&
+      beta !== 'claude-code-side-query-2026-09-29',
+  )
+  const move = (beta: string, place: (rest: string[]) => number) => {
+    const from = list.indexOf(beta)
+    if (from < 0) return
+    list.splice(from, 1)
+    list.splice(place(list), 0, beta)
+  }
+  move(
+    'thinking-token-count-2026-05-13',
+    (rest) => rest.indexOf('interleaved-thinking-2025-05-14') + 1,
+  )
+  move(SERVER_SIDE_FALLBACK_BETA, (rest) => {
+    const threads = rest.indexOf(MESSAGE_THREADS_BETA)
+    return threads < 0 ? rest.length : threads
+  })
+  return list
+}
+
+function withoutBlockBinding(body: Body): Body {
+  if (!isBody(body.thinking)) return body
+  const { block_binding: _binding, ...thinking } = body.thinking
+  return { ...body, thinking }
+}
+
 function restoreFullCacheTail(
   input: MessageThreadInput,
   history: FullTailHistory | undefined,
@@ -1127,15 +1168,19 @@ function restoreFullCacheTail(
   const holders = tailCacheHolders(input.body)
   const slotIndex = holders.indexOf(slot)
   if (slotIndex < 0 || holders.length > 4) return { reason: 'slot_taken' }
-  if (
-    tail.prefix !==
-    messageThreadCachePrefix(
-      input.body,
-      tail.messageIndex,
-      tail.blockPath,
-      input.betas,
+  const matches = (body: Body, betas?: readonly string[]) =>
+    tail.prefix ===
+    messageThreadCachePrefix(body, tail.messageIndex, tail.blockPath, betas)
+  const matchesOlderVersion = () => {
+    const betas = betasBefore2310(input.betas)
+    return (
+      matches(input.body, input.betas) ||
+      matches(input.body, betas) ||
+      // 2.30.0 and older sent `block_binding` only once a chat had thinking.
+      matches(withoutBlockBinding(input.body), betas)
     )
-  )
+  }
+  if (!matches(input.body) && !(tail.savedWithBetas && matchesOlderVersion()))
     return { reason: 'prefix_changed' }
   const body = structuredClone(input.body)
   const message = (body.messages as Body[])[tail.messageIndex]

@@ -128,7 +128,12 @@ test('a plain delete leaves a same-millisecond peer replacement published after 
     })
     await writeFile(
       staged,
-      JSON.stringify({ v: 1, continued: true, tail: replacementTail }),
+      JSON.stringify({
+        v: 1,
+        continued: true,
+        withoutBetas: true,
+        tail: replacementTail,
+      }),
       { mode: 0o600 },
     )
 
@@ -343,7 +348,12 @@ test.each([
   const path = join(store.directory, boundaryName)
   const staged = `${path}.peer`
   const leasePath = join(store.directory, 'tails')
-  const peer = { v: 1, continued: true, tail: replacementTail }
+  const peer = {
+    v: 1,
+    continued: true,
+    withoutBetas: true,
+    tail: replacementTail,
+  }
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   const completed = Promise.withResolvers<void>()
@@ -663,11 +673,13 @@ test('tail queue keeps the newest queued save for each path', async () => {
     expect(JSON.parse(await readFile(firstPath, 'utf8'))).toEqual({
       v: 1,
       continued: true,
+      withoutBetas: true,
       tail: first,
     })
     expect(JSON.parse(await readFile(secondPath, 'utf8'))).toEqual({
       v: 1,
       continued: true,
+      withoutBetas: true,
       tail: second,
     })
   } finally {
@@ -728,6 +740,7 @@ test.each(['save', 'delete'] as const)(
       expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({
         v: 1,
         continued: true,
+        withoutBetas: true,
         tail: fresh,
       })
     } finally {
@@ -753,11 +766,13 @@ test.each([
     const peerRecord = JSON.stringify({
       v: 1,
       continued: true,
+      withoutBetas: true,
       tail: { ...boundaryTail, acceptedAt: 1_002 },
     })
     const initialRecord = JSON.stringify({
       v: 1,
       continued: false,
+      withoutBetas: true,
       tail: boundaryTail,
     })
     const staged = Promise.withResolvers<void>()
@@ -1271,16 +1286,65 @@ async function restartFixture(acceptContinuation = true) {
     store,
     first,
     request: next(continued),
-    render: (request: MessageThreadInput) =>
+    render: (request: MessageThreadInput, betas = 'base') =>
       prepareMessageThreadRequest(tracker, {
         ...request,
-        headers: new Headers({ 'anthropic-beta': 'base' }),
+        headers: new Headers({ 'anthropic-beta': betas }),
         bodyText: JSON.stringify(request.body),
       }),
   }
 }
 
+// The main list that 2.30.0 sent for Claude Haiku 5.5 with the server-side
+// fallback on, and the one that 2.31.0 sends.
+const betas2300 =
+  'oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,claude-code-20250219,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,server-side-fallback-2026-07-01'
+const betas2310 =
+  'oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,claude-code-20250219,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07'
+
 describe('full tails across a host restart', () => {
+  test.each([
+    ['2.30.0', betas2300, true],
+    ['2.31.0', betas2310, true],
+    ['another list', 'base', false],
+  ] as const)(
+    'a record saved with the betas of %s',
+    async (_name, saved, kept) => {
+      const f = await restartFixture()
+      try {
+        const path = await f.path()
+        const { withoutBetas, ...record } = JSON.parse(
+          await readFile(path, 'utf8'),
+        )
+        expect(withoutBetas).toBe(true)
+        record.tail.prefix = messageThreadCachePrefix(
+          {
+            ...f.first.body,
+            ...(saved === betas2300 && { thinking: { type: 'adaptive' } }),
+          },
+          2,
+          [0],
+          messageThreadBetas(new Headers({ 'anthropic-beta': saved })),
+        )
+        await writeFile(path, JSON.stringify(record))
+        // 2.31.0 and newer add `block_binding` before a chat's first thinking.
+        if (saved === betas2300)
+          f.request.body.thinking = {
+            type: 'adaptive',
+            block_binding: { prefix_mismatch_behavior: 'drop_block' },
+          }
+        const outgoing = JSON.parse(
+          (await f.render(f.request, betas2310)).bodyText,
+        )
+        expect(outgoing.messages[2].content[0].cache_control).toEqual(
+          kept ? long : undefined,
+        )
+      } finally {
+        await f.close()
+      }
+    },
+  )
+
   test('the first create reuses the accepted full prefix without storing message text', async () => {
     const f = await restartFixture()
     try {
@@ -1288,15 +1352,8 @@ describe('full tails across a host restart', () => {
       expect(outgoing.thread).toEqual({ type: 'create' })
       expect(outgoing.messages[2].content[0].cache_control).toEqual(long)
       expect(outgoing.system[0].cache_control).toBeUndefined()
-      const prefix = messageThreadCachePrefix(
-        f.first.body,
-        2,
-        [0],
-        f.first.betas,
-      )
-      expect(messageThreadCachePrefix(outgoing, 2, [0], f.first.betas)).toBe(
-        prefix,
-      )
+      const prefix = messageThreadCachePrefix(f.first.body, 2, [0])
+      expect(messageThreadCachePrefix(outgoing, 2, [0])).toBe(prefix)
       const path = await f.path()
       expect(await readdir(f.store.directory)).toHaveLength(1)
       const raw = await readFile(path, 'utf8')
@@ -1577,16 +1634,22 @@ describe('full-tail state and wire invariants', () => {
     expectSkip(tracker, next(first), 'no_continuation')
   })
 
-  test.each(['betas', 'speed'] as const)(
-    'changed %s fails the tail prefix check closed',
-    (field) => {
-      const { tracker, continued } = seeded()
-      const request = { ...next(continued), stateless: true }
-      if (field === 'betas') request.betas = ['base', 'different']
-      else request.body.speed = 'fast'
-      expectSkip(tracker, request, 'prefix_changed')
-    },
-  )
+  test('a changed speed fails the tail prefix check closed', () => {
+    const { tracker, continued } = seeded()
+    const request = { ...next(continued), stateless: true }
+    request.body.speed = 'fast'
+    expectSkip(tracker, request, 'prefix_changed')
+  })
+
+  test('another beta list keeps the tail marker', () => {
+    const { tracker, continued } = seeded()
+    const prepared = tracker.prepare({
+      ...next(continued),
+      stateless: true,
+      betas: ['base', 'different'],
+    })
+    expect(prepared.tailMarkerAdded).toBe(true)
+  })
 
   test('unavailable slot reads no message prefix and clones nothing', () => {
     const { tracker, continued } = seeded()

@@ -2815,6 +2815,9 @@ async function sendAnthropicRequestAttempt(
       billing,
       protectedOrigin,
       isFresh: fresh,
+      requestGzipLatch: getRequestGzipLatch(
+        getRequestGzipLatchPath(options.storagePath),
+      ),
       lifecycle,
       signal: init.signal ?? undefined,
       authorize: extra.authorize,

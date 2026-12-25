@@ -5351,6 +5351,138 @@ describe('OpenCode 2 native Anthropic adapter: request-body gzip', () => {
     expect(latch.latchedThisProcess).toBe(false)
   })
 
+  test('a refusal fallback retry chooses gzip from its own body and the shared latch', async () => {
+    const envKeys = [
+      'NODE_EXTRA_CA_CERTS',
+      'CLAUDE_CODE_GZIP_REQUEST_BODIES',
+      'HTTPS_PROXY',
+      'https_proxy',
+      'HTTP_PROXY',
+      'http_proxy',
+      'NO_PROXY',
+      'no_proxy',
+    ]
+    const saved = envKeys.map((key) => [key, process.env[key]] as const)
+    const { source } = makeSource()
+    const latch = new RequestGzipLatch()
+    const sent: { url: string; headers: Headers; body: Uint8Array }[] = []
+    const native = createNativeAnthropicAdapter({
+      source,
+      requestGzipLatch: latch,
+      fetch: (async (url: unknown, init?: RequestInit) => {
+        const headers = new Headers(init?.headers)
+        const body =
+          typeof init?.body === 'string'
+            ? new TextEncoder().encode(init.body)
+            : new Uint8Array(init?.body as Uint8Array)
+        sent.push({ url: String(url), headers, body })
+        const text = new TextDecoder().decode(
+          headers.get('content-encoding') === 'gzip' ? gunzipSync(body) : body,
+        )
+        const model = JSON.parse(text).model as string
+        return fallbackReply(model, model === FALLBACK_SOURCE)
+      }) as typeof fetch,
+    })
+    const host = new Host(native.adapter)
+    const largeBody = () => ({
+      ...sonnetPayload(),
+      model: FALLBACK_SOURCE,
+      stream: true,
+      system: [{ type: 'text', text: 'context '.repeat(2000) }],
+    })
+    const refuseAndRetry = async (sessionID: string, payload: unknown) => {
+      const { attempt, final } = await host.run(
+        scopeOf({ modelID: FALLBACK_SOURCE, sessionID }),
+        hostRequest(payload),
+      )
+      const originGzipped = final.headers.get('content-encoding') === 'gzip'
+      const response = await native.adapter.rewriteResponse?.({
+        ...attempt,
+        attempt,
+        request: final,
+        response: fallbackReply(FALLBACK_SOURCE, true),
+      })
+      const text = await response?.text()
+      expect(text).toContain('the retry answered')
+      return { originGzipped }
+    }
+    try {
+      for (const key of envKeys) delete process.env[key]
+
+      // Unlatched and direct to Anthropic: a large retry goes out gzipped.
+      const first = await refuseAndRetry('ses_retry_gzip_large', largeBody())
+      expect(first.originGzipped).toBe(true)
+      expect(sent).toHaveLength(1)
+      const firstRetry = sent[0]!
+      expect(new URL(firstRetry.url).host).toBe('api.anthropic.com')
+      expect(firstRetry.headers.get('content-encoding')).toBe('gzip')
+      expect(firstRetry.headers.has('content-length')).toBe(false)
+      const unpacked = new TextDecoder().decode(gunzipSync(firstRetry.body))
+      const unsigned = unpacked.trimEnd()
+      expect(unpacked.slice(unsigned.length)).toMatch(/^\n[ \t]{0,256}$/)
+      expect(extractBillingHeaderCCH(unsigned)).toBe('00000')
+      expect(JSON.parse(unsigned).model).toBe(FALLBACK_TARGET)
+      const signed = await signRequestBody(unsigned)
+      expect(extractBillingHeaderCCH(signed)).not.toBe('00000')
+      expect(resetBillingHeaderCCH(signed)).toBe(unsigned)
+
+      // Small plain origin and its small retry both go out plain.
+      const { attempt: a2, final: f2 } = await host.run(
+        scopeOf({ modelID: FALLBACK_SOURCE, sessionID: 'ses_retry_small' }),
+        hostRequest({
+          ...sonnetPayload(),
+          model: FALLBACK_SOURCE,
+          stream: true,
+        }),
+      )
+      expect(f2.headers.get('content-encoding')).toBeNull()
+      const r2 = await native.adapter.rewriteResponse?.({
+        ...a2,
+        attempt: a2,
+        request: f2,
+        response: fallbackReply(FALLBACK_SOURCE, true),
+      })
+      expect(await r2?.text()).toContain('the retry answered')
+      const smallRetry = sent.at(-1)!
+      expect(smallRetry.headers.get('content-encoding')).toBeNull()
+      expect(smallRetry.headers.has('content-length')).toBe(false)
+      const smallText = new TextDecoder().decode(smallRetry.body)
+      expect(smallText.length).toBeLessThan(4096)
+      expect(extractBillingHeaderCCH(smallText)).not.toBe('00000')
+      expect(await signRequestBody(smallText)).toBe(smallText)
+      expect(JSON.parse(smallText).model).toBe(FALLBACK_TARGET)
+
+      // Origin went out gzipped, then the shared latch latched: the large retry
+      // obeys the latch and goes out plain.
+      const { attempt: a3, final: f3 } = await host.run(
+        scopeOf({ modelID: FALLBACK_SOURCE, sessionID: 'ses_retry_latch' }),
+        hostRequest(largeBody()),
+      )
+      expect(f3.headers.get('content-encoding')).toBe('gzip')
+      latch.latchProcess()
+      const r3 = await native.adapter.rewriteResponse?.({
+        ...a3,
+        attempt: a3,
+        request: f3,
+        response: fallbackReply(FALLBACK_SOURCE, true),
+      })
+      expect(await r3?.text()).toContain('the retry answered')
+      const latchedRetry = sent.at(-1)!
+      expect(latchedRetry.headers.get('content-encoding')).toBeNull()
+      expect(latchedRetry.headers.has('content-length')).toBe(false)
+      const latchedText = new TextDecoder().decode(latchedRetry.body)
+      expect(latchedText.length).toBeGreaterThan(4096)
+      expect(await signRequestBody(latchedText)).toBe(latchedText)
+      expect(JSON.parse(latchedText).model).toBe(FALLBACK_TARGET)
+    } finally {
+      native.dispose()
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  })
+
   test('title requests are auxiliary; the HTTP relay envelope stays identity', async () => {
     const { source } = makeSource({
       authorize: () =>

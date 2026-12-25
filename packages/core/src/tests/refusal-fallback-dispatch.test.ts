@@ -4,8 +4,10 @@ import type { CacheChain } from '../cache-chain.ts'
 import {
   extractBillingHeaderCCH,
   hasValidRequestBodySignature,
+  resetBillingHeaderCCH,
   signRequestBody,
 } from '../cch.ts'
+import { CLAUDE_CODE_GZIP_MIN_BODY_CHARS } from '../constants.ts'
 import { FALLBACK_CREDIT_PLACEHOLDER } from '../fallback-credit.ts'
 import * as refusalBilling from '../refusal-fallback-billing.ts'
 import {
@@ -13,6 +15,7 @@ import {
   type RefusalFallbackDispatchOptions,
   resendRefusalFallbackSource,
 } from '../refusal-fallback-dispatch.ts'
+import { RequestGzipLatch } from '../request-gzip.ts'
 import { SERVER_SIDE_FALLBACK_BETA } from '../server-fallback-usage.ts'
 import { createSseFramer } from '../sse.ts'
 
@@ -1111,17 +1114,271 @@ test.each([
   },
 )
 
-test('a gzipped retry carries its final signature and is never replayed uncompressed', async () => {
-  const { options, sends, replies } = await setup()
-  options.origin.headers.set('content-encoding', 'gzip')
-  replies.push(() => rejected('unsupported content encoding', 415))
-  assertStandingRefusal(await dispatchRefusalFallback(origin(), options).text())
-  expect(sends).toHaveLength(1)
-  const { body, bodyText, headers } = at(sends)
-  expect(headers.get('content-encoding')).toBe('gzip')
-  expect(body).toBeInstanceOf(Uint8Array)
-  expect(gunzipSync(body as Uint8Array).toString()).toBe(bodyText)
-  expect(await hasValidRequestBodySignature(bodyText)).toBe(true)
+const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages?beta=true'
+
+const GZIP_ENV_KEYS = [
+  'CLAUDE_CODE_GZIP_REQUEST_BODIES',
+  'NODE_EXTRA_CA_CERTS',
+  'CLAUDE_CODE_CLIENT_CERT',
+  'CLAUDE_CODE_CLIENT_KEY',
+  'HTTPS_PROXY',
+  'https_proxy',
+  'HTTP_PROXY',
+  'http_proxy',
+  'NO_PROXY',
+  'no_proxy',
+]
+
+async function withGzipEnv<T>(
+  overrides: Record<string, string>,
+  run: () => Promise<T>,
+): Promise<T> {
+  const saved = GZIP_ENV_KEYS.map((key) => [key, process.env[key]] as const)
+  try {
+    for (const key of GZIP_ENV_KEYS) delete process.env[key]
+    for (const [key, value] of Object.entries(overrides))
+      process.env[key] = value
+    return await run()
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+function useRetryOrigin(
+  options: RefusalFallbackDispatchOptions,
+  url: string,
+  latch: RequestGzipLatch = new RequestGzipLatch(),
+) {
+  options.origin = { ...options.origin, url }
+  options.requestGzipLatch = latch
+  options.authorize = () => ({
+    kind: 'authorized',
+    accountId: options.origin.accountId,
+    credentialId: options.origin.credentialId,
+    url,
+    accessToken: 'fresh-bearer',
+  })
+}
+
+async function continuationBodies(fullChars: number) {
+  const short = {
+    ...input,
+    messages: [{ role: 'user', content: 'tail' }],
+    thread: { type: 'continue', previous_message_id: 'source-thread' },
+  }
+  const full = {
+    ...input,
+    system: [...input.system, { type: 'text', text: '' }],
+    messages: [
+      ...input.messages,
+      { role: 'assistant', content: 'prior reply' },
+      ...short.messages,
+    ],
+  }
+  const fill = Math.max(0, fullChars - JSON.stringify(full).length)
+  full.system[1] = { type: 'text', text: 'x'.repeat(fill) }
+  return {
+    shortBody: await signRequestBody(JSON.stringify(short)),
+    fullBody: JSON.stringify(full),
+  }
+}
+
+function expectPlainSigned(
+  send: Parameters<RefusalFallbackDispatchOptions['send']>[0],
+) {
+  expect(typeof send.body).toBe('string')
+  expect(send.body).toBe(send.bodyText)
+  expect(send.headers.get('content-encoding')).toBeNull()
+  expect(send.headers.get('content-length')).toBeNull()
+}
+
+test('a small plain follow-up refusal retries its large full body gzipped', async () => {
+  await withGzipEnv({}, async () => {
+    const { shortBody, fullBody } = await continuationBodies(20_000)
+    expect(shortBody.length).toBeLessThan(CLAUDE_CODE_GZIP_MIN_BODY_CHARS)
+    const { options, sends } = await setup({
+      bodyText: shortBody,
+      fullBodyText: fullBody,
+    })
+    useRetryOrigin(options, ANTHROPIC_URL)
+    const output = await dispatchRefusalFallback(origin(), options).text()
+    expect(output).toContain('answer')
+    expect(sends).toHaveLength(1)
+    const send = at(sends)
+    expect(send.headers.get('content-encoding')).toBe('gzip')
+    expect(send.headers.get('content-length')).toBeNull()
+    expect(send.body).toBeInstanceOf(Uint8Array)
+    const compressed = send.body as Uint8Array
+    expect(compressed[9]).toBe(0xff)
+    const plain = new TextDecoder().decode(gunzipSync(compressed))
+    const unsigned = resetBillingHeaderCCH(send.bodyText)
+    expect(plain.startsWith(unsigned)).toBe(true)
+    expect(plain.slice(unsigned.length)).toMatch(/^\n[ \t]{0,256}$/)
+    expect(extractBillingHeaderCCH(plain)).toBe('00000')
+    // The signature in bodyText is the one signing the unpacked plain body gives.
+    expect(extractBillingHeaderCCH(send.bodyText)).not.toBe('00000')
+    expect(await hasValidRequestBodySignature(send.bodyText)).toBe(true)
+    expect(await signRequestBody(plain.trimEnd())).toBe(send.bodyText)
+    const json = JSON.parse(send.bodyText)
+    expect(json.thread).toEqual({ type: 'create' })
+    expect(json.model).toBe(opus48)
+    expect(JSON.parse(fullBody).system[1].text).toBe(json.system[1].text)
+    expect(options.origin.headers.get('content-encoding')).toBeNull()
+  })
+})
+
+test('a retry smaller than the limit goes out plain after a gzipped origin', async () => {
+  await withGzipEnv({}, async () => {
+    const bodyText = await signRequestBody(JSON.stringify(input))
+    expect(bodyText.length).toBeLessThan(CLAUDE_CODE_GZIP_MIN_BODY_CHARS)
+    const originHeaders = new Headers({
+      'content-type': 'application/json',
+      'content-encoding': 'gzip',
+      'content-length': '480',
+    })
+    const { options, sends } = await setup({ bodyText, headers: originHeaders })
+    useRetryOrigin(options, ANTHROPIC_URL)
+    const output = await dispatchRefusalFallback(origin(), options).text()
+    expect(output).toContain('answer')
+    expect(sends).toHaveLength(1)
+    const send = at(sends)
+    expectPlainSigned(send)
+    expect(await hasValidRequestBodySignature(send.bodyText)).toBe(true)
+    expect(originHeaders.get('content-encoding')).toBe('gzip')
+    expect(originHeaders.get('content-length')).toBe('480')
+  })
+})
+
+test('the gzip latch switched off sends a large retry plain even after a gzipped origin', async () => {
+  await withGzipEnv({}, async () => {
+    const { fullBody } = await continuationBodies(20_000)
+    const latch = new RequestGzipLatch()
+    latch.latchProcess()
+    const { options, sends } = await setup({
+      bodyText: await signRequestBody(
+        JSON.stringify({
+          ...input,
+          thread: { type: 'continue', previous_message_id: 'source-thread' },
+        }),
+      ),
+      fullBodyText: fullBody,
+      headers: new Headers({
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+      }),
+    })
+    useRetryOrigin(options, ANTHROPIC_URL, latch)
+    await dispatchRefusalFallback(origin(), options).text()
+    expect(sends).toHaveLength(1)
+    expectPlainSigned(at(sends))
+  })
+})
+
+test('a gzip-rejected retry is resent uncompressed and latches later retries plain', async () => {
+  await withGzipEnv({}, async () => {
+    const { shortBody, fullBody } = await continuationBodies(20_000)
+    const latch = new RequestGzipLatch()
+    const { options, sends, replies } = await setup({
+      bodyText: shortBody,
+      fullBodyText: fullBody,
+    })
+    useRetryOrigin(options, ANTHROPIC_URL, latch)
+    replies.push(() => new Response('Unsupported Media Type', { status: 415 }))
+    const output = await dispatchRefusalFallback(origin(), options).text()
+    expect(output).toContain('answer')
+    expect(sends).toHaveLength(2)
+    const first = at(sends, 0)
+    const resend = at(sends, 1)
+    expect(first.headers.get('content-encoding')).toBe('gzip')
+    expect(first.headers.get('content-length')).toBeNull()
+    expect(first.body).toBeInstanceOf(Uint8Array)
+    expectPlainSigned(resend)
+    expect(resend.bodyText).toBe(first.bodyText)
+    expect(resend.headers.get('x-client-request-id')).toBe(
+      first.headers.get('x-client-request-id'),
+    )
+    expect(resend.headers.get('authorization')).toBe('Bearer fresh-bearer')
+    expect(await hasValidRequestBodySignature(resend.bodyText)).toBe(true)
+    expect(latch.latchedThisProcess).toBe(true)
+
+    const next = await setup({
+      bodyText: await signRequestBody(
+        JSON.stringify({
+          ...input,
+          messages: [{ role: 'user', content: 'next' }],
+        }),
+      ),
+    })
+    useRetryOrigin(next.options, ANTHROPIC_URL, latch)
+    await dispatchRefusalFallback(origin(), next.options).text()
+    expect(next.sends).toHaveLength(1)
+    expectPlainSigned(at(next.sends))
+  })
+})
+
+test.each([
+  ['NODE_EXTRA_CA_CERTS', { NODE_EXTRA_CA_CERTS: '/etc/ssl/company-ca.pem' }],
+  [
+    'CLAUDE_CODE_GZIP_REQUEST_BODIES=0',
+    { CLAUDE_CODE_GZIP_REQUEST_BODIES: '0' },
+  ],
+] as const)(
+  'the environment (%s) switches off gzip for a large retry after a gzipped origin',
+  async (_label, env) => {
+    await withGzipEnv(env, async () => {
+      const { fullBody } = await continuationBodies(20_000)
+      const { options, sends } = await setup({
+        bodyText: await signRequestBody(
+          JSON.stringify({
+            ...input,
+            thread: {
+              type: 'continue',
+              previous_message_id: 'source-thread',
+            },
+          }),
+        ),
+        fullBodyText: fullBody,
+        headers: new Headers({
+          'content-type': 'application/json',
+          'content-encoding': 'gzip',
+        }),
+      })
+      useRetryOrigin(options, ANTHROPIC_URL)
+      await dispatchRefusalFallback(origin(), options).text()
+      expect(sends).toHaveLength(1)
+      expectPlainSigned(at(sends))
+    })
+  },
+)
+
+test('a large retry to a non-Anthropic origin goes out plain even after a gzipped origin', async () => {
+  await withGzipEnv({}, async () => {
+    const large = {
+      ...input,
+      system: [
+        ...input.system,
+        { type: 'text', text: 'context '.repeat(1500) },
+      ],
+    }
+    const bodyText = await signRequestBody(JSON.stringify(large))
+    expect(bodyText.length).toBeGreaterThanOrEqual(
+      CLAUDE_CODE_GZIP_MIN_BODY_CHARS,
+    )
+    const { options, sends } = await setup({
+      bodyText,
+      headers: new Headers({
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+      }),
+    })
+    useRetryOrigin(options, binding.url)
+    await dispatchRefusalFallback(origin(), options).text()
+    expect(sends).toHaveLength(1)
+    expectPlainSigned(at(sends))
+  })
 })
 
 test('freshness is checked at parse, after authority, after a wrong-model error, and before retry content', async () => {

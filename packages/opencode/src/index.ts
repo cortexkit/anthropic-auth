@@ -8746,6 +8746,7 @@ const anthropicAuthPlugin = async (
                   fullBodyText,
                 },
                 isFresh: fresh,
+                requestGzipLatch,
                 signal: init?.signal ?? undefined,
                 protectedOrigin,
                 lifecycle: resend ? undefined : roundLifecycle(payer),

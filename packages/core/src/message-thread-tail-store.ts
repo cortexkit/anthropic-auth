@@ -33,6 +33,8 @@ export interface FullCacheTail {
   prefix: string
   control: { type: 'ephemeral'; ttl?: '1h' | '5m' }
   acceptedAt: number
+  /** Read from a record of 2.31.0 or older, whose `prefix` includes the betas. */
+  savedWithBetas?: true
 }
 
 interface Entry {
@@ -87,6 +89,7 @@ function entryFromBytes(bytes: Buffer): Entry | undefined {
   if (bytes.length > MAX_RECORD_BYTES) return undefined
   const value = JSON.parse(bytes.toString('utf8')) as Partial<Entry> & {
     v?: number
+    withoutBetas?: boolean
   }
   const tail = value?.tail
   if (
@@ -124,6 +127,7 @@ function entryFromBytes(bytes: Buffer): Entry | undefined {
         ...(tail.control.ttl && { ttl: tail.control.ttl }),
       },
       acceptedAt: tail.acceptedAt,
+      ...(value.withoutBetas !== true && { savedWithBetas: true as const }),
     },
   }
 }
@@ -361,7 +365,13 @@ export class MessageThreadTailStore {
               } else {
                 if (retry) await assertCurrent()
                 if (!fullCacheTailExpired(tail, now)) {
-                  const data = JSON.stringify({ v: 1, continued, tail })
+                  const { savedWithBetas, ...saved } = tail
+                  const data = JSON.stringify({
+                    v: 1,
+                    continued,
+                    withoutBetas: !savedWithBetas,
+                    tail: saved,
+                  })
                   if (
                     activeSave &&
                     Buffer.byteLength(data) <= MAX_RECORD_BYTES

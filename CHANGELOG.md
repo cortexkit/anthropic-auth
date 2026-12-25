@@ -2,6 +2,11 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- After an update of the plugin, a long running chat no longer has to be written to Claude's cache once more because the list of beta features changed. This also covers the update from 2.30.0 and 2.31.0.
+- When Claude refuses a message for safety and another model answers, that large request is compressed again. Since 2.31.0 it could go out uncompressed, which is slow on a slow connection.
+
 ## 2.31.0
 
 - The first request after Claude's first thinking in a chat no longer uploads the whole conversation again. On a slow connection with a long chat, that could add minutes to the turn. This concerns Opus 5.6 and Sonnet 5.6, and other models from 5.1 on if you set how changed history is handled (`thinking_binding_prefix_mismatch_behavior`). Reported by @iceteaSA (#1115).
