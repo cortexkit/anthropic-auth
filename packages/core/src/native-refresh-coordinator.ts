@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto'
 import {
-  acquireRefreshFileLock,
   LockContentionError,
   type RefreshFileLock,
 } from '@cortexkit/common-auth/fs'
@@ -65,6 +64,7 @@ import {
   type NativePoolStoreOptions,
   trackNativePoolWrite,
 } from './pool-store.ts'
+import { refreshLockAttempt } from './refresh-lock-attempt.ts'
 import { tokenFingerprint } from './token-fingerprint.ts'
 
 export const NATIVE_REFRESH_MAX_ATTEMPTS = 3
@@ -718,24 +718,27 @@ export function createNativeRefreshCoordinator(
   async function handoffLock(identity: string): Promise<RefreshFileLock> {
     const spec = nativeAccountProviderLock(options.paths, identity)
     const started = performance.now()
+    const remaining = () =>
+      POOL_LOCK_DEFAULTS.timeoutMs - (performance.now() - started)
+    const attempt = refreshLockAttempt({
+      name: spec.name,
+      path: spec.path,
+      ttlMs: POOL_LOCK_DEFAULTS.ttlMs,
+      renew: true,
+      onContended: onLockEvent
+        ? () =>
+            onLockEvent({
+              type: 'contended',
+              name: spec.name,
+              path: spec.path,
+            })
+        : undefined,
+      onStep: options.onLockStep
+        ? (step) => options.onLockStep?.(spec, step)
+        : undefined,
+    })
     for (;;) {
-      const lock = await acquireRefreshFileLock({
-        name: spec.name,
-        path: spec.path,
-        ttlMs: POOL_LOCK_DEFAULTS.ttlMs,
-        renew: true,
-        onContended: onLockEvent
-          ? () =>
-              onLockEvent({
-                type: 'contended',
-                name: spec.name,
-                path: spec.path,
-              })
-          : undefined,
-        onStep: options.onLockStep
-          ? (step) => options.onLockStep?.(spec, step)
-          : undefined,
-      })
+      const lock = await attempt.acquire()
       if (lock) {
         try {
           await lock.assertOwned()
@@ -758,17 +761,19 @@ export function createNativeRefreshCoordinator(
       // acquireRefreshFileLock's onContended reports a live-holder refusal. A
       // null can also mean a stale-eviction-marker refusal without a live holder;
       // neither diagnostic is an ownership assertion.
-      const remaining =
-        POOL_LOCK_DEFAULTS.timeoutMs - (performance.now() - started)
-      if (remaining <= 0)
+      const waitBudget = remaining()
+      if (waitBudget <= 0) {
+        attempt.throwIfChanging()
         throw new LockContentionError({
           target: spec.path,
           name: spec.name,
           timeoutMs: POOL_LOCK_DEFAULTS.timeoutMs,
         })
+      }
       await new Promise((resolve) =>
-        setTimeout(resolve, Math.min(POOL_LOCK_DEFAULTS.retryMs, remaining)),
+        setTimeout(resolve, Math.min(POOL_LOCK_DEFAULTS.retryMs, waitBudget)),
       )
+      if (lock === undefined && remaining() <= 0) attempt.throwIfChanging()
     }
   }
 
