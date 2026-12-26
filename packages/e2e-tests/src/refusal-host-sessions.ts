@@ -170,8 +170,9 @@ export async function startOc2(fixture: HostFixture): Promise<HostSession> {
   await writeFile(
     join(plugin, 'server.js'),
     `import native, { setupAnthropicAuth } from ${JSON.stringify(native)};
-import { appendFileSync, renameSync, watch, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { appendFileSync } from 'node:fs';
+import * as probeFs from 'node:fs';
+import * as probePath from 'node:path';
 ${newer?.source ?? ''}
  ${routingCaptureSource(fixture.routingCapture, fixture.routingAnswers)}
  globalThis[Symbol.for('cortexkit.anthropic-auth.test-oauth-loopback-origin')] = ${JSON.stringify(origin)};
@@ -251,7 +252,7 @@ ${newer?.source ?? ''}
      }
    })().catch(error => { if (!captureAbort.signal.aborted) console.error(error); });
    const captureModel = async () => {
-     const path = join(probe.directory, 'model.json');
+     const path = probePath.join(probe.directory, 'model.json');
      let result;
      try {
        const { data } = await ctx.model.list({ location: { directory: ${JSON.stringify(project)} } });
@@ -263,8 +264,8 @@ ${newer?.source ?? ''}
      } catch (error) {
        result = { error: String(error) };
      }
-     writeFileSync(path + '.next', JSON.stringify(result));
-     renameSync(path + '.next', path);
+     probeFs.writeFileSync(path + '.next', JSON.stringify(result));
+     probeFs.renameSync(path + '.next', path);
    };
    const modelUpdates = probe && (async () => {
      for await (const event of ctx.event.subscribe({ types: ['model.updated'], signal: captureAbort.signal })) {
@@ -272,8 +273,8 @@ ${newer?.source ?? ''}
      }
    })().catch(error => { if (!captureAbort.signal.aborted) console.error(error); });
    let triggered = false;
-   const probeWatch = probe && watch(probe.directory, (_event, file) => {
-     const name = basename(file ?? '');
+   const probeWatch = probe && probeFs.watch(probe.directory, (_event, file) => {
+     const name = probePath.basename(file ?? '');
      if (name === 'read') void captureModel().catch(console.error);
      if (name === 'reload' && !triggered) {
        triggered = true;
