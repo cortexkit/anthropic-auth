@@ -246,7 +246,8 @@ export type RefusalFallbackRoundLifecycleOptions = {
   ) => readonly Record<string, unknown>[]
   /**
    * Receives an accepted requested-model body before thread handling. The host
-   * signs it and checks `isCurrent` before tracking it with CacheKeep.
+   * checks `isCurrent` before tracking it with CacheKeep, which signs each warm
+   * request that it builds from this body.
    */
   onCacheKeepTemplate?: (
     template: RefusalFallbackCacheKeepTemplate,
@@ -819,15 +820,21 @@ export class RefusalFallbackRoundEngine {
         return
       }
       try {
-        const body = parse(bodyText)
-        if (!body || refusalBodyRecord(body.thread)?.type === 'continue') {
-          publication.resolve()
-          return
+        // Most bodies have neither key and need no parse of the full history.
+        // The last part catches a key that is spelled with \u escapes.
+        if (
+          /"(?:thread|fallback_credit_token)"\s*:|\\u00[5-7]/.test(bodyText)
+        ) {
+          const body = parse(bodyText)
+          if (!body || refusalBodyRecord(body.thread)?.type === 'continue') {
+            publication.resolve()
+            return
+          }
+          if (body.thread !== undefined)
+            bodyText = update(bodyText, 'thread', undefined)
+          if (body.fallback_credit_token !== undefined)
+            bodyText = update(bodyText, 'fallback_credit_token', undefined)
         }
-        if (body.thread !== undefined)
-          bodyText = update(bodyText, 'thread', undefined)
-        if (body.fallback_credit_token !== undefined)
-          bodyText = update(bodyText, 'fallback_credit_token', undefined)
         void Promise.resolve(
           onCacheKeepTemplate({ bodyText, usage }, current),
         ).then(publication.resolve, publication.resolve)

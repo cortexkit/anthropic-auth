@@ -107,7 +107,6 @@ import {
   sessionCacheActivity,
   setDumpEnabled,
   shouldFallbackStatus,
-  signRequestBody,
   startRoutingWait,
   stickyQuotaAdmissionIsFresh,
   stickyQuotaBlockerInForce,
@@ -564,6 +563,8 @@ export type NativeCacheRequestPrepared = Parameters<
   NonNullable<NativeSource['onRequestPrepared']>
 >[0] & {
   readonly isCurrent?: () => boolean
+  /** Longest cache lifetime in the body, when the caller already read it. */
+  readonly cacheTtlMs?: number
   readonly sourceHeaders?: Headers
   readonly admission?: {
     readonly snapshot: NativeAccountSnapshot
@@ -5163,16 +5164,19 @@ export function createNativeAnthropicSource(
     isDumpEnabled: readDumpEnabled,
     onCompletedFallbackRequest: options.onCompletedFallbackRequest,
     onRequestPrepared: async (input) => {
-      const bodyText = await raceWithSignal(input.signal, () =>
-        signRequestBody(input.bodyText),
-      )
       input.signal?.throwIfAborted()
+      // This text stays unsigned. The adapter signs what it sends, and
+      // CacheKeep signs each warm request when it builds it. Signing copies the
+      // complete history several times.
+      const { bodyText } = input
+      let cacheTtlMs: number | undefined
       if (
         input.route === 'oauth' &&
         input.agent !== 'prime' &&
         input.agent !== 'cachekeep' &&
         !input.signal?.aborted
       ) {
+        cacheTtlMs = requestCacheLifetimeMs(input.body ?? bodyText)
         cacheAttempts.set(input.attemptId, {
           sessionID: input.sessionID,
           conversation: isMainAnthropicStep(input, false),
@@ -5180,7 +5184,7 @@ export function createNativeAnthropicSource(
           requestedModelID:
             states.get(input.provenance)?.requestedModelID ?? input.modelID,
           signal: input.signal,
-          cacheTtlMs: requestCacheLifetimeMs(bodyText),
+          cacheTtlMs,
           ttlOverridden:
             readSessionCachePolicy(input.sessionID, true)?.ttl !== undefined,
           bodyText,
@@ -5198,7 +5202,7 @@ export function createNativeAnthropicSource(
       return raceWithSignal(input.signal, async () =>
         options.onRequestPrepared?.({
           ...input,
-          bodyText,
+          cacheTtlMs,
           ...(state?.snapshot && {
             admission: { snapshot: state.snapshot, account: state.account },
           }),

@@ -1556,6 +1556,8 @@ export async function rewriteRequestBody(
     fastModeEnabled?: boolean
     /** Leave the billing signature placeholder for the transport to finalize. */
     deferSigning?: boolean
+    /** `body` as the caller parsed it. The rewrite takes it over and changes it. */
+    parsedBody?: Record<string, unknown>
     onThreadCacheSlot?: (
       slot:
         | ((
@@ -1589,7 +1591,7 @@ export async function rewriteRequestBody(
 ): Promise<string> {
   try {
     const parseStart = rewriteNowMs()
-    const parsed = JSON.parse(body)
+    const parsed = options.parsedBody ?? JSON.parse(body)
     options.perf?.('parse', {
       ms: rewriteRoundMs(rewriteNowMs() - parseStart),
       inputBytes: body.length,
