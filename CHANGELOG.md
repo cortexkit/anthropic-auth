@@ -9,6 +9,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 - When CortexKit updates Claude's model details, OpenCode 2 and Pi can pick them up without a restart, including the reply limit in a running Pi chat.
 - Long chats use less memory: the plugin no longer keeps the full text of each chat's first message, or the text of a keep-warm chat after it was closed or another process took it over. Reported by @iceteaSA (#1122).
 - The log writes your home folder as `~`, so a log file that you attach to a report no longer names your computer's account.
+- OpenCode 1 no longer retries a rate-limited usage check when the credential vault adds the login's organization before the failed check is saved.
 
 ## 2.31.1
 
