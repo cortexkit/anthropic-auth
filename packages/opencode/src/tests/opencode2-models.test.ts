@@ -1,9 +1,14 @@
-import { expect, spyOn, test } from 'bun:test'
+import { expect, mock, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   CLAUDE_MODEL_CAPABILITIES,
+  createModelFactsReader,
   logger,
+  type ModelFactsReader,
   readModelFacts,
 } from '@cortexkit/anthropic-auth-core'
 import type { Model, Plugin } from '@opencode/plugin'
@@ -36,6 +41,7 @@ function hostModel(modelID = 'claude-fable-5-1'): Model.Info {
 async function providerCatalogue(
   inventory: Record<string, Model.Info[]>,
   rules = createNativeClaudeModelRules(),
+  reload?: () => Promise<void>,
 ) {
   const writes: string[] = []
   const models = new Map(
@@ -46,6 +52,7 @@ async function providerCatalogue(
   )
   await rules.installProviderModels({
     provider: {
+      reload,
       transform: async (
         apply: Parameters<Plugin.Context['provider']['transform']>[0],
       ) => {
@@ -157,7 +164,10 @@ test('OC2 uses hosted facts only for added rows and replaces effort variants, no
       ),
     ),
   })
-  const rules = createNativeClaudeModelRules(undefined, facts)
+  const rules = createNativeClaudeModelRules(undefined, {
+    current: facts,
+    check: async () => {},
+  })
   const host = hostModel()
   const speed = { id: 'fast', settings: { speed: 'fast' } }
   const existing = {
@@ -223,7 +233,10 @@ test('OC2 leaves host variants intact without a table-defined adaptive effort', 
       { reasoningOptions: ['low', 'xhigh'] },
     ]),
   )
-  const rules = createNativeClaudeModelRules(undefined, facts)
+  const rules = createNativeClaudeModelRules(undefined, {
+    current: facts,
+    check: async () => {},
+  })
   const debug = spyOn(logger, 'debug')
   try {
     transformModels(rules, rows)
@@ -238,6 +251,109 @@ test('OC2 leaves host variants intact without a table-defined adaptive effort', 
   } finally {
     debug.mockRestore()
   }
+})
+
+const liveID = 'claude-fable-5-2'
+const unknownID = 'claude-not-in-table'
+
+async function replaceCatalog(
+  path: string,
+  name: string,
+  output: number,
+  unknownName = 'Unlisted Claude',
+) {
+  const replacement = `${path}.next`
+  await writeFile(
+    replacement,
+    JSON.stringify({
+      schema: 1,
+      models: {
+        [`anthropic/${liveID}`]: {
+          name,
+          limit: { output },
+          reasoning_options: [output === 42_000 ? 'max' : 'low'],
+        },
+        [`anthropic/${unknownID}`]: { name: unknownName },
+      },
+    }),
+  )
+  await rename(replacement, path)
+}
+
+test('OC2 one provider transform picks up replaced facts with exactly one reload', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc2-model-facts-'))
+  const path = join(dir, 'facts.json')
+  let pending: Promise<void> | undefined
+  try {
+    await replaceCatalog(path, 'Initial', 42_000)
+    const reader = await createModelFactsReader({ CORTEXKIT_MODEL_FACTS: path })
+    const rules = createNativeClaudeModelRules(undefined, {
+      get current() {
+        return reader.current
+      },
+      check: () => (pending = reader.check()),
+    })
+    let rows: Map<string, Model.Info> | undefined
+    const runTransforms = async () => {
+      const { models } = await providerCatalogue(
+        { anthropic: [] },
+        rules,
+        reload,
+      )
+      const rows = models.get('anthropic')!
+      transformModels(rules, [...rows.values()])
+      return rows
+    }
+    const reload = mock(async () => {
+      rows = await runTransforms()
+    })
+    expect((await runTransforms()).get(liveID)?.name).toBe('Initial')
+    await pending
+
+    await replaceCatalog(path, 'Replacement', 22_000, 'Unlisted update')
+    expect((await runTransforms()).get(liveID)?.name).toBe('Initial')
+    await pending
+    expect(reload).toHaveBeenCalledTimes(1)
+    await reload.mock.results[0]?.value
+    await pending
+    expect(rows?.get(liveID)).toMatchObject({
+      name: 'Replacement',
+      limit: { output: 22_000 },
+      variants: [{ id: 'low' }],
+    })
+    expect(rows?.has(unknownID)).toBe(false)
+
+    // A replacement containing the same facts for known models is not a change.
+    await replaceCatalog(path, 'Replacement', 22_000)
+    await runTransforms()
+    await pending
+    expect(reload).toHaveBeenCalledTimes(1)
+  } finally {
+    await pending
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('OC2 does not ask for a reload when disposed during a model facts read', async () => {
+  const pending = Promise.withResolvers<void>()
+  const reader: ModelFactsReader = {
+    get current() {
+      return facts
+    },
+    check: mock(() => pending.promise),
+  }
+  let facts = new Map([[`anthropic/${liveID}`, { output: 42_000 }]])
+  const rules = createNativeClaudeModelRules(undefined, reader)
+  const reload = mock(async () => {})
+  await providerCatalogue({ anthropic: [] }, rules, reload)
+  expect(reader.check).toHaveBeenCalledTimes(1)
+  rules.dispose()
+  facts = new Map([[`anthropic/${liveID}`, { output: 22_000 }]])
+  pending.resolve()
+  await pending.promise
+  await providerCatalogue({ anthropic: [] }, rules, reload)
+  expect(reader.check).toHaveBeenCalledTimes(1)
+  expect(reload).not.toHaveBeenCalled()
 })
 
 test('OC2 fills missing Anthropic catalogue rows with table limits, prices and effort variants', async () => {

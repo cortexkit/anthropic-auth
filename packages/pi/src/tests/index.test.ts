@@ -8,11 +8,12 @@ import {
   test,
 } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
+import * as core from '@cortexkit/anthropic-auth-core'
 import {
   CacheKeepManager,
   logger,
@@ -112,6 +113,7 @@ function mockPi() {
     string,
     {
       models?: Array<Record<string, unknown>>
+      getModels?: Provider['getModels']
       streamSimple?: (...args: any[]) => unknown
       stream?: (...args: any[]) => unknown
     }
@@ -134,6 +136,7 @@ function mockPi() {
       } else {
         providers.set(name.id, {
           models: name.getModels().map((model) => ({ ...model })),
+          getModels: name.getModels,
           streamSimple: name.streamSimple,
           stream: name.stream,
         })
@@ -529,6 +532,7 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
       {},
       4096,
       { type: 'adaptive', display: 'summarized' },
+      false,
     ],
     [
       'Haiku 5.5 above cap',
@@ -536,6 +540,7 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
       { maxTokens: 8192 },
       4096,
       { type: 'adaptive', display: 'summarized' },
+      false,
     ],
     [
       'Haiku 5.5 below cap',
@@ -543,6 +548,15 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
       { maxTokens: 2048 },
       2048,
       { type: 'adaptive', display: 'summarized' },
+      false,
+    ],
+    [
+      'Haiku 5.5 live replacement',
+      'claude-haiku-5-5',
+      { maxTokens: 8192 },
+      6144,
+      { type: 'adaptive', display: 'summarized' },
+      true,
     ],
     [
       'Sonnet 4.5 low',
@@ -550,6 +564,7 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
       { reasoning: 'low' },
       4096,
       { type: 'enabled', budget_tokens: 3072 },
+      false,
     ],
     [
       'Opus 4.8 low',
@@ -557,10 +572,11 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
       { reasoning: 'low' },
       128_000,
       { type: 'enabled', budget_tokens: 4096 },
+      false,
     ],
   ] as const)(
     'Pi sends the hosted output and thinking budget for %s',
-    async (_label, id, options, maxTokens, thinking) => {
+    async (_label, id, options, maxTokens, thinking, replaceFacts) => {
       await saveNativePiFixture({
         version: 1,
         main: { type: 'opencode', provider: 'anthropic' },
@@ -583,7 +599,25 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
       )
       process.env.CORTEXKIT_MODEL_FACTS = path
       const { pi, providers } = mockPi()
-      await cortexKitPiAnthropicAuth(pi)
+      let checked: Promise<void> | undefined
+      const createReader = core.createModelFactsReader
+      const captureCheck = replaceFacts
+        ? spyOn(core, 'createModelFactsReader').mockImplementation(async () => {
+            const reader = await createReader()
+            return {
+              get current() {
+                return reader.current
+              },
+              check: () => (checked = reader.check()),
+            }
+          })
+        : undefined
+      try {
+        await cortexKitPiAnthropicAuth(pi)
+        await checked
+      } finally {
+        captureCheck?.mockRestore()
+      }
       let sent: AnthropicRequestBody | undefined
       globalThis.fetch = mock(
         async (input: string | URL | Request, init?: RequestInit) => {
@@ -608,6 +642,32 @@ describe('cortexKitPiAnthropicAuth provider registration', () => {
 
       const provider = providers.get('anthropic')!
       const model = provider.models!.find((candidate) => candidate.id === id)!
+      if (replaceFacts) {
+        const replacement = `${path}.next`
+        await writeFile(
+          replacement,
+          JSON.stringify({
+            schema: 1,
+            models: {
+              [`anthropic/${id}`]: {
+                name: 'Updated Haiku',
+                limit: { output: 6144 },
+              },
+            },
+          }),
+        )
+        await rename(replacement, path)
+        const readModel = () =>
+          provider.getModels?.().find((row) => row.id === id)
+        expect(readModel()?.maxTokens).toBe(4096)
+        await checked
+        expect(readModel()).toMatchObject({
+          name: 'Updated Haiku',
+          maxTokens: 6144,
+        })
+        await checked
+        expect(model.maxTokens).toBe(4096)
+      }
       const stream = provider.streamSimple!(
         model,
         { messages: [{ role: 'user', content: 'Test', timestamp: 0 }] },

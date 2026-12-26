@@ -5,6 +5,7 @@ import {
   createModelFactsEffortFilter,
   isCostZeroingEnabled,
   type ModelFacts,
+  type ModelFactsReader,
   normalizeAdaptiveEffort,
   resolveClaudeModelCapabilities,
   type SettingsService,
@@ -104,13 +105,36 @@ function nativeCatalogueModels(facts?: ModelFacts): Model.Info[] {
   })
 }
 
+function sameClaudeFacts(before?: ModelFacts, after?: ModelFacts): boolean {
+  if (before === after) return true
+  for (const key of new Set([
+    ...(before?.keys() ?? []),
+    ...(after?.keys() ?? []),
+  ])) {
+    if (
+      !key.startsWith('anthropic/') ||
+      !resolveClaudeModelCapabilities(key.slice('anthropic/'.length))
+    )
+      continue
+    if (
+      JSON.stringify(before?.get(key) ?? {}) !==
+      JSON.stringify(after?.get(key) ?? {})
+    )
+      return false
+  }
+  return true
+}
+
 /** Supply missing catalogue rows and adaptive-thinking effort variants. */
 export function createNativeClaudeModelRules(
   readPricingSettings: () => Pick<AccountStorage, 'costZeroing'> = () => ({}),
-  facts?: ModelFacts,
+  facts?: ModelFactsReader,
 ) {
   const ids = new Map<string, string>()
   const filterEfforts = createModelFactsEffortFilter()
+  let disposed = false
+  let applied = facts?.current
+  let checking: Promise<void> | undefined
   let oauth = false
   const zeroCosts = () => oauth && isCostZeroingEnabled(readPricingSettings())
   const watchPricing = (
@@ -167,11 +191,30 @@ export function createNativeClaudeModelRules(
       },
     }
   }
+  const checkFacts = (ctx: Pick<Plugin.Context, 'provider'>) => {
+    if (!facts || disposed) return
+    const pending = facts.check()
+    if (pending === checking) return
+    checking = pending
+    void pending
+      .then(async () => {
+        if (disposed) return
+        const next = facts.current
+        const previous = applied
+        applied = next
+        // The model editor runs on the refreshed provider records. Reload the
+        // provider so both transforms see the new facts, not just the model one.
+        if (!sameClaudeFacts(previous, next)) await ctx.provider.reload()
+      })
+      .catch(() => {})
+  }
   const installProviderModels = (ctx: Pick<Plugin.Context, 'provider'>) =>
     ctx.provider.transform((editor) => {
+      applied = facts?.current
+      checkFacts(ctx)
       const provider = editor.get('anthropic')
       if (!provider) return
-      const additions = nativeCatalogueModels(facts).filter(
+      const additions = nativeCatalogueModels(applied).filter(
         (model) => !provider.models.has(String(model.id)),
       )
       if (!additions.length) return
@@ -191,7 +234,7 @@ export function createNativeClaudeModelRules(
       const zeroing = zeroCosts()
       for (const candidate of editor.list('anthropic')) {
         ids.set(String(candidate.id), String(candidate.modelID))
-        const catalogOptions = facts?.get(
+        const catalogOptions = facts?.current?.get(
           `anthropic/${candidate.modelID}`,
         )?.reasoningOptions
         const tableEfforts = resolveClaudeModelCapabilities(candidate.modelID)
@@ -232,6 +275,9 @@ export function createNativeClaudeModelRules(
     install,
     installProviderModels,
     watchPricing,
+    dispose: () => {
+      disposed = true
+    },
     modelId: (id: string) => ids.get(id) ?? id,
   }
 }

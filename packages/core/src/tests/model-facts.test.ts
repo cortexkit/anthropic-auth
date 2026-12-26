@@ -1,11 +1,12 @@
 import { expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   createModelFactsEffortFilter,
+  createModelFactsReader,
   logger,
   readModelFacts,
 } from '../index.ts'
@@ -110,7 +111,9 @@ test.skipIf(process.platform === 'win32')(
       '{"schema":1,"models":{}}',
     )
     try {
-      expect(Bun.spawnSync(['mkfifo', path]).exitCode).toBe(0)
+      expect(
+        Bun.spawnSync(['mkfifo', path], { env: process.env }).exitCode,
+      ).toBe(0)
       expect(
         await readModelFacts({ CORTEXKIT_MODEL_FACTS: path }),
       ).toBeUndefined()
@@ -172,3 +175,159 @@ test('model facts log ignored efforts without logging the rejected string', () =
     debug.mockRestore()
   }
 })
+
+const modelID = 'anthropic/claude-fable-5-2'
+const catalog = (name: string) =>
+  JSON.stringify({ schema: 1, models: { [modelID]: { name } } })
+
+async function replace(path: string, text: string) {
+  const replacement = `${path}.next`
+  await writeFile(replacement, text)
+  await rename(replacement, path)
+}
+
+test('model facts do not reopen an unchanged file, keep the old facts on failure, and recover', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'model-facts-'))
+  const path = join(dir, 'facts.json')
+  const open = spyOn(fs, 'open')
+  const warn = spyOn(logger, 'warn')
+  try {
+    await replace(path, catalog('Initial'))
+    const reader = await createModelFactsReader({ CORTEXKIT_MODEL_FACTS: path })
+    await reader.check()
+    expect(open).toHaveBeenCalledTimes(1)
+
+    await replace(path, '{invalid')
+    await reader.check()
+    await reader.check()
+    expect(reader.current?.get(modelID)?.name).toBe('Initial')
+    expect(open).toHaveBeenCalledTimes(2)
+    expect(warn.mock.calls).toEqual([
+      ['model-facts', 'Could not load CortexKit model facts'],
+    ])
+
+    await replace(path, catalog('Recovered'))
+    await reader.check()
+    expect(reader.current?.get(modelID)?.name).toBe('Recovered')
+    expect(open).toHaveBeenCalledTimes(3)
+    expect(warn).toHaveBeenCalledTimes(1)
+  } finally {
+    warn.mockRestore()
+    open.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('model facts follow a replacement made during a read without overlapping reads', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'model-facts-'))
+  const path = join(dir, 'facts.json')
+  const realOpen = fs.open
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let open: ReturnType<typeof spyOn<typeof fs, 'open'>> | undefined
+  let pending: Promise<void> | undefined
+  try {
+    await replace(path, catalog('Initial'))
+    const reader = await createModelFactsReader({ CORTEXKIT_MODEL_FACTS: path })
+    await replace(path, catalog('Intermediate'))
+    const handle = await realOpen(path)
+    const read = handle.read.bind(handle)
+    handle.read = (async (...args: Parameters<typeof read>) => {
+      started.resolve()
+      await release.promise
+      return read(...args)
+    }) as typeof read
+    open = spyOn(fs, 'open').mockResolvedValueOnce(handle)
+    pending = reader.check()
+    await started.promise
+    await replace(path, catalog('Newest'))
+    expect(reader.check()).toBe(pending)
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(reader.current?.get(modelID)?.name).toBe('Initial')
+    release.resolve()
+    await pending
+    expect(reader.current?.get(modelID)?.name).toBe('Newest')
+    expect(open).toHaveBeenCalledTimes(2)
+  } finally {
+    release.resolve()
+    await pending
+    open?.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('model facts try a file again after a read that ran out of time', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'model-facts-'))
+  const path = join(dir, 'facts.json')
+  const realOpen = fs.open
+  let open: ReturnType<typeof spyOn<typeof fs, 'open'>> | undefined
+  try {
+    await replace(path, catalog('Initial'))
+    const reader = await createModelFactsReader({ CORTEXKIT_MODEL_FACTS: path })
+    await replace(path, catalog('Slow'))
+    const handle = await realOpen(path)
+    const read = handle.read.bind(handle)
+    handle.read = (async (...args: Parameters<typeof read>) => {
+      await Bun.sleep(1_100)
+      return read(...args)
+    }) as typeof read
+    open = spyOn(fs, 'open').mockResolvedValueOnce(handle)
+    await reader.check()
+    expect(reader.current?.get(modelID)?.name).toBe('Initial')
+    await reader.check()
+    expect(reader.current?.get(modelID)?.name).toBe('Slow')
+    expect(open).toHaveBeenCalledTimes(2)
+  } finally {
+    open?.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('model facts remember the identity of the opened file, not the pre-open stat', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'model-facts-'))
+  const path = join(dir, 'facts.json')
+  const realOpen = fs.open
+  const open = spyOn(fs, 'open').mockImplementationOnce(async (...args) => {
+    await replace(path, catalog('After stat'))
+    return realOpen(...args)
+  })
+  try {
+    await replace(path, catalog('Before'))
+    const reader = await createModelFactsReader({ CORTEXKIT_MODEL_FACTS: path })
+    expect(reader.current?.get(modelID)?.name).toBe('After stat')
+    await reader.check()
+    expect(open).toHaveBeenCalledTimes(1)
+  } finally {
+    open.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test.skipIf(process.platform === 'win32')(
+  'model facts notice a replacement with the same size and mtime but a different inode',
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'model-facts-'))
+    const path = join(dir, 'facts.json')
+    const replacement = `${path}.next`
+    const time = new Date('2026-03-01T00:00:00Z')
+    try {
+      await writeFile(path, catalog('Alpha'))
+      await utimes(path, time, time)
+      const before = await fs.stat(path, { bigint: true })
+      const reader = await createModelFactsReader({
+        CORTEXKIT_MODEL_FACTS: path,
+      })
+      await writeFile(replacement, catalog('Bravo'))
+      await utimes(replacement, time, time)
+      await rename(replacement, path)
+      const after = await fs.stat(path, { bigint: true })
+      expect(after.size).toBe(before.size)
+      expect(after.mtimeNs).toBe(before.mtimeNs)
+      expect(after.ino).not.toBe(before.ino)
+      await reader.check()
+      expect(reader.current?.get(modelID)?.name).toBe('Bravo')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  },
+)

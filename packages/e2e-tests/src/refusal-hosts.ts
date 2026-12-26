@@ -319,6 +319,7 @@ export type HostFixture = {
     output: number
     cache: { read: number; write: number }
   }
+  oc2ModelFactsProbe?: { directory: string; modelID: string }
   hybridCache?: boolean
   overlap?: boolean
   relay?: { url: string; token: string; port: number }

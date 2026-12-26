@@ -11,6 +11,7 @@ import {
   CLAUDE_SONNET_5_5_MAX_OUTPUT_TOKENS,
   CLAUDE_SONNET_5_5_MODEL_ID,
   CLAUDE_SONNET_5_5_PRICING,
+  createModelFactsReader,
   defaultAdaptiveEffort,
   getClaudeModelCapabilities,
   getClaudeModelCatalogue,
@@ -19,7 +20,6 @@ import {
   type NativeAccountSnapshot,
   type NativeCustodyClient,
   nativeAccountCanServe,
-  readModelFacts,
   readNativeEnrollmentMode,
   resolveClaudeModelCapabilities,
   sessionCacheActivity,
@@ -136,7 +136,7 @@ export default async function cortexKitPiAnthropicAuth(
   } = {},
 ) {
   startCatalogTrust()
-  const modelFacts = await readModelFacts()
+  const modelFacts = await createModelFactsReader()
   const storagePath = getPiAccountStoragePath()
   const quotaWait = options.quotaWait
   const native = getPiNativeRuntime(storagePath, {
@@ -454,7 +454,7 @@ export default async function cortexKitPiAnthropicAuth(
         origin,
         (id): Model<Api>['cost'] | undefined =>
           configuration.models.find((candidate) => candidate.id === id)?.cost,
-        modelFacts?.get(`anthropic/${model.id}`)?.output,
+        modelFacts.current?.get(`anthropic/${model.id}`)?.output,
       ),
   } satisfies ProviderConfig
 
@@ -501,7 +501,8 @@ export default async function cortexKitPiAnthropicAuth(
         (account) => account.type === 'oauth' && nativeAccountCanServe(account),
       )
     }
-    const models = applyPiModelFacts(configuration.models, modelFacts)
+    let applied = modelFacts.current
+    let models = applyPiModelFacts(configuration.models, applied)
     const provider: Provider = {
       id: 'anthropic',
       name: 'Anthropic (CortexKit Native)',
@@ -522,13 +523,19 @@ export default async function cortexKitPiAnthropicAuth(
               : undefined,
         },
       },
-      getModels: () =>
-        models.map((model) => ({
+      getModels: () => {
+        void modelFacts.check()
+        if (applied !== modelFacts.current) {
+          applied = modelFacts.current
+          models = applyPiModelFacts(configuration.models, applied)
+        }
+        return models.map((model) => ({
           ...model,
           provider: 'anthropic',
           api: configuration.api,
           baseUrl: configuration.baseUrl,
-        })),
+        }))
+      },
       // Preserve the legacy provider's simplified option surface for raw calls.
       stream: (model, context, options) =>
         streamSimple(model, context, options as SimpleStreamOptions, 'direct'),

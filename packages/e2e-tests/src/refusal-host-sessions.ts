@@ -171,11 +171,18 @@ export async function startOc2(fixture: HostFixture): Promise<HostSession> {
     join(plugin, 'server.js'),
     `import native, { setupAnthropicAuth } from ${JSON.stringify(native)};
 import { appendFileSync } from 'node:fs';
+import * as probeFs from 'node:fs';
+import * as probePath from 'node:path';
 ${newer?.source ?? ''}
  ${routingCaptureSource(fixture.routingCapture, fixture.routingAnswers)}
  globalThis[Symbol.for('cortexkit.anthropic-auth.test-oauth-loopback-origin')] = ${JSON.stringify(origin)};
  globalThis[Symbol.for('cortexkit.anthropic-auth.test-only.relay-account-home')] = 'unchecked';
  export default { ...native, async setup(ctx) {
+   const probe = ${JSON.stringify(fixture.oc2ModelFactsProbe)};
+   // Start with a missing host row so the plugin's provider transform owns its limits.
+   const omitProbeModel = probe && await ctx.provider.transform(editor => {
+     editor.models.remove('anthropic', probe.modelID);
+   });
    ${
      newer
        ? `
@@ -244,11 +251,44 @@ ${newer?.source ?? ''}
        }
      }
    })().catch(error => { if (!captureAbort.signal.aborted) console.error(error); });
+   const captureModel = async () => {
+     const path = probePath.join(probe.directory, 'model.json');
+     let result;
+     try {
+       const { data } = await ctx.model.list({ location: { directory: ${JSON.stringify(project)} } });
+       const models = data.filter(row => row.providerID === 'anthropic');
+       const row = models.find(row => row.id === probe.modelID);
+       result = row
+         ? { name: row.name, limit: row.limit, variants: row.variants.map(({ id }) => ({ id })) }
+         : { models: models.map(row => row.id) };
+     } catch (error) {
+       result = { error: String(error) };
+     }
+     probeFs.writeFileSync(path + '.next', JSON.stringify(result));
+     probeFs.renameSync(path + '.next', path);
+   };
+   const modelUpdates = probe && (async () => {
+     for await (const event of ctx.event.subscribe({ types: ['model.updated'], signal: captureAbort.signal })) {
+       if (event.type === 'model.updated') await captureModel();
+     }
+   })().catch(error => { if (!captureAbort.signal.aborted) console.error(error); });
+   let triggered = false;
+   const probeWatch = probe && probeFs.watch(probe.directory, (_event, file) => {
+     const name = probePath.basename(file ?? '');
+     if (name === 'read') void captureModel().catch(console.error);
+     if (name === 'reload' && !triggered) {
+       triggered = true;
+       void ctx.provider.reload().catch(console.error);
+     }
+   });
    return async () => {
      captureAbort.abort();
+     probeWatch?.close();
      await capture;
+     await modelUpdates;
      await activation.dispose();
      await cleanup();
+     await omitProbeModel?.dispose();
    };
 } };
 `,
