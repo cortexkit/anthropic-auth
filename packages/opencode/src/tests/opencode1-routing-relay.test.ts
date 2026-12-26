@@ -835,6 +835,8 @@ describe('OC1 shared routing relay', () => {
     await (await f.send()).text()
     expect(f.sends.at(-1)).toBe('Bearer sk-ant-oat01-main-access')
     const reports: Record<string, unknown>[] = []
+    const bills: Record<string, unknown>[] = []
+    const billed = Promise.withResolvers<void>()
     const asks: Record<string, unknown>[] = []
     let answer: unknown = {
       account_id: syntheticFallbackAccountUuid(0),
@@ -847,14 +849,15 @@ describe('OC1 shared routing relay', () => {
         return answer
       },
       report: (value: Record<string, unknown>) => {
-        reports.push(value)
+        if (value.kind === 'billing') {
+          bills.push(value)
+          if (bills.length === 2) billed.resolve()
+        } else reports.push(value)
         throw new Error('report failure cannot fail the request')
       },
     }))
     await (await f.send()).text()
     expect(f.sends.at(-1)).toBe('Bearer sk-ant-oat01-fallback-access')
-    const routingReports = () =>
-      reports.filter((report) => report.kind !== 'billing')
     const touch = expect.objectContaining({
       kind: 'cache_touch',
       source: 'response',
@@ -866,15 +869,14 @@ describe('OC1 shared routing relay', () => {
       started_at_ms: expect.any(Number),
     }
     const answered = { ...served, request_id: expect.any(String) }
-    expect(routingReports()).toEqual([touch, answered])
+    expect(reports).toEqual([touch, answered])
     answer = null
     await (await f.send()).text()
     expect(f.sends.at(-1)).toBe('Bearer sk-ant-oat01-fallback-access')
-    expect(routingReports()).toEqual([touch, answered, touch, served])
+    expect(reports).toEqual([touch, answered, touch, served])
     expect(asks).toHaveLength(2)
     for (const ask of asks) expect(ask).not.toHaveProperty('paid_credits')
-    await Bun.sleep(10)
-    const bills = reports.filter((report) => report.kind === 'billing')
+    await billed.promise
     expect(bills).toHaveLength(2)
     for (const bill of bills) expect(bill).not.toHaveProperty('paid_credits')
   })

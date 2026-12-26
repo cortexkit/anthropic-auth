@@ -674,6 +674,7 @@ describe('OC2 shared routing relay', () => {
     const input = { ...scope, modelID }
     const asks: Record<string, unknown>[] = []
     const reports: unknown[] = []
+    const billing = captureBillingReports()
     let scripted: (() => unknown) | undefined = paidCredits
       ? () => ({ ...defaultLogin, paid_credits: true })
       : undefined
@@ -712,6 +713,7 @@ describe('OC2 shared routing relay', () => {
       },
       (value) => {
         reports.push(value)
+        billing.record(value as Record<string, unknown>)
         const wire = value as { outcome?: string; kind?: string }
         order.push(`wire.report:${wire.outcome ?? wire.kind}`)
       },
@@ -739,6 +741,7 @@ describe('OC2 shared routing relay', () => {
       input,
       asks,
       reports,
+      billing,
       first,
       warm,
       readQuota() {
@@ -1834,7 +1837,7 @@ describe('OC2 shared routing relay', () => {
         typeof physical[0]?.body === 'string' &&
           JSON.parse(physical[0].body).model,
       ).toBe('claude-opus-5')
-      expect(await billingReports(f.reports)).toEqual([
+      expect(await f.billing.waitForCount(3)).toEqual([
         expect.objectContaining({ status: 429, paid_credits: true }),
         expect.objectContaining({ status: 400, paid_credits: true }),
         expect.objectContaining({
@@ -2640,13 +2643,6 @@ describe('OC2 shared routing relay', () => {
     )
   }
 
-  const billingReports = async (reports: unknown[]) => {
-    await Bun.sleep(10)
-    return (reports as Record<string, unknown>[]).filter(
-      ({ kind }) => kind === 'billing',
-    )
-  }
-
   test('a late served names the question and start of its own request, not of the request that hit a limit', async () => {
     const f = await provedRetry({ paidCredits: true })
     f.advance(1_000)
@@ -2693,11 +2689,11 @@ describe('OC2 shared routing relay', () => {
       `Bearer sk-ant-oat01-${workLogin.credential_id}`,
     )
     await f.host.response(replacement, 200, f.input)
-    const bills = await billingReports(f.reports)
+    const bills = await f.billing.waitForCount(3)
     expect(bills).toHaveLength(3)
-    expect(bills.find((bill) => bill.status === 429)).not.toHaveProperty(
-      'paid_credits',
-    )
+    const failed = bills.find((bill) => bill.status === 429)
+    expect(failed).toMatchObject({ ...defaultLogin, outcome: 'failed' })
+    expect(failed).not.toHaveProperty('paid_credits')
     expect(bills.filter((bill) => bill.paid_credits === true)).toEqual([
       expect.objectContaining({ ...defaultLogin, status: 200 }),
       expect.objectContaining({ ...workLogin, status: 200 }),
@@ -2730,7 +2726,7 @@ describe('OC2 shared routing relay', () => {
         started_at_ms: f.now + 1_000,
       }),
     ])
-    expect(await billingReports(f.reports)).toEqual([
+    expect(await f.billing.waitForCount(2)).toEqual([
       expect.objectContaining({ status: 401, paid_credits: true }),
       expect.objectContaining({ status: 200, paid_credits: true }),
     ])
@@ -2785,7 +2781,7 @@ describe('OC2 shared routing relay', () => {
       }),
     ])
     expect(reports[0]).not.toHaveProperty('request_id')
-    expect(await billingReports(f.reports)).toEqual([
+    expect(await f.billing.waitForCount(1)).toEqual([
       expect.objectContaining({ model: 'claude-opus-4-8', paid_credits: true }),
     ])
   })
@@ -2802,7 +2798,7 @@ describe('OC2 shared routing relay', () => {
       expect.objectContaining({ outcome: 'served', started_at_ms: started }),
     ])
     expect(reports[0]).not.toHaveProperty('request_id')
-    const bills = await billingReports(f.reports)
+    const bills = await f.billing.waitForCount(1)
     expect(bills).toHaveLength(1)
     expect(bills[0]).not.toHaveProperty('paid_credits')
   })
@@ -3328,6 +3324,7 @@ describe('OC2 shared routing relay', () => {
     const host = await retryHost(native)
     const requests: Record<string, unknown>[] = []
     const reports: unknown[] = []
+    const billing = captureBillingReports()
     bridge(
       async (request) => {
         requests.push(request)
@@ -3338,7 +3335,10 @@ describe('OC2 shared routing relay', () => {
         }
         return { ...workLogin, paid_credits: true }
       },
-      (report) => reports.push(report),
+      (report) => {
+        reports.push(report)
+        billing.record(report as Record<string, unknown>)
+      },
     )
 
     const sent = await host.send()
@@ -3362,7 +3362,7 @@ describe('OC2 shared routing relay', () => {
         request_id: requests[1]?.request_id,
       }),
     ])
-    expect(await billingReports(reports)).toEqual([
+    expect(await billing.waitForCount(1)).toEqual([
       expect.objectContaining({ ...workLogin, paid_credits: true }),
     ])
   })
@@ -15642,6 +15642,23 @@ test('OC2 queued authorization survives a relay swap during its receipt-held adm
   expect(f.gets).toHaveLength(2)
 })
 
+function captureBillingReports() {
+  const reports: Record<string, unknown>[] = []
+  let next = Promise.withResolvers<void>()
+  return {
+    record(report: Record<string, unknown>) {
+      if (report.kind !== 'billing') return
+      reports.push(report)
+      next.resolve()
+      next = Promise.withResolvers<void>()
+    },
+    async waitForCount(count: number) {
+      while (reports.length < count) await next.promise
+      return reports
+    },
+  }
+}
+
 test('real OC2 vault source bills recovery sends even when the host ends the original attempt during resend', async () => {
   // A rejected thread create disables threads for that account until process
   // restart, so use an account UUID that no other test shares.
@@ -15657,7 +15674,7 @@ test('real OC2 vault source bills recovery sends even when the host ends the ori
   const key = Symbol.for('cortexkit.routing')
   const globals = globalThis as Record<symbol, unknown>
   const previous = globals[key]
-  const reports: Record<string, unknown>[] = []
+  const billing = captureBillingReports()
   const sessions: string[] = []
   const asks: Record<string, unknown>[] = []
   globals[key] = (sessionId: string) => ({
@@ -15671,7 +15688,7 @@ test('real OC2 vault source bills recovery sends even when the host ends the ori
     },
     report: (report: Record<string, unknown>) => {
       if (report.kind === 'billing') {
-        reports.push(report)
+        billing.record(report)
         sessions.push(sessionId)
       }
     },
@@ -15790,7 +15807,7 @@ test('real OC2 vault source bills recovery sends even when the host ends the ori
       { role: 'user', content: `next ${turn}` },
     )
   }
-  await Bun.sleep(10)
+  const reports = await billing.waitForCount(6)
   expect(sent.map((body) => body.thread?.type)).toEqual([
     'create',
     'continue',
