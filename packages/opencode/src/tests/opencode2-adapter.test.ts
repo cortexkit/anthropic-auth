@@ -619,7 +619,7 @@ test('OpenCode 2 reuses the parsed payload for an unchanged keep-warm send', asy
       hostRequest(payload),
     )
     expect(await final.text()).toBe(body)
-    expect(parse.mock.calls.filter(([text]) => text === body)).toHaveLength(3)
+    expect(parse.mock.calls.filter(([text]) => text === body)).toHaveLength(2)
   } finally {
     parse.mockRestore()
     native.dispose()

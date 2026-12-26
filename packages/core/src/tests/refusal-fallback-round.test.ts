@@ -1634,3 +1634,29 @@ test.each([false, true])(
     })
   },
 )
+
+test.each([
+  ['no thread', '', true],
+  ['a new thread', '"thread":{"type":"create"},', true],
+  ['a credit token', '"fallback_credit_token":"synthetic",', true],
+  ['a continued thread', '"thread":{"type":"continue"},', false],
+  [
+    'a continued thread with an escaped key',
+    '"thr\\u0065ad":{"type":"continue"},',
+    false,
+  ],
+] as const)(
+  'a completed request with %s publishes only a complete warm template',
+  async (_name, member, published) => {
+    const { plan, send } = fixture()
+    const plain = plan().bodyText
+    const templates: Array<string | undefined> = []
+    send(plan({ bodyText: `{${member}${plain.slice(1)}` }), {
+      onCacheKeepTemplate: (template) => {
+        templates.push(template?.bodyText)
+      },
+    }).lifecycle!.onCompleted!(completion)
+    await Promise.resolve()
+    expect(templates).toEqual(published ? [plain] : [])
+  },
+)
