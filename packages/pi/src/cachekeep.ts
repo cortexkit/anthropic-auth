@@ -155,6 +155,9 @@ export class PiCacheKeep {
         // One-off prewarmNow probes are not restart targets and have no claim.
         if (session && typeof identity === 'string') {
           const snapshot = await this.options.read(session.storagePath)
+          // Shutdown stops waiting for a slow read. Preparing headers after it
+          // would open an account runtime that nobody closes.
+          attempt.signal?.throwIfAborted()
           const account = snapshot.accounts.find((row) =>
             cacheKeepAccountMatches(identity, accountKey(row)),
           )
