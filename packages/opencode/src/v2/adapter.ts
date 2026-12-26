@@ -295,7 +295,9 @@ export interface NativeAnthropicAttemptData<P> {
  */
 type HookSignal = { readonly signal?: AbortSignal }
 
-export interface NativeAnthropicSendScope extends RequestScope, HookSignal {
+export interface NativeAnthropicSendScope<P = unknown>
+  extends RequestScope,
+    HookSignal {
   /** The synthetic lane start is identified by its internal request header. */
   readonly laneStart?: boolean
   /**
@@ -313,6 +315,8 @@ export interface NativeAnthropicSendScope extends RequestScope, HookSignal {
      * claimed admits its requested-model resend after a fallback target's 400.
      */
     readonly attemptId?: string
+    /** The authorization whose login this physical resend repeats. */
+    readonly resendOf?: P
   }
 }
 
@@ -497,7 +501,7 @@ export interface NativeAnthropicSource<Q, P> {
    * the request before anything is sent.
    */
   readonly authorizeAccount: (
-    scope: NativeAnthropicSendScope,
+    scope: NativeAnthropicSendScope<P>,
     accountId: string,
   ) =>
     | Promise<NativeAnthropicAuthorization<P> | undefined>
@@ -2601,6 +2605,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         kind,
         credentialId: send.oauth.credentialId,
         attemptId: attempt.attemptId,
+        resendOf: resendProvenance.get(data) ?? data.provenance,
         ...((send.skipVaultRefreshRetry ||
           correlation[LANE_START_REQUEST_HEADER] === '1') && {
           skipVaultRefreshRetry: true,

@@ -835,12 +835,17 @@ describe('OC1 shared routing relay', () => {
     await (await f.send()).text()
     expect(f.sends.at(-1)).toBe('Bearer sk-ant-oat01-main-access')
     const reports: Record<string, unknown>[] = []
+    const asks: Record<string, unknown>[] = []
     let answer: unknown = {
       account_id: syntheticFallbackAccountUuid(0),
       credential_id: 'local',
+      paid_credits: true,
     }
     setRouting(() => ({
-      accountFor: async () => answer,
+      accountFor: async (ask: Record<string, unknown>) => {
+        asks.push(ask)
+        return answer
+      },
       report: (value: Record<string, unknown>) => {
         reports.push(value)
         throw new Error('report failure cannot fail the request')
@@ -866,6 +871,12 @@ describe('OC1 shared routing relay', () => {
     await (await f.send()).text()
     expect(f.sends.at(-1)).toBe('Bearer sk-ant-oat01-fallback-access')
     expect(routingReports()).toEqual([touch, answered, touch, served])
+    expect(asks).toHaveLength(2)
+    for (const ask of asks) expect(ask).not.toHaveProperty('paid_credits')
+    await Bun.sleep(10)
+    const bills = reports.filter((report) => report.kind === 'billing')
+    expect(bills).toHaveLength(2)
+    for (const bill of bills) expect(bill).not.toHaveProperty('paid_credits')
   })
 
   for (const [mode, accountId, token] of [

@@ -57,6 +57,8 @@ export type RoutingChoice = {
    * session can have several requests, and so several questions, at once.
    */
   question: RoutingQuestion
+  /** Routing marked this choice as paid, not the login itself. */
+  paidCredits?: true
   hold?: { retry_after_ms: number }
   /**
    * Set when this answer ended a wait for an account. Routing knows when each
@@ -124,6 +126,7 @@ function routingOffer({ candidates, warmCredentialId }: RoutingOffer) {
 type RoutingAskOptions = {
   requestId?: string
   step?: 'main'
+  paidCredits?: true
   capacityWait: 'wait' | { maxInRequestMs: number; stopWithinBudget?: true }
   maxNoAnswerWaitMs?: number
   signal?: AbortSignal
@@ -524,6 +527,7 @@ export function createRoutingRelay(
     {
       capacityWait,
       step,
+      paidCredits,
       maxNoAnswerWaitMs,
       signal,
       warmCredentialId,
@@ -641,6 +645,7 @@ export function createRoutingRelay(
       deadlineMs: ROUTING_ASK_DEADLINE_MS,
       refusals: true,
       ...(step !== undefined && { step }),
+      ...(paidCredits === true && { paidCredits: true }),
       ...routingOffer({ candidates, warmCredentialId }),
     }
     let requestId = form.requestId ?? crypto.randomUUID()
@@ -813,6 +818,10 @@ export function createRoutingRelay(
       account_id: result.candidate.accountId,
       credential_id: result.candidate.credentialId,
       question: { requestId, modelId },
+      ...(paidCredits === true &&
+        result.paidCredits === true && {
+          paidCredits: true,
+        }),
       ...(capacityWaited ? { endedWait: true as const } : {}),
       ...(result.hold && result.hold.retry_after_ms > 0
         ? {
