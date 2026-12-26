@@ -90,7 +90,7 @@
   },
   "devDependencies": {
     "@ai-sdk/anthropic": "4.0.125",
-    "@cortexkit/opencode-sidebar": "0.3.0",
+    "@cortexkit/opencode-sidebar": "0.3.1",
     "@opencode/plugin": "2.6.6"
   }
 }
