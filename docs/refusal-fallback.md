@@ -38,13 +38,15 @@ Only a response that ends with a refusal can trigger client fallback. A refusal 
 
 Which models can serve a refused step, tried in this order:
 
-| Requested model | Biology refusal | Cybersecurity refusal |
-| --- | --- | --- |
-| Fable 5, Fable 5.1, Fable 5.2 | Opus 5, then Opus 4.8 | Opus 4.8, then Opus 5 |
-| Opus 5.5 | Opus 4.8, then Opus 5 | Opus 4.8, then Opus 5 |
-| Opus 5 | Opus 4.8 | Opus 4.8 |
+| Requested model | Biology | Cybersecurity | Cryptanalysis | Frontier model research |
+| --- | --- | --- | --- | --- |
+| Fable 5, Fable 5.1, Fable 5.2 | Opus 5, then Opus 4.8 | Opus 4.8, then Opus 5 | none | none |
+| Opus 5.6 | Opus 5, then Opus 4.8 | Opus 4.8, then Opus 5 | Opus 5.5 | Opus 5.5 |
+| Opus 5.5 | Opus 4.8, then Opus 5 | Opus 4.8, then Opus 5 | Opus 5 | Opus 5 |
+| Opus 5 | Opus 4.8 | Opus 4.8 | none | none |
+| Sonnet 5.6 | Sonnet 5.5 | none | Sonnet 5.5 | none |
 
-Other models (Opus 4.8, Sonnet, Haiku and Mythos) have no client fallback, and their refusals stand.
+Where the table says "none", and for all other models (Opus 4.8, older Sonnet models, Haiku and Mythos), there is no client fallback and the refusal stands.
 
 The plugin joins retry output to the current response, so the host does not start a separate step. If no retry can deliver content, the original refusal stands. When the refused response has already shown some text, the plugin retries in the same response only if the refusal came with a fallback credit (described above) and Anthropic marked the refusal as one the retry may continue from the shown text. The retry then starts its answer with the text already shown. Otherwise the refusal stands for that step, and the round starts with the next request. For a still-current refusal after a completed tool call, the plugin instead finishes the step as `tool_use` without retrying. The completed call runs once, and its result goes with the next request. An unfinished call held from the refused attempt is not released to the host.
 

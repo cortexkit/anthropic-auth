@@ -10,6 +10,7 @@ import {
   __setLogTestSink,
   buildCacheKeepPrewarmBody,
   CACHE_KEEP_EXTENDED_TTL_BETA,
+  CacheKeepClaim,
   CacheKeepManager,
   type NativeCustodyClient as ClaustrumScopedClient,
   cacheKeepStoreDirectory,
@@ -1942,6 +1943,10 @@ async function fixture(
   ]
   const previousEnv = new Map(envKeys.map((key) => [key, process.env[key]]))
   deferCleanup(async () => {
+    // Close in the order of the plugin's own shutdown. A session start runs in
+    // the background and reads the accounts late; stopping CacheKeep first
+    // keeps that read from opening a new runtime after this one has closed.
+    await stopPiCacheKeep()
     await closePiNativeRuntime(storagePath)
     globalThis.fetch = originalFetch
     for (const [key, value] of previousEnv) {
@@ -6213,6 +6218,50 @@ for (const outcome of [
     expect(isRetryableAssistantError(result)).toBe(false)
   })
 }
+
+test('Pi shutdown joins a session start that still waits for its claim', async () => {
+  const f = await fixture()
+  const sessionId = 'pi-slow-session-start'
+  const waiting = lifetimes.gate()
+  const slowDisk = lifetimes.gate()
+  const acquire = CacheKeepClaim.prototype.acquire
+  const claims = spyOn(CacheKeepClaim.prototype, 'acquire').mockImplementation(
+    async function (this: CacheKeepClaim, ...args) {
+      waiting.open()
+      await slowDisk.wait
+      return acquire.apply(this, args)
+    },
+  )
+  deferCleanup(() => claims.mockRestore())
+  const hooks = new Map<
+    string,
+    (event: unknown, ctx: unknown) => Promise<void>
+  >()
+  await cortexKitPiAnthropicAuth(
+    {
+      registerCommand() {},
+      registerProvider() {},
+      on: (
+        event: string,
+        handler: (event: unknown, ctx: unknown) => Promise<void>,
+      ) => hooks.set(event, handler),
+    } as unknown as ExtensionAPI,
+    { connectScoped: f.connect },
+  )
+  const ctx = { sessionManager: { getSessionId: () => sessionId } }
+  await hooks.get('session_start')?.({}, ctx)
+  // Joins the start that the hook left running in the background.
+  const started = startPiCacheKeepSession(f.path, sessionId)
+  await waiting.wait
+  const shutdown = hooks.get('session_shutdown')?.({}, ctx)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  slowDisk.open()
+  await shutdown
+  await started
+  const opened = spyOn(piNative, 'getPiNativeRuntime').mock.results
+  expect(opened.length).toBeGreaterThan(1)
+  expect(opened.every(({ value }) => value === f.native)).toBe(true)
+})
 
 test('Pi close drains an in-flight stale roster lock eviction', async () => {
   const f = await fixture()

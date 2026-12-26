@@ -55,6 +55,7 @@ async function fixture() {
   const sends: Array<{ session: string; body: Record<string, unknown> }> = []
   const delays: number[] = []
   let router: StickySessionRouter | undefined
+  let read = async () => snapshot
   const create = (
     liveness?: HolderLiveness,
     send?: (init?: RequestInit) => Promise<Response>,
@@ -93,7 +94,7 @@ async function fixture() {
         ...managerOptions,
       },
       {
-        read: async () => snapshot,
+        read: () => read(),
         routing: () => ({ snapshot, router }),
         storageId: async () => 'shared-storage',
         persistence: { root },
@@ -142,6 +143,9 @@ async function fixture() {
     delays,
     setRouter: (next: StickySessionRouter) => {
       router = next
+    },
+    setRead: (next: typeof read) => {
+      read = next
     },
     now: () => now,
     advance: (ms: number) => {
@@ -1705,4 +1709,33 @@ test('Pi stops within its grace while another process holds the session lock', a
   expect(third.process.manager.trackedRequest(session)?.bodyText).not.toContain(
     'unsaved',
   )
+})
+
+test('a warm whose account read outlasts Pi shutdown prepares no headers', async () => {
+  const f = await fixture()
+  let prepared = 0
+  const active = f.create(undefined, undefined, {
+    prepareHeaders: (headers) => {
+      prepared++
+      return headers
+    },
+  })
+  await active.process.startSession('pi-storage', 'session-S')
+  await active.process.trackAccepted(f.input('session-S'), f.snapshot)
+  const reading = Promise.withResolvers<void>()
+  const slowDisk = Promise.withResolvers<void>()
+  f.setRead(async () => {
+    reading.resolve()
+    await slowDisk.promise
+    return f.snapshot
+  })
+  f.advance(55 * 60_000 + 30_000)
+  const tick = active.tick()
+  await reading.promise
+  // Stopping gives up on the read after its grace, as Pi's shutdown does.
+  await active.process.stop()
+  slowDisk.resolve()
+  await tick
+  expect(prepared).toBe(0)
+  expect(f.sends).toHaveLength(0)
 })
