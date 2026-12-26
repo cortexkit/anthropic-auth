@@ -4724,12 +4724,12 @@ function runnerPolicies(reports: Array<Record<string, unknown>>) {
   return policies
 }
 
-async function prepareClientModeOpus() {
+async function prepareClientModeOpus(keepWarm: 'off' | 'auto' = 'off') {
   const reports: Array<Record<string, unknown>> = []
   const policies = runnerPolicies(reports)
   const sessionID = 'ses_oc2_keep'
   const model = 'claude-opus-5-5'
-  policies.set(sessionID, { ttl: 'long', keep_warm: 'off' })
+  policies.set(sessionID, { ttl: 'long', keep_warm: keepWarm })
   const f = await fixture()
   await f.setQuota('first')
   const draft = await f.prepare(undefined, { model, stream: true }, sessionID)
@@ -4746,6 +4746,7 @@ async function prepareClientModeOpus() {
 function clientModeOpusReply(
   model: string,
   stopReason: 'end_turn' | 'refusal',
+  lateUsage: Record<string, number> = {},
 ) {
   const frames = [
     {
@@ -4765,7 +4766,7 @@ function clientModeOpusReply(
     {
       type: 'message_delta',
       delta: { stop_reason: stopReason },
-      usage: { output_tokens: 2 },
+      usage: { output_tokens: 2, ...lateUsage },
     },
     { type: 'message_stop' },
   ]
@@ -4810,6 +4811,53 @@ test('OC2 ordinary client-mode Opus 5.5 acceptance reports a response touch', as
       source: 'response',
     },
   ])
+})
+
+test('OC2 budgets the unsigned warm target from late ordinary SSE usage', async () => {
+  const { f, draft, model, reports } = await prepareClientModeOpus('auto')
+  await f.respond(
+    draft,
+    clientModeOpusReply(model, 'end_turn', {
+      cache_read_input_tokens: 1_000,
+      cache_creation_input_tokens: 200,
+    }),
+  )
+  // The billing report waits for the warm template and its usage to be tracked.
+  for (
+    let i = 0;
+    i < 100 && !reports.some((row) => row.kind === 'billing');
+    i++
+  )
+    await Bun.sleep(10)
+  expect(reports).toContainEqual(
+    expect.objectContaining({ kind: 'billing', outcome: 'completed' }),
+  )
+
+  const { manager } = sharedKeeper(f)
+  const sessionId = 'ses_oc2_keep'
+  const tracked = manager.trackedRequest(sessionId)
+  expect(tracked?.bodyText).toContain('cch=00000;')
+  expect(JSON.parse(tracked!.bodyText)).not.toHaveProperty('thread')
+  expect(manager.trackedPolicyState(sessionId)).toMatchObject({
+    prefixTokens: 1_200,
+    inputTokens: 1_202,
+    warmCostSoFar: 0,
+  })
+
+  let reservedCost: number | undefined
+  f.setSend(async () => {
+    reservedCost = manager.trackedPolicyState(sessionId)?.pendingWarmCost
+    return Response.json({ usage: { cache_read_input_tokens: 1_200 } })
+  })
+  f.due()
+  await f.timers.fire()
+  expect(f.sent).toHaveLength(1)
+  expect(await hasValidRequestBodySignature(await f.sent[0]!.text())).toBe(true)
+  expect(reservedCost).toBe(240)
+  expect(manager.trackedPolicyState(sessionId)).toMatchObject({
+    warmCostSoFar: 240,
+    warmsSinceLastRealRequest: 1,
+  })
 })
 
 test('OC2 an upstream 200 refusal that serves no retry still reports a response touch', async () => {

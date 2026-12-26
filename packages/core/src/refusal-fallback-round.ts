@@ -820,21 +820,15 @@ export class RefusalFallbackRoundEngine {
         return
       }
       try {
-        // Most bodies have neither key and need no parse of the full history.
-        // The last part catches a key that is spelled with \u escapes.
-        if (
-          /"(?:thread|fallback_credit_token)"\s*:|\\u00[5-7]/.test(bodyText)
-        ) {
-          const body = parse(bodyText)
-          if (!body || refusalBodyRecord(body.thread)?.type === 'continue') {
-            publication.resolve()
-            return
-          }
-          if (body.thread !== undefined)
-            bodyText = update(bodyText, 'thread', undefined)
-          if (body.fallback_credit_token !== undefined)
-            bodyText = update(bodyText, 'fallback_credit_token', undefined)
+        const body = parse(bodyText)
+        if (!body || refusalBodyRecord(body.thread)?.type === 'continue') {
+          publication.resolve()
+          return
         }
+        if (body.thread !== undefined)
+          bodyText = update(bodyText, 'thread', undefined)
+        if (body.fallback_credit_token !== undefined)
+          bodyText = update(bodyText, 'fallback_credit_token', undefined)
         void Promise.resolve(
           onCacheKeepTemplate({ bodyText, usage }, current),
         ).then(publication.resolve, publication.resolve)
