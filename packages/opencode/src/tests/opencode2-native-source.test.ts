@@ -580,8 +580,10 @@ describe('OC2 shared routing relay', () => {
     fetch: hostFetch,
     pauses,
     useExtraUsage,
+    paidCredits = false,
   }: {
     useExtraUsage?: boolean
+    paidCredits?: boolean
     // Routing pauses that pass at once instead of waiting for advance().
     pauses?: number[]
     mode?: 'sticky-balanced' | 'main-first'
@@ -672,7 +674,10 @@ describe('OC2 shared routing relay', () => {
     const input = { ...scope, modelID }
     const asks: Record<string, unknown>[] = []
     const reports: unknown[] = []
-    let scripted: (() => unknown) | undefined
+    const billing = captureBillingReports()
+    let scripted: (() => unknown) | undefined = paidCredits
+      ? () => ({ ...defaultLogin, paid_credits: true })
+      : undefined
     let queued: (() => unknown)[] = []
     const runs = new Map<string, RoutingLogin>()
     const sameLogin = (a: RoutingLogin, b?: RoutingLogin) =>
@@ -708,6 +713,7 @@ describe('OC2 shared routing relay', () => {
       },
       (value) => {
         reports.push(value)
+        billing.record(value as Record<string, unknown>)
         const wire = value as { outcome?: string; kind?: string }
         order.push(`wire.report:${wire.outcome ?? wire.kind}`)
       },
@@ -735,6 +741,7 @@ describe('OC2 shared routing relay', () => {
       input,
       asks,
       reports,
+      billing,
       first,
       warm,
       readQuota() {
@@ -1608,7 +1615,11 @@ describe('OC2 shared routing relay', () => {
       f.input,
       fiveHourRefusal(f.now + 3_600_000),
     )
-    f.script({ ...defaultLogin, hold: { retry_after_ms: delay } })
+    f.script({
+      ...defaultLogin,
+      hold: { retry_after_ms: delay },
+      ...(options?.paidCredits && { paid_credits: true }),
+    })
     expect(await f.retry()).toEqual({ retry: true, delay })
     return { ...f, delay }
   }
@@ -1770,6 +1781,7 @@ describe('OC2 shared routing relay', () => {
       const f = await heldRoutingRetry({
         modelID: 'claude-opus-5',
         rounds,
+        paidCredits: true,
         fetch: Object.assign(
           async (_url: string | URL | Request, init?: RequestInit) => {
             physical.push({
@@ -1825,6 +1837,15 @@ describe('OC2 shared routing relay', () => {
         typeof physical[0]?.body === 'string' &&
           JSON.parse(physical[0].body).model,
       ).toBe('claude-opus-5')
+      expect(await f.billing.waitForCount(3)).toEqual([
+        expect.objectContaining({ status: 429, paid_credits: true }),
+        expect.objectContaining({ status: 400, paid_credits: true }),
+        expect.objectContaining({
+          model: 'claude-opus-5',
+          paid_credits: true,
+          ...(outcome === 'lost before an answer' && { outcome: 'failed' }),
+        }),
+      ])
       // An answered resend clears the login's refusal, so only a lost one
       // shows what the kept claim still admits.
       if (outcome === 'answered') return
@@ -1976,6 +1997,7 @@ describe('OC2 shared routing relay', () => {
         kind: 'source-resend',
         credentialId: defaultLogin.credential_id,
         attemptId: claimed.attemptId,
+        resendOf: claimed.provenance,
       },
     ])
   })
@@ -2622,7 +2644,7 @@ describe('OC2 shared routing relay', () => {
   }
 
   test('a late served names the question and start of its own request, not of the request that hit a limit', async () => {
-    const f = await provedRetry()
+    const f = await provedRetry({ paidCredits: true })
     f.advance(1_000)
     const second = await f.send()
     f.advance(250)
@@ -2630,10 +2652,12 @@ describe('OC2 shared routing relay', () => {
     await f.host.response(second, 429, f.input, fiveHourRefusal(reset))
     f.advance(1_000)
     await f.host.response(f.first, 200, f.input)
+    f.script({ ...workLogin, paid_credits: true })
     expect(await f.retry()).toEqual({ retry: true, delay: 0 })
 
     const [firstAsk, secondAsk, continued] = f.asks
     expect(f.asks).toHaveLength(3)
+    expect(f.asks.map((ask) => ask.paid_credits)).toEqual([true, true, true])
     expect(new Set(f.asks.map((ask) => ask.request_id)).size).toBe(3)
     const limit = {
       started_at_ms: f.now + 1_000,
@@ -2659,10 +2683,25 @@ describe('OC2 shared routing relay', () => {
       started_at_ms: f.now,
     })
     expect(reports[1]).not.toHaveProperty('observed_at_ms')
+
+    const replacement = await f.send()
+    expect(replacement.headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+    )
+    await f.host.response(replacement, 200, f.input)
+    const bills = await f.billing.waitForCount(3)
+    expect(bills).toHaveLength(3)
+    const failed = bills.find((bill) => bill.status === 429)
+    expect(failed).toMatchObject({ ...defaultLogin, outcome: 'failed' })
+    expect(failed).not.toHaveProperty('paid_credits')
+    expect(bills.filter((bill) => bill.paid_credits === true)).toEqual([
+      expect.objectContaining({ ...defaultLogin, status: 200 }),
+      expect.objectContaining({ ...workLogin, status: 200 }),
+    ])
   })
 
   test('a rotated-credential resend keeps its question and has its own start', async () => {
-    const f = await provedRetry()
+    const f = await provedRetry({ paidCredits: true })
     const get = f.fixture.client.getScoped.bind(f.fixture.client)
     f.fixture.client.getScoped = async (input) => ({
       ...(await get(input)),
@@ -2686,6 +2725,10 @@ describe('OC2 shared routing relay', () => {
         request_id: f.asks[0]?.request_id,
         started_at_ms: f.now + 1_000,
       }),
+    ])
+    expect(await f.billing.waitForCount(2)).toEqual([
+      expect.objectContaining({ status: 401, paid_credits: true }),
+      expect.objectContaining({ status: 200, paid_credits: true }),
     ])
   })
 
@@ -2720,6 +2763,7 @@ describe('OC2 shared routing relay', () => {
   test('a send of the fallback model reports its start without the question about another model', async () => {
     const rounds = new core.RefusalFallbackRoundEngine()
     const f = await provedRetry({ modelID: 'claude-opus-5', rounds })
+    f.script({ ...defaultLogin, paid_credits: true })
     startRoundBeforeNextPlan(rounds)
     f.advance(1_000)
     const fallback = await f.host.send(f.input, undefined, { stream: true })
@@ -2737,10 +2781,13 @@ describe('OC2 shared routing relay', () => {
       }),
     ])
     expect(reports[0]).not.toHaveProperty('request_id')
+    expect(await f.billing.waitForCount(1)).toEqual([
+      expect.objectContaining({ model: 'claude-opus-4-8', paid_credits: true }),
+    ])
   })
 
   test('a send on our own choice reports its start without a question', async () => {
-    const f = await provedRetry()
+    const f = await provedRetry({ paidCredits: true })
     f.advance(1_000)
     f.noAnswer()
     const sent = await f.send()
@@ -2751,6 +2798,9 @@ describe('OC2 shared routing relay', () => {
       expect.objectContaining({ outcome: 'served', started_at_ms: started }),
     ])
     expect(reports[0]).not.toHaveProperty('request_id')
+    const bills = await f.billing.waitForCount(1)
+    expect(bills).toHaveLength(1)
+    expect(bills[0]).not.toHaveProperty('paid_credits')
   })
 
   test('overlapping requests of two sessions keep their own questions', async () => {
@@ -3274,6 +3324,7 @@ describe('OC2 shared routing relay', () => {
     const host = await retryHost(native)
     const requests: Record<string, unknown>[] = []
     const reports: unknown[] = []
+    const billing = captureBillingReports()
     bridge(
       async (request) => {
         requests.push(request)
@@ -3282,14 +3333,21 @@ describe('OC2 shared routing relay', () => {
           await f.runtime.vault.refresh()
           return selectionUnavailable(1)
         }
-        return workLogin
+        return { ...workLogin, paid_credits: true }
       },
-      (report) => reports.push(report),
+      (report) => {
+        reports.push(report)
+        billing.record(report as Record<string, unknown>)
+      },
     )
 
     const sent = await host.send()
     expect(requests).toHaveLength(2)
     expect(requests.map((request) => request.step)).toEqual(['main', 'main'])
+    expect(requests.map((request) => request.paid_credits)).toEqual([
+      true,
+      true,
+    ])
     expectOffers(requests[0], [defaultLogin])
     expectOffers(requests[1], [defaultLogin, workLogin])
     expect(requests[1]?.request_id).not.toBe(requests[0]?.request_id)
@@ -3303,6 +3361,9 @@ describe('OC2 shared routing relay', () => {
         outcome: 'served',
         request_id: requests[1]?.request_id,
       }),
+    ])
+    expect(await billing.waitForCount(1)).toEqual([
+      expect.objectContaining({ ...workLogin, paid_credits: true }),
     ])
   })
 
@@ -4592,6 +4653,7 @@ describe('OC2 shared routing relay', () => {
       request_id: expect.any(String),
       step: 'main',
       refusals: true,
+      paid_credits: true,
       waits_for_capacity: true,
       candidates: {
         view_digest: includePrimary
@@ -15580,6 +15642,23 @@ test('OC2 queued authorization survives a relay swap during its receipt-held adm
   expect(f.gets).toHaveLength(2)
 })
 
+function captureBillingReports() {
+  const reports: Record<string, unknown>[] = []
+  let next = Promise.withResolvers<void>()
+  return {
+    record(report: Record<string, unknown>) {
+      if (report.kind !== 'billing') return
+      reports.push(report)
+      next.resolve()
+      next = Promise.withResolvers<void>()
+    },
+    async waitForCount(count: number) {
+      while (reports.length < count) await next.promise
+      return reports
+    },
+  }
+}
+
 test('real OC2 vault source bills recovery sends even when the host ends the original attempt during resend', async () => {
   // A rejected thread create disables threads for that account until process
   // restart, so use an account UUID that no other test shares.
@@ -15595,12 +15674,21 @@ test('real OC2 vault source bills recovery sends even when the host ends the ori
   const key = Symbol.for('cortexkit.routing')
   const globals = globalThis as Record<symbol, unknown>
   const previous = globals[key]
-  const reports: Record<string, unknown>[] = []
+  const billing = captureBillingReports()
   const sessions: string[] = []
+  const asks: Record<string, unknown>[] = []
   globals[key] = (sessionId: string) => ({
+    accountFor: async (ask: Record<string, unknown>) => {
+      asks.push(ask)
+      return {
+        account_id: identity,
+        credential_id: 'oauth:anthropic',
+        ...(asks.length !== 2 && { paid_credits: true }),
+      }
+    },
     report: (report: Record<string, unknown>) => {
       if (report.kind === 'billing') {
-        reports.push(report)
+        billing.record(report)
         sessions.push(sessionId)
       }
     },
@@ -15719,7 +15807,7 @@ test('real OC2 vault source bills recovery sends even when the host ends the ori
       { role: 'user', content: `next ${turn}` },
     )
   }
-  await Bun.sleep(10)
+  const reports = await billing.waitForCount(6)
   expect(sent.map((body) => body.thread?.type)).toEqual([
     'create',
     'continue',
@@ -15737,6 +15825,15 @@ test('real OC2 vault source bills recovery sends even when the host ends the ori
     'completed',
   ])
   expect(reports).toHaveLength(sent.length)
+  expect(asks.map((ask) => ask.paid_credits)).toEqual([true, true, true])
+  expect(reports.map((report) => report.paid_credits)).toEqual([
+    true,
+    undefined,
+    undefined,
+    true,
+    true,
+    true,
+  ])
   expect(sessions).toEqual(Array(sent.length).fill(scope.sessionID))
   const rejected = { continued: false, reason: 'rejected' }
   expect(

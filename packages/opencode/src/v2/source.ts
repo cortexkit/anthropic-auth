@@ -80,7 +80,6 @@ import {
   quotaWindowHasReset,
   RELAY_PROXY_REFUSAL,
   type RetryAccountCandidate,
-  type RoutingQuestion,
   RoutingRefusalError,
   type RoutingReportSend,
   type RoutingWaitClock,
@@ -195,8 +194,6 @@ type State = {
    * whose routing hold this send continues.
    */
   readonly heldFrom?: string
-  /** The routing question whose answer chose this send's login, if one did. */
-  readonly question?: RoutingQuestion
   readonly active: AbortController
   readonly account: NativeAccountView
   readonly snapshot?: NativeAccountSnapshot
@@ -222,6 +219,7 @@ type Retry = {
   readonly auth?: Authorization
   readonly retry: boolean
   readonly skipVaultRefreshRetry?: boolean
+  readonly routingChoice?: RoutingChoice
   readonly paidUse?: PaidKeyUse
 }
 
@@ -630,7 +628,7 @@ export interface NativeSource
   extends NativeAnthropicSource<OAuthQuotaSnapshot, NativeSourceProvenance> {
   /** Background sends can stop retrying terminal refusals without changing live routing. */
   readonly authorizeAccount: (
-    scope: NativeAnthropicSendScope,
+    scope: NativeAnthropicSendScope<NativeSourceProvenance>,
     accountId: string,
     onRefusal?: OnAccountRefusal,
   ) => Promise<Authorization | undefined>
@@ -883,11 +881,9 @@ export function createNativeAnthropicSource(
     chains?.delete(chainKey(chain))
     if (chains?.size === 0) routingChoices.delete(chain.sessionID)
   }
-  const questionFor = (chain: RequestChain, account: RoutingLogin) => {
+  const choiceFor = (chain: RequestChain, account: RoutingLogin) => {
     const choice = routingChoices.get(chain.sessionID)?.get(chainKey(chain))
-    return choice && routingChoiceMatches(choice, account)
-      ? choice.question
-      : undefined
+    return choice && routingChoiceMatches(choice, account) ? choice : undefined
   }
   const reservationFor = (chain: RequestChain) =>
     routingReservations.get(chain.sessionID)?.get(chainKey(chain))
@@ -1087,6 +1083,12 @@ export function createNativeAnthropicSource(
     return router
   }
   const states = new WeakMap<NativeSourceProvenance, State>()
+  // The host can end an attempt before its recovery send. Keep the choice
+  // with the credential provenance that the adapter passes to that resend.
+  const attemptRoutingChoices = new WeakMap<
+    NativeSourceProvenance,
+    RoutingChoice
+  >()
   const cacheAttempts = new Map<
     string,
     {
@@ -2854,12 +2856,12 @@ export function createNativeAnthropicSource(
 
   /** The send a response answers, as routing reports and questions name it. */
   const routingSendOf = (
-    input: NativeAnthropicObservedSend,
-    state: State,
+    input: NativeAnthropicObservedSend &
+      Pick<NativeAnthropicAttemptContext<NativeSourceProvenance>, 'provenance'>,
   ): RoutingReportSend | undefined =>
     input.physicalSend && {
       ...routingSend(
-        state.question,
+        attemptRoutingChoices.get(input.provenance)?.question,
         input.physicalSend.modelID,
         input.physicalSend.startedAtMs,
       ),
@@ -2880,6 +2882,7 @@ export function createNativeAnthropicSource(
         accountId: input.accountId,
         account: state.account,
         direct: true,
+        routingChoice: attemptRoutingChoices.get(input.provenance),
         assertedAccountIdentity: state.receipt?.assertedAccountIdentity,
         retry: false,
         skipVaultRefreshRetry:
@@ -2956,6 +2959,11 @@ export function createNativeAnthropicSource(
         requestKind: input.agent === 'cachekeep' ? 'keep_warm' : input.kind,
         chargeBasis:
           input.route === 'api' ? 'metered_api' : 'subscription_included',
+        ...(input.route === 'oauth' &&
+          input.agent !== 'cachekeep' &&
+          attemptRoutingChoices.get(provenance)?.paidCredits === true && {
+            paidCredits: true,
+          }),
         ...(input.agent !== 'cachekeep' &&
           options.billingWarming && {
             cacheWarming: () =>
@@ -3324,7 +3332,7 @@ export function createNativeAnthropicSource(
                 accountIdentity: usedUpAccount.accountIdentity,
                 credentialId: usedUpAccount.credentialId,
                 // The answer that put this request on the used-up login.
-                after: questionFor(input, usedUpAccount)?.requestId,
+                after: choiceFor(input, usedUpAccount)?.question.requestId,
               }
             : undefined
       if (
@@ -3412,6 +3420,8 @@ export function createNativeAnthropicSource(
       let refusedPinned = false
       const askOptions = {
         step,
+        ...(input.agent !== 'prime' &&
+          input.agent !== 'cachekeep' && { paidCredits: true as const }),
         // OpenCode times the request middleware without aborting it and offers
         // no pre-send retry. Waiting longer leaves the routing wait running
         // after the host returns a generic header timeout. Its retry hook has
@@ -4766,6 +4776,21 @@ export function createNativeAnthropicSource(
       const choice = nextIndex >= 0 ? queue?.splice(nextIndex, 1)[0] : undefined
       if (queue?.length === 0) recoveries.delete(queueKey)
       if (choice && !sameRetryAccount(account, choice.account)) return undefined
+      // Resends of the same request keep their choice. A queued OAuth refresh
+      // can supply a credential to another request, but not its routing choice.
+      const routingChoice = extraSend
+        ? extraSend.resendOf && attemptRoutingChoices.get(extraSend.resendOf)
+        : choice && choice.scope.hostRequestId === scope.hostRequestId
+          ? choice.routingChoice
+          : choiceFor(scope, account)
+      const bindRoutingChoice = (
+        provenance: NativeSourceProvenance,
+        login: RoutingLogin,
+      ) => {
+        if (routingChoice && routingChoiceMatches(routingChoice, login))
+          attemptRoutingChoices.set(provenance, routingChoice)
+        else attemptRoutingChoices.delete(provenance)
+      }
       // The chooser's poll permits a new paid send. A relay's direct resend
       // instead continues the existing use of the same key.
       const paidResend = choice?.paidUse
@@ -4844,9 +4869,12 @@ export function createNativeAnthropicSource(
             account,
             active,
             relayFallback,
-            question: questionFor(scope, account),
             ...(heldClaim !== undefined && { heldFrom: heldClaim }),
           })
+          bindRoutingChoice(
+            choice.auth.provenance,
+            servingRoutingLogin(served, choice.auth.provenance),
+          )
         }
         recordServed(scope, account)
         if (choice.auth.route === 'api') return { ...choice.auth, dispatch }
@@ -4869,7 +4897,6 @@ export function createNativeAnthropicSource(
         retry: choice?.retry ?? false,
         skipVaultRefreshRetry,
         relayFallback,
-        question: questionFor(scope, account),
         quota: account.quota,
         extraUsageEnabled: getUseExtraUsage(snapshot.policyStorage),
         ...(heldClaim !== undefined && { heldFrom: heldClaim }),
@@ -4965,6 +4992,10 @@ export function createNativeAnthropicSource(
           recordVersion: receipt.recordVersion,
         }
         states.set(provenance, { ...common, receipt })
+        bindRoutingChoice(provenance, {
+          accountIdentity: assertion,
+          credentialId: receipt.credentialId,
+        })
         if (!extraSend) recordServed(scope, account)
         return {
           route: 'oauth',
@@ -5029,9 +5060,10 @@ export function createNativeAnthropicSource(
         kind: 'local',
         subject: material.subject,
       }
-      states.set(provenance, { ...common, access: material.access })
-      if (!extraSend) recordServed(scope, account)
       const identity = material.subject.binding.identity
+      states.set(provenance, { ...common, access: material.access })
+      bindRoutingChoice(provenance, { accountIdentity: identity })
+      if (!extraSend) recordServed(scope, account)
       return {
         route: 'oauth',
         accessToken: material.access,
@@ -5443,7 +5475,7 @@ export function createNativeAnthropicSource(
       const receivedAt = Date.now()
       options.onResponseHeaders?.(input)
       const state = states.get(input.provenance)
-      const sent = state && routingSendOf(input, state)
+      const sent = state && routingSendOf(input)
       const cacheAttempt = cacheAttempts.get(input.attemptId)
       if (state) {
         const login = input.route === 'oauth' && servingLogin(input.provenance)
@@ -5537,7 +5569,8 @@ export function createNativeAnthropicSource(
           const refusedSend = {
             startedAtMs: sent?.startedAtMs,
             observedAtMs: sent?.observedAtMs,
-            after: state.question?.requestId,
+            after: attemptRoutingChoices.get(input.provenance)?.question
+              .requestId,
           }
           refusalHeaders.delete(refusalKey)
           refusalHeaders.set(refusalKey, {
@@ -5697,6 +5730,7 @@ export function createNativeAnthropicSource(
           accountId: input.accountId,
           account: state.account,
           retry: true,
+          routingChoice: attemptRoutingChoices.get(input.provenance),
           auth: {
             route: 'oauth',
             accessToken: receipt.accessToken,
@@ -5767,6 +5801,7 @@ export function createNativeAnthropicSource(
           accountId: input.accountId,
           account: state.account,
           retry: true,
+          routingChoice: attemptRoutingChoices.get(input.provenance),
           auth: {
             route: 'oauth',
             accessToken: result.access,
@@ -5815,7 +5850,7 @@ export function createNativeAnthropicSource(
       const state = states.get(input.provenance)
       if (state && input.errorType === 'rate_limit_error') {
         state.stickyStreamAcceptance = undefined
-        reportRateLimit(input, state, false, routingSendOf(input, state))
+        reportRateLimit(input, state, false, routingSendOf(input))
       }
       return input.errorType === 'rate_limit_error'
         ? { reason: 'provider-rate-limit', status: 429 }

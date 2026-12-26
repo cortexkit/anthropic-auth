@@ -2256,7 +2256,6 @@ test('OpenCode 1 leaves a rate-limited usage check alone and says when it checks
 
 test('OpenCode 1 does not recheck a rate-limited main when the vault adds its organization', async () => {
   const f = await accountIdSeat('opencode-account-id-', 'main-first', true)
-  const host = await f.open()
   const checks: string[] = []
   f.net.usage = (bearer) => {
     if (!bearer?.includes(`${mainRow.id}-v`))
@@ -2270,13 +2269,27 @@ test('OpenCode 1 does not recheck a rate-limited main when the vault adds its or
       headers: { 'retry-after': '900' },
     })
   }
-  await host.send('ses_account_id_backoff')
-  await host.send('ses_account_id_backoff')
-  expect(checks).toHaveLength(1)
-  await f.addOrganizations()
-  await host.send('ses_account_id_backoff')
-  await host.send('ses_account_id_backoff')
-  expect(checks).toHaveLength(1)
+  const host = await f.open()
+  // Keep the 429 in memory while the roster changes. A saved error already
+  // takes the roster's new account id when it is read back.
+  const lock = await acquireRefreshFileLock({
+    name: 'native-runtime',
+    path: nativeVaultPaths(f.fixture.paths).runtime,
+    ttlMs: 60_000,
+  })
+  if (!lock) throw new Error('Fixture lock not acquired')
+  try {
+    await host.send('ses_account_id_backoff')
+    await host.send('ses_account_id_backoff')
+    expect(checks).toHaveLength(1)
+    await f.addOrganizations()
+    await host.send('ses_account_id_backoff')
+    await host.send('ses_account_id_backoff')
+    expect(checks).toHaveLength(1)
+    await lock.assertOwned()
+  } finally {
+    await lock.release()
+  }
 })
 
 for (const warmed of [false, true])

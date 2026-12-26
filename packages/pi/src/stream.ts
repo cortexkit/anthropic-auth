@@ -1825,6 +1825,13 @@ async function sendAnthropicRequestAttempt(
     const sent = physicalSends.get(attempt)
     if (sent) sent.respondedAtMs ??= clock()
   }
+  // Routing knows a local login as `local`, not by the billing credential.
+  const routingChoiceFor = (attempt: PiNativeAttempt) => {
+    const choice = options.routingChoice
+    return choice && routingChoiceMatches(choice, piAttemptLogin(attempt))
+      ? choice
+      : undefined
+  }
   const observeResponseHeaders = (
     attempt: PiNativeAttempt,
     responseHeaders: Headers,
@@ -1900,13 +1907,7 @@ async function sendAnthropicRequestAttempt(
     )
       return
     const payer = piBillingPayer(attempt)
-    // Routing knows a local login as `local`, not by the report's credential.
-    const { routingChoice } = options
-    const question =
-      routingChoice &&
-      routingChoiceMatches(routingChoice, piAttemptLogin(attempt))
-        ? routingChoice.question
-        : undefined
+    const question = routingChoiceFor(attempt)?.question
     const reportQuota = () =>
       selected?.accountIdentity === payer.accountId ? selected.quota : undefined
     if (status === 429) options.onStoredRoutingScope?.(reportQuota()?.scoped)
@@ -1956,6 +1957,10 @@ async function sendAnthropicRequestAttempt(
       model: sentModel,
       requestKind: options.requestOrigin === 'direct' ? 'generate' : 'primary',
       chargeBasis: options.apiAccount ? 'metered_api' : 'subscription_included',
+      ...(attempt &&
+        routingChoiceFor(attempt)?.paidCredits === true && {
+          paidCredits: true,
+        }),
       cacheChain,
       ...(serverSideFallbackSent && {
         serverFallbackBilling: {
@@ -4900,6 +4905,7 @@ async function executeWithFallback(
         {
           requestId: hostRequestId,
           step,
+          paidCredits: true,
           capacityWait: 'wait',
           maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
           waitsForSelection: !routingHasHeldAccount(
@@ -5700,6 +5706,7 @@ async function executeWithFallback(
               },
               {
                 capacityWait: 'wait',
+                paidCredits: true,
                 maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
                 onCapacityWait: options.onCapacityWait,
                 earliestReset,
@@ -5832,6 +5839,7 @@ async function executeWithFallback(
                   {
                     requestId: randomUUID(),
                     step,
+                    paidCredits: true,
                     capacityWait: 'wait',
                     maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
                     onCapacityWait: options.onCapacityWait,

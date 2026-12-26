@@ -579,6 +579,7 @@ for (const mode of [
     )
     expect(routing.asks.at(-1)).toBe(fork)
     expect(routing.requests.at(-1)).not.toHaveProperty('step')
+    expect(routing.requests.at(-1)).not.toHaveProperty('paid_credits')
     await flushForkReports()
     expect(
       routing.reports.some(
@@ -2209,7 +2210,12 @@ const initialMainRefusal = 'Fixture initial main login refused'
 const reboundMainRefusal = 'Fixture rebound main login refused'
 
 // What routing itself answers; the relay adds the question it answered.
-type WireLogin = Pick<RoutingChoice, 'account_id' | 'credential_id' | 'hold'>
+type WireLogin = Pick<
+  RoutingChoice,
+  'account_id' | 'credential_id' | 'hold'
+> & {
+  paid_credits?: true
+}
 
 const answered = (login: WireLogin): RoutingChoice => ({
   ...login,
@@ -2222,6 +2228,7 @@ type PiWireAsk = {
   request_id?: string
   after?: string
   warm_credential?: string
+  paid_credits?: true
   candidates?: { accounts: WireLogin[] }
   exhausted?: { account: string; credential_id: string; pool?: string }
 }
@@ -2766,13 +2773,22 @@ for (const hasScreen of [true, false])
       ...(hasScreen && { screen: (message) => messages.push(message) }),
     })
     if (!f.routing) throw new Error('Missing fixture routing')
-    f.routing.script.push(routingMain, full(f), full(f), full(f), routingMain)
+    f.routing.script.push(
+      { ...routingMain, paid_credits: true },
+      full(f),
+      full(f),
+      full(f),
+      routingMain,
+    )
     expect((await f.run()).stopReason).toBe('stop')
     expect(f.sends).toEqual([
       routingMain.credential_id,
       routingMain.credential_id,
     ])
     const questions = f.routing.asks().slice(1)
+    expect(f.routing.asks().map((ask) => ask.paid_credits)).toEqual(
+      Array(5).fill(true),
+    )
     expect(questions).toEqual(Array(4).fill(questions[0]))
     expect(questions[0]?.mode).toBe('continue')
     // No account has room, so the used-up ones are offered.
@@ -2794,6 +2810,17 @@ for (const hasScreen of [true, false])
         request_id: questions[0]?.request_id,
       }),
     })
+    await flushForkReports()
+    const bills = billingReports(f)
+    expect(bills).toHaveLength(2)
+    expect(bills.find((bill) => bill.outcome === 'failed')).toMatchObject({
+      ...routingMain,
+      status: 429,
+      paid_credits: true,
+    })
+    expect(
+      bills.find((bill) => bill.outcome === 'completed'),
+    ).not.toHaveProperty('paid_credits')
   })
 
 test('Pi waits after a refusal and sends on another account despite its confirmed refusal and its reading at 100%', async () => {
@@ -4120,6 +4147,11 @@ const sendReports = (f: Awaited<ReturnType<typeof stickyContinueFixture>>) =>
       : [],
   )
 
+const billingReports = (f: Awaited<ReturnType<typeof stickyContinueFixture>>) =>
+  (f.routing?.log ?? []).flatMap((entry) =>
+    'report' in entry && entry.report.kind === 'billing' ? [entry.report] : [],
+  )
+
 test('Pi reports a late served with the question and start of its own request, not of the request that hit a limit', async () => {
   const late = Promise.withResolvers<void>()
   const firstSent = Promise.withResolvers<void>()
@@ -4136,6 +4168,10 @@ test('Pi reports a late served with the question and start of its own request, n
     },
   })
   const start = f.now()
+  f.routing?.script.push({ ...routingMain, paid_credits: true }, routingMain, {
+    ...routingWork,
+    paid_credits: true,
+  })
   const first = f.run()
   await firstSent.promise
   f.advance(1_000)
@@ -4184,6 +4220,17 @@ test('Pi reports a late served with the question and start of its own request, n
   expect(
     new Set([initial, second, continued].map((ask) => ask?.request_id)).size,
   ).toBe(3)
+  const bills = billingReports(f)
+  expect(bills).toHaveLength(3)
+  expect(bills.find((bill) => bill.status === 429)).not.toHaveProperty(
+    'paid_credits',
+  )
+  expect(bills.filter((bill) => bill.paid_credits === true)).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ ...routingMain, outcome: 'completed' }),
+      expect.objectContaining({ ...routingWork, outcome: 'completed' }),
+    ]),
+  )
 })
 
 for (const resend of ['401 rotation', 'uncompressed', 'direct'] as const) {
@@ -4207,6 +4254,7 @@ for (const resend of ['401 rotation', 'uncompressed', 'direct'] as const) {
       },
     })
     const start = f.now()
+    f.routing?.script.push({ ...routingMain, paid_credits: true })
     expect((await f.run()).stopReason).toBe('stop')
     await flushForkReports()
     expect(f.sends).toHaveLength(resend === 'direct' ? 1 : 2)
@@ -4219,6 +4267,14 @@ for (const resend of ['401 rotation', 'uncompressed', 'direct'] as const) {
         started_at_ms: start + 1_000,
       }),
     ])
+    const bills = billingReports(f)
+    expect(bills).toContainEqual(
+      expect.objectContaining({ outcome: 'completed', paid_credits: true }),
+    )
+    if (resend === '401 rotation')
+      expect(bills).toContainEqual(
+        expect.objectContaining({ status: 401, paid_credits: true }),
+      )
   })
 }
 
@@ -4470,7 +4526,7 @@ for (const answer of ['no-answer', 'failed-without-hold'] as const) {
 test('Pi sticky-balanced routing Row A resumes a local hold without the initial choice after routing gives no answer', async () => {
   const f = await stickyContinueFixture({ alternative: false })
   if (!f.routing) throw new Error('Missing fixture routing')
-  f.routing.script.push(routingMain, 'no-answer')
+  f.routing.script.push({ ...routingMain, paid_credits: true }, 'no-answer')
   expect(await f.run(true)).toMatchObject({ stopReason: 'stop' })
   expect(f.routing.asks().map((ask) => ask.mode)).toEqual([
     undefined,
@@ -4481,6 +4537,16 @@ test('Pi sticky-balanced routing Row A resumes a local hold without the initial 
     routingMain.credential_id,
   ])
   expect(f.authorize.mock.calls.at(-1)?.[4]).toBeUndefined()
+  await flushForkReports()
+  const bills = billingReports(f)
+  expect(bills).toHaveLength(2)
+  expect(bills.find((bill) => bill.status === 429)).toHaveProperty(
+    'paid_credits',
+    true,
+  )
+  expect(bills.find((bill) => bill.outcome === 'completed')).not.toHaveProperty(
+    'paid_credits',
+  )
 })
 
 test('Pi sticky-balanced routing Row A resumes an accepted hold with its replacement choice and no second ask', async () => {
@@ -8356,6 +8422,10 @@ for (const scenario of [
         apiAccount,
         storagePath: f.path,
         requestOrigin: 'agent-loop',
+        routingChoice:
+          scenario === 'first'
+            ? { ...answered(routingMain), paidCredits: true }
+            : undefined,
         streamOptions: {
           sessionId,
           cacheRetention: 'short',
@@ -8417,6 +8487,9 @@ for (const scenario of [
         (cache as { chain?: unknown } | undefined)?.chain,
       ]),
     ).toEqual(sent.map((send, i) => [send.model, chains[i]]))
+    expect(billing.reports.map((report) => report.paid_credits)).toEqual(
+      sent.map(() => (scenario === 'first' ? true : undefined)),
+    )
     if (scenario === 'first')
       for (const report of billing.reports)
         expect(report.cache).not.toHaveProperty('ttl_ms')
@@ -8429,21 +8502,31 @@ for (const scenario of [
 
 test('Pi bills a model response and its keep-warm under the owning real session', async () => {
   const f = await fixture()
-  const billing = captureBilling()
+  const routing = forkRouting(async () => ({
+    ...routingMain,
+    paid_credits: true,
+  }))
   await sendAndPrewarm(f, 'claude-fable-5-1')
   await Bun.sleep(10)
-  expect(billing.sessions).toEqual([
+  expect(routing.requests.map((request) => request.paid_credits)).toEqual([
+    true,
+  ])
+  const bills = routing.reports.filter(
+    ({ payload }) => payload.kind === 'billing',
+  )
+  expect(bills.map(({ sessionId }) => sessionId)).toEqual([
     'pi-prewarm-betas-claude-fable-5-1',
     'pi-prewarm-betas-claude-fable-5-1',
   ])
-  expect(billing.reports).toHaveLength(2)
-  expect(billing.reports[0]).toMatchObject({
+  expect(bills).toHaveLength(2)
+  expect(bills[0]?.payload).toMatchObject({
     credential_id: 'oauth:anthropic',
     account_id: fixtureAccountIdentity('main'),
     outcome: 'completed',
+    paid_credits: true,
     usage: { input: 1, output: 1 },
   })
-  expect(billing.reports[1]).toMatchObject({
+  expect(bills[1]?.payload).toMatchObject({
     credential_id: 'oauth:anthropic',
     account_id: fixtureAccountIdentity('main'),
     request_kind: 'keep_warm',
@@ -8451,6 +8534,7 @@ test('Pi bills a model response and its keep-warm under the owning real session'
     usage: { input: 1 },
     cache: { ttl_ms: 300_000, warming: { on: true } },
   })
+  expect(bills[1]?.payload).not.toHaveProperty('paid_credits')
 })
 
 for (const cacheKeepEnabled of [true, false]) {
@@ -9455,6 +9539,7 @@ function expectedVaultRoutingAsk(includePrimary: boolean) {
     request_id: expect.any(String),
     refusals: true,
     waits_for_capacity: true,
+    paid_credits: true,
     candidates: {
       // Only the digest sorts the pairs; the wire array stays in fixture order.
       view_digest: includePrimary

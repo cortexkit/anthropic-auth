@@ -548,7 +548,12 @@ for (const change of ['a renewed token', 'an added organization'] as const)
     )
     expect(
       (await account(runtime, workCredential)).lastQuotaRefreshError,
-    ).toMatchObject({ status: 500, retryCount: 1 })
+    ).toMatchObject({
+      status: 500,
+      retryCount: 1,
+      accountIdentity:
+        change === 'a renewed token' ? other : long[workCredential],
+    })
     // The next failure in a row counts as the second one.
     await expect(runtime.fetchQuota(work, failedUsage)).rejects.toThrow()
 

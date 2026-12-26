@@ -1072,8 +1072,14 @@ function buildNativeAccountRuntime(
       if (
         heldError &&
         heldError.checkedAt >= (account.lastQuotaRefreshError?.checkedAt ?? -1)
-      )
-        account.lastQuotaRefreshError = heldError
+      ) {
+        // The pending vault error already matched this login. Use the roster's
+        // current account id, just as for saved errors.
+        account.lastQuotaRefreshError =
+          mode === 'claustrum'
+            ? { ...heldError, accountIdentity: account.accountIdentity }
+            : heldError
+      }
       if (pending?.clearAt) {
         account.quotaErrorClearedAt = Math.max(
           account.quotaErrorClearedAt ?? 0,
