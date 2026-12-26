@@ -6,6 +6,8 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 - The OpenCode and Pi packages contain `models.json`, the list of Claude models that this version knows. CortexKit uses it to offer only those.
 - When CortexKit updates Claude's model details, OpenCode 2 and Pi can pick them up without a restart, including the reply limit in a running Pi chat.
+- Long chats use less memory: the plugin no longer keeps the full text of each chat's first message, or the text of a keep-warm chat after it was closed or another process took it over. Reported by @iceteaSA (#1122).
+- The log writes your home folder as `~`, so a log file that you attach to a report no longer names your computer's account.
 
 ## 2.31.1
 

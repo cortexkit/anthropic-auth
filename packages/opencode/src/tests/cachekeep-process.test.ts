@@ -504,3 +504,31 @@ test('OpenCode 1 gives up its claim and stops saving after a close that ran out 
     expect((await saved())[0]).not.toContain('Unsaved turn')
     expect(await child().online).toEqual({ tracked: 1, sent: 0 })
   }))
+
+const heldTexts = ({ store }: Awaited<ReturnType<typeof openKeeper>>) =>
+  (['latest', 'committed'] as const).flatMap((name) =>
+    [
+      ...(Reflect.get(store, name) as Map<string, { bodyText: string }>),
+    ].flatMap(([, { bodyText }]) => (bodyText ? [bodyText] : [])),
+  )
+
+test.each(['opencode1', 'opencode2'] as const)(
+  '%s keeps no request text of a closed session and restores it from disk',
+  (host) =>
+    withRestoredOwner(host, async ({ owner, start, saved }) => {
+      await owner.prepare('Last turn')
+      await owner.store.drain()
+      expect(heldTexts(owner).join()).toContain('Last turn')
+      await owner.dispose()
+      expect(heldTexts(owner)).toEqual([])
+
+      const next = await start()
+      expect(next.manager.trackedRequest(SESSION)?.bodyText).toContain(
+        'Last turn',
+      )
+      expect((await saved())[0]).toContain('Last turn')
+      // The same OpenCode 2 keeper takes the session back without saving again.
+      if (host === 'opencode2')
+        expect(next.store.isCommitted(SESSION)).toBe(true)
+    }),
+)

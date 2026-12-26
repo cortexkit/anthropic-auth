@@ -764,6 +764,8 @@ type StoreClaim = {
   retiring?: boolean
   closing?: Promise<boolean>
   releaseRetry?: ReturnType<typeof setTimeout>
+  /** Runs once a release that failed at first has succeeded on a retry. */
+  onRetriedRelease?: () => void
 }
 
 function claimCoversEntry(
@@ -786,7 +788,11 @@ function claimCoversEntry(
   )
 }
 
-type RealClaimIntent = { item?: StoreClaim }
+type RealClaimIntent = {
+  item?: StoreClaim
+  /** The queued acquisition has ended, without a claim if still pending. */
+  settled?: boolean
+}
 
 type WriteAuthority = {
   item?: StoreClaim
@@ -892,6 +898,8 @@ export class CacheKeepStore {
       const released =
         (await item.acquired) === true && (await item.claim.release())
       if (this.claims?.get(key) === item) this.claims.delete(key)
+      if (item.onRetriedRelease)
+        this.chain = this.chain.then(item.onRetriedRelease)
       // A keeper may have skipped this record because another keeper held
       // its claim or because it still tracked an older request for the session.
       // A scan's own releases must not trigger scans.
@@ -1050,6 +1058,9 @@ export class CacheKeepStore {
     this.enqueueWrite(async (signal) => {
       await this.takeRealClaim(id, intent, item, signal)
     })
+    this.chain = this.chain.then(() => {
+      intent.settled = true
+    })
   }
 
   isCommitted(id: string) {
@@ -1057,11 +1068,50 @@ export class CacheKeepStore {
     return !!entry && this.committed.get(id) === entry
   }
 
+  /**
+   * Forget everything held in memory for a session whose claim the host lost
+   * to another process. The saved record belongs to that process now.
+   */
+  claimLost(id: string) {
+    this.forgetEntry(id)
+  }
+
+  /**
+   * Drop the request text of a released session, which only its saved record
+   * needs from now on. The rest of the entry stays: a later real turn still
+   * compares its acceptance time with a newer record of another process.
+   * Does nothing if the text can still be saved or belongs to a newer entry.
+   */
+  private dropText(entry: SavedCacheKeepTarget) {
+    const { id } = entry
+    const intent = this.pendingRealClaims.get(id)
+    if (
+      this.latest.get(id) !== entry ||
+      this.pending.get(id) === entry ||
+      this.claims?.has(hash(id)) ||
+      (intent && !intent.settled)
+    )
+      return
+    const textless = { ...entry, bodyText: '' }
+    this.latest.set(id, textless)
+    if (this.committed.get(id) === entry) this.committed.set(id, textless)
+    else this.committed.delete(id)
+  }
+
+  /**
+   * Release the claims of sessions this host no longer warms, after the writes
+   * queued before, and drop their request text from memory.
+   */
   async releaseClaims(
     shouldRelease: (hash: string) => boolean,
     handoff?: (hash: string) => boolean,
   ) {
     const claims = new Map(this.claims)
+    const entries = new Map(
+      this.claims
+        ? [...this.latest.values()].map((entry) => [hash(entry.id), entry])
+        : [],
+    )
     let count = 0
     let notified = false
     const announce = () => {
@@ -1079,12 +1129,19 @@ export class CacheKeepStore {
             announce,
           ).catch(() => {
             this.writeFailed()
+            const entry = entries.get(key)
+            item.onRetriedRelease = () => {
+              if (entry) this.dropText(entry)
+            }
             return false
           })
           if (!released) continue
           count++
           if (handoff?.(key)) announce()
         }
+        // Also covers sessions that never got a claim to release.
+        for (const [key, entry] of entries)
+          if (shouldRelease(key)) this.dropText(entry)
         // Other live keepers can pick up all released targets in one scan.
         if (notified) process.emit(this.claimAvailableEvent())
       })
@@ -1507,9 +1564,12 @@ export class CacheKeepStore {
     const entry = record(target, this.options.pluginVersion)
     if (realTurn) this.realTurn(entry.id)
     const previous = this.latest.get(entry.id)
+    // A session restored after its release brings back the text that is saved.
+    const regained =
+      !realTurn && previous?.bodyText === '' && this.isCommitted(entry.id)
     if (
       previous &&
-      previous.bodyText === entry.bodyText &&
+      (regained || previous.bodyText === entry.bodyText) &&
       previous.url === entry.url &&
       previous.oauthAccountIdentity === entry.oauthAccountIdentity &&
       previous.cacheExpiresAt === entry.cacheExpiresAt &&
@@ -1520,8 +1580,13 @@ export class CacheKeepStore {
       JSON.stringify(previous.policyState) ===
         JSON.stringify(entry.policyState) &&
       previous.isSubagent === entry.isSubagent
-    )
+    ) {
+      if (regained) {
+        this.latest.set(entry.id, entry)
+        this.committed.set(entry.id, entry)
+      }
       return
+    }
     this.latest.set(entry.id, entry)
     this.pending.set(entry.id, entry)
     if (this.timers.has(entry.id)) return

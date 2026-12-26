@@ -1508,6 +1508,42 @@ test('Pi reacquires for a real turn after a peer released its takeover claim', a
   }
 })
 
+test('Pi drops the request text of a session that another process took over', async () => {
+  const f = await fixture()
+  const seed = f.create().process
+  const id = 'session-S'
+  await seed.trackAccepted(f.input(id), f.snapshot)
+  await seed.stop()
+  const restoring = f.create().process
+  await restoring.startSession('pi-storage', id)
+  expect(restoring.manager.trackedCount()).toBe(1)
+  const store = await Reflect.get(restoring, 'store').call(
+    restoring,
+    'pi-storage',
+  )
+  await store.drain()
+  const held = () =>
+    ['latest', 'committed'].map((name) => Reflect.get(store, name).size)
+  expect(held()).toEqual([1, 1])
+  const peer = new CacheKeepClaim(store.directory, id)
+  const directory = store.directory
+  const [record] = (await readdir(directory)).filter((name) =>
+    name.endsWith('.json.gz'),
+  )
+  const saved = await readFile(join(directory, record!))
+  try {
+    expect(await peer.acquire()).toBe(true)
+    restoring.realTurn(id)
+    await Promise.all(Reflect.get(restoring, 'tracking'))
+    expect(restoring.manager.trackedCount()).toBe(0)
+    expect(held()).toEqual([0, 0])
+    expect(await peer.isCurrent()).toBe(true)
+    expect(await readFile(join(directory, record!))).toEqual(saved)
+  } finally {
+    await peer.release()
+  }
+})
+
 test('a queued Pi flush cannot drop the real-turn claim that replaced its restore claim', async () => {
   const f = await fixture()
   const seed = f.create().process

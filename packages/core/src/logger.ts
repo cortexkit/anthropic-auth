@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { createRedactor } from '@cortexkit/common-auth/logger'
 import { CUSTODY_HANDLE_PATTERN } from './constants.ts'
 import { errorSummary } from './error-summary.ts'
 import {
@@ -223,6 +224,20 @@ export function redactPayload(
 
 // -- Line formatting ------------------------------------------------------
 
+// Node throws here without HOME when the system doesn't list the user, as in
+// some containers. Logging must not stop the plugin then.
+function homeFolder(): string | undefined {
+  try {
+    return os.homedir()
+  } catch {
+    return undefined
+  }
+}
+
+// Writes the home folder as `~`: its name is the person's account name, and
+// people attach log files to public reports. Also masks tokens in messages.
+const { redactStrings } = createRedactor({ home: homeFolder() })
+
 export function formatLogLine(
   level: LogLevel,
   channel: string,
@@ -244,7 +259,7 @@ export function formatLogLine(
     }
   })()
 
-  return `[${now}] ${levelUpper}${channelSegment} ${message}${payloadJson}`
+  return `[${now}] ${levelUpper}${channelSegment} ${redactStrings(`${message}${payloadJson}`)}`
 }
 
 // -- Test-capture sink ----------------------------------------------------

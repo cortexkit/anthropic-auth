@@ -85,8 +85,14 @@ export async function openKeeper(
       now,
     })
     await lease.restore()
+    const stores = (globalThis as Record<symbol, unknown>)[
+      Symbol.for('cortexkit.anthropic-auth.opencode1.cachekeep-restore')
+    ] as Map<string, { store: CacheKeepStore }>
+    const store = stores.get(storageId)?.store
+    if (!store) throw new Error('OpenCode 1 did not open a restart store')
     return {
       manager,
+      store,
       sent: () => sent,
       prepare: async (prompt = 'Hello', sessionId = SESSION) =>
         manager.track({
@@ -135,6 +141,7 @@ export async function openKeeper(
   if (!owner) throw new Error('OpenCode 2 did not start a keep-warm owner')
   return {
     manager: owner.manager,
+    store: owner.persistence,
     sent: () => sent,
     async prepare(prompt = 'Hello') {
       const attemptId = 'synthetic-attempt'
