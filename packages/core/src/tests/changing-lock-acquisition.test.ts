@@ -10,9 +10,57 @@ import { StateLayoutLockStack } from '../state-layout-io.ts'
 import {
   changingLockError,
   lockPermissionError,
+  sharingViolationLockError,
 } from './changing-lock-fixture.ts'
 
 const cases = ['transient', 'persistent', 'permission'] as const
+
+test('Win32 sharing violations qualify only on Windows and for the matching lock', () => {
+  const path = join(tmpdir(), 'auth.json')
+  const name = 'write'
+  const error = sharingViolationLockError(path, name)
+  expect(lockFs.isChangingLockRecord(error, path, name)).toBe(
+    process.platform === 'win32',
+  )
+
+  // common-auth captures process.platform when it loads. Select its Windows
+  // classifier in a fresh process without making any native filesystem calls.
+  const probe = Bun.spawnSync(
+    [
+      process.execPath,
+      '-e',
+      `
+        import assert from 'node:assert/strict';
+        import { spyOn } from 'bun:test';
+        Object.defineProperty(process, 'platform', { value: 'win32' });
+        const fs = await import('@cortexkit/common-auth/fs');
+        const { refreshLockAttempt } = await import('../refresh-lock-attempt.ts');
+        const { sharingViolationLockError } = await import('./changing-lock-fixture.ts');
+        const path = ${JSON.stringify(path)};
+        const name = ${JSON.stringify(name)};
+        const error = sharingViolationLockError(path, name);
+        assert.equal(error.stage, 'read');
+        assert.equal(error.win32Code, 32);
+        assert.equal(error.code, 'ERR_PRIVATE_FILES_SECURITY');
+        assert.equal(error.path, fs.lockPathFor(path, name));
+        assert.equal(fs.isChangingLockRecord(error, path, name), true);
+        assert.equal(fs.isChangingLockRecord(error, path, 'other'), false);
+
+        const acquire = spyOn(fs, 'acquireRefreshFileLock')
+          .mockRejectedValueOnce(error)
+          .mockResolvedValueOnce(null);
+        const attempt = refreshLockAttempt({ path, name, ttlMs: 10000, renew: true });
+        assert.equal(await attempt.acquire(), undefined);
+        assert.throws(() => attempt.throwIfChanging(), (caught) => caught === error);
+        assert.equal(await attempt.acquire(), null);
+        attempt.throwIfChanging();
+        assert.equal(acquire.mock.calls.length, 2);
+      `,
+    ],
+    { cwd: import.meta.dir, stderr: 'pipe', stdout: 'pipe' },
+  )
+  expect(probe.exitCode, probe.stderr.toString()).toBe(0)
+})
 
 test.each(cases)('state layout handles a %s lock error', async (kind) => {
   const root = await mkdtemp(join(tmpdir(), 'changing-layout-lock-'))
