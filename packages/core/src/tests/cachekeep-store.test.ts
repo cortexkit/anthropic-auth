@@ -1231,3 +1231,145 @@ test('a deletion tombstone does not block unrelated OpenCode 2 legacy migration'
     await rm(root, { recursive: true, force: true })
   }
 })
+
+function heldTexts(store: CacheKeepStore) {
+  return (['latest', 'committed', 'pending'] as const).flatMap((name) =>
+    [
+      ...(Reflect.get(store, name) as Map<string, { bodyText: string }>),
+    ].flatMap(([, { bodyText }]) => (bodyText ? [bodyText] : [])),
+  )
+}
+
+async function savedText(store: CacheKeepStore) {
+  const bytes = await readFile(join(store.directory, `${key}.json.gz`))
+  return JSON.parse(gunzipSync(bytes).toString()).bodyText
+}
+
+test('a released session leaves no text in the store and is restored from disk', async () => {
+  const { root, store, makeStore, target } = await storeFixture()
+  const restarted = makeStore()
+  try {
+    store.changed({ ...target, bodyText: '{"system":"released"}' })
+    await store.drain()
+    expect(heldTexts(store)).toContain('{"system":"released"}')
+    await store.releaseClaims(() => false)
+    expect(heldTexts(store)).toContain('{"system":"released"}')
+    await store.releaseClaims(() => true)
+    expect(heldTexts(store)).toEqual([])
+    expect(store.isCommitted(session)).toBe(true)
+
+    const restored: string[] = []
+    await restarted.load(Date.now(), (entry) => {
+      restored.push(entry.bodyText)
+      return true
+    })
+    expect(restored).toEqual(['{"system":"released"}'])
+  } finally {
+    await restarted.releaseClaims(() => true)
+    await store.releaseClaims(() => true)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a save that is running when its session is released still lands', async () => {
+  const { root, store, target, claims } = await storeFixture()
+  const text = '{"system":"last turn"}'
+  let unlock: (() => Promise<void>) | undefined
+  try {
+    store.changed(target)
+    await store.drain()
+    unlock = await holdClaimLock(claims)
+    store.changed({ ...target, bodyText: text })
+    const saving = store.drain()
+    const releasing = store.releaseClaims(() => true)
+    await delay(50)
+    expect(await savedText(store)).toBe('{}')
+    expect(heldTexts(store)).toContain(text)
+    await unlock()
+    await saving
+    await releasing
+    expect(await savedText(store)).toBe(text)
+    expect(heldTexts(store)).toEqual([])
+  } finally {
+    await unlock?.()
+    await store.releaseClaims(() => true)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test.each(['the same store', 'a successor that shares its maps'] as const)(
+  'a release keeps the text of a newer turn accepted by %s',
+  async (writer) => {
+    const { root, store, target } = await storeFixture()
+    const now = Date.now()
+    const text = '{"system":"newer"}'
+    let current = store
+    try {
+      store.changed({ ...target, policyState: acceptedPolicy(now) })
+      await store.drain()
+      if (writer !== 'the same store')
+        current = new CacheKeepStore(
+          {
+            root,
+            storageId: 'test',
+            pluginVersion: 'test',
+            sessionClaims: true,
+          },
+          store,
+        )
+      const releasing = store.releaseClaims(() => true)
+      current.changed({
+        ...target,
+        bodyText: text,
+        policyState: acceptedPolicy(now + 1),
+      })
+      await releasing
+      expect(heldTexts(current)).toContain(text)
+      await current.drain()
+      expect(await savedText(current)).toBe(text)
+      expect(current.isCommitted(session)).toBe(true)
+    } finally {
+      await current.releaseClaims(() => true)
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test('a release drops the text of a session that another process claimed', async () => {
+  const { root, store, makeStore, target } = await storeFixture()
+  const contender = makeStore()
+  try {
+    store.changed(target)
+    await store.drain()
+    contender.changed({ ...target, bodyText: '{"system":"contender"}' })
+    await contender.drain()
+    expect(heldTexts(contender)).toEqual(['{"system":"contender"}'])
+    await contender.releaseClaims(() => true)
+    expect(heldTexts(contender)).toEqual([])
+    expect(await savedText(store)).toBe('{}')
+    expect(await store.reserveWarm(target)).toBe(true)
+  } finally {
+    await store.releaseClaims(() => true)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a release that succeeds only on a retry drops the text then', async () => {
+  const { root, store, target, claims } = await storeFixture()
+  store.changed(target)
+  await store.drain()
+  const unlock = await holdClaimLock(claims)
+  try {
+    await store.releaseClaims(() => true)
+    expect(heldTexts(store)).toContain('{}')
+    await unlock()
+    while ((await readdir(claims)).includes(`${key}.claim.json`))
+      await delay(20)
+    await delay(0)
+    await store.drain()
+    expect(heldTexts(store)).toEqual([])
+  } finally {
+    await unlock()
+    await rm(root, { recursive: true, force: true })
+  }
+}, 8000)

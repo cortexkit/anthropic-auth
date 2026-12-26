@@ -86,6 +86,24 @@ export function extractFirstUserMessageText(messages: Message[]): string {
   return ''
 }
 
+const SAMPLED_PREFIX_LENGTH = Math.max(...CCH_POSITIONS) + 1
+
+/**
+ * The start of a text, up to the last character that the version suffix
+ * samples. It is built from character codes because a slice can share memory
+ * with its source and would then keep a whole long message alive.
+ */
+function sampledPrefix(text: string): string {
+  const codes: number[] = []
+  for (let i = 0; i < text.length && i < SAMPLED_PREFIX_LENGTH; i++)
+    codes.push(text.charCodeAt(i))
+  return String.fromCharCode(...codes)
+}
+
+/**
+ * Remembers, per session, the part of the first user text that
+ * `computeCcVersionSuffix` reads. The values are not the full messages.
+ */
 export class ClaudeCodeFirstUserTextTracker {
   readonly #values = new Map<string, string>()
 
@@ -99,7 +117,7 @@ export class ClaudeCodeFirstUserTextTracker {
       return existing
     }
 
-    const value = extractFirstUserMessageText(messages)
+    const value = sampledPrefix(extractFirstUserMessageText(messages))
     if (pin) {
       if (!this.#values.has(sessionId) && this.#values.size >= this.limit) {
         const oldest = this.#values.keys().next().value

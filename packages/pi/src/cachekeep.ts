@@ -208,7 +208,11 @@ export class PiCacheKeep {
   }
   private managerOptionsNow?: () => number
 
-  private dropClaimTarget(sessionId: string) {
+  private dropClaimTarget(
+    sessionId: string,
+    store = this.sessions.get(sessionId)?.store,
+  ) {
+    store?.claimLost(sessionId)
     this.sessions.delete(sessionId)
     this.claims.delete(sessionId)
     this.starts.delete(sessionId)
@@ -242,7 +246,7 @@ export class PiCacheKeep {
           this.claims.delete(sessionId)
           const acquired = await this.claim(storagePath, sessionId, true)
           if (!acquired && !this.claims.has(sessionId))
-            this.dropClaimTarget(sessionId)
+            this.dropClaimTarget(sessionId, session.store)
           return acquired
         })
         .catch(() => {
