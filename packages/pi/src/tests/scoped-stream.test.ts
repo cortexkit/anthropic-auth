@@ -9539,6 +9539,7 @@ function expectedVaultRoutingAsk(includePrimary: boolean) {
     request_id: expect.any(String),
     refusals: true,
     waits_for_capacity: true,
+    paid_credits: true,
     candidates: {
       // Only the digest sorts the pairs; the wire array stays in fixture order.
       view_digest: includePrimary
