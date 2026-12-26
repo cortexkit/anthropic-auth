@@ -8,6 +8,7 @@ import {
   claudePlanWarningOn,
   connectVaultHost,
   createEmptyStorage,
+  createModelFactsReader,
   createNativeAccountRuntime,
   createNativeUi,
   decideOpenCodeStateLayoutOnce,
@@ -28,7 +29,6 @@ import {
   nativeVaultRuntimeKey,
   openCodeHolderKind,
   readClaudePlanChoice,
-  readModelFacts,
   readNativeEnrollmentMode,
   readPeerLegacySettingsProtection,
   registerNativePoolHolder,
@@ -497,7 +497,7 @@ export async function setupAnthropicAuth(
   startCatalogTrust()
   const models = createNativeClaudeModelRules(
     () => runtime.resolveSettings?.(initialStorage) ?? initialStorage,
-    await readModelFacts(),
+    await createModelFactsReader(),
   )
   let lifecycle: ReturnType<typeof startNativeAnthropicLifecycle> | undefined
   let prime: ReturnType<typeof createNativePrime> | undefined
@@ -718,6 +718,7 @@ export async function setupAnthropicAuth(
   const dispose = () => {
     if (cleanup) return cleanup
     active = false
+    models.dispose()
     parents.clear()
     requests.retire()
     holderRegistration?.close()

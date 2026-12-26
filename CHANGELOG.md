@@ -5,6 +5,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 ## Unreleased
 
 - The OpenCode and Pi packages contain `models.json`, the list of Claude models that this version knows. CortexKit uses it to offer only those.
+- When CortexKit updates Claude's model details, OpenCode 2 and Pi can pick them up without a restart, including the reply limit in a running Pi chat.
 
 ## 2.31.1
 
