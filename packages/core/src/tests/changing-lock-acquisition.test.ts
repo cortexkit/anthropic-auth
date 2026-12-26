@@ -57,7 +57,7 @@ test('Win32 sharing violations qualify only on Windows and for the matching lock
         assert.equal(acquire.mock.calls.length, 2);
       `,
     ],
-    { cwd: import.meta.dir, stderr: 'pipe', stdout: 'pipe' },
+    { cwd: import.meta.dir, env: process.env, stderr: 'pipe', stdout: 'pipe' },
   )
   expect(probe.exitCode, probe.stderr.toString()).toBe(0)
 })
