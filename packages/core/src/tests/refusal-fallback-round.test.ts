@@ -1634,3 +1634,57 @@ test.each([false, true])(
     })
   },
 )
+
+test.each([
+  ['no thread', '', true],
+  ['a new thread', '"thread":{"type":"create"},', true],
+  ['a credit token', '"fallback_credit_token":"synthetic",', true],
+  [
+    'a credit token with an escaped key',
+    '"fallback_cr\\u0065dit_token":"synthetic",',
+    true,
+  ],
+  ['a continued thread', '"thread":{"type":"continue"},', false],
+  [
+    'a continued thread with an escaped key',
+    '"thr\\u0065ad":{"type":"continue"},',
+    false,
+  ],
+] as const)(
+  'a completed request with %s publishes only a complete warm template',
+  async (_name, member, published) => {
+    const { plan, send } = fixture()
+    const plain = plan().bodyText
+    const templates: string[] = []
+    const { lifecycle } = send(
+      plan({ bodyText: `{${member}${plain.slice(1)}` }),
+      {
+        onCacheKeepTemplate: (template) => {
+          templates.push(template.bodyText)
+        },
+      },
+    )
+    lifecycle!.onCompleted!(completion)
+    await lifecycle!.cacheKeepTemplateSettled
+    expect(templates).toEqual(published ? [plain] : [])
+  },
+)
+
+test.each([
+  ['malformed JSON', '{"messages":[}'],
+  ['an array body', '[]'],
+])(
+  'a completed request with %s does not publish a warm template',
+  async (_, bodyText) => {
+    const { plan, send } = fixture()
+    const templates: unknown[] = []
+    const { lifecycle } = send(plan({ bodyText }), {
+      onCacheKeepTemplate: (template) => {
+        templates.push(template)
+      },
+    })
+    lifecycle!.onCompleted!(completion)
+    await lifecycle!.cacheKeepTemplateSettled
+    expect(templates).toBeEmpty()
+  },
+)

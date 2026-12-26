@@ -1157,7 +1157,7 @@ export function createNativeCacheKeep(
         oauthAccountIdentity: accountKey(account),
         isSubagent,
         ttlMs:
-          requestCacheLifetimeMs(input.bodyText) ||
+          (input.cacheTtlMs ?? requestCacheLifetimeMs(input.bodyText)) ||
           (readSessionCachePolicy(input.sessionID, true)?.ttl !== undefined
             ? 0
             : undefined),

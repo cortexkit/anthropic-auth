@@ -550,6 +550,8 @@ export interface NativeAnthropicSource<Q, P> {
     input: NativeAnthropicAttemptContext<P> & {
       readonly url: string
       readonly bodyText: string
+      /** `bodyText` as already parsed. Read-only: the adapter still uses it. */
+      readonly body?: Readonly<Record<string, unknown>>
       readonly deferCacheTemplate?: boolean
     },
   ) => Promise<void> | void
@@ -1853,16 +1855,14 @@ export function createNativeAnthropicAdapter<Q, P>(
         }
         let finalBody: Record<string, unknown> | null = null
         if (body !== undefined && messages) {
+          const hostPayload = parseJson(body)
           const context: NativeAnthropicRequestContext<P> = {
             ...contextOf(attempt, data, signal),
-            modelID: (() => {
-              const payload = parseJson(body)
-              return remapModelId(
-                isRecord(payload) && typeof payload.model === 'string'
-                  ? payload.model
-                  : input.modelID,
-              )
-            })(),
+            modelID: remapModelId(
+              isRecord(hostPayload) && typeof hostPayload.model === 'string'
+                ? hostPayload.model
+                : input.modelID,
+            ),
             route: 'oauth',
             correlation,
           }
@@ -1892,6 +1892,8 @@ export function createNativeAnthropicAdapter<Q, P>(
             body = await wait(() =>
               rewriteRequestBody(text, {
                 ...options,
+                // The rewrite owns and changes this object from here on.
+                ...(isRecord(hostPayload) && { parsedBody: hostPayload }),
                 serverSideFallbackEnabled:
                   refusalFallbackMode === 'server' &&
                   options.serverSideFallbackEnabled === true,
@@ -2034,7 +2036,12 @@ export function createNativeAnthropicAdapter<Q, P>(
     if (primary && messages && deps.takeRoundThreadReset?.(input.sessionID))
       messageThreads.forget(input.sessionID, 'response_fallback')
     // The body may have changed length; let the runtime compute it.
-    const finalPayload = body !== undefined ? parseJson(body) : undefined
+    const finalPayload =
+      body !== undefined && headerPayload?.bodyText === body
+        ? headerPayload.payload
+        : body !== undefined
+          ? parseJson(body)
+          : undefined
     const admit = () =>
       wait(async () =>
         source.admitRequest?.({
@@ -2119,6 +2126,8 @@ export function createNativeAnthropicAdapter<Q, P>(
           ...contextOf(attempt, data, signal),
           url,
           bodyText,
+          ...(bodyText === text &&
+            isRecord(finalPayload) && { body: finalPayload }),
           deferCacheTemplate,
         }),
       )

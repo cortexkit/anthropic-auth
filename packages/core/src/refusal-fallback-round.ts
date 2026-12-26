@@ -246,7 +246,8 @@ export type RefusalFallbackRoundLifecycleOptions = {
   ) => readonly Record<string, unknown>[]
   /**
    * Receives an accepted requested-model body before thread handling. The host
-   * signs it and checks `isCurrent` before tracking it with CacheKeep.
+   * checks `isCurrent` before tracking it with CacheKeep, which signs each warm
+   * request that it builds from this body.
    */
   onCacheKeepTemplate?: (
     template: RefusalFallbackCacheKeepTemplate,

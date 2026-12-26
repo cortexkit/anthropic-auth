@@ -676,12 +676,11 @@ export async function setupAnthropicAuth(
         const keeper = cacheKeep
         const acceptedAt = options.cacheKeep?.now?.() ?? Date.now()
         return (async () => {
-          const bodyText = await signRequestBody(template.bodyText)
-          if (!isCurrent()) return
           try {
+            // CacheKeep signs each warm request when it builds it.
             await keeper.track({
               ...scope,
-              bodyText,
+              bodyText: template.bodyText,
               sourceHeaders: headers,
               isCurrent,
             })
