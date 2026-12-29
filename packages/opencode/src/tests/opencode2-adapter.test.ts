@@ -5322,6 +5322,128 @@ describe('OpenCode 2 native Anthropic adapter: request-body gzip', () => {
     }
   })
 
+  // The gzip check runs beside the reply. The host must still get each byte.
+  for (const [name, status, latched, body] of [
+    [
+      'an ordinary refusal',
+      400,
+      false,
+      '{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1213456 tokens > 1000000 maximum"}}',
+    ],
+    [
+      'a refusal of the gzipped JSON',
+      400,
+      true,
+      '{"type":"error","error":{"type":"invalid_request_error","message":"The request body is not valid JSON: x"}}',
+    ],
+    [
+      'an error without a gzip check',
+      413,
+      false,
+      '{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}',
+    ],
+  ] as const) {
+    test(`the host reads the text of ${name} to a gzipped request`, async () => {
+      const server = Bun.serve({
+        port: 0,
+        hostname: '127.0.0.1',
+        fetch: () =>
+          new Response(body, {
+            status,
+            headers: {
+              'content-type': 'application/json',
+              // An origin 400 needs a body check; a gateway 400 disables gzip immediately.
+              'request-id': 'req_test',
+            },
+          }),
+      })
+      try {
+        const { source } = makeSource()
+        const latch = new RequestGzipLatch()
+        const native = createNativeAnthropicAdapter({
+          source,
+          requestGzipLatch: latch,
+        })
+        const host = new Host(native.adapter)
+        const { final, attempt } = await host.run(
+          scopeOf(),
+          hostRequest(largePayload()),
+        )
+        expect(final.headers.get('content-encoding')).toBe('gzip')
+        const received = await fetch(`http://127.0.0.1:${server.port}/`)
+        // Simulate the JavaScript stream left by thread recovery.
+        // Unlike a native body, Bun locks it when the reply is cloned.
+        const response = new Response(
+          received.body?.pipeThrough(new TransformStream()),
+          received,
+        )
+        // As the installer does: it ends a refused attempt before it hands the
+        // reply over. With a signal, the old code deferred the clone until
+        // after the host had taken the stream.
+        await native.adapter.onAttemptEnd?.(attempt, {
+          status,
+          outputStarted: false,
+        })
+        const shown =
+          (await native.adapter.rewriteResponse?.({
+            ...attempt,
+            request: final,
+            response,
+            attempt,
+            signal: new AbortController().signal,
+          })) ?? response
+        expect(shown.status).toBe(status)
+        expect(await shown.text()).toBe(body)
+        if (latched) await until(() => latch.latchedThisProcess)
+        else await Bun.sleep(5)
+        expect(latch.latchedThisProcess).toBe(latched)
+      } finally {
+        server.stop(true)
+      }
+    })
+  }
+
+  test('a host that cancels a refusal closes a reply that goes on', async () => {
+    let closed = false
+    const { source } = makeSource()
+    const native = createNativeAnthropicAdapter({
+      source,
+      requestGzipLatch: new RequestGzipLatch(),
+    })
+    const host = new Host(native.adapter)
+    const { final, attempt } = await host.run(
+      scopeOf(),
+      hostRequest(largePayload()),
+    )
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          await Bun.sleep(1)
+          controller.enqueue(new Uint8Array(4096).fill(32))
+        },
+        cancel() {
+          closed = true
+        },
+      }),
+      { status: 400, headers: { 'request-id': 'req_test' } },
+    )
+    await native.adapter.onAttemptEnd?.(attempt, {
+      status: 400,
+      outputStarted: false,
+    })
+    const shown =
+      (await native.adapter.rewriteResponse?.({
+        ...attempt,
+        request: final,
+        response,
+        attempt,
+        signal: new AbortController().signal,
+      })) ?? response
+    await Bun.sleep(30)
+    await shown.body?.cancel()
+    await until(() => closed)
+  })
+
   test('an ordinary API 400 does not latch gzip off', async () => {
     const { source } = makeSource()
     const latch = new RequestGzipLatch()
