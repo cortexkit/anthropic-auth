@@ -905,6 +905,8 @@ const piCacheKeep = new PiCacheKeep(
       if (!entry) return undefined
       return {
         ...piBillingPayer(entry.served),
+        signIn:
+          entry.served.source === 'vault' ? entry.served.signIn : undefined,
         sessionId: target.policyState?.ownerSessionId ?? target.id,
         model: (JSON.parse(target.bodyText) as { model: string }).model,
         requestKind: 'keep_warm',
@@ -1953,6 +1955,7 @@ async function sendAnthropicRequestAttempt(
     const sessionId = relayAffinity
     return {
       ...(attempt ? piBillingPayer(attempt) : { credentialId }),
+      signIn: attempt?.source === 'vault' ? attempt.signIn : undefined,
       sessionId,
       model: sentModel,
       requestKind: options.requestOrigin === 'direct' ? 'generate' : 'primary',
@@ -2547,6 +2550,7 @@ async function sendAnthropicRequestAttempt(
     })
   const extraSender = (refusalRetry = false, relayedOrigin = false) => {
     let candidate: PiNativeAttempt | undefined
+    let sentSignIn: AnthropicBillingRequest['signIn']
     let dump: DumpHandle | null = null
     let scope: ProviderErrorResponseScope | undefined
     let direct = false
@@ -2628,6 +2632,7 @@ async function sendAnthropicRequestAttempt(
           kind: 'authorized',
           ...binding,
           accessToken: piAttemptAccessToken(attempt),
+          signIn: attempt.source === 'vault' ? attempt.signIn : undefined,
         }
       } catch {
         return { kind: 'denied' }
@@ -2686,7 +2691,13 @@ async function sendAnthropicRequestAttempt(
             physical.started = true
             return {
               headers: relayHeaders,
-              beforeDispatch: () => markStarted(relayedCandidate),
+              beforeDispatch: () => {
+                sentSignIn =
+                  relayedCandidate.source === 'vault'
+                    ? relayedCandidate.signIn
+                    : undefined
+                markStarted(relayedCandidate)
+              },
               onUpstreamStatus: (status) => {
                 markResponded(relayedCandidate)
                 upstreamStatus = status
@@ -2733,6 +2744,8 @@ async function sendAnthropicRequestAttempt(
         if (candidate) checkRemovedLogin(candidate)
         direct = true
         physical.started = true
+        sentSignIn =
+          candidate?.source === 'vault' ? candidate.signIn : undefined
         if (candidate) markStarted(candidate)
         const response = await fetchResponse(url, {
           method: 'POST',
@@ -2786,7 +2799,7 @@ async function sendAnthropicRequestAttempt(
       }
       return observePiFallbackAttempt(safe, dump, () => onComplete?.())
     }
-    return { authorize, send, observe }
+    return { authorize, send, observe, sentSignIn: () => sentSignIn }
   }
   const dispatchClient = (
     response: Response,
@@ -3424,6 +3437,12 @@ async function sendAnthropicRequestAttempt(
       requestedModel,
       lifecycle && (() => lifecycle.cacheKeepTemplateSettled),
     )
+    const resendBilling = (chain?: CacheChain) =>
+      sourceBilling && {
+        ...sourceBilling,
+        cacheChain: chain,
+        signIn: extra.sentSignIn(),
+      }
     const resendHeaders = new Headers(headers)
     resendHeaders.delete('content-length')
     const resent = await roundEngine.handleTarget400(roundRequest, response, {
@@ -3439,13 +3458,13 @@ async function sendAnthropicRequestAttempt(
       send: extra.send,
       wasSent: isPiSendFailure,
       onResendFailure: (_model, chain) => {
-        if (sourceBilling)
-          reportAnthropicBillingFailure({ ...sourceBilling, cacheChain: chain })
+        const billing = resendBilling(chain)
+        if (billing) reportAnthropicBillingFailure(billing)
       },
       observeResendResponse: (guarded, model, chain) => {
         const observed = extra.observe(guarded, model)
         return observeAnthropicBillingResponse(
-          sourceBilling && { ...sourceBilling, cacheChain: chain },
+          resendBilling(chain),
           observed,
           undefined,
           streamTiming(model),

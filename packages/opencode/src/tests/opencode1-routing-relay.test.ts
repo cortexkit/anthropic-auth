@@ -2385,6 +2385,7 @@ describe('OC1 shared routing relay', () => {
     expect(reports[0]?.attempt_id).toEqual(expect.any(String))
     expect(reports[1]?.attempt_id).toEqual(expect.any(String))
     expect(reports[0]?.attempt_id).not.toBe(reports[1]?.attempt_id)
+    for (const report of reports) expect(report).not.toHaveProperty('sign_in')
   })
 
   test('bills the upstream response from an OpenCode 1 HTTP relay', async () => {

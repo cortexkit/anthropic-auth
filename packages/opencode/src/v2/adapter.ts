@@ -253,6 +253,7 @@ export type NativeAnthropicAuthorization<P> =
       readonly identity?: ClaudeCodeIdentity
       /** The raw assertion, separate from the roster identity, for a vault send. */
       readonly assertedAccountIdentity?: string
+      readonly signIn?: AnthropicBillingRequest['signIn']
       /** Repeating a warm-up or a post-401 send must not wait on vault refresh failures. */
       readonly skipVaultRefreshRetry?: boolean
       /** Additional OAuth request headers; authorization and x-api-key edits are ignored so they cannot replace the authorized bearer. */
@@ -853,6 +854,7 @@ interface PendingSend {
     readonly credentialId: string
     readonly identity?: ClaudeCodeIdentity
     readonly assertedAccountIdentity?: string
+    readonly signIn?: AnthropicBillingRequest['signIn']
   }
   readonly baseURL?: string
   readonly dispatch?: NativeAnthropicDispatch
@@ -1662,6 +1664,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           credentialId: auth.credentialId,
           ...(auth.identity ? { identity: auth.identity } : {}),
           assertedAccountIdentity: auth.assertedAccountIdentity,
+          signIn: auth.signIn,
         },
         dispatch: auth.dispatch,
         oauthHeaders: auth.headers,
@@ -2270,6 +2273,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 cleanBody,
                 parseJson(cleanBody),
                 resendChain,
+                authorized,
               )
               if (billingSend && clientSource)
                 billingSend.input.refusalBilling =
@@ -2888,6 +2892,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       // direct authorization, a stale plan or a host authority change) sent
       // nothing.
       const postedSendFailures = new WeakSet<object>()
+      let sentSignIn: AnthropicBillingRequest['signIn']
       const fallback: RefusalFallbackDispatchOptions = {
         hostRequestId,
         streamTiming,
@@ -2951,6 +2956,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             kind: 'authorized',
             ...binding,
             accessToken: candidate.accessToken,
+            signIn: candidate.signIn,
           }
         },
         send: async ({ url, headers, body, bodyText, signal }) => {
@@ -3015,6 +3021,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 usedRelay = true
                 const clientRequestId = headers.get('x-client-request-id')
                 posted = true
+                sentSignIn = authorization.signIn
                 markStarted(data, modelID)
                 response = await fetchDuring(
                   relay.url,
@@ -3073,6 +3080,7 @@ export function createNativeAnthropicAdapter<Q, P>(
               usedRelay = false
               upstream = true
               posted = true
+              sentSignIn = authorization.signIn
               markStarted(data, modelID)
               response = await fetchDuring(
                 url,
@@ -3211,6 +3219,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             cacheWarmingAfter: undefined,
             refusalBilling: undefined,
             cacheChain: chain,
+            signIn: sentSignIn,
           }
         physical.target400 = (response, responseSignal) =>
           rounds.handleTarget400(handle, response, {
@@ -3253,6 +3262,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       bodyText: string | undefined,
       payload: unknown,
       cacheChain: CacheChain | undefined,
+      payer: Pick<AnthropicBillingRequest, 'signIn'> | undefined = send?.oauth,
     ) {
       let billingSend: BillingSend | undefined
       if (data && messages && bodyText !== undefined) {
@@ -3265,6 +3275,7 @@ export function createNativeAnthropicAdapter<Q, P>(
             billingSend = {
               input: {
                 ...metadata,
+                signIn: payer?.signIn,
                 cacheChain,
                 // The host's attempt id is a counter that restarts with each
                 // plugin load, so it repeats across server restarts. A billing

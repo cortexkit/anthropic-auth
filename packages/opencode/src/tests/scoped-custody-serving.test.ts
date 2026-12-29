@@ -1430,13 +1430,36 @@ const legacyHttpRelay = {
 for (const mode of ['transport-error', 'relay-auth-401'] as const) {
   test(`relay-to-direct after ${mode} reauthorizes and reports only the direct credential`, async () => {
     const { root, plugins } = await startBody('opencode-scoped-relay-direct-')
+    let version = 1
+    const listed: ScopedInventoryRow = {
+      ...mainRow,
+      recordVersion: version,
+      providerIds: ['other', 'anthropic'],
+      authMethod: 'oauth',
+    }
     const fixture = await migrateScopedSeat(root, {
-      rows: () => [mainRow],
+      rows: () => [listed],
       token: 'ab'.repeat(32),
       expectedCredentials: [mainRow.id],
       legacyConfig: scopedLegacyConfig({ relay: legacyHttpRelay }),
     })
-    let version = 1
+    const key = Symbol.for('cortexkit.routing')
+    const globals = globalThis as Record<symbol, unknown>
+    const previousRouting = globals[key]
+    const directBill = Promise.withResolvers<Record<string, unknown>>()
+    globals[key] = () => ({
+      report: (payload: Record<string, unknown>) => {
+        if (
+          payload.kind === 'billing' &&
+          payload.provider_request_id === 'req_direct'
+        )
+          directBill.resolve(payload)
+      },
+    })
+    lifetimes.deferCleanup(() => {
+      if (previousRouting === undefined) delete globals[key]
+      else globals[key] = previousRouting
+    })
     // Vault reads and wire sends in the order they happen, so each receipt
     // can be matched to the send (if any) that used it.
     const events: string[] = []
@@ -1445,7 +1468,7 @@ for (const mode of ['transport-error', 'relay-auth-401'] as const) {
     const scopedClient: NativeCustodyClient = {
       listScoped: async () => ({
         view: 'main-only',
-        rows: [mainRow],
+        rows: [listed],
         grants: undefined,
         grantTuples: undefined,
       }),
@@ -1471,6 +1494,11 @@ for (const mode of ['transport-error', 'relay-auth-401'] as const) {
         }
         events.push(`relay send ${payload.upstream.headers.authorization}`)
         version = 2
+        Object.assign(listed, {
+          recordVersion: version,
+          providerIds: [],
+          authMethod: mode === 'relay-auth-401' ? undefined : 'antigravity',
+        })
         if (mode === 'relay-auth-401')
           return new Response('relay secret rejected', { status: 401 })
         throw new Error('relay transport unavailable before Anthropic response')
@@ -1479,7 +1507,10 @@ for (const mode of ['transport-error', 'relay-auth-401'] as const) {
         throw new Error('unexpected upstream call')
       direct.push(new Headers(init?.headers).get('authorization') ?? '')
       events.push(`direct send ${direct.at(-1)}`)
-      return new Response('rejected latest record', { status: 401 })
+      return new Response('rejected latest record', {
+        status: 401,
+        headers: { 'request-id': 'req_direct' },
+      })
     }) as typeof fetch
     const plugin = await createPlugin(plugins, fixture, {
       claustrumScopedConnect: async () => scopedClient,
@@ -1494,6 +1525,10 @@ for (const mode of ['transport-error', 'relay-auth-401'] as const) {
       headers: { 'x-session-affinity': 'relay-direct-rotation' },
     })
     expect(response.status).toBe(401)
+    await response.text()
+    const bill = await directBill.promise
+    if (mode === 'relay-auth-401') expect(bill).not.toHaveProperty('sign_in')
+    else expect(bill.sign_in).toEqual({ auth_method: 'antigravity' })
     expect(direct).toEqual(['Bearer scoped-version-2'])
     // Every vault credential read, in order and by purpose, interleaved with
     // the physical sends. A read is not a send: only the relay and direct

@@ -114,6 +114,7 @@ import {
   stickyRetryAfterWithJitter,
   stickyRouteCandidateWeight,
   stickyRouteFamilyForModel,
+  vaultBillingSignIn,
   type WarmRetryRejection,
   warnClaudeGatewayRelayIgnored,
   warnRelayProxyRefused,
@@ -5003,6 +5004,7 @@ export function createNativeAnthropicSource(
           accessToken: receipt.accessToken,
           credentialId: receipt.credentialId,
           assertedAccountIdentity: assertion,
+          signIn: vaultBillingSignIn(receipt),
           provenance,
           dispatch,
           ...(skipVaultRefreshRetry && { skipVaultRefreshRetry: true }),
@@ -5740,6 +5742,7 @@ export function createNativeAnthropicSource(
             accessToken: receipt.accessToken,
             credentialId: receipt.credentialId,
             assertedAccountIdentity: receipt.assertedAccountIdentity,
+            signIn: vaultBillingSignIn(receipt),
             provenance,
             skipVaultRefreshRetry: true,
             identity: getClaudeCodeIdentityForVerifiedAccount(
