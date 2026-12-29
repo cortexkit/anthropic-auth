@@ -2,6 +2,10 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- When you switch accounts, CortexKit can now match a delayed usage report to the vault sign-in that served the request.
+
 ## 2.32.1
 
 - OpenCode 2 can again summarize a long chat when Claude rejects a compressed request because the prompt is too long. Thanks to @iceteaSA for the report and tests (#1129).
