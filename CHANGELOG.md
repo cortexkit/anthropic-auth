@@ -2,7 +2,7 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
-## Unreleased
+## 2.33.0
 
 - When you switch accounts, CortexKit can now match a delayed usage report to the vault sign-in that served the request.
 - On Windows, starting two hosts at once no longer causes a temporary lock-file conflict to appear as a permissions error.
