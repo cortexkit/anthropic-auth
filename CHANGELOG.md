@@ -4,7 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
-- Vault retry tests no longer report an early timeout while waiting on disk.
+- If a vault update cannot be read, the plugin checks the account list again instead of reporting that the vault is offline.
 
 ## 2.33.0
 
