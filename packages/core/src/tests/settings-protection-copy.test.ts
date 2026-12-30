@@ -10,6 +10,7 @@ import { settingsDefinition } from '../settings-definition.ts'
 import {
   __waitForSettingsRecordMirrorsForTest,
   type SettingsHost,
+  withSettingsRecordMirrors,
 } from '../settings-paths.ts'
 import {
   readSettingsProtectionCopy,
@@ -184,6 +185,96 @@ test('release A: rebuilding a missing beside copy preserves the peer floor', asy
   expect(peer.snapshot().protection.pi.rung).toBe(1)
   expect(copy.pi).toEqual(pi)
 })
+
+test('protection mirror uses the same host order when writes reach it in reverse', async () => {
+  const { records } = await fixture()
+  const { beside, state } = records
+  if (!state) throw new Error('Missing state layout')
+
+  await withSettingsRecordMirrors(records, async (held) => {
+    await writeSettingsProtectionCopy(held, 'opencode', {
+      readAt: 1,
+      values: complete,
+    })
+    await writeSettingsProtectionCopy(records, 'pi', {
+      readAt: 2,
+      values: { ...complete, killswitch_default_five_hour: 73 },
+    })
+    await __waitForSettingsRecordMirrorsForTest()
+    const mirrored = JSON.parse(await readFile(state.applied, 'utf8'))
+    expect(Object.keys(mirrored)).toEqual(['pi'])
+  })
+
+  await __waitForSettingsRecordMirrorsForTest()
+  const bytes = await readFile(beside.applied, 'utf8')
+  expect(Object.keys(JSON.parse(bytes))).toEqual(['opencode', 'pi'])
+  expect(await readFile(state.applied, 'utf8')).toBe(bytes)
+})
+
+test.each([
+  ['equal-time', 2],
+  ['older', 1],
+] as const)(
+  'protection mirror gets the beside winner when an %s write mirrors first',
+  async (_kind, readAt) => {
+    const { records } = await fixture()
+    const { beside, state } = records
+    if (!state) throw new Error('Missing state layout')
+
+    await withSettingsRecordMirrors(records, async (held) => {
+      await writeSettingsProtectionCopy(held, 'pi', {
+        readAt: 2,
+        values: complete,
+      })
+      const bytes = await readFile(beside.applied, 'utf8')
+      await writeSettingsProtectionCopy(records, 'pi', {
+        readAt,
+        values: { ...complete, killswitch_default_five_hour: 73 },
+      })
+      await __waitForSettingsRecordMirrorsForTest()
+      expect(await readFile(beside.applied, 'utf8')).toBe(bytes)
+      // Check before the original winner's mirror can fix an older entry.
+      expect(await readFile(state.applied, 'utf8')).toBe(bytes)
+    })
+
+    await __waitForSettingsRecordMirrorsForTest()
+    expect(await readFile(state.applied, 'utf8')).toBe(
+      await readFile(beside.applied, 'utf8'),
+    )
+  },
+)
+
+test.each([
+  ['the same', 2],
+  ['a newer', 3],
+] as const)(
+  'protection mirror keeps an existing state entry with %s timestamp',
+  async (_kind, readAt) => {
+    const { records } = await fixture()
+    const { beside, state } = records
+    if (!state) throw new Error('Missing state layout')
+    await writeSettingsProtectionCopy({ beside }, 'pi', {
+      readAt: 2,
+      values: complete,
+    })
+    const { refusal_fallback, ...values } = complete
+    const bytes = JSON.stringify({
+      pi: {
+        readAt,
+        values: { ...values, killswitch_default_five_hour: 73 },
+        refusal_fallback,
+      },
+    })
+    await writeFile(state.applied, bytes)
+
+    await writeSettingsProtectionCopy(records, 'pi', {
+      readAt: 1,
+      values: complete,
+    })
+    await __waitForSettingsRecordMirrorsForTest()
+    expect(await readFile(state.applied, 'utf8')).toBe(bytes)
+  },
+)
 
 test.skipIf(process.platform === 'win32').each(['read', 'seed'] as const)(
   'a state folder made writable by others after preparation refuses a %s from state',
@@ -1081,6 +1172,30 @@ test('a writer preserves even an invalid other-host entry without reading it as 
     readSettingsProtectionCopy(f.records, 'opencode'),
   ).rejects.toThrow()
   expect(await readSettingsProtectionCopy(f.records, 'pi')).toEqual(complete)
+})
+
+test('both copies preserve an invalid Pi entry when OpenCode writes first in key order', async () => {
+  const { records } = await fixture('{broken')
+  const { beside, state } = records
+  if (!state) throw new Error('Missing state layout')
+  const pi = { readAt: 123, values: { unknown: 'keep-this', other: null } }
+  const seeded = JSON.stringify({ pi, unknownHost: {} })
+  await writeFile(beside.applied, seeded)
+  await writeFile(state.applied, seeded)
+  await writeSettingsProtectionCopy(records, 'opencode', {
+    readAt: 2,
+    values: complete,
+  })
+  await __waitForSettingsRecordMirrorsForTest()
+  const { refusal_fallback, ...values } = complete
+  const opencode = { readAt: 2, values, refusal_fallback }
+  const bytes = `${JSON.stringify({ opencode, pi }, null, 2)}\n`
+  expect(await readFile(beside.applied, 'utf8')).toBe(bytes)
+  expect(await readFile(state.applied, 'utf8')).toBe(bytes)
+  await expect(readSettingsProtectionCopy(records, 'pi')).rejects.toThrow()
+  expect(await readSettingsProtectionCopy(records, 'opencode')).toEqual(
+    complete,
+  )
 })
 
 test('an atomic copy write failure logs once and keeps the previous copy byte-identical', async () => {
