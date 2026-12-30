@@ -6133,20 +6133,27 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
       (await native.read()).accounts.find((account) =>
         login === 'main' ? account.id === 'main' : account.id !== 'main',
       )?.id ?? 'main'
-    const settle = async (login: string | undefined, since: number) => {
+    const settle = async (
+      login: string | undefined,
+      since: number,
+      fields: readonly ('five_hour' | 'seven_day')[] = ['five_hour'],
+    ) => {
       const id = await idOf(login)
       for (let i = 0; i < 300; i++) {
         const quota = (await native.read()).accounts.find(
           (account) => account.id === id,
         )?.quota
         if (
-          (quota?.five_hour?.checkedAt ?? 0) >= since &&
-          quota?.fieldSources?.five_hour === 'headers'
+          fields.every(
+            (field) =>
+              (quota?.[field]?.checkedAt ?? 0) >= since &&
+              quota?.fieldSources?.[field] === 'headers',
+          )
         )
           return quota
         await Bun.sleep(5)
       }
-      throw new Error('header reading was not stored')
+      throw new Error(`header reading was not stored (${fields.join(', ')})`)
     }
     const publishPoll = async (
       login: string | undefined,
@@ -6289,25 +6296,35 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
 
   /**
    * Answer usage checks with `reply`, or as usual when it returns nothing, and
-   * record which login each one was for.
+   * record which login each one was for. For startup checks, wrap the fixture
+   * fetch before the fixture installs its network mock.
    */
   const answerChecks = (
     reply: (
       login: string,
       init: RequestInit | undefined,
     ) => Response | Promise<Response> | undefined,
+    { beforeStartup = false } = {},
   ) => {
-    const base = network.getMockImplementation()
+    const provider = globalThis.fetch
+    const base = beforeStartup ? provider : network.getMockImplementation()
     if (!base) throw new Error('Missing network')
     const checks: string[] = []
-    network.mockImplementation(async (input, init) => {
+    const answerUsage = async (...[input, init]: Parameters<typeof fetch>) => {
       const url = input instanceof Request ? input.url : input.toString()
       if (!url.includes('/api/oauth/usage')) return base(input, init)
       const bearer = new Headers(init?.headers).get('authorization')
       const login = bearer?.includes('fallback') ? 'fallback' : 'main'
       checks.push(login)
       return reply(login, init) ?? base(input, init)
-    })
+    }
+    if (beforeStartup) {
+      globalThis.fetch = Object.assign(answerUsage, {
+        preconnect: provider.preconnect,
+      })
+    } else {
+      network.mockImplementation(answerUsage)
+    }
     return checks
   }
 
@@ -6407,24 +6424,51 @@ test('OC1 sends the same bytes with a trusted catalog as without the variables',
   for (const mode of ['main-first', 'sticky-balanced'] as const)
     for (const local of [false, true])
       test(`OC1 a refusal names no reset when the other login only lacks a reading (${local ? 'local' : 'vault'}, ${mode})`, async () => {
+        // A successful startup check would give fallback a reading before the refusal.
+        const checks = answerChecks(
+          () => new Response('forbidden', { status: 403 }),
+          { beforeStartup: true },
+        )
         const f = await limitSetup(mode, {
           window: '7d',
           value: '1.0',
           unread: true,
           local,
         })
-        answerChecks(() => new Response('forbidden', { status: 403 }))
+        await getPluginTestHandles(f.plugin).fallbackRefreshReady
+        const startup = { completedAt: Date.now(), checks: checks.slice() }
+        const fallback = (await f.native.read()).accounts.find(
+          (account) => account.id !== 'main',
+        )
+        expect(fallback?.quota?.seven_day).toBeUndefined()
         const first = await f.attempt(session)
         expect(first.show).toBe('main')
-        await f.settle('main', first.since)
-        const { show } = await f.attempt(session)
-        expect(show).toStartWith('refused: 429')
-        expect(show).toContain(
-          'The usage of another account could not be read, so it is not known when that one can serve.',
-        )
-        // The known reset still sets the pace.
-        expect(show).toContain('Retry in 15m 0s. Reset time is unknown.')
-        expect(show).not.toContain('earliest reset')
+        const quota = await f.settle('main', first.since, [
+          'five_hour',
+          'seven_day',
+        ])
+        expect(quota?.seven_day?.remainingPercent).toBe(0)
+        const { since: secondAttemptAt, show } = await f.attempt(session)
+        try {
+          expect(show).toStartWith('refused: 429')
+          expect(show).toContain(
+            'The usage of another account could not be read, so it is not known when that one can serve.',
+          )
+          // The known reset still sets the pace.
+          expect(show).toContain('Retry in 15m 0s. Reset time is unknown.')
+          expect(show).not.toContain('earliest reset')
+        } catch (error) {
+          console.error('Unread-login refusal timing', {
+            startup,
+            requestChecks: checks.slice(startup.checks.length),
+            firstAttemptAt: first.since,
+            secondAttemptAt,
+            fiveHourCheckedAt: quota?.five_hour?.checkedAt,
+            weeklyCheckedAt: quota?.seven_day?.checkedAt,
+            weeklyResetAt: quota?.seven_day?.resetsAt,
+          })
+          throw error
+        }
       })
 
   for (const local of [false, true])
