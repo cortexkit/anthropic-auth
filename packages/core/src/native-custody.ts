@@ -213,6 +213,10 @@ export interface NativeCustodyReceipt {
   readonly expiresAtMs: number | null
   readonly accessToken: string
   readonly fromKeptReceipt?: true
+  readonly rowFacts?: {
+    readonly providerIds?: readonly string[]
+    readonly authMethod?: string
+  }
 }
 
 export interface NativeCustodyInventory {

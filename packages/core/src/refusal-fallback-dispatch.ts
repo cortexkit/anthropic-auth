@@ -59,7 +59,11 @@ export type RefusalFallbackExtraSendDecision =
   | { kind: 'denied' | 'wait' }
   // The payer and target are eligible, but the current transport can't retry.
   | ({ kind: 'defer' } & RefusalFallbackBinding)
-  | ({ kind: 'authorized'; accessToken: string } & RefusalFallbackBinding)
+  | ({
+      kind: 'authorized'
+      accessToken: string
+      signIn?: AnthropicBillingRequest['signIn']
+    } & RefusalFallbackBinding)
 
 export type RefusalFallbackPhysicalAttempt = Readonly<{
   model: string
@@ -388,6 +392,7 @@ export function dispatchRefusalFallback(
       const retryFacts = createRefusalBillingFacts()
       const billing = {
         ...billingInput(attempt),
+        signIn: decision.signIn,
         cacheChain: refusalFallbackCacheChain(
           options.billing,
           thread === 'continue' ? 'request_changed' : undefined,

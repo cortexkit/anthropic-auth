@@ -2,6 +2,7 @@ import { homedir } from 'node:os'
 import { resolve } from 'node:path'
 import {
   type AccountStorage,
+  type AnthropicBillingRequest,
   acquireNativeAccountRuntime,
   backgroundExtraUsageBlocked,
   type ClaudeGateway,
@@ -60,6 +61,7 @@ import {
   type StickyQuotaBlocker,
   sameAccount,
   setLogLevel,
+  vaultBillingSignIn,
 } from '@cortexkit/anthropic-auth-core'
 import {
   getPiAccountStoragePath,
@@ -86,6 +88,7 @@ export type PiNativeAttempt = (
       source: 'vault'
       accountIdentity: string
       receipt: NativeCustodyReceipt
+      signIn?: AnthropicBillingRequest['signIn']
     }
 ) & {
   extraUsage?: StickyQuotaBlocker
@@ -791,6 +794,7 @@ export class PiNativeRuntime {
         source: 'vault',
         accountIdentity,
         receipt,
+        signIn: vaultBillingSignIn(receipt),
         ...extraUsageMetadata(admitted, current, receipt.credentialId),
         ...((background || intent === 'background') && { background: true }),
       }
@@ -969,6 +973,7 @@ export class PiNativeRuntime {
         source: 'vault',
         accountIdentity,
         receipt,
+        signIn: vaultBillingSignIn(receipt),
         ...extraUsageMetadata,
         ...(served.background && { background: true }),
       }
