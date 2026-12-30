@@ -1,5 +1,4 @@
 import {
-  acquireRefreshFileLock,
   PrivateFileError,
   type RefreshFileLock,
 } from '@cortexkit/common-auth/fs'
@@ -13,6 +12,7 @@ import {
   type NativePoolStorePaths,
   nativePoolStoreLocks,
 } from './pool-store.ts'
+import { refreshLockAttempt } from './refresh-lock-attempt.ts'
 
 const TRANSIENT_ACCOUNT_MESSAGE =
   'Anthropic account update in progress; retry the request'
@@ -138,21 +138,23 @@ export async function joinNativePoolWrite(
   let failure: { error: unknown } | undefined
   try {
     for (const lock of nativePoolStoreLocks(paths)) {
+      const attempt = refreshLockAttempt({
+        path: lock.path,
+        name: lock.name,
+        ttlMs: POOL_LOCK_DEFAULTS.ttlMs,
+        renew: false,
+      })
       for (;;) {
         check()
         // Never start an acquisition once the budget is spent, including the
         // second lock's first attempt.
         if (remaining() <= 0) {
+          attempt.throwIfChanging()
           outcome = 'deadline'
           break
         }
         observer?.({ type: 'acquiring', path: lock.path, name: lock.name })
-        const lease = await acquireRefreshFileLock({
-          path: lock.path,
-          name: lock.name,
-          ttlMs: POOL_LOCK_DEFAULTS.ttlMs,
-          renew: false,
-        })
+        const lease = await attempt.acquire()
         if (lease) {
           held.push(lease)
           observer?.({ type: 'acquired', path: lock.path, name: lock.name })
@@ -160,6 +162,7 @@ export async function joinNativePoolWrite(
         // An acquisition that finished after the budget ran out does not
         // count: a writer that released that late is reported as too slow.
         if (remaining() <= 0) {
+          attempt.throwIfChanging()
           outcome = 'deadline'
           break
         }

@@ -4,6 +4,7 @@ import {
   test as bunTest,
   describe,
   expect,
+  spyOn,
 } from 'bun:test'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
@@ -26,6 +27,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
+import * as lockFs from '@cortexkit/common-auth/fs'
 import {
   LockOwnershipError,
   lockPathFor,
@@ -78,6 +80,10 @@ import {
   nativePoolStoreLocks,
 } from '../pool-store.ts'
 import { tokenFingerprint } from '../token-fingerprint.ts'
+import {
+  changingLockError,
+  lockPermissionError,
+} from './changing-lock-fixture.ts'
 import { observeRefreshJoin } from './native-refresh-join-fixture.ts'
 import { TestLifetime } from './test-lifetime.ts'
 
@@ -1928,6 +1934,71 @@ test('persisted reconciliation failure preserves committed fact and cleans learn
     },
   )
 })
+
+for (const kind of ['transient', 'persistent', 'permission'] as const) {
+  test(`refresh handoff handles a ${kind} lock error`, async () => {
+    const f = await fixture()
+    await f.add('a')
+    const binding = await f.binding('a')
+    const spec = nativeAccountProviderLock(f.paths, 'A')
+    const first =
+      kind === 'permission'
+        ? lockPermissionError(spec.path, spec.name)
+        : changingLockError(spec.path, spec.name)
+    const acquire = lockFs.acquireRefreshFileLock
+    let attempts = 0
+    let time = 0
+    let assertions = 0
+    const events: string[] = []
+    const clock = spyOn(performance, 'now').mockImplementation(() => time)
+    const spy = spyOn(lockFs, 'acquireRefreshFileLock').mockImplementation(
+      async (options) => {
+        if (options.name !== spec.name || options.path !== spec.path)
+          return acquire(options)
+        attempts++
+        if (attempts === 1) throw first
+        if (kind === 'persistent') {
+          time = POOL_LOCK_DEFAULTS.timeoutMs
+          throw changingLockError(spec.path, spec.name)
+        }
+        const lease = await acquire(options)
+        return (
+          lease && {
+            ...lease,
+            async assertOwned() {
+              await lease.assertOwned()
+              assertions++
+            },
+          }
+        )
+      },
+    )
+    try {
+      const c = f.coordinator({
+        onLockEvent: ({ name, type }) => {
+          if (name === spec.name) events.push(`${type}:${assertions > 0}`)
+        },
+      })
+      await expect(
+        c.refresh({ mode: 'local', binding }),
+      ).resolves.toMatchObject({
+        status: 'usable',
+        source: 'rotated',
+      })
+      expect(
+        f.observations.find((e) => e.status === 'persisted')?.handoff,
+      ).toBe(kind === 'transient' ? 'acquired' : 'skipped-loss')
+      expect(events).toEqual(
+        kind === 'transient' ? ['acquired:true', 'released:true'] : [],
+      )
+      expect(attempts).toBe(kind === 'permission' ? 1 : 2)
+      expect((await f.row('a')).credential).toMatchObject(credential('new'))
+    } finally {
+      spy.mockRestore()
+      clock.mockRestore()
+    }
+  })
+}
 
 // The child owns rejection detection, outside Bun's test-runner handlers. The
 // wrapper observes completion of the real acquisition attempt independently of
