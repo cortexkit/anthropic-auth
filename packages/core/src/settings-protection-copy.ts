@@ -226,7 +226,7 @@ export async function writeSettingsProtectionCopy(
   if (!validEntry(stored)) throw new Error('Invalid protection copy entry')
   const publication = capturePublicationOptions(publicationOptions)
   // Keep the old copy current first. Its lock serializes writes with 2.17.x plugins.
-  await writeProtectionEntry(
+  const winner = await writeProtectionEntry(
     records.beside.applied,
     host,
     stored,
@@ -236,9 +236,15 @@ export async function writeSettingsProtectionCopy(
   )
   const state = records.state?.applied
   if (state)
-    mirrorSettingsRecord(records, state, () =>
-      writeProtectionEntry(state, host, stored, lockTimeoutMs, publication),
-    )
+    mirrorSettingsRecord(records, state, async () => {
+      await writeProtectionEntry(
+        state,
+        host,
+        winner,
+        lockTimeoutMs,
+        publication,
+      )
+    })
 }
 
 async function writeProtectionEntry(
@@ -248,8 +254,8 @@ async function writeProtectionEntry(
   lockTimeoutMs: number,
   publication: ReturnType<typeof capturePublicationOptions>,
   seedFromState?: SettingsRecordPaths,
-): Promise<void> {
-  await withLock(
+): Promise<StoredProtectionCopyEntry> {
+  return withLock(
     path,
     {
       name: 'protection',
@@ -270,11 +276,14 @@ async function writeProtectionEntry(
       // A newer reader may have committed while this detached task was delayed,
       // even when the two readers belong to different processes of the same host.
       const superseded = validEntry(previous) && previous.readAt >= entry.readAt
-      if (!missing && superseded) return
-      const other = host === 'opencode' ? 'pi' : 'opencode'
-      const merged = {
-        ...(Object.hasOwn(copy, other) ? { [other]: copy[other] } : {}),
-        [host]: superseded ? previous : entry,
+      const winner = superseded ? previous : entry
+      if (!missing && superseded) return winner
+      // The copies can see writes in different orders, but their host keys
+      // should be serialized in the same order.
+      const merged: Partial<Record<SettingsHost, unknown>> = {}
+      for (const key of ['opencode', 'pi'] as const) {
+        if (key === host) merged[key] = winner
+        else if (Object.hasOwn(copy, key)) merged[key] = copy[key]
       }
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
       try {
@@ -296,6 +305,7 @@ async function writeProtectionEntry(
       } finally {
         await rm(temp, { force: true })
       }
+      return winner
     },
   )
 }
