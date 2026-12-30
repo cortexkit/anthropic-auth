@@ -7,7 +7,6 @@ import {
   unlink as unlinkFile,
 } from 'node:fs/promises'
 import {
-  acquireRefreshFileLock,
   LockContentionError,
   lockPathFor,
   type RefreshFileLock,
@@ -20,6 +19,7 @@ import {
 } from './native-lock-observer.ts'
 import { createWindowsOwnerOnly, type OwnerOnlyOptions } from './owner-only.ts'
 import { renameWithWindowsSharingRetry } from './publication-rename.ts'
+import { refreshLockAttempt } from './refresh-lock-attempt.ts'
 
 /**
  * The filesystem calls a layout transition makes, so tests can fail one, drop
@@ -253,40 +253,40 @@ export class StateLayoutLockStack {
     const event = { name: spec.name, path: spec.path }
     this.observe?.({ ...event, type: 'acquiring' })
     const started = performance.now()
+    const remaining = () => timeoutMs - (performance.now() - started)
+    const attempt = refreshLockAttempt({ ...event, ttlMs, renew: true })
     let contended = false
     for (;;) {
-      const lock = await acquireRefreshFileLock({
-        name: spec.name,
-        path: spec.path,
-        ttlMs,
-        renew: true,
-      })
+      const lock = await attempt.acquire()
       if (lock) {
         this.held.push({ spec, lock })
         this.observe?.({ ...event, type: 'acquired' })
         await this.assertAll()
         return
       }
-      if (!contended) {
+      if (lock === null && !contended) {
         contended = true
         this.observe?.({ ...event, type: 'contended' })
       }
-      const remaining = timeoutMs - (performance.now() - started)
-      if (remaining <= 0)
+      const waitBudget = remaining()
+      if (waitBudget <= 0) {
+        attempt.throwIfChanging()
         throw new LockContentionError({
           target: spec.path,
           name: spec.name,
           timeoutMs,
         })
+      }
       await new Promise<void>((resolve) =>
         setTimeout(
           resolve,
           Math.min(
-            remaining,
+            waitBudget,
             POOL_LOCK_DEFAULTS.retryMs + Math.floor(Math.random() * 25),
           ),
         ),
       )
+      if (lock === undefined && remaining() <= 0) attempt.throwIfChanging()
     }
   }
 

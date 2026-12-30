@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants, type Stats } from 'node:fs'
 import { lstat, mkdir, open, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { getHostDataHome } from './host-paths.ts'
 import {
   createWindowsOwnerOnly,
@@ -11,6 +10,7 @@ import {
   readWindowsOwnerOnly,
 } from './owner-only.ts'
 import { renameWithWindowsSharingRetry } from './publication-rename.ts'
+import { refreshLockAttempt } from './refresh-lock-attempt.ts'
 
 const FILE = /^[a-f0-9]{64}\.json$/
 const TEMP = /^[a-f0-9]{64}\.json\.[a-f0-9-]+\.tmp$/
@@ -21,6 +21,8 @@ const READ_TIMEOUT_MS = 50
 const WRITE_RETRY_MS = 100
 const DRAIN_TIMEOUT_MS = 400
 const WRITE_LEASE_MS = 10_000
+const CHANGING_LOCK_RETRIES = 10
+const CHANGING_LOCK_RETRY_MS = 50
 const SWEEP_INTERVAL_MS = 60_000
 const LONG_LIFETIME_MS = 3_600_000
 
@@ -270,12 +272,25 @@ export class MessageThreadTailStore {
     // Serialize background saves and cleanup across cooperating hosts. Older
     // hosts ignore the lease, and a process paused past expiry can lose it.
     this.assertLive(generation)
-    const lock = await acquireRefreshFileLock({
+    const attempt = refreshLockAttempt({
       path: join(this.directory, 'tails'),
       name: 'write',
       ttlMs: WRITE_LEASE_MS,
       renew: true,
     })
+    let lock = await attempt.acquire()
+    for (
+      let retry = 0;
+      lock === undefined && retry < CHANGING_LOCK_RETRIES;
+      retry++
+    ) {
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, CHANGING_LOCK_RETRY_MS),
+      )
+      this.assertLive(generation)
+      lock = await attempt.acquire()
+    }
+    attempt.throwIfChanging()
     if (!lock) return false
     try {
       this.assertLive(generation)
