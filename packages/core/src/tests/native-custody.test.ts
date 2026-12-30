@@ -34,6 +34,8 @@ import {
   type NativeCustodyInventory,
   type NativeCustodyOptions,
   type NativeCustodyReceipt,
+  type NativeScopedWatchEnd,
+  type NativeScopedWatchNotice,
 } from '../native-custody.ts'
 import { vaultOutageClock } from './vault-outage-clock.ts'
 
@@ -174,6 +176,59 @@ async function refusal(
     `Native custody refused: ${code}`,
   )
   return error as NativeCustodyError
+}
+
+for (const name of ['ScopedWatchError', 'Error']) {
+  const typed = name === 'ScopedWatchError'
+  test(`watch closed rejection (${name}) ${typed ? 'falls back without an outage' : 'signals transport loss'}`, async () => {
+    const clock = vaultOutageClock(1_000)
+    const warnings: string[] = []
+    const errors: unknown[] = []
+    const f = fixture({
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      logger: { warn: (message) => warnings.push(message), debug: () => {} },
+    })
+    const opened = deferred<(notice: NativeScopedWatchNotice) => void>()
+    const closed = deferred<NativeScopedWatchEnd>()
+    const leftWatching = deferred<void>()
+    f.client.watchScoped = (onNotice) => {
+      opened.resolve(onNotice)
+      return {
+        stop: () => closed.resolve({ kind: 'stopped' }),
+        closed: closed.promise,
+      }
+    }
+    const error = Object.assign(new Error('synthetic watch failure'), { name })
+    try {
+      const watch = f.custody.watchRoster({
+        view: () => 'view-1',
+        onView: () => {},
+        onMode: (mode) => {
+          if (mode !== 'watching') leftWatching.resolve()
+        },
+        onError: (cause) => errors.push(cause),
+      })
+      const notify = await opened.promise
+      notify({ kind: 'changed', epoch: 'epoch-1', seq: 1, view: 'view-1' })
+      expect(watch.mode).toBe('watching')
+      closed.reject(error)
+      await leftWatching.promise
+      await new Promise<void>((resolve) => setImmediate(resolve))
+
+      expect(warnings).toEqual(
+        typed
+          ? []
+          : ['vault unreachable; Claude requests fail until it answers'],
+      )
+      expect(watch.mode).toBe(typed ? 'fallback' : 'polling')
+      expect(errors).toHaveLength(typed ? 1 : 0)
+      if (typed) expect(errors[0]).toBe(error)
+    } finally {
+      f.custody.close()
+    }
+  })
 }
 
 describe('historical custody controls (12 B1 + 1 migration)', () => {

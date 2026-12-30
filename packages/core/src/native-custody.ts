@@ -526,10 +526,11 @@ export function createNativeCustody(
   ): NativeScopedWatchHandle {
     let stopped = false
     let inner: NativeScopedWatchHandle | undefined
-    let finish: (end: NativeScopedWatchEnd) => void = () => {}
-    const ended = new Promise<NativeScopedWatchEnd>((resolve) => {
-      finish = resolve
-    })
+    const {
+      promise: ended,
+      resolve: finish,
+      reject: fail,
+    } = Promise.withResolvers<NativeScopedWatchEnd>()
     // A connection that fails because the vault is unreachable is a lost
     // transport (common-auth then starts its outage); anything else, such as
     // our own close, only ends this watch.
@@ -551,9 +552,13 @@ export function createNativeCustody(
           } catch (error) {
             return finish(failed(error))
           }
-          inner.closed.then(finish, (error: unknown) =>
-            finish({ kind: 'transport_lost', error }),
-          )
+          inner.closed.then(finish, (error: unknown) => {
+            // Common-auth falls back to polling for an unreadable watch only
+            // if it sees the rejection rather than a transport loss.
+            if (error instanceof Error && error.name === 'ScopedWatchError')
+              fail(error)
+            else finish({ kind: 'transport_lost', error })
+          })
         },
         (error: unknown) => finish(failed(error)),
       )
