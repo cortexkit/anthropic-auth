@@ -4,7 +4,7 @@ import { vaultOutageClock } from './vault-outage-clock.ts'
 test('vault clock waits for pending async work before a timer is registered', async () => {
   const clock = vaultOutageClock(1_000)
   const pending = (async () => {
-    // Keep the operation pending past the old polling budget without relying on disk speed.
+    // Keep the operation pending for over 10,000 event-loop turns, like a slow disk read.
     for (let turn = 0; turn <= 10_000; turn++) {
       await new Promise<void>((resolve) => setImmediate(resolve))
     }
