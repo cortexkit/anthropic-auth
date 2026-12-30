@@ -89,8 +89,8 @@
     "xxhash-wasm": "^1.1.0"
   },
   "devDependencies": {
-    "@ai-sdk/anthropic": "4.0.125",
+    "@ai-sdk/anthropic": "4.0.129",
     "@cortexkit/opencode-sidebar": "0.3.1",
-    "@opencode/plugin": "2.6.6"
+    "@opencode/plugin": "2.6.7"
   }
 }
