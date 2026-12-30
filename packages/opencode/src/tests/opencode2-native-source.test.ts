@@ -10271,13 +10271,29 @@ describe('OC2 installed quota reroutes', () => {
 
   test('vault: a weekly 429 on a continuation bills the retry as an account change', async () => {
     const fixture = await vaultRetryPool('main-first')
+    const listScoped = fixture.client.listScoped
+    fixture.client.listScoped = async (token) => {
+      const listing = await listScoped(token)
+      return {
+        ...listing,
+        rows: listing.rows.map((row) => ({
+          ...row,
+          providerIds: row.id === main ? ['other', 'anthropic'] : ['other'],
+          authMethod: row.id === main ? 'oauth' : 'antigravity',
+        })),
+      }
+    }
+    await fixture.runtime.vault.refresh()
     const session = { ...scope, sessionID: 'ses_thread_weekly_reroute' }
     const globals = globalThis as Record<symbol, unknown>
     const key = Symbol.for('cortexkit.routing')
     const previous = globals[key]
     const billed = Promise.withResolvers<Record<string, unknown>>()
+    const delayedBill = Promise.withResolvers<Record<string, unknown>>()
     globals[key] = (sessionId: string) => ({
       report: (payload: Record<string, unknown>) => {
+        if (payload.provider_response_id === 'msg_delayed_title')
+          delayedBill.resolve(payload)
         if (
           sessionId === session.sessionID &&
           payload.kind === 'billing' &&
@@ -10309,6 +10325,29 @@ describe('OC2 installed quota reroutes', () => {
     })
     await host.streamed(first, answer('msg_before_limit'), session)
 
+    const titleRequest = { ...session, kind: 'title', agent: 'title' }
+    const title = titleRequest as unknown as typeof session
+    const earlier = await host.send(title, undefined, { stream: true })
+    expect(earlier.headers.get('authorization')).toBe(vaultBearer(main))
+    const finishTitle = Promise.withResolvers<void>()
+    cleanups.push(finishTitle.resolve)
+    const delayedResponse = await host.rewriteResponse(
+      earlier,
+      new Response(
+        new ReadableStream({
+          async start(controller) {
+            await finishTitle.promise
+            controller.enqueue(
+              new TextEncoder().encode(answer('msg_delayed_title')),
+            )
+            controller.close()
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      ),
+      title,
+    )
+
     const next = {
       stream: true,
       messages: [
@@ -10335,6 +10374,17 @@ describe('OC2 installed quota reroutes', () => {
     expect(await billed.promise).toMatchObject({
       account_id: fallbackIdentity,
       cache: { chain: { continued: false, reason: 'account_changed' } },
+    })
+    expect((await billed.promise).sign_in).toEqual({
+      auth_method: 'antigravity',
+    })
+    finishTitle.resolve()
+    await delayedResponse.text()
+    expect(await delayedBill.promise).toMatchObject({
+      account_id: identity,
+      credential_id: main,
+      request_kind: 'title',
+      sign_in: { provider: 'anthropic', auth_method: 'oauth' },
     })
   })
 

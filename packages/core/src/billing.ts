@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import {
   type BillingUsage,
+  billingSignIn,
   type ReportRoutingInput,
   reportRouting,
 } from '@cortexkit/common-auth/routing-accessor'
 import type { CacheChain } from './cache-chain.ts'
 import { CatalogTrustRefusal } from './catalog-trust-guard.ts'
 import { logger, shouldEmit } from './logger.ts'
+import type { NativeCustodyReceipt } from './native-custody.ts'
 import type { createRefusalBillingFacts } from './refusal-fallback-billing.ts'
 import { createServerFallbackBilling } from './server-fallback.ts'
 import {
@@ -28,6 +30,14 @@ export type AnthropicBillingReport = Extract<
 type BillingReport = AnthropicBillingReport
 type BillingCache = NonNullable<BillingReport['cache']>
 export type AnthropicBillingWarming = NonNullable<BillingCache['warming']>
+
+/** Bind billing to the credential receipt used for the send, not a later login. */
+export function vaultBillingSignIn(
+  receipt: NativeCustodyReceipt,
+): AnthropicBillingReport['signIn'] {
+  return billingSignIn(receipt.rowFacts, 'anthropic')
+}
+
 export type AnthropicBillingRequest = Omit<
   BillingReport,
   | 'kind'
@@ -182,10 +192,12 @@ function identity({
   refusalBilling: _refusal,
   serverFallbackBilling: _server,
   onReport: _observer,
+  signIn,
   ...input
 }: AnthropicBillingRequest) {
   return {
     ...input,
+    ...(signIn && { signIn }),
     kind: 'billing' as const,
     provider: 'anthropic',
     attemptId: input.attemptId ?? randomUUID(),

@@ -321,6 +321,7 @@ import {
   usedUpWindowsFromReply,
   VAULT_HOST_CONNECT_REFUSAL,
   VAULT_HOST_STATUS,
+  vaultBillingSignIn,
   waitForNativeUsageDrain,
   warnClaudeGatewayRelayIgnored,
   withAbortableFetch,
@@ -1935,6 +1936,7 @@ const anthropicAuthPlugin = async (
     localSubject?: NativeKnownCredentialSubject
     localSource?: 'current' | 'validated' | 'rotated' | 'adopted'
     scopedAttempt?: NativeCustodyReceipt
+    signIn?: AnthropicBillingRequest['signIn']
     extraUsage?: StickyQuotaBlocker
     extraUsageQuota?: OAuthQuotaSnapshot
     extraUsageEnabled?: boolean
@@ -2081,7 +2083,10 @@ const anthropicAuthPlugin = async (
   function modelBillingRequest(
     sessionId: string | null | undefined,
     body: RequestInit['body'],
-    payer: Pick<AnthropicBillingRequest, 'accountId' | 'credentialId'>,
+    payer: Pick<
+      AnthropicBillingRequest,
+      'accountId' | 'credentialId' | 'signIn'
+    >,
     requestKind: AnthropicBillingRequest['requestKind'],
     chargeBasis: AnthropicBillingRequest['chargeBasis'],
     cacheChain?: CacheChain,
@@ -2360,6 +2365,7 @@ const anthropicAuthPlugin = async (
         expires: receipt.expiresAtMs ?? undefined,
         accountIdentity: receipt.accountIdentity,
         scopedAttempt: receipt,
+        signIn: vaultBillingSignIn(receipt),
       }
     } else {
       const authorization = await nativeAccounts.authorizeLocal(routeId, {
@@ -4300,7 +4306,11 @@ const anthropicAuthPlugin = async (
       const billing = modelBillingRequest(
         target.policyState?.ownerSessionId ?? target.id,
         target.bodyText,
-        { accountId: payer.accountIdentity, credentialId: payer.credentialId },
+        {
+          accountId: payer.accountIdentity,
+          credentialId: payer.credentialId,
+          signIn: payer.signIn,
+        },
         'keep_warm',
         'subscription_included',
       )
@@ -8447,6 +8457,7 @@ const anthropicAuthPlugin = async (
                 {
                   accountId: payer.accountIdentity,
                   credentialId: payer.credentialId,
+                  signIn: payer.signIn,
                 },
                 billingRequestKind,
                 'subscription_included',
@@ -8717,7 +8728,11 @@ const anthropicAuthPlugin = async (
               protectedOrigin?: RefusalFallbackDispatchOptions['protectedOrigin'],
               resend = false,
               resendViaRelay = false,
-            ): RefusalFallbackDispatchOptions | undefined => {
+            ):
+              | (RefusalFallbackDispatchOptions & {
+                  sentSignIn: () => AnthropicBillingRequest['signIn']
+                })
+              | undefined => {
               const model = modelForIdentity
               if (
                 (!resend &&
@@ -8733,7 +8748,10 @@ const anthropicAuthPlugin = async (
               const fresh = () =>
                 resend ? !primary || isCurrentPrimary(payer) : isFresh(payer)
               let retryAuthorization: NativeOAuthAuthorization | undefined
-              const options: RefusalFallbackDispatchOptions = {
+              let sentSignIn: AnthropicBillingRequest['signIn']
+              const options: RefusalFallbackDispatchOptions & {
+                sentSignIn: () => AnthropicBillingRequest['signIn']
+              } = {
                 hostRequestId,
                 streamTiming: streamTiming(model),
                 sourceModel: model,
@@ -8835,11 +8853,13 @@ const anthropicAuthPlugin = async (
                     kind: 'authorized',
                     ...binding,
                     accessToken: candidate.accessToken,
+                    signIn: candidate.signIn,
                   }
                 },
                 send: async ({ url, headers, body, bodyText, signal }) => {
                   const model = parseRequestModel(bodyText)
                   const markStarted = () => {
+                    sentSignIn = retryAuthorization?.signIn
                     const started = startPhysicalSend(model)
                     if (resend) lastSend = started
                     else streamedFallbackSend = started
@@ -8979,6 +8999,7 @@ const anthropicAuthPlugin = async (
                     )
                   return response
                 },
+                sentSignIn: () => sentSignIn,
               }
               return options
             }
@@ -9595,6 +9616,7 @@ const anthropicAuthPlugin = async (
                       {
                         accountId: payer.accountIdentity,
                         credentialId: payer.credentialId,
+                        signIn: options.sentSignIn(),
                       },
                       billingRequestKind,
                       'subscription_included',

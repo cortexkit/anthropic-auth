@@ -605,6 +605,14 @@ test('wrong-model credit error moves to the next target under fresh authority', 
   const { options, sends, admissions, replies, reports } = await setup()
   options.hostRequestId = 'host-request'
   options.billing.attemptId = 'origin-attempt'
+  options.billing.signIn = { provider: 'anthropic', authMethod: 'original' }
+  const authorize = options.authorize
+  options.authorize = async (input) => {
+    const decision = await authorize(input)
+    return decision.kind === 'authorized' && input.model === opus48
+      ? { ...decision, signIn: { authMethod: 'replacement' } }
+      : decision
+  }
   replies.push(
     () =>
       Response.json(
@@ -656,6 +664,7 @@ test('wrong-model credit error moves to the next target under fresh authority', 
     attemptId: 'origin-attempt',
     model: fable,
     outcome: 'completed',
+    signIn: { provider: 'anthropic', authMethod: 'original' },
     fallback: {
       hostRequestId: 'host-request',
       requestedModel: fable,
@@ -669,6 +678,7 @@ test('wrong-model credit error moves to the next target under fresh authority', 
     attemptId: expect.any(String),
     model: opus48,
     outcome: 'failed',
+    signIn: { authMethod: 'replacement' },
   })
   expect(rejected).not.toHaveProperty('fallback')
   expect(answered).toMatchObject({
@@ -686,6 +696,7 @@ test('wrong-model credit error moves to the next target under fresh authority', 
       credited: true,
     },
   })
+  expect(answered).not.toHaveProperty('signIn')
   expect(new Set(rows.map((row) => row.attemptId)).size).toBe(3)
 })
 

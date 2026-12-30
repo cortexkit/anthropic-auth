@@ -8008,16 +8008,27 @@ test('Pi retains responseId when a stream is aborted after message_start', async
 
 test('Pi bills each failed and retried physical send with its actual vault payer', async () => {
   const f = await fixture()
+  const listed = f.rows[0]!
+  Object.assign(listed, {
+    providerIds: ['other', 'anthropic'],
+    authMethod: 'original_flow',
+  })
   const billing = captureBilling()
   let sends = 0
   const fetchImpl = Object.assign(
-    async () =>
-      ++sends === 1
-        ? Response.json({ type: 'error' }, { status: 401 })
-        : Response.json({
-            id: 'msg_pi',
-            usage: { input_tokens: 6, output_tokens: 4 },
-          }),
+    async () => {
+      if (++sends === 1) {
+        Object.assign(listed, {
+          providerIds: ['anthropic'],
+          authMethod: undefined,
+        })
+        return Response.json({ type: 'error' }, { status: 401 })
+      }
+      return Response.json({
+        id: 'msg_pi',
+        usage: { input_tokens: 6, output_tokens: 4 },
+      })
+    },
     { preconnect: originalFetch.preconnect },
   )
   const response = await __sendPiAnthropicRequestForTest(
@@ -8039,6 +8050,7 @@ test('Pi bills each failed and retried physical send with its actual vault payer
     account_id: fixtureAccountIdentity('main'),
     outcome: 'failed',
     status: 401,
+    sign_in: { provider: 'anthropic', auth_method: 'original_flow' },
   })
   expect(billing.reports[1]).toMatchObject({
     credential_id: 'oauth:anthropic',
@@ -8048,6 +8060,7 @@ test('Pi bills each failed and retried physical send with its actual vault payer
     provider_response_id: 'msg_pi',
     usage: { input: 6, output: 4 },
   })
+  expect(billing.reports[1]?.sign_in).toEqual({ provider: 'anthropic' })
   expect(billing.reports[0]?.attempt_id).not.toBe(
     billing.reports[1]?.attempt_id,
   )
@@ -8497,11 +8510,16 @@ for (const scenario of [
       expect(billing.reports[0]?.cache).toEqual({ warming: { on: false } })
     for (const report of billing.reports)
       expect(report).not.toHaveProperty('cacheChain')
+    if (metered) expect(billing.reports[0]).not.toHaveProperty('sign_in')
   })
 }
 
 test('Pi bills a model response and its keep-warm under the owning real session', async () => {
   const f = await fixture()
+  Object.assign(f.rows[0]!, {
+    providerIds: ['other', 'anthropic'],
+    authMethod: 'warm_flow',
+  })
   const routing = forkRouting(async () => ({
     ...routingMain,
     paid_credits: true,
@@ -8524,6 +8542,7 @@ test('Pi bills a model response and its keep-warm under the owning real session'
     account_id: fixtureAccountIdentity('main'),
     outcome: 'completed',
     paid_credits: true,
+    sign_in: { provider: 'anthropic', auth_method: 'warm_flow' },
     usage: { input: 1, output: 1 },
   })
   expect(bills[1]?.payload).toMatchObject({
@@ -8531,6 +8550,7 @@ test('Pi bills a model response and its keep-warm under the owning real session'
     account_id: fixtureAccountIdentity('main'),
     request_kind: 'keep_warm',
     outcome: 'completed',
+    sign_in: { provider: 'anthropic', auth_method: 'warm_flow' },
     usage: { input: 1 },
     cache: { ttl_ms: 300_000, warming: { on: true } },
   })
@@ -9877,6 +9897,51 @@ test('refresh_failed: Pi sends with a kept receipt but SDK warm refuses it', asy
   expect(sent).toEqual([
     'Bearer vault-test-access-1',
     'Bearer vault-test-access-1',
+  ])
+})
+
+test('Pi bills a kept receipt with the facts from its original authorization', async () => {
+  const f = await fixture()
+  const listed = f.rows[0]!
+  Object.assign(listed, { providerIds: ['anthropic'], authMethod: 'oauth' })
+  const billed = Promise.withResolvers<void>()
+  const billing = captureBilling((count) => {
+    if (count === 2) billed.resolve()
+  })
+  const bearers: Array<string | null> = []
+  const fetchImpl = Object.assign(
+    async (_input: unknown, init?: RequestInit) => {
+      bearers.push(new Headers(init?.headers).get('authorization'))
+      return Response.json({ usage: { input_tokens: 1, output_tokens: 1 } })
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const send = async () =>
+    (
+      await __sendPiAnthropicRequestForTest(
+        {
+          model,
+          context,
+          storagePath: f.path,
+          streamOptions: { sessionId: 'pi-billed-kept-receipt' },
+        },
+        { native: f.native, fetch: fetchImpl },
+      )
+    ).text()
+  await send()
+  Object.assign(listed, { providerIds: ['other'], authMethod: 'antigravity' })
+  f.client.getScoped = async () => {
+    throw new ClaustrumCredentialError('refresh_failed', 'transient', 'retry')
+  }
+  await send()
+  expect(bearers).toEqual([
+    'Bearer vault-test-access-1',
+    'Bearer vault-test-access-1',
+  ])
+  await billed.promise
+  expect(billing.reports.map(({ sign_in }) => sign_in)).toEqual([
+    { provider: 'anthropic', auth_method: 'oauth' },
+    { provider: 'anthropic', auth_method: 'oauth' },
   ])
 })
 
