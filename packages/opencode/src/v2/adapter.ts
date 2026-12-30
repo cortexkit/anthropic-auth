@@ -3568,8 +3568,9 @@ export function createNativeAnthropicAdapter<Q, P>(
       }
       if (data && gzippedSends.has(data)) {
         gzippedSends.delete(data)
-        // This probe does not hold the hook or change gzip policy after abort.
-        void wait(() => classifyGzipRejection(response))
+        // Start the probe now: cloning a JavaScript stream after the host has
+        // taken its body can lock it and hide Claude's prompt-length error.
+        void classifyGzipRejection(response)
           .then(async (kind) => {
             if (!kind || signal?.aborted) return
             const latch = await wait(gzipLatch)
