@@ -2,7 +2,7 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
-## Unreleased
+## 2.33.1
 
 - If a vault update cannot be read, the plugin checks the account list again instead of reporting that the vault is offline.
 - When two changes to quota protection arrive at the same time, the backup now saves the values that the primary copy accepted.
