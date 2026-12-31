@@ -27,20 +27,20 @@
       "name": "@cortexkit/anthropic-auth-core",
       "version": "2.33.0",
       "dependencies": {
-        "@cortexkit/claustrum-client": "0.27.2",
+        "@cortexkit/claustrum-client": "0.29.1",
         "@cortexkit/private-files": "0.2.2",
-        "@cortexkit/subc-client": "^0.29.5",
+        "@cortexkit/subc-client": "^0.30.0",
         "jsonc-parser": "^3.3.1",
         "xxhash-wasm": "^1.1.0",
       },
       "devDependencies": {
-        "@cortexkit/common-auth": "0.84.0",
+        "@cortexkit/common-auth": "0.84.1",
       },
     },
     "packages/e2e-tests": {
       "name": "@cortexkit/anthropic-auth-e2e",
       "dependencies": {
-        "@cortexkit/subc-client": "^0.29.5",
+        "@cortexkit/subc-client": "^0.30.0",
         "@opencode-ai/sdk": "1.19.6",
       },
     },
@@ -53,9 +53,9 @@
       "dependencies": {
         "@clack/prompts": "^1.9.0",
         "@cortexkit/anthropic-auth-core": "2.33.0",
-        "@cortexkit/claustrum-client": "0.27.2",
+        "@cortexkit/claustrum-client": "0.29.1",
         "@cortexkit/private-files": "0.2.2",
-        "@cortexkit/subc-client": "^0.29.5",
+        "@cortexkit/subc-client": "^0.30.0",
         "@opentui/core": "0.9.19",
         "@opentui/solid": "0.9.19",
         "jsonc-parser": "^3.3.1",
@@ -253,9 +253,9 @@
 
     "@cortexkit/anthropic-auth-e2e": ["@cortexkit/anthropic-auth-e2e@workspace:packages/e2e-tests"],
 
-    "@cortexkit/claustrum-client": ["@cortexkit/claustrum-client@0.27.2", "", { "dependencies": { "@cortexkit/store": "^0.2.3", "@cortexkit/subc-client": ">=0.26.11 <0.30.0" } }, "sha512-KR/jjzOJy02KVr4j7AplIXef4+RopogPZnu8JR4pkGcFoqxOREjzMNmlLSdNR4ByJT5OA+1DCmh+FuTKs3wT5Q=="],
+    "@cortexkit/claustrum-client": ["@cortexkit/claustrum-client@0.29.1", "", { "dependencies": { "@cortexkit/store": "^0.2.3", "@cortexkit/subc-client": ">=0.26.11 <0.31.0" } }, "sha512-jMTYh3Fulh5L7rB+R+kNrf2cVgumObieWlm2HOplhiAEYtM1h/6oRNiiVPy5LkRjHS/Xq5TvTGPKJKsZCoflMg=="],
 
-    "@cortexkit/common-auth": ["@cortexkit/common-auth@0.84.0", "", { "dependencies": { "@cortexkit/private-files": "^0.2.2", "jsonc-parser": "^3.3.1" }, "peerDependencies": { "@cortexkit/claustrum-client": ">=0.6.2", "@cortexkit/opencode-sidebar": ">=0.1.0 <0.4.0", "@cortexkit/subc-client": "^0.16.0 || ^0.22.0 || ^0.24.0 || ^0.26.8 || ^0.28.0 || ^0.29.0", "@opencode/plugin": ">=2.0.21", "@opentui/core": ">=0.4.5", "@opentui/solid": ">=0.4.5", "solid-js": ">=1.9.12 <2" }, "optionalPeers": ["@cortexkit/claustrum-client", "@cortexkit/opencode-sidebar", "@cortexkit/subc-client", "@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"] }, "sha512-oriMciFhttZkbqzBmMs/nef8ZMXzRwPDUp37annKrlsSb9/o8WOqIxIDjpYzZnvAM/yaA2hTfmGlQRMHz6rZOQ=="],
+    "@cortexkit/common-auth": ["@cortexkit/common-auth@0.84.1", "", { "dependencies": { "@cortexkit/private-files": "^0.2.2", "jsonc-parser": "^3.3.1" }, "peerDependencies": { "@cortexkit/claustrum-client": ">=0.6.2", "@cortexkit/opencode-sidebar": ">=0.1.0 <0.4.0", "@cortexkit/subc-client": "^0.16.0 || ^0.22.0 || ^0.24.0 || ^0.26.8 || ^0.28.0 || ^0.29.0 || ^0.30.0", "@opencode/plugin": ">=2.0.21", "@opentui/core": ">=0.4.5", "@opentui/solid": ">=0.4.5", "solid-js": ">=1.9.12 <2" }, "optionalPeers": ["@cortexkit/claustrum-client", "@cortexkit/opencode-sidebar", "@cortexkit/subc-client", "@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"] }, "sha512-VMrPm5euzXjKtNUgAOddHvNpFbRuJXVECMDpVKMs6juqzS0rMoSCTduw02JHPRc9D/Nul9J2LkiUjFwko2DDLQ=="],
 
     "@cortexkit/opencode-anthropic-auth": ["@cortexkit/opencode-anthropic-auth@workspace:packages/opencode"],
 
@@ -267,7 +267,7 @@
 
     "@cortexkit/store": ["@cortexkit/store@0.2.3", "", { "dependencies": { "@cortexkit/private-files": "^0.2.0" } }, "sha512-cOCjAhb2rJp9u71xHXTlb2tS67237hHVN5DCB+aVh9S/FSu1UjOj8j/LjTSnVAZYXrNuWWb8eoQghiEcDtNT8g=="],
 
-    "@cortexkit/subc-client": ["@cortexkit/subc-client@0.29.5", "", {}, "sha512-XoSP4jwTD26okqLCchNiPqzbPniEgaaumzjAlBv8aLPcjO6flUnE+Uy7GfuXHgq9OHWDo7t4eUds3yQWEOuDew=="],
+    "@cortexkit/subc-client": ["@cortexkit/subc-client@0.30.0", "", {}, "sha512-0i8PhvvfHc+CHjTJ8X2GlBrHgdaLRCuYdKEGSBrfnvxVuhDifubtxktHIqmu4qdGsLE40uLV0W3kzlfZMxLA6Q=="],
 
     "@cspotcode/source-map-support": ["@cspotcode/source-map-support@0.8.1", "", { "dependencies": { "@jridgewell/trace-mapping": "0.3.9" } }, "sha512-IchNf6dN4tHoMFIn/7OE8LWZ19Y6q/67Bmf6vnGREv8RSbBVb9LPJxEcnwrcwX6ixSvaiGoomAUvu4YSxXrVgw=="],
 

@@ -2,9 +2,15 @@
 export function vaultOutageClock(initial: number) {
   let now = initial
   const timers = new Map<object, { at: number; run: () => void }>()
+  const finishWaiters = new Set<() => void>()
+  const wakeFinishers = () => {
+    for (const wake of finishWaiters) wake()
+    finishWaiters.clear()
+  }
   const setTimeout = ((run: () => void, ms = 0) => {
     const handle = { unref() {} }
     timers.set(handle, { at: now + ms, run })
+    wakeFinishers()
     return handle
   }) as unknown as typeof globalThis.setTimeout
   const clearTimeout = ((handle: object) => {
@@ -37,20 +43,28 @@ export function vaultOutageClock(initial: number) {
         )
         .finally(() => {
           done = true
+          wakeFinishers()
         })
-      for (let turn = 0; !done && turn < 10_000; turn++) {
-        // File-backed roster checks must settle before the next virtual timer fires.
+      let executions = 0
+      while (!done) {
+        if (timers.size === 0) {
+          // File-backed roster checks can still be pending before a retry is scheduled.
+          await new Promise<void>((resolve) => finishWaiters.add(resolve))
+          continue
+        }
+        // Give in-flight async work a turn before advancing the next deadline.
         await new Promise<void>((resolve) => setImmediate(resolve))
         if (done) break
         const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0]
         if (!next) continue
+        if (executions === 10_000)
+          throw new Error('Vault operation did not settle with injected time')
         const [handle, timer] = next
         timers.delete(handle)
         now = Math.max(now, timer.at)
+        executions++
         timer.run()
       }
-      if (!done)
-        throw new Error('Vault operation did not settle with injected time')
       const settled = await result
       if (!settled.ok) throw settled.error
       return settled.value

@@ -4,6 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## Unreleased
 
+- If a vault update cannot be read, the plugin checks the account list again instead of reporting that the vault is offline.
 - When two changes to quota protection arrive at the same time, the backup now saves the values that the primary copy accepted.
 
 ## 2.33.0
