@@ -18241,12 +18241,7 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
   const FABLE = 'claude-fable-5-1'
   const MODES = ['main-first', 'fallback-first', 'sticky-balanced'] as const
   type LimitWindow =
-    | '5h'
-    | '7d'
-    | '7d_fable'
-    | '7d_oi'
-    | '7d_sonnet'
-    | '7d_opus'
+    '5h' | '7d' | '7d_fable' | '7d_oi' | '7d_sonnet' | '7d_opus'
 
   const replyHeaders = (window: LimitWindow, value: string, reset: number) => {
     const headers: Record<string, string> = {

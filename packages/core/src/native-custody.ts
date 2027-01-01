@@ -168,9 +168,7 @@ export interface NativeRosterWatch {
 }
 
 export type NativeCustodyReporterSource =
-  | 'direct'
-  | 'relay_status_field'
-  | 'relay_message_parse'
+  'direct' | 'relay_status_field' | 'relay_message_parse'
 
 export interface NativeCustodyLogger {
   warn: (

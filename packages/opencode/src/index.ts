@@ -2176,9 +2176,7 @@ const anthropicAuthPlugin = async (
   }
 
   type VaultLoginRefusalCode =
-    | 'not-active'
-    | 'sign-in-required'
-    | 'record-not-found'
+    'not-active' | 'sign-in-required' | 'record-not-found'
   class VaultLoginRefusal extends NativeCustodyError {
     constructor(
       readonly routeId: string,
