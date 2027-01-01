@@ -105,6 +105,12 @@ export class PiNativeQuotaPolicyRefusal extends Error {
   }
 }
 
+export class PiLocalSignInRequired extends Error {
+  constructor(readonly routeId: string) {
+    super('This Claude login needs a new sign-in.')
+  }
+}
+
 export function piCredentialId(account: NativeAccountView | undefined) {
   return account?.source === 'vault'
     ? account.credentialId
@@ -819,6 +825,15 @@ export class PiNativeRuntime {
         })
       const refusal = background && nativeLocalAccountRefusal(admission)
       if (refusal) throw refusal
+      if (
+        !background &&
+        intent === 'foreground' &&
+        ((admission.status === 'refused' &&
+          admission.reason === 'invalid-grant') ||
+          (admission.status === 'failed' &&
+            admission.failure.classification === 'invalid-grant'))
+      )
+        throw new PiLocalSignInRequired(routeId)
       if (admission.status === 'refused' && quotaRefused)
         throw new PiNativeQuotaPolicyRefusal(
           'Pi native OAuth admission refused',

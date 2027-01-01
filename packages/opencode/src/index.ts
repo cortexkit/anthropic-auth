@@ -2425,9 +2425,11 @@ const anthropicAuthPlugin = async (
             authorization.failure.kind === 'provider',
           authorization.status === 'failed' ? authorization.failure : undefined,
           nativeValidationRetryAt(authorization),
-          authorization.status === 'refused' &&
-            authorization.reason === 'invalid-grant'
-            ? authorization.reason
+          (authorization.status === 'refused' &&
+            authorization.reason === 'invalid-grant') ||
+            (authorization.status === 'failed' &&
+              authorization.failure.classification === 'invalid-grant')
+            ? 'invalid-grant'
             : undefined,
         )
       }

@@ -223,6 +223,7 @@ import {
 import { takePiLaneStart } from './lane-start.ts'
 import {
   getPiNativeRuntime,
+  PiLocalSignInRequired,
   type PiNativeAttempt,
   PiNativeQuotaPolicyRefusal,
   type PiNativeRuntime,
@@ -3870,6 +3871,7 @@ type PiRoutingState = {
   /** The session's stored login, when it failed before anything was sent. */
   unsentKeptLogin?: string
   refusedVaultRoutes?: Map<string, 'sign-in-required' | 'not-active'>
+  refusedLocalRoutes?: Set<string>
   attemptedPaid?: Set<string>
   askedInStream?: boolean
   // Logins this request took back on routing's word. A second refusal is new,
@@ -3920,6 +3922,17 @@ async function executeWithFallback(
     try {
       return await chooseAndSend({ ...options, routingState, hostRequestId })
     } catch (error) {
+      if (
+        error instanceof PiLocalSignInRequired &&
+        !piForkHeadSession(options.streamOptions) &&
+        !options.laneStart
+      ) {
+        routingState.refusedLocalRoutes ??= new Set()
+        if (routingState.refusedLocalRoutes.has(error.routeId)) throw error
+        routingState.refusedLocalRoutes.add(error.routeId)
+        routingState.advice = undefined
+        continue
+      }
       if (
         !(error instanceof PiVaultLoginRefusal) ||
         (error.code !== 'sign-in-required' && error.code !== 'not-active')
@@ -4193,6 +4206,7 @@ async function chooseAndSend(
     return (
       account &&
       !routingState.refusedVaultRoutes?.has(id) &&
+      !routingState.refusedLocalRoutes?.has(id) &&
       !wasRemoved(account) &&
       !options.triedLogins?.has(piTriedLoginKey(account)) &&
       nativeReady(account)
@@ -4681,6 +4695,7 @@ async function chooseAndSend(
     const account = accountView(id)
     if (
       snapshot.mode === 'local' &&
+      !routingState.refusedLocalRoutes?.size &&
       account?.type === 'api' &&
       nativeAccountCanServe(account) &&
       isValidApiBaseURL(account.baseURL) &&
@@ -4981,6 +4996,7 @@ async function chooseAndSend(
     const offers = routingCandidates(snapshot.accounts).filter(
       (account) =>
         !routingState.refusedVaultRoutes?.has(account.id) &&
+        !routingState.refusedLocalRoutes?.has(account.id) &&
         (!wasRemoved(account) || passedLimitOf(account)),
     )
     return offers.some(
@@ -5011,6 +5027,7 @@ async function chooseAndSend(
         sharedRouting &&
         (removedLogins()?.size ||
           routingState.refusedVaultRoutes?.size ||
+          routingState.refusedLocalRoutes?.size ||
           !snapshot.accounts.some(
             (account) =>
               account.type === 'oauth' && nativeAccountCanServe(account),
@@ -5357,6 +5374,9 @@ async function chooseAndSend(
         modelId: options.model.id,
         sticky: true,
         otherReasons: usedUpReason ? [usedUpReason] : undefined,
+        declinedIds: routingState.refusedLocalRoutes?.size
+          ? [...routingState.refusedLocalRoutes]
+          : undefined,
       })
       if (reauth) return reauth.response()
       const usedUpResponse = createNativeLocalUsedUpResponse({
@@ -5700,7 +5720,11 @@ async function chooseAndSend(
       try {
         sent = await sendRoute(route, routeChoice)
       } catch (error) {
-        if (error instanceof PiVaultLoginRefusal) throw error
+        if (
+          error instanceof PiVaultLoginRefusal ||
+          error instanceof PiLocalSignInRequired
+        )
+          throw error
         const kept = accountView(route.id)
         if (
           certificateFailure(error, 'Pi') ||
@@ -6288,6 +6312,9 @@ async function chooseAndSend(
       snapshot,
       modelId: options.model.id,
       otherReasons: usedUpReason ? [usedUpReason] : undefined,
+      declinedIds: routingState.refusedLocalRoutes?.size
+        ? [...routingState.refusedLocalRoutes]
+        : undefined,
     })
     if (reauth) return reauth.response()
     const usedUpResponse = createNativeLocalUsedUpResponse({
