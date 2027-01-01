@@ -101,6 +101,7 @@ import {
   type NativeAccountSnapshot,
   type NativeAccountView,
   type NativeApiSubject,
+  NativeCustodyError,
   nativeAccountCanServe,
   type OAuthAccount,
   type OAuthQuotaSnapshot,
@@ -1454,6 +1455,16 @@ export function sendPiPrimeRequest(options: PiPrimeSendOptions) {
 
 registerPiPrimeSender(sendPiPrimeRequest)
 
+type PiVaultRefusalCode = 'sign-in-required' | 'not-active' | 'record-not-found'
+class PiVaultLoginRefusal extends NativeCustodyError {
+  constructor(
+    readonly routeId: string,
+    code: PiVaultRefusalCode,
+  ) {
+    super(code)
+  }
+}
+
 async function sendAnthropicRequest(
   input: Omit<
     Parameters<typeof sendAnthropicRequestAttempt>[0],
@@ -1493,6 +1504,19 @@ async function sendAnthropicRequest(
         try {
           return await sendAnthropicRequestAttempt(options, deps)
         } catch (error) {
+          if (
+            !forkHead &&
+            !options.laneStart &&
+            !isPiSdkWarm(options.streamOptions) &&
+            error instanceof NativeCustodyError &&
+            (error.code === 'sign-in-required' ||
+              error.code === 'not-active' ||
+              error.code === 'record-not-found')
+          )
+            throw new PiVaultLoginRefusal(
+              options.oauthAccountId ?? 'main',
+              error.code,
+            )
           if (error !== replanPiRound) throw error
         }
       }
@@ -3091,6 +3115,7 @@ async function sendAnthropicRequestAttempt(
       if (attempt && response.status === 401) {
         // Report the rejected credential version before retrying, even if its replacement later succeeds.
         await report(attempt, response.status, 'direct')
+        let refusal: PiVaultRefusalCode | undefined
         const rotated =
           !retried401 &&
           !init.signal?.aborted &&
@@ -3103,9 +3128,22 @@ async function sendAnthropicRequestAttempt(
                   targetPlan ? physicalModel : requestedModel,
                   options.routingChoice,
                   underHeldAdmission(),
+                  (code) => {
+                    refusal = code
+                  },
                 )
                 .catch(() => undefined)
             : undefined
+        if (
+          refusal &&
+          !forkHead &&
+          !options.laneStart &&
+          !isPiSdkWarm(options.streamOptions)
+        ) {
+          void response.body?.cancel().catch(() => {})
+          init.signal?.throwIfAborted()
+          throw new PiVaultLoginRefusal(routeId, refusal)
+        }
         if (rotated) {
           if (
             forkHead &&
@@ -3163,7 +3201,12 @@ async function sendAnthropicRequestAttempt(
     } catch (caught) {
       // No response leaves this send, so its credentials retire here.
       physical.scope?.dispose()
-      if (caught === replanPiRound) throw caught
+      if (
+        caught === replanPiRound ||
+        caught instanceof PiVaultLoginRefusal ||
+        caught instanceof NativeCustodyError
+      )
+        throw caught
       const scope = createProviderErrorResponseScope(
         // A gateway error may echo the gateway's own header values.
         [secret, ...claudeGatewayHeaderValues(gateway)],
@@ -3389,6 +3432,7 @@ async function sendAnthropicRequestAttempt(
     (!forkHead || relay401Attempt.source === 'vault') &&
     !init.signal?.aborted
   ) {
+    let refusal: PiVaultRefusalCode | undefined
     const rotated = await native
       .retry(
         routeId,
@@ -3397,8 +3441,21 @@ async function sendAnthropicRequestAttempt(
         targetPlan ? physicalModel : requestedModel,
         options.routingChoice,
         underHeldAdmission(),
+        (code) => {
+          refusal = code
+        },
       )
       .catch(() => undefined)
+    if (
+      refusal &&
+      !forkHead &&
+      !options.laneStart &&
+      !isPiSdkWarm(options.streamOptions)
+    ) {
+      void response.body?.cancel().catch(() => {})
+      init.signal?.throwIfAborted()
+      throw new PiVaultLoginRefusal(routeId, refusal)
+    }
     if (rotated) {
       retried401 = true
       await response.body?.cancel().catch(() => {})
@@ -3812,6 +3869,7 @@ type PiRoutingState = {
   overageRefused?: Map<string, ProvedLimitWindow | undefined>
   /** The session's stored login, when it failed before anything was sent. */
   unsentKeptLogin?: string
+  refusedVaultRoutes?: Map<string, 'sign-in-required' | 'not-active'>
   attemptedPaid?: Set<string>
   askedInStream?: boolean
   // Logins this request took back on routing's word. A second refusal is new,
@@ -3858,6 +3916,34 @@ async function executeWithFallback(
 ): Promise<Response> {
   const routingState = options.routingState ?? newPiRoutingState()
   const hostRequestId = options.hostRequestId ?? randomUUID()
+  for (;;) {
+    try {
+      return await chooseAndSend({ ...options, routingState, hostRequestId })
+    } catch (error) {
+      if (
+        !(error instanceof PiVaultLoginRefusal) ||
+        (error.code !== 'sign-in-required' && error.code !== 'not-active')
+      )
+        throw error
+      options.streamOptions?.signal?.throwIfAborted()
+      routingState.refusedVaultRoutes ??= new Map()
+      const refused = routingState.refusedVaultRoutes
+      if (refused.has(error.routeId)) throw error
+      // A later vault inventory may let this login serve other messages.
+      // This message still chooses from the remaining logins only.
+      refused.set(error.routeId, error.code)
+      routingState.advice = undefined
+    }
+  }
+}
+
+async function chooseAndSend(
+  options: PiFallbackOptions & {
+    routingState: PiRoutingState
+    hostRequestId: string
+  },
+): Promise<Response> {
+  const { routingState, hostRequestId } = options
   routingState.attemptedOAuth ??= new Map()
   routingState.overageRefused ??= new Map()
   const { attemptedOAuth, attemptedPaid } = routingState
@@ -4068,7 +4154,16 @@ async function executeWithFallback(
       // Keep accounts that actually need sign-in so that message still wins.
       accounts: quotaManager
         .withQuotaErrors(current)
-        .accounts.filter(
+        .accounts.map((account) => {
+          const refusal = routingState.refusedVaultRoutes?.get(account.id)
+          return refusal
+            ? {
+                ...account,
+                state: refusal === 'sign-in-required' ? 'needs_reauth' : 'cold',
+              }
+            : account
+        })
+        .filter(
           (account) => account.state === 'needs_reauth' || !wasRemoved(account),
         ),
     }
@@ -4097,6 +4192,7 @@ async function executeWithFallback(
     const account = accountView(id)
     return (
       account &&
+      !routingState.refusedVaultRoutes?.has(id) &&
       !wasRemoved(account) &&
       !options.triedLogins?.has(piTriedLoginKey(account)) &&
       nativeReady(account)
@@ -4883,7 +4979,9 @@ async function executeWithFallback(
   }
   const routingOffers = () => {
     const offers = routingCandidates(snapshot.accounts).filter(
-      (account) => !wasRemoved(account) || passedLimitOf(account),
+      (account) =>
+        !routingState.refusedVaultRoutes?.has(account.id) &&
+        (!wasRemoved(account) || passedLimitOf(account)),
     )
     return offers.some(
       (account) =>
@@ -4911,7 +5009,12 @@ async function executeWithFallback(
         : routingCandidates(snapshot.accounts)
       if (
         sharedRouting &&
-        removedLogins()?.size &&
+        (removedLogins()?.size ||
+          routingState.refusedVaultRoutes?.size ||
+          !snapshot.accounts.some(
+            (account) =>
+              account.type === 'oauth' && nativeAccountCanServe(account),
+          )) &&
         !candidates.some((account) => account.accountIdentity)
       ) {
         routingRelay.override(routingSessionId, 'no routing offers remain')
@@ -5597,6 +5700,7 @@ async function executeWithFallback(
       try {
         sent = await sendRoute(route, routeChoice)
       } catch (error) {
+        if (error instanceof PiVaultLoginRefusal) throw error
         const kept = accountView(route.id)
         if (
           certificateFailure(error, 'Pi') ||

@@ -9869,6 +9869,232 @@ test('first Pi request after a 1.x vault upgrade uses legacy fallback-first befo
   expect(await readFile(f.path, 'utf8')).toBe(legacy)
 })
 
+async function vaultLoginRefusalStream(
+  mode: 'main-first' | 'sticky-balanced',
+  shared: boolean,
+  single = false,
+) {
+  const f = await fixture(mode)
+  const main = 'oauth:anthropic'
+  const work = 'oauth:anthropic:work'
+  const runtime = await f.native.service()
+  if (!single) {
+    f.rows.push(row(work, fixtureAccountIdentity('work')))
+    await runtime.vault.refresh()
+  }
+  const { accounts } = await runtime.read()
+  for (const account of accounts) {
+    if (account.type !== 'oauth' || !account.accountIdentity) continue
+    const receipt = await runtime.authorizeVault(account.id)
+    const checkedAt = Date.now()
+    await runtime.vault.publish(receipt, {
+      quota: {
+        accountIdentity: account.accountIdentity,
+        checkedAt,
+        source: 'poll',
+        five_hour: { remainingPercent: 80, usedPercent: 20, checkedAt },
+        seven_day: { remainingPercent: 80, usedPercent: 20, checkedAt },
+      },
+    })
+  }
+  const listed = lifetimes.gate()
+  const release = lifetimes.gate()
+  const list = f.client.listScoped
+  let lists = 0
+  f.client.listScoped = async () => {
+    lists++
+    listed.open()
+    await release.wait
+    return list()
+  }
+  const gets: string[] = []
+  const get = f.client.getScoped
+  let refusal: ClaustrumCredentialError | undefined
+  f.client.getScoped = async (input) => {
+    gets.push(input.credentialId)
+    if (input.credentialId === main && refusal) throw refusal
+    return get(input)
+  }
+  const key = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const saved = globals[key]
+  deferCleanup(() => {
+    if (saved === undefined) delete globals[key]
+    else globals[key] = saved
+  })
+  const asks: { accounts: string[]; warm: unknown }[] = []
+  if (!shared) delete globals[key]
+  else
+    globals[key] = () => ({
+      async accountFor(request: {
+        candidates: {
+          accounts: { account_id: string; credential_id: string }[]
+        }
+        warm_credential?: string
+      }) {
+        const { accounts } = request.candidates
+        asks.push({
+          accounts: accounts.map((candidate) => candidate.credential_id),
+          warm: request.warm_credential,
+        })
+        return (
+          accounts.find((candidate) => candidate.credential_id === main) ??
+          accounts[0]
+        )
+      },
+    })
+  const sends: string[] = []
+  let failure: number | undefined
+  globalThis.fetch = Object.assign(
+    async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input)
+      if (url.includes('/api/oauth/usage'))
+        return Response.json({
+          five_hour: { utilization: 20 },
+          seven_day: { utilization: 20 },
+        })
+      if (!url.startsWith('https://api.anthropic.com/v1/messages'))
+        throw new Error('Unexpected non-Claude or non-message request')
+      const bearer = new Headers(init?.headers).get('authorization')
+      const accountId = bearer && f.issuedBearers.get(bearer)
+      const login = f.rows.find((row) => row.accountId === accountId)?.id
+      if (!login)
+        throw new Error('Unexpected credential used to send a message')
+      sends.push(login)
+      if (login === main && failure) {
+        if (failure === 401)
+          refusal = new ClaustrumCredentialError(
+            'needs_reauth',
+            'auth_required',
+            'reauth',
+          )
+        return Response.json(
+          {
+            type: 'error',
+            error: { type: 'api_error', message: `Synthetic ${failure}` },
+          },
+          { status: failure },
+        )
+      }
+      return success()
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  const sessionId = 'pi-vault-login-refusal'
+  let turn = 0
+  deferCleanup(() => {
+    endPiPrimaryTurn(f.path, sessionId, true)
+    sessionCacheActivity.forget(sessionId)
+  })
+  return {
+    gets,
+    sends,
+    asks,
+    main,
+    work,
+    listed: listed.wait,
+    release: release.open,
+    lists: () => lists,
+    refuse: (
+      error = new ClaustrumCredentialError(
+        'needs_reauth',
+        'auth_required',
+        'reauth',
+      ),
+    ) => {
+      refusal = error
+    },
+    rejectSend: (status: number) => {
+      failure = status
+    },
+    async send() {
+      beginPiPrimaryTurn(f.path, sessionId)
+      try {
+        return await streamCortexKitAnthropic(
+          model,
+          {
+            ...context,
+            messages: [
+              {
+                role: 'user',
+                content: 'Send one Claude message',
+                timestamp: ++turn,
+              },
+            ],
+          },
+          { sessionId },
+        ).result()
+      } finally {
+        endPiPrimaryTurn(f.path, sessionId)
+      }
+    },
+  }
+}
+
+for (const mode of ['main-first', 'sticky-balanced'] as const) {
+  for (const shared of [false, true]) {
+    const routing = `${mode}, ${shared ? 'shared' : 'local choice'}`
+    test(`Pi vault sign-in loss moves before the send (${routing})`, async () => {
+      const f = await vaultLoginRefusalStream(mode, shared)
+      expect((await f.send()).stopReason).toBe('stop')
+      expect(f.gets).toEqual([f.main])
+      expect(f.sends).toEqual([f.main])
+      f.gets.length = f.sends.length = f.asks.length = 0
+      f.refuse()
+      const result = await f.send()
+      expect(result.errorMessage).toBeUndefined()
+      expect(f.sends).toEqual([f.work])
+      expect(f.gets).toEqual([f.main, f.work])
+      await f.listed
+      if (shared) {
+        expect(f.asks).toHaveLength(2)
+        expect(f.asks[1]).toEqual({ accounts: [f.work], warm: undefined })
+      }
+      expect((await f.send()).stopReason).toBe('stop')
+      expect(f.gets).toEqual([f.main, f.work, f.work])
+      expect(f.lists()).toBe(1)
+      f.release()
+    })
+
+    test(`Pi definite vault sign-in loss after a 401 moves once (${routing})`, async () => {
+      const f = await vaultLoginRefusalStream(mode, shared)
+      f.rejectSend(401)
+      expect((await f.send()).errorMessage).toBeUndefined()
+      expect(f.sends).toEqual([f.main, f.work])
+      expect(f.gets).toEqual([f.main, f.main, f.work])
+      f.release()
+    })
+
+    test(`Pi a lone signed-out vault login gives guidance without a list (${routing})`, async () => {
+      const f = await vaultLoginRefusalStream(mode, shared, true)
+      f.refuse()
+      const message =
+        'No vault account can serve this request. Open /claude to see which account needs signing in again.'
+      expect((await f.send()).errorMessage).toBe(message)
+      expect(f.sends).toEqual([])
+      expect(f.gets).toEqual([f.main])
+      await f.listed
+      expect((await f.send()).errorMessage).toBe(message)
+      expect(f.gets).toEqual([f.main])
+      f.release()
+    })
+
+    test(`Pi ambiguous vault refusal keeps the login (${routing})`, async () => {
+      const f = await vaultLoginRefusalStream(mode, shared)
+      f.refuse(new ClaustrumCredentialError('not_found', 'permanent', 'gone'))
+      expect((await f.send()).errorMessage).toBe(
+        'Native custody refused: unavailable',
+      )
+      expect(f.sends).toEqual([])
+      expect(f.gets).toEqual([f.main])
+      await f.listed
+      expect(f.lists()).toBe(1)
+      if (shared) expect(f.asks).toHaveLength(1)
+      f.release()
+    })
+  }
+}
+
 test('refresh_failed: Pi sends with a kept receipt but SDK warm refuses it', async () => {
   const f = await fixture()
   const sent: string[] = []

@@ -888,6 +888,9 @@ export class PiNativeRuntime {
     modelId?: string,
     routingChoice?: RoutingChoice,
     resumeRoutingHold = false,
+    onVaultRefusal?: (
+      code: 'sign-in-required' | 'not-active' | 'record-not-found',
+    ) => void,
   ): Promise<PiNativeAttempt | undefined> {
     // A rotated credential for a send under an accepted routing hold is still
     // that send's login, so it is admitted under the hold like authorize().
@@ -932,7 +935,15 @@ export class PiNativeRuntime {
         retry: decision.retry,
         reason: decision.retry ? 'rotated' : decision.reason,
       })
-      if (!decision.retry) return undefined
+      if (!decision.retry) {
+        if (
+          decision.code === 'sign-in-required' ||
+          decision.code === 'not-active' ||
+          decision.code === 'record-not-found'
+        )
+          onVaultRefusal?.(decision.code)
+        return undefined
+      }
       const { receipt } = decision
       const { accountIdentity, assertedAccountIdentity } = receipt
       if (!accountIdentity || !assertedAccountIdentity) return undefined
