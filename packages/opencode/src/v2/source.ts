@@ -16,6 +16,7 @@ import {
   createQuotaRefusalResponse,
   DEFAULT_REFUSAL_FALLBACK_MODE,
   decideStickyQuotaFailure,
+  describeUsedUpAccounts,
   effectiveRelayTransport,
   extraUsagePollIsFresh,
   foregroundExtraUsagePolicy,
@@ -705,6 +706,7 @@ export function createNativeAnthropicSource(
   // Routing still hears of it, and a saved reset can open its included limit.
   type RemovedLogin = RoutingLogin & {
     readonly passedLimit?: ProvedLimitWindow
+    readonly needsSignIn?: boolean
   }
   const removedLogins = new Map<string, Map<string, RemovedLogin[]>>()
   // A caller that names no request (a keep-warm or Prime send, or a direct
@@ -717,10 +719,16 @@ export function createNativeAnthropicSource(
       ?.some((login) => sameRoutingLogin(login, account)) === true
   const hasRemovals = (chain: RequestChain) =>
     removedLogins.get(chain.sessionID)?.has(chainKey(chain)) === true
+  const provedSignInRefusal = (chain: RequestChain) =>
+    removedLogins
+      .get(chain.sessionID)
+      ?.get(chainKey(chain))
+      ?.some((login) => login.needsSignIn) === true
   const removeLogin = (
     chain: RequestChain,
     account: RoutingLogin,
     passedLimit?: ProvedLimitWindow,
+    needsSignIn = false,
   ) => {
     let chains = removedLogins.get(chain.sessionID)
     if (!chains) {
@@ -737,13 +745,16 @@ export function createNativeAnthropicSource(
       }
     }
     const index = removed.findIndex((login) => sameRoutingLogin(login, account))
-    if (index === -1)
-      removed.push({
-        ...routingLogin(account),
-        ...(passedLimit && { passedLimit }),
-      })
+    const login = {
+      ...routingLogin(account),
+      ...(passedLimit && { passedLimit }),
+      ...((needsSignIn || removed[index]?.needsSignIn) && {
+        needsSignIn: true,
+      }),
+    }
+    if (index === -1) removed.push(login)
     // Any other removal is final.
-    else if (!passedLimit) removed[index] = routingLogin(account)
+    else if (!passedLimit) removed[index] = login
   }
   /** The included limit past which Claude refused this request extra usage. */
   const passedLimitOf = (chain: RequestChain, account: RoutingLogin) =>
@@ -4485,10 +4496,17 @@ export function createNativeAnthropicSource(
             // because they're confirmed out of quota get the plain exhausted
             // refusal instead, unless a sign-in failure explains it.
             if (!(error instanceof NativeVaultNoAccountError)) throw error
-            if (!quotaExplainsRefusal()) {
-              if (input.phase === 'retry') retryRefusals.add(error)
-              throw error
+            // A retry without sign-in evidence must keep Claude's own failure.
+            // A fresh inventory can remove the mark before this retry starts.
+            if (input.phase === 'retry' && provedSignInRefusal(input)) {
+              const refusal = new NativeVaultNoAccountError(
+                describeUsedUpAccounts(exhausted, unreadAccount()),
+                true,
+              )
+              retryRefusals.add(refusal)
+              throw refusal
             }
+            if (!quotaExplainsRefusal()) throw error
             response = exhaustedRefusal()
             reason = 'quota-exhausted'
           }
@@ -5886,7 +5904,12 @@ export function createNativeAnthropicSource(
             result.code === 'not-active' ||
             result.code === 'sign-in-required'
           ) {
-            removeLogin(input, state.account)
+            removeLogin(
+              input,
+              state.account,
+              undefined,
+              result.code === 'sign-in-required',
+            )
             return { reason: 'provider-401', status: 401 }
           }
           return terminal401()

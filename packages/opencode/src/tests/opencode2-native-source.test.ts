@@ -7578,6 +7578,17 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
       expect(f.gets).toEqual([f.main])
     })
 
+    test(`OC2 a 401 with proved sign-in loss and no other login explains sign-in (${routing})`, async () => {
+      const f = await vaultLoginRefusalHost(mode, shared, true)
+      const first = await f.host.send()
+      f.refuse()
+      await f.host.response(first, 401)
+      await expect(f.host.retry(false)).rejects.toThrow(
+        'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+      )
+      expect(f.gets).toEqual([f.main, f.main])
+    })
+
     test(`OC2 an ambiguous vault answer keeps the login (${routing})`, async () => {
       const f = await vaultLoginRefusalHost(mode, shared)
       f.refuse(new ClaustrumCredentialError('not_found', 'permanent', 'gone'))
@@ -10348,13 +10359,13 @@ describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
       const release = Promise.withResolvers<void>()
       cleanups.push(() => release.resolve())
       const events: string[] = []
-      choose.mockImplementation((input) => {
+      choose.mockImplementation((input, ...rest) => {
         events.push(`choose:${input.sessionID}`)
         // Naming the refused account again leaves the retry decision to the
         // host. Retrying on the same account with a newer credential goes
         // through retrySameAccount instead, which asks for an immediate retry.
         if (input.phase === 'retry') return input.rerouteFrom?.accountId
-        return originalChoose(input)
+        return originalChoose(input, ...rest)
       })
       const originalDrop = native.dropChoice?.bind(native)
       const drop = spyOn(native, 'dropChoice').mockImplementation(
@@ -15265,8 +15276,7 @@ describe('OC2 source over actual native services', () => {
   test('a vault credential that now asserts a different account UUID is refused instead of serving under the old identity', async () => {
     const fixture = await vault([7, 8], () => changedIdentity)
     const native = source(fixture.runtime, fixture.paths)
-    expect(await native.chooseAccount(scope)).toBe('main')
-    await expect(native.authorizeAccount(scope, 'main')).rejects.toThrow(
+    await expect(native.chooseAccount(scope)).rejects.toThrow(
       'identity-changed',
     )
     expect(fixture.gets).toHaveLength(1)
@@ -15489,11 +15499,13 @@ test('OpenCode 2 evicts a kept receipt when the adapter ends an abandoned 401 wi
   cleanups.push(() => managed.dispose())
   const { adapter } = managed
   const input = { ...scope, accountId: 'main' }
-  expect(await native.chooseAccount(input)).toBe('main')
   const first = await f.runtime.vault.authorize('main')
   f.client.getScoped = async () => {
     throw Object.assign(new Error('outage'), { code: 'ECONNREFUSED' })
   }
+  expect(await clock.finish(Promise.resolve(native.chooseAccount(input)))).toBe(
+    'main',
+  )
   const headers = await adapter.accountHeaders(input)
   expect(headers.attempt).toBeDefined()
   if (!headers.attempt || typeof headers.attempt !== 'object')
