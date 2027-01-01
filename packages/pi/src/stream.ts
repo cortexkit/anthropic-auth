@@ -562,6 +562,10 @@ function recordPiTriedLogin(
 ) {
   const login = piAttemptLogin(attempt)
   state?.attemptedOAuth?.set(piTriedLoginKey(login), piRoutingLoginKey(login))
+  if (state && attempt.source === 'vault') {
+    state.sentVaultLogins ??= new Map()
+    state.sentVaultLogins.set(piRoutingLoginKey(login), login)
+  }
 }
 
 function piRemovedLoginKeys(
@@ -3861,6 +3865,16 @@ type PiRoutingState = {
   // Keep the sign-in version for paid routing and the account-level routing
   // key for subscription-only retries.
   attemptedOAuth?: Map<string, string>
+  sentVaultLogins?: Map<string, PiRoutingLogin>
+  routingQuestionId?: string
+  startedAt?: number
+  refusedOAuth?: Set<string>
+  refusedLogins?: Set<string>
+  fallbackRefusalHeaders?: Map<
+    string,
+    { identity: string | undefined; headers: Headers }
+  >
+  providerBlockers?: Map<string, StickyQuotaBlocker>
   /**
    * Logins whose extra usage Claude refused in this request, each with the
    * included limit the send went past, if routing has a name for that limit.
@@ -3882,7 +3896,10 @@ type PiRoutingState = {
 }
 
 function newPiRoutingState(): PiRoutingState {
-  return { relay: createRoutingRelay(), attemptedPaid: new Set() }
+  return {
+    relay: createRoutingRelay(),
+    attemptedPaid: new Set(),
+  }
 }
 
 type PiFallbackOptions = {
@@ -3916,6 +3933,8 @@ async function executeWithFallback(
 ): Promise<Response> {
   const routingState = options.routingState ?? newPiRoutingState()
   const hostRequestId = options.hostRequestId ?? randomUUID()
+  routingState.startedAt ??= (options.now ?? Date.now)()
+  routingState.routingQuestionId ??= hostRequestId
   for (;;) {
     try {
       return await chooseAndSend({ ...options, routingState, hostRequestId })
@@ -3929,10 +3948,13 @@ async function executeWithFallback(
         if (routingState.refusedLocalRoutes.has(error.routeId)) throw error
         routingState.refusedLocalRoutes.add(error.routeId)
         routingState.advice = undefined
+        routingState.routingQuestionId = randomUUID()
         continue
       }
       if (
         !(error instanceof PiVaultLoginRefusal) ||
+        options.laneStart ||
+        isPiSdkWarm(options.streamOptions) ||
         (error.code !== 'sign-in-required' && error.code !== 'not-active')
       )
         throw error
@@ -3944,10 +3966,7 @@ async function executeWithFallback(
       // This message still chooses from the remaining logins only.
       refused.set(error.routeId, error.code)
       routingState.advice = undefined
-      options = {
-        ...options,
-        triedLogins: new Set(routingState.attemptedOAuth?.keys()),
-      }
+      routingState.routingQuestionId = randomUUID()
     }
   }
 }
@@ -3962,6 +3981,26 @@ async function chooseAndSend(
   routingState.attemptedOAuth ??= new Map()
   routingState.overageRefused ??= new Map()
   const { attemptedOAuth, attemptedPaid } = routingState
+  const routingWaitLeft = () => {
+    const now = (options.now ?? Date.now)()
+    return Math.max(
+      0,
+      (routingState.startedAt ?? now) + ROUTING_NO_ANSWER_WAIT_MS - now,
+    )
+  }
+  const recoveringVaultLogin = () => !!routingState.refusedVaultRoutes?.size
+  const vaultLoginAlreadySent = (account: PiRoutingLogin) => {
+    if (!recoveringVaultLogin() || !account.accountIdentity) return false
+    for (const login of routingState.sentVaultLogins?.values() ?? []) {
+      if (
+        login.credentialId === account.credentialId &&
+        login.accountIdentity &&
+        sameAccount(login.accountIdentity, account.accountIdentity)
+      )
+        return true
+    }
+    return false
+  }
   options = {
     ...options,
     hostRequestId,
@@ -4161,10 +4200,8 @@ async function chooseAndSend(
       options.streamOptions?.signal,
       options.model.id,
     )
-    return {
+    const withEvidence: NativeAccountSnapshot = {
       ...current,
-      // Quota on a removed login cannot explain why the remaining routes fail.
-      // Keep the sign-in evidence so a terminal refusal can explain it.
       accounts: quotaManager
         .withQuotaErrors(current)
         .accounts.map((account) => {
@@ -4175,10 +4212,19 @@ async function chooseAndSend(
                 state: refusal === 'sign-in-required' ? 'needs_reauth' : 'cold',
               }
             : account
-        })
-        .filter(
-          (account) => account.state === 'needs_reauth' || !wasRemoved(account),
-        ),
+        }),
+    }
+    const usedUp = native.limitedAccounts(withEvidence, options.model.id)
+    return {
+      ...withEvidence,
+      // A removed login's floor is not why this message stopped. An actual
+      // provider limit on that login can still explain when to try again.
+      accounts: withEvidence.accounts.filter(
+        (account) =>
+          account.state === 'needs_reauth' ||
+          !wasRemoved(account) ||
+          usedUp.has(account.id),
+      ),
     }
   }
   const accountView = (id: string) =>
@@ -4207,6 +4253,7 @@ async function chooseAndSend(
       account &&
       !routingState.refusedVaultRoutes?.has(id) &&
       !routingState.refusedLocalRoutes?.has(id) &&
+      !vaultLoginAlreadySent(account) &&
       !wasRemoved(account) &&
       !options.triedLogins?.has(piTriedLoginKey(account)) &&
       nativeReady(account)
@@ -4590,13 +4637,16 @@ async function chooseAndSend(
     )
   }
 
-  const refusedOAuth = new Set<string>()
-  const refusedLogins = new Set<string>()
-  const fallbackRefusalHeaders = new Map<
-    string,
-    { identity: string | undefined; headers: Headers }
-  >()
-  const providerBlockers = new Map<string, StickyQuotaBlocker>()
+  routingState.refusedOAuth ??= new Set()
+  routingState.refusedLogins ??= new Set()
+  routingState.fallbackRefusalHeaders ??= new Map()
+  routingState.providerBlockers ??= new Map()
+  const {
+    refusedOAuth,
+    refusedLogins,
+    fallbackRefusalHeaders,
+    providerBlockers,
+  } = routingState
   const routingMode = getRoutingMode(storage)
   let orderedQuotaRefusal: PiNativeQuotaPolicyRefusal | undefined
   const quotaRefusedRoutes = new Set<string>()
@@ -4872,7 +4922,7 @@ async function chooseAndSend(
           options.model.id,
           routingCandidates(snapshot.accounts),
           {
-            requestId: hostRequestId,
+            requestId: randomUUID(),
             capacityWait: 'wait',
             maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
             signal,
@@ -4997,8 +5047,7 @@ async function chooseAndSend(
       (account) =>
         !routingState.refusedVaultRoutes?.has(account.id) &&
         !routingState.refusedLocalRoutes?.has(account.id) &&
-        (!routingState.refusedVaultRoutes?.size ||
-          !options.triedLogins?.has(piTriedLoginKey(account))) &&
+        !vaultLoginAlreadySent(account) &&
         (!wasRemoved(account) || passedLimitOf(account)),
     )
     return offers.some(
@@ -5044,11 +5093,15 @@ async function chooseAndSend(
         options.model.id,
         candidates,
         {
-          requestId: hostRequestId,
+          requestId: routingState.routingQuestionId ?? hostRequestId,
           step,
           paidCredits: true,
-          capacityWait: 'wait',
-          maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
+          capacityWait: recoveringVaultLogin()
+            ? { maxInRequestMs: routingWaitLeft() }
+            : 'wait',
+          maxNoAnswerWaitMs: recoveringVaultLogin()
+            ? routingWaitLeft()
+            : ROUTING_NO_ANSWER_WAIT_MS,
           waitsForSelection: !routingHasHeldAccount(
             assignment,
             candidates,
@@ -6644,6 +6697,9 @@ export function streamCortexKitAnthropic(
                 )),
           },
           run: () => executeWithFallback(request),
+          isCredentialRefusal: (error) =>
+            error instanceof NativeCustodyError &&
+            (error.code === 'sign-in-required' || error.code === 'not-active'),
           resume: async (hold) => {
             const native = getPiNativeRuntime(storagePath)
             const before = await native.requestView(options?.signal, model.id)
@@ -6659,6 +6715,8 @@ export function streamCortexKitAnthropic(
               throw new Error(
                 'The selected OAuth account changed while waiting.',
               )
+            if (heldAccount?.state === 'needs_reauth')
+              throw new NativeCustodyError('sign-in-required')
             const runtime = await native.service()
             let heldStillBlocked = false
             for (const account of before.accounts) {
@@ -6689,6 +6747,13 @@ export function streamCortexKitAnthropic(
                   heldStillBlocked = true
               } catch (error) {
                 if (options?.signal?.aborted) throw error
+                if (
+                  hold &&
+                  error instanceof NativeCustodyError &&
+                  (error.code === 'sign-in-required' ||
+                    error.code === 'not-active')
+                )
+                  throw error
               }
             }
             options?.signal?.throwIfAborted()

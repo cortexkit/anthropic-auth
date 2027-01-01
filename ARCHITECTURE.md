@@ -135,7 +135,7 @@ Protection values are applied as a complete set. An unusable file keeps last-goo
 - **Vault mode:** stopped-host setup (`opencode-anthropic-auth setup --claustrum`) enrolls the host kind with Claustrum (`anthropic-auth-opencode`, `anthropic-auth-pi`). The enrollment token stays in an owner-only file under `~/.local/state/cortexkit/anthropic-auth/`.
   - **Roster:** the vault runtime discovers a secret-free, UUID-verified account list and keeps it, with relay settings, routing pins and quota, in a separate `anthropic-auth-vault-*.json` namespace. Shared user settings are custody-independent; the old vault settings section remains for rollback and legacy/separate installs.
   - **Receipts:** each send gets a fresh common-auth receipt. A rejected send is retried once on the same account only if the vault proves a newer record version.
-  - **Refused logins:** a definite per-login refusal stops offering that login in memory until a newer inventory or authorization answers for it. Discovery runs in the background without holding up the request. An ambiguous missing record also starts discovery but does not stop offering that login.
+  - **Refused logins:** a definite per-login refusal stops offering that login in memory for up to 60 seconds, or until a newer inventory or authorization answers for it. Discovery runs in the background without holding up the request. An ambiguous missing record also starts discovery but does not stop offering that login. A late refusal from a replaced connection does neither.
   - **Outages:** an unreachable vault never falls back to local credentials.
 - **Hosted mode (Thalamus):** when Thalamus launches the host with `CORTEXKIT_VAULT_HOST=thalamus`, the plugin reads vault accounts through Thalamus's relay (common-auth's `connectVaultHost()`), with no enrollment of its own. The same vault folders, routing pins and Insula quota are used, so a session keeps its account when its host moves under Thalamus. Local accounts never serve, and setup, Connect and Disconnect are refused.
   - **Marker latch:** the marker is read once and fixed for the life of the process (`native-vault-host.ts`). If it ever reads differently, every request is refused until restart, and a synchronous check runs right before each credential is returned, sent or saved.
@@ -147,7 +147,7 @@ Protection values are applied as a complete set. An unusable file keeps last-goo
 
 Modes are `main-first` (default), `fallback-first` and `sticky-balanced` (`routing.ts`). All modes respect the killswitch and per-model scoped quota. A paid API-key route (local mode only) is used only after fresh general OAuth exhaustion is confirmed.
 
-Before a reply has shown output, a definite refusal from the vault lets the existing chooser try other Claude logins. The refused login stays out of that message's choices and is not suggested to shared routing as the login holding the chat's cache. Losing a sign-in does not open a paid key or move a reply that has already shown text.
+Before a reply has shown output, a definite refusal from the vault lets the existing chooser try other Claude logins without restarting the request's wait budget. The refused login and any login that already sent that message stay out of the replacement offer, which is a new question to shared routing. Losing a sign-in does not open a paid key, move a lane start, or move a reply that has already shown text.
 
 `StickySessionRouter` (`sticky-routing.ts`):
 

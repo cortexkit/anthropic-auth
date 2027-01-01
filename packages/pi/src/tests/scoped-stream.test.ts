@@ -5756,6 +5756,7 @@ async function publishVaultRemovalFloor(
   native: PiNativeRuntime,
   routeId: string,
   accountIdentity: string,
+  resetAt?: number,
 ) {
   const runtime = await native.service()
   await runtime.quotaObservations.drain()
@@ -5767,7 +5768,15 @@ async function publishVaultRemovalFloor(
         accountIdentity,
         checkedAt,
         source: 'poll',
-        five_hour: { remainingPercent: 10, usedPercent: 90, checkedAt },
+        five_hour:
+          resetAt === undefined
+            ? { remainingPercent: 10, usedPercent: 90, checkedAt }
+            : {
+                remainingPercent: 0,
+                usedPercent: 100,
+                checkedAt,
+                resetsAt: new Date(resetAt).toISOString(),
+              },
         seven_day: { remainingPercent: 100, usedPercent: 0, checkedAt },
       },
     }),
@@ -5782,6 +5791,20 @@ test('Pi vault quota refusal in main-first ignores the quota floor of a login re
   await publishVaultRemovalFloor(f.native, 'main', routingMain.account_id)
 
   expect((await f.run()).errorMessage).toBe(vaultRemovalMessage)
+  expect(f.routing?.asks()).toHaveLength(1)
+  expect(f.sends).toEqual([routingMain.credential_id])
+})
+
+test('Pi vault quota refusal still names a provider reset on a removed login', async () => {
+  const f = await removeOnlyVaultLogin()
+  f.advance(1_000)
+  await publishVaultRemovalFloor(
+    f.native,
+    'main',
+    routingMain.account_id,
+    Date.now() + 3_600_000,
+  )
+  expect((await f.run()).errorMessage).toMatch(/reset.*\d\d:\d\d UTC/is)
   expect(f.routing?.asks()).toHaveLength(1)
   expect(f.sends).toEqual([routingMain.credential_id])
 })
@@ -6082,6 +6105,7 @@ for (const outcome of [
   'abort',
   'identity-change',
   'still-blocked',
+  'sign-in-refused',
   'pool-resume',
   'pool-abort',
 ] as const) {
@@ -6239,6 +6263,15 @@ for (const outcome of [
         f.rows[0] = row('oauth:anthropic', 'changed-account')
         await runtime.vault.refresh()
       }
+      if (outcome === 'sign-in-refused') {
+        f.client.getScoped = async () => {
+          throw new ClaustrumCredentialError(
+            'needs_reauth',
+            'auth_required',
+            'reauth',
+          )
+        }
+      }
       if (outcome === 'superseded-resume') {
         // Fire the timer at its deadline. The expired refusal must not mask
         // whether the resumed quota check honors a superseded receipt.
@@ -6302,6 +6335,8 @@ for (const outcome of [
     )
     expect(messages.at(-1)).toBeUndefined()
     expect(isRetryableAssistantError(result)).toBe(false)
+    if (outcome === 'sign-in-refused')
+      expect(result.errorMessage).toBe('This Claude login needs a new sign-in.')
   })
 }
 
@@ -9893,6 +9928,7 @@ async function vaultLoginRefusalStream(
   mode: 'main-first' | 'sticky-balanced',
   shared: boolean,
   single = false,
+  qualifyAfterRefusal = false,
 ) {
   const f = await fixture(mode)
   const main = 'oauth:anthropic'
@@ -9902,6 +9938,11 @@ async function vaultLoginRefusalStream(
     f.rows.push(row(work, fixtureAccountIdentity('work')))
     await runtime.vault.refresh()
   }
+  if (qualifyAfterRefusal)
+    await runtime.updateSettings((settings) => ({
+      ...settings,
+      fallbackOn: [503],
+    }))
   const { accounts } = await runtime.read()
   for (const account of accounts) {
     if (account.type !== 'oauth' || !account.accountIdentity) continue
@@ -9924,7 +9965,7 @@ async function vaultLoginRefusalStream(
   f.client.listScoped = async () => {
     lists++
     listed.open()
-    await release.wait
+    if (!qualifyAfterRefusal) await release.wait
     return list()
   }
   const gets: string[] = []
@@ -9932,6 +9973,18 @@ async function vaultLoginRefusalStream(
   let refusal: ClaustrumCredentialError | undefined
   f.client.getScoped = async (input) => {
     gets.push(input.credentialId)
+    if (qualifyAfterRefusal && input.credentialId === work) {
+      f.rows[0] = renamed(
+        f.rows[0],
+        `${fixtureAccountIdentity('main')}:aaaaaaaa-2222-4333-8444-555555555555`,
+      )
+      await runtime.vault.refresh()
+      throw new ClaustrumCredentialError(
+        'needs_reauth',
+        'auth_required',
+        'reauth',
+      )
+    }
     if (input.credentialId === main && refusal) throw refusal
     return get(input)
   }
@@ -9943,16 +9996,19 @@ async function vaultLoginRefusalStream(
     else globals[key] = saved
   })
   const asks: { accounts: string[]; warm: unknown }[] = []
+  const questionIds: string[] = []
   if (!shared) delete globals[key]
   else
     globals[key] = () => ({
       async accountFor(request: {
+        request_id: string
         candidates: {
           accounts: { account_id: string; credential_id: string }[]
         }
         warm_credential?: string
       }) {
         const { accounts } = request.candidates
+        questionIds.push(request.request_id)
         asks.push({
           accounts: accounts.map((candidate) => candidate.credential_id),
           warm: request.warm_credential,
@@ -10013,6 +10069,7 @@ async function vaultLoginRefusalStream(
     gets,
     sends,
     asks,
+    questionIds,
     main,
     work,
     listed: listed.wait,
@@ -10063,7 +10120,7 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
       expect((await f.send()).stopReason).toBe('stop')
       expect(f.gets).toEqual([f.main])
       expect(f.sends).toEqual([f.main])
-      f.gets.length = f.sends.length = f.asks.length = 0
+      f.gets.length = f.sends.length = f.asks.length = f.questionIds.length = 0
       f.refuse()
       const result = await f.send()
       expect(result.errorMessage).toBeUndefined()
@@ -10073,6 +10130,8 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
       if (shared) {
         expect(f.asks).toHaveLength(2)
         expect(f.asks[1]).toEqual({ accounts: [f.work], warm: undefined })
+        expect(f.questionIds).toEqual([expect.any(String), expect.any(String)])
+        expect(f.questionIds[1]).not.toBe(f.questionIds[0])
       }
       expect((await f.send()).stopReason).toBe('stop')
       expect(f.gets).toEqual([f.main, f.work, f.work])
@@ -10160,6 +10219,14 @@ test('Pi a temporary vault refusal does not send on another login', async () => 
   expect(f.gets).toEqual([f.main])
   expect(f.asks).toHaveLength(1)
   expect(f.lists()).toBe(0)
+})
+
+test('Pi does not resend with an earlier login that just gained its organization', async () => {
+  const f = await vaultLoginRefusalStream('main-first', false, false, true)
+  f.rejectSend(503)
+  expect((await f.send()).stopReason).toBe('error')
+  expect(f.sends).toEqual([f.main])
+  expect(f.gets).toEqual([f.main, f.work])
 })
 
 test('refresh_failed: Pi sends with a kept receipt but SDK warm refuses it', async () => {
