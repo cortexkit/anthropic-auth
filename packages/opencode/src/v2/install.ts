@@ -212,12 +212,16 @@ export async function installNativeAnthropic<Q, P>(
   }
   const attemptFinishers = new Map<string, () => void>()
   const responseCleanups = new WeakMap<Request, () => void>()
+  // The installer can release a choice from an earlier hook. Its signal
+  // still names that choice, even when another request is now running.
+  const choiceRequests = new WeakMap<AbortSignal, string>()
   const adapter: typeof native.adapter = {
     ...native.adapter,
     async chooseAccount(input) {
       const retry = retryFor(input)
       const stopped = retry?.request.stop.signal
       const request = requestFinisher.getStore()
+      const requestId = request?.hostRequestId ?? retry?.request.id
       try {
         const choice = await native.adapter.chooseAccount(
           stopped
@@ -228,10 +232,12 @@ export async function installNativeAnthropic<Q, P>(
                   : stopped,
               }
             : input,
-          request?.hostRequestId ?? retry?.request.id,
+          requestId,
           request?.canAnswerLocalLimit,
         )
         if (retry) retry.terminalDelay = terminalPoolDelay(choice)
+        if (typeof choice === 'string' && input.signal && requestId)
+          choiceRequests.set(input.signal, requestId)
         if (request && typeof choice === 'object' && 'rateLimited' in choice)
           request.localReply = true
         return choice
@@ -267,8 +273,13 @@ export async function installNativeAnthropic<Q, P>(
       return native.adapter.retrySameAccount?.(input)
     },
     dropChoice(input) {
-      retryFor(input)
-      return native.adapter.dropChoice?.(input)
+      const retry = retryFor(input)
+      return native.adapter.dropChoice?.(
+        input,
+        (input.signal && choiceRequests.get(input.signal)) ??
+          requestFinisher.getStore()?.hostRequestId ??
+          retry?.request.id,
+      )
     },
     dropSameAccountRetry(input) {
       retryFor(input)

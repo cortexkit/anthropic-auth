@@ -1620,6 +1620,46 @@ async function swappingRuntime() {
   return { ...f, old, fresh, route, swap, accessor }
 }
 
+for (const [code, classification] of [
+  ['needs_reauth', 'auth_required'],
+  ['not_found', 'permanent'],
+] as const) {
+  test(`a replaced vault connection's late ${code} cannot move a request or start discovery`, async () => {
+    const f = await swappingRuntime()
+    await f.runtime.vault.authorize(f.route)
+    const entered = gate()
+    const release = gate()
+    const prototype = claustrum.ClaustrumScopedCustody.prototype
+    const authorize = prototype.authorize
+    let first = true
+    const delayed = spyOn(prototype, 'authorize').mockImplementation(
+      async function (this: claustrum.ClaustrumScopedCustody, ...args) {
+        if (!first) return authorize.apply(this, args)
+        first = false
+        entered.open()
+        await release.wait
+        throw new claustrum.ClaustrumCredentialError(
+          code,
+          classification,
+          'reauth',
+        )
+      },
+    )
+    cleanup.push(() => delayed.mockRestore())
+    const pending = f.runtime.vault.authorize(f.route)
+    const settled = Promise.allSettled([pending])
+    await entered.wait
+    await f.swap()
+    release.open()
+    expect(await settled).toMatchObject([
+      { status: 'rejected', reason: { code: 'unavailable' } },
+    ])
+    expect(f.runtime.vault.hasCredentialRefusals()).toBe(false)
+    expect((await f.runtime.read()).accounts[0]?.state).toBe('active')
+    expect(f.fresh.listScoped).toHaveBeenCalledTimes(1)
+  })
+}
+
 test('a pre-swap 401 is reported through the replacement client without a same-version request retry', async () => {
   const f = await swappingRuntime()
   const served = await f.runtime.vault.authorize(f.route)

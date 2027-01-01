@@ -455,7 +455,6 @@ export interface NativeAnthropicAttemptOutcome extends AttemptOutcome {
  */
 export type AccountChoiceInput = ChooseAccountInput & {
   readonly pinnedAccountId?: string
-  readonly excludedAccountIds?: ReadonlySet<string> | readonly string[]
 }
 
 /**
@@ -483,7 +482,10 @@ export interface NativeAnthropicSource<Q, P> {
     explainNoAccount?: (message: string) => void,
   ) => Promise<ChooseAccountResult> | ChooseAccountResult
   /** Discards one queued choice that the installer will not authorize. */
-  readonly dropChoice?: (input: AccountRequest) => Promise<void> | void
+  readonly dropChoice?: (
+    input: AccountRequest & HookSignal,
+    hostRequestId?: string,
+  ) => Promise<void> | void
   /** Retries a prepared credential or switches relay to direct on the same account. */
   readonly retrySameAccount?: (
     input: SameAccountRetryInput,
@@ -721,7 +723,10 @@ export interface NativeAnthropicAdapter<Q, P> {
       request: AccountRequest & HookSignal,
       hostRequestId?: string,
     ) => Promise<AccountHeadersResult<NativeAnthropicAttemptData<P>>>
-    readonly dropChoice: (input: AccountRequest) => Promise<void> | void
+    readonly dropChoice: (
+      input: AccountRequest & HookSignal,
+      hostRequestId?: string,
+    ) => Promise<void> | void
   }
   /**
    * Drops the session's authorized sends that have not been rewritten yet,
@@ -3380,7 +3385,8 @@ export function createNativeAnthropicAdapter<Q, P>(
           throw refuse(input, noAccountMessage)
         return choice
       }),
-    dropChoice: (input) => source.dropChoice?.(input),
+    dropChoice: (input: AccountRequest & HookSignal, hostRequestId?: string) =>
+      source.dropChoice?.(input, hostRequestId),
     async retrySameAccount(input) {
       if (!source.retrySameAccount) return undefined
       const key = retryKey(input)

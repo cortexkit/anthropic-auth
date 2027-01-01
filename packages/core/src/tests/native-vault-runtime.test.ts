@@ -273,6 +273,34 @@ test('a definite vault refusal marks only that login while one detached list is 
   expect(newLists).toBe(1)
 })
 
+test('a vault refusal expires after sixty seconds even if discovery failed', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  const listed = gate()
+  let lists = 0
+  f.client.listScoped = async () => {
+    lists++
+    listed.open()
+    throw new Error('inventory unavailable')
+  }
+  f.failure(
+    new ClaustrumCredentialError('needs_reauth', 'auth_required', 'reauth'),
+  )
+  await expect(f.runtime.authorize('main')).rejects.toMatchObject({
+    code: 'sign-in-required',
+  })
+  await listed.wait
+  f.failure(undefined)
+  f.clock(now + 59_999)
+  expect((await f.runtime.read())?.rows[0]?.state).toBe('needs_reauth')
+  expect(f.runtime.hasCredentialRefusals()).toBe(true)
+  f.clock(now + 60_000)
+  expect(f.runtime.hasCredentialRefusals()).toBe(false)
+  expect((await f.runtime.read())?.rows[0]?.state).toBe('active')
+  expect(await f.runtime.authorize('main')).toMatchObject({ credentialId: id })
+  expect(lists).toBe(1)
+})
+
 test('a list begun before a refusal cannot clear its mark or replace its discovery', async () => {
   const f = await fixture()
   await f.runtime.refresh()

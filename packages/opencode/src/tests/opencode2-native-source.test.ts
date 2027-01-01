@@ -66,6 +66,7 @@ import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import {
   type AccountHeadersResult,
   AccountLimitError,
+  AccountUnavailableError,
   type LimitSignal,
   type OpenCode2HookContext,
   placeholderSecret,
@@ -2134,6 +2135,45 @@ describe('OC2 shared routing relay', () => {
     await handled
     expect(end.mock.calls).toEqual([[f.input.sessionID, hostRequestId]])
     expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
+  })
+
+  test('an unavailable retry releases its routing reservation before choosing again', async () => {
+    const f = await heldRoutingRetry()
+    const hostRequestId = f.choose.mock.calls.at(-1)?.[1]
+    if (typeof hostRequestId !== 'string') throw new Error('No request ID')
+    const owner = { ...f.input, hostRequestId }
+    f.advance(f.delay + 1)
+    expect((await f.native.authorizeAccount(owner, 'main'))?.route).toBe(
+      'oauth',
+    )
+
+    const authorize = spyOn(f.native, 'authorizeAccount').mockRejectedValueOnce(
+      new AccountUnavailableError('This Claude login needs a new sign-in.'),
+    )
+    const drop = f.native.dropChoice?.bind(f.native)
+    if (!drop) throw new Error('No release callback')
+    let afterDrop: Awaited<
+      ReturnType<typeof f.native.authorizeAccount>
+    > | null = null
+    const released = spyOn(f.native, 'dropChoice').mockImplementation(
+      async (...args) => {
+        await drop(...args)
+        // The vault has not marked the fixture login: only the released hold
+        // can explain why the same request no longer gets past its quota.
+        afterDrop = await f.native.authorizeAccount(owner, 'main')
+      },
+    )
+    cleanups.push(() => {
+      authorize.mockRestore()
+      released.mockRestore()
+    })
+    f.script(workLogin)
+    expect((await f.send()).headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+    )
+    expect(released).toHaveBeenCalledTimes(1)
+    expect(afterDrop).toBeUndefined()
+    expectOffers(f.asks.at(-1), [workLogin])
   })
 
   test.each(['another agent', 'a new request'] as const)(
@@ -6715,7 +6755,6 @@ async function vaultWithFallback(
   }))
   return {
     paths,
-    env,
     runtime,
     client,
     discoveries: () => discoveries,
@@ -7436,13 +7475,35 @@ async function vaultLoginRefusalHost(
   shared: boolean,
   single = false,
   spare = false,
+  workUsedUp = false,
 ) {
-  const f = await vaultWithFallback(false, { mode, spare })
+  const f = await vaultWithFallback(workUsedUp, { mode, spare })
   const main = 'oauth:anthropic'
   const work = 'oauth:anthropic:work'
   if (single) {
     f.removeCredential(work)
     await f.runtime.vault.refresh()
+  }
+  if (workUsedUp) {
+    const snapshot = await f.runtime.read()
+    const account = snapshot.accounts.find((row) => row.credentialId === work)
+    if (!account?.accountIdentity) throw new Error('Missing work login')
+    const receipt = await f.runtime.authorizeVault(account.id)
+    const checkedAt = Date.now()
+    await f.runtime.vault.publish(receipt, {
+      quota: {
+        accountIdentity: account.accountIdentity,
+        checkedAt,
+        source: 'poll',
+        five_hour: { remainingPercent: 80, usedPercent: 20, checkedAt },
+        seven_day: {
+          remainingPercent: 0,
+          usedPercent: 100,
+          checkedAt,
+          resetsAt: new Date(checkedAt + 3_600_000).toISOString(),
+        },
+      },
+    })
   }
   const listed = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
@@ -7465,8 +7526,10 @@ async function vaultLoginRefusalHost(
     return get(input)
   }
   const asks: { accounts: string[]; warm: unknown }[] = []
+  const questionIds: unknown[] = []
   if (shared)
     waitRecorder((request) => {
+      questionIds.push(request.request_id)
       const { accounts } = request.candidates as {
         accounts: { account_id: string; credential_id: string }[]
       }
@@ -7480,10 +7543,13 @@ async function vaultLoginRefusalHost(
         accounts[0]
       )
     })
-  const host = await retryHost(source(f.runtime, f.paths))
+  const native = source(f.runtime, f.paths)
+  const host = await retryHost(native)
   return {
     host,
+    native,
     asks,
+    questionIds,
     gets,
     main,
     work,
@@ -7505,13 +7571,13 @@ async function vaultLoginRefusalHost(
 for (const mode of ['main-first', 'sticky-balanced'] as const) {
   for (const shared of [false, true]) {
     const routing = `${mode}, ${shared ? 'shared' : 'local choice'}`
-    test(`OC2 pre-send vault sign-in loss changes the choice (${routing})`, async () => {
+    test(`OC2 headers sign-in loss moves before sending that message (${routing})`, async () => {
       const f = await vaultLoginRefusalHost(mode, shared)
       expect((await f.host.send()).headers.get('authorization')).toBe(
         `Bearer sk-ant-oat01-${f.main}`,
       )
       expect(f.gets).toEqual([f.main])
-      f.gets.length = f.asks.length = 0
+      f.gets.length = f.asks.length = f.questionIds.length = 0
       f.refuse()
       expect((await f.host.send()).headers.get('authorization')).toBe(
         `Bearer sk-ant-oat01-${f.work}`,
@@ -7520,7 +7586,10 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
       await f.listed
       if (shared) {
         expect(f.asks).toHaveLength(2)
+        expect(f.asks[0]?.accounts).toEqual([f.main, f.work])
         expect(f.asks[1]).toEqual({ accounts: [f.work], warm: undefined })
+        expect(f.questionIds).toEqual([expect.any(String), expect.any(String)])
+        expect(f.questionIds[1]).not.toBe(f.questionIds[0])
       }
       expect(f.lists()).toBe(1)
     })
@@ -7538,6 +7607,12 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
         `Bearer sk-ant-oat01-${f.work}`,
       )
       expect(f.gets).toEqual([f.main, f.main, f.work])
+      if (shared) {
+        expect(f.questionIds).toHaveLength(2)
+        expect(f.questionIds[0]).toBeDefined()
+        expect(f.questionIds[1]).toBeDefined()
+        expect(f.questionIds[1]).not.toBe(f.questionIds[0])
+      }
     })
 
     test(`OC2 vault not_found after a 401 preserves the existing fallback (${routing})`, async () => {
@@ -7631,18 +7706,39 @@ test('OC2 a temporary vault refusal does not select another login', async () => 
   expect(f.lists()).toBe(0)
 })
 
-test('OC2 a committed retry whose login signs out before headers does not choose again', async () => {
+test('OC2 a signed-out login beside a used-up login still explains the reset', async () => {
+  const f = await vaultLoginRefusalHost('main-first', false, false, false, true)
+  f.refuse()
+  await expect(f.host.send()).rejects.toThrow(
+    /signing in again.*weekly.*\d\d:\d\d UTC/is,
+  )
+  expect(f.gets).toEqual([f.main])
+})
+
+test('OC2 committed retry releases the signed-out choice before selecting another login', async () => {
   const f = await vaultLoginRefusalHost('main-first', true, false, true)
+  const choose = spyOn(f.native, 'chooseAccount')
+  const drop = spyOn(f.native, 'dropChoice')
   const first = await f.host.send()
   f.refuse()
   await f.host.response(first, 401)
   expect(await f.host.retry(false)).toEqual({ retry: true, delay: 0 })
   f.refuse(undefined, f.work)
-  await expect(f.host.send()).rejects.toThrow(
-    'This Claude login needs a new sign-in.',
+  const spare = 'oauth:anthropic:spare'
+  expect((await f.host.send()).headers.get('authorization')).toBe(
+    `Bearer sk-ant-oat01-${spare}`,
   )
-  expect(f.gets).toEqual([f.main, f.main, f.work])
-  expect(f.asks.at(-1)?.accounts).toContain('oauth:anthropic:spare')
+  expect(f.gets).toEqual([f.main, f.main, f.work, spare])
+  expect(drop).toHaveBeenCalledTimes(1)
+  const retryChoice = choose.mock.calls.find(
+    ([input]) => input.phase === 'retry',
+  )
+  expect(retryChoice?.[1]).toEqual(expect.any(String))
+  expect(drop.mock.calls[0]).toMatchObject([
+    { phase: 'retry' },
+    retryChoice?.[1],
+  ])
+  expect(f.asks.at(-1)).toEqual({ accounts: [spare], warm: undefined })
 })
 
 test('OC2 a cut reply on a newly signed-out vault login ends on that login', async () => {
@@ -7663,52 +7759,35 @@ test('OC2 a cut reply on a newly signed-out vault login ends on that login', asy
   expect(f.gets).toEqual([f.main, f.main])
 })
 
-for (const reconnect of [false, true]) {
-  test(`OC2 ${reconnect ? 're-reads after reconnecting' : 'refuses a receipt after disconnecting'} between choice and headers`, async () => {
-    const f = await vaultWithFallback(false, { mode: 'main-first' })
-    const native = source(f.runtime, f.paths)
-    const clientRead = f.client.getScoped
-    let reads = 0
-    f.client.getScoped = async (input) => {
-      const received = await clientRead(input)
-      return { ...received, material: `sk-ant-oat01-receipt-${++reads}` }
-    }
-    expect(await native.chooseAccount({ ...scope, phase: 'request' })).toBe(
-      'main',
-    )
-    expect(reads).toBe(1)
-    const tokenPath = f.env.OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE
-    const saved = await readFile(tokenPath)
-    const callbacks = nativeEnrollmentCallbacks(f.env)
-    const assertReceiptCurrent = f.runtime.vault.assertReceiptCurrent.bind(
-      f.runtime.vault,
-    )
-    const fence = spyOn(
-      f.runtime.vault,
-      'assertReceiptCurrent',
-    ).mockImplementation(async (receipt, signal) => {
-      expect(await callbacks.disconnectVault()).toBe('disconnected')
-      if (reconnect) await writeFile(tokenPath, saved, { mode: 0o600 })
-      return assertReceiptCurrent(receipt, signal)
-    })
-    try {
-      if (reconnect) {
-        expect(await native.authorizeAccount(scope, 'main')).toMatchObject({
-          accessToken: 'sk-ant-oat01-receipt-2',
-        })
-        expect(reads).toBe(2)
-      } else {
-        await expect(
-          native.authorizeAccount(scope, 'main'),
-        ).rejects.toMatchObject({ code: 'route-unavailable' })
-        expect(reads).toBe(1)
-      }
-      expect(fence).toHaveBeenCalledTimes(1)
-    } finally {
-      fence.mockRestore()
-    }
+test('OC2 lane start stops on its signed-out vault login', async () => {
+  const f = await vaultWithFallback(false, { mode: 'main-first' })
+  const wire = createNativeWirePolicy()
+  const native = createNativeAnthropicSource({
+    runtime: f.runtime,
+    paths: f.paths,
+    isLaneStart: wire.isLaneStart,
+    requestOptions: wire.requestOptions,
   })
-}
+  cleanups.push(() => native.close())
+  const host = await retryHost(native, { wire })
+  const get = f.client.getScoped
+  const gets: string[] = []
+  f.client.getScoped = async (input) => {
+    gets.push(input.credentialId)
+    if (input.credentialId === 'oauth:anthropic')
+      throw new ClaustrumCredentialError(
+        'needs_reauth',
+        'auth_required',
+        'reauth',
+      )
+    return get(input)
+  }
+  await host.observe([contextText('user', LANE_START_TEXT, 'msg_lane')])
+  await expect(host.send()).rejects.toThrow(
+    'This Claude login needs a new sign-in.',
+  )
+  expect(gets).toEqual(['oauth:anthropic'])
+})
 
 test('refresh_failed: OC2 sends with a kept receipt but lane start refuses it', async () => {
   const f = await vault([7])
@@ -10359,13 +10438,13 @@ describe('OC2 installed retry contract (requires common-auth 0.30.0)', () => {
       const release = Promise.withResolvers<void>()
       cleanups.push(() => release.resolve())
       const events: string[] = []
-      choose.mockImplementation((input, ...rest) => {
+      choose.mockImplementation((input) => {
         events.push(`choose:${input.sessionID}`)
         // Naming the refused account again leaves the retry decision to the
         // host. Retrying on the same account with a newer credential goes
         // through retrySameAccount instead, which asks for an immediate retry.
         if (input.phase === 'retry') return input.rerouteFrom?.accountId
-        return originalChoose(input, ...rest)
+        return originalChoose(input)
       })
       const originalDrop = native.dropChoice?.bind(native)
       const drop = spyOn(native, 'dropChoice').mockImplementation(
@@ -15276,7 +15355,8 @@ describe('OC2 source over actual native services', () => {
   test('a vault credential that now asserts a different account UUID is refused instead of serving under the old identity', async () => {
     const fixture = await vault([7, 8], () => changedIdentity)
     const native = source(fixture.runtime, fixture.paths)
-    await expect(native.chooseAccount(scope)).rejects.toThrow(
+    expect(await native.chooseAccount(scope)).toBe('main')
+    await expect(native.authorizeAccount(scope, 'main')).rejects.toThrow(
       'identity-changed',
     )
     expect(fixture.gets).toHaveLength(1)
@@ -15499,13 +15579,11 @@ test('OpenCode 2 evicts a kept receipt when the adapter ends an abandoned 401 wi
   cleanups.push(() => managed.dispose())
   const { adapter } = managed
   const input = { ...scope, accountId: 'main' }
+  expect(await native.chooseAccount(input)).toBe('main')
   const first = await f.runtime.vault.authorize('main')
   f.client.getScoped = async () => {
     throw Object.assign(new Error('outage'), { code: 'ECONNREFUSED' })
   }
-  expect(await clock.finish(Promise.resolve(native.chooseAccount(input)))).toBe(
-    'main',
-  )
   const headers = await adapter.accountHeaders(input)
   expect(headers.attempt).toBeDefined()
   if (!headers.attempt || typeof headers.attempt !== 'object')
