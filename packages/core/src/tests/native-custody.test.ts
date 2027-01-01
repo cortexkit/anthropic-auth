@@ -51,7 +51,10 @@ export type ClientParity = Assert<Same<NativeCustodyClient, CommonAuthClient>>
 export type ErrorParity = Assert<
   Same<
     NativeCustodyErrorCode,
-    ClaustrumConsumerFailureKind | 'vault-unreachable'
+    | ClaustrumConsumerFailureKind
+    | 'vault-unreachable'
+    | 'sign-in-required'
+    | 'record-not-found'
   >
 >
 export type InventoryParity = Assert<
@@ -165,6 +168,7 @@ function fixture(options: Partial<NativeCustodyOptions> = {}) {
 async function refusal(
   pending: Promise<unknown>,
   code: NativeCustodyErrorCode,
+  message = `Native custody refused: ${code}`,
 ) {
   const error = await pending.then(
     () => undefined,
@@ -172,9 +176,7 @@ async function refusal(
   )
   expect(error).toBeInstanceOf(NativeCustodyError)
   expect((error as NativeCustodyError).code).toBe(code)
-  expect((error as NativeCustodyError).message).toBe(
-    `Native custody refused: ${code}`,
-  )
+  expect((error as NativeCustodyError).message).toBe(message)
   return error as NativeCustodyError
 }
 
@@ -369,7 +371,7 @@ describe('historical custody controls (12 B1 + 1 migration)', () => {
       new ClaustrumCredentialError('refresh_failed', 'transient', 'retry'),
     )
     const plain = await refusal(
-      new ClaustrumCredentialError('not_found', 'permanent', 'reauth'),
+      new ClaustrumCredentialError('grant_denied', 'permanent', 'gone'),
     )
     if (!(marked instanceof NativeCustodyError)) throw new Error('No refusal')
     if (!(plain instanceof NativeCustodyError)) throw new Error('No refusal')
@@ -888,6 +890,67 @@ export type ErrorTestCoverage = Assert<
 >
 
 describe('closed redacted error and logger boundary', () => {
+  test.each([
+    ['needs_reauth', 'auth_required', 'reauth', 'sign-in-required'],
+    ['needs_reauth', 'permanent', 'gone', 'unavailable'],
+    ['corrupt', 'permanent', 'gone', 'not-active'],
+    ['federation_setup_invalid', 'permanent', 'gone', 'not-active'],
+    ['corrupt', 'transient', 'retry', 'unavailable'],
+    ['not_found', 'permanent', 'gone', 'record-not-found'],
+    ['disabled', 'permanent', 'gone', 'unavailable'],
+    ['declined', 'permanent', 'gone', 'unavailable'],
+    ['not_found', 'transient', 'retry', 'unavailable'],
+    ['not_found', 'auth_required', 'reauth', 'unavailable'],
+    ['auth_required', 'transient', 'retry', 'unavailable'],
+    ['disabled', 'transient', 'retry', 'unavailable'],
+    ['declined', 'transient', 'retry', 'unavailable'],
+    ['enrollment_revoked', 'permanent', 'gone', 'unavailable'],
+    ['enrollment_revoked', 'auth_required', 'reauth', 'unavailable'],
+    ['enrollment_invalid', 'permanent', 'gone', 'unavailable'],
+    ['grant_denied', 'permanent', 'gone', 'unavailable'],
+    ['credential_unavailable', 'permanent', 'gone', 'unavailable'],
+    ['identity_changed', 'permanent', 'gone', 'unavailable'],
+    ['decode_failed', 'permanent', 'gone', 'unavailable'],
+    ['ttl_unsatisfiable', 'permanent', 'gone', 'unavailable'],
+    ['context_overflow', 'context_overflow', 'reduce_and_retry', 'unavailable'],
+    ['unknown', 'permanent', 'gone', 'unavailable'],
+  ] as const)(
+    'maps per-login vault answer %s (%s)',
+    async (code, kind, action, expected) => {
+      const f = fixture()
+      const raw = new ClaustrumCredentialError(code, kind, action)
+      raw.message = `sensitive vault detail ${bearer}`
+      Object.assign(raw, { cause: new Error(bearer), data: { bearer } })
+      f.client.getScoped = async () => {
+        throw raw
+      }
+      const error = await refusal(
+        f.custody.authorize(identity),
+        expected,
+        expected === 'sign-in-required'
+          ? 'This Claude login needs a new sign-in.'
+          : expected === 'record-not-found'
+            ? 'Native custody refused: unavailable'
+            : undefined,
+      )
+      expect(Object.keys(error).sort()).toEqual(['code', 'name'])
+      expect(error).not.toHaveProperty('cause')
+      expect(error).not.toHaveProperty('data')
+    },
+  )
+
+  test('a refused listing is not a per-login refusal', async () => {
+    const f = fixture()
+    f.client.listScoped = async () => {
+      throw new ClaustrumCredentialError(
+        'needs_reauth',
+        'auth_required',
+        'reauth',
+      )
+    }
+    await refusal(f.custody.discover(), 'unavailable')
+  })
+
   test.each([...consumerKinds])(
     'maps consumer kind %s to its own native code',
     async (kind) => {

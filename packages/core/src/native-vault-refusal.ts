@@ -19,7 +19,7 @@ import {
 } from './sticky-routing.ts'
 import { unreadUsage } from './unread-logins.ts'
 
-/** Preserve authentication precedence, then explain the shared policy's exclusions. */
+/** Explain why none of the vault accounts can serve. */
 export function createNativeVaultNoRouteResponse(input: {
   snapshot: NativeAccountSnapshot
   modelId?: string
@@ -48,15 +48,19 @@ export function createNativeVaultNoRouteResponse(input: {
   const accounts = snapshot.accounts.filter(
     (account) => account.type === 'oauth',
   )
-  // As in local sticky routing, a sign-in failure takes precedence over quota.
-  // When the accounts that are signed in are used up, the message says so too.
-  if (
-    accounts.some(
-      (account) => account.enabled && account.state === 'needs_reauth',
-    )
+  const needsSignIn = accounts.some(
+    (account) => account.enabled && account.state === 'needs_reauth',
   )
+  // An account already at its usage limit keeps its reset explanation even
+  // when another account has signed out. A user's minimum remaining quota
+  // does not show that the account reached its usage limit.
+  const hasKnownReset =
+    input.fallbackToProviderExhaustion &&
+    input.providerBlockers?.some(({ resetAt }) => Number.isFinite(resetAt))
+  if (needsSignIn && !hasKnownReset)
     throw new NativeVaultNoAccountError(
       describeUsedUpAccounts(input.providerBlockers ?? [], !!unread),
+      true,
     )
   const active = accounts.filter(nativeAccountCanServe)
   const limits = new Set<NativeQuotaPolicyLimit>()
@@ -105,7 +109,7 @@ export function createNativeVaultNoRouteResponse(input: {
           input.providerBlockers.length >= active.length &&
           input.providerBlockers.every((blocker) => blocker.provedBy),
       })
-    throw new NativeVaultNoAccountError()
+    throw new NativeVaultNoAccountError(undefined, needsSignIn)
   }
   return createStickyNoRouteResponse({
     routeQuotas: active.flatMap((account) =>

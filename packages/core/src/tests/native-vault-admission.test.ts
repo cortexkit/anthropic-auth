@@ -25,6 +25,7 @@ test('vault admission refuses enabled needs-sign-in inventory until an active ac
     read: async () => snapshot,
     vault: {
       read: async () => roster,
+      hasCredentialRefusals: () => false,
       refresh: async () => {
         refreshes++
         return roster

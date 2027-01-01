@@ -45,17 +45,21 @@ function snapshot(accounts = [account()]): NativeAccountSnapshot {
   }
 }
 
-for (const state of ['needs_reauth', 'declined', 'disabled']) {
-  test(`vault no-route keeps the sign-in refusal for all ${state} accounts`, () => {
+for (const state of ['needs_reauth', 'declined', 'disabled', 'cold']) {
+  test(`vault no-route describes only what is known for ${state} accounts`, () => {
     expect(() =>
       createNativeVaultNoRouteResponse({
         snapshot: snapshot([account('main', state)]),
       }),
-    ).toThrow(NATIVE_VAULT_NO_ACCOUNT_MESSAGE)
+    ).toThrow(
+      state === 'needs_reauth'
+        ? NATIVE_VAULT_NO_ACCOUNT_MESSAGE
+        : 'No vault account can serve this request. Open /claude to see why.',
+    )
   })
 }
 
-test('vault no-route keeps the sign-in refusal for empty and user-disabled vaults', () => {
+test('vault no-route does not blame sign-in for empty and user-disabled vaults', () => {
   expect(() =>
     createNativeVaultNoRouteResponse({ snapshot: snapshot([]) }),
   ).toThrow(NativeVaultNoAccountError)
@@ -87,7 +91,7 @@ test('vault disabled and declined accounts do not hide an active account quota r
   })
 })
 
-test('vault provider-only stop lists exhausted windows without hiding sign-in problems', async () => {
+test('vault provider-only stop lists exhausted windows even with a signed-out login', async () => {
   const view = snapshot()
   view.policyStorage.quota = {
     minimumRemaining: { five_hour: 0, seven_day: 0 },
@@ -117,15 +121,15 @@ test('vault provider-only stop lists exhausted windows without hiding sign-in pr
     'Provider limits on other accounts (quota settings cannot raise these): 5-hour, weekly.',
   )
   expect(body.error.message).not.toContain('your quota floor')
-  expect(() =>
-    createNativeVaultNoRouteResponse({
-      ...input,
-      snapshot: {
-        ...view,
-        accounts: [...view.accounts, account('signed-out', 'needs_reauth')],
-      },
-    }),
-  ).toThrow(NativeVaultNoAccountError)
+  const mixed = createNativeVaultNoRouteResponse({
+    ...input,
+    snapshot: {
+      ...view,
+      accounts: [...view.accounts, account('signed-out', 'needs_reauth')],
+    },
+  })
+  expect(mixed.status).toBe(429)
+  expect(await mixed.json()).toEqual(body)
 })
 
 test('vault refusal names and waits for the known reset of a used-up login without a complete reading', async () => {

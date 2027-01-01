@@ -217,6 +217,186 @@ async function fixture(outageWait = false) {
   }
 }
 
+test('a definite vault refusal marks only that login while one detached list is pending', async () => {
+  const f = await fixture()
+  const work = { ...listed, id: 'oauth:anthropic:work', accountId: uuid2 }
+  f.rows([listed, work])
+  const roster = await f.runtime.refresh()
+  const workRoute = roster?.rows.find((row) => row.credentialId === work.id)
+  if (!workRoute) throw new Error('Missing second login')
+  const listing = gate()
+  const release = gate()
+  const list = f.client.listScoped
+  let newLists = 0
+  f.client.listScoped = async () => {
+    newLists++
+    listing.open()
+    await release.wait
+    return list()
+  }
+  const get = f.client.getScoped
+  f.client.getScoped = async (input) => {
+    if (input.credentialId === id)
+      throw new ClaustrumCredentialError(
+        'needs_reauth',
+        'auth_required',
+        'reauth',
+      )
+    return get(input)
+  }
+  const results = await Promise.allSettled([
+    f.runtime.authorize('main'),
+    f.runtime.authorize('main'),
+  ])
+  expect(results).toMatchObject([
+    { status: 'rejected', reason: { code: 'sign-in-required' } },
+    { status: 'rejected', reason: { code: 'sign-in-required' } },
+  ])
+  await listing.wait
+  const stateOfMain = async () =>
+    (await f.runtime.read())?.rows.find((row) => row.credentialId === id)?.state
+  expect(await stateOfMain()).toBe('needs_reauth')
+  expect(
+    (await readVaultRoster(f.vaultPaths.roster))?.rows.find(
+      (row) => row.credentialId === id,
+    )?.state,
+  ).toBe('active')
+  expect(await f.runtime.authorize(workRoute.routeId)).toMatchObject({
+    credentialId: work.id,
+  })
+  expect(newLists).toBe(1)
+  const discovery = f.runtime.refresh()
+  trackDetached(discovery)
+  release.open()
+  await discovery
+  expect(await stateOfMain()).toBe('active')
+  expect(newLists).toBe(1)
+})
+
+test('a list begun before a refusal cannot clear its mark or replace its discovery', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  const oldList = gate()
+  const oldDone = gate()
+  const newList = gate()
+  const newDone = gate()
+  const list = f.client.listScoped
+  let newLists = 0
+  f.client.listScoped = async () => {
+    if (++newLists === 1) {
+      oldList.open()
+      await oldDone.wait
+    } else {
+      newList.open()
+      await newDone.wait
+    }
+    return list()
+  }
+  const old = f.runtime.refresh()
+  trackDetached(old)
+  await oldList.wait
+  f.failure(new ClaustrumCredentialError('corrupt', 'permanent', 'gone'))
+  await expect(f.runtime.authorize('main')).rejects.toMatchObject({
+    code: 'not-active',
+  })
+  oldDone.open()
+  await old
+  expect((await f.runtime.read())?.rows[0]?.state).toBe('cold')
+  await newList.wait
+  const current = f.runtime.refresh()
+  trackDetached(current)
+  newDone.open()
+  await current
+  expect((await f.runtime.read())?.rows[0]?.state).toBe('active')
+  expect(newLists).toBe(2)
+})
+
+test('vault 401 reauthorization passes on the definite sign-in refusal', async () => {
+  const f = await fixture()
+  const served = await f.runtime.authorize('main')
+  f.failure(
+    new ClaustrumCredentialError('needs_reauth', 'auth_required', 'reauth'),
+  )
+  expect(await f.runtime.prepareRetry(served)).toEqual({
+    retry: false,
+    reason: 'reauthorize-failed',
+    code: 'sign-in-required',
+  })
+})
+
+test('only an authorization started after the vault refusal can clear its mark', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  const oldRead = gate()
+  const finishOld = gate()
+  const listStarted = gate()
+  const finishList = gate()
+  const get = f.client.getScoped
+  const list = f.client.listScoped
+  f.client.listScoped = async () => {
+    listStarted.open()
+    await finishList.wait
+    return list()
+  }
+  let reads = 0
+  f.client.getScoped = async (input) => {
+    if (++reads === 1) {
+      oldRead.open()
+      await finishOld.wait
+    } else if (reads === 2) {
+      throw new ClaustrumCredentialError(
+        'needs_reauth',
+        'auth_required',
+        'reauth',
+      )
+    }
+    return get(input)
+  }
+  const earlier = f.runtime.authorize('main').catch((error: unknown) => error)
+  trackDetached(earlier)
+  await oldRead.wait
+  await expect(f.runtime.authorize('main')).rejects.toMatchObject({
+    code: 'sign-in-required',
+  })
+  await listStarted.wait
+  finishOld.open()
+  expect(await earlier).toMatchObject({ code: 'sign-in-required' })
+  expect((await f.runtime.read())?.rows[0]?.state).toBe('needs_reauth')
+  expect(await f.runtime.authorize('main')).toMatchObject({ credentialId: id })
+  expect((await f.runtime.read())?.rows[0]?.state).toBe('active')
+  finishList.open()
+})
+
+test('ambiguous not-found vault refusals share a discovery but do not mark the login', async () => {
+  const f = await fixture()
+  await f.runtime.refresh()
+  const listing = gate()
+  const release = gate()
+  const list = f.client.listScoped
+  let newLists = 0
+  f.client.listScoped = async () => {
+    newLists++
+    listing.open()
+    await release.wait
+    return list()
+  }
+  f.failure(new ClaustrumCredentialError('not_found', 'permanent', 'gone'))
+  for (let request = 0; request < 2; request++) {
+    await expect(f.runtime.authorize('main')).rejects.toMatchObject({
+      code: 'record-not-found',
+      message: 'Native custody refused: unavailable',
+    })
+  }
+  await listing.wait
+  expect((await f.runtime.read())?.rows[0]?.state).toBe('active')
+  const discovery = f.runtime.refresh()
+  trackDetached(discovery)
+  release.open()
+  await discovery
+  expect(f.counts.gets).toBe(2)
+  expect(newLists).toBe(1)
+})
+
 test('refresh_failed: first vault authorization recovers on a fresh read', async () => {
   const f = await fixture(true)
   const get = f.client.getScoped
