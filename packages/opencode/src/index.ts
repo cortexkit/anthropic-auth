@@ -2175,8 +2175,7 @@ const anthropicAuthPlugin = async (
     }
   }
 
-  type VaultLoginRefusalCode =
-    'not-active' | 'sign-in-required' | 'record-not-found'
+  type VaultLoginRefusalCode = 'not-active' | 'sign-in-required'
   class VaultLoginRefusal extends NativeCustodyError {
     constructor(
       readonly routeId: string,
@@ -2189,11 +2188,7 @@ const anthropicAuthPlugin = async (
   const vaultSends = new WeakMap<Set<string>, Set<string>>()
 
   function isVaultLoginRefusal(code: unknown): code is VaultLoginRefusalCode {
-    return (
-      code === 'not-active' ||
-      code === 'sign-in-required' ||
-      code === 'record-not-found'
-    )
+    return code === 'not-active' || code === 'sign-in-required'
   }
   class NativeCredentialChangedError extends Error {
     override readonly name = 'NativeCredentialChangedError'
@@ -10724,9 +10719,11 @@ const anthropicAuthPlugin = async (
                     choseAgain = true
                     continue
                   }
+                  // A lane start prepares the chat's cache on its chosen login only.
                   if (
                     !(error instanceof VaultLoginRefusal) ||
-                    error.code === 'record-not-found' ||
+                    mergeHeaders(input, init).get(LANE_START_REQUEST_HEADER) ===
+                      '1' ||
                     vaultOmissions.has(error.routeId) ||
                     !isReplayableRequest(input, init?.body)
                   )

@@ -91,7 +91,7 @@ test('vault disabled and declined accounts do not hide an active account quota r
   })
 })
 
-test('vault provider-only stop lists exhausted windows even with a signed-out login', async () => {
+test('vault provider-only stop lists exhausted windows without hiding sign-in problems', async () => {
   const view = snapshot()
   view.policyStorage.quota = {
     minimumRemaining: { five_hour: 0, seven_day: 0 },
@@ -121,15 +121,18 @@ test('vault provider-only stop lists exhausted windows even with a signed-out lo
     'Provider limits on other accounts (quota settings cannot raise these): 5-hour, weekly.',
   )
   expect(body.error.message).not.toContain('your quota floor')
-  const mixed = createNativeVaultNoRouteResponse({
-    ...input,
-    snapshot: {
-      ...view,
-      accounts: [...view.accounts, account('signed-out', 'needs_reauth')],
-    },
-  })
-  expect(mixed.status).toBe(429)
-  expect(await mixed.json()).toEqual(body)
+  const mixed = () =>
+    createNativeVaultNoRouteResponse({
+      ...input,
+      snapshot: {
+        ...view,
+        accounts: [...view.accounts, account('signed-out', 'needs_reauth')],
+      },
+    })
+  expect(mixed).toThrow(NativeVaultNoAccountError)
+  expect(mixed).toThrow(
+    /needs signing in again\. .*earliest reset is \d\d:\d\d UTC/,
+  )
 })
 
 test('vault refusal names and waits for the known reset of a used-up login without a complete reading', async () => {

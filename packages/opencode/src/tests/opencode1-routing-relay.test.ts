@@ -8,6 +8,7 @@ import {
   sessionCacheActivity,
   tokenFingerprint,
 } from '@cortexkit/anthropic-auth-core'
+import { ClaustrumCredentialError } from '@cortexkit/claustrum-client'
 import { LANE_START_REQUEST_HEADER } from '../lane-start'
 import {
   BILLING_REQUEST_KIND_HEADER,
@@ -1918,6 +1919,7 @@ describe('OC1 shared routing relay', () => {
       settings: Parameters<typeof createFallbackStorage>[0] = {},
     ) {
       let withheld = false
+      let failure: unknown = new NativeCustodyError('unavailable')
       let usageFails = false
       const usageChecks: Array<string | null> = []
       // Installed first, so that every part of the plugin reads this clock.
@@ -1944,7 +1946,7 @@ describe('OC1 shared routing relay', () => {
           if (withheld && credentialId === work.credential_id) {
             refused++
             onRefusal?.()
-            throw new NativeCustodyError('unavailable')
+            throw failure
           }
           return {
             credentialId,
@@ -2027,8 +2029,9 @@ describe('OC1 shared routing relay', () => {
       return {
         sends,
         send,
-        withhold: (next: boolean) => {
+        withhold: (next: boolean, refusal?: unknown) => {
           withheld = next
+          if (refusal) failure = refusal
         },
         idle: (ms: number) => {
           idleMs = ms
@@ -2061,6 +2064,20 @@ describe('OC1 shared routing relay', () => {
         expect(await (await f.send()).text()).toBe('served')
       expect(f.refused()).toBeGreaterThan(0)
       expect(f.sends.slice(1)).toEqual(Array(3).fill(bearer('oauth:anthropic')))
+    })
+
+    test('OC1 stored-login escape still works on vault not_found', async () => {
+      const f = await servedByWork()
+      f.withhold(
+        true,
+        new ClaustrumCredentialError('not_found', 'permanent', 'gone'),
+      )
+      expect(await (await f.send()).text()).toBe('served')
+      expect(f.refused()).toBeGreaterThan(0)
+      expect(f.sends).toEqual([
+        bearer(work.credential_id),
+        bearer('oauth:anthropic'),
+      ])
     })
 
     test('OC1 keeps the stored login when a title is answered on another one', async () => {

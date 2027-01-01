@@ -35,7 +35,7 @@ npx @cortexkit/opencode-anthropic-auth setup --login --no-claustrum
 
 ## Vault custody
 
-If a Claude login needs a new sign-in, a new message can use another available Claude login without waiting for the account list to update. To see which login needs attention, open `/claude` → **Accounts**. Sign in again through the vault with `ck auth login --provider anthropic`. A reply that already showed text in OpenCode 2 cannot continue on another login because of a lost sign-in.
+If a Claude login needs a new sign-in, a new message can use another available Claude login without waiting for the account list to update. Open `/claude` → **Accounts** to see which login needs attention and the exact command to sign in again. It includes the login's ID and `--replace`; the plain sign-in command adds a separate login. A reply that already showed text in OpenCode 2 cannot continue on another login because of a lost sign-in.
 
 Local setup names hosts that are still connected to the vault. In each named host, run `/claude` → **Accounts** → **Disconnect from the vault**. Then run local setup again. Old local settings from 1.x do not undo enrollment. An unreadable enrollment does not allow local sign-in. Disconnect can clear malformed data, but unsafe storage or a record for another host can refuse. Check the host's enrollment path, ownership and private permissions. Do not delete or copy enrollment files between hosts.
 

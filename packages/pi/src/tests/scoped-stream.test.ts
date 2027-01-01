@@ -3750,6 +3750,24 @@ test("Pi answers every message from local order while the vault can't give out t
   expect(f.routing.asks()).toHaveLength(4)
 })
 
+test('Pi stored-login escape still works on vault not_found', async () => {
+  const f = await stickyContinueFixture({ unsetSettings: true, replies: [] })
+  if (!f.routing) throw new Error('Missing fixture routing')
+  f.routing.script.push(routingWork, 'no-answer', 'no-answer')
+  expect((await f.run()).stopReason).toBe('stop')
+  const refused = f.withholdCredential(
+    routingWork.credential_id,
+    undefined,
+    new ClaustrumCredentialError('not_found', 'permanent', 'gone'),
+  )
+  expect((await f.run(false, 1)).stopReason).toBe('stop')
+  expect(refused()).toBe(1)
+  expect(f.sends).toEqual([
+    routingWork.credential_id,
+    routingMain.credential_id,
+  ])
+})
+
 test('Pi kept-login fallback logs only fixed fields and codes, never the vault error text', async () => {
   const secretPath = '/Users/vault-owner/private/roster-secret.json'
   const bearer = 'sk-ant-oat01-piVaultSecretToken9876543210abcd'
@@ -9947,6 +9965,7 @@ async function vaultLoginRefusalStream(
     })
   const sends: string[] = []
   let failure: number | undefined
+  let refusalAfter401: ClaustrumCredentialError | undefined
   globalThis.fetch = Object.assign(
     async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input)
@@ -9965,11 +9984,13 @@ async function vaultLoginRefusalStream(
       sends.push(login)
       if (login === main && failure) {
         if (failure === 401)
-          refusal = new ClaustrumCredentialError(
-            'needs_reauth',
-            'auth_required',
-            'reauth',
-          )
+          refusal =
+            refusalAfter401 ??
+            new ClaustrumCredentialError(
+              'needs_reauth',
+              'auth_required',
+              'reauth',
+            )
         return Response.json(
           {
             type: 'error',
@@ -10006,8 +10027,9 @@ async function vaultLoginRefusalStream(
     ) => {
       refusal = error
     },
-    rejectSend: (status: number) => {
+    rejectSend: (status: number, vaultRefusal?: ClaustrumCredentialError) => {
       failure = status
+      refusalAfter401 = vaultRefusal
     },
     async send() {
       beginPiPrimaryTurn(f.path, sessionId)
@@ -10065,6 +10087,19 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
       expect(f.sends).toEqual([f.main, f.work])
       expect(f.gets).toEqual([f.main, f.main, f.work])
       f.release()
+    })
+
+    test(`Pi vault not_found after a 401 preserves the existing fallback (${routing})`, async () => {
+      const f = await vaultLoginRefusalStream(mode, shared)
+      f.rejectSend(
+        401,
+        new ClaustrumCredentialError('not_found', 'permanent', 'gone'),
+      )
+      expect((await f.send()).stopReason).toBe('stop')
+      expect(f.sends).toEqual([f.main, f.work])
+      expect(f.gets).toEqual([f.main, f.main, f.work])
+      await f.listed
+      expect(f.lists()).toBe(1)
     })
 
     test(`Pi a lone signed-out vault login gives guidance without a list (${routing})`, async () => {

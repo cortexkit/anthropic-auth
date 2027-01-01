@@ -3150,11 +3150,7 @@ export function createNativeAnthropicSource(
           const code =
             error instanceof NativeCustodyError ? error.code : undefined
           const definite = code === 'sign-in-required' || code === 'not-active'
-          if (
-            pinned !== undefined ||
-            code === 'record-not-found' ||
-            (!definite && !allowStoredFallback)
-          )
+          if (pinned !== undefined || (!definite && !allowStoredFallback))
             throw error
           // No account choice was returned, so release its reservation here.
           dropReservation(input)
@@ -5886,7 +5882,6 @@ export function createNativeAnthropicSource(
         signal.throwIfAborted()
         if (!result) return undefined
         if (!result.retry) {
-          if (result.code === 'record-not-found') return undefined
           if (
             result.code === 'not-active' ||
             result.code === 'sign-in-required'

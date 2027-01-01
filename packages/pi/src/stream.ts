@@ -1456,7 +1456,7 @@ export function sendPiPrimeRequest(options: PiPrimeSendOptions) {
 
 registerPiPrimeSender(sendPiPrimeRequest)
 
-type PiVaultRefusalCode = 'sign-in-required' | 'not-active' | 'record-not-found'
+type PiVaultRefusalCode = 'sign-in-required' | 'not-active'
 class PiVaultLoginRefusal extends NativeCustodyError {
   constructor(
     readonly routeId: string,
@@ -1510,9 +1510,7 @@ async function sendAnthropicRequest(
             !options.laneStart &&
             !isPiSdkWarm(options.streamOptions) &&
             error instanceof NativeCustodyError &&
-            (error.code === 'sign-in-required' ||
-              error.code === 'not-active' ||
-              error.code === 'record-not-found')
+            (error.code === 'sign-in-required' || error.code === 'not-active')
           )
             throw new PiVaultLoginRefusal(
               options.oauthAccountId ?? 'main',

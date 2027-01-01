@@ -21,6 +21,7 @@ import {
   watchableVaultClient,
 } from '../../../core/src/tests/vault-watch-fixture.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
+import { LANE_START_REQUEST_HEADER } from '../lane-start'
 import { drainSidebarWrites, getSidebarStateFile } from '../sidebar-state.ts'
 import {
   migrateNativeOpencodeFixture,
@@ -316,6 +317,7 @@ async function vaultRefusalSeat(
   const sends: string[] = []
   const asks: { offered: string[]; warm?: string }[] = []
   let refuse: ClaustrumCredentialError | undefined
+  let refusalAfter401: ClaustrumCredentialError | undefined
   let status: number | undefined
   const client: NativeCustodyClient = {
     async listScoped() {
@@ -388,11 +390,13 @@ async function vaultRefusalSeat(
       sends.push(row.id)
       if (row === mainRow && status) {
         if (status === 401)
-          refuse = new ClaustrumCredentialError(
-            'needs_reauth',
-            'auth_required',
-            'reauth',
-          )
+          refuse =
+            refusalAfter401 ??
+            new ClaustrumCredentialError(
+              'needs_reauth',
+              'auth_required',
+              'reauth',
+            )
         return Response.json(
           {
             type: 'error',
@@ -419,10 +423,14 @@ async function vaultRefusalSeat(
     { models: {} },
   )
   await getPluginTestHandles(plugin).drainDispatchWork()
-  const send = async (session = 'ses_vault_refusal') => {
+  const send = async (session = 'ses_vault_refusal', laneStart = false) => {
     const response: Response = await loader.fetch(MESSAGES_URL, {
       ...EMPTY_POST,
-      headers: { ...EMPTY_POST.headers, 'x-session-affinity': session },
+      headers: {
+        ...EMPTY_POST.headers,
+        'x-session-affinity': session,
+        ...(laneStart && { [LANE_START_REQUEST_HEADER]: '1' }),
+      },
     })
     await response.text()
     return response.status
@@ -442,8 +450,9 @@ async function vaultRefusalSeat(
     refuse(error: ClaustrumCredentialError) {
       refuse = error
     },
-    rejectSend(code: number) {
+    rejectSend(code: number, vaultRefusal?: ClaustrumCredentialError) {
       status = code
+      refusalAfter401 = vaultRefusal
     },
   }
 }
@@ -502,6 +511,20 @@ for (const mode of ['main-first', 'sticky-balanced']) {
       f.releaseList.open()
     })
 
+    test(`OC1 vault not_found after a 401 preserves the existing fallback (${routing})`, async () => {
+      const f = await vaultRefusalSeat(mode, shared, false)
+      expect(await f.send()).toBe(200)
+      f.start()
+      f.rejectSend(
+        401,
+        new ClaustrumCredentialError('not_found', 'permanent', 'gone'),
+      )
+      expect(await f.send()).toBe(200)
+      expect(f.sends).toEqual([mainRow.id, workRow.id])
+      await f.listStarted.wait
+      expect(f.lists()).toBe(1)
+    })
+
     test(`a lone signed-out vault login gives guidance without a list (${routing})`, async () => {
       const f = await vaultRefusalSeat(mode, shared, true)
       expect(await f.send()).toBe(200)
@@ -522,25 +545,41 @@ for (const mode of ['main-first', 'sticky-balanced']) {
       f.releaseList.open()
     })
 
-    test(`an ambiguous vault refusal keeps the login (${routing})`, async () => {
-      const f = await vaultRefusalSeat(mode, shared, false)
-      expect(await f.send()).toBe(200)
+    test(`OC1 ambiguous vault refusal does not mark the only login (${routing})`, async () => {
+      const f = await vaultRefusalSeat(mode, shared, true)
       f.start()
       f.refuse(new ClaustrumCredentialError('not_found', 'permanent', 'gone'))
       await expect(f.send()).rejects.toThrow(
         'Native custody refused: unavailable',
       )
       expect(f.sends).toEqual([])
-      expect(f.gets).toEqual([mainRow.id])
       await f.listStarted.wait
+      f.gets.length = 0
+      await expect(f.send()).rejects.toThrow(
+        'Native custody refused: unavailable',
+      )
+      expect(new Set(f.gets)).toEqual(new Set([mainRow.id]))
       expect(f.lists()).toBe(1)
-      expect(f.asks).toHaveLength(0)
       f.releaseList.open()
     })
   }
 }
 
 describe('OpenCode scoped custody serving', () => {
+  test('OC1 lane start stops on its signed-out vault login', async () => {
+    const f = await vaultRefusalSeat('main-first', false, false)
+    expect(await f.send()).toBe(200)
+    f.start()
+    f.refuse(
+      new ClaustrumCredentialError('needs_reauth', 'auth_required', 'reauth'),
+    )
+    await expect(f.send('ses_vault_refusal', true)).rejects.toThrow(
+      'This Claude login needs a new sign-in.',
+    )
+    expect(f.gets).toEqual([mainRow.id])
+    expect(f.sends).toEqual([])
+  })
+
   for (const status of [400, 402, 403]) {
     test(`OC1 vault routing keeps provider ${status} behavior`, async () => {
       const f = await vaultRefusalSeat('main-first', false, false)
@@ -2161,7 +2200,9 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
   const vault = {
     rows: [mainRow, workRow],
     /** Runs after the vault has read a credential, before it answers. */
-    beforeAnswer: undefined as (() => Promise<void>) | undefined,
+    beforeAnswer: undefined as
+      | ((credentialId: string) => Promise<void>)
+      | undefined,
   }
   let now = Date.now()
   const fixture = await migrateScopedSeat(root, {
@@ -2195,7 +2236,7 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
         recordVersion: row.recordVersion,
         expiresAtMs: now + 3_600_000,
       }
-      await vault.beforeAnswer?.()
+      await vault.beforeAnswer?.(credentialId)
       return answer
     },
     reportAuthFailureScoped: async () => {},
@@ -2292,6 +2333,35 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
     },
   }
 }
+
+test('OC1 keep-warm stops on its signed-out vault login', async () => {
+  const f = await accountIdSeat('opencode-signed-out-warm-', 'main-first')
+  const host = await f.open()
+  const sessionId = 'ses_signed_out_warm'
+  expect((await host.send(sessionId)).status).toBe(200)
+  expect(f.sent).toEqual([{ bearer: bearerOf(mainRow), warm: false }])
+  const { cacheKeepManager } = getPluginTestHandles(host.plugin)
+  expect(cacheKeepManager.trackedSessions().map(({ id }) => id)).toContain(
+    sessionId,
+  )
+  f.sent.length = 0
+  const gets: string[] = []
+  f.vault.beforeAnswer = async (credentialId) => {
+    gets.push(credentialId)
+    if (credentialId === mainRow.id)
+      throw new ClaustrumCredentialError(
+        'needs_reauth',
+        'auth_required',
+        'reauth',
+      )
+  }
+  await host.warmAfter(56)
+  expect(gets).toEqual([mainRow.id])
+  expect(f.sent).toEqual([])
+  expect(cacheKeepManager.trackedSessions().map(({ id }) => id)).not.toContain(
+    sessionId,
+  )
+})
 
 for (const when of ['while OpenCode 1 runs', 'after a restart'] as const) {
   test(`pins and a saved warm-up survive the vault adding organizations ${when}`, async () => {

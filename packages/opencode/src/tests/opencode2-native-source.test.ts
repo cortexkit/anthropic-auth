@@ -7540,6 +7540,30 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
       expect(f.gets).toEqual([f.main, f.main, f.work])
     })
 
+    test(`OC2 vault not_found after a 401 preserves the existing fallback (${routing})`, async () => {
+      const f = await vaultLoginRefusalHost(mode, shared)
+      const first = await f.host.send()
+      expect(first.headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${f.main}`,
+      )
+      f.refuse(new ClaustrumCredentialError('not_found', 'permanent', 'gone'))
+      await f.host.response(first, 401)
+      const retry = await f.host.retry(false)
+      if (shared) {
+        expect(retry).toEqual({ retry: true, delay: 0 })
+        expect((await f.host.send()).headers.get('authorization')).toBe(
+          `Bearer sk-ant-oat01-${f.work}`,
+        )
+      } else {
+        expect(retry).toEqual({ retry: false })
+      }
+      expect(f.gets).toEqual(
+        shared ? [f.main, f.main, f.work] : [f.main, f.main],
+      )
+      await f.listed
+      expect(f.lists()).toBe(1)
+    })
+
     test(`OC2 a lone signed-out vault login gives guidance without a list (${routing})`, async () => {
       const f = await vaultLoginRefusalHost(mode, shared, true)
       f.refuse()

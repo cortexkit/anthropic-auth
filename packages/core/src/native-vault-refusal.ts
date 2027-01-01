@@ -51,13 +51,7 @@ export function createNativeVaultNoRouteResponse(input: {
   const needsSignIn = accounts.some(
     (account) => account.enabled && account.state === 'needs_reauth',
   )
-  // An account already at its usage limit keeps its reset explanation even
-  // when another account has signed out. A user's minimum remaining quota
-  // does not show that the account reached its usage limit.
-  const hasKnownReset =
-    input.fallbackToProviderExhaustion &&
-    input.providerBlockers?.some(({ resetAt }) => Number.isFinite(resetAt))
-  if (needsSignIn && !hasKnownReset)
+  if (needsSignIn)
     throw new NativeVaultNoAccountError(
       describeUsedUpAccounts(input.providerBlockers ?? [], !!unread),
       true,
