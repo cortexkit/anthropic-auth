@@ -455,6 +455,7 @@ export interface NativeAnthropicAttemptOutcome extends AttemptOutcome {
  */
 export type AccountChoiceInput = ChooseAccountInput & {
   readonly pinnedAccountId?: string
+  readonly excludedAccountIds?: ReadonlySet<string> | readonly string[]
 }
 
 /**

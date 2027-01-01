@@ -142,6 +142,8 @@ const CUSTODY_CODES = everyCode<NativeCustodyErrorCode>()([
   'insufficient-validity',
   'invalid-material',
   'not-active',
+  'sign-in-required',
+  'record-not-found',
   'route-unavailable',
   'route-declined',
   'no-receipt',

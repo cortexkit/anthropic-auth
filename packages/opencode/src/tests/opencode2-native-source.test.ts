@@ -7429,6 +7429,157 @@ async function retryHost(
   }
 }
 
+async function vaultLoginRefusalHost(
+  mode: 'main-first' | 'sticky-balanced',
+  shared: boolean,
+  single = false,
+) {
+  const f = await vaultWithFallback(false, { mode })
+  const main = 'oauth:anthropic'
+  const work = 'oauth:anthropic:work'
+  if (single) {
+    f.removeCredential(work)
+    await f.runtime.vault.refresh()
+  }
+  const listed = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const list = f.client.listScoped
+  let lists = 0
+  f.client.listScoped = async () => {
+    lists++
+    listed.resolve()
+    await release.promise
+    return list()
+  }
+  cleanups.push(release.resolve)
+  const gets: string[] = []
+  const get = f.client.getScoped
+  let refusal: ClaustrumCredentialError | undefined
+  f.client.getScoped = async (input) => {
+    gets.push(input.credentialId)
+    if (input.credentialId === main && refusal) throw refusal
+    return get(input)
+  }
+  const asks: { accounts: string[]; warm: unknown }[] = []
+  if (shared)
+    waitRecorder((request) => {
+      const { accounts } = request.candidates as {
+        accounts: { account_id: string; credential_id: string }[]
+      }
+      asks.push({
+        accounts: accounts.map((candidate) => candidate.credential_id),
+        warm: request.warm_credential,
+      })
+      return (
+        accounts.find((candidate) => candidate.credential_id === main) ??
+        accounts[0]
+      )
+    })
+  const host = await retryHost(source(f.runtime, f.paths))
+  return {
+    host,
+    asks,
+    gets,
+    main,
+    work,
+    listed: listed.promise,
+    lists: () => lists,
+    refuse: (
+      error = new ClaustrumCredentialError(
+        'needs_reauth',
+        'auth_required',
+        'reauth',
+      ),
+    ) => {
+      refusal = error
+    },
+  }
+}
+
+for (const mode of ['main-first', 'sticky-balanced'] as const) {
+  for (const shared of [false, true]) {
+    const routing = `${mode}, ${shared ? 'shared' : 'local choice'}`
+    test(`OC2 pre-send vault sign-in loss changes the choice (${routing})`, async () => {
+      const f = await vaultLoginRefusalHost(mode, shared)
+      expect((await f.host.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${f.main}`,
+      )
+      expect(f.gets).toEqual([f.main])
+      f.gets.length = f.asks.length = 0
+      f.refuse()
+      expect((await f.host.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${f.work}`,
+      )
+      expect(f.gets).toEqual([f.main, f.work])
+      await f.listed
+      if (shared) {
+        expect(f.asks).toHaveLength(2)
+        expect(f.asks[1]).toEqual({ accounts: [f.work], warm: undefined })
+      }
+      expect(f.lists()).toBe(1)
+    })
+
+    test(`OC2 a definite vault refusal after a 401 moves once (${routing})`, async () => {
+      const f = await vaultLoginRefusalHost(mode, shared)
+      const first = await f.host.send()
+      expect(first.headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${f.main}`,
+      )
+      f.refuse()
+      await f.host.response(first, 401)
+      expect(await f.host.retry(false)).toEqual({ retry: true, delay: 0 })
+      expect((await f.host.send()).headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${f.work}`,
+      )
+      expect(f.gets).toEqual([f.main, f.main, f.work])
+    })
+
+    test(`OC2 a lone signed-out vault login gives guidance without a list (${routing})`, async () => {
+      const f = await vaultLoginRefusalHost(mode, shared, true)
+      f.refuse()
+      await expect(f.host.send()).rejects.toThrow(
+        'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+      )
+      expect(f.gets).toEqual([f.main])
+      await f.listed
+      await expect(f.host.send()).rejects.toThrow(
+        'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+      )
+      expect(f.gets).toEqual([f.main])
+    })
+
+    test(`OC2 an ambiguous vault answer keeps the login (${routing})`, async () => {
+      const f = await vaultLoginRefusalHost(mode, shared)
+      f.refuse(new ClaustrumCredentialError('not_found', 'permanent', 'gone'))
+      await expect(f.host.send()).rejects.toThrow(
+        'Native custody refused: unavailable',
+      )
+      expect(f.gets).toEqual([f.main])
+      await f.listed
+      expect(f.lists()).toBe(1)
+      if (shared) expect(f.asks).toHaveLength(1)
+    })
+  }
+}
+
+test('OC2 a cut reply on a newly signed-out vault login ends on that login', async () => {
+  const f = await vaultLoginRefusalHost('main-first', true)
+  const first = await f.host.send()
+  expect(first.headers.get('authorization')).toBe(
+    `Bearer sk-ant-oat01-${f.main}`,
+  )
+  await f.host.interrupted(first)
+  expect(await f.host.retry(true, scope, continuationInput().error)).toEqual({
+    retry: true,
+    delay: 1234,
+  })
+  f.refuse()
+  await expect(f.host.send()).rejects.toThrow(
+    'This Claude login needs a new sign-in.',
+  )
+  expect(f.gets).toEqual([f.main, f.main])
+})
+
 test('refresh_failed: OC2 sends with a kept receipt but lane start refuses it', async () => {
   const f = await vault([7])
   const wire = createNativeWirePolicy()
@@ -17995,7 +18146,12 @@ describe('OpenCode 2 stops at an included limit proven used up', () => {
   const FABLE = 'claude-fable-5-1'
   const MODES = ['main-first', 'fallback-first', 'sticky-balanced'] as const
   type LimitWindow =
-    '5h' | '7d' | '7d_fable' | '7d_oi' | '7d_sonnet' | '7d_opus'
+    | '5h'
+    | '7d'
+    | '7d_fable'
+    | '7d_oi'
+    | '7d_sonnet'
+    | '7d_opus'
 
   const replyHeaders = (window: LimitWindow, value: string, reset: number) => {
     const headers: Record<string, string> = {
