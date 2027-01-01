@@ -2174,6 +2174,27 @@ const anthropicAuthPlugin = async (
       this.name = 'NativeCredentialUnavailableError'
     }
   }
+
+  type VaultLoginRefusalCode =
+    | 'not-active'
+    | 'sign-in-required'
+    | 'record-not-found'
+  class VaultLoginRefusal extends NativeCustodyError {
+    constructor(
+      readonly routeId: string,
+      code: VaultLoginRefusalCode,
+    ) {
+      super(code)
+    }
+  }
+
+  function isVaultLoginRefusal(code: unknown): code is VaultLoginRefusalCode {
+    return (
+      code === 'not-active' ||
+      code === 'sign-in-required' ||
+      code === 'record-not-found'
+    )
+  }
   class NativeCredentialChangedError extends Error {
     override readonly name = 'NativeCredentialChangedError'
   }
@@ -2347,6 +2368,12 @@ const anthropicAuthPlugin = async (
             const refusal = nativeAccountRefusal(error)
             if (refusal) throw refusal
           }
+          if (
+            intent === 'serve' &&
+            error instanceof NativeCustodyError &&
+            isVaultLoginRefusal(error.code)
+          )
+            throw new VaultLoginRefusal(routeId, error.code)
           if (
             error instanceof NativeCustodyError &&
             ['not-active', 'route-declined', 'route-unavailable'].includes(
@@ -2545,13 +2572,15 @@ const anthropicAuthPlugin = async (
     receipt: NativeCustodyReceipt,
     site: 'model' | 'model-relay' | 'cachekeep' | 'prime',
     signal?: AbortSignal,
+    onRefusal?: (code: unknown) => void,
   ) {
     const result = await nativeAccounts.vault.prepareRetry(
       receipt,
       signal,
       site,
     )
-    return result.retry ? result.receipt : undefined
+    if (result.retry) return result.receipt
+    onRefusal?.(result.code)
   }
 
   const laneStartTracker = new LaneStartTracker()
@@ -7122,6 +7151,7 @@ const anthropicAuthPlugin = async (
           deferCredential = false,
           laneStartRequest = false,
           spentVaultRetries?: Set<string>,
+          vaultOmissions?: ReadonlyMap<string, VaultLoginRefusal>,
         ) => {
           const currentActivation = await hostGetAuth()
           if (currentActivation.type !== 'oauth')
@@ -7173,7 +7203,16 @@ const anthropicAuthPlugin = async (
                 account.type === 'oauth' && nativeAccountCanServe(account),
             )
           )
-            throw new NativeVaultNoAccountError()
+            throw new NativeVaultNoAccountError(
+              undefined,
+              primarySnapshot.accounts.some(
+                (account) =>
+                  account.enabled && account.state === 'needs_reauth',
+              ) ||
+                [...(vaultOmissions?.values() ?? [])].some(
+                  (error) => error.code === 'sign-in-required',
+                ),
+            )
           const dimensions = fallbackCustodyDimensions(
             primarySnapshot.policyStorage,
           )
@@ -7283,20 +7322,24 @@ const anthropicAuthPlugin = async (
           let unavailable: NativeAccountView | undefined
           let credentialFailure: NativeCredentialUnavailableError | undefined
           let triedExpiredScopeRefresh = false
+          const omitted = vaultOmissions?.get('main')
           try {
-            credential = await authorizeOAuth(
-              'main',
-              signal,
-              undefined,
-              modelId,
-              'serve',
-              primarySnapshot,
-              undefined,
-              undefined,
-              laneStartRequest ? { refreshRetry: false } : undefined,
-              spentVaultRetries,
-            )
+            if (omitted) unavailable = primaryAccount
+            else
+              credential = await authorizeOAuth(
+                'main',
+                signal,
+                undefined,
+                modelId,
+                'serve',
+                primarySnapshot,
+                undefined,
+                undefined,
+                laneStartRequest ? { refreshRetry: false } : undefined,
+                spentVaultRetries,
+              )
           } catch (error) {
+            if (error instanceof VaultLoginRefusal) throw error
             if (error instanceof NativeUnsupportedCredentialError) throw error
             if (certificateFailure(error, 'OpenCode')) throw error
             // Main is still being saved by another writer: retry the request
@@ -7357,6 +7400,7 @@ const anthropicAuthPlugin = async (
                   )
                   denied = undefined
                 } catch (retryError) {
+                  if (retryError instanceof VaultLoginRefusal) throw retryError
                   if (certificateFailure(retryError, 'OpenCode'))
                     throw retryError
                   if (isNativeTransientAccountError(retryError))
@@ -7396,7 +7440,7 @@ const anthropicAuthPlugin = async (
               unavailable?.accountIdentity,
             modelDenied: Boolean(denied),
             triedExpiredScopeRefresh,
-            credentialUnavailable: Boolean(unavailable),
+            credentialUnavailable: Boolean(unavailable || omitted),
             credentialFailure,
             deferred: false,
             nativeLocalSource: credential?.localSource,
@@ -9473,6 +9517,10 @@ const anthropicAuthPlugin = async (
               })
             return trackDispatch(async () => {
               let response: Response
+              let vaultRefusal: VaultLoginRefusalCode | undefined
+              const retainVaultRefusal = (code: unknown) => {
+                if (isVaultLoginRefusal(code)) vaultRefusal = code
+              }
               for (;;) {
                 try {
                   response = await sendOnce()
@@ -9496,6 +9544,7 @@ const anthropicAuthPlugin = async (
                     relay401Attempt,
                     'model-relay',
                     init?.signal ?? undefined,
+                    retainVaultRefusal,
                   )
                 } catch {
                   // Keep the 401 and report the exact relay-served record below.
@@ -9535,6 +9584,7 @@ const anthropicAuthPlugin = async (
                     directAttempt,
                     'model',
                     init?.signal ?? undefined,
+                    retainVaultRefusal,
                   )
                 } catch {
                   // Preserve the genuine 401 if no replacement can be verified.
@@ -9557,6 +9607,15 @@ const anthropicAuthPlugin = async (
                   // are not evidence that the new record's token was rejected.
                   response = await directFetch()
                 }
+              }
+              if (vaultRefusal) {
+                if (usedDirectFetch && directAttempt)
+                  await reportScoped401(directAttempt, 'direct')
+                if (!usedDirectFetch && relay401Attempt)
+                  await reportScoped401(relay401Attempt, 'relay_status_field')
+                cancelAbandonedResponse(response)
+                init?.signal?.throwIfAborted()
+                throw new VaultLoginRefusal(oauthAccountId, vaultRefusal)
               }
               if (
                 response.status === 401 &&
@@ -10143,6 +10202,7 @@ const anthropicAuthPlugin = async (
           async function buildStickyOAuthRoutes(input: {
             sessionId: string
             storage: AccountStorage | null
+            vaultOmissions: ReadonlyMap<string, VaultLoginRefusal>
             mainAccessToken: string
             mainRefreshToken?: string
             mainPolicyDenied?: boolean
@@ -10168,6 +10228,7 @@ const anthropicAuthPlugin = async (
             let mainQuota = mainEntry?.quota
             if (
               !usedUp(STICKY_ROUTING_MAIN_ACCOUNT_ID) &&
+              !input.vaultOmissions.has(STICKY_ROUTING_MAIN_ACCOUNT_ID) &&
               !stickyQuotaAdmissionIsFresh(
                 mainEntry?.quota,
                 input.storage,
@@ -10184,7 +10245,7 @@ const anthropicAuthPlugin = async (
                 )
               } catch {}
             }
-            const credentialUnavailable = new Set<string>()
+            const credentialUnavailable = new Set(input.vaultOmissions.keys())
             if (input.mainCredentialUnavailable)
               credentialUnavailable.add(STICKY_ROUTING_MAIN_ACCOUNT_ID)
             const usableFallbacks =
@@ -10202,6 +10263,7 @@ const anthropicAuthPlugin = async (
               const primaryAvailable =
                 primary !== undefined &&
                 primaryIdentity &&
+                !input.vaultOmissions.has(STICKY_ROUTING_MAIN_ACCOUNT_ID) &&
                 nativeAccountCanServe(primary) &&
                 !latestStorage?.claustrum?.disabledAccountIdentities?.includes(
                   primaryIdentity,
@@ -10599,18 +10661,20 @@ const anthropicAuthPlugin = async (
               init: RequestInit | undefined,
               refusal: ReturnType<typeof createRefusalOwner>,
               choseAgain: boolean,
+              vaultOmissions: ReadonlyMap<string, VaultLoginRefusal>,
             ) => Promise<Response>,
           ) {
             const run = async (
               input: string | URL | Request,
               init: RequestInit | undefined,
               choseAgain: boolean,
+              vaultOmissions: ReadonlyMap<string, VaultLoginRefusal>,
             ) => {
               const refusal = createRefusalOwner()
               try {
                 return await withCatalogTrustRefusal(async () => {
                   await requireCatalogTrust()
-                  return fetch(input, init, refusal, choseAgain)
+                  return fetch(input, init, refusal, choseAgain, vaultOmissions)
                 })
               } catch (error) {
                 const certificate = certificateFailure(error, 'OpenCode')
@@ -10630,11 +10694,27 @@ const anthropicAuthPlugin = async (
               input: string | URL | Request,
               init?: RequestInit,
             ) => {
-              try {
-                return await run(input, init, false)
-              } catch (error) {
-                if (!(error instanceof ChooseLoginAgain)) throw error
-                return run(input, init, true)
+              let choseAgain = false
+              const vaultOmissions = new Map<string, VaultLoginRefusal>()
+              for (;;) {
+                try {
+                  return await run(input, init, choseAgain, vaultOmissions)
+                } catch (error) {
+                  if (error instanceof ChooseLoginAgain && !choseAgain) {
+                    choseAgain = true
+                    continue
+                  }
+                  if (
+                    !(error instanceof VaultLoginRefusal) ||
+                    error.code === 'record-not-found' ||
+                    vaultOmissions.has(error.routeId) ||
+                    !isReplayableRequest(input, init?.body)
+                  )
+                    throw error
+                  // A fresh vault list can make this login available again,
+                  // but the same message must never take it back.
+                  vaultOmissions.set(error.routeId, error)
+                }
               }
             }
           }
@@ -10669,6 +10749,7 @@ const anthropicAuthPlugin = async (
              */
             spentVaultRetries: Set<string>
             refusedOAuth: Set<string>
+            vaultOmissions: ReadonlyMap<string, VaultLoginRefusal>
             fallbackRefusalHeaders: Map<
               string,
               { identity: string | undefined; headers: Headers }
@@ -10797,7 +10878,11 @@ const anthropicAuthPlugin = async (
               }
               const account = ordered[index]
               if (!account) break
-              if (shared?.skipLocal(account.id)) continue
+              if (
+                shared?.skipLocal(account.id) ||
+                routing.vaultOmissions.has(account.id)
+              )
+                continue
               const usage = isOAuthAccount(account)
                 ? fallbackUsage(account)
                 : undefined
@@ -11125,7 +11210,7 @@ const anthropicAuthPlugin = async (
           const authTransport = withAbortableFetch({
             apiKey: '',
             fetch: withRefusalOwner(
-              async (input, init, refusal, choseAgain) => {
+              async (input, init, refusal, choseAgain, vaultOmissions) => {
                 const hostRequestId = randomUUID()
                 const requestStartedAt = Date.now()
                 const requestSequence = ++sidebarRequestSequence
@@ -11164,6 +11249,7 @@ const anthropicAuthPlugin = async (
                   attemptedPaid: new Set(),
                   spentVaultRetries: new Set(),
                   refusedOAuth: new Set(),
+                  vaultOmissions,
                   fallbackRefusalHeaders: new Map(),
                   providerBlockers: new Map(),
                   sessionId,
@@ -11348,6 +11434,7 @@ const anthropicAuthPlugin = async (
                   true,
                   laneStartRequest,
                   requestRouting.spentVaultRetries,
+                  vaultOmissions,
                 )
                 trace.mark('get_auth', {
                   ms: roundMs(nowMs() - authStart),
@@ -11535,6 +11622,24 @@ const anthropicAuthPlugin = async (
                   )
                 }
                 const routingModelId = requestModelId
+                const withVaultOmissions = (snapshot: NativeAccountSnapshot) =>
+                  !vaultOmissions.size
+                    ? snapshot
+                    : {
+                        ...snapshot,
+                        accounts: snapshot.accounts.map((account) => {
+                          const refused = vaultOmissions.get(account.id)
+                          return refused
+                            ? {
+                                ...account,
+                                state:
+                                  refused.code === 'sign-in-required'
+                                    ? 'needs_reauth'
+                                    : 'cold',
+                              }
+                            : account
+                        }),
+                      }
                 const mainStep =
                   !laneStartRequest &&
                   requestClass === 'main' &&
@@ -11578,7 +11683,8 @@ const anthropicAuthPlugin = async (
                   const offers = (view: NativeAccountSnapshot) => {
                     const omitted = omit?.(view)
                     return routingCandidates(view.accounts).filter(
-                      (row) => !omitted?.has(row.id),
+                      (row) =>
+                        !omitted?.has(row.id) && !vaultOmissions.has(row.id),
                     )
                   }
                   const snapshot = await nativeAccounts.read(routingModelId)
@@ -11589,54 +11695,62 @@ const anthropicAuthPlugin = async (
                   let offeredFrom = snapshot
                   init?.signal?.throwIfAborted()
                   const probed = hasSharedRouting()
-                  const advice = await routingRelay.accountFor(
-                    routingSessionId,
-                    routingModelId ?? '',
-                    candidates,
-                    {
-                      requestId: hostRequestId,
-                      step: mainStep ? 'main' : undefined,
-                      capacityWait: { maxInRequestMs },
-                      afterRefusal,
-                      waitsForSelection:
-                        !afterRefusal &&
-                        !routingHasHeldAccount(
-                          assignment,
+                  const advice =
+                    candidates.length === 0 && vaultOmissions.size
+                      ? undefined
+                      : await routingRelay.accountFor(
+                          routingSessionId,
+                          routingModelId ?? '',
                           candidates,
-                          snapshot.mode,
-                          routingModelId,
-                          requestModel,
-                        ),
-                      refreshSelectionOffer: async () => {
-                        const fresh = await nativeAccounts.read(routingModelId)
-                        const candidates = offers(fresh)
-                        offeredFrom = fresh
-                        return {
-                          candidates,
-                          warmCredentialId: routingWarmCredential(
-                            candidates,
-                            fresh.routingPath === snapshot.routingPath
-                              ? routing.router.peekAssignment(routingSessionId)
-                              : undefined,
-                            routingSessionId,
-                          ),
-                        }
-                      },
-                      signal: init?.signal ?? undefined,
-                      earliestReset: () =>
-                        confirmedForegroundRefusals.earliestReset(
-                          offeredFrom,
-                          routingModelId,
-                          runtimeNow(),
-                          (account) => refusalHeaders.get(account.id),
-                        ),
-                      warmCredentialId: routingWarmCredential(
-                        omit ? candidates : snapshot.accounts,
-                        assignment,
-                        routingSessionId,
-                      ),
-                    },
-                  )
+                          {
+                            requestId: hostRequestId,
+                            step: mainStep ? 'main' : undefined,
+                            capacityWait: { maxInRequestMs },
+                            afterRefusal,
+                            waitsForSelection:
+                              !afterRefusal &&
+                              !routingHasHeldAccount(
+                                assignment,
+                                candidates,
+                                snapshot.mode,
+                                routingModelId,
+                                requestModel,
+                              ),
+                            refreshSelectionOffer: async () => {
+                              const fresh =
+                                await nativeAccounts.read(routingModelId)
+                              const candidates = offers(fresh)
+                              offeredFrom = fresh
+                              return {
+                                candidates,
+                                warmCredentialId: routingWarmCredential(
+                                  candidates,
+                                  fresh.routingPath === snapshot.routingPath
+                                    ? routing.router.peekAssignment(
+                                        routingSessionId,
+                                      )
+                                    : undefined,
+                                  routingSessionId,
+                                ),
+                              }
+                            },
+                            signal: init?.signal ?? undefined,
+                            earliestReset: () =>
+                              confirmedForegroundRefusals.earliestReset(
+                                offeredFrom,
+                                routingModelId,
+                                runtimeNow(),
+                                (account) => refusalHeaders.get(account.id),
+                              ),
+                            warmCredentialId: routingWarmCredential(
+                              omit || vaultOmissions.size
+                                ? candidates
+                                : snapshot.accounts,
+                              assignment,
+                              routingSessionId,
+                            ),
+                          },
+                        )
                   init?.signal?.throwIfAborted()
                   sharedRoutingDecision = Boolean(advice)
                   const current = advice
@@ -11763,6 +11877,7 @@ const anthropicAuthPlugin = async (
                   ) {
                     if (
                       unavailable.has(account.id) ||
+                      vaultOmissions.has(account.id) ||
                       (account.id === 'main' &&
                         providerRestriction &&
                         !(
@@ -12110,6 +12225,7 @@ const anthropicAuthPlugin = async (
                             : advice,
                         )
                       } catch (error) {
+                        if (error instanceof VaultLoginRefusal) throw error
                         // The plugin itself kept the session's stored login.
                         // While nothing has reached Claude, any failure of it
                         // leaves the message to the local order.
@@ -12219,6 +12335,7 @@ const anthropicAuthPlugin = async (
                 }
                 const orderedForegroundMain =
                   !laneStartRequest &&
+                  !vaultOmissions.has('main') &&
                   !sharedRoutingDecision &&
                   getUseExtraUsage(storage) &&
                   getRoutingMode(storage) !== 'sticky-balanced' &&
@@ -12391,8 +12508,8 @@ const anthropicAuthPlugin = async (
                 const modelDeniedResponse = async () => {
                   await chooseAgainIfFreed()
                   if (isScopedCustodyActive(storage)) {
-                    const snapshot = quotaManager.withQuotaErrors(
-                      await nativeAccounts.read(),
+                    const snapshot = withVaultOmissions(
+                      quotaManager.withQuotaErrors(await nativeAccounts.read()),
                     )
                     const exhausted = new Map<string, StickyQuotaBlocker>([
                       ...requestRouting.providerBlockers,
@@ -12483,6 +12600,7 @@ const anthropicAuthPlugin = async (
                     let stickyRoutes = await buildStickyOAuthRoutes({
                       sessionId,
                       storage,
+                      vaultOmissions,
                       mainAccessToken: auth.access,
                       mainRefreshToken: auth.refresh,
                       mainPolicyDenied:
@@ -12651,8 +12769,10 @@ const anthropicAuthPlugin = async (
                     const noRouteResponse = async () => {
                       if (auth.modelDenied) return modelDeniedResponse()
                       if (isScopedCustodyActive(storage)) {
-                        const current = quotaManager.withQuotaErrors(
-                          await nativeAccounts.read(),
+                        const current = withVaultOmissions(
+                          quotaManager.withQuotaErrors(
+                            await nativeAccounts.read(),
+                          ),
                         )
                         const usedUp = usedUpAccounts(current)
                         return reportHostWait(
@@ -13200,6 +13320,7 @@ const anthropicAuthPlugin = async (
                             sessionId,
                             afterRefusal: true,
                             storage: stickyRoutes.storage,
+                            vaultOmissions,
                             mainAccessToken: auth.access,
                             mainRefreshToken: auth.refresh,
                             mainPolicyDenied:
@@ -13461,6 +13582,8 @@ const anthropicAuthPlugin = async (
                     init?.signal?.throwIfAborted()
                     if (
                       stickyRouteSelected ||
+                      error instanceof VaultLoginRefusal ||
+                      error instanceof NativeVaultNoAccountError ||
                       certificateFailure(error, 'OpenCode') ||
                       isNativeTransientAccountError(error) ||
                       (error instanceof NativeCredentialUnavailableError &&
@@ -13609,7 +13732,11 @@ const anthropicAuthPlugin = async (
                     trace.mark('fallback_first_error', {
                       ...errorSummary(error),
                     })
-                    if (certificateFailure(error, 'OpenCode')) throw error
+                    if (
+                      error instanceof VaultLoginRefusal ||
+                      certificateFailure(error, 'OpenCode')
+                    )
+                      throw error
                     // A fallback still being saved by another writer must not
                     // be replaced by main for this request.
                     init?.signal?.throwIfAborted()
@@ -13671,6 +13798,30 @@ const anthropicAuthPlugin = async (
                     if (reauth) return reauth.response()
                   }
                   throw mainSharedCredentialError
+                }
+
+                if (vaultOmissions.has('main')) {
+                  const candidates = replayableRequest
+                    ? await getRoutableFallbackAccounts(storage, {
+                        modelId: requestModelId,
+                        routing: requestRouting,
+                      })
+                    : []
+                  const replacement = await tryUsableFallbackAccounts(
+                    input,
+                    init,
+                    candidates,
+                    storage,
+                    undefined,
+                    requestRouting,
+                    {
+                      onSuccess: (account) =>
+                        writeCurrentSidebarState(account.id, 'fallback'),
+                      laneStartRequest,
+                    },
+                  )
+                  if (replacement) return wrapResponse(replacement)
+                  return modelDeniedResponse()
                 }
 
                 // Fallback-first reached main only after its fallback attempts.
@@ -13748,6 +13899,7 @@ const anthropicAuthPlugin = async (
                       )
                       return wrapResponse(response)
                     } catch (error) {
+                      if (error instanceof VaultLoginRefusal) throw error
                       if (certificateFailure(error, 'OpenCode')) throw error
                       const fallbackAccounts = replayableRequest
                         ? await getRoutableFallbackAccounts(storage, {

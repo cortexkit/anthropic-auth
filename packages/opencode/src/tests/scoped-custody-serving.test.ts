@@ -9,7 +9,10 @@ import {
   type NativeCustodyClient,
   QuotaManager,
 } from '@cortexkit/anthropic-auth-core'
-import type { ScopedInventoryRow } from '@cortexkit/claustrum-client'
+import {
+  ClaustrumCredentialError,
+  type ScopedInventoryRow,
+} from '@cortexkit/claustrum-client'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
@@ -289,6 +292,239 @@ function scopedLegacyConfig(extra: Record<string, unknown> = {}) {
       },
     },
     ...extra,
+  }
+}
+
+async function vaultRefusalSeat(
+  mode: string,
+  shared: boolean,
+  single: boolean,
+) {
+  const { root, plugins } = await startBody('opencode-vault-refusal-')
+  const rows = single ? [mainRow] : [mainRow, workRow]
+  const fixture = await migrateScopedSeat(root, {
+    rows: () => [mainRow],
+    token: 'cd'.repeat(32),
+    expectedCredentials: [mainRow.id],
+    legacyConfig: scopedLegacyConfig({ routing: { mode } }),
+  })
+  const listStarted = lifetimes.gate()
+  const releaseList = lifetimes.gate()
+  let pauseLists = false
+  let lists = 0
+  const gets: string[] = []
+  const sends: string[] = []
+  const asks: { offered: string[]; warm?: string }[] = []
+  let refuse: ClaustrumCredentialError | undefined
+  let status: number | undefined
+  const client: NativeCustodyClient = {
+    async listScoped() {
+      if (pauseLists) {
+        lists++
+        listStarted.open()
+        await releaseList.wait
+      }
+      return {
+        view: 'vault-refusal-fixture',
+        rows,
+        grants: undefined,
+        grantTuples: undefined,
+      }
+    },
+    async getScoped({ credentialId }) {
+      gets.push(credentialId)
+      const row = rows.find(({ id }) => id === credentialId)
+      if (!row) throw new Error('Unknown fixture login')
+      if (row === mainRow && refuse) throw refuse
+      return {
+        credentialId,
+        material: `sk-ant-oat01-${row.accountId}`,
+        accountId: row.accountId,
+        recordVersion: row.recordVersion,
+        expiresAtMs: Date.now() + 3_600_000,
+      }
+    },
+    async reportAuthFailureScoped() {},
+    close() {},
+  }
+  if (!single) await publishScopedRoster(fixture, client)
+  const key = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const saved = globals[key]
+  lifetimes.deferCleanup(() => {
+    if (saved === undefined) delete globals[key]
+    else globals[key] = saved
+  })
+  if (!shared) delete globals[key]
+  else
+    globals[key] = () => ({
+      async accountFor(input: {
+        candidates: {
+          accounts: { account_id: string; credential_id: string }[]
+        }
+        warm_credential?: string
+      }) {
+        const offered = input.candidates.accounts
+        asks.push({
+          offered: offered.map((account) => account.account_id),
+          warm: input.warm_credential,
+        })
+        return (
+          offered.find((account) => account.account_id === mainRow.accountId) ??
+          offered[0]
+        )
+      },
+      report() {},
+    })
+  globalThis.fetch = Object.assign(
+    async (input: unknown, init?: RequestInit) => {
+      if (!String(input).includes('/v1/messages'))
+        throw new Error('Unexpected non-message fetch')
+      const token = new Headers(init?.headers).get('authorization')
+      const row = rows.find(
+        (item) => token === `Bearer sk-ant-oat01-${item.accountId}`,
+      )
+      if (!row) throw new Error('Unexpected credential used to send a message')
+      sends.push(row.id)
+      if (row === mainRow && status) {
+        if (status === 401)
+          refuse = new ClaustrumCredentialError(
+            'needs_reauth',
+            'auth_required',
+            'reauth',
+          )
+        return Response.json(
+          {
+            type: 'error',
+            error: { type: 'api_error', message: `Synthetic ${status}` },
+          },
+          { status },
+        )
+      }
+      return Response.json({
+        type: 'message',
+        content: [{ type: 'text', text: `Answer from ${row.id}` }],
+      })
+    },
+    { preconnect: fetch.preconnect },
+  ) as typeof fetch
+
+  const plugin = await createPlugin(plugins, fixture, {
+    claustrumScopedConnect: async () => client,
+    scopedRosterPollIntervalMs: 0,
+    cacheKeepAggregateRefreshIntervalMs: 0,
+  })
+  const loader = await (plugin as any).auth.loader(
+    migratedActivation(fixture),
+    { models: {} },
+  )
+  await getPluginTestHandles(plugin).drainDispatchWork()
+  const send = async (session = 'ses_vault_refusal') => {
+    const response: Response = await loader.fetch(MESSAGES_URL, {
+      ...EMPTY_POST,
+      headers: { ...EMPTY_POST.headers, 'x-session-affinity': session },
+    })
+    await response.text()
+    return response.status
+  }
+  return {
+    gets,
+    sends,
+    asks,
+    send,
+    listStarted,
+    releaseList,
+    lists: () => lists,
+    start() {
+      pauseLists = true
+      gets.length = sends.length = asks.length = 0
+    },
+    refuse(error: ClaustrumCredentialError) {
+      refuse = error
+    },
+    rejectSend(code: number) {
+      status = code
+    },
+  }
+}
+
+for (const mode of ['main-first', 'sticky-balanced']) {
+  for (const shared of [false, true]) {
+    const routing = `${mode}, ${shared ? 'shared' : 'local choice'}`
+    test(`vault sign-in loss moves before the send (${routing})`, async () => {
+      const f = await vaultRefusalSeat(mode, shared, false)
+      expect(await f.send()).toBe(200)
+      expect(f.sends).toEqual([mainRow.id])
+      f.start()
+      f.refuse(
+        new ClaustrumCredentialError('needs_reauth', 'auth_required', 'reauth'),
+      )
+      expect(await f.send()).toBe(200)
+      expect(f.sends).toEqual([workRow.id])
+      expect(f.gets.filter((credential) => credential === mainRow.id)).toEqual([
+        mainRow.id,
+      ])
+      await f.listStarted.wait
+      if (shared) {
+        expect(f.asks.at(-1)).toEqual({
+          offered: [workRow.accountId],
+          warm: undefined,
+        })
+      }
+      expect(await f.send('ses_other_vault_session')).toBe(200)
+      expect(f.gets.filter((credential) => credential === mainRow.id)).toEqual([
+        mainRow.id,
+      ])
+      expect(f.lists()).toBe(1)
+      f.releaseList.open()
+    })
+
+    test(`a proved sign-in loss after a vault 401 moves once (${routing})`, async () => {
+      const f = await vaultRefusalSeat(mode, shared, false)
+      expect(await f.send()).toBe(200)
+      f.start()
+      f.rejectSend(401)
+      expect(await f.send()).toBe(200)
+      expect(f.sends).toEqual([mainRow.id, workRow.id])
+      expect(f.gets.at(-1)).toBe(workRow.id)
+      f.releaseList.open()
+    })
+
+    test(`a lone signed-out vault login gives guidance without a list (${routing})`, async () => {
+      const f = await vaultRefusalSeat(mode, shared, true)
+      expect(await f.send()).toBe(200)
+      f.start()
+      f.refuse(
+        new ClaustrumCredentialError('needs_reauth', 'auth_required', 'reauth'),
+      )
+      await expect(f.send()).rejects.toThrow(
+        'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+      )
+      expect(f.sends).toEqual([])
+      expect(f.gets).toEqual([mainRow.id])
+      await f.listStarted.wait
+      await expect(f.send()).rejects.toThrow(
+        'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+      )
+      expect(f.gets).toEqual([mainRow.id])
+      f.releaseList.open()
+    })
+
+    test(`an ambiguous vault refusal keeps the login (${routing})`, async () => {
+      const f = await vaultRefusalSeat(mode, shared, false)
+      expect(await f.send()).toBe(200)
+      f.start()
+      f.refuse(new ClaustrumCredentialError('not_found', 'permanent', 'gone'))
+      await expect(f.send()).rejects.toThrow(
+        'Native custody refused: unavailable',
+      )
+      expect(f.sends).toEqual([])
+      expect(f.gets).toEqual([mainRow.id])
+      await f.listStarted.wait
+      expect(f.lists()).toBe(1)
+      if (shared) expect(f.asks).toHaveLength(1)
+      f.releaseList.open()
+    })
   }
 }
 
