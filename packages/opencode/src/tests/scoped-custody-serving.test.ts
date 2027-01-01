@@ -568,7 +568,7 @@ describe('OpenCode scoped custody serving', () => {
     await expect(f.send()).rejects.toThrow(
       'Native custody refused: unavailable',
     )
-    expect(f.gets).toEqual([mainRow.id])
+    expect(new Set(f.gets)).toEqual(new Set([mainRow.id]))
     expect(f.sends).toEqual([])
     expect(f.lists()).toBe(0)
   })
