@@ -211,13 +211,23 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
     for (const alternate of [false, true]) {
       test(`Pi routes the first invalid grant (${mode}, shared=${shared}, alternate=${alternate})`, async () => {
         const now = Date.now()
+        const messageTime = now + 3_660_000
+        const quota = (remaining: number) => {
+          const reading = localAuthFixtureQuota(remaining)
+          return {
+            ...reading,
+            checkedAt: messageTime,
+            five_hour: { ...reading.five_hour, checkedAt: messageTime },
+            seven_day: { ...reading.seven_day, checkedAt: messageTime },
+          }
+        }
         const main = 'sk-ant-oat01-pi-expiring-main'
         const work = 'sk-ant-oat01-pi-live-alternate'
         await saveNativePiFixture(
           {
             version: 1,
             routing: { mode },
-            quota: { enabled: false },
+            quota: { enabled: false, mainQuota: quota(95) },
             accounts: [
               ...(alternate
                 ? [
@@ -227,6 +237,7 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
                       access: work,
                       refresh: 'fixture-live-refresh',
                       expires: now + 4 * 3_600_000,
+                      quota: quota(75),
                     },
                   ]
                 : []),
@@ -280,7 +291,7 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
           { preconnect: originalFetch.preconnect },
         )
         try {
-          setSystemTime(new Date(now + 3_660_000))
+          setSystemTime(new Date(messageTime))
           const reply = await streamCortexKitAnthropic(model, context, {
             sessionId: 'local-sign-in-refusal',
           }).result()

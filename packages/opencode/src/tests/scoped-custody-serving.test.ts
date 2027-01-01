@@ -455,6 +455,18 @@ for (const mode of ['main-first', 'sticky-balanced']) {
       const f = await vaultRefusalSeat(mode, shared, false)
       expect(await f.send()).toBe(200)
       expect(f.sends).toEqual([mainRow.id])
+      expect(f.gets).toEqual(
+        mode === 'sticky-balanced'
+          ? [
+              mainRow.id,
+              mainRow.id,
+              workRow.id,
+              mainRow.id,
+              mainRow.id,
+              mainRow.id,
+            ]
+          : [mainRow.id, mainRow.id, mainRow.id],
+      )
       f.start()
       f.refuse(
         new ClaustrumCredentialError('needs_reauth', 'auth_required', 'reauth'),
@@ -467,7 +479,7 @@ for (const mode of ['main-first', 'sticky-balanced']) {
       await f.listStarted.wait
       if (shared) {
         expect(f.asks.at(-1)).toEqual({
-          offered: [workRow.accountId],
+          offered: workRow.accountId ? [workRow.accountId] : [],
           warm: undefined,
         })
       }
@@ -522,13 +534,45 @@ for (const mode of ['main-first', 'sticky-balanced']) {
       expect(f.gets).toEqual([mainRow.id])
       await f.listStarted.wait
       expect(f.lists()).toBe(1)
-      if (shared) expect(f.asks).toHaveLength(1)
+      expect(f.asks).toHaveLength(0)
       f.releaseList.open()
     })
   }
 }
 
 describe('OpenCode scoped custody serving', () => {
+  for (const status of [400, 402, 403]) {
+    test(`OC1 vault routing keeps provider ${status} behavior`, async () => {
+      const f = await vaultRefusalSeat('main-first', false, false)
+      f.start()
+      f.rejectSend(status)
+      expect(await f.send()).toBe(status === 403 ? 200 : status)
+      expect(f.sends).toEqual(
+        status === 403 ? [mainRow.id, workRow.id] : [mainRow.id],
+      )
+      expect(f.lists()).toBe(0)
+    })
+  }
+
+  test('OC1 a temporary vault refusal does not send on another login', async () => {
+    const f = await vaultRefusalSeat('main-first', true, false)
+    expect(await f.send()).toBe(200)
+    f.start()
+    f.refuse(
+      new ClaustrumCredentialError(
+        'credential_unavailable',
+        'transient',
+        'retry',
+      ),
+    )
+    await expect(f.send()).rejects.toThrow(
+      'Native custody refused: unavailable',
+    )
+    expect(f.gets).toEqual([mainRow.id])
+    expect(f.sends).toEqual([])
+    expect(f.lists()).toBe(0)
+  })
+
   test('project leases share one real vault poller and survive a disposing predecessor', async () => {
     const { root, plugins } = await startBody('opencode-shared-consumer-')
     const fixture = await migrateScopedSeat(root, {
@@ -928,7 +972,7 @@ describe('OpenCode scoped custody serving', () => {
         } else {
           await expect(request).rejects.toMatchObject({
             message:
-              'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+              'No vault account can serve this request. Open /claude to see why.',
           })
           // Discovery stays closed through the refusal, so the full
           // two-second admission budget elapses first: removing or shortening

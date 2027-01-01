@@ -2187,6 +2187,8 @@ const anthropicAuthPlugin = async (
       super(code)
     }
   }
+  type VaultOmissions = Map<string, VaultLoginRefusal | undefined>
+  const vaultSends = new WeakMap<Set<string>, Set<string>>()
 
   function isVaultLoginRefusal(code: unknown): code is VaultLoginRefusalCode {
     return (
@@ -2369,7 +2371,7 @@ const anthropicAuthPlugin = async (
             if (refusal) throw refusal
           }
           if (
-            intent === 'serve' &&
+            (intent === 'serve' || intent === 'last-main') &&
             error instanceof NativeCustodyError &&
             isVaultLoginRefusal(error.code)
           )
@@ -7153,7 +7155,7 @@ const anthropicAuthPlugin = async (
           deferCredential = false,
           laneStartRequest = false,
           spentVaultRetries?: Set<string>,
-          vaultOmissions?: ReadonlyMap<string, VaultLoginRefusal>,
+          vaultOmissions?: VaultOmissions,
         ) => {
           const currentActivation = await hostGetAuth()
           if (currentActivation.type !== 'oauth')
@@ -7180,10 +7182,10 @@ const anthropicAuthPlugin = async (
               'This host uses the credential vault, but OpenCode holds a separate Anthropic login. Remove it and choose the vault login, or disconnect from the vault.',
             )
           assertNativeEnvironment()
-          const primarySnapshot = await readNativeAccountsForRequest(
-            nativeAccounts,
-            signal,
-          )
+          const primarySnapshot = vaultOmissions?.size
+            ? await nativeAccounts.read()
+            : await readNativeAccountsForRequest(nativeAccounts, signal)
+          signal?.throwIfAborted()
           const authority =
             mode === 'claustrum'
               ? 'committed'
@@ -7212,7 +7214,7 @@ const anthropicAuthPlugin = async (
                   account.enabled && account.state === 'needs_reauth',
               ) ||
                 [...(vaultOmissions?.values() ?? [])].some(
-                  (error) => error.code === 'sign-in-required',
+                  (error) => error?.code === 'sign-in-required',
                 ),
             )
           const dimensions = fallbackCustodyDimensions(
@@ -7324,7 +7326,7 @@ const anthropicAuthPlugin = async (
           let unavailable: NativeAccountView | undefined
           let credentialFailure: NativeCredentialUnavailableError | undefined
           let triedExpiredScopeRefresh = false
-          const omitted = vaultOmissions?.get('main')
+          const omitted = vaultOmissions?.has('main')
           try {
             if (omitted) unavailable = primaryAccount
             else
@@ -9310,6 +9312,8 @@ const anthropicAuthPlugin = async (
               }
             }
             const markRoundSent = () => {
+              if (nativeAuthorization.scopedAttempt)
+                vaultSends.get(spentVaultRetries)?.add(oauthAccountId)
               if (roundMarked) return
               if (roundPlan?.request && !rounds.markSent(roundPlan.request))
                 throw replan
@@ -10204,7 +10208,7 @@ const anthropicAuthPlugin = async (
           async function buildStickyOAuthRoutes(input: {
             sessionId: string
             storage: AccountStorage | null
-            vaultOmissions: ReadonlyMap<string, VaultLoginRefusal>
+            vaultOmissions: VaultOmissions
             mainAccessToken: string
             mainRefreshToken?: string
             mainPolicyDenied?: boolean
@@ -10663,20 +10667,29 @@ const anthropicAuthPlugin = async (
               init: RequestInit | undefined,
               refusal: ReturnType<typeof createRefusalOwner>,
               choseAgain: boolean,
-              vaultOmissions: ReadonlyMap<string, VaultLoginRefusal>,
+              vaultOmissions: VaultOmissions,
+              sentVaultRoutes: Set<string>,
             ) => Promise<Response>,
           ) {
             const run = async (
               input: string | URL | Request,
               init: RequestInit | undefined,
               choseAgain: boolean,
-              vaultOmissions: ReadonlyMap<string, VaultLoginRefusal>,
+              vaultOmissions: VaultOmissions,
+              sentVaultRoutes: Set<string>,
             ) => {
               const refusal = createRefusalOwner()
               try {
                 return await withCatalogTrustRefusal(async () => {
                   await requireCatalogTrust()
-                  return fetch(input, init, refusal, choseAgain, vaultOmissions)
+                  return fetch(
+                    input,
+                    init,
+                    refusal,
+                    choseAgain,
+                    vaultOmissions,
+                    sentVaultRoutes,
+                  )
                 })
               } catch (error) {
                 const certificate = certificateFailure(error, 'OpenCode')
@@ -10697,10 +10710,17 @@ const anthropicAuthPlugin = async (
               init?: RequestInit,
             ) => {
               let choseAgain = false
-              const vaultOmissions = new Map<string, VaultLoginRefusal>()
+              const vaultOmissions: VaultOmissions = new Map()
+              const sentVaultRoutes = new Set<string>()
               for (;;) {
                 try {
-                  return await run(input, init, choseAgain, vaultOmissions)
+                  return await run(
+                    input,
+                    init,
+                    choseAgain,
+                    vaultOmissions,
+                    sentVaultRoutes,
+                  )
                 } catch (error) {
                   if (error instanceof ChooseLoginAgain && !choseAgain) {
                     choseAgain = true
@@ -10715,6 +10735,9 @@ const anthropicAuthPlugin = async (
                     throw error
                   // A fresh vault list can make this login available again,
                   // but the same message must never take it back.
+                  for (const id of sentVaultRoutes)
+                    if (!vaultOmissions.has(id))
+                      vaultOmissions.set(id, undefined)
                   vaultOmissions.set(error.routeId, error)
                 }
               }
@@ -10751,7 +10774,7 @@ const anthropicAuthPlugin = async (
              */
             spentVaultRetries: Set<string>
             refusedOAuth: Set<string>
-            vaultOmissions: ReadonlyMap<string, VaultLoginRefusal>
+            vaultOmissions: VaultOmissions
             fallbackRefusalHeaders: Map<
               string,
               { identity: string | undefined; headers: Headers }
@@ -11212,7 +11235,14 @@ const anthropicAuthPlugin = async (
           const authTransport = withAbortableFetch({
             apiKey: '',
             fetch: withRefusalOwner(
-              async (input, init, refusal, choseAgain, vaultOmissions) => {
+              async (
+                input,
+                init,
+                refusal,
+                choseAgain,
+                vaultOmissions,
+                sentVaultRoutes,
+              ) => {
                 const hostRequestId = randomUUID()
                 const requestStartedAt = Date.now()
                 const requestSequence = ++sidebarRequestSequence
@@ -11260,6 +11290,10 @@ const anthropicAuthPlugin = async (
                   modelId: requestModel ?? undefined,
                   laneStartRequest,
                 }
+                vaultSends.set(
+                  requestRouting.spentVaultRetries,
+                  sentVaultRoutes,
+                )
                 if (sessionId && requestClass === 'main') {
                   cacheRequestByTrace.set(trace, {
                     sessionId,

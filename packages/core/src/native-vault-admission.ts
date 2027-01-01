@@ -70,9 +70,12 @@ export async function readNativeAccountsForRequest(
 
   let pending = refreshing.get(runtime)
   if (!pending) {
-    pending = refreshForRequest(runtime, 'ready').finally(() =>
-      refreshing.delete(runtime),
-    )
+    pending = refreshForRequest(
+      runtime,
+      'ready',
+      undefined,
+      nativeVaultNeedsSignIn(snapshot),
+    ).finally(() => refreshing.delete(runtime))
     refreshing.set(runtime, pending)
   }
   return waitForRequest(pending, signal)
@@ -82,6 +85,7 @@ async function refreshForRequest(
   runtime: NativeAccountRuntime,
   admission: 'cold' | 'ready',
   signal?: AbortSignal,
+  needsSignIn = false,
 ): Promise<NativeAccountSnapshot> {
   const deadline = new AbortController()
   const timer = setTimeout(
@@ -91,7 +95,6 @@ async function refreshForRequest(
   const combined = signal
     ? AbortSignal.any([deadline.signal, signal])
     : deadline.signal
-  let needsSignIn = false
   try {
     const roster = await runtime.vault
       .refresh(combined, admission)
@@ -101,7 +104,8 @@ async function refreshForRequest(
       const snapshot = await waitForRequest(runtime.read(), combined).catch(
         (error) => {
           signal?.throwIfAborted()
-          if (deadline.signal.aborted) throw new NativeVaultNoAccountError()
+          if (deadline.signal.aborted)
+            throw new NativeVaultNoAccountError(undefined, needsSignIn)
           throw error
         },
       )

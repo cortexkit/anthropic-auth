@@ -3946,6 +3946,10 @@ async function executeWithFallback(
       // This message still chooses from the remaining logins only.
       refused.set(error.routeId, error.code)
       routingState.advice = undefined
+      options = {
+        ...options,
+        triedLogins: new Set(routingState.attemptedOAuth?.keys()),
+      }
     }
   }
 }
@@ -3967,10 +3971,11 @@ async function chooseAndSend(
     routingState,
   }
   const native = getPiNativeRuntime(options.storagePath)
-  let snapshot = await native.requestView(
-    options.streamOptions?.signal,
-    options.model.id,
-  )
+  const readChoiceView = () =>
+    routingState.refusedVaultRoutes?.size
+      ? native.view(options.streamOptions?.signal, options.model.id)
+      : native.requestView(options.streamOptions?.signal, options.model.id)
+  let snapshot = await readChoiceView()
   const sdkWarm = isPiSdkWarm(options.streamOptions)
   if (
     !options.laneStart &&
@@ -3981,10 +3986,7 @@ async function chooseAndSend(
       options.streamOptions?.signal,
     ))
   )
-    snapshot = await native.requestView(
-      options.streamOptions?.signal,
-      options.model.id,
-    )
+    snapshot = await readChoiceView()
   const chosenFrom = snapshot
   const usedUpAtStart =
     options.choseAgain || options.laneStart || sdkWarm
@@ -4164,7 +4166,7 @@ async function chooseAndSend(
     return {
       ...current,
       // Quota on a removed login cannot explain why the remaining routes fail.
-      // Keep accounts that actually need sign-in so that message still wins.
+      // Keep the sign-in evidence so a terminal refusal can explain it.
       accounts: quotaManager
         .withQuotaErrors(current)
         .accounts.map((account) => {
@@ -4997,6 +4999,8 @@ async function chooseAndSend(
       (account) =>
         !routingState.refusedVaultRoutes?.has(account.id) &&
         !routingState.refusedLocalRoutes?.has(account.id) &&
+        (!routingState.refusedVaultRoutes?.size ||
+          !options.triedLogins?.has(piTriedLoginKey(account))) &&
         (!wasRemoved(account) || passedLimitOf(account)),
     )
     return offers.some(

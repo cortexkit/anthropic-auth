@@ -301,6 +301,10 @@ export interface NativeVaultRuntime {
     signal?: AbortSignal,
     options?: NativeCustodyAuthorizeOptions,
   ): Promise<NativeCustodyReceipt>
+  assertReceiptCurrent(
+    receipt: NativeCustodyReceipt,
+    signal?: AbortSignal,
+  ): Promise<void>
   reportFailure(
     receipt: NativeCustodyReceipt,
     status: number,
@@ -539,7 +543,7 @@ export function createNativeVaultRuntime(
     foregroundWake.abort()
     foregroundWake = new AbortController()
   }
-  let insulaTransportEpoch = 0
+  let custodyTransportEpoch = 0
   const newCustody = (hosted: boolean) =>
     createNativeCustody({
       host: options.host,
@@ -562,7 +566,7 @@ export function createNativeVaultRuntime(
       onConnectionChanged: () => {
         refusals.clear()
         resetForegroundRetry()
-        insulaTransportEpoch++
+        custodyTransportEpoch++
         insula?.release()
         insula = undefined
       },
@@ -641,12 +645,12 @@ export function createNativeVaultRuntime(
       const owner = custody
       const hosted = custodyHosted
       const generation = owner.generation ?? 0
-      const transportEpoch = insulaTransportEpoch
+      const transportEpoch = custodyTransportEpoch
       const assertTransport = () => {
         if (closing || shutdown.signal.aborted)
           throw new NativeCustodyError('closed')
         assertCustodyOwner(owner, generation)
-        if (transportEpoch !== insulaTransportEpoch)
+        if (transportEpoch !== custodyTransportEpoch)
           throw new NativeCustodyError('route-unavailable')
       }
       if (!hosted) await readClaustrumEnrollmentToken(tokenPath)
@@ -755,7 +759,7 @@ export function createNativeVaultRuntime(
       insula &&
       (insula.owner !== custody ||
         insula.generation !== (custody.generation ?? 0) ||
-        insula.transportEpoch !== insulaTransportEpoch)
+        insula.transportEpoch !== custodyTransportEpoch)
     ) {
       insula.release()
       insula = undefined
@@ -794,6 +798,7 @@ export function createNativeVaultRuntime(
       logicalId: string
       owner: NativeCustody
       generation: number
+      transportEpoch: number
     }
   >()
   const retryUsed = new WeakSet<NativeCustodyReceipt>()
@@ -1121,6 +1126,7 @@ export function createNativeVaultRuntime(
   function startDiscovery(foreground: boolean) {
     const epoch = foregroundEpoch
     const owner = custody
+    const transportEpoch = custodyTransportEpoch
     const discover = options.discover ?? owner.discover
     let listed = false
     let listSequence: number | undefined
@@ -1158,6 +1164,7 @@ export function createNativeVaultRuntime(
           listed &&
           roster &&
           custody === owner &&
+          transportEpoch === custodyTransportEpoch &&
           listSequence !== undefined
         ) {
           for (const [routeId, mark] of refusals)
@@ -1523,6 +1530,7 @@ export function createNativeVaultRuntime(
       const owner = custody
       const generation = owner.generation ?? 0
       const readSequence = refusalSequence
+      const transportEpoch = custodyTransportEpoch
       const receipt = await owner
         .authorize(
           {
@@ -1539,7 +1547,8 @@ export function createNativeVaultRuntime(
           ) {
             check(combined)
             assertCustodyOwner(owner, generation)
-            markRefusal(row, generation, error.code, readSequence)
+            if (transportEpoch === custodyTransportEpoch)
+              markRefusal(row, generation, error.code, readSequence)
           } else if (
             error instanceof NativeCustodyError &&
             error.code === 'record-not-found' &&
@@ -1603,8 +1612,16 @@ export function createNativeVaultRuntime(
         logicalId,
         owner,
         generation,
+        transportEpoch,
       })
       return receipt
+    },
+    async assertReceiptCurrent(receipt, signal) {
+      const combined = signalFor(signal)
+      await requireActive(combined)
+      check(combined)
+      if (requireIssued(receipt).transportEpoch !== custodyTransportEpoch)
+        throw new NativeCustodyError('route-unavailable')
     },
     async reportFailure(receipt, status, source) {
       requireIssued(receipt)
@@ -2503,6 +2520,8 @@ export function leaseNativeVaultRuntime(
     read: () => use().read(),
     refresh: (signal, admission) => use().refresh(signal, admission),
     authorize: (id, signal, options) => use().authorize(id, signal, options),
+    assertReceiptCurrent: (receipt, signal) =>
+      use().assertReceiptCurrent(receipt, signal),
     reportFailure: (receipt, status, source) =>
       use().reportFailure(receipt, status, source),
     prepareRetry: (receipt, signal, site) =>

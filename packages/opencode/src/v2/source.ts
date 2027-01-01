@@ -3110,7 +3110,7 @@ export function createNativeAnthropicSource(
       // Account selection rejects a WebSocket relay before any OAuth token
       // refresh or retrieval starts.
       assertTransport(snapshot, gateway())
-      if (snapshot.mode === 'claustrum') {
+      if (snapshot.mode === 'claustrum' && !reselection) {
         const roster = await raceWithSignal(signal, () =>
           readNativeAccountsForRequest(runtime, signal),
         )
@@ -5078,7 +5078,7 @@ export function createNativeAnthropicSource(
         }
       }
       if (account.source === 'vault') {
-        const receipt =
+        const fromChoice =
           selectedReceipt &&
           !continued &&
           !next &&
@@ -5093,13 +5093,50 @@ export function createNativeAnthropicSource(
             selectedReceipt.receipt.assertedAccountIdentity,
           )
             ? selectedReceipt.receipt
-            : await raceWithSignal(signal, () =>
-                runtime.authorizeVault(
-                  accountId,
-                  signal,
-                  skipVaultRefreshRetry ? { refreshRetry: false } : undefined,
-                ),
+            : undefined
+        const freshReceipt = () =>
+          raceWithSignal(signal, () =>
+            runtime.authorizeVault(
+              accountId,
+              signal,
+              skipVaultRefreshRetry ? { refreshRetry: false } : undefined,
+            ),
+          )
+        let receipt = fromChoice ?? (await freshReceipt())
+        if (
+          !(await admitted(
+            accountId,
+            modelID,
+            'oauth',
+            active,
+            scope,
+            onRefusal,
+            undefined,
+            heldClaim,
+          ))
+        )
+          return undefined
+        if (fromChoice) {
+          // A chooser receipt did not see changes to the host's enrollment
+          // that happened before headers. Recheck custody before handoff.
+          try {
+            await runtime.vault.assertReceiptCurrent(fromChoice, signal)
+          } catch (error) {
+            signal.throwIfAborted()
+            if (!(error instanceof NativeCustodyError)) throw error
+            receipt = await freshReceipt()
+            if (
+              account.credentialId !== receipt.credentialId ||
+              !account.accountIdentity ||
+              !receipt.assertedAccountIdentity ||
+              !sameClaudeAccount(
+                account.accountIdentity,
+                receipt.assertedAccountIdentity,
               )
+            )
+              return undefined
+          }
+        }
         active.signal.throwIfAborted()
         const identity = receipt.accountIdentity
         const assertion = receipt.assertedAccountIdentity
@@ -5116,19 +5153,6 @@ export function createNativeAnthropicSource(
               !sameClaudeAccount(choice.account.accountIdentity, assertion) ||
               (choice.assertedAccountIdentity !== undefined &&
                 !sameClaudeAccount(choice.assertedAccountIdentity, assertion))))
-        )
-          return undefined
-        if (
-          !(await admitted(
-            accountId,
-            modelID,
-            'oauth',
-            active,
-            scope,
-            onRefusal,
-            undefined,
-            heldClaim,
-          ))
         )
           return undefined
         const provenance: NativeSourceProvenance = {

@@ -5686,7 +5686,7 @@ for (const quotaPoll of ['saved', 'superseded'] as const) {
     expect(f.routing.asks()).toHaveLength(1)
     expect(f.sends).toEqual([routingMain.credential_id])
     expect(hostRetry.errorMessage).toBe(
-      'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+      'No vault account can serve this request. Open /claude to see why.',
     )
   })
 }
@@ -5712,7 +5712,7 @@ for (const mode of ['sticky-balanced', 'main-first'] as const) {
     expect(f.routing.asks()).toHaveLength(2)
     expect(hostRetry.stopReason).toBe('error')
     expect(hostRetry.errorMessage).toBe(
-      'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+      'No vault account can serve this request. Open /claude to see why.',
     )
 
     expect((await f.run(false, 1)).stopReason).toBe('stop')
@@ -5756,14 +5756,14 @@ async function publishVaultRemovalFloor(
   ).toBe(true)
 }
 
-const vaultRemovalSignIn =
-  'No vault account can serve this request. Open /claude to see which account needs signing in again.'
+const vaultRemovalMessage =
+  'No vault account can serve this request. Open /claude to see why.'
 
 test('Pi vault quota refusal in main-first ignores the quota floor of a login removed this turn', async () => {
   const f = await removeOnlyVaultLogin()
   await publishVaultRemovalFloor(f.native, 'main', routingMain.account_id)
 
-  expect((await f.run()).errorMessage).toBe(vaultRemovalSignIn)
+  expect((await f.run()).errorMessage).toBe(vaultRemovalMessage)
   expect(f.routing?.asks()).toHaveLength(1)
   expect(f.sends).toEqual([routingMain.credential_id])
 })
@@ -5798,7 +5798,9 @@ test('Pi vault quota refusal keeps sign-in precedence for a removed login', asyn
       await publishVaultRemovalFloor(f.native, work.id, routingWork.account_id)
   })
 
-  expect((await f.run()).errorMessage).toBe(vaultRemovalSignIn)
+  expect((await f.run()).errorMessage).toBe(
+    'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+  )
   expect(finalView()?.accounts).toContainEqual(
     expect.objectContaining({
       accountIdentity: routingMain.account_id,
@@ -10094,6 +10096,36 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
     })
   }
 }
+
+for (const status of [400, 402, 403]) {
+  test(`Pi vault routing keeps provider ${status} behavior`, async () => {
+    const f = await vaultLoginRefusalStream('main-first', false)
+    f.rejectSend(status)
+    const result = await f.send()
+    expect(f.sends).toEqual(status === 403 ? [f.main, f.work] : [f.main])
+    if (status === 403) expect(result.stopReason).toBe('stop')
+    else expect(result.errorMessage).toContain(`HTTP ${status}`)
+    expect(f.lists()).toBe(0)
+  })
+}
+
+test('Pi a temporary vault refusal does not send on another login', async () => {
+  const f = await vaultLoginRefusalStream('main-first', true)
+  f.refuse(
+    new ClaustrumCredentialError(
+      'credential_unavailable',
+      'transient',
+      'retry',
+    ),
+  )
+  expect((await f.send()).errorMessage).toBe(
+    'Native custody refused: unavailable',
+  )
+  expect(f.sends).toEqual([])
+  expect(f.gets).toEqual([f.main])
+  expect(f.asks).toHaveLength(1)
+  expect(f.lists()).toBe(0)
+})
 
 test('refresh_failed: Pi sends with a kept receipt but SDK warm refuses it', async () => {
   const f = await fixture()
