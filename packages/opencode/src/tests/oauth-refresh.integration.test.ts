@@ -570,7 +570,13 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
         expect(response.status).toBe(401)
         expect(await response.text()).toContain('requires re-login')
         expect(refreshes).toBe(1)
-        expect(fetchMock).toHaveBeenCalledTimes(1)
+        // A background account profile check can race the refresh. Neither
+        // the Claude Messages endpoint nor the paid route should be opened.
+        expect(
+          fetchMock.mock.calls
+            .map(([input]) => new URL(extractUrl(input)).pathname)
+            .filter((path) => path !== '/api/oauth/profile'),
+        ).toEqual(['/v1/oauth/token'])
       } finally {
         fetchMock.mockRestore()
         setSystemTime()

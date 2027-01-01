@@ -2185,7 +2185,20 @@ const anthropicAuthPlugin = async (
     }
   }
   type VaultOmissions = Map<string, VaultLoginRefusal | undefined>
-  const vaultSends = new WeakMap<Set<string>, Set<string>>()
+  type VaultSend = Pick<
+    NativeCustodyReceipt,
+    'credentialId' | 'assertedAccountIdentity'
+  > & { routeId: string }
+  type VaultRecovery = { sent: VaultSend[]; omissions: VaultOmissions }
+  const vaultSends = new WeakMap<Set<string>, VaultRecovery>()
+  const alreadySentWith = (sent: VaultSend[], account: NativeAccountView) =>
+    sent.some(
+      (login) =>
+        login.credentialId === account.credentialId &&
+        !!login.assertedAccountIdentity &&
+        !!account.accountIdentity &&
+        sameAccount(login.assertedAccountIdentity, account.accountIdentity),
+    )
 
   function isVaultLoginRefusal(code: unknown): code is VaultLoginRefusalCode {
     return code === 'not-active' || code === 'sign-in-required'
@@ -9305,11 +9318,25 @@ const anthropicAuthPlugin = async (
               }
             }
             const markRoundSent = () => {
-              if (nativeAuthorization.scopedAttempt)
-                vaultSends.get(spentVaultRetries)?.add(oauthAccountId)
               if (roundMarked) return
               if (roundPlan?.request && !rounds.markSent(roundPlan.request))
                 throw replan
+              const attempt = nativeAuthorization.scopedAttempt
+              const recovery = vaultSends.get(spentVaultRetries)
+              if (attempt && recovery) {
+                recovery.sent.push({
+                  routeId: oauthAccountId,
+                  credentialId: attempt.credentialId,
+                  assertedAccountIdentity: attempt.assertedAccountIdentity,
+                })
+                // In recovery, a later walk of the pool must not send this
+                // message to the same login again.
+                if (
+                  recovery.omissions.size &&
+                  !recovery.omissions.has(oauthAccountId)
+                )
+                  recovery.omissions.set(oauthAccountId, undefined)
+              }
               if (primary && roundPlan?.kind === 'source' && roundPlan.request)
                 roundTurn = cacheKeepManager.beginRealTurn(primary.sessionId)
               if (
@@ -10654,35 +10681,43 @@ const anthropicAuthPlugin = async (
             }
           }
 
+          type FetchRoutingState = Pick<
+            RequestRouting,
+            | 'hostRequestId'
+            | 'trace'
+            | 'refusal'
+            | 'attemptedPaid'
+            | 'spentVaultRetries'
+            | 'refusedOAuth'
+            | 'vaultOmissions'
+            | 'fallbackRefusalHeaders'
+            | 'providerBlockers'
+          > & {
+            requestStartedAt: number
+            requestSequence: number
+            countedRequest: boolean
+            refusalHeaders: Map<string, Headers>
+            sentVaultRoutes: VaultSend[]
+          }
+
           function withRefusalOwner(
             fetch: (
               input: string | URL | Request,
               init: RequestInit | undefined,
-              refusal: ReturnType<typeof createRefusalOwner>,
               choseAgain: boolean,
-              vaultOmissions: VaultOmissions,
-              sentVaultRoutes: Set<string>,
+              state: FetchRoutingState,
             ) => Promise<Response>,
           ) {
             const run = async (
               input: string | URL | Request,
               init: RequestInit | undefined,
               choseAgain: boolean,
-              vaultOmissions: VaultOmissions,
-              sentVaultRoutes: Set<string>,
+              state: FetchRoutingState,
             ) => {
-              const refusal = createRefusalOwner()
               try {
                 return await withCatalogTrustRefusal(async () => {
                   await requireCatalogTrust()
-                  return fetch(
-                    input,
-                    init,
-                    refusal,
-                    choseAgain,
-                    vaultOmissions,
-                    sentVaultRoutes,
-                  )
+                  return fetch(input, init, choseAgain, state)
                 })
               } catch (error) {
                 const certificate = certificateFailure(error, 'OpenCode')
@@ -10694,8 +10729,6 @@ const anthropicAuthPlugin = async (
                 const response = catalogTrustRefusalResponse(error)
                 localInvalidRequestResponses.add(response)
                 return response
-              } finally {
-                refusal.finish()
               }
             }
             return async (
@@ -10703,38 +10736,61 @@ const anthropicAuthPlugin = async (
               init?: RequestInit,
             ) => {
               let choseAgain = false
-              const vaultOmissions: VaultOmissions = new Map()
-              const sentVaultRoutes = new Set<string>()
-              for (;;) {
-                try {
-                  return await run(
-                    input,
-                    init,
-                    choseAgain,
-                    vaultOmissions,
-                    sentVaultRoutes,
-                  )
-                } catch (error) {
-                  if (error instanceof ChooseLoginAgain && !choseAgain) {
-                    choseAgain = true
-                    continue
+              const state: FetchRoutingState = {
+                hostRequestId: randomUUID(),
+                requestStartedAt: Date.now(),
+                requestSequence: ++sidebarRequestSequence,
+                trace: createPerfTrace({
+                  bodyBytes:
+                    typeof init?.body === 'string'
+                      ? init.body.length
+                      : undefined,
+                }),
+                refusal: createRefusalOwner(),
+                attemptedPaid: new Set(),
+                spentVaultRetries: new Set(),
+                refusedOAuth: new Set(),
+                vaultOmissions: new Map(),
+                fallbackRefusalHeaders: new Map(),
+                providerBlockers: new Map(),
+                countedRequest: false,
+                refusalHeaders: new Map(),
+                sentVaultRoutes: [],
+              }
+              const { vaultOmissions, sentVaultRoutes } = state
+              vaultSends.set(state.spentVaultRetries, {
+                sent: sentVaultRoutes,
+                omissions: vaultOmissions,
+              })
+              try {
+                for (;;) {
+                  try {
+                    return await run(input, init, choseAgain, state)
+                  } catch (error) {
+                    if (error instanceof ChooseLoginAgain && !choseAgain) {
+                      choseAgain = true
+                      continue
+                    }
+                    // A lane start prepares the chat's cache on its chosen login only.
+                    if (
+                      !(error instanceof VaultLoginRefusal) ||
+                      mergeHeaders(input, init).get(
+                        LANE_START_REQUEST_HEADER,
+                      ) === '1' ||
+                      vaultOmissions.get(error.routeId) ||
+                      !isReplayableRequest(input, init?.body)
+                    )
+                      throw error
+                    // A fresh vault list can make this login available again,
+                    // but the same message must never take it back.
+                    for (const login of sentVaultRoutes)
+                      if (!vaultOmissions.has(login.routeId))
+                        vaultOmissions.set(login.routeId, undefined)
+                    vaultOmissions.set(error.routeId, error)
                   }
-                  // A lane start prepares the chat's cache on its chosen login only.
-                  if (
-                    !(error instanceof VaultLoginRefusal) ||
-                    mergeHeaders(input, init).get(LANE_START_REQUEST_HEADER) ===
-                      '1' ||
-                    vaultOmissions.has(error.routeId) ||
-                    !isReplayableRequest(input, init?.body)
-                  )
-                    throw error
-                  // A fresh vault list can make this login available again,
-                  // but the same message must never take it back.
-                  for (const id of sentVaultRoutes)
-                    if (!vaultOmissions.has(id))
-                      vaultOmissions.set(id, undefined)
-                  vaultOmissions.set(error.routeId, error)
                 }
+              } finally {
+                state.refusal.finish()
               }
             }
           }
@@ -11230,17 +11286,26 @@ const anthropicAuthPlugin = async (
           const authTransport = withAbortableFetch({
             apiKey: '',
             fetch: withRefusalOwner(
-              async (
-                input,
-                init,
-                refusal,
-                choseAgain,
-                vaultOmissions,
-                sentVaultRoutes,
-              ) => {
-                const hostRequestId = randomUUID()
-                const requestStartedAt = Date.now()
-                const requestSequence = ++sidebarRequestSequence
+              // Choosing another login does not start another host request.
+              async (input, init, choseAgain, state) => {
+                const {
+                  hostRequestId,
+                  requestStartedAt,
+                  requestSequence,
+                  trace,
+                  refusal,
+                  vaultOmissions,
+                  sentVaultRoutes,
+                } = state
+                if (vaultOmissions.size) {
+                  const current = await nativeAccounts.read()
+                  for (const account of current.accounts)
+                    if (
+                      !vaultOmissions.has(account.id) &&
+                      alreadySentWith(sentVaultRoutes, account)
+                    )
+                      vaultOmissions.set(account.id, undefined)
+                }
                 if (input instanceof Request && init?.signal === undefined)
                   init = { ...init, signal: input.signal }
                 const incomingHeaders = mergeHeaders(input, init)
@@ -11262,33 +11327,15 @@ const anthropicAuthPlugin = async (
 
                 const initialBody = init?.body
                 const requestModel = parseRequestModel(initialBody)
-                const trace = createPerfTrace({
-                  bodyBytes:
-                    typeof initialBody === 'string'
-                      ? initialBody.length
-                      : undefined,
-                })
                 const requestRouting: RequestRouting = {
-                  hostRequestId,
-                  trace,
+                  ...state,
                   refusalFallbackMode,
-                  refusal,
-                  attemptedPaid: new Set(),
-                  spentVaultRetries: new Set(),
-                  refusedOAuth: new Set(),
-                  vaultOmissions,
-                  fallbackRefusalHeaders: new Map(),
-                  providerBlockers: new Map(),
                   sessionId,
                   // The requested model: a refusal round's serving model is
                   // chosen later, per send, and checks its own quota there.
                   modelId: requestModel ?? undefined,
                   laneStartRequest,
                 }
-                vaultSends.set(
-                  requestRouting.spentVaultRetries,
-                  sentVaultRoutes,
-                )
                 if (sessionId && requestClass === 'main') {
                   cacheRequestByTrace.set(trace, {
                     sessionId,
@@ -11677,10 +11724,9 @@ const anthropicAuthPlugin = async (
                   billingRequestKind === 'primary'
                 if (sessionId && mainStep)
                   stickyQuotaRefusals.select(sessionId, requestModel)
-                let countedRequest = false
                 function countSessionRequest() {
-                  if (!replayableRequest || countedRequest) return
-                  countedRequest = true
+                  if (!replayableRequest || state.countedRequest) return
+                  state.countedRequest = true
                   sessionRequestCount++
                   if (
                     auth.access &&
@@ -11695,7 +11741,7 @@ const anthropicAuthPlugin = async (
                 let sharedRoutingDecision = false
                 // Each login's latest refusal in this request, for the text of a
                 // wait that runs out.
-                const refusalHeaders = new Map<string, Headers>()
+                const { refusalHeaders } = state
                 // The OpenCode 1 host (the app this plugin's fetch runs inside)
                 // abandons a model request that has no response after 5 minutes.
                 // The first ask may wait up to 4 minutes for an account. An ask
@@ -11708,9 +11754,10 @@ const anthropicAuthPlugin = async (
                     snapshot: NativeAccountSnapshot,
                   ) => ReadonlySet<string>,
                 ) {
-                  const maxInRequestMs = afterRefusal
-                    ? Math.max(0, requestStartedAt + 240_000 - Date.now())
-                    : 240_000
+                  const maxInRequestMs =
+                    afterRefusal || vaultOmissions.size
+                      ? Math.max(0, requestStartedAt + 240_000 - Date.now())
+                      : 240_000
                   const offers = (view: NativeAccountSnapshot) => {
                     const omitted = omit?.(view)
                     return routingCandidates(view.accounts).filter(
@@ -11734,7 +11781,10 @@ const anthropicAuthPlugin = async (
                           routingModelId ?? '',
                           candidates,
                           {
-                            requestId: hostRequestId,
+                            requestId:
+                              afterRefusal || vaultOmissions.size
+                                ? undefined
+                                : hostRequestId,
                             step: mainStep ? 'main' : undefined,
                             capacityWait: { maxInRequestMs },
                             afterRefusal,
@@ -13852,7 +13902,10 @@ const anthropicAuthPlugin = async (
                     },
                   )
                   if (replacement) return wrapResponse(replacement)
-                  return modelDeniedResponse()
+                  const retained = refusal.latest
+                  return retained
+                    ? wrapResponse(retained)
+                    : modelDeniedResponse()
                 }
 
                 // Fallback-first reached main only after its fallback attempts.

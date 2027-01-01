@@ -3,6 +3,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
+import * as core from '@cortexkit/anthropic-auth-core'
 import {
   createNativeAccountRuntime,
   custodyTombstoneOAuth,
@@ -300,6 +301,7 @@ async function vaultRefusalSeat(
   mode: string,
   shared: boolean,
   single: boolean,
+  options: { fallback503?: boolean; afterAsk?: () => void } = {},
 ) {
   const { root, plugins } = await startBody('opencode-vault-refusal-')
   const rows = single ? [mainRow] : [mainRow, workRow]
@@ -307,7 +309,10 @@ async function vaultRefusalSeat(
     rows: () => [mainRow],
     token: 'cd'.repeat(32),
     expectedCredentials: [mainRow.id],
-    legacyConfig: scopedLegacyConfig({ routing: { mode } }),
+    legacyConfig: scopedLegacyConfig({
+      routing: { mode },
+      ...(options.fallback503 && { fallbackOn: [503] }),
+    }),
   })
   const listStarted = lifetimes.gate()
   const releaseList = lifetimes.gate()
@@ -316,6 +321,7 @@ async function vaultRefusalSeat(
   const gets: string[] = []
   const sends: string[] = []
   const asks: { offered: string[]; warm?: string }[] = []
+  const questionIds: string[] = []
   let refuse: ClaustrumCredentialError | undefined
   let refusalAfter401: ClaustrumCredentialError | undefined
   let status: number | undefined
@@ -361,6 +367,7 @@ async function vaultRefusalSeat(
   else
     globals[key] = () => ({
       async accountFor(input: {
+        request_id: string
         candidates: {
           accounts: { account_id: string; credential_id: string }[]
         }
@@ -371,9 +378,11 @@ async function vaultRefusalSeat(
           offered: offered.map((account) => account.account_id),
           warm: input.warm_credential,
         })
+        questionIds.push(input.request_id)
+        options.afterAsk?.()
         return (
           offered.find((account) => account.account_id === mainRow.accountId) ??
-          offered[0]
+          (options.fallback503 ? undefined : offered[0])
         )
       },
       report() {},
@@ -388,6 +397,8 @@ async function vaultRefusalSeat(
       )
       if (!row) throw new Error('Unexpected credential used to send a message')
       sends.push(row.id)
+      if (row === workRow && options.fallback503)
+        return new Response('Work could not serve', { status: 503 })
       if (row === mainRow && status) {
         if (status === 401)
           refuse =
@@ -439,6 +450,7 @@ async function vaultRefusalSeat(
     gets,
     sends,
     asks,
+    questionIds,
     send,
     listStarted,
     releaseList,
@@ -566,6 +578,59 @@ for (const mode of ['main-first', 'sticky-balanced']) {
 }
 
 describe('OpenCode scoped custody serving', () => {
+  test('OC1 fallback-first sends once to work after main signs out', async () => {
+    const f = await vaultRefusalSeat('fallback-first', true, false, {
+      fallback503: true,
+    })
+    f.start()
+    f.refuse(
+      new ClaustrumCredentialError('needs_reauth', 'auth_required', 'reauth'),
+    )
+    expect(await f.send()).toBe(503)
+    expect(f.sends).toEqual([workRow.id])
+  })
+
+  test('OC1 sign-in recovery keeps the elapsed routing budget and makes a new question', async () => {
+    const clock = Date.now.bind(Date)
+    let elapsed = 0
+    let recovering = false
+    const now = spyOn(Date, 'now').mockImplementation(() => clock() + elapsed)
+    lifetimes.deferCleanup(() => now.mockRestore())
+    const budgets: number[] = []
+    const createRelay = core.createRoutingRelay
+    const relay = spyOn(core, 'createRoutingRelay').mockImplementation(
+      (...args) => {
+        const actual = createRelay(...args)
+        const ask = actual.accountFor.bind(actual)
+        actual.accountFor = (...input) => {
+          const capacity = input[3]?.capacityWait
+          if (typeof capacity === 'object')
+            budgets.push(capacity.maxInRequestMs)
+          return ask(...input)
+        }
+        return actual
+      },
+    )
+    lifetimes.deferCleanup(() => relay.mockRestore())
+    const f = await vaultRefusalSeat('sticky-balanced', true, false, {
+      afterAsk: () => {
+        if (recovering) elapsed = 210_000
+      },
+    })
+    expect(await f.send()).toBe(200)
+    budgets.length = f.questionIds.length = 0
+    f.start()
+    recovering = true
+    f.rejectSend(401)
+    expect(await f.send()).toBe(200)
+    expect(budgets).toHaveLength(2)
+    expect(budgets[0]).toBeGreaterThan(239_000)
+    expect(budgets[1]).toBeLessThanOrEqual(30_000)
+    expect(budgets[1]).toBeGreaterThan(0)
+    expect(f.questionIds).toEqual([expect.any(String), expect.any(String)])
+    expect(f.questionIds[1]).not.toBe(f.questionIds[0])
+  })
+
   test('OC1 lane start stops on its signed-out vault login', async () => {
     const f = await vaultRefusalSeat('main-first', false, false)
     expect(await f.send()).toBe(200)
