@@ -143,6 +143,8 @@ type Returning = {
   >
 }
 
+type PendingReturn = Returning & { loading?: Promise<void> }
+
 type FamilyState = {
   level: number
   clean: number
@@ -273,6 +275,7 @@ export type RefusalFallbackRoundLifecycleOptions = {
 export class RefusalFallbackRoundEngine {
   readonly #sessions = new Map<string, Session>()
   readonly #sessionLifetimes = new Map<string, object>()
+  readonly #restartReturns = new Map<string, PendingReturn>()
   readonly #requests = new WeakMap<RefusalFallbackRoundRequest, Request>()
   readonly #thinking: RecoveryThinkingStore
   readonly #cacheKeep: CacheKeepManager | undefined
@@ -289,7 +292,28 @@ export class RefusalFallbackRoundEngine {
   }
 
   loadThinking(sessionId: string): Promise<void> {
-    return this.#thinking.loadSession(sessionId)
+    const cacheKeep = this.#cacheKeep
+    if (!cacheKeep || this.#sessionLifetimes.has(sessionId))
+      return this.#thinking.loadSession(sessionId)
+    const existing = this.#restartReturns.get(sessionId)?.loading
+    if (existing) return existing
+    const returning: PendingReturn = {}
+    this.#restartReturns.set(sessionId, returning)
+    const current = () => this.#restartReturns.get(sessionId) === returning
+    returning.loading = this.#thinking
+      .loadSession(sessionId, async (signal) => {
+        if (!current() || !this.#thinking.hasDigests(sessionId)) return
+        const marker = await cacheKeep.prepareTrackedReturnMarker(
+          sessionId,
+          () => !signal.aborted && current(),
+        )
+        if (!signal.aborted && current()) returning.sourceMarker = marker
+      })
+      .finally(() => {
+        if (current() && !returning.sourceMarker)
+          this.#restartReturns.delete(sessionId)
+      })
+    return returning.loading
   }
 
   /** The next primary may be a fallback step; planning still checks its route and prefix. */
@@ -304,6 +328,7 @@ export class RefusalFallbackRoundEngine {
   forgetSession(sessionId: string): void {
     this.#sessions.delete(sessionId)
     this.#sessionLifetimes.delete(sessionId)
+    this.#restartReturns.delete(sessionId)
     this.#thinking.forgetSession(sessionId)
   }
 
@@ -417,6 +442,8 @@ export class RefusalFallbackRoundEngine {
     const unchanged = { kind: 'source', bodyText: input.bodyText } as const
     if (input.kind !== 'primary') return unchanged
     const { requestedModel, sessionId, oauth } = input
+    const restartMarker = this.#restartReturns.get(sessionId)?.sourceMarker
+    this.#restartReturns.delete(sessionId)
     let session = this.#sessions.get(sessionId)
     let endedForModel = false
     if (session && session.model !== requestedModel) {
@@ -467,7 +494,7 @@ export class RefusalFallbackRoundEngine {
       undefined,
       inferReturn
         ? () => {
-            returning ??= {}
+            returning ??= { sourceMarker: restartMarker }
           }
         : undefined,
     )
@@ -481,6 +508,7 @@ export class RefusalFallbackRoundEngine {
       parsed &&
         this.#restoreReturnMarker(sessionId, parsed, oauth.cache, returning),
     )
+    if (inferReturn && returning) returning.sourceMarker = undefined
     if (sourceCacheMarkerRestored) bodyText = JSON.stringify(parsed)
     const source = {
       kind: 'source' as const,

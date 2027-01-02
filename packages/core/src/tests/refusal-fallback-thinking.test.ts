@@ -80,6 +80,24 @@ test('the first source request waits past 100 ms for an existing thinking record
   }
 })
 
+test('slow return-marker preparation cannot hold up the thinking load', async () => {
+  const store = new RecoveryThinkingStore({ persist: false })
+  const preparing = Promise.withResolvers<AbortSignal>()
+  const finish = Promise.withResolvers<void>()
+  try {
+    const loading = store.loadSession(sessionId, async (signal) => {
+      preparing.resolve(signal)
+      await finish.promise
+    })
+    const signal = await preparing.promise
+    expect(signal.aborted).toBe(false)
+    await loading
+    expect(signal.aborted).toBe(true)
+  } finally {
+    finish.resolve()
+  }
+})
+
 test('consecutive flushes from overlapping thinking stores preserve both new digests', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'thinking-merge-'))
   try {

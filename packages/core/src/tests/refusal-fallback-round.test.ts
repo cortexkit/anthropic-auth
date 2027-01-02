@@ -9,6 +9,7 @@ import {
 import { CacheKeepManager } from '../cachekeep.ts'
 import { hasValidRequestBodySignature, signRequestBody } from '../cch.ts'
 import { dispatchRefusalFallback } from '../refusal-fallback-dispatch.ts'
+import { KeptBody } from '../kept-body.ts'
 import {
   estimateRefusalFallbackInput,
   refusalFallbackEstimateBase,
@@ -147,7 +148,7 @@ test.each(
       ] as const,
   ),
 )(
-  'the %s return handles the kept prefix without replacing the tail marker (%s)',
+  'the %s return restores the kept prefix without replacing the tail marker (%s)',
   async (end, representation) => {
     let now = 1
     const cache = { ...binding, accountIdentity: 'original' }
@@ -177,19 +178,18 @@ test.each(
       role: 'user',
       content: [{ type: 'text', text: 'more', cache_control: control }],
     }
+    const trackedInput = {
+      sessionId: 's',
+      ...cache,
+      storage,
+      oauthAccountId: cache.accountId,
+      oauthAccountIdentity: cache.accountIdentity,
+      cacheMode: 'hybrid',
+      headers: new Headers(),
+      bodyText: JSON.stringify({ ...body, messages: [first] }),
+    }
     try {
-      expect(
-        cacheKeep.track({
-          sessionId: 's',
-          ...cache,
-          storage,
-          oauthAccountId: cache.accountId,
-          oauthAccountIdentity: cache.accountIdentity,
-          cacheMode: 'hybrid',
-          headers: new Headers(),
-          bodyText: JSON.stringify({ ...body, messages: [first] }),
-        }).tracked,
-      ).toBe(true)
+      expect(cacheKeep.track(trackedInput).tracked).toBe(true)
       const kept = cacheKeep.trackedRequest('s')!.body
       if (representation === 'sealed') {
         await kept.seal()
@@ -226,6 +226,20 @@ test.each(
           lifecycle?.onRetryFinished?.()
         }
         await thinkingStore.flush()
+        const restoredBody = new KeptBody(trackedInput.bodyText)
+        try {
+          if (representation === 'sealed') await restoredBody.seal()
+          const { cacheExpiresAt } = cacheKeep.trackedRequest('s')!
+          expect(
+            cacheKeep.track({
+              ...trackedInput,
+              restoredBody,
+              retained: { cacheExpiresAt, nextPrewarmAt: cacheExpiresAt },
+            }).tracked,
+          ).toBe(true)
+        } finally {
+          restoredBody.release()
+        }
         const restarted = fixture({
           ...options,
           thinkingStore: new RecoveryThinkingStore({ directory }),
@@ -245,7 +259,7 @@ test.each(
         } as const
         returned = restarted.plan(afterRestart)
         expectedMessages = [
-          representation === 'sealed' ? prompt : first,
+          first,
           assistant(mixed ? sourceThought : targetThought),
           tail,
         ]
@@ -296,9 +310,7 @@ test.each(
       expect(returned).toMatchObject({
         kind: 'source',
       })
-      if (end.startsWith('restart') && representation === 'sealed')
-        expect(returned).not.toHaveProperty('sourceCacheMarkerRestored')
-      else expect(returned).toHaveProperty('sourceCacheMarkerRestored', true)
+      expect(returned).toHaveProperty('sourceCacheMarkerRestored', true)
       expect(JSON.parse(returned.bodyText).messages).toEqual(expectedMessages)
     } finally {
       cacheKeep.stop()
@@ -306,6 +318,40 @@ test.each(
     }
   },
 )
+
+test('a session without recorded recovery thinking does not read its kept request during load', async () => {
+  const storage = {
+    version: 1 as const,
+    accounts: [],
+    claudeCache: { enabled: true, mode: 'hybrid' as const },
+    cacheKeep: { enabled: true, always: true },
+  }
+  const cacheKeep = new CacheKeepManager({ loadStorage: async () => storage })
+  const { engine } = fixture({ cacheKeep })
+  try {
+    expect(
+      cacheKeep.track({
+        sessionId: 's',
+        url: binding.url,
+        headers: new Headers(),
+        storage,
+        cacheMode: 'hybrid',
+        bodyText: JSON.stringify(body),
+      }).tracked,
+    ).toBe(true)
+    const kept = cacheKeep.trackedRequest('s')!.body
+    await kept.seal()
+    const read = spyOn(kept, 'text')
+    try {
+      await engine.loadThinking('s')
+      expect(read).not.toHaveBeenCalled()
+    } finally {
+      read.mockRestore()
+    }
+  } finally {
+    cacheKeep.stop()
+  }
+})
 
 test.each(['deferred', 'released tool'] as const)(
   'a %s refusal retires the previous model target when it installs the round',

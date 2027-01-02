@@ -1343,19 +1343,22 @@ export class CacheKeepManager {
 
   trackedReturnMarker(id: string) {
     const target = this.targets.get(id)
-    if (!target || this.restoredTargets.has(target)) return undefined
+    if (!target) return undefined
     const text = target.body.unsealedText()
     if (text === undefined) return undefined
     const parsed = parseKeptRequest(text)
     return parsed && refusalFallbackReturnMarker(parsed)
   }
 
-  async prepareTrackedReturnMarker(id: string) {
+  async prepareTrackedReturnMarker(id: string, isCurrent?: () => boolean) {
     const target = this.targets.get(id)
-    if (!target || this.restoredTargets.has(target)) return undefined
+    if (!target) return undefined
     const { body } = target
     try {
-      const parsed = parseKeptRequest(await body.text())
+      const text = await body.text()
+      if (this.targets.get(id)?.body !== body || isCurrent?.() === false)
+        return undefined
+      const parsed = parseKeptRequest(text)
       const marker = parsed && refusalFallbackReturnMarker(parsed)
       return marker && { body, marker }
     } catch {
