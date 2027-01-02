@@ -166,3 +166,37 @@ test('rejects an unsafe token value without repeating it or making a request', a
   ).rejects.toThrow('Invalid GitHub token format')
   expect(calls).toEqual([])
 })
+
+test('asks again after a lost connection and a 502, and gives up after three tries', async () => {
+  const { dir, bytes } = await fixture()
+  const { calls, fetchImpl } = producer({ bytes })
+  let failures = 0
+  const unsteady = (async (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    failures += 1
+    if (failures === 1) throw new Error('connection closed')
+    if (failures === 2) return new Response('bad gateway', { status: 502 })
+    return fetchImpl(input, init)
+  }) as typeof fetch
+  await verifyClaustrumGolden({
+    fixtureDir: dir,
+    fetchImpl: unsteady,
+    retryWaitMs: 0,
+  })
+  expect(calls).toHaveLength(2)
+
+  let tries = 0
+  await expect(
+    verifyClaustrumGolden({
+      fixtureDir: dir,
+      fetchImpl: (async () => {
+        tries += 1
+        throw new Error('connection closed')
+      }) as unknown as typeof fetch,
+      retryWaitMs: 0,
+    }),
+  ).rejects.toThrow('connection closed')
+  expect(tries).toBe(3)
+})

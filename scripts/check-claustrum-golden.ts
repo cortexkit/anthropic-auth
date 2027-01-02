@@ -50,11 +50,32 @@ function readSource(value: unknown): Source {
   }
 }
 
+/** Asks GitHub again after a lost connection or a 5xx answer, twice at most. */
+async function fetchWithRetry(
+  fetchImpl: typeof fetch,
+  url: string,
+  init?: RequestInit,
+  waitMs = 2_000,
+): Promise<Response> {
+  for (let attempt = 1; ; attempt++) {
+    const last = attempt === 3
+    try {
+      const response = await fetchImpl(url, init)
+      if (last || response.status < 500) return response
+      await response.body?.cancel()
+    } catch (error) {
+      if (last) throw error
+    }
+    await Bun.sleep(waitMs * attempt)
+  }
+}
+
 export async function verifyClaustrumGolden(
   options: {
     fixtureDir?: string
     fetchImpl?: typeof fetch
     githubToken?: string
+    retryWaitMs?: number
   } = {},
 ): Promise<string> {
   const fixtureDir = options.fixtureDir ?? defaultFixtureDir
@@ -84,7 +105,8 @@ export async function verifyClaustrumGolden(
   ) {
     throw new Error('Invalid GitHub token format for golden provenance check')
   }
-  const compare = await fetchImpl(
+  const compare = await fetchWithRetry(
+    fetchImpl,
     `https://api.github.com/repos/${CANONICAL_REPO}/compare/${source.ref}...${CANONICAL_BRANCH}`,
     {
       headers: {
@@ -93,6 +115,7 @@ export async function verifyClaustrumGolden(
         ...(githubToken && { authorization: `Bearer ${githubToken}` }),
       },
     },
+    options.retryWaitMs,
   )
   if (!compare.ok) {
     throw new Error(
@@ -112,7 +135,12 @@ export async function verifyClaustrumGolden(
   }
 
   const url = `https://raw.githubusercontent.com/${CANONICAL_REPO}/${source.ref}/${TOMBSTONE_PATH}`
-  const response = await fetchImpl(url)
+  const response = await fetchWithRetry(
+    fetchImpl,
+    url,
+    undefined,
+    options.retryWaitMs,
+  )
   if (!response.ok) {
     throw new Error(`Failed to fetch tombstone golden: HTTP ${response.status}`)
   }
