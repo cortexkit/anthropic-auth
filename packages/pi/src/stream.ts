@@ -6687,7 +6687,8 @@ export function streamCortexKitAnthropic(
           run: () => executeWithFallback(request),
           isCredentialRefusal: (error) =>
             (error instanceof NativeCustodyError &&
-              error.code === 'sign-in-required') ||
+              (error.code === 'sign-in-required' ||
+                error.code === 'not-active')) ||
             error instanceof PiLocalSignInRequired ||
             (error instanceof NativeVaultNoAccountError && error.needsSignIn),
           resume: async (hold) => {

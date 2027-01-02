@@ -213,9 +213,6 @@ export async function installNativeAnthropic<Q, P>(
   }
   const attemptFinishers = new Map<string, () => void>()
   const responseCleanups = new WeakMap<Request, () => void>()
-  // Retry choices share an abort signal. Only the choice id names the request
-  // that owns the reservation, even when another request triggers its release.
-  const choiceRequests = new Map<string, { hostRequestId?: string }>()
   const adapter: typeof native.adapter = {
     ...native.adapter,
     async chooseAccount(input) {
@@ -243,18 +240,6 @@ export async function installNativeAnthropic<Q, P>(
           request?.canAnswerLocalLimit,
         )
         if (retry) retry.terminalDelay = terminalPoolDelay(choice)
-        if (
-          input.choiceId &&
-          (typeof choice === 'string' || (choice && 'hold' in choice))
-        ) {
-          choiceRequests.set(input.choiceId, {
-            hostRequestId: requestId,
-          })
-          if (choiceRequests.size > 512) {
-            const oldest = choiceRequests.keys().next().value
-            if (oldest !== undefined) choiceRequests.delete(oldest)
-          }
-        }
         if (request && typeof choice === 'object' && 'rateLimited' in choice)
           request.localReply = true
         return choice
@@ -288,13 +273,6 @@ export async function installNativeAnthropic<Q, P>(
     async retrySameAccount(input) {
       retryFor(input)
       return native.adapter.retrySameAccount?.(input)
-    },
-    dropChoice(input) {
-      if (!input.choiceId) return
-      const owner = choiceRequests.get(input.choiceId)
-      if (!owner) return
-      choiceRequests.delete(input.choiceId)
-      return native.adapter.dropChoice?.(input, owner.hostRequestId)
     },
     dropSameAccountRetry(input) {
       retryFor(input)

@@ -6106,6 +6106,7 @@ for (const outcome of [
   'identity-change',
   'still-blocked',
   'sign-in-refused',
+  'corrupt-refused',
   'local-sign-in-refused',
   'pool-resume',
   'pool-sign-in-refused',
@@ -6266,13 +6267,15 @@ for (const outcome of [
         f.rows[0] = row('oauth:anthropic', 'changed-account')
         await runtime.vault.refresh()
       }
-      if (outcome === 'sign-in-refused') {
+      if (outcome === 'sign-in-refused' || outcome === 'corrupt-refused') {
         f.client.getScoped = async () => {
-          throw new ClaustrumCredentialError(
-            'needs_reauth',
-            'auth_required',
-            'reauth',
-          )
+          throw outcome === 'corrupt-refused'
+            ? new ClaustrumCredentialError('corrupt', 'permanent', 'gone')
+            : new ClaustrumCredentialError(
+                'needs_reauth',
+                'auth_required',
+                'reauth',
+              )
         }
       }
       if (outcome === 'local-sign-in-refused') {
@@ -6354,6 +6357,8 @@ for (const outcome of [
     expect(isRetryableAssistantError(result)).toBe(false)
     if (outcome === 'sign-in-refused' || outcome === 'local-sign-in-refused')
       expect(result.errorMessage).toBe('This Claude login needs a new sign-in.')
+    if (outcome === 'corrupt-refused')
+      expect(result.errorMessage).toBe('Native custody refused: not-active')
     if (outcome === 'pool-sign-in-refused')
       expect(result.errorMessage).toMatch(/signing in again|new sign-in/i)
     if (outcome === 'pool-login-cold')

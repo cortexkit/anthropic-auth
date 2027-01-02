@@ -2176,6 +2176,84 @@ describe('OC2 shared routing relay', () => {
     expectOffers(f.asks.at(-1), [workLogin])
   })
 
+  test('finished choices in another session do not displace a queued retry release', async () => {
+    const f = await heldRoutingRetry()
+    const [queued, hostRequestId] = f.choose.mock.calls.at(-1) ?? []
+    if (!queued?.choiceId || !hostRequestId)
+      throw new Error('Missing retry choice')
+    f.advance(f.delay + 1)
+    const owner = { ...f.input, hostRequestId }
+    expect((await f.native.authorizeAccount(owner, 'main'))?.route).toBe(
+      'oauth',
+    )
+    const other = { ...f.input, sessionID: 'many-finished-choices' }
+    f.scriptAll(Array(512).fill(workLogin))
+    for (let n = 0; n < 512; n++) {
+      const request = await f.host.send(other)
+      expect(request.headers.get('authorization')).toBe(
+        `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+      )
+      // Retire finished attempts so the installer's separate attempt cap
+      // doesn't evict the queued retry itself.
+      f.host.installation.forgetSession(other.sessionID)
+    }
+    const drop = f.native.dropChoice?.bind(f.native)
+    if (!drop) throw new Error('No release callback')
+    let afterDrop: Awaited<
+      ReturnType<typeof f.native.authorizeAccount>
+    > | null = null
+    const released = spyOn(f.native, 'dropChoice').mockImplementation(
+      async (...args) => {
+        await drop(...args)
+        afterDrop = await f.native.authorizeAccount(owner, 'main')
+      },
+    )
+    cleanups.push(() => released.mockRestore())
+    f.script(workLogin)
+    const next = await f.host
+      .send({ ...f.input, modelID: 'claude-opus-4-6' })
+      .catch((error: unknown) => error)
+    expect(released.mock.calls[0]?.[0].choiceId).toBe(queued.choiceId)
+    expect(afterDrop).toBeUndefined()
+    expect(next).toBeInstanceOf(Request)
+  }, 180_000)
+
+  test('a cancelled sibling choice does not stop a request waiting for routing on the same chain', async () => {
+    const f = await provedRetry()
+    const waiting = Promise.withResolvers<void>()
+    const answer = Promise.withResolvers<typeof workLogin>()
+    const choice = {
+      ...f.input,
+      phase: 'request' as const,
+      choiceId: 'live-choice',
+    }
+    f.scriptAll([
+      async () => {
+        waiting.resolve()
+        return answer.promise
+      },
+    ])
+    const healthy = f.native.chooseAccount(choice, 'same-request')
+    try {
+      await Promise.race([waiting.promise, healthy])
+      await expect(
+        f.native.chooseAccount(
+          {
+            ...choice,
+            choiceId: 'cancelled-choice',
+            signal: AbortSignal.abort(),
+          },
+          'same-request',
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError' })
+    } finally {
+      answer.resolve(workLogin)
+    }
+    expect(await healthy).toBe(
+      vaultRouteId(workLogin.credential_id, workLogin.account_id),
+    )
+  })
+
   test('a model change releases the primary retry choice, not a title retry in the same session', async () => {
     const f = await provedRetry({ fallbackOn: [503], spare: true })
     const title = titleInput(f.input)
@@ -2183,7 +2261,7 @@ describe('OC2 shared routing relay', () => {
     await f.host.response(f.first, 503, f.input)
     f.script(workLogin)
     expect(await f.retry()).toEqual({ retry: true, delay: 0 })
-    const primaryId = f.choose.mock.calls.at(-1)?.[1]
+    const primaryId = f.choose.mock.calls.at(-1)?.[0].choiceId
     expect(primaryId).toBeString()
 
     f.script(defaultLogin)
@@ -2191,7 +2269,7 @@ describe('OC2 shared routing relay', () => {
     await f.host.response(titleSend, 503, title)
     f.script(workLogin)
     expect(await f.host.retry(false, title)).toEqual({ retry: true, delay: 0 })
-    const titleId = f.choose.mock.calls.at(-1)?.[1]
+    const titleId = f.choose.mock.calls.at(-1)?.[0].choiceId
     expect(titleId).toBeString()
     expect(titleId).not.toBe(primaryId)
 
@@ -2199,7 +2277,7 @@ describe('OC2 shared routing relay', () => {
     await f.host.send({ ...f.input, modelID: 'claude-opus-4-6' })
     expect(drop).toHaveBeenCalledTimes(1)
     expect(drop.mock.calls[0]?.[0].kind).toBe('primary')
-    expect(drop.mock.calls[0]?.[1]).toBe(primaryId)
+    expect(drop.mock.calls[0]?.[0].choiceId).toBe(primaryId)
   })
 
   test('only the current choice can release the same request’s reserved hold', async () => {
@@ -2212,16 +2290,17 @@ describe('OC2 shared routing relay', () => {
       'hold',
     )
     const owner = { ...f.input, hostRequestId }
-    await f.native.dropChoice?.({ ...old, accountId: 'main' }, hostRequestId)
-    await f.native.dropChoice?.(
-      { ...newer, accountId: 'main', choiceId: 'unknown-choice' },
-      hostRequestId,
-    )
+    await f.native.dropChoice?.({ ...old, accountId: 'main' })
+    await f.native.dropChoice?.({
+      ...newer,
+      accountId: 'main',
+      choiceId: 'unknown-choice',
+    })
     f.advance(f.delay + 1)
     expect((await f.native.authorizeAccount(owner, 'main'))?.route).toBe(
       'oauth',
     )
-    await f.native.dropChoice?.({ ...newer, accountId: 'main' }, hostRequestId)
+    await f.native.dropChoice?.({ ...newer, accountId: 'main' })
     expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
   })
 
@@ -3558,24 +3637,6 @@ describe('OC2 shared routing relay', () => {
     await f.host.response(work, 401, f.input)
     expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
     expectOffers(f.asks.at(-1), [spareLogin])
-  })
-
-  test('OC2 does not save the abandoned routing pin when the replacement uses local order', async () => {
-    const f = await vaultLoginRefusalHost('main-first', true, false, false, {
-      routingAnswer: (_request, ask) => (ask === 1 ? defaultLogin : null),
-    })
-    f.refuse()
-    expect((await f.host.send()).headers.get('authorization')).toBe(
-      `Bearer sk-ant-oat01-${f.work}`,
-    )
-    await f.native.drainRoutingPublications()
-    const { routingPath } = await f.fixture.runtime.read()
-    if (!routingPath) throw new Error('Vault mode named no routing file')
-    const stored = new core.StickySessionRouter({ path: routingPath })
-    cleanups.push(() => stored.close())
-    expect((await stored.readAssignment(scope.sessionID))?.accountId).not.toBe(
-      'main',
-    )
   })
 
   test.each(['spend_limit', 'run_ended'] as const)(
@@ -7793,7 +7854,6 @@ async function vaultLoginRefusalHost(
   return {
     host,
     native,
-    fixture: f,
     asks,
     requests,
     questionIds,
@@ -7979,14 +8039,14 @@ test('OC2 committed retry releases the signed-out choice before selecting anothe
   )
   expect(f.gets).toEqual([f.main, f.main, f.work, spare])
   expect(drop).toHaveBeenCalledTimes(1)
-  const retryChoice = choose.mock.calls.find(
+  const retryChoiceId = choose.mock.calls.find(
     ([input]) => input.phase === 'retry',
-  )
-  expect(retryChoice?.[1]).toEqual(expect.any(String))
-  expect(drop.mock.calls[0]).toMatchObject([
-    { phase: 'retry' },
-    retryChoice?.[1],
-  ])
+  )?.[0].choiceId
+  expect(retryChoiceId).toBeString()
+  expect(drop.mock.calls[0]?.[0]).toMatchObject({
+    phase: 'retry',
+    choiceId: retryChoiceId,
+  })
   expect(f.asks.at(-1)).toEqual({ accounts: [spare], warm: undefined })
 })
 

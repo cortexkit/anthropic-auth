@@ -994,18 +994,21 @@ export function createNativeAnthropicSource(
   // A drop may arrive after the next choice of the same request, or after a
   // send has claimed the choice. Only drop the entries this choice installed.
   type PendingChoice = {
-    id: string
-    sessionID: string
-    pin: AbortController
+    readonly id: string
+    readonly chain: RequestChain
     routing?: RoutingChoice
     hold?: RoutingReservation
     paid?: PaidChoice
     refusal?: StickyQuotaRefusalObservation<RoutingLogin>
   }
   const pendingChoices = new Map<string, PendingChoice>()
-  const clearPendingChoice = (key: string) => {
-    pendingChoices.get(key)?.pin.abort()
-    pendingChoices.delete(key)
+  const pendingChoiceFor = (chain: RequestChain) => {
+    for (const pending of pendingChoices.values())
+      if (
+        pending.chain.sessionID === chain.sessionID &&
+        pending.chain.hostRequestId === chain.hostRequestId
+      )
+        return pending
   }
   // Record the login that actually went out, not its slot: a slot may name a
   // different subscription by the time the request considers paying.
@@ -1063,7 +1066,8 @@ export function createNativeAnthropicSource(
     return undefined
   }
   const endRequest = (chain: RequestChain) => {
-    clearPendingChoice(refusalChoiceKey(chain))
+    const pending = pendingChoiceFor(chain)
+    if (pending) pendingChoices.delete(pending.id)
     refusalChoices.delete(refusalChoiceKey(chain))
     clearRemovals(chain)
     clearReopened(chain)
@@ -2949,6 +2953,42 @@ export function createNativeAnthropicSource(
     state.stickyStreamAcceptance = undefined
     if (!rateLimited) stickyQuotaRefusals.observe(accepted, 200, new Headers())
   }
+  const withPendingChoice =
+    (
+      choose: (
+        args: Parameters<NativeSource['chooseAccount']>,
+        active: ReturnType<typeof controller>,
+        pending?: PendingChoice,
+      ) => Promise<ChooseAccountResult>,
+    ): NativeSource['chooseAccount'] =>
+    async (...args) => {
+      const [choice, hostRequestId] = args
+      choice.signal?.throwIfAborted()
+      const active = controller(choice)
+      active.signal.throwIfAborted()
+      const chain = { sessionID: choice.sessionID, hostRequestId }
+      const previous = pendingChoiceFor(chain)
+      if (previous) pendingChoices.delete(previous.id)
+      const pending = choice.choiceId
+        ? { id: choice.choiceId, chain }
+        : undefined
+      if (pending) pendingChoices.set(pending.id, pending)
+      let keepsChoice = false
+      try {
+        const result = await choose(args, active, pending)
+        keepsChoice =
+          !active.signal.aborted &&
+          (typeof result === 'string' ? !!result : !!result && 'hold' in result)
+        return result
+      } finally {
+        if (
+          pending &&
+          !keepsChoice &&
+          pendingChoices.get(pending.id) === pending
+        )
+          pendingChoices.delete(pending.id)
+      }
+    }
   const source: NativeSource = {
     async allowsDirectRefusalRetry(input) {
       return (
@@ -3017,12 +3057,13 @@ export function createNativeAnthropicSource(
       }
     },
     beginRealTurn: options.beginRealTurn,
-    async chooseAccount(
-      choice: AccountChoiceInput,
-      hostRequestId?: string,
-      canAnswerLocalLimit = false,
-      explainNoAccount?: (message: string) => void,
-    ): Promise<ChooseAccountResult> {
+    chooseAccount: withPendingChoice(async (args, active, pending) => {
+      const [
+        choice,
+        hostRequestId,
+        canAnswerLocalLimit = false,
+        explainNoAccount,
+      ] = args
       // The request this choice serves keeps its own removed logins and
       // routing reservation.
       const vaultLoss =
@@ -3047,22 +3088,6 @@ export function createNativeAnthropicSource(
         ...(hostRequestId === undefined ? {} : { hostRequestId }),
         ...(reselecting && { rerouteFrom: undefined }),
       }
-      const pendingKey = refusalChoiceKey(input)
-      clearPendingChoice(pendingKey)
-      const pending: PendingChoice | undefined = input.choiceId
-        ? {
-            id: input.choiceId,
-            sessionID: input.sessionID,
-            pin: new AbortController(),
-          }
-        : undefined
-      if (pending) {
-        pendingChoices.set(pendingKey, pending)
-        if (pendingChoices.size > 512) {
-          const oldest = pendingChoices.keys().next().value
-          if (oldest !== undefined) clearPendingChoice(oldest)
-        }
-      }
       const excludedLogins = new Set(input.excluded)
       const cannotChoose = (account: NativeAccountView) =>
         reselecting &&
@@ -3074,12 +3099,7 @@ export function createNativeAnthropicSource(
       // Credential maintenance and quota readings may occur without selecting
       // an account. Returning undefined must not consume a pending retry,
       // queue an account choice, or create, move or delete a session pin.
-      const active = controller(input)
       const { signal } = active
-      // Abandoning a choice cancels its deferred pin, not the request.
-      const pinSignal = pending
-        ? AbortSignal.any([signal, pending.pin.signal])
-        : signal
       dropPaidChoice(input)
       signal.throwIfAborted()
       options.onOwnedRequest?.()
@@ -3895,7 +3915,7 @@ export function createNativeAnthropicSource(
               implicitHoldUntil !== undefined ||
               acceptsRoutingPick(account))
           ) {
-            const selected = await runWithChildRequestSignal(pinSignal, () =>
+            const selected = await runWithChildRequestSignal(signal, () =>
               routerFor(snapshot).resolve({
                 sessionId: input.sessionID,
                 family: stickyRouteFamilyForModel(modelID),
@@ -4265,7 +4285,7 @@ export function createNativeAnthropicSource(
           getRoutingMode(snapshot.policyStorage) === 'sticky-balanced'
         if (sticky) {
           const resolveRoute = () =>
-            runWithChildRequestSignal(pinSignal, () =>
+            runWithChildRequestSignal(signal, () =>
               routerFor(snapshot).resolve({
                 sessionId: input.sessionID,
                 family: stickyRouteFamilyForModel(modelID),
@@ -4733,13 +4753,15 @@ export function createNativeAnthropicSource(
         }
         return undefined
       }
-    },
-    dropChoice(scope, hostRequestId) {
-      const chain = { sessionID: scope.sessionID, hostRequestId }
+    }),
+    dropChoice(scope) {
+      if (!scope.choiceId) return
+      const pending = pendingChoices.get(scope.choiceId)
+      if (!pending) return
+      pendingChoices.delete(pending.id)
+      const chain = pending.chain
+      const { hostRequestId } = chain
       const pendingKey = refusalChoiceKey(chain)
-      const pending = pendingChoices.get(pendingKey)
-      if (!pending || pending.id !== scope.choiceId) return
-      clearPendingChoice(pendingKey)
       const hold = reservationFor(chain)
       if (hold && hold === pending.hold && !hold.claimedBy)
         dropReservation(chain)
@@ -5330,8 +5352,7 @@ export function createNativeAnthropicSource(
     },
     async admitRequest(input, onRefusal) {
       const state = states.get(input.provenance)
-      const pendingKey = refusalChoiceKey(input)
-      const pending = pendingChoices.get(pendingKey)
+      const pending = pendingChoiceFor(input)
       const admission =
         state &&
         (await admitted(
@@ -5353,8 +5374,8 @@ export function createNativeAnthropicSource(
         throw new Error(
           'request refused: native account policy changed before dispatch',
         )
-      if (pending && pendingChoices.get(pendingKey) === pending)
-        pendingChoices.delete(pendingKey)
+      if (pending && pendingChoices.get(pending.id) === pending)
+        pendingChoices.delete(pending.id)
       states.set(input.provenance, {
         ...state,
         snapshot: admission.snapshot,
@@ -6197,7 +6218,7 @@ export function createNativeAnthropicSource(
     forgetSession(sessionID) {
       stickyQuotaRefusals.clear(sessionID)
       for (const [key, pending] of pendingChoices)
-        if (pending.sessionID === sessionID) clearPendingChoice(key)
+        if (pending.chain.sessionID === sessionID) pendingChoices.delete(key)
       for (const [key, choice] of refusalChoices)
         if (choice.sessionId === sessionID) refusalChoices.delete(key)
       for (const [requestId, wire] of wireRequests)
@@ -6287,7 +6308,7 @@ export function createNativeAnthropicSource(
         ...[...routers.values()].map((router) => router.drain()),
       ]).then(() => {}),
     close() {
-      for (const key of pendingChoices.keys()) clearPendingChoice(key)
+      pendingChoices.clear()
       wireRequests.clear()
       cacheAttempts.clear()
       removedLogins.clear()
