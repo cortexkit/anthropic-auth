@@ -86,7 +86,7 @@ export async function openKeeper(
     })
     await lease.restore()
     const stores = (globalThis as Record<symbol, unknown>)[
-      Symbol.for('cortexkit.anthropic-auth.opencode1.cachekeep-restore')
+      Symbol.for('cortexkit.anthropic-auth.opencode1.cachekeep-restore.v2')
     ] as Map<string, { store: CacheKeepStore }>
     const store = stores.get(storageId)?.store
     if (!store) throw new Error('OpenCode 1 did not open a restart store')

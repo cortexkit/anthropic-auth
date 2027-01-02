@@ -327,8 +327,7 @@ export class PiCacheKeep {
       sessionHash: true,
     })
     if (!(await cleanup.acquire())) return undefined
-    const canRemove = async () =>
-      (await cleanup.isCurrent()) &&
+    const locallyIdle = () =>
       !this.stopping &&
       ![...this.claims.keys()].some(
         (id) => createHash('sha256').update(id).digest('hex') === hash,
@@ -336,11 +335,19 @@ export class PiCacheKeep {
       ![...this.sessions.keys()].some(
         (id) => createHash('sha256').update(id).digest('hex') === hash,
       )
+    const canRemove = async () => (await cleanup.isCurrent()) && locallyIdle()
     if (!(await canRemove())) {
       await cleanup.releaseEventually()
       return undefined
     }
-    return Object.assign(() => cleanup.releaseEventually(), { canRemove })
+    return Object.assign(() => cleanup.releaseEventually(), {
+      canRemove,
+      withCurrent: (action: () => Promise<void>) =>
+        cleanup.withCurrent(async (assertOwned) => {
+          await assertOwned()
+          if (locallyIdle()) await action()
+        }),
+    })
   }
 
   private startCleanup() {
@@ -386,7 +393,7 @@ export class PiCacheKeep {
       const now = this.now()
       await store.load(
         now,
-        (entry) => {
+        (entry, _acceptedAt, restoredBody) => {
           if (this.manager.trackedRequest(entry?.id)) return undefined
           if (this.realTurns.has(entry.id)) return 'invalid'
           if (stopped()) return undefined
@@ -417,6 +424,7 @@ export class PiCacheKeep {
             url: entry.url,
             headers: new Headers(),
             bodyText: entry.bodyText,
+            restoredBody,
             storage: snapshot.policyStorage,
             cacheMode: 'hybrid',
             oauthAccountId: account.id,
@@ -428,8 +436,12 @@ export class PiCacheKeep {
             accountStoragePath: storagePath,
             isSubagent: entry.isSubagent,
             retained: {
-              ...entry,
+              cacheExpiresAt: entry.cacheExpiresAt,
               nextPrewarmAt: Math.max(now, entry.nextPrewarmAt),
+              ttlMs: entry.ttlMs,
+              lastTouchAt: entry.lastTouchAt,
+              lastTouchKind: entry.lastTouchKind,
+              policyState: entry.policyState,
             },
           })
           if (result.tracked && entry.nextPrewarmAt <= now)
@@ -602,8 +614,6 @@ export class PiCacheKeep {
     })()
     await closeCacheKeepInTime(work, () => {
       if (generation !== this.generation) return work
-      for (const store of this.stores.values())
-        void store.then((opened) => opened.abandonWrites()).catch(() => {})
       return this.release()
     })
   }
@@ -618,6 +628,8 @@ export class PiCacheKeep {
     this.sessions.clear()
     this.claims.clear()
     this.starts.clear()
+    for (const store of this.stores.values())
+      void store.then((opened) => opened.abandonWrites()).catch(() => {})
     this.stores.clear()
     this.restored.clear()
     await Promise.all([

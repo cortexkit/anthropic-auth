@@ -35,6 +35,7 @@ const MAX_AGE_MS = 5 * 60_000
 const MAX_SESSIONS = 2048
 // Bound digest storage too: session count alone does not bound long histories.
 const MAX_MESSAGE_HASHES = 131_072
+const MESSAGE_HASH_BYTES = 32
 
 type Body = Record<string, unknown>
 export interface MessageThreadInput {
@@ -58,7 +59,8 @@ export interface MessageThreadSnapshot {
   fingerprint: string
   // One short digest per fixed field, to name the fields that changed.
   fixedFields: FixedFieldDigests
-  messages: string[]
+  // Consecutive raw SHA-256 digests, in request order.
+  messages: Uint8Array
   prefix: string
 }
 export interface MessageThreadAnchor extends MessageThreadSnapshot {
@@ -870,17 +872,30 @@ export function messageThreadSnapshot(
   identity = hash([input.account, input.credential]),
   fixed = fixedThreadFields(input),
 ): MessageThreadSnapshot {
-  const messages = (
-    Array.isArray(input.body.messages) ? input.body.messages : []
-  ).map((message) => hash(canonicalValue(withoutMessageCache(message))))
+  const history = Array.isArray(input.body.messages) ? input.body.messages : []
+  const messages = new Uint8Array(history.length * MESSAGE_HASH_BYTES)
+  for (const [index, message] of history.entries()) {
+    const digest = createHash('sha256')
+      .update(JSON.stringify(canonicalValue(withoutMessageCache(message))))
+      .digest()
+    messages.set(digest, index * MESSAGE_HASH_BYTES)
+  }
   return {
     identity,
     accountIdentity: hash(input.account),
     credentialIdentity: hash(input.credential),
     ...fixed,
     messages,
-    prefix: hash(messages),
+    prefix: messageHistoryDigest(messages),
   }
+}
+
+function messageHistoryDigest(messages: Uint8Array) {
+  return createHash('sha256').update(messages).digest('hex')
+}
+
+function messageCount(snapshot?: MessageThreadSnapshot) {
+  return (snapshot?.messages.byteLength ?? 0) / MESSAGE_HASH_BYTES
 }
 
 function anchorMetadataBlocker(
@@ -903,17 +918,15 @@ function continuationBlocker(
   const blocker = anchorMetadataBlocker(anchor, identity, now)
   if (blocker) return blocker
   const messages = Array.isArray(input.body.messages) ? input.body.messages : []
-  if (messages.length < anchor.messages.length + 2) return 'too_few_messages'
-  if (messages[anchor.messages.length]?.role !== 'assistant')
-    return 'assistant_missing'
+  const count = messageCount(anchor)
+  if (messages.length < count + 2) return 'too_few_messages'
+  if (messages[count]?.role !== 'assistant') return 'assistant_missing'
   if (
-    messages
-      .slice(anchor.messages.length + 1)
-      .some((message) => message?.role === 'assistant')
+    messages.slice(count + 1).some((message) => message?.role === 'assistant')
   )
     return 'extra_assistant'
   const reply = assistantReply(
-    messages[anchor.messages.length],
+    messages[count],
     replyToolNameResolver(input),
   )?.digest()
   if (!reply) return 'reply_invalid'
@@ -931,14 +944,16 @@ export function decideMessageThread(
     continuationBlocker(anchor, input, snapshot.identity, now) ||
     !anchor ||
     anchor.fingerprint !== snapshot.fingerprint ||
-    hash(snapshot.messages.slice(0, anchor.messages.length)) !== anchor.prefix
+    messageHistoryDigest(
+      snapshot.messages.subarray(0, anchor.messages.byteLength),
+    ) !== anchor.prefix
   )
     return { type: 'create' }
   const messages = Array.isArray(input.body.messages) ? input.body.messages : []
   return {
     type: 'continue',
     previousMessageId: anchor.messageId,
-    deltaMessages: messages.slice(anchor.messages.length + 1),
+    deltaMessages: messages.slice(messageCount(anchor) + 1),
   }
 }
 
@@ -1326,8 +1341,7 @@ export class MessageThreadTracker {
       this.consumedAnchors.delete(session)
     if (disposition === 'session_deleted')
       this.#tailStore?.changed(session, undefined, false)
-    this.messageHashes -=
-      this.sessions.get(session)?.anchor?.messages.length ?? 0
+    this.messageHashes -= messageCount(this.sessions.get(session)?.anchor)
     this.sessions.delete(session)
     this.dispositions.delete(session)
     this.dispositions.set(session, disposition)
@@ -1509,7 +1523,7 @@ export class MessageThreadTracker {
       const messages = input.body.messages
       if (Array.isArray(messages)) {
         const reply = assistantReply(
-          messages[anchor.messages.length],
+          messages[messageCount(anchor)],
           normalizeToolName,
           true,
         )
@@ -1641,7 +1655,7 @@ export class MessageThreadTracker {
               ? { ...snapshot, ...fixedThreadFields(sentInput) }
               : messageThreadSnapshot(sentInput, identity)
             : (snapshot ?? messageThreadSnapshot(threadInput, identity))
-        this.messageHashes += completedSnapshot.messages.length
+        this.messageHashes += messageCount(completedSnapshot)
         this.sessions.set(input.session, {
           token,
           anchor: {

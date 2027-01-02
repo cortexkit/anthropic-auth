@@ -380,11 +380,12 @@ export class RefusalFallbackRoundEngine {
       )
     )
       return false
-    const accepted = parse(target.bodyText)
-    return Boolean(
-      accepted &&
-        accepted.model === body.model &&
-        restoreRefusalFallbackReturnMarker(body, accepted),
+    return (
+      target.modelId === body.model &&
+      restoreRefusalFallbackReturnMarker(
+        body,
+        this.#cacheKeep?.trackedReturnMarker(sessionId),
+      )
     )
   }
 

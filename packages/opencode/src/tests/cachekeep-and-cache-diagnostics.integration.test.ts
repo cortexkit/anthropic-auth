@@ -200,7 +200,9 @@ describe('auth.loader', () => {
     const sessionId = 'oc1-refused-cache-template'
     await acceptRequest(plugin, sessionId, 'completed prefix')
     const { cacheKeepManager } = getPluginTestHandles(plugin)
-    const template = cacheKeepManager.trackedRequest(sessionId)?.bodyText
+    const template = await cacheKeepManager
+      .trackedRequest(sessionId)
+      ?.body.text()
     expect(template).toContain('completed prefix')
 
     reply = 'refusal'
@@ -218,7 +220,9 @@ describe('auth.loader', () => {
       }),
     })
     const controller = await provider.promise
-    const whilePending = cacheKeepManager.trackedRequest(sessionId)?.bodyText
+    const whilePending = await cacheKeepManager
+      .trackedRequest(sessionId)
+      ?.body.text()
     controller.enqueue(
       sse({ type: 'message_delta', delta: { stop_reason: 'refusal' } }),
     )
@@ -226,7 +230,9 @@ describe('auth.loader', () => {
     controller.close()
     expect(await response.text()).toContain('"stop_reason":"refusal"')
     expect(whilePending).toBe(template)
-    expect(cacheKeepManager.trackedRequest(sessionId)?.bodyText).toBe(template)
+    expect(await cacheKeepManager.trackedRequest(sessionId)?.body.text()).toBe(
+      template,
+    )
   })
 
   test('OC1 restores an idle warm once per server and keeps its durable budget', async () => {
@@ -384,7 +390,7 @@ describe('auth.loader', () => {
     }
     expect(finished).toBeDefined()
     expect(
-      finished?.cacheKeepManager.trackedRequest(sessionId)?.bodyText,
+      await finished?.cacheKeepManager.trackedRequest(sessionId)?.body.text(),
     ).toContain('first live prefix')
   })
 
@@ -431,9 +437,9 @@ describe('auth.loader', () => {
       inspect.mockRestore()
       await handles.drainDispatchWork()
     }
-    expect(handles.cacheKeepManager.trackedRequest(id)?.bodyText).toContain(
-      'new live prefix',
-    )
+    expect(
+      await handles.cacheKeepManager.trackedRequest(id)?.body.text(),
+    ).toContain('new live prefix')
   })
 
   test.each([{ shift: -500 }, { shift: 500 }])(
@@ -481,7 +487,7 @@ describe('auth.loader', () => {
         CacheKeepTarget
       >
       const restored = targets.get(id)!
-      expect(restored.bodyText).toContain('saved prefix')
+      expect(await restored.body.text()).toContain('saved prefix')
       expect(JSON.parse(await readFile(claim, 'utf8')).restoreOnly).toBe(true)
 
       const imminentId = 'oc1-imminent'

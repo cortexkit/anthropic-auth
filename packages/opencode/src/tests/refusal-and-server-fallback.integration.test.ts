@@ -1751,9 +1751,9 @@ describe('auth.loader', () => {
 
     const keeper = getPluginTestHandles(plugin).cacheKeepManager
     await Promise.resolve()
-    const kept = keeper.trackedRequest(sessionId)
-    expect(kept?.bodyText).toContain('the clean cached prefix')
-    expect(kept?.bodyText).not.toContain('the refused turn')
+    const kept = await keeper.trackedRequest(sessionId)?.body.text()
+    expect(kept).toContain('the clean cached prefix')
+    expect(kept).not.toContain('the refused turn')
     now += 55 * 60_000
     await keeper.tick()
     const warm = sends.find(
@@ -1793,7 +1793,7 @@ describe('auth.loader', () => {
       const lastStep = append(third, 'shorter than a round step lifetime')
       await request(host, lastStep)
       expect(sends.at(-1)?.body.model).toBe(target)
-      expect(keeper.trackedRequest(sessionId)?.bodyText).toBe(kept?.bodyText)
+      expect(await keeper.trackedRequest(sessionId)?.body.text()).toBe(kept)
       expect(keeper.trackedPolicyState(sessionId)).toMatchObject({
         warmsSinceLastRealRequest: 0,
         warmCostSoFar: 0,

@@ -423,7 +423,7 @@ test('a superseded Pi acceptance cannot relabel the newer account on disk', asyn
         ?.oauthAccountIdentity,
     ).toBe('account-B')
     expect(
-      reopened.process.manager.trackedRequest('session-S')?.bodyText,
+      await reopened.process.manager.trackedRequest('session-S')?.body.text(),
     ).toContain('newer account prefix')
   } finally {
     release.resolve()
@@ -470,7 +470,7 @@ test('a continuing OAuth turn replaces a restored Pi prefix without stopping or 
     [],
   )
   expect(
-    f.active.process.manager.trackedRequest('session-S')?.bodyText,
+    await f.active.process.manager.trackedRequest('session-S')?.body.text(),
   ).toContain('continuing accepted prefix')
   const [name] = (await readdir(store.directory)).filter((file) =>
     file.endsWith('.json.gz'),
@@ -698,7 +698,7 @@ test('Pi shutdown aborts and joins Core due-timer warms before releasing their c
   await active.process.trackAccepted(pricedInput, f.snapshot)
   active.process.manager.recordAcceptedUsage(
     'session-S',
-    active.process.manager.trackedRequest('session-S')!.bodyText,
+    await active.process.manager.trackedRequest('session-S')!.body.text(),
     { cache_read_input_tokens: 1000 },
   )
   const savedStore = await Reflect.get(active.process, 'stores').get(
@@ -958,7 +958,9 @@ test('a later Pi lifetime re-adopts the saved restart record after disposal', as
   f.advance(1000)
   await active.process.startSession('pi-storage', 'reopened-session')
   expect(
-    active.process.manager.trackedRequest('reopened-session')?.bodyText,
+    await active.process.manager
+      .trackedRequest('reopened-session')
+      ?.body.text(),
   ).toContain('prefix from the next owner')
   expect(
     active.process.manager.trackedPolicyState('reopened-session'),
@@ -1199,7 +1201,7 @@ test('Pi drains the latest accepted body on shutdown and removes stopped targets
   const second = f.create()
   await second.process.startSession('pi-storage', 'session-S')
   expect(
-    second.process.manager.trackedRequest('session-S')?.bodyText,
+    await second.process.manager.trackedRequest('session-S')?.body.text(),
   ).toContain('latest prefix')
   second.process.manager.untrack('session-S')
   await second.process.stop()
@@ -1317,7 +1319,7 @@ test('shutdown saves an accepted body queued before a sweep releases its claim',
   const next = f.create()
   await next.process.startSession('pi-storage', 'session-S')
   const target = next.process.manager.trackedRequest('session-S')
-  expect(target?.bodyText).toContain('queued accepted body')
+  expect(await target?.body.text()).toContain('queued accepted body')
   expect(target?.cacheExpiresAt).toBe(acceptedAt + 3_600_000)
   expect(next.process.manager.registrySessions()[0]?.lastTouchAt).toBe(
     acceptedAt,
@@ -1472,7 +1474,7 @@ test.each(['replaced', 'retired'] as const)(
       second.process as unknown as { manager: CacheKeepManager }
     ).manager.trackedRequest('ses_settle')
     if (change === 'replaced')
-      expect(restored?.bodyText).toContain('Newest Pi prefix')
+      expect(await restored?.body.text()).toContain('Newest Pi prefix')
     else expect(restored).toBeUndefined()
     f.sends.length = 0
     f.advance(55 * 60_000)
@@ -1503,7 +1505,7 @@ test('Pi reacquires for a real turn after a peer released its takeover claim', a
       (await restoring.trackAccepted(f.input(id, 'new real turn'), f.snapshot))
         ?.tracked,
     ).toBe(true)
-    expect(restoring.manager.trackedRequest(id)?.bodyText).toContain(
+    expect(await restoring.manager.trackedRequest(id)?.body.text()).toContain(
       'new real turn',
     )
     expect(await peer.acquire()).toBe(false)
@@ -1584,7 +1586,7 @@ test('a queued Pi flush cannot drop the real-turn claim that replaced its restor
     unblock.resolve()
     await flushing
     expect(store.isCommitted(id)).toBe(false)
-    expect(restoring.manager.trackedRequest(id)?.bodyText).toContain(
+    expect(await restoring.manager.trackedRequest(id)?.body.text()).toContain(
       'original prefix',
     )
     // The next acceptance saves under the replacement; shutdown can release it.
@@ -1703,12 +1705,12 @@ test('Pi stops within its grace while another process holds the session lock', a
 
   const third = f.create()
   await third.process.startSession('pi-storage', session)
-  expect(third.process.manager.trackedRequest(session)?.bodyText).toContain(
-    'saved',
-  )
-  expect(third.process.manager.trackedRequest(session)?.bodyText).not.toContain(
-    'unsaved',
-  )
+  expect(
+    await third.process.manager.trackedRequest(session)?.body.text(),
+  ).toContain('saved')
+  expect(
+    await third.process.manager.trackedRequest(session)?.body.text(),
+  ).not.toContain('unsaved')
 })
 
 test('a warm whose account read outlasts Pi shutdown prepares no headers', async () => {

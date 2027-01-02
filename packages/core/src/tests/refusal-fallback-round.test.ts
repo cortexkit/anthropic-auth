@@ -126,7 +126,7 @@ test('an idle round ends only past the last accepted primary step lifetime and a
   expect(events.at(-1)).toMatchObject({ kind: 'step_served', stepsLeft: 19 })
 })
 
-test.each([
+const returnReasons = [
   'count',
   'idle',
   'interrupted return then completion',
@@ -136,9 +136,19 @@ test.each([
   'restart in off mode',
   'restart with fallback-only thinking',
   'restart after a deferred round step',
-] as const)(
-  'the %s return restores the ordinary kept prefix marker without replacing the tail marker',
-  async (end) => {
+] as const
+
+test.each(
+  returnReasons.flatMap(
+    (end) =>
+      [
+        [end, 'text'],
+        [end, 'sealed'],
+      ] as const,
+  ),
+)(
+  'the %s return restores the ordinary kept prefix marker without replacing the tail marker (%s)',
+  async (end, representation) => {
     let now = 1
     const cache = { ...binding, accountIdentity: 'original' }
     const route = { ...oauth, cache }
@@ -178,6 +188,13 @@ test.each([
           bodyText: JSON.stringify({ ...body, messages: [first] }),
         }).tracked,
       ).toBe(true)
+      const kept = cacheKeep.trackedRequest('s')!.body
+      if (representation === 'sealed') {
+        const fromText = cacheKeep.trackedReturnMarker('s')
+        await kept.seal()
+        expect(kept.unsealedText()).toBeUndefined()
+        expect(cacheKeep.trackedReturnMarker('s')).toEqual(fromText)
+      }
       const extended = {
         oauth: route,
         bodyText: JSON.stringify({ ...body, messages: [prompt, tail] }),

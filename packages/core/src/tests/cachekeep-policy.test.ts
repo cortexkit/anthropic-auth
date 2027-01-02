@@ -849,11 +849,12 @@ test('accepted round activity resets the warm budget and idle clock without touc
   await f.manager.tick()
   expect(f.sends).toBe(1)
   expect(f.target.policyState?.warmsSinceLastRealRequest).toBe(1)
+  const originalBody = await f.target.body.text()
   const original = structuredClone(f.target)
   f.advance(1_800_000)
   f.manager.recordRoundActivity(f.input.sessionId, route)
+  expect(await f.target.body.text()).toBe(originalBody)
   expect(f.target).toMatchObject({
-    bodyText: original.bodyText,
     lastTouchAt: original.lastTouchAt,
     cacheExpiresAt: original.cacheExpiresAt,
     nextPrewarmAt: original.nextPrewarmAt,
@@ -1361,7 +1362,7 @@ test.each(['ownership-unverified', 'not-owner'] as const)(
     function saveUsage() {
       expect(target.policyState?.warmsSinceLastRealRequest).toBe(24)
       expect(target.policyState?.pendingWarmCost).toBeGreaterThan(0)
-      f.manager.recordAcceptedUsage(target.id, target.bodyText, {
+      f.manager.recordAcceptedUsage(target.id, f.input.bodyText, {
         cache_read_input_tokens: 2000,
       })
     }

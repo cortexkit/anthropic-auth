@@ -8719,7 +8719,7 @@ for (const cacheKeepEnabled of [true, false]) {
     status = 201
     await (await send('accepted next step')).text()
     if (cacheKeepEnabled)
-      expect(keep.trackedRequest(sessionId)?.bodyText).toContain(
+      expect(await keep.trackedRequest(sessionId)?.body.text()).toContain(
         'accepted next step',
       )
     const nextExpiry = sessionCacheActivity.holdUntil(
@@ -10770,7 +10770,9 @@ for (const [transport, credentialSource] of [
     expect(stored).toBeDefined()
     expect(tracking).toHaveBeenCalledTimes(2)
     expect(stored?.cacheExpiresAt).toBeGreaterThan(Date.now() + 55 * 60_000)
-    const warm = await buildCacheKeepPrewarmBody(stored?.bodyText ?? '{}')
+    const warm = await buildCacheKeepPrewarmBody(
+      (await stored?.body.text()) ?? '{}',
+    )
     expect(warm.ok).toBe(true)
     const prewarm = JSON.parse(warm.ok ? warm.bodyText : '{}')
     expect(prewarm.thread).toBeUndefined()
@@ -11099,7 +11101,7 @@ test('Pi WebSocket relay tracks exactly once only after the real upstream 200', 
     expect(await finished).toContain('message_stop')
     expect(tracking).toHaveBeenCalledTimes(1)
     expect(keep.trackedCount()).toBe(1)
-    expect(keep.trackedRequest(sessionId)?.bodyText).toContain('Hello')
+    expect(await keep.trackedRequest(sessionId)?.body.text()).toContain('Hello')
   } finally {
     upstream.open()
     await finished

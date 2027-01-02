@@ -32,6 +32,7 @@ import {
   formatLogLine,
   getLogLevel,
   hasValidRequestBodySignature,
+  KeptBody,
   logger,
   MESSAGE_THREADS_BETA,
   NativeCustodyError,
@@ -1013,7 +1014,7 @@ test('OpenCode 2 accepts the oversized body at 2xx headers before streaming star
     false,
   )
   expect(
-    manager.trackedRequest('ses_oc2_accepted').bodyText.length,
+    (await manager.trackedRequest('ses_oc2_accepted').body.text()).length,
   ).toBeGreaterThan(40 * 1024 * 1024)
   expect((await f.registry.list()).map((session) => session.id).sort()).toEqual(
     ['ses_oc2_accepted', 'ses_oc2_keep'],
@@ -1177,14 +1178,15 @@ test('OC2 abort before rewrite leaves a newer accepted target in place', async (
   try {
     await choice.entered
     await f.live(undefined, { system: 'newer accepted turn' })
-    const body = () => manager.trackedRequest('ses_oc2_keep')?.bodyText
-    const acceptedBody = body()
+    const body = async () =>
+      await manager.trackedRequest('ses_oc2_keep')?.body.text()
+    const acceptedBody = await body()
     expect(acceptedBody).toContain('newer accepted turn')
 
     abort.abort()
     choice.release()
     expect(await preparing).toBe(abort.signal.reason)
-    expect(body()).toBe(acceptedBody)
+    expect(await body()).toBe(acceptedBody)
   } finally {
     abort.abort()
     choice.release()
@@ -1211,7 +1213,7 @@ test('an older OC2 abort cannot unblock or replace a newer in-flight real turn',
   await expect(f.respond(older)).rejects.toBe(abort.signal.reason)
 
   const manager = keeperFor(f.paths.storageId).manager
-  expect(manager.trackedRequest('ses_oc2_keep')?.bodyText).toContain(
+  expect(await manager.trackedRequest('ses_oc2_keep')?.body.text()).toContain(
     'newer accepted turn',
   )
   f.due()
@@ -1918,9 +1920,9 @@ test('OC2 hands off committed sessions but keeps an accepted body whose final wr
   })
   expect(visible).toEqual(['ses_committed'])
   await f.start()
-  expect(owner.manager.trackedRequest('ses_oc2_keep')?.bodyText).toContain(
-    'Latest accepted body',
-  )
+  expect(
+    await owner.manager.trackedRequest('ses_oc2_keep')?.body.text(),
+  ).toContain('Latest accepted body')
 })
 
 test.each(['delete', 'turn'])(
@@ -2172,9 +2174,9 @@ test('OC2 dispatches the first request without waiting for restart restoration',
     await owner.loading
   }
   expect(finished).toBe(true)
-  expect(owner.manager.trackedRequest('ses_oc2_keep')?.bodyText).toContain(
-    'first live prefix',
-  )
+  expect(
+    await owner.manager.trackedRequest('ses_oc2_keep')?.body.text(),
+  ).toContain('first live prefix')
 })
 
 test('OpenCode 2 restores a gzipped session after a server restart with the same cacheable prefix', async () => {
@@ -2416,10 +2418,12 @@ async function exerciseRoundKeepWarm(
     expect(retry).toMatchObject({ model: target })
     expect(record.mock.calls).toContainEqual([
       sessionID,
-      tracked?.bodyText,
+      await tracked?.body.text(),
       expect.objectContaining(usage),
     ])
-    expect(manager.trackedRequest(sessionID)?.bodyText).toBe(tracked?.bodyText)
+    expect(await manager.trackedRequest(sessionID)?.body.text()).toBe(
+      await tracked?.body.text(),
+    )
     expect(manager.trackedPolicyState(sessionID)).toMatchObject({
       prefixTokens: 300,
       inputTokens: 320,
@@ -2518,12 +2522,12 @@ async function exerciseRoundKeepWarm(
       remaining: 8,
     }),
   )
-  expect(owner.manager.trackedRequest(sessionID)?.bodyText).toContain(
+  expect(await owner.manager.trackedRequest(sessionID)?.body.text()).toContain(
     'clean source prefix only',
   )
-  expect(owner.manager.trackedRequest(sessionID)?.bodyText).not.toContain(
-    'refused suffix',
-  )
+  expect(
+    await owner.manager.trackedRequest(sessionID)?.body.text(),
+  ).not.toContain('refused suffix')
   if (end === 'round-touch') {
     await Bun.sleep(10)
     expect(reports.filter((row) => row.kind === 'cache_touch')).toEqual([
@@ -2578,8 +2582,8 @@ async function exerciseRoundKeepWarm(
     const short = await prepare(lastStep)
     expect(await short.request.clone().json()).toMatchObject({ model: target })
     await f.respond(short, reply(target))
-    expect(owner.manager.trackedRequest(sessionID)?.bodyText).toBe(
-      before?.bodyText,
+    expect(await owner.manager.trackedRequest(sessionID)?.body.text()).toBe(
+      await before?.body.text(),
     )
     expect(owner.manager.trackedPolicyState(sessionID)).toMatchObject({
       warmsSinceLastRealRequest: 0,
@@ -2930,6 +2934,7 @@ test('OC2 deferred reservation wait returns skipped without retrying or removing
   const due = target.nextPrewarmAt
   const result = await owner.manager.prewarmNow({
     ...target,
+    bodyText: await target.body.text(),
     sessionId: target.id,
     headers: new Headers(),
   })
@@ -4110,6 +4115,7 @@ test.each(['http-relay', 'gzip'] as const)(
     expect(
       owner.manager.track({
         ...captured,
+        bodyText: await captured.body.text(),
         sessionId: 'ses_oc2_keep',
         headers: new Headers(),
         storage: { version: 1, accounts: [], cacheKeep: { enabled: false } },
@@ -4268,7 +4274,8 @@ test('OC2 priced auto charges every physical warm and stops at the equality boun
   const owner = keeperFor(f.paths.storageId)
   let state: CacheKeepTarget['policyState']
   expect(
-    JSON.parse(owner.manager.trackedRequest('ses_oc2_keep').bodyText).model,
+    JSON.parse(await owner.manager.trackedRequest('ses_oc2_keep').body.text())
+      .model,
   ).toBe('claude-opus-5-5')
   const persist = owner.persistence.reserveWarm.bind(owner.persistence)
   const reservation = spyOn(
@@ -4334,7 +4341,7 @@ test.each(['replaced', 'retired'] as const)(
       await f.live(undefined, {
         messages: [{ role: 'user', content: 'The newest accepted prefix' }],
       })
-      latest = owner.manager.trackedRequest('ses_oc2_keep').bodyText
+      latest = await owner.manager.trackedRequest('ses_oc2_keep').body.text()
     } else owner.manager.untrack('ses_oc2_keep', 'session-forgotten')
     finish(Response.json({ error: { type: 'api_error' } }, { status: 503 }))
     await warming
@@ -4344,7 +4351,7 @@ test.each(['replaced', 'retired'] as const)(
     const restored = keeperFor(f.paths.storageId).manager.trackedRequest(
       'ses_oc2_keep',
     )
-    if (change === 'replaced') expect(restored?.bodyText).toBe(latest)
+    if (change === 'replaced') expect(await restored?.body.text()).toBe(latest)
     else expect(restored).toBeUndefined()
     f.advance(3_300_000)
     await f.timers.fireTimeouts()
@@ -4444,9 +4451,9 @@ test('OC2 dispatch and accepted capture do not await tracking readView or an unk
     expect(lookups).toBe(1)
     await f.respond(draft!)
     const owner = keeperFor(f.paths.storageId)
-    expect(owner.manager.trackedRequest('ses_oc2_keep')?.bodyText).toContain(
-      'Hello',
-    )
+    expect(
+      await owner.manager.trackedRequest('ses_oc2_keep')?.body.text(),
+    ).toContain('Hello')
   } finally {
     cancelTimeout()
     release()
@@ -4481,9 +4488,9 @@ test('an unknown-parent OC2 child is captured then retired as soon as lookup res
   )
   await f.live()
   const owner = keeperFor(f.paths.storageId)
-  expect(owner.manager.trackedRequest('ses_oc2_keep')?.bodyText).toContain(
-    'Hello',
-  )
+  expect(
+    await owner.manager.trackedRequest('ses_oc2_keep')?.body.text(),
+  ).toContain('Hello')
   expect(lookups).toBe(1)
   resolve({ parentID: 'ses_parent' })
   await held
@@ -4836,8 +4843,8 @@ test('OC2 budgets the unsigned warm target from late ordinary SSE usage', async 
   const { manager } = sharedKeeper(f)
   const sessionId = 'ses_oc2_keep'
   const tracked = manager.trackedRequest(sessionId)
-  expect(tracked?.bodyText).toContain('cch=00000;')
-  expect(JSON.parse(tracked!.bodyText)).not.toHaveProperty('thread')
+  expect(await tracked?.body.text()).toContain('cch=00000;')
+  expect(JSON.parse(await tracked!.body.text())).not.toHaveProperty('thread')
   expect(manager.trackedPolicyState(sessionId)).toMatchObject({
     prefixTokens: 1_200,
     inputTokens: 1_202,
@@ -5134,7 +5141,7 @@ test.each([false, true])(
       expect(state.warmsSinceLastRealRequest).toBe(24)
       expect(state.pendingWarmCost).toBeGreaterThan(0)
       const timersBeforeUsage = new Set(f.timers.timeouts.keys())
-      manager.recordAcceptedUsage(id, target.bodyText, {
+      manager.recordAcceptedUsage(id, await target.body.text(), {
         cache_read_input_tokens: 2000,
       })
       if (flushTimer) {
@@ -5294,7 +5301,7 @@ test('OC2 reload keeps a live old folder working and rescans when its replacemen
   f.advance(5_000)
   await second.live(undefined, {}, latest)
   await old.persistence.drain()
-  expect(old.manager.trackedRequest(existing)?.bodyText).toContain(
+  expect(await old.manager.trackedRequest(existing)?.body.text()).toContain(
     'Accepted by the still-live folder',
   )
   expect(old.persistence.isCommitted(existing)).toBe(true)
@@ -5486,13 +5493,13 @@ test('a freshness drop prompts one rescan that adopts the newer peer record', as
   const older = (
     Reflect.get(current.manager, 'targets') as Map<string, CacheKeepTarget>
   ).get(id)!
-  expect(older.bodyText).toContain('Accepted by the contender')
+  expect(await older.body.text()).toContain('Accepted by the contender')
 
   const newest = 'Accepted more recently by the peer'
   f.advance(5_000)
   peer.changed({
     ...tracked,
-    bodyText: tracked.bodyText.replace('Hello', newest),
+    body: new KeptBody((await tracked.body.text()).replace('Hello', newest)),
     policyState: { ...tracked.policyState!, lastRealRequestAt: f.now() },
   })
   await peer.drain()
@@ -5502,7 +5509,9 @@ test('a freshness drop prompts one rescan that adopts the newer peer record', as
   try {
     expect(await current.persistence.reserveWarm(older)).toBe('not-owner')
     await keeperFor(f.paths.storageId)?.loading
-    expect(current.manager.trackedRequest(id)?.bodyText).toContain(newest)
+    expect(await current.manager.trackedRequest(id)?.body.text()).toContain(
+      newest,
+    )
     expect(scanning).toHaveBeenCalledTimes(1)
   } finally {
     scanning.mockRestore()
@@ -5518,7 +5527,7 @@ test('a superseded OC2 turn cannot overwrite a newer body through a restore clai
   await persistence.drain()
   const saved = await readFile(record)
   const newer = JSON.parse(gunzipSync(saved).toString()) as SavedCacheKeepTarget
-  expect(manager.trackedRequest(id)?.bodyText).toBe(newer.bodyText)
+  expect(await manager.trackedRequest(id)?.body.text()).toBe(newer.bodyText)
   expect(JSON.parse(await readFile(claim, 'utf8')).restoreOnly).toBe(true)
 
   const entered = Promise.withResolvers<void>()
@@ -5534,7 +5543,7 @@ test('a superseded OC2 turn cannot overwrite a newer body through a restore clai
     f.advance(-500)
     const older = 'Accepted locally after the clock rolled back'
     await next.live(undefined, { messages: [{ role: 'user', content: older }] })
-    expect(manager.trackedRequest(id)?.bodyText).toContain(older)
+    expect(await manager.trackedRequest(id)?.body.text()).toContain(older)
     expect(manager.trackedPolicyState(id)!.lastRealRequestAt).toBeLessThan(
       newer.policyState!.lastRealRequestAt,
     )
@@ -5546,7 +5555,7 @@ test('a superseded OC2 turn cannot overwrite a newer body through a restore clai
     // The next foreground turn replaces the pending real-claim request but not
     // the accepted body. The older flush must not write under the restore claim.
     const turn = await next.prepare()
-    expect(manager.trackedRequest(id)?.bodyText).toContain(older)
+    expect(await manager.trackedRequest(id)?.body.text()).toContain(older)
     unblock.resolve()
     await flushing
     await persistence.drain()
@@ -5567,7 +5576,7 @@ test('OC2 budget eviction preserves the body adopted by the restore claim', asyn
   await persistence.drain()
   const saved = await readFile(record)
   const newer = JSON.parse(gunzipSync(saved).toString()) as SavedCacheKeepTarget
-  expect(manager.trackedRequest(id)?.bodyText).toBe(newer.bodyText)
+  expect(await manager.trackedRequest(id)?.body.text()).toBe(newer.bodyText)
   expect(JSON.parse(await readFile(claim, 'utf8')).restoreOnly).toBe(true)
 
   const imminentId = 'ses_oc2_imminent'
@@ -5631,7 +5640,7 @@ test('a failed OC2 turn cannot unlink a newer body through a restore claim', asy
   const saved = await readFile(record)
   const newer = JSON.parse(gunzipSync(saved).toString()) as SavedCacheKeepTarget
   const restoreClaim = await readFile(claim, 'utf8')
-  expect(manager.trackedRequest(id)?.bodyText).toBe(newer.bodyText)
+  expect(await manager.trackedRequest(id)?.body.text()).toBe(newer.bodyText)
   expect(JSON.parse(restoreClaim).restoreOnly).toBe(true)
 
   const enqueue = Reflect.get(persistence, 'enqueue').bind(persistence)
@@ -5673,7 +5682,7 @@ test('a failed OC2 turn cannot unlink a newer body through a restore claim', asy
     const turn = await next.prepare()
     beforeFlush.resume()
     await afterFlush.entered
-    expect(manager.trackedRequest(id)?.bodyText).toContain(older)
+    expect(await manager.trackedRequest(id)?.body.text()).toContain(older)
     expect(await readFile(record)).toEqual(saved)
 
     await next.respond(turn, Response.json({}, { status: 503 }))
@@ -5690,7 +5699,7 @@ test('a failed OC2 turn cannot unlink a newer body through a restore claim', asy
     resumeScan.resolve()
     await keeperFor(f.paths.storageId)?.loading
     expect(rescan).toHaveBeenCalledTimes(1)
-    expect(manager.trackedRequest(id)?.bodyText).toBe(newer.bodyText)
+    expect(await manager.trackedRequest(id)?.body.text()).toBe(newer.bodyText)
     const adoptedClaim = await readFile(claim, 'utf8')
     expect(adoptedClaim).not.toBe(restoreClaim)
     expect(JSON.parse(adoptedClaim).restoreOnly).toBe(true)
@@ -5734,7 +5743,7 @@ test('an OC2 primary request does not reuse a restore claim queued for release',
     f.advance(-500)
     const older = 'Accepted locally after the clock rolled back'
     await next.live(undefined, { messages: [{ role: 'user', content: older }] })
-    expect(manager.trackedRequest(id)?.bodyText).toContain(older)
+    expect(await manager.trackedRequest(id)?.body.text()).toContain(older)
     const savedTarget = JSON.parse(
       gunzipSync(saved).toString(),
     ) as SavedCacheKeepTarget
@@ -5804,7 +5813,7 @@ test('a failed in-flight OC2 turn cannot delete a newer peer record on a freshne
   f.advance(5_000)
   peer.changed({
     ...tracked,
-    bodyText: tracked.bodyText.replace('Hello', newest),
+    body: new KeptBody((await tracked.body.text()).replace('Hello', newest)),
     policyState: { ...tracked.policyState!, lastRealRequestAt: f.now() },
   })
   await peer.drain()
@@ -5822,7 +5831,9 @@ test('a failed in-flight OC2 turn cannot delete a newer peer record on a freshne
     expect(await readFile(record)).toEqual(saved)
     expect(adoptedWhilePending).toBeUndefined()
     await keeperFor(f.paths.storageId)?.loading
-    expect(current.manager.trackedRequest(id)?.bodyText).toContain(newest)
+    expect(await current.manager.trackedRequest(id)?.body.text()).toContain(
+      newest,
+    )
     expect(scanning).toHaveBeenCalledTimes(2)
   } finally {
     scanning.mockRestore()
@@ -5895,7 +5906,7 @@ test('an OC2 turn retiring an unowned target cannot unlink a peer record through
     f.advance(5_000)
     peer.changed({
       ...tracked,
-      bodyText: tracked.bodyText.replace('Hello', newest),
+      body: new KeptBody((await tracked.body.text()).replace('Hello', newest)),
       policyState: { ...tracked.policyState!, lastRealRequestAt: f.now() },
     })
     await peer.drain()
@@ -5923,7 +5934,7 @@ test('an OC2 turn retiring an unowned target cannot unlink a peer record through
 
     readRecord.resolve()
     await scan
-    expect(manager.trackedRequest(id)?.bodyText).toContain(newest)
+    expect(await manager.trackedRequest(id)?.body.text()).toContain(newest)
     expect(await readFile(record)).toEqual(saved)
   } finally {
     checkRecord.resolve()
@@ -5959,7 +5970,9 @@ test('OC2 defers restoring an owned target until its owner’s foreground turn s
   await next.respond(turn)
   await owner.loading
   expect(owner.manager.trackedRequest(parent)).toBeDefined()
-  expect(owner.manager.trackedRequest(id)?.bodyText).toBe(tracked.bodyText)
+  expect(await owner.manager.trackedRequest(id)?.body.text()).toBe(
+    await tracked.body.text(),
+  )
   expect(await readFile(record)).toEqual(saved)
 })
 
@@ -5993,7 +6006,7 @@ test('a queued freshness rescan can adopt after a turn finishes during the prior
     f.advance(5_000)
     peer.changed({
       ...tracked,
-      bodyText: tracked.bodyText.replace('Hello', newest),
+      body: new KeptBody((await tracked.body.text()).replace('Hello', newest)),
       policyState: { ...tracked.policyState!, lastRealRequestAt: f.now() },
     })
     await peer.drain()
@@ -6003,7 +6016,9 @@ test('a queued freshness rescan can adopt after a turn finishes during the prior
     resume.resolve()
     await scan
     await owner.loading
-    expect(current.manager.trackedRequest(id)?.bodyText).toContain(newest)
+    expect(await current.manager.trackedRequest(id)?.body.text()).toContain(
+      newest,
+    )
     expect(scanning).toHaveBeenCalledTimes(2)
   } finally {
     resume.resolve()
@@ -6032,14 +6047,14 @@ test('OC2 saves a real turn at its next warm after the old folder releases its c
     messages: [{ role: 'user', content: replacementBody }],
   })
   await current.persistence.drain()
-  expect(current.manager.trackedRequest(id)?.bodyText).toContain(
+  expect(await current.manager.trackedRequest(id)?.body.text()).toContain(
     replacementBody,
   )
   expect(current.persistence.isCommitted(id)).toBe(false)
   expect((await saved()).bodyText).toBe(before)
 
   const replacement = await f.reload(true, second)
-  expect(current.manager.trackedRequest(id)?.bodyText).toContain(
+  expect(await current.manager.trackedRequest(id)?.body.text()).toContain(
     replacementBody,
   )
   expect((await saved()).bodyText).toBe(before)
@@ -6158,7 +6173,7 @@ test('OC2 reload neither restores nor forgets an old folder’s uncommitted body
     const current = sharedKeeper(f)
     expect(writing).toHaveBeenCalledTimes(1)
     expect(old.persistence.isCommitted(id)).toBe(false)
-    expect(old.manager.trackedRequest(id)?.bodyText).toContain(newest)
+    expect(await old.manager.trackedRequest(id)?.body.text()).toContain(newest)
     expect(current.manager.trackedRequest(id)).toBeUndefined()
     expect(await readdir(`${f.disk}.claims`)).toContain(`${key}.claim.json`)
     expect(await readFile(path)).toEqual(saved)
@@ -6211,11 +6226,11 @@ test('OC2 reload does not wait for a live old folder’s writer before saving a 
     }
     expect(bodies.get('ses_oc2_keep')).toContain('Accepted on the old module')
     expect(bodies.get('ses_during_reload')).toContain('Accepted during reload')
-    expect(old.manager.trackedRequest('ses_oc2_keep')?.bodyText).toContain(
-      'Accepted on the old module',
-    )
     expect(
-      current.manager.trackedRequest('ses_during_reload')?.bodyText,
+      await old.manager.trackedRequest('ses_oc2_keep')?.body.text(),
+    ).toContain('Accepted on the old module')
+    expect(
+      await current.manager.trackedRequest('ses_during_reload')?.body.text(),
     ).toContain('Accepted during reload')
     expect(current.persistence.isCommitted('ses_during_reload')).toBe(true)
     expect(await readdir(`${f.disk}.claims`)).toContain(
@@ -6240,9 +6255,10 @@ async function seedPeer(f: Awaited<ReturnType<typeof fixture>>) {
   const record = join(f.disk, `${key}.json.gz`)
   const claim = join(`${f.disk}.claims`, `${key}.claim.json`)
   await f.live()
-  const tracked = Reflect.get(sharedKeeper(f).manager, 'targets').get(
+  const live = Reflect.get(sharedKeeper(f).manager, 'targets').get(
     id,
   ) as CacheKeepTarget
+  const tracked = { ...live, body: new KeptBody(await live.body.text()) }
   await f.dispose()
   peer.changed(tracked)
   await peer.drain()
@@ -6487,9 +6503,9 @@ test('OpenCode 2 persists a successor acceptance during release of an earlier cl
     await next.live(undefined, {
       messages: [{ role: 'user', content: 'Accepted during hand-over' }],
     })
-    expect(owner.manager.trackedRequest('ses_oc2_keep')?.bodyText).toContain(
-      'Accepted during hand-over',
-    )
+    expect(
+      await owner.manager.trackedRequest('ses_oc2_keep')?.body.text(),
+    ).toContain('Accepted during hand-over')
     resume.resolve()
     await stopping
     await owner.persistence.drain()

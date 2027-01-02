@@ -3406,7 +3406,7 @@ for (const provenance of [true, false]) {
       })
     ).text()
     expect(tracking).toHaveBeenCalledTimes(1)
-    expect(keep.trackedRequest(sessionId)?.bodyText).toContain(
+    expect(await keep.trackedRequest(sessionId)?.body.text()).toContain(
       'accepted through HTTP relay',
     )
     expect(
@@ -3493,7 +3493,7 @@ for (const cacheKeepEnabled of [true, false]) {
     status = 201
     await (await send('accepted next step')).text()
     if (cacheKeepEnabled)
-      expect(keep.trackedRequest(sessionId)?.bodyText).toContain(
+      expect(await keep.trackedRequest(sessionId)?.body.text()).toContain(
         'accepted next step',
       )
     const nextExpiry = sessionCacheActivity.holdUntil(

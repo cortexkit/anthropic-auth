@@ -21,7 +21,9 @@ const RESTORE_SPACING_MS = 3000
 // Plugin versions loaded in one OpenCode 1 process share the live store through
 // this globalThis slot. Keep store method signatures (such as removed())
 // compatible across releases, or use a new slot key.
-const SLOT = Symbol.for('cortexkit.anthropic-auth.opencode1.cachekeep-restore')
+const SLOT = Symbol.for(
+  'cortexkit.anthropic-auth.opencode1.cachekeep-restore.v2',
+)
 
 type Lease = {
   manager: CacheKeepManager
@@ -98,7 +100,7 @@ function restore(shared: Shared): Promise<void> {
 
     await shared.store.load(
       now,
-      (entry, acceptedAt) => {
+      (entry, acceptedAt, restoredBody) => {
         const hash = sessionHash(entry.id)
         if (!mayRestore(hash)) return undefined
         if (entry.cacheExpiresAt <= lease.now()) return 'expired'
@@ -124,6 +126,7 @@ function restore(shared: Shared): Promise<void> {
           url: entry.url,
           headers: new Headers(),
           bodyText: entry.bodyText,
+          restoredBody,
           storage: snapshot.policyStorage,
           cacheMode: 'hybrid',
           oauthAccountId: account.id,

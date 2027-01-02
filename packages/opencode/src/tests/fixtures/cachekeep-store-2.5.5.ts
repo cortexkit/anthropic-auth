@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { gunzip, gzip } from 'node:zlib'
 import {
   CACHE_KEEP_MAX_BODY_BYTES,
-  type CacheKeepTarget,
+  type CacheKeepTarget as CurrentTarget,
   createWindowsOwnerOnly,
   ensureWindowsOwnerOnlyDirectory,
   getHostDataHome,
@@ -56,6 +56,11 @@ export function legacyCacheKeepStoreDirectory(
     `cortexkit-anthropic-auth-cachekeep-${hash(storageId).slice(0, 16)}`,
   )
 }
+
+type CacheKeepTarget = Omit<
+  CurrentTarget,
+  'body' | 'requestTtlMs' | 'returnMarker' | 'modelId'
+> & { bodyText: string }
 
 export type SavedCacheKeepTarget = Pick<
   CacheKeepTarget,

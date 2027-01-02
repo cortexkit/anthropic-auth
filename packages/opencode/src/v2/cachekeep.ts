@@ -449,6 +449,7 @@ function createSharedCacheKeep(
               (hash) => committed.has(hash),
             )
           }
+          manager.compactTrackedBodies()
           logger.debug('cachekeep', 'cachekeep claims released', {
             keeperId,
             ...released,
@@ -480,7 +481,7 @@ function createSharedCacheKeep(
         let overdue = 0
         await shared.persistence.load(
           now,
-          (entry, acceptedAt) => {
+          (entry, acceptedAt, restoredBody) => {
             // Disposal may race startup. Leave the file for the next live lease.
             const hash = sessionHash(entry.id)
             if (!leases.size || removed.has(hash)) return undefined
@@ -534,7 +535,7 @@ function createSharedCacheKeep(
               return 'invalid'
             // Saved sessions can fill spare capacity, but are not new user
             // turns. Leave overflow on disk for another lease to pick up.
-            if (!manager.hasRoomForRestore(entry.bodyText)) {
+            if (!manager.hasRoomForRestore(restoredBody.bytes)) {
               logRestoreSkip(hash, 'no_room')
               return undefined
             }
@@ -547,6 +548,7 @@ function createSharedCacheKeep(
               url: entry.url,
               headers: new Headers(),
               bodyText: entry.bodyText,
+              restoredBody,
               storage: snapshot.policyStorage,
               cacheMode: 'hybrid',
               oauthAccountId: account.id,
@@ -877,10 +879,8 @@ export function createNativeCacheKeep(
       const snapshot = await runtime.read()
       dispatchStorage = snapshot.policyStorage
       const sessionId = target.policyState?.ownerSessionId ?? target.id
-      const sessionBody = manager.trackedRequest(sessionId)?.bodyText
-      const modelId = sessionBody
-        ? (JSON.parse(sessionBody) as { model?: string }).model
-        : body.model
+      const sessionTarget = manager.trackedRequest(sessionId)
+      const modelId = sessionTarget ? sessionTarget.modelId : body.model
       const routed = manager.trackedRequest(target.id)
         ? source.peekAccount?.(sessionId, modelId, snapshot)
         : undefined
@@ -1318,7 +1318,10 @@ export function createNativeCacheKeep(
           await closeCacheKeepInTime(work, async () => {
             // Sessions that were not saved stay in the keeper's memory, for a
             // later instance in this process.
-            if (owner.leases.size === 0) owner.persistence.abandonWrites()
+            if (owner.leases.size === 0) {
+              owner.persistence.abandonWrites()
+              owner.manager.compactTrackedBodies()
+            }
             await work
           })
         } finally {

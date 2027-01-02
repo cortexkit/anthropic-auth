@@ -141,7 +141,9 @@ describe('CacheKeepManager retained targets', () => {
       expect(manager.track({ ...request, bodyText: credited }).tracked).toBe(
         false,
       )
-      expect(manager.trackedRequest(request.sessionId)?.bodyText).toBe(clean)
+      expect(await manager.trackedRequest(request.sessionId)?.body.text()).toBe(
+        clean,
+      )
       const warm = await buildCacheKeepPrewarmBody(credited)
       expect(warm).toEqual(await buildCacheKeepPrewarmBody(clean))
     } finally {
@@ -204,14 +206,14 @@ describe('CacheKeepManager retained targets', () => {
     manager.stop()
   })
 
-  test('trackedRequest returns the live send for a session', () => {
+  test('trackedRequest returns the live send for a session', async () => {
     const manager = new CacheKeepManager({
       loadStorage: () => Promise.resolve(hybridStorage()),
     })
     expect(manager.trackedRequest('missing')).toBeUndefined()
     expect(trackAccepted(manager)).toEqual({ tracked: true })
     const live = manager.trackedRequest('ses_round')
-    expect(live?.bodyText).toBe(sourceBody())
+    expect(await live?.body.text()).toBe(sourceBody())
     expect(live?.url).toBe('https://api.anthropic.com/v1/messages?beta=true')
     expect(live?.oauthAccountId).toBe('main')
     expect(live?.isSubagent).toBe(false)
