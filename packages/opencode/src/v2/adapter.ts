@@ -1795,7 +1795,7 @@ export function createNativeAnthropicAdapter<Q, P>(
       correlation[LANE_START_REQUEST_HEADER] === '1',
     )
     const primaryMarker = {}
-    const originalBody =
+    let originalBody =
       request.body === null ? undefined : await readBodyText(request, signal)
     let body = originalBody
     let cacheChain: CacheChain | undefined
@@ -2044,12 +2044,13 @@ export function createNativeAnthropicAdapter<Q, P>(
     if (primary && messages && deps.takeRoundThreadReset?.(input.sessionID))
       messageThreads.forget(input.sessionID, 'response_fallback')
     // The body may have changed length; let the runtime compute it.
-    const finalPayload =
+    let finalPayload =
       body !== undefined && headerPayload?.bodyText === body
         ? headerPayload.payload
         : body !== undefined
           ? parseJson(body)
           : undefined
+    headerPayload = undefined
     const admit = () =>
       wait(async () =>
         source.admitRequest?.({
@@ -2161,6 +2162,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           account: expectedAccountIdentity ?? input.accountId,
           credential: credentialId,
           bodyText: text,
+          parsedBody: isRecord(finalPayload) ? finalPayload : undefined,
           replyToolNames: responseToolNameMaps.get(data),
           cacheSlot:
             roundPlan?.kind === 'source' && roundPlan.sourceCacheMarkerRestored
@@ -2600,13 +2602,16 @@ export function createNativeAnthropicAdapter<Q, P>(
       headers: Headers,
       attemptId: string,
       cleanBody: string,
+      cleanPayload?: unknown,
     ) {
       try {
         source.onFinalRequestPrepared?.({
           attemptId,
           requestId: headers.get('x-client-request-id') ?? undefined,
           bodyText: cleanBody,
-          ttlMs: requestCacheLifetimeMs(cleanBody),
+          ttlMs: requestCacheLifetimeMs(
+            isRecord(cleanPayload) ? cleanPayload : cleanBody,
+          ),
         })
       } catch {
         /* Optional cache observation cannot fail a physical send. */
@@ -2716,15 +2721,13 @@ export function createNativeAnthropicAdapter<Q, P>(
       ensureLive()
       signal.throwIfAborted()
       // Threading, signing and credit removal can change the observed text.
-      const billing = observeFinalWire(
-        cleaned,
+      const cleanPayload =
         messages && cleaned !== undefined
           ? cleaned === fullBodyText
             ? finalPayload
             : parseJson(cleaned)
-          : undefined,
-        cacheChain,
-      )
+          : undefined
+      const billing = observeFinalWire(cleaned, cleanPayload, cacheChain)
       assertHostAuthorityStable()
       if (roundPlan?.request && !rounds?.markSent(roundPlan.request)) {
         // The plan changed during thread preparation or signing. Nothing was
@@ -2747,6 +2750,10 @@ export function createNativeAnthropicAdapter<Q, P>(
         signal.throwIfAborted()
         assertHostAuthorityStable()
       }
+      // Replanning and admission are complete. Response callbacks must not
+      // keep the unmodified host text or the parsed full request alive.
+      originalBody = undefined
+      finalPayload = undefined
       source.assertBackgroundHandoff?.(data.provenance)
       // The plan is accepted and the request goes to the host next: nothing
       // can prepare this send again, so its one-use admission is spent.
@@ -2758,7 +2765,7 @@ export function createNativeAnthropicAdapter<Q, P>(
         rounds?.reportRoundSend(roundPlan.request, hostRequestId)
       if (billing) billingSends.set(data, billing)
       if (data.route === 'oauth' && messages && cleaned !== undefined)
-        notifyFinal(prepared.headers, attempt.attemptId, cleaned)
+        notifyFinal(prepared.headers, attempt.attemptId, cleaned, cleanPayload)
       if (primary && messages) {
         if (roundPlan?.kind === 'round') realTurn?.allowWarms()
         else realTurn?.excludeWarms()
@@ -3497,7 +3504,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 fallback.observePhysicalResponse?.(guarded, attempt) ?? guarded
               )
             let observed = scrubResponse(data, guarded)
-            if (threaded) observed = threaded.thread.observe(observed)
+            if (threaded) observed = threaded.thread.observe(observed, true)
             return physical?.observeCompletion?.(observed) ?? observed
           },
         })
@@ -3547,7 +3554,7 @@ export function createNativeAnthropicAdapter<Q, P>(
                 : { ...original.billing, cacheChain: recovered.cacheChain },
             }
             response = dispatchFallback(fallback)
-          } else response = threaded.thread.observe(response)
+          } else response = threaded.thread.observe(response, true)
         } else threaded?.thread.fail()
         if (upstream && response.status === 400 && physical?.target400) {
           targetStatus = response.status

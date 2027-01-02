@@ -171,7 +171,14 @@ test.each([
 test('unchanged turns stay on the thread after a follow-up', async () => {
   const tracker = new MessageThreadTracker()
   await turn(tracker, 'stable', body(), 'msg_1')
-  await turn(tracker, 'stable', body(1), 'msg_2')
+  const second = await prepareMessageThreadRequest(
+    tracker,
+    request('stable', body(1)),
+  )
+  expect(JSON.parse(second.bodyText).thread.type).toBe('continue')
+  const response = second.observe(reply('msg_2'), true)
+  expect(second.bodyText).toBe('')
+  await response.text()
   const third = await turn(tracker, 'stable', body(2), 'msg_3')
   expect(third.thread).toEqual({
     type: 'continue',
@@ -188,7 +195,7 @@ test('a cut follow-up is asked again with the full request', async () => {
     request('cut', body(1)),
   )
   expect(JSON.parse(cut.bodyText).thread.type).toBe('continue')
-  await cut.observe(reply('msg_2', answer.content, true)).text()
+  await cut.observe(reply('msg_2', answer.content, true), true).text()
   const again = await turn(tracker, 'cut', body(1), 'msg_3')
   expect(again.thread).toEqual({ type: 'create' })
   expect(again.system.slice(1)).toEqual([instructions])
