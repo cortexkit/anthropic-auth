@@ -100,6 +100,7 @@ export async function installNativeAnthropic<Q, P>(
     id: string
     kind: RequestKind
     failed?: boolean
+    firstChoiceAt?: number
   }
   const nextHostAttempts = new Map<string, HostRequest & { attempt: number }>()
   const hostRequests = new Map<string, HostRequest>()
@@ -214,7 +215,13 @@ export async function installNativeAnthropic<Q, P>(
   const responseCleanups = new WeakMap<Request, () => void>()
   // The installer can release a choice from an earlier hook. Its signal
   // still names that choice, even when another request is now running.
-  const choiceRequests = new WeakMap<AbortSignal, string>()
+  const choiceRequests = new WeakMap<
+    AbortSignal,
+    {
+      hostRequestId?: string
+      firstChoiceAt: number
+    }
+  >()
   const adapter: typeof native.adapter = {
     ...native.adapter,
     async chooseAccount(input) {
@@ -222,22 +229,34 @@ export async function installNativeAnthropic<Q, P>(
       const stopped = retry?.request.stop.signal
       const request = requestFinisher.getStore()
       const requestId = request?.hostRequestId ?? retry?.request.id
+      // Replacing a login keeps the time already spent choosing for this request.
+      const owner = request?.hostRequest ?? retry?.request.record
+      const bySignal = input.signal && choiceRequests.get(input.signal)
+      const previousChoiceAt = owner
+        ? owner.firstChoiceAt
+        : bySignal?.firstChoiceAt
+      const firstChoiceAt = previousChoiceAt ?? Date.now()
+      if (owner) owner.firstChoiceAt = firstChoiceAt
       try {
         const choice = await native.adapter.chooseAccount(
-          stopped
-            ? {
-                ...input,
-                signal: input.signal
-                  ? AbortSignal.any([input.signal, stopped])
-                  : stopped,
-              }
-            : input,
+          {
+            ...input,
+            ...(input.unavailableAccountId !== undefined && { firstChoiceAt }),
+            ...(stopped && {
+              signal: input.signal
+                ? AbortSignal.any([input.signal, stopped])
+                : stopped,
+            }),
+          },
           requestId,
           request?.canAnswerLocalLimit,
         )
         if (retry) retry.terminalDelay = terminalPoolDelay(choice)
-        if (typeof choice === 'string' && input.signal && requestId)
-          choiceRequests.set(input.signal, requestId)
+        if (typeof choice === 'string' && input.signal)
+          choiceRequests.set(input.signal, {
+            hostRequestId: requestId,
+            firstChoiceAt,
+          })
         if (request && typeof choice === 'object' && 'rateLimited' in choice)
           request.localReply = true
         return choice
@@ -276,7 +295,7 @@ export async function installNativeAnthropic<Q, P>(
       const retry = retryFor(input)
       return native.adapter.dropChoice?.(
         input,
-        (input.signal && choiceRequests.get(input.signal)) ??
+        (input.signal && choiceRequests.get(input.signal)?.hostRequestId) ??
           requestFinisher.getStore()?.hostRequestId ??
           retry?.request.id,
       )
@@ -447,6 +466,7 @@ export async function installNativeAnthropic<Q, P>(
               attempt: draft.attempt,
               id: request.id,
               kind: request.kind,
+              firstChoiceAt: request.record?.firstChoiceAt,
             })
             while (nextHostAttempts.size > 512) {
               const first = nextHostAttempts.keys().next().value
@@ -520,6 +540,7 @@ export async function installNativeAnthropic<Q, P>(
           sessionID: input.sessionID,
           id: hostRequestId,
           kind: input.kind,
+          firstChoiceAt: next?.firstChoiceAt,
         }
         hostRequests.set(key, hostRequest)
         if (hostRequests.size > 512) {

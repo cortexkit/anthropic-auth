@@ -3435,6 +3435,97 @@ describe('OC2 shared routing relay', () => {
     expect((await host.response(request, 200)).ok).toBe(true)
   })
 
+  test.each(['spend_limit', 'run_ended'] as const)(
+    'OC2 respects a shared %s refusal after a lost sign-in',
+    async (routingCode) => {
+      const f = await vaultLoginRefusalHost('main-first', true, false, false, {
+        routingAnswer: (_request, ask) =>
+          ask === 1
+            ? defaultLogin
+            : {
+                refused: {
+                  code: 'account_selection_final',
+                  routing_code: routingCode,
+                },
+              },
+      })
+      f.refuse()
+      await expect(f.host.send()).rejects.toMatchObject({
+        code: 'account_selection_final',
+        routingCode,
+        message: 'Shared routing refused an account for this request.',
+      })
+      expect(f.gets).toEqual([f.main])
+      expectOffers(f.requests[1], [workLogin])
+      expect(f.requests[1]?.paid_credits).toBe(true)
+    },
+  )
+
+  test.each([20_000, 30_000])(
+    'OC2 keeps the original routing wait budget after sign-in loss (busy for %s ms)',
+    async (busyFor) => {
+      const clock = capacityClock([busyFor])
+      setSystemTime(new Date(clock.now()))
+      cleanups.push(() => setSystemTime())
+      const f = await vaultLoginRefusalHost('main-first', true, false, false, {
+        routingWaitClock: clock,
+        routingAnswer: (_request, ask) => {
+          if (ask === 1) {
+            clock.advance(210_000)
+            setSystemTime(new Date(clock.now()))
+            return defaultLogin
+          }
+          return ask === 2 ? capacityFull(clock.now() + busyFor) : workLogin
+        },
+      })
+      f.refuse()
+      if (busyFor === 20_000) {
+        expect((await f.host.send()).headers.get('authorization')).toBe(
+          `Bearer sk-ant-oat01-${f.work}`,
+        )
+        expect(f.requests).toHaveLength(3)
+        expect(f.requests[2]).toEqual(f.requests[1])
+        expect(clock.sleep.mock.calls.map(([ms]) => ms)).toContain(busyFor)
+        expect(f.gets).toEqual([f.main, f.work])
+      } else {
+        await expect(f.host.send()).rejects.toMatchObject({
+          code: 'concurrency_full',
+          message: capacityRefusalText,
+        })
+        expect(f.requests).toHaveLength(2)
+        expect(clock.sleep).not.toHaveBeenCalled()
+        expect(f.gets).toEqual([f.main])
+      }
+    },
+  )
+
+  test('OC2 does not pick locally while routing is silent after a lost sign-in', async () => {
+    const pauses = [5_000, 1_000]
+    const clock = capacityClock(pauses)
+    const f = await vaultLoginRefusalHost('main-first', true, false, false, {
+      routingWaitClock: clock,
+      routingAnswer: (request, ask) => {
+        if (ask === 1) return defaultLogin
+        if (!request.waits_for_selection || f.gets.length !== 1)
+          return { refused: { code: 'account_selection_final' } }
+        return ask === 2
+          ? selectionUnavailable(5)
+          : ask === 3
+            ? null
+            : workLogin
+      },
+    })
+    f.refuse()
+    expect((await f.host.send()).headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${f.work}`,
+    )
+    expect(f.requests).toHaveLength(4)
+    expect(f.requests[1]?.waits_for_selection).toBe(true)
+    expect(f.requests.slice(1)).toEqual(Array(3).fill(f.requests[1]))
+    expect(pauses).toEqual([])
+    expect(f.gets).toEqual([f.main, f.work])
+  })
+
   test.each([
     ['inside the final RPC window', 237_501] as const,
     ['beyond the capacity budget', 240_001] as const,
@@ -7475,7 +7566,15 @@ async function vaultLoginRefusalHost(
   shared: boolean,
   single = false,
   spare = false,
-  workUsedUp = false,
+  {
+    workUsedUp = false,
+    routingWaitClock,
+    routingAnswer,
+  }: {
+    workUsedUp?: boolean
+    routingWaitClock?: RoutingWaitClock
+    routingAnswer?: (request: Record<string, unknown>, ask: number) => unknown
+  } = {},
 ) {
   const f = await vaultWithFallback(workUsedUp, { mode, spare })
   const main = 'oauth:anthropic'
@@ -7526,9 +7625,11 @@ async function vaultLoginRefusalHost(
     return get(input)
   }
   const asks: { accounts: string[]; warm: unknown }[] = []
+  const requests: Record<string, unknown>[] = []
   const questionIds: unknown[] = []
   if (shared)
     waitRecorder((request) => {
+      requests.push(request)
       questionIds.push(request.request_id)
       const { accounts } = request.candidates as {
         accounts: { account_id: string; credential_id: string }[]
@@ -7537,18 +7638,20 @@ async function vaultLoginRefusalHost(
         accounts: accounts.map((candidate) => candidate.credential_id),
         warm: request.warm_credential,
       })
+      if (routingAnswer) return routingAnswer(request, requests.length)
       return (
         accounts.find((candidate) => candidate.credential_id === main) ??
         accounts.find((candidate) => candidate.credential_id === work) ??
         accounts[0]
       )
     })
-  const native = source(f.runtime, f.paths)
+  const native = source(f.runtime, f.paths, cleanups, routingWaitClock)
   const host = await retryHost(native)
   return {
     host,
     native,
     asks,
+    requests,
     questionIds,
     gets,
     main,
@@ -7707,7 +7810,9 @@ test('OC2 a temporary vault refusal does not select another login', async () => 
 })
 
 test('OC2 a signed-out login beside a used-up login still explains the reset', async () => {
-  const f = await vaultLoginRefusalHost('main-first', false, false, false, true)
+  const f = await vaultLoginRefusalHost('main-first', false, false, false, {
+    workUsedUp: true,
+  })
   f.refuse()
   await expect(f.host.send()).rejects.toThrow(
     /signing in again.*weekly.*\d\d:\d\d UTC/is,

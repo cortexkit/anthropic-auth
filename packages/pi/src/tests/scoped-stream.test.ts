@@ -9926,7 +9926,7 @@ test('first Pi request after a 1.x vault upgrade uses legacy fallback-first befo
 
 async function vaultLoginRefusalStream(
   mode: 'main-first' | 'sticky-balanced',
-  shared: boolean,
+  shared: boolean | 'scripted',
   single = false,
   qualifyAfterRefusal = false,
 ) {
@@ -9990,15 +9990,17 @@ async function vaultLoginRefusalStream(
   }
   const key = Symbol.for('cortexkit.routing')
   const globals = globalThis as Record<symbol, unknown>
-  const saved = globals[key]
-  deferCleanup(() => {
-    if (saved === undefined) delete globals[key]
-    else globals[key] = saved
-  })
   const asks: { accounts: string[]; warm: unknown }[] = []
   const questionIds: string[] = []
-  if (!shared) delete globals[key]
-  else
+  if (shared !== 'scripted') {
+    const saved = globals[key]
+    deferCleanup(() => {
+      if (saved === undefined) delete globals[key]
+      else globals[key] = saved
+    })
+  }
+  if (shared === false) delete globals[key]
+  if (shared === true)
     globals[key] = () => ({
       async accountFor(request: {
         request_id: string
@@ -10070,6 +10072,7 @@ async function vaultLoginRefusalStream(
     sends,
     asks,
     questionIds,
+    runtime,
     main,
     work,
     listed: listed.wait,
@@ -10111,6 +10114,65 @@ async function vaultLoginRefusalStream(
     },
   }
 }
+
+test('Pi keeps waiting for another login after ten minutes of routing answers', async () => {
+  const f = await vaultLoginRefusalStream('main-first', 'scripted')
+  // Keep the readings fresh so the send, rather than a usage check, learns
+  // that the login needs to sign in again.
+  await f.runtime.updateSettings((settings) => ({
+    ...settings,
+    quota: { checkIntervalMinutes: 30 },
+  }))
+  let now = Date.now()
+  const systemClock = spyOn(Date, 'now').mockImplementation(() => now)
+  const create = core.createRoutingRelay
+  const pauses: number[] = []
+  const relay = spyOn(core, 'createRoutingRelay').mockImplementation((quota) =>
+    create(quota, {
+      now: () => now,
+      sleep: async (ms) => {
+        pauses.push(ms)
+        now += ms
+      },
+    }),
+  )
+  const routing = installRunRouting((ms) => {
+    now += ms
+  })
+  deferCleanup(() => {
+    relay.mockRestore()
+    systemClock.mockRestore()
+  })
+  const busyFor = (ms: number) => ({
+    refused: { code: 'concurrency_full', resets_at_ms: now + ms },
+  })
+  routing.script.push(
+    async () => busyFor(600_000),
+    routingMain,
+    async () => busyFor(5_000),
+    routingWork,
+  )
+  f.refuse()
+  const result = await f.send()
+  expect({
+    error: result.errorMessage,
+    pauses,
+    offers: routing.asks().map((ask) => ask.candidates?.accounts),
+    gets: f.gets,
+    sends: f.sends,
+  }).toEqual({
+    error: undefined,
+    pauses: [600_000, 5_000],
+    offers: [
+      [routingMain, routingWork],
+      [routingMain, routingWork],
+      [routingWork],
+      [routingWork],
+    ],
+    gets: [f.main, f.work],
+    sends: [f.work],
+  })
+})
 
 for (const mode of ['main-first', 'sticky-balanced'] as const) {
   for (const shared of [false, true]) {

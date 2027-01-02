@@ -3867,7 +3867,6 @@ type PiRoutingState = {
   attemptedOAuth?: Map<string, string>
   sentVaultLogins?: Map<string, PiRoutingLogin>
   routingQuestionId?: string
-  startedAt?: number
   refusedOAuth?: Set<string>
   refusedLogins?: Set<string>
   fallbackRefusalHeaders?: Map<
@@ -3933,7 +3932,6 @@ async function executeWithFallback(
 ): Promise<Response> {
   const routingState = options.routingState ?? newPiRoutingState()
   const hostRequestId = options.hostRequestId ?? randomUUID()
-  routingState.startedAt ??= (options.now ?? Date.now)()
   routingState.routingQuestionId ??= hostRequestId
   for (;;) {
     try {
@@ -3981,16 +3979,9 @@ async function chooseAndSend(
   routingState.attemptedOAuth ??= new Map()
   routingState.overageRefused ??= new Map()
   const { attemptedOAuth, attemptedPaid } = routingState
-  const routingWaitLeft = () => {
-    const now = (options.now ?? Date.now)()
-    return Math.max(
-      0,
-      (routingState.startedAt ?? now) + ROUTING_NO_ANSWER_WAIT_MS - now,
-    )
-  }
-  const recoveringVaultLogin = () => !!routingState.refusedVaultRoutes?.size
   const vaultLoginAlreadySent = (account: PiRoutingLogin) => {
-    if (!recoveringVaultLogin() || !account.accountIdentity) return false
+    if (!routingState.refusedVaultRoutes?.size || !account.accountIdentity)
+      return false
     for (const login of routingState.sentVaultLogins?.values() ?? []) {
       if (
         login.credentialId === account.credentialId &&
@@ -5096,12 +5087,8 @@ async function chooseAndSend(
           requestId: routingState.routingQuestionId ?? hostRequestId,
           step,
           paidCredits: true,
-          capacityWait: recoveringVaultLogin()
-            ? { maxInRequestMs: routingWaitLeft() }
-            : 'wait',
-          maxNoAnswerWaitMs: recoveringVaultLogin()
-            ? routingWaitLeft()
-            : ROUTING_NO_ANSWER_WAIT_MS,
+          capacityWait: 'wait',
+          maxNoAnswerWaitMs: ROUTING_NO_ANSWER_WAIT_MS,
           waitsForSelection: !routingHasHeldAccount(
             assignment,
             candidates,

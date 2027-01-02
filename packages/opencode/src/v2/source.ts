@@ -3467,10 +3467,16 @@ export function createNativeAnthropicSource(
       let answeredOffer = candidates
       let offeredFrom = snapshot
       let refusedPinned = false
+      const waitLeft =
+        reselecting && input.firstChoiceAt !== undefined
+          ? Math.max(
+              0,
+              input.firstChoiceAt + CAPACITY_WAIT_BUDGET_MS - Date.now(),
+            )
+          : CAPACITY_WAIT_BUDGET_MS
       const askOptions = {
         step,
-        ...(!reselecting &&
-          input.agent !== 'prime' &&
+        ...(input.agent !== 'prime' &&
           input.agent !== 'cachekeep' && { paidCredits: true as const }),
         // OpenCode times the request middleware without aborting it and offers
         // no pre-send retry. Waiting longer leaves the routing wait running
@@ -3479,8 +3485,7 @@ export function createNativeAnthropicSource(
         // longer in the middle than at its start.
         capacityWait: {
           // No other login can join the offer for a pinned one.
-          maxInRequestMs:
-            pinned === undefined && !reselecting ? CAPACITY_WAIT_BUDGET_MS : 0,
+          maxInRequestMs: pinned === undefined ? waitLeft : 0,
           stopWithinBudget: true as const,
         },
         refreshSelectionOffer: async () => {
@@ -3542,7 +3547,6 @@ export function createNativeAnthropicSource(
                     afterRefusal: afterLimit,
                     waitsForSelection:
                       !afterLimit &&
-                      !reselecting &&
                       pinned === undefined &&
                       !routingHasHeldAccount(
                         assignment,
@@ -3593,7 +3597,6 @@ export function createNativeAnthropicSource(
                     },
                   ]),
                 )
-              if (reselecting) return undefined
               if (input.phase !== 'retry') throw error
               if (streakMigration) {
                 const fresh = view(await readSnapshot(signal, modelID))

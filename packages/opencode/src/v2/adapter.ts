@@ -455,6 +455,7 @@ export interface NativeAnthropicAttemptOutcome extends AttemptOutcome {
  */
 export type AccountChoiceInput = ChooseAccountInput & {
   readonly pinnedAccountId?: string
+  readonly firstChoiceAt?: number
 }
 
 /**
@@ -715,7 +716,7 @@ export interface NativeAnthropicAdapter<Q, P> {
     ChooseAccountResult
   > & {
     readonly chooseAccount: (
-      input: ChooseAccountInput,
+      input: AccountChoiceInput,
       hostRequestId?: string,
       canAnswerLocalLimit?: boolean,
     ) => Promise<ChooseAccountResult>
@@ -3350,7 +3351,7 @@ export function createNativeAnthropicAdapter<Q, P>(
   const adapter: NativeAnthropicAdapter<Q, P>['adapter'] = {
     providerID: ANTHROPIC_PROVIDER_ID,
     chooseAccount: (
-      input,
+      input: AccountChoiceInput,
       hostRequestId?: string,
       canAnswerLocalLimit?: boolean,
     ) =>
