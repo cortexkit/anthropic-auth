@@ -2176,6 +2176,55 @@ describe('OC2 shared routing relay', () => {
     expectOffers(f.asks.at(-1), [workLogin])
   })
 
+  test('a model change releases the primary retry choice, not a title retry in the same session', async () => {
+    const f = await provedRetry({ fallbackOn: [503], spare: true })
+    const title = titleInput(f.input)
+    const drop = spyOn(f.native, 'dropChoice')
+    await f.host.response(f.first, 503, f.input)
+    f.script(workLogin)
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    const primaryId = f.choose.mock.calls.at(-1)?.[1]
+    expect(primaryId).toBeString()
+
+    f.script(defaultLogin)
+    const titleSend = await f.host.send(title)
+    await f.host.response(titleSend, 503, title)
+    f.script(workLogin)
+    expect(await f.host.retry(false, title)).toEqual({ retry: true, delay: 0 })
+    const titleId = f.choose.mock.calls.at(-1)?.[1]
+    expect(titleId).toBeString()
+    expect(titleId).not.toBe(primaryId)
+
+    f.script(spareLogin)
+    await f.host.send({ ...f.input, modelID: 'claude-opus-4-6' })
+    expect(drop).toHaveBeenCalledTimes(1)
+    expect(drop.mock.calls[0]?.[0].kind).toBe('primary')
+    expect(drop.mock.calls[0]?.[1]).toBe(primaryId)
+  })
+
+  test('only the current choice can release the same request’s reserved hold', async () => {
+    const f = await heldRoutingRetry()
+    const [old, hostRequestId] = f.choose.mock.calls.at(-1) ?? []
+    if (!old?.choiceId || !hostRequestId)
+      throw new Error('Missing retry choice')
+    const newer = { ...old, choiceId: 'new-choice' }
+    expect(await f.native.chooseAccount(newer, hostRequestId)).toHaveProperty(
+      'hold',
+    )
+    const owner = { ...f.input, hostRequestId }
+    await f.native.dropChoice?.({ ...old, accountId: 'main' }, hostRequestId)
+    await f.native.dropChoice?.(
+      { ...newer, accountId: 'main', choiceId: 'unknown-choice' },
+      hostRequestId,
+    )
+    f.advance(f.delay + 1)
+    expect((await f.native.authorizeAccount(owner, 'main'))?.route).toBe(
+      'oauth',
+    )
+    await f.native.dropChoice?.({ ...newer, accountId: 'main' }, hostRequestId)
+    expect(await f.native.authorizeAccount(owner, 'main')).toBeUndefined()
+  })
+
   test.each(['another agent', 'a new request'] as const)(
     'removed logins stay with the retry that removed them when %s starts in the same session',
     async (sibling) => {
@@ -3433,6 +3482,100 @@ describe('OC2 shared routing relay', () => {
     expect(requests[1]).toEqual(requests[0])
     expect(clock.sleep).toHaveBeenCalledTimes(1)
     expect((await host.response(request, 200)).ok).toBe(true)
+  })
+
+  test('OC2 makes a first-choice routing ask after a 401 proves sign-in loss', async () => {
+    const f = await vaultLoginRefusalHost('main-first', true)
+    const first = await f.host.send()
+    f.refuse()
+    await f.host.response(first, 401)
+    expect(await f.host.retry(false)).toEqual({ retry: true, delay: 0 })
+    expectOffers(f.requests[1], [workLogin])
+    expect(f.requests[1]?.waits_for_selection).toBe(true)
+    expect(f.requests[1]?.paid_credits).toBe(true)
+    expect(f.requests[1]?.request_id).not.toBe(f.requests[0]?.request_id)
+  })
+
+  test.each(['capacity', 'spend_limit'] as const)(
+    'OC2 surfaces a shared %s refusal after a proved vault 401',
+    async (refusal) => {
+      const clock = capacityClock([30_000])
+      setSystemTime(new Date(clock.now()))
+      cleanups.push(() => setSystemTime())
+      const f = await vaultLoginRefusalHost('main-first', true, false, false, {
+        routingWaitClock: clock,
+        routingAnswer: (_request, ask) => {
+          if (ask === 1) {
+            clock.advance(210_000)
+            setSystemTime(new Date(clock.now()))
+            return defaultLogin
+          }
+          if (ask > 2) return workLogin
+          return refusal === 'capacity'
+            ? capacityFull(clock.now() + 30_000)
+            : {
+                refused: {
+                  code: 'account_selection_final',
+                  routing_code: refusal,
+                },
+              }
+        },
+      })
+      const first = await f.host.send()
+      f.refuse()
+      await f.host.response(first, 401)
+      await expect(f.host.retry(false)).rejects.toMatchObject(
+        refusal === 'capacity'
+          ? { code: 'concurrency_full', message: capacityRefusalText }
+          : { code: 'account_selection_final', routingCode: refusal },
+      )
+      expect(f.requests).toHaveLength(2)
+      expect(clock.sleep).not.toHaveBeenCalled()
+      expect(f.gets).toEqual([f.main, f.main])
+    },
+  )
+
+  test('OC2 leaves all earlier sends out of the offer after a proved vault 401', async () => {
+    const f = await provedRetry({ spare: true })
+    f.script(workLogin)
+    await f.host.response(f.first, 429, f.input)
+    expect(await f.retry()).toEqual({ retry: true, delay: 0 })
+    const work = await f.send()
+    expect(work.headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${workLogin.credential_id}`,
+    )
+    const get = f.fixture.client.getScoped
+    f.fixture.client.getScoped = async (input) => {
+      if (input.credentialId === workLogin.credential_id)
+        throw new ClaustrumCredentialError(
+          'needs_reauth',
+          'auth_required',
+          'reauth',
+        )
+      return get(input)
+    }
+    f.script(spareLogin)
+    await f.host.response(work, 401, f.input)
+    expect(await f.retry(2)).toEqual({ retry: true, delay: 0 })
+    expectOffers(f.asks.at(-1), [spareLogin])
+  })
+
+  test('OC2 does not save the abandoned routing pin when the replacement uses local order', async () => {
+    const f = await vaultLoginRefusalHost('main-first', true, false, false, {
+      routingAnswer: (_request, ask) => (ask === 1 ? defaultLogin : null),
+    })
+    f.refuse()
+    expect((await f.host.send()).headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${f.work}`,
+    )
+    await f.native.drainRoutingPublications()
+    const { routingPath } = await f.fixture.runtime.read()
+    if (!routingPath) throw new Error('Vault mode named no routing file')
+    const stored = new core.StickySessionRouter({ path: routingPath })
+    cleanups.push(() => stored.close())
+    expect((await stored.readAssignment(scope.sessionID))?.accountId).not.toBe(
+      'main',
+    )
   })
 
   test.each(['spend_limit', 'run_ended'] as const)(
@@ -7650,6 +7793,7 @@ async function vaultLoginRefusalHost(
   return {
     host,
     native,
+    fixture: f,
     asks,
     requests,
     questionIds,
@@ -7864,35 +8008,49 @@ test('OC2 a cut reply on a newly signed-out vault login ends on that login', asy
   expect(f.gets).toEqual([f.main, f.main])
 })
 
-test('OC2 lane start stops on its signed-out vault login', async () => {
-  const f = await vaultWithFallback(false, { mode: 'main-first' })
-  const wire = createNativeWirePolicy()
-  const native = createNativeAnthropicSource({
-    runtime: f.runtime,
-    paths: f.paths,
-    isLaneStart: wire.isLaneStart,
-    requestOptions: wire.requestOptions,
-  })
-  cleanups.push(() => native.close())
-  const host = await retryHost(native, { wire })
-  const get = f.client.getScoped
-  const gets: string[] = []
-  f.client.getScoped = async (input) => {
-    gets.push(input.credentialId)
-    if (input.credentialId === 'oauth:anthropic')
-      throw new ClaustrumCredentialError(
-        'needs_reauth',
-        'auth_required',
-        'reauth',
+test.each(['before a send', 'after a 401'] as const)(
+  'OC2 lane start stops on its signed-out vault login %s',
+  async (when) => {
+    const f = await vaultWithFallback(false, { mode: 'main-first' })
+    const wire = createNativeWirePolicy()
+    const native = createNativeAnthropicSource({
+      runtime: f.runtime,
+      paths: f.paths,
+      isLaneStart: wire.isLaneStart,
+      requestOptions: wire.requestOptions,
+    })
+    cleanups.push(() => native.close())
+    const host = await retryHost(native, { wire })
+    const get = f.client.getScoped
+    const gets: string[] = []
+    let refuses = when === 'before a send'
+    f.client.getScoped = async (input) => {
+      gets.push(input.credentialId)
+      if (refuses && input.credentialId === 'oauth:anthropic')
+        throw new ClaustrumCredentialError(
+          'needs_reauth',
+          'auth_required',
+          'reauth',
+        )
+      return get(input)
+    }
+    await host.observe([contextText('user', LANE_START_TEXT, 'msg_lane')])
+    if (when === 'after a 401') {
+      const first = await host.send()
+      refuses = true
+      await host.response(first, 401)
+      await expect(host.retry(false)).rejects.toThrow(
+        'This Claude login needs a new sign-in.',
       )
-    return get(input)
-  }
-  await host.observe([contextText('user', LANE_START_TEXT, 'msg_lane')])
-  await expect(host.send()).rejects.toThrow(
-    'This Claude login needs a new sign-in.',
-  )
-  expect(gets).toEqual(['oauth:anthropic'])
-})
+      expect(gets).toEqual(['oauth:anthropic', 'oauth:anthropic'])
+      return
+    }
+    await expect(host.send()).rejects.toThrow(
+      'This Claude login needs a new sign-in.',
+    )
+    expect(gets).toEqual(['oauth:anthropic'])
+  },
+)
 
 test('refresh_failed: OC2 sends with a kept receipt but lane start refuses it', async () => {
   const f = await vault([7])

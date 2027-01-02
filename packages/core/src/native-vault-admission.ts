@@ -10,7 +10,10 @@ const NATIVE_VAULT_NO_ACCOUNT_UNKNOWN_MESSAGE =
 
 export class NativeVaultNoAccountError extends Error {
   /** `detail` adds why the accounts that are signed in can't serve either. */
-  constructor(detail?: string, needsSignIn = false) {
+  constructor(
+    detail?: string,
+    readonly needsSignIn = false,
+  ) {
     const message = needsSignIn
       ? NATIVE_VAULT_NO_ACCOUNT_MESSAGE
       : NATIVE_VAULT_NO_ACCOUNT_UNKNOWN_MESSAGE

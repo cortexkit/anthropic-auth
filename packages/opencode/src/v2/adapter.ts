@@ -458,6 +458,10 @@ export type AccountChoiceInput = ChooseAccountInput & {
   readonly firstChoiceAt?: number
 }
 
+type DropChoiceInput = AccountRequest &
+  HookSignal &
+  Pick<ChooseAccountInput, 'choiceId'>
+
 /**
  * The Core-owned source of accounts and policy. Every member is a function
  * property, so under `strictFunctionTypes` a callback that accepts less than
@@ -484,7 +488,7 @@ export interface NativeAnthropicSource<Q, P> {
   ) => Promise<ChooseAccountResult> | ChooseAccountResult
   /** Discards one queued choice that the installer will not authorize. */
   readonly dropChoice?: (
-    input: AccountRequest & HookSignal,
+    input: DropChoiceInput,
     hostRequestId?: string,
   ) => Promise<void> | void
   /** Retries a prepared credential or switches relay to direct on the same account. */
@@ -725,7 +729,7 @@ export interface NativeAnthropicAdapter<Q, P> {
       hostRequestId?: string,
     ) => Promise<AccountHeadersResult<NativeAnthropicAttemptData<P>>>
     readonly dropChoice: (
-      input: AccountRequest & HookSignal,
+      input: DropChoiceInput,
       hostRequestId?: string,
     ) => Promise<void> | void
   }
@@ -3386,7 +3390,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           throw refuse(input, noAccountMessage)
         return choice
       }),
-    dropChoice: (input: AccountRequest & HookSignal, hostRequestId?: string) =>
+    dropChoice: (input: DropChoiceInput, hostRequestId?: string) =>
       source.dropChoice?.(input, hostRequestId),
     async retrySameAccount(input) {
       if (!source.retrySameAccount) return undefined

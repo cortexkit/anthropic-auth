@@ -708,6 +708,7 @@ export function createNativeAnthropicSource(
   type RemovedLogin = RoutingLogin & {
     readonly passedLimit?: ProvedLimitWindow
     readonly vaultRefusal?: 'sign-in-required' | 'not-active'
+    readonly vaultRetry?: { limit: LimitSignal; laneStart?: boolean }
   }
   const removedLogins = new Map<string, Map<string, RemovedLogin[]>>()
   // A caller that names no request (a keep-warm or Prime send, or a direct
@@ -730,6 +731,7 @@ export function createNativeAnthropicSource(
     account: RoutingLogin,
     passedLimit?: ProvedLimitWindow,
     vaultRefusal?: RemovedLogin['vaultRefusal'],
+    vaultRetry?: RemovedLogin['vaultRetry'],
   ) => {
     let chains = removedLogins.get(chain.sessionID)
     if (!chains) {
@@ -750,6 +752,7 @@ export function createNativeAnthropicSource(
       ...routingLogin(account),
       ...(passedLimit && { passedLimit }),
       vaultRefusal: vaultRefusal ?? removed[index]?.vaultRefusal,
+      vaultRetry: vaultRetry ?? removed[index]?.vaultRetry,
     }
     if (index === -1) removed.push(login)
     // Any other removal is final.
@@ -988,6 +991,22 @@ export function createNativeAnthropicSource(
     choices?.delete(chain.hostRequestId)
     if (choices?.size === 0) paidChoices.delete(chain.sessionID)
   }
+  // A drop may arrive after the next choice of the same request, or after a
+  // send has claimed the choice. Only drop the entries this choice installed.
+  type PendingChoice = {
+    id: string
+    sessionID: string
+    pin: AbortController
+    routing?: RoutingChoice
+    hold?: RoutingReservation
+    paid?: PaidChoice
+    refusal?: StickyQuotaRefusalObservation<RoutingLogin>
+  }
+  const pendingChoices = new Map<string, PendingChoice>()
+  const clearPendingChoice = (key: string) => {
+    pendingChoices.get(key)?.pin.abort()
+    pendingChoices.delete(key)
+  }
   // Record the login that actually went out, not its slot: a slot may name a
   // different subscription by the time the request considers paying.
   const triedRoutes = new Map<string, Map<string, Map<string, RoutingLogin>>>()
@@ -1044,6 +1063,7 @@ export function createNativeAnthropicSource(
     return undefined
   }
   const endRequest = (chain: RequestChain) => {
+    clearPendingChoice(refusalChoiceKey(chain))
     refusalChoices.delete(refusalChoiceKey(chain))
     clearRemovals(chain)
     clearReopened(chain)
@@ -3005,11 +3025,43 @@ export function createNativeAnthropicSource(
     ): Promise<ChooseAccountResult> {
       // The request this choice serves keeps its own removed logins and
       // routing reservation.
-      const reselecting = choice.unavailableAccountId !== undefined
+      const vaultLoss =
+        choice.rerouteFrom &&
+        removedLogins
+          .get(choice.sessionID)
+          ?.get(hostRequestId ?? '')
+          ?.find(
+            (login) =>
+              login.vaultRefusal &&
+              login.vaultRetry?.limit === choice.rerouteFrom?.limit,
+          )
+      if (vaultLoss?.vaultRefusal && vaultLoss.vaultRetry?.laneStart) {
+        const error = new NativeCustodyError(vaultLoss.vaultRefusal)
+        retryRefusals.add(error)
+        throw error
+      }
+      const reselecting =
+        choice.unavailableAccountId !== undefined || vaultLoss !== undefined
       const input: AccountChoiceInput & RequestChain = {
         ...choice,
         ...(hostRequestId === undefined ? {} : { hostRequestId }),
         ...(reselecting && { rerouteFrom: undefined }),
+      }
+      const pendingKey = refusalChoiceKey(input)
+      clearPendingChoice(pendingKey)
+      const pending: PendingChoice | undefined = input.choiceId
+        ? {
+            id: input.choiceId,
+            sessionID: input.sessionID,
+            pin: new AbortController(),
+          }
+        : undefined
+      if (pending) {
+        pendingChoices.set(pendingKey, pending)
+        if (pendingChoices.size > 512) {
+          const oldest = pendingChoices.keys().next().value
+          if (oldest !== undefined) clearPendingChoice(oldest)
+        }
       }
       const excludedLogins = new Set(input.excluded)
       const cannotChoose = (account: NativeAccountView) =>
@@ -3024,6 +3076,10 @@ export function createNativeAnthropicSource(
       // queue an account choice, or create, move or delete a session pin.
       const active = controller(input)
       const { signal } = active
+      // Abandoning a choice cancels its deferred pin, not the request.
+      const pinSignal = pending
+        ? AbortSignal.any([signal, pending.pin.signal])
+        : signal
       dropPaidChoice(input)
       signal.throwIfAborted()
       options.onOwnedRequest?.()
@@ -3039,7 +3095,9 @@ export function createNativeAnthropicSource(
         )
         const chosenKey = refusalChoiceKey(input)
         refusalChoices.delete(chosenKey)
-        refusalChoices.set(chosenKey, { ...scope, generation })
+        const selected = { ...scope, generation }
+        refusalChoices.set(chosenKey, selected)
+        if (pending) pending.refusal = selected
         if (refusalChoices.size > 512) {
           const oldest = refusalChoices.keys().next().value
           if (oldest !== undefined) refusalChoices.delete(oldest)
@@ -3076,7 +3134,7 @@ export function createNativeAnthropicSource(
           undefined
       const quotaRefusal = async (response: Response) => {
         const error = await manualRefusal(response, signal, anotherCanServe())
-        if (pinned !== undefined && input.phase === 'retry')
+        if ((pinned !== undefined || reselecting) && input.phase === 'retry')
           retryRefusals.add(error)
         return error
       }
@@ -3199,7 +3257,8 @@ export function createNativeAnthropicSource(
         input.phase === 'request' && input.rerouteFrom
           ? usedUpLogins.get(input.rerouteFrom.limit)
           : undefined
-      const afterLimit = input.phase === 'retry' || usedUp !== undefined
+      const afterLimit =
+        !reselecting && (input.phase === 'retry' || usedUp !== undefined)
       if (input.phase === 'request') {
         servedTurns.delete(input.sessionID)
         // Logins that this request's retries removed stay out.
@@ -3229,6 +3288,7 @@ export function createNativeAnthropicSource(
       // Wait only until the original hold expires. Asking again would clear
       // the routing admission that lets the refused login retry.
       if (heldUntil !== undefined) {
+        if (pending) pending.hold = reservationFor(input)
         logContinueSkip('held')
         return startAccountLimitHold(
           input.sessionID,
@@ -3598,6 +3658,10 @@ export function createNativeAnthropicSource(
                   ]),
                 )
               if (input.phase !== 'retry') throw error
+              if (reselecting) {
+                retryRefusals.add(error)
+                throw error
+              }
               if (streakMigration) {
                 const fresh = view(await readSnapshot(signal, modelID))
                 const { oauth } = await oauthPool(input, fresh, modelID, active)
@@ -3831,7 +3895,7 @@ export function createNativeAnthropicSource(
               implicitHoldUntil !== undefined ||
               acceptsRoutingPick(account))
           ) {
-            const selected = await runWithChildRequestSignal(signal, () =>
+            const selected = await runWithChildRequestSignal(pinSignal, () =>
               routerFor(snapshot).resolve({
                 sessionId: input.sessionID,
                 family: stickyRouteFamilyForModel(modelID),
@@ -3871,6 +3935,7 @@ export function createNativeAnthropicSource(
                 turnQuotaRetries.clear(waitKey(input))
               selectLogin(account)
               rememberRoutingChoice(input, advice)
+              if (pending) pending.routing = advice
               if (reopened) {
                 // The login's old limits still stand in this host's records.
                 // Reserve one send past them, as after a hold from routing.
@@ -3884,6 +3949,7 @@ export function createNativeAnthropicSource(
                   scopeKey: key({ ...input, modelID }, account.id),
                   reopened,
                 })
+                if (pending) pending.hold = reservationFor(input)
                 // The host resends at once on the login that just refused only
                 // as a hold; naming the login would add the host's own delay.
                 return input.phase === 'retry' && isLastRefuser(account)
@@ -3904,6 +3970,7 @@ export function createNativeAnthropicSource(
                   routingWaitUntilMs,
                   scopeKey: key({ ...input, modelID }, account.id),
                 })
+                if (pending) pending.hold = reservationFor(input)
                 startRoutingWait({
                   sessionId: input.sessionID,
                   reason: 'routing_hold',
@@ -4198,7 +4265,7 @@ export function createNativeAnthropicSource(
           getRoutingMode(snapshot.policyStorage) === 'sticky-balanced'
         if (sticky) {
           const resolveRoute = () =>
-            runWithChildRequestSignal(signal, () =>
+            runWithChildRequestSignal(pinSignal, () =>
               routerFor(snapshot).resolve({
                 sessionId: input.sessionID,
                 family: stickyRouteFamilyForModel(modelID),
@@ -4493,7 +4560,14 @@ export function createNativeAnthropicSource(
             () => {
               savedZeroDisproved = true
             },
-            (choice) => rememberPaidChoice(input, choice),
+            (choice) => {
+              const saved = rememberPaidChoice(input, choice)
+              if (saved && pending && input.hostRequestId)
+                pending.paid = paidChoices
+                  .get(input.sessionID)
+                  ?.get(input.hostRequestId)
+              return saved
+            },
           )
           if (
             mainUsedUp &&
@@ -4662,10 +4736,27 @@ export function createNativeAnthropicSource(
     },
     dropChoice(scope, hostRequestId) {
       const chain = { sessionID: scope.sessionID, hostRequestId }
-      dropRoutingChoice(chain)
-      dropReservation(chain)
-      dropPaidChoice(chain)
-      refusalChoices.delete(refusalChoiceKey(chain))
+      const pendingKey = refusalChoiceKey(chain)
+      const pending = pendingChoices.get(pendingKey)
+      if (!pending || pending.id !== scope.choiceId) return
+      clearPendingChoice(pendingKey)
+      const hold = reservationFor(chain)
+      if (hold && hold === pending.hold && !hold.claimedBy)
+        dropReservation(chain)
+      if (
+        pending.routing &&
+        routingChoices.get(chain.sessionID)?.get(chainKey(chain)) ===
+          pending.routing
+      )
+        dropRoutingChoice(chain)
+      if (
+        hostRequestId &&
+        pending.paid &&
+        paidChoices.get(chain.sessionID)?.get(hostRequestId) === pending.paid
+      )
+        dropPaidChoice(chain)
+      if (pending.refusal && refusalChoices.get(pendingKey) === pending.refusal)
+        refusalChoices.delete(pendingKey)
     },
     async retrySameAccount(input) {
       if (input.continuation === 'interrupted-read') {
@@ -5239,6 +5330,8 @@ export function createNativeAnthropicSource(
     },
     async admitRequest(input, onRefusal) {
       const state = states.get(input.provenance)
+      const pendingKey = refusalChoiceKey(input)
+      const pending = pendingChoices.get(pendingKey)
       const admission =
         state &&
         (await admitted(
@@ -5260,6 +5353,8 @@ export function createNativeAnthropicSource(
         throw new Error(
           'request refused: native account policy changed before dispatch',
         )
+      if (pending && pendingChoices.get(pendingKey) === pending)
+        pendingChoices.delete(pendingKey)
       states.set(input.provenance, {
         ...state,
         snapshot: admission.snapshot,
@@ -5848,8 +5943,12 @@ export function createNativeAnthropicSource(
             result.code === 'not-active' ||
             result.code === 'sign-in-required'
           ) {
-            removeLogin(input, state.account, undefined, result.code)
-            return { reason: 'provider-401', status: 401 }
+            const limit = { reason: 'provider-401', status: 401 }
+            removeLogin(input, state.account, undefined, result.code, {
+              limit,
+              laneStart: state.scope.laneStart,
+            })
+            return limit
           }
           return terminal401()
         }
@@ -6097,6 +6196,8 @@ export function createNativeAnthropicSource(
     },
     forgetSession(sessionID) {
       stickyQuotaRefusals.clear(sessionID)
+      for (const [key, pending] of pendingChoices)
+        if (pending.sessionID === sessionID) clearPendingChoice(key)
       for (const [key, choice] of refusalChoices)
         if (choice.sessionId === sessionID) refusalChoices.delete(key)
       for (const [requestId, wire] of wireRequests)
@@ -6186,6 +6287,7 @@ export function createNativeAnthropicSource(
         ...[...routers.values()].map((router) => router.drain()),
       ]).then(() => {}),
     close() {
+      for (const key of pendingChoices.keys()) clearPendingChoice(key)
       wireRequests.clear()
       cacheAttempts.clear()
       removedLogins.clear()

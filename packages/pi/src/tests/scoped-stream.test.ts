@@ -6106,7 +6106,10 @@ for (const outcome of [
   'identity-change',
   'still-blocked',
   'sign-in-refused',
+  'local-sign-in-refused',
   'pool-resume',
+  'pool-sign-in-refused',
+  'pool-login-cold',
   'pool-abort',
 ] as const) {
   test(`Pi plugin wait ${outcome} rechecks admission, identity and working UI without host retry`, async () => {
@@ -6272,6 +6275,20 @@ for (const outcome of [
           )
         }
       }
+      if (outcome === 'local-sign-in-refused') {
+        const authorize = spyOn(f.native, 'authorize').mockRejectedValueOnce(
+          new piNative.PiLocalSignInRequired('main'),
+        )
+        deferCleanup(() => authorize.mockRestore())
+      }
+      if (outcome === 'pool-sign-in-refused') {
+        f.rows[0] = { ...f.rows[0]!, state: 'needs_reauth' }
+        await runtime.vault.refresh()
+      }
+      if (outcome === 'pool-login-cold') {
+        f.rows[0] = { ...f.rows[0]!, state: 'cold' }
+        await runtime.vault.refresh()
+      }
       if (outcome === 'superseded-resume') {
         // Fire the timer at its deadline. The expired refusal must not mask
         // whether the resumed quota check honors a superseded receipt.
@@ -6335,8 +6352,12 @@ for (const outcome of [
     )
     expect(messages.at(-1)).toBeUndefined()
     expect(isRetryableAssistantError(result)).toBe(false)
-    if (outcome === 'sign-in-refused')
+    if (outcome === 'sign-in-refused' || outcome === 'local-sign-in-refused')
       expect(result.errorMessage).toBe('This Claude login needs a new sign-in.')
+    if (outcome === 'pool-sign-in-refused')
+      expect(result.errorMessage).toMatch(/signing in again|new sign-in/i)
+    if (outcome === 'pool-login-cold')
+      expect(result.errorMessage).toContain('The earliest reset is')
   })
 }
 

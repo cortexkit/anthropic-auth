@@ -102,6 +102,7 @@ import {
   type NativeAccountView,
   type NativeApiSubject,
   NativeCustodyError,
+  NativeVaultNoAccountError,
   nativeAccountCanServe,
   type OAuthAccount,
   type OAuthQuotaSnapshot,
@@ -6685,8 +6686,10 @@ export function streamCortexKitAnthropic(
           },
           run: () => executeWithFallback(request),
           isCredentialRefusal: (error) =>
-            error instanceof NativeCustodyError &&
-            (error.code === 'sign-in-required' || error.code === 'not-active'),
+            (error instanceof NativeCustodyError &&
+              error.code === 'sign-in-required') ||
+            error instanceof PiLocalSignInRequired ||
+            (error instanceof NativeVaultNoAccountError && error.needsSignIn),
           resume: async (hold) => {
             const native = getPiNativeRuntime(storagePath)
             const before = await native.requestView(options?.signal, model.id)
