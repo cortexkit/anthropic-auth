@@ -6946,10 +6946,12 @@ async function vaultWithFallback(
   {
     mode = 'sticky-balanced',
     spare = false,
+    now = Date.now,
   }: {
     /** `unset` leaves routing at its default, as with no settings file. */
     mode?: 'sticky-balanced' | 'fallback-first' | 'main-first' | 'unset'
     spare?: boolean
+    now?: () => number
   } = {},
 ) {
   const { paths, env, settingsService } = await storage(cleanups, waitForReset)
@@ -7014,7 +7016,7 @@ async function vaultWithFallback(
         accountId: identities.get(input.credentialId),
         material: `sk-ant-oat01-${input.credentialId}`,
         recordVersion: recordVersion(input.credentialId),
-        expiresAtMs: Date.now() + 3600_000,
+        expiresAtMs: now() + 3600_000,
       }
     },
     async reportAuthFailureScoped() {},
@@ -7026,6 +7028,7 @@ async function vaultWithFallback(
     settingsService,
     vault: {
       env,
+      now,
       connect: async () => client,
       readToken: async () => ({ token: '01'.repeat(32), token_generation: 1 }),
     },
@@ -7780,7 +7783,12 @@ async function vaultLoginRefusalHost(
     routingAnswer?: (request: Record<string, unknown>, ask: number) => unknown
   } = {},
 ) {
-  const f = await vaultWithFallback(workUsedUp, { mode, spare })
+  let timeOffset = 0
+  const f = await vaultWithFallback(workUsedUp, {
+    mode,
+    spare,
+    now: () => Date.now() + timeOffset,
+  })
   const main = 'oauth:anthropic'
   const work = 'oauth:anthropic:work'
   if (single) {
@@ -7825,7 +7833,10 @@ async function vaultLoginRefusalHost(
   f.client.getScoped = async (input) => {
     gets.push(input.credentialId)
     const refusal = refusals.get(input.credentialId)
-    if (refusal) throw refusal
+    if (refusal) {
+      if (refusal.code === 'home_unavailable') timeOffset += 10_000
+      throw refusal
+    }
     return get(input)
   }
   const asks: { accounts: string[]; warm: unknown }[] = []
@@ -7862,6 +7873,13 @@ async function vaultLoginRefusalHost(
     work,
     listed: listed.promise,
     lists: () => lists,
+    homeAway() {
+      timeOffset += 3_600_000
+      refusals.set(
+        main,
+        new ClaustrumCredentialError('home_unavailable', 'transient', 'retry'),
+      )
+    },
     refuse: (
       error = new ClaustrumCredentialError(
         'needs_reauth',
@@ -7874,6 +7892,83 @@ async function vaultLoginRefusalHost(
     },
   }
 }
+
+for (const shared of [false, true]) {
+  test(`OC2 moves before sending when the login's home is away (shared: ${shared})`, async () => {
+    const f = await vaultLoginRefusalHost('main-first', shared)
+    f.homeAway()
+    expect((await f.host.send()).headers.get('authorization')).toBe(
+      `Bearer sk-ant-oat01-${f.work}`,
+    )
+    expect(f.gets).toEqual([f.main, f.work])
+    if (shared) {
+      expect(f.asks).toEqual([
+        { accounts: [f.main, f.work], warm: undefined },
+        { accounts: [f.work], warm: undefined },
+      ])
+      expect(f.questionIds[1]).not.toBe(f.questionIds[0])
+    }
+    expect(f.lists()).toBe(0)
+  })
+}
+
+test('OC2 asks a lone login again on the next message when its home is away', async () => {
+  const f = await vaultLoginRefusalHost('main-first', true, true)
+  f.homeAway()
+  for (let message = 0; message < 2; message++)
+    await expect(f.host.send()).rejects.toThrow(
+      "The computer that holds this Claude login can't be reached right now.",
+    )
+  expect(f.gets).toEqual([f.main, f.main])
+  expect(f.lists()).toBe(0)
+})
+
+test('OC2 keeps a cut reply on the login whose home went away', async () => {
+  const f = await vaultLoginRefusalHost('main-first', true)
+  const first = await f.host.send()
+  await f.host.interrupted(first)
+  expect(await f.host.retry(true, scope, continuationInput().error)).toEqual({
+    retry: true,
+    delay: 1234,
+  })
+  f.homeAway()
+  await expect(f.host.send()).rejects.toThrow(
+    "The computer that holds this Claude login can't be reached right now.",
+  )
+  expect(f.gets).toEqual([f.main, f.main])
+})
+
+test('OC2 lane start does not move when the login home is away', async () => {
+  const f = await vaultWithFallback(false, { mode: 'main-first' })
+  const wire = createNativeWirePolicy()
+  const native = createNativeAnthropicSource({
+    runtime: f.runtime,
+    paths: f.paths,
+    isLaneStart: wire.isLaneStart,
+    requestOptions: wire.requestOptions,
+  })
+  cleanups.push(() => native.close())
+  const host = await retryHost(native, { wire })
+  const get = spyOn(f.client, 'getScoped').mockRejectedValue(
+    new ClaustrumCredentialError('home_unreachable', 'transient', 'retry'),
+  )
+  await host.observe([contextText('user', LANE_START_TEXT, 'msg_lane')])
+  await expect(host.send()).rejects.toThrow(
+    'Native custody refused: unavailable',
+  )
+  expect(get.mock.calls.map(([input]) => input.credentialId)).toEqual([
+    'oauth:anthropic',
+  ])
+})
+
+test('OC2 keeps the reset when one login is used up and the other home is away', async () => {
+  const f = await vaultLoginRefusalHost('main-first', false, false, false, {
+    workUsedUp: true,
+  })
+  f.homeAway()
+  await expect(f.host.send()).rejects.toThrow(/weekly.*\d\d:\d\d UTC/is)
+  expect(f.gets).toEqual([f.main])
+})
 
 for (const mode of ['main-first', 'sticky-balanced'] as const) {
   for (const shared of [false, true]) {

@@ -301,6 +301,81 @@ test('a vault refusal expires after sixty seconds even if discovery failed', asy
   expect(lists).toBe(1)
 })
 
+for (const code of [
+  'home_unreachable',
+  'home_unavailable',
+  'credential_moving',
+]) {
+  test(`home away (${code}) hides a login only while another can serve`, async () => {
+    const f = await fixture()
+    const work = { ...listed, id: 'oauth:anthropic:work', accountId: uuid2 }
+    f.rows([listed, work])
+    const roster = await f.runtime.refresh()
+    const workRoute = roster?.rows.find((row) => row.credentialId === work.id)
+    if (!workRoute) throw new Error('Missing second login')
+    const lists = f.counts.lists
+    const get = f.client.getScoped
+    let time = now
+    let refused = id
+    f.client.getScoped = async (input) => {
+      if (input.credentialId === refused) {
+        // The vault's final answer arrives at the end of the read budget.
+        time += 10_000
+        f.clock(time)
+        throw new ClaustrumCredentialError(code, 'transient', 'retry')
+      }
+      return get(input)
+    }
+    const states = async () =>
+      (await f.runtime.read())?.rows.map((row) => row.state)
+    await expect(f.runtime.authorize('main')).rejects.toMatchObject({
+      code: 'home-away',
+      message:
+        "The computer that holds this Claude login can't be reached right now.",
+    })
+    expect(await states()).toEqual(['cold', 'active'])
+    expect(f.counts.lists).toBe(lists)
+    await f.runtime.refresh()
+    // The roster still says both logins are active. It cannot see either home.
+    expect(await states()).toEqual(['cold', 'active'])
+    refused = work.id
+    await expect(f.runtime.authorize(workRoute.routeId)).rejects.toMatchObject({
+      code: 'home-away',
+    })
+    expect(await states()).toEqual(['active', 'active'])
+    f.clock(now + 70_000)
+    expect(await states()).toEqual(['active', 'cold'])
+    f.clock(now + 80_000)
+    expect(await states()).toEqual(['active', 'active'])
+    expect(await f.runtime.authorize('main')).toMatchObject({
+      credentialId: id,
+    })
+    expect(f.counts.lists).toBe(lists + 1)
+  })
+}
+
+test('a background home-away refusal leaves the kept token for the next message', async () => {
+  const f = await fixture()
+  const work = { ...listed, id: 'oauth:anthropic:work', accountId: uuid2 }
+  f.rows([listed, work])
+  await f.runtime.refresh()
+  const kept = await f.runtime.authorize('main')
+  f.failure(
+    new ClaustrumCredentialError('home_unreachable', 'transient', 'retry'),
+  )
+  await expect(
+    f.runtime.authorize('main', undefined, { refreshRetry: false }),
+  ).rejects.toMatchObject({ code: 'unavailable' })
+  expect(f.runtime.hasCredentialRefusals()).toBe(false)
+  expect(
+    (await f.runtime.read())?.rows.find((row) => row.credentialId === id)
+      ?.state,
+  ).toBe('active')
+  const fresh = await f.runtime.authorize('main')
+  expect(fresh.fromKeptReceipt).toBe(true)
+  expect(fresh.accessToken).toBe(kept.accessToken)
+})
+
 test('a list begun before a refusal cannot clear its mark or replace its discovery', async () => {
   const f = await fixture()
   await f.runtime.refresh()

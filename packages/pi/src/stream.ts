@@ -82,7 +82,9 @@ import {
   isDumpPersistentlyEnabled,
   isFastModePersistentlyEnabled,
   isKillswitchEnabled,
+  isNativeAuxiliaryHomeAway,
   isNativeTransientAccountError,
+  isNativeVaultLoginRefusal,
   isOAuthAccount,
   isPermanentRefreshError,
   isValidAnthropicRequestId,
@@ -102,6 +104,7 @@ import {
   type NativeAccountView,
   type NativeApiSubject,
   NativeCustodyError,
+  type NativeVaultLoginRefusalCode,
   NativeVaultNoAccountError,
   nativeAccountCanServe,
   type OAuthAccount,
@@ -1461,11 +1464,10 @@ export function sendPiPrimeRequest(options: PiPrimeSendOptions) {
 
 registerPiPrimeSender(sendPiPrimeRequest)
 
-type PiVaultRefusalCode = 'sign-in-required' | 'not-active'
 class PiVaultLoginRefusal extends NativeCustodyError {
   constructor(
     readonly routeId: string,
-    code: PiVaultRefusalCode,
+    code: NativeVaultLoginRefusalCode,
   ) {
     super(code)
   }
@@ -1515,7 +1517,7 @@ async function sendAnthropicRequest(
             !options.laneStart &&
             !isPiSdkWarm(options.streamOptions) &&
             error instanceof NativeCustodyError &&
-            (error.code === 'sign-in-required' || error.code === 'not-active')
+            isNativeVaultLoginRefusal(error.code)
           )
             throw new PiVaultLoginRefusal(
               options.oauthAccountId ?? 'main',
@@ -3119,7 +3121,7 @@ async function sendAnthropicRequestAttempt(
       if (attempt && response.status === 401) {
         // Report the rejected credential version before retrying, even if its replacement later succeeds.
         await report(attempt, response.status, 'direct')
-        let refusal: PiVaultRefusalCode | undefined
+        let refusal: 'sign-in-required' | 'not-active' | undefined
         const rotated =
           !retried401 &&
           !init.signal?.aborted &&
@@ -3436,7 +3438,7 @@ async function sendAnthropicRequestAttempt(
     (!forkHead || relay401Attempt.source === 'vault') &&
     !init.signal?.aborted
   ) {
-    let refusal: PiVaultRefusalCode | undefined
+    let refusal: 'sign-in-required' | 'not-active' | undefined
     const rotated = await native
       .retry(
         routeId,
@@ -3882,7 +3884,7 @@ type PiRoutingState = {
   overageRefused?: Map<string, ProvedLimitWindow | undefined>
   /** The session's stored login, when it failed before anything was sent. */
   unsentKeptLogin?: string
-  refusedVaultRoutes?: Map<string, 'sign-in-required' | 'not-active'>
+  refusedVaultRoutes?: Map<string, NativeVaultLoginRefusalCode>
   refusedLocalRoutes?: Set<string>
   attemptedPaid?: Set<string>
   askedInStream?: boolean
@@ -3954,7 +3956,7 @@ async function executeWithFallback(
         !(error instanceof PiVaultLoginRefusal) ||
         options.laneStart ||
         isPiSdkWarm(options.streamOptions) ||
-        (error.code !== 'sign-in-required' && error.code !== 'not-active')
+        !isNativeVaultLoginRefusal(error.code)
       )
         throw error
       options.streamOptions?.signal?.throwIfAborted()
@@ -4219,6 +4221,8 @@ async function chooseAndSend(
       ),
     }
   }
+  const homeAway = () =>
+    [...(routingState.refusedVaultRoutes?.values() ?? [])].includes('home-away')
   const accountView = (id: string) =>
     snapshot.accounts.find((account) => account.id === id)
   const vaultAccountIdentities = () => {
@@ -5391,6 +5395,7 @@ async function chooseAndSend(
           providerBlockers: [...usedUp.values()],
           exhaustedIds: new Set(usedUp.keys()),
           fallbackToProviderExhaustion: true,
+          homeAway: homeAway(),
           waitForReset,
         })
       }
@@ -5765,7 +5770,8 @@ async function chooseAndSend(
       } catch (error) {
         if (
           error instanceof PiVaultLoginRefusal ||
-          error instanceof PiLocalSignInRequired
+          error instanceof PiLocalSignInRequired ||
+          (options.laneStart && isNativeAuxiliaryHomeAway(error))
         )
           throw error
         const kept = accountView(route.id)
@@ -6341,6 +6347,7 @@ async function chooseAndSend(
           providerBlockers: [...exhausted.values()],
           exhaustedIds: new Set(usedUp.keys()),
           fallbackToProviderExhaustion: true,
+          homeAway: homeAway(),
           waitForReset,
         }),
       )
@@ -6687,8 +6694,7 @@ export function streamCortexKitAnthropic(
           run: () => executeWithFallback(request),
           isCredentialRefusal: (error) =>
             (error instanceof NativeCustodyError &&
-              (error.code === 'sign-in-required' ||
-                error.code === 'not-active')) ||
+              isNativeVaultLoginRefusal(error.code)) ||
             error instanceof PiLocalSignInRequired ||
             (error instanceof NativeVaultNoAccountError && error.needsSignIn),
           resume: async (hold) => {

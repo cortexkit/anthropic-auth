@@ -34,7 +34,7 @@
         "xxhash-wasm": "^1.1.0",
       },
       "devDependencies": {
-        "@cortexkit/common-auth": "0.85.1",
+        "@cortexkit/common-auth": "0.85.2",
       },
     },
     "packages/e2e-tests": {
@@ -255,7 +255,7 @@
 
     "@cortexkit/claustrum-client": ["@cortexkit/claustrum-client@0.29.1", "", { "dependencies": { "@cortexkit/store": "^0.2.3", "@cortexkit/subc-client": ">=0.26.11 <0.31.0" } }, "sha512-jMTYh3Fulh5L7rB+R+kNrf2cVgumObieWlm2HOplhiAEYtM1h/6oRNiiVPy5LkRjHS/Xq5TvTGPKJKsZCoflMg=="],
 
-    "@cortexkit/common-auth": ["@cortexkit/common-auth@0.85.1", "", { "dependencies": { "@cortexkit/private-files": "^0.2.2", "jsonc-parser": "^3.3.1" }, "peerDependencies": { "@cortexkit/claustrum-client": ">=0.6.2", "@cortexkit/opencode-sidebar": ">=0.1.0 <0.4.0", "@cortexkit/subc-client": "^0.16.0 || ^0.22.0 || ^0.24.0 || ^0.26.8 || ^0.28.0 || ^0.29.0 || ^0.30.0", "@opencode/plugin": ">=2.0.21", "@opentui/core": ">=0.4.5", "@opentui/solid": ">=0.4.5", "solid-js": ">=1.9.12 <2" }, "optionalPeers": ["@cortexkit/claustrum-client", "@cortexkit/opencode-sidebar", "@cortexkit/subc-client", "@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"] }, "sha512-r3r6f9s4k0waedJDSSpto2py9HQXT3gCrHSi7CzA0SlkqbFYxmiA0CO9Vu9zD7p0xbc8ATVeNRqhOR3hiCMo/g=="],
+    "@cortexkit/common-auth": ["@cortexkit/common-auth@0.85.2", "", { "dependencies": { "@cortexkit/private-files": "^0.2.2", "jsonc-parser": "^3.3.1" }, "peerDependencies": { "@cortexkit/claustrum-client": ">=0.6.2", "@cortexkit/opencode-sidebar": ">=0.1.0 <0.4.0", "@cortexkit/subc-client": "^0.16.0 || ^0.22.0 || ^0.24.0 || ^0.26.8 || ^0.28.0 || ^0.29.0 || ^0.30.0", "@opencode/plugin": ">=2.0.21", "@opentui/core": ">=0.4.5", "@opentui/solid": ">=0.4.5", "solid-js": ">=1.9.12 <2" }, "optionalPeers": ["@cortexkit/claustrum-client", "@cortexkit/opencode-sidebar", "@cortexkit/subc-client", "@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"] }, "sha512-BB2THvgq7o35L6qJx9QLvYxgqBUDgi8Uj3mt6hzyr1tst/9P+Va0aueDy0u164wiQivCjIUxKk5ROZ03768bdw=="],
 
     "@cortexkit/opencode-anthropic-auth": ["@cortexkit/opencode-anthropic-auth@workspace:packages/opencode"],
 

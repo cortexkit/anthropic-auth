@@ -323,6 +323,8 @@ async function vaultRefusalSeat(
   const asks: { offered: string[]; warm?: string }[] = []
   const questionIds: string[] = []
   let refuse: ClaustrumCredentialError | undefined
+  let vaultTimeOffset = 0
+  const vaultNow = () => Date.now() + vaultTimeOffset
   let refusalAfter401: ClaustrumCredentialError | undefined
   let status: number | undefined
   const client: NativeCustodyClient = {
@@ -343,13 +345,16 @@ async function vaultRefusalSeat(
       gets.push(credentialId)
       const row = rows.find(({ id }) => id === credentialId)
       if (!row) throw new Error('Unknown fixture login')
-      if (row === mainRow && refuse) throw refuse
+      if (row === mainRow && refuse) {
+        if (refuse.code === 'home_unreachable') vaultTimeOffset += 10_000
+        throw refuse
+      }
       return {
         credentialId,
         material: `sk-ant-oat01-${row.accountId}`,
         accountId: row.accountId,
         recordVersion: row.recordVersion,
-        expiresAtMs: Date.now() + 3_600_000,
+        expiresAtMs: vaultNow() + 3_600_000,
       }
     },
     async reportAuthFailureScoped() {},
@@ -426,6 +431,7 @@ async function vaultRefusalSeat(
 
   const plugin = await createPlugin(plugins, fixture, {
     claustrumScopedConnect: async () => client,
+    vaultClock: { now: vaultNow },
     scopedRosterPollIntervalMs: 0,
     cacheKeepAggregateRefreshIntervalMs: 0,
   })
@@ -462,12 +468,71 @@ async function vaultRefusalSeat(
     refuse(error: ClaustrumCredentialError) {
       refuse = error
     },
+    homeAway() {
+      // Let any receipt from the fixture's initial reads expire first.
+      vaultTimeOffset += 3_600_000
+      refuse = new ClaustrumCredentialError(
+        'home_unreachable',
+        'transient',
+        'retry',
+      )
+    },
     rejectSend(code: number, vaultRefusal?: ClaustrumCredentialError) {
       status = code
       refusalAfter401 = vaultRefusal
     },
   }
 }
+
+for (const shared of [false, true]) {
+  test(`OC1 moves before sending when the login's home is away (shared: ${shared})`, async () => {
+    const f = await vaultRefusalSeat('main-first', shared, false)
+    f.start()
+    f.homeAway()
+    expect(await f.send()).toBe(200)
+    expect(f.sends).toEqual([workRow.id])
+    expect(f.gets.filter((credential) => credential === mainRow.id)).toEqual([
+      mainRow.id,
+    ])
+    if (shared) {
+      expect(f.asks[0]?.offered).toEqual(
+        workRow.accountId ? [workRow.accountId] : [],
+      )
+      expect(f.asks[0]?.warm).not.toBe(mainRow.id)
+    }
+    expect(await f.send('ses_other_vault_session')).toBe(200)
+    expect(f.sends).toEqual([workRow.id, workRow.id])
+    expect(f.gets.filter((credential) => credential === mainRow.id)).toEqual([
+      mainRow.id,
+    ])
+    expect(f.lists()).toBe(0)
+  })
+}
+
+test('OC1 asks a lone login again on the next message when its home is away', async () => {
+  const f = await vaultRefusalSeat('main-first', false, true)
+  f.start()
+  f.homeAway()
+  for (let message = 0; message < 2; message++)
+    await expect(f.send()).rejects.toThrow(
+      "The computer that holds this Claude login can't be reached right now.",
+    )
+  expect(f.sends).toEqual([])
+  expect(f.gets).toEqual([mainRow.id, mainRow.id])
+  expect(f.lists()).toBe(0)
+})
+
+test('OC1 lane start does not move when the login home is away', async () => {
+  const f = await vaultRefusalSeat('main-first', false, false)
+  f.start()
+  f.homeAway()
+  await expect(f.send('ses_vault_refusal', true)).rejects.toThrow(
+    'Native custody refused: unavailable',
+  )
+  expect(f.sends).toEqual([])
+  expect(f.gets).toEqual([mainRow.id])
+  expect(f.lists()).toBe(0)
+})
 
 for (const mode of ['main-first', 'sticky-balanced']) {
   for (const shared of [false, true]) {
