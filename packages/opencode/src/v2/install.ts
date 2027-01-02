@@ -100,6 +100,7 @@ export async function installNativeAnthropic<Q, P>(
     id: string
     kind: RequestKind
     failed?: boolean
+    firstChoiceAt?: number
   }
   const nextHostAttempts = new Map<string, HostRequest & { attempt: number }>()
   const hostRequests = new Map<string, HostRequest>()
@@ -218,17 +219,24 @@ export async function installNativeAnthropic<Q, P>(
       const retry = retryFor(input)
       const stopped = retry?.request.stop.signal
       const request = requestFinisher.getStore()
+      const requestId = request?.hostRequestId ?? retry?.request.id
+      // Replacing a login keeps the time already spent choosing for this request.
+      const owner = request?.hostRequest ?? retry?.request.record
+      const firstChoiceAt = owner?.firstChoiceAt ?? Date.now()
+      if (owner) owner.firstChoiceAt = firstChoiceAt
       try {
         const choice = await native.adapter.chooseAccount(
-          stopped
-            ? {
-                ...input,
-                signal: input.signal
-                  ? AbortSignal.any([input.signal, stopped])
-                  : stopped,
-              }
-            : input,
-          request?.hostRequestId ?? retry?.request.id,
+          {
+            ...input,
+            ...((input.rerouteFrom?.limit.status === 401 ||
+              input.unavailableAccountId !== undefined) && { firstChoiceAt }),
+            ...(stopped && {
+              signal: input.signal
+                ? AbortSignal.any([input.signal, stopped])
+                : stopped,
+            }),
+          },
+          requestId,
           request?.canAnswerLocalLimit,
         )
         if (retry) retry.terminalDelay = terminalPoolDelay(choice)
@@ -265,10 +273,6 @@ export async function installNativeAnthropic<Q, P>(
     async retrySameAccount(input) {
       retryFor(input)
       return native.adapter.retrySameAccount?.(input)
-    },
-    dropChoice(input) {
-      retryFor(input)
-      return native.adapter.dropChoice?.(input)
     },
     dropSameAccountRetry(input) {
       retryFor(input)
@@ -436,6 +440,7 @@ export async function installNativeAnthropic<Q, P>(
               attempt: draft.attempt,
               id: request.id,
               kind: request.kind,
+              firstChoiceAt: request.record?.firstChoiceAt,
             })
             while (nextHostAttempts.size > 512) {
               const first = nextHostAttempts.keys().next().value
@@ -509,6 +514,7 @@ export async function installNativeAnthropic<Q, P>(
           sessionID: input.sessionID,
           id: hostRequestId,
           kind: input.kind,
+          firstChoiceAt: next?.firstChoiceAt,
         }
         hostRequests.set(key, hostRequest)
         if (hostRequests.size > 512) {

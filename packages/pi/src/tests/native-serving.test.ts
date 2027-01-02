@@ -1,4 +1,11 @@
-import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  setSystemTime,
+  spyOn,
+  test,
+} from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -197,6 +204,113 @@ for (const mode of ['main-first', 'sticky-balanced'] as const) {
       }
     },
   )
+}
+
+for (const mode of ['main-first', 'sticky-balanced'] as const) {
+  for (const shared of [false, true]) {
+    for (const alternate of [false, true]) {
+      test(`Pi routes the first invalid grant (${mode}, shared=${shared}, alternate=${alternate})`, async () => {
+        const now = Date.now()
+        const messageTime = now + 3_660_000
+        const quota = (remaining: number) => {
+          const reading = localAuthFixtureQuota(remaining)
+          return {
+            ...reading,
+            checkedAt: messageTime,
+            five_hour: { ...reading.five_hour, checkedAt: messageTime },
+            seven_day: { ...reading.seven_day, checkedAt: messageTime },
+          }
+        }
+        const main = 'sk-ant-oat01-pi-expiring-main'
+        const work = 'sk-ant-oat01-pi-live-alternate'
+        await saveNativePiFixture(
+          {
+            version: 1,
+            routing: { mode },
+            quota: { enabled: false, mainQuota: quota(95) },
+            accounts: [
+              ...(alternate
+                ? [
+                    {
+                      type: 'oauth' as const,
+                      id: 'alternate',
+                      access: work,
+                      refresh: 'fixture-live-refresh',
+                      expires: now + 4 * 3_600_000,
+                      quota: quota(75),
+                    },
+                  ]
+                : []),
+              {
+                type: 'api',
+                id: 'paid',
+                apiKey: 'fixture-paid-key',
+                baseURL: 'https://paid.invalid',
+              },
+            ],
+          },
+          storagePath,
+          { mainAccess: main },
+        )
+        const paths = await resolveNativePoolPaths(storagePath)
+        await seedLocalAuthRefusal(paths, 'proven')
+        if (alternate) await seedLocalAuthRefusal(paths, 'proven', 'alternate')
+        const routingKey = Symbol.for('cortexkit.routing')
+        const globals = globalThis as Record<symbol, unknown>
+        const saved = globals[routingKey]
+        if (!shared) delete globals[routingKey]
+        else
+          globals[routingKey] = () => ({
+            async accountFor({
+              candidates,
+            }: {
+              candidates: { accounts: { account_id: string }[] }
+            }) {
+              return (
+                candidates.accounts.find(
+                  ({ account_id }) =>
+                    account_id === fixtureAccountIdentity('main'),
+                ) ?? candidates.accounts[0]
+              )
+            },
+          })
+        const sent: (string | null)[] = []
+        let refreshes = 0
+        globalThis.fetch = Object.assign(
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const url = input instanceof Request ? input.url : String(input)
+            if (url === TOKEN_URL) {
+              refreshes++
+              return Response.json({ error: 'invalid_grant' }, { status: 400 })
+            }
+            if (!url.startsWith('https://api.anthropic.com/v1/messages'))
+              throw new Error('Unexpected non-Claude or non-message request')
+            sent.push(new Headers(init?.headers).get('authorization'))
+            return success()
+          },
+          { preconnect: originalFetch.preconnect },
+        )
+        try {
+          setSystemTime(new Date(messageTime))
+          const reply = await streamCortexKitAnthropic(model, context, {
+            sessionId: 'local-sign-in-refusal',
+          }).result()
+          expect(refreshes).toBe(1)
+          if (alternate) {
+            expect(reply.errorMessage).toBeUndefined()
+            expect(sent).toEqual([`Bearer ${work}`])
+          } else {
+            expect(reply.errorMessage).toContain('requires re-login')
+            expect(sent).toEqual([])
+          }
+        } finally {
+          setSystemTime()
+          if (saved === undefined) delete globals[routingKey]
+          else globals[routingKey] = saved
+        }
+      })
+    }
+  }
 }
 
 test('Pi serves, refreshes and resends a qualified local row with identical wire metadata', async () => {

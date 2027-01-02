@@ -268,6 +268,7 @@ export function nativeDisplayProfile(
 }
 
 export interface NativeVaultRuntime {
+  hasCredentialRefusals(): boolean
   readonly quotaObservations: NativeQuotaObservations
   drainQuotaPublications(): Promise<void>
   quotaLineage(
@@ -512,6 +513,24 @@ export function createNativeVaultRuntime(
   let foregroundEpoch = 0
   let foregroundWake = new AbortController()
   let enrollmentStamp: string | undefined
+  type RosterRow = NativeVaultRosterDocument['rows'][number]
+  type RefusalCode = 'not-active' | 'sign-in-required'
+  const refusalTime = options.now ?? Date.now
+  const refusalLifetimeMs = 60_000
+  const refusals = new Map<
+    string,
+    {
+      credentialId: string
+      accountIdentity: string | undefined
+      recordVersion: number | undefined
+      generation: number
+      sequence: number
+      code: RefusalCode
+      expiresAt: number
+    }
+  >()
+  let refusalSequence = 0
+  let refusalDiscovery: Promise<void> | undefined
   function resetForegroundRetry() {
     foregroundEpoch++
     foregroundDelay = 0
@@ -519,7 +538,7 @@ export function createNativeVaultRuntime(
     foregroundWake.abort()
     foregroundWake = new AbortController()
   }
-  let insulaTransportEpoch = 0
+  let custodyTransportEpoch = 0
   const newCustody = (hosted: boolean) =>
     createNativeCustody({
       host: options.host,
@@ -540,8 +559,9 @@ export function createNativeVaultRuntime(
         },
       },
       onConnectionChanged: () => {
+        refusals.clear()
         resetForegroundRetry()
-        insulaTransportEpoch++
+        custodyTransportEpoch++
         insula?.release()
         insula = undefined
       },
@@ -549,6 +569,7 @@ export function createNativeVaultRuntime(
   let custodyHosted = isVaultHosted()
   let custody = newCustody(custodyHosted)
   function closeCustody() {
+    refusals.clear()
     resetForegroundRetry()
     // Closing the custody also stops its roster watch.
     closeRosterWatch()
@@ -563,6 +584,11 @@ export function createNativeVaultRuntime(
     roster: NativeVaultRosterDocument | undefined,
     published = false,
   ) {
+    for (const routeId of refusals.keys()) {
+      const row = roster?.rows.find((item) => item.routeId === routeId)
+      if (row) refusalOf(row)
+      else refusals.delete(routeId)
+    }
     if (roster?.view && (published || roster.view !== rosterView))
       resetForegroundRetry()
     rosterView = roster?.view
@@ -614,12 +640,12 @@ export function createNativeVaultRuntime(
       const owner = custody
       const hosted = custodyHosted
       const generation = owner.generation ?? 0
-      const transportEpoch = insulaTransportEpoch
+      const transportEpoch = custodyTransportEpoch
       const assertTransport = () => {
         if (closing || shutdown.signal.aborted)
           throw new NativeCustodyError('closed')
         assertCustodyOwner(owner, generation)
-        if (transportEpoch !== insulaTransportEpoch)
+        if (transportEpoch !== custodyTransportEpoch)
           throw new NativeCustodyError('route-unavailable')
       }
       if (!hosted) await readClaustrumEnrollmentToken(tokenPath)
@@ -728,7 +754,7 @@ export function createNativeVaultRuntime(
       insula &&
       (insula.owner !== custody ||
         insula.generation !== (custody.generation ?? 0) ||
-        insula.transportEpoch !== insulaTransportEpoch)
+        insula.transportEpoch !== custodyTransportEpoch)
     ) {
       insula.release()
       insula = undefined
@@ -783,10 +809,90 @@ export function createNativeVaultRuntime(
       credentialId,
       accountIdentity && personUuidOf(accountIdentity),
     ])
+
+  const observedRecordVersion = (row: RosterRow) =>
+    versions.get(versionKey(row.routeId, row.credentialId, row.accountIdentity))
+
+  function refusalOf(row: RosterRow): RefusalCode | undefined {
+    const mark = refusals.get(row.routeId)
+    if (!mark) return
+    if (
+      custody.closed ||
+      mark.expiresAt <= refusalTime() ||
+      mark.generation !== (custody.generation ?? 0) ||
+      mark.credentialId !== row.credentialId ||
+      mark.accountIdentity !== row.accountIdentity
+    ) {
+      refusals.delete(row.routeId)
+      return
+    }
+    return mark.code
+  }
+
+  function projectRefusals(roster: NativeVaultRosterDocument | undefined) {
+    if (!roster || !refusals.size) return roster
+    return {
+      ...roster,
+      rows: roster.rows.map((row) => {
+        if (!nativeAccountCanServe(row)) return row
+        const code = refusalOf(row)
+        return code
+          ? {
+              ...row,
+              state: code === 'sign-in-required' ? 'needs_reauth' : 'cold',
+            }
+          : row
+      }),
+    }
+  }
+
+  function markRefusal(
+    row: RosterRow,
+    generation: number,
+    code: RefusalCode,
+    readSequence: number,
+  ) {
+    // Reads already in flight when the first refusal arrived share its mark.
+    if (
+      refusalOf(row) === code &&
+      (refusals.get(row.routeId)?.sequence ?? 0) > readSequence
+    )
+      return
+    refusals.set(row.routeId, {
+      credentialId: row.credentialId,
+      accountIdentity: row.accountIdentity,
+      recordVersion: observedRecordVersion(row),
+      generation,
+      sequence: ++refusalSequence,
+      code,
+      expiresAt: refusalTime() + refusalLifetimeMs,
+    })
+    discoverAfterRefusal()
+  }
+
+  function discoverAfterRefusal() {
+    // The failed caller never owns a discovery lock or waits for the list.
+    // Reuse the normal discovery lifecycle so close can drain its publication.
+    refusalDiscovery ??= withDetachedNativeLocks(async () => {
+      let requested: number
+      do {
+        requested = refusalSequence
+        await refreshDiscovery('refusal').catch(() => {})
+      } while (
+        !shutdown.signal.aborted &&
+        requested !== refusalSequence &&
+        refusals.size
+      )
+    }).finally(() => {
+      refusalDiscovery = undefined
+    })
+  }
+
   const reservedRouteIds = new Set<string>(['main'])
   let refreshing:
     | {
         foreground: boolean
+        listSequence?: number
         work: Promise<NativeVaultRosterDocument | undefined>
       }
     | undefined
@@ -1015,7 +1121,11 @@ export function createNativeVaultRuntime(
 
   function startDiscovery(foreground: boolean) {
     const epoch = foregroundEpoch
+    const owner = custody
+    const transportEpoch = custodyTransportEpoch
+    const discover = options.discover ?? owner.discover
     let listed = false
+    let listSequence: number | undefined
     observeLock?.({
       type: 'acquiring',
       name: 'claustrum-roster',
@@ -1023,7 +1133,12 @@ export function createNativeVaultRuntime(
     })
     const work = refreshVaultRoster({
       path: paths.roster,
-      custody: options.discover ? { discover: options.discover } : custody,
+      custody: {
+        discover(signal) {
+          listSequence = refusalSequence
+          return discover(signal)
+        },
+      },
       signal: shutdown.signal,
       onInventory: () => {
         listed = true
@@ -1041,6 +1156,16 @@ export function createNativeVaultRuntime(
     })
       .then(async (roster) => {
         retainNativeVaultRoster(paths.roster, roster)
+        if (
+          listed &&
+          roster &&
+          custody === owner &&
+          transportEpoch === custodyTransportEpoch &&
+          listSequence !== undefined
+        ) {
+          for (const [routeId, mark] of refusals)
+            if (mark.sequence <= listSequence) refusals.delete(routeId)
+        }
         // Save the primary account selection once per discovery, not once per
         // caller waiting for it.
         await publishPrimaryPin(shutdown.signal)
@@ -1064,27 +1189,47 @@ export function createNativeVaultRuntime(
       .finally(() => {
         refreshing = undefined
       })
-    const attempt = { foreground, work }
+    const attempt = {
+      foreground,
+      work,
+      get listSequence() {
+        return listSequence
+      },
+    }
     return attempt
   }
 
   async function refreshDiscovery(
-    caller: 'cold' | 'ready' | 'authorize' | 'explicit' | 'poll',
+    caller: 'cold' | 'ready' | 'authorize' | 'explicit' | 'poll' | 'refusal',
     signal?: AbortSignal,
   ) {
     const combined = signalFor(signal)
     if (!(await waitFor(active(), combined))) return undefined
-    const foreground = caller !== 'explicit' && caller !== 'poll'
+    const foreground =
+      caller !== 'explicit' && caller !== 'poll' && caller !== 'refusal'
     for (;;) {
       await waitFor(observeEnrollment(combined), combined)
       check(combined)
       let attempt = refreshing
+      if (caller === 'refusal') {
+        // A list already in flight could only describe the old state. A
+        // discovery still waiting to start its list can cover the new refusal.
+        if (
+          attempt?.listSequence !== undefined &&
+          attempt.listSequence < refusalSequence
+        ) {
+          await waitFor(attempt.work, combined).catch(() => {})
+          continue
+        }
+      }
       const coolingDown = foregroundRetryAt > clock()
       // A skipped tick must leave the current watch and observers alone.
       if (!attempt && caller === 'poll' && coolingDown) return null
       if (
         !attempt &&
-        (caller === 'cold' || caller === 'authorize' || coolingDown)
+        (caller === 'cold' ||
+          caller === 'authorize' ||
+          (caller !== 'refusal' && coolingDown))
       ) {
         const wake = foregroundWake.signal
         const roster = await waitFor(readVaultRoster(paths.roster), combined)
@@ -1276,6 +1421,13 @@ export function createNativeVaultRuntime(
     dropped: (count) => quotaObservations.countDroppedPublications(count),
   })
   const runtime: NativeVaultRuntime = {
+    hasCredentialRefusals: () => {
+      if (!refusals.size) return false
+      const now = refusalTime()
+      for (const [route, mark] of refusals)
+        if (mark.expiresAt <= now) refusals.delete(route)
+      return refusals.size > 0
+    },
     quotaObservations,
     drainQuotaPublications: () =>
       waitForNativeUsageDrain(quotaObservations.drain()),
@@ -1341,7 +1493,7 @@ export function createNativeVaultRuntime(
       const roster = await readVaultRoster(paths.roster)
       retainRoster(roster)
       check()
-      return roster
+      return projectRefusals(roster)
     },
     async refresh(signal, admission) {
       return (
@@ -1374,17 +1526,48 @@ export function createNativeVaultRuntime(
         throw new NativeCustodyError('route-unavailable')
       if (!row.enabled) throw new NativeCustodyError('route-declined')
       if (!nativeAccountCanServe(row))
-        throw new NativeCustodyError('not-active')
+        throw new NativeCustodyError(
+          row.state === 'needs_reauth' ? 'sign-in-required' : 'not-active',
+        )
       const owner = custody
       const generation = owner.generation ?? 0
-      const receipt = await owner.authorize(
-        {
-          credentialId: row.credentialId,
-          accountIdentity: row.accountIdentity,
-        },
-        combined,
-        authorizeOptions,
-      )
+      const readSequence = refusalSequence
+      const transportEpoch = custodyTransportEpoch
+      const receipt = await owner
+        .authorize(
+          {
+            credentialId: row.credentialId,
+            accountIdentity: row.accountIdentity,
+          },
+          combined,
+          authorizeOptions,
+        )
+        .catch((error: unknown) => {
+          if (
+            error instanceof NativeCustodyError &&
+            (error.code === 'sign-in-required' ||
+              error.code === 'not-active' ||
+              error.code === 'record-not-found')
+          ) {
+            check(combined)
+            // A late answer from the replaced connection is not evidence
+            // about the login on the connection that now serves the host.
+            if (
+              custody !== owner ||
+              owner.closed ||
+              (owner.generation ?? 0) !== generation ||
+              transportEpoch !== custodyTransportEpoch
+            )
+              throw new NativeCustodyError('unavailable')
+            if (error.code !== 'record-not-found') {
+              markRefusal(row, generation, error.code, readSequence)
+            } else if (!refusalDiscovery) {
+              refusalSequence++
+              discoverAfterRefusal()
+            }
+          }
+          throw error
+        })
       await requireActive(combined)
       const currentRoster = await readVaultRoster(paths.roster)
       retainRoster(currentRoster)
@@ -1408,25 +1591,35 @@ export function createNativeVaultRuntime(
       // A fresh GET does not override a roster revocation observed while it was
       // pending. The selected row must still be active before its receipt exits.
       if (!nativeAccountCanServe(current))
-        throw new NativeCustodyError('not-active')
+        throw new NativeCustodyError(
+          current.state === 'needs_reauth' ? 'sign-in-required' : 'not-active',
+        )
       // No receipt leaves once the dataset has moved. A credential issued
       // just before the move is harmless: the vault keeps the token and
       // reissues it per send, and nothing is written here.
       await relocation.assertNotRelocated()
       check(combined)
       assertCustodyOwner(owner, generation)
-      issued.set(receipt, {
-        routeId: row.routeId,
-        logicalId,
-        owner,
-        generation,
-      })
       const key = versionKey(
         row.routeId,
         receipt.credentialId,
         receipt.assertedAccountIdentity,
       )
       versions.set(key, Math.max(versions.get(key) ?? 0, receipt.recordVersion))
+      const currentRefusal = refusalOf(current)
+      if (currentRefusal) {
+        const mark = refusals.get(current.routeId)
+        // A read already in flight cannot disprove the newer refusal.
+        if (mark && mark.sequence > readSequence)
+          throw new NativeCustodyError(currentRefusal)
+        refusals.delete(current.routeId)
+      }
+      issued.set(receipt, {
+        routeId: row.routeId,
+        logicalId,
+        owner,
+        generation,
+      })
       return receipt
     },
     async reportFailure(receipt, status, source) {
@@ -1866,13 +2059,13 @@ export function createNativeVaultRuntime(
         return store.close()
       }
       const drainRoster = async () => {
-        if (!refreshing) return
+        if (!refreshing && !refusalDiscovery) return
         // Abort releases the refresh's callers, not its roster or settings
         // lock wait. Give the refresh a chance to finish without holding up close.
         let timer: ReturnType<typeof setTimeout> | undefined
         try {
           await Promise.race([
-            Promise.allSettled([refreshing.work]),
+            Promise.allSettled([refreshing?.work, refusalDiscovery]),
             new Promise<void>((resolve) => {
               timer = (options.setTimeout ?? setTimeout)(
                 resolve,
@@ -2305,6 +2498,7 @@ export function leaseNativeVaultRuntime(
   const watches = new Set<NativeVaultWatch>()
   const quotaObservations = use().quotaObservations
   return {
+    hasCredentialRefusals: () => use().hasCredentialRefusals(),
     quotaObservations,
     drainQuotaPublications: () =>
       waitForNativeUsageDrain(quotaObservations.drain()),

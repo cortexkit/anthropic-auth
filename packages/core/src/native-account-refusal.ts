@@ -51,6 +51,7 @@ export function nativeAccountRefusal(
     case 'identity-unasserted':
     case 'invalid-material':
     case 'not-active':
+    case 'sign-in-required':
     case 'route-unavailable':
     case 'route-declined':
     case 'no-receipt':

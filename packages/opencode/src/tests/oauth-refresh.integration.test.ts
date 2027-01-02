@@ -1,4 +1,4 @@
-import { describe, expect, mock, spyOn } from 'bun:test'
+import { describe, expect, mock, setSystemTime, spyOn } from 'bun:test'
 import { readFile, writeFile } from 'node:fs/promises'
 import * as Core from '@cortexkit/anthropic-auth-core'
 import {
@@ -506,6 +506,85 @@ async function runStickyDnsBackoffScenario(options: {
     }),
   })
   return { response, tokenRequests, messageAuthorizations }
+}
+
+for (const mode of ['main-first', 'sticky-balanced'] as const) {
+  for (const shared of [false, true]) {
+    test(`OC1 the first invalid grant on its only login explains sign-in (${mode}, shared=${shared})`, async () => {
+      const start = Date.now()
+      const main = { ...syntheticMainHostAuth(), expires: start + 3_600_000 }
+      await useTempAccountFile(
+        bindPoolAccounts(
+          createFallbackStorage({
+            routing: { mode },
+            quota: { enabled: false },
+            accounts: [
+              {
+                id: 'paid',
+                type: 'api',
+                apiKey: 'fixture-paid-key',
+                baseURL: 'https://paid.invalid',
+              },
+            ],
+          }),
+          main.access,
+        ),
+        main,
+      )
+      const pool = testContext.migratedPool
+      if (!pool) throw new Error('Missing migrated fixture')
+      await seedLocalAuthRefusal(pool.paths, 'proven')
+      const routingKey = Symbol.for('cortexkit.routing')
+      const globals = globalThis as Record<symbol, unknown>
+      const saved = globals[routingKey]
+      if (!shared) delete globals[routingKey]
+      else
+        globals[routingKey] = () => ({
+          accountFor: async ({
+            candidates,
+          }: {
+            candidates: { accounts: unknown[] }
+          }) => candidates.accounts[0],
+        })
+      let refreshes = 0
+      const fetchMock = spyOn(globalThis, 'fetch').mockImplementation((async (
+        input: Parameters<typeof fetch>[0],
+      ) => {
+        if (new URL(extractUrl(input)).pathname === '/v1/oauth/token') {
+          refreshes++
+          return Response.json({ error: 'invalid_grant' }, { status: 400 })
+        }
+        throw new Error(`Unexpected outbound request: ${extractUrl(input)}`)
+      }) as typeof fetch)
+      try {
+        const plugin = await getPlugin()
+        const loader = await plugin.auth.loader(
+          async () => ({ type: 'oauth', ...main }),
+          { models: {} },
+        )
+        setSystemTime(new Date(start + 3_660_000))
+        const response: Response = await loader.fetch(MESSAGES_URL, {
+          ...EMPTY_POST,
+          headers: { 'x-session-affinity': 'local-sign-in-refusal' },
+        })
+        expect(response.status).toBe(401)
+        expect(await response.text()).toContain('requires re-login')
+        expect(refreshes).toBe(1)
+        // A background account profile check can race the refresh. Neither
+        // the Claude Messages endpoint nor the paid route should be opened.
+        expect(
+          fetchMock.mock.calls
+            .map(([input]) => new URL(extractUrl(input)).pathname)
+            .filter((path) => path !== '/api/oauth/profile'),
+        ).toEqual(['/v1/oauth/token'])
+      } finally {
+        fetchMock.mockRestore()
+        setSystemTime()
+        if (saved === undefined) delete globals[routingKey]
+        else globals[routingKey] = saved
+      }
+    })
+  }
 }
 
 describe('auth.loader', () => {

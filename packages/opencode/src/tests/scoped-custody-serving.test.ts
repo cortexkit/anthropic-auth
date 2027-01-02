@@ -3,13 +3,17 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
+import * as core from '@cortexkit/anthropic-auth-core'
 import {
   createNativeAccountRuntime,
   custodyTombstoneOAuth,
   type NativeCustodyClient,
   QuotaManager,
 } from '@cortexkit/anthropic-auth-core'
-import type { ScopedInventoryRow } from '@cortexkit/claustrum-client'
+import {
+  ClaustrumCredentialError,
+  type ScopedInventoryRow,
+} from '@cortexkit/claustrum-client'
 import { acquireRefreshFileLock } from '@cortexkit/common-auth/fs'
 import { nativeVaultPaths } from '../../../core/src/native-vault-paths.ts'
 import { createTestLifetimeSuite } from '../../../core/src/tests/test-lifetime.ts'
@@ -18,6 +22,7 @@ import {
   watchableVaultClient,
 } from '../../../core/src/tests/vault-watch-fixture.ts'
 import { AnthropicAuthPlugin } from '../index.ts'
+import { LANE_START_REQUEST_HEADER } from '../lane-start'
 import { drainSidebarWrites, getSidebarStateFile } from '../sidebar-state.ts'
 import {
   migrateNativeOpencodeFixture,
@@ -292,7 +297,386 @@ function scopedLegacyConfig(extra: Record<string, unknown> = {}) {
   }
 }
 
+async function vaultRefusalSeat(
+  mode: string,
+  shared: boolean,
+  single: boolean,
+  options: { fallback503?: boolean; afterAsk?: () => void } = {},
+) {
+  const { root, plugins } = await startBody('opencode-vault-refusal-')
+  const rows = single ? [mainRow] : [mainRow, workRow]
+  const fixture = await migrateScopedSeat(root, {
+    rows: () => [mainRow],
+    token: 'cd'.repeat(32),
+    expectedCredentials: [mainRow.id],
+    legacyConfig: scopedLegacyConfig({
+      routing: { mode },
+      ...(options.fallback503 && { fallbackOn: [503] }),
+    }),
+  })
+  const listStarted = lifetimes.gate()
+  const releaseList = lifetimes.gate()
+  let pauseLists = false
+  let lists = 0
+  const gets: string[] = []
+  const sends: string[] = []
+  const asks: { offered: string[]; warm?: string }[] = []
+  const questionIds: string[] = []
+  let refuse: ClaustrumCredentialError | undefined
+  let refusalAfter401: ClaustrumCredentialError | undefined
+  let status: number | undefined
+  const client: NativeCustodyClient = {
+    async listScoped() {
+      if (pauseLists) {
+        lists++
+        listStarted.open()
+        await releaseList.wait
+      }
+      return {
+        view: 'vault-refusal-fixture',
+        rows,
+        grants: undefined,
+        grantTuples: undefined,
+      }
+    },
+    async getScoped({ credentialId }) {
+      gets.push(credentialId)
+      const row = rows.find(({ id }) => id === credentialId)
+      if (!row) throw new Error('Unknown fixture login')
+      if (row === mainRow && refuse) throw refuse
+      return {
+        credentialId,
+        material: `sk-ant-oat01-${row.accountId}`,
+        accountId: row.accountId,
+        recordVersion: row.recordVersion,
+        expiresAtMs: Date.now() + 3_600_000,
+      }
+    },
+    async reportAuthFailureScoped() {},
+    close() {},
+  }
+  if (!single) await publishScopedRoster(fixture, client)
+  const key = Symbol.for('cortexkit.routing')
+  const globals = globalThis as Record<symbol, unknown>
+  const saved = globals[key]
+  lifetimes.deferCleanup(() => {
+    if (saved === undefined) delete globals[key]
+    else globals[key] = saved
+  })
+  if (!shared) delete globals[key]
+  else
+    globals[key] = () => ({
+      async accountFor(input: {
+        request_id: string
+        candidates: {
+          accounts: { account_id: string; credential_id: string }[]
+        }
+        warm_credential?: string
+      }) {
+        const offered = input.candidates.accounts
+        asks.push({
+          offered: offered.map((account) => account.account_id),
+          warm: input.warm_credential,
+        })
+        questionIds.push(input.request_id)
+        options.afterAsk?.()
+        return (
+          offered.find((account) => account.account_id === mainRow.accountId) ??
+          (options.fallback503 ? undefined : offered[0])
+        )
+      },
+      report() {},
+    })
+  globalThis.fetch = Object.assign(
+    async (input: unknown, init?: RequestInit) => {
+      if (!String(input).includes('/v1/messages'))
+        throw new Error('Unexpected non-message fetch')
+      const token = new Headers(init?.headers).get('authorization')
+      const row = rows.find(
+        (item) => token === `Bearer sk-ant-oat01-${item.accountId}`,
+      )
+      if (!row) throw new Error('Unexpected credential used to send a message')
+      sends.push(row.id)
+      if (row === workRow && options.fallback503)
+        return new Response('Work could not serve', { status: 503 })
+      if (row === mainRow && status) {
+        if (status === 401)
+          refuse =
+            refusalAfter401 ??
+            new ClaustrumCredentialError(
+              'needs_reauth',
+              'auth_required',
+              'reauth',
+            )
+        return Response.json(
+          {
+            type: 'error',
+            error: { type: 'api_error', message: `Synthetic ${status}` },
+          },
+          { status },
+        )
+      }
+      return Response.json({
+        type: 'message',
+        content: [{ type: 'text', text: `Answer from ${row.id}` }],
+      })
+    },
+    { preconnect: fetch.preconnect },
+  ) as typeof fetch
+
+  const plugin = await createPlugin(plugins, fixture, {
+    claustrumScopedConnect: async () => client,
+    scopedRosterPollIntervalMs: 0,
+    cacheKeepAggregateRefreshIntervalMs: 0,
+  })
+  const loader = await (plugin as any).auth.loader(
+    migratedActivation(fixture),
+    { models: {} },
+  )
+  await getPluginTestHandles(plugin).drainDispatchWork()
+  const send = async (session = 'ses_vault_refusal', laneStart = false) => {
+    const response: Response = await loader.fetch(MESSAGES_URL, {
+      ...EMPTY_POST,
+      headers: {
+        ...EMPTY_POST.headers,
+        'x-session-affinity': session,
+        ...(laneStart && { [LANE_START_REQUEST_HEADER]: '1' }),
+      },
+    })
+    await response.text()
+    return response.status
+  }
+  return {
+    gets,
+    sends,
+    asks,
+    questionIds,
+    send,
+    listStarted,
+    releaseList,
+    lists: () => lists,
+    start() {
+      pauseLists = true
+      gets.length = sends.length = asks.length = 0
+    },
+    refuse(error: ClaustrumCredentialError) {
+      refuse = error
+    },
+    rejectSend(code: number, vaultRefusal?: ClaustrumCredentialError) {
+      status = code
+      refusalAfter401 = vaultRefusal
+    },
+  }
+}
+
+for (const mode of ['main-first', 'sticky-balanced']) {
+  for (const shared of [false, true]) {
+    const routing = `${mode}, ${shared ? 'shared' : 'local choice'}`
+    test(`vault sign-in loss moves before the send (${routing})`, async () => {
+      const f = await vaultRefusalSeat(mode, shared, false)
+      expect(await f.send()).toBe(200)
+      expect(f.sends).toEqual([mainRow.id])
+      expect(f.gets).toEqual(
+        mode === 'sticky-balanced'
+          ? [
+              mainRow.id,
+              mainRow.id,
+              workRow.id,
+              mainRow.id,
+              mainRow.id,
+              mainRow.id,
+            ]
+          : [mainRow.id, mainRow.id, mainRow.id],
+      )
+      f.start()
+      f.refuse(
+        new ClaustrumCredentialError('needs_reauth', 'auth_required', 'reauth'),
+      )
+      expect(await f.send()).toBe(200)
+      expect(f.sends).toEqual([workRow.id])
+      expect(f.gets.filter((credential) => credential === mainRow.id)).toEqual([
+        mainRow.id,
+      ])
+      await f.listStarted.wait
+      if (shared) {
+        expect(f.asks.at(-1)).toEqual({
+          offered: workRow.accountId ? [workRow.accountId] : [],
+          warm: undefined,
+        })
+      }
+      expect(await f.send('ses_other_vault_session')).toBe(200)
+      expect(f.gets.filter((credential) => credential === mainRow.id)).toEqual([
+        mainRow.id,
+      ])
+      expect(f.lists()).toBe(1)
+      f.releaseList.open()
+    })
+
+    test(`a proved sign-in loss after a vault 401 moves once (${routing})`, async () => {
+      const f = await vaultRefusalSeat(mode, shared, false)
+      expect(await f.send()).toBe(200)
+      f.start()
+      f.rejectSend(401)
+      expect(await f.send()).toBe(200)
+      expect(f.sends).toEqual([mainRow.id, workRow.id])
+      expect(f.gets.at(-1)).toBe(workRow.id)
+      f.releaseList.open()
+    })
+
+    test(`OC1 vault not_found after a 401 preserves the existing fallback (${routing})`, async () => {
+      const f = await vaultRefusalSeat(mode, shared, false)
+      expect(await f.send()).toBe(200)
+      f.start()
+      f.rejectSend(
+        401,
+        new ClaustrumCredentialError('not_found', 'permanent', 'gone'),
+      )
+      expect(await f.send()).toBe(200)
+      expect(f.sends).toEqual([mainRow.id, workRow.id])
+      await f.listStarted.wait
+      expect(f.lists()).toBe(1)
+    })
+
+    test(`a lone signed-out vault login gives guidance without a list (${routing})`, async () => {
+      const f = await vaultRefusalSeat(mode, shared, true)
+      expect(await f.send()).toBe(200)
+      f.start()
+      f.refuse(
+        new ClaustrumCredentialError('needs_reauth', 'auth_required', 'reauth'),
+      )
+      await expect(f.send()).rejects.toThrow(
+        'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+      )
+      expect(f.sends).toEqual([])
+      expect(f.gets).toEqual([mainRow.id])
+      await f.listStarted.wait
+      await expect(f.send()).rejects.toThrow(
+        'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+      )
+      expect(f.gets).toEqual([mainRow.id])
+      f.releaseList.open()
+    })
+
+    test(`OC1 ambiguous vault refusal does not mark the only login (${routing})`, async () => {
+      const f = await vaultRefusalSeat(mode, shared, true)
+      f.start()
+      f.refuse(new ClaustrumCredentialError('not_found', 'permanent', 'gone'))
+      await expect(f.send()).rejects.toThrow(
+        'Native custody refused: unavailable',
+      )
+      expect(f.sends).toEqual([])
+      await f.listStarted.wait
+      f.gets.length = 0
+      await expect(f.send()).rejects.toThrow(
+        'Native custody refused: unavailable',
+      )
+      expect(new Set(f.gets)).toEqual(new Set([mainRow.id]))
+      expect(f.lists()).toBe(1)
+      f.releaseList.open()
+    })
+  }
+}
+
 describe('OpenCode scoped custody serving', () => {
+  test('OC1 fallback-first sends once to work after main signs out', async () => {
+    const f = await vaultRefusalSeat('fallback-first', true, false, {
+      fallback503: true,
+    })
+    f.start()
+    f.refuse(
+      new ClaustrumCredentialError('needs_reauth', 'auth_required', 'reauth'),
+    )
+    expect(await f.send()).toBe(503)
+    expect(f.sends).toEqual([workRow.id])
+  })
+
+  test('OC1 sign-in recovery keeps the elapsed routing budget and makes a new question', async () => {
+    const clock = Date.now.bind(Date)
+    let elapsed = 0
+    let recovering = false
+    const now = spyOn(Date, 'now').mockImplementation(() => clock() + elapsed)
+    lifetimes.deferCleanup(() => now.mockRestore())
+    const budgets: number[] = []
+    const createRelay = core.createRoutingRelay
+    const relay = spyOn(core, 'createRoutingRelay').mockImplementation(
+      (...args) => {
+        const actual = createRelay(...args)
+        const ask = actual.accountFor.bind(actual)
+        actual.accountFor = (...input) => {
+          const capacity = input[3]?.capacityWait
+          if (typeof capacity === 'object')
+            budgets.push(capacity.maxInRequestMs)
+          return ask(...input)
+        }
+        return actual
+      },
+    )
+    lifetimes.deferCleanup(() => relay.mockRestore())
+    const f = await vaultRefusalSeat('sticky-balanced', true, false, {
+      afterAsk: () => {
+        if (recovering) elapsed = 210_000
+      },
+    })
+    expect(await f.send()).toBe(200)
+    budgets.length = f.questionIds.length = 0
+    f.start()
+    recovering = true
+    f.rejectSend(401)
+    expect(await f.send()).toBe(200)
+    expect(budgets).toHaveLength(2)
+    expect(budgets[0]).toBeGreaterThan(239_000)
+    expect(budgets[1]).toBeLessThanOrEqual(30_000)
+    expect(budgets[1]).toBeGreaterThan(0)
+    expect(f.questionIds).toEqual([expect.any(String), expect.any(String)])
+    expect(f.questionIds[1]).not.toBe(f.questionIds[0])
+  })
+
+  test('OC1 lane start stops on its signed-out vault login', async () => {
+    const f = await vaultRefusalSeat('main-first', false, false)
+    expect(await f.send()).toBe(200)
+    f.start()
+    f.refuse(
+      new ClaustrumCredentialError('needs_reauth', 'auth_required', 'reauth'),
+    )
+    await expect(f.send('ses_vault_refusal', true)).rejects.toThrow(
+      'This Claude login needs a new sign-in.',
+    )
+    expect(f.gets).toEqual([mainRow.id])
+    expect(f.sends).toEqual([])
+  })
+
+  for (const status of [400, 402, 403]) {
+    test(`OC1 vault routing keeps provider ${status} behavior`, async () => {
+      const f = await vaultRefusalSeat('main-first', false, false)
+      f.start()
+      f.rejectSend(status)
+      expect(await f.send()).toBe(status === 403 ? 200 : status)
+      expect(f.sends).toEqual(
+        status === 403 ? [mainRow.id, workRow.id] : [mainRow.id],
+      )
+      expect(f.lists()).toBe(0)
+    })
+  }
+
+  test('OC1 a temporary vault refusal does not send on another login', async () => {
+    const f = await vaultRefusalSeat('main-first', true, false)
+    expect(await f.send()).toBe(200)
+    f.start()
+    f.refuse(
+      new ClaustrumCredentialError(
+        'credential_unavailable',
+        'transient',
+        'retry',
+      ),
+    )
+    await expect(f.send()).rejects.toThrow(
+      'Native custody refused: unavailable',
+    )
+    expect(new Set(f.gets)).toEqual(new Set([mainRow.id]))
+    expect(f.sends).toEqual([])
+    expect(f.lists()).toBe(0)
+  })
+
   test('project leases share one real vault poller and survive a disposing predecessor', async () => {
     const { root, plugins } = await startBody('opencode-shared-consumer-')
     const fixture = await migrateScopedSeat(root, {
@@ -692,7 +1076,7 @@ describe('OpenCode scoped custody serving', () => {
         } else {
           await expect(request).rejects.toMatchObject({
             message:
-              'No vault account can serve this request. Open /claude to see which account needs signing in again.',
+              'No vault account can serve this request. Open /claude to see why.',
           })
           // Discovery stays closed through the refusal, so the full
           // two-second admission budget elapses first: removing or shortening
@@ -1881,7 +2265,9 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
   const vault = {
     rows: [mainRow, workRow],
     /** Runs after the vault has read a credential, before it answers. */
-    beforeAnswer: undefined as (() => Promise<void>) | undefined,
+    beforeAnswer: undefined as
+      | ((credentialId: string) => Promise<void>)
+      | undefined,
   }
   let now = Date.now()
   const fixture = await migrateScopedSeat(root, {
@@ -1915,7 +2301,7 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
         recordVersion: row.recordVersion,
         expiresAtMs: now + 3_600_000,
       }
-      await vault.beforeAnswer?.()
+      await vault.beforeAnswer?.(credentialId)
       return answer
     },
     reportAuthFailureScoped: async () => {},
@@ -2012,6 +2398,35 @@ async function accountIdSeat(prefix: string, routing: string, floor = false) {
     },
   }
 }
+
+test('OC1 keep-warm stops on its signed-out vault login', async () => {
+  const f = await accountIdSeat('opencode-signed-out-warm-', 'main-first')
+  const host = await f.open()
+  const sessionId = 'ses_signed_out_warm'
+  expect((await host.send(sessionId)).status).toBe(200)
+  expect(f.sent).toEqual([{ bearer: bearerOf(mainRow), warm: false }])
+  const { cacheKeepManager } = getPluginTestHandles(host.plugin)
+  expect(cacheKeepManager.trackedSessions().map(({ id }) => id)).toContain(
+    sessionId,
+  )
+  f.sent.length = 0
+  const gets: string[] = []
+  f.vault.beforeAnswer = async (credentialId) => {
+    gets.push(credentialId)
+    if (credentialId === mainRow.id)
+      throw new ClaustrumCredentialError(
+        'needs_reauth',
+        'auth_required',
+        'reauth',
+      )
+  }
+  await host.warmAfter(56)
+  expect(gets).toEqual([mainRow.id])
+  expect(f.sent).toEqual([])
+  expect(cacheKeepManager.trackedSessions().map(({ id }) => id)).not.toContain(
+    sessionId,
+  )
+})
 
 for (const when of ['while OpenCode 1 runs', 'after a restart'] as const) {
   test(`pins and a saved warm-up survive the vault adding organizations ${when}`, async () => {

@@ -122,6 +122,7 @@ export function refuseDistantReset(response: Response, now = Date.now()) {
 export async function withPiQuotaWait(input: {
   run: () => Promise<Response>
   resume: (hold: PiAccountHold | undefined) => Promise<Response>
+  isCredentialRefusal?: (error: unknown) => boolean
   signal?: AbortSignal
   wait?: PiQuotaWaitOptions
   sessionId?: string
@@ -191,6 +192,7 @@ export async function withPiQuotaWait(input: {
       // path. A local refusal before any send keeps the manual refusal below.
       if (
         certificateFailure(error, 'Pi') ||
+        input.isCredentialRefusal?.(error) ||
         (hold?.refusedLoginChoice && isPiSendFailure(error))
       ) {
         outcome = 'resumed'

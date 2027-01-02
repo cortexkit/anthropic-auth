@@ -70,6 +70,12 @@ test('transport and transient refresh failures are not account refusals', () => 
   ).toBeUndefined()
 })
 
+test('a sign-in refusal stops account warming', () => {
+  expect(
+    nativeAccountRefusal(new NativeCustodyError('sign-in-required'))?.reason,
+  ).toBe('account-unavailable')
+})
+
 test.each([undefined, 408, 429, 503])(
   'a failed refresh with status %s is retryable even if classified permanent',
   (status) => {

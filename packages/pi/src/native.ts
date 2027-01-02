@@ -105,6 +105,12 @@ export class PiNativeQuotaPolicyRefusal extends Error {
   }
 }
 
+export class PiLocalSignInRequired extends Error {
+  constructor(readonly routeId: string) {
+    super('This Claude login needs a new sign-in.')
+  }
+}
+
 export function piCredentialId(account: NativeAccountView | undefined) {
   return account?.source === 'vault'
     ? account.credentialId
@@ -819,6 +825,15 @@ export class PiNativeRuntime {
         })
       const refusal = background && nativeLocalAccountRefusal(admission)
       if (refusal) throw refusal
+      if (
+        !background &&
+        intent === 'foreground' &&
+        ((admission.status === 'refused' &&
+          admission.reason === 'invalid-grant') ||
+          (admission.status === 'failed' &&
+            admission.failure.classification === 'invalid-grant'))
+      )
+        throw new PiLocalSignInRequired(routeId)
       if (admission.status === 'refused' && quotaRefused)
         throw new PiNativeQuotaPolicyRefusal(
           'Pi native OAuth admission refused',
@@ -888,6 +903,7 @@ export class PiNativeRuntime {
     modelId?: string,
     routingChoice?: RoutingChoice,
     resumeRoutingHold = false,
+    onVaultRefusal?: (code: 'sign-in-required' | 'not-active') => void,
   ): Promise<PiNativeAttempt | undefined> {
     // A rotated credential for a send under an accepted routing hold is still
     // that send's login, so it is admitted under the hold like authorize().
@@ -932,7 +948,14 @@ export class PiNativeRuntime {
         retry: decision.retry,
         reason: decision.retry ? 'rotated' : decision.reason,
       })
-      if (!decision.retry) return undefined
+      if (!decision.retry) {
+        if (
+          decision.code === 'sign-in-required' ||
+          decision.code === 'not-active'
+        )
+          onVaultRefusal?.(decision.code)
+        return undefined
+      }
       const { receipt } = decision
       const { accountIdentity, assertedAccountIdentity } = receipt
       if (!accountIdentity || !assertedAccountIdentity) return undefined

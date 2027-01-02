@@ -455,7 +455,12 @@ export interface NativeAnthropicAttemptOutcome extends AttemptOutcome {
  */
 export type AccountChoiceInput = ChooseAccountInput & {
   readonly pinnedAccountId?: string
+  readonly firstChoiceAt?: number
 }
+
+type DropChoiceInput = AccountRequest &
+  HookSignal &
+  Pick<ChooseAccountInput, 'choiceId'>
 
 /**
  * The Core-owned source of accounts and policy. Every member is a function
@@ -482,7 +487,7 @@ export interface NativeAnthropicSource<Q, P> {
     explainNoAccount?: (message: string) => void,
   ) => Promise<ChooseAccountResult> | ChooseAccountResult
   /** Discards one queued choice that the installer will not authorize. */
-  readonly dropChoice?: (input: AccountRequest) => Promise<void> | void
+  readonly dropChoice?: (input: DropChoiceInput) => Promise<void> | void
   /** Retries a prepared credential or switches relay to direct on the same account. */
   readonly retrySameAccount?: (
     input: SameAccountRetryInput,
@@ -712,7 +717,7 @@ export interface NativeAnthropicAdapter<Q, P> {
     ChooseAccountResult
   > & {
     readonly chooseAccount: (
-      input: ChooseAccountInput,
+      input: AccountChoiceInput,
       hostRequestId?: string,
       canAnswerLocalLimit?: boolean,
     ) => Promise<ChooseAccountResult>
@@ -720,7 +725,7 @@ export interface NativeAnthropicAdapter<Q, P> {
       request: AccountRequest & HookSignal,
       hostRequestId?: string,
     ) => Promise<AccountHeadersResult<NativeAnthropicAttemptData<P>>>
-    readonly dropChoice: (input: AccountRequest) => Promise<void> | void
+    readonly dropChoice: (input: DropChoiceInput) => Promise<void> | void
   }
   /**
    * Drops the session's authorized sends that have not been rewritten yet,
@@ -3344,7 +3349,7 @@ export function createNativeAnthropicAdapter<Q, P>(
   const adapter: NativeAnthropicAdapter<Q, P>['adapter'] = {
     providerID: ANTHROPIC_PROVIDER_ID,
     chooseAccount: (
-      input,
+      input: AccountChoiceInput,
       hostRequestId?: string,
       canAnswerLocalLimit?: boolean,
     ) =>
@@ -3379,7 +3384,7 @@ export function createNativeAnthropicAdapter<Q, P>(
           throw refuse(input, noAccountMessage)
         return choice
       }),
-    dropChoice: (input) => source.dropChoice?.(input),
+    dropChoice: (input: DropChoiceInput) => source.dropChoice?.(input),
     async retrySameAccount(input) {
       if (!source.retrySameAccount) return undefined
       const key = retryKey(input)

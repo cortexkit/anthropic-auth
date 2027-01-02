@@ -2,6 +2,10 @@
 
 This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi. The OpenCode package is a fork of the original `@ex-machina/opencode-anthropic-auth` plugin, so older entries below the initial CortexKit release are inherited from upstream package history.
 
+## Unreleased
+
+- When a Claude login in the vault loses its sign-in, messages go on with another available login instead of failing until the account list is read again (#1143).
+
 ## 2.33.1
 
 - If a vault update cannot be read, the plugin checks the account list again instead of reporting that the vault is offline.

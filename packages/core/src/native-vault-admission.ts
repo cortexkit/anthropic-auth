@@ -5,15 +5,19 @@ import { NATIVE_VAULT_REQUEST_DEADLINE_MS } from './native-vault-runtime.ts'
 
 export const NATIVE_VAULT_NO_ACCOUNT_MESSAGE =
   'No vault account can serve this request. Open /claude to see which account needs signing in again.'
+const NATIVE_VAULT_NO_ACCOUNT_UNKNOWN_MESSAGE =
+  'No vault account can serve this request. Open /claude to see why.'
 
 export class NativeVaultNoAccountError extends Error {
   /** `detail` adds why the accounts that are signed in can't serve either. */
-  constructor(detail?: string) {
-    super(
-      detail
-        ? `${NATIVE_VAULT_NO_ACCOUNT_MESSAGE} ${detail}`
-        : NATIVE_VAULT_NO_ACCOUNT_MESSAGE,
-    )
+  constructor(
+    detail?: string,
+    readonly needsSignIn = false,
+  ) {
+    const message = needsSignIn
+      ? NATIVE_VAULT_NO_ACCOUNT_MESSAGE
+      : NATIVE_VAULT_NO_ACCOUNT_UNKNOWN_MESSAGE
+    super(detail ? `${message} ${detail}` : message)
     this.name = 'NativeVaultNoAccountError'
   }
 }
@@ -32,6 +36,18 @@ function hasActiveVaultAccount(snapshot: NativeAccountSnapshot): boolean {
   )
 }
 
+export function nativeVaultNeedsSignIn(
+  snapshot: NativeAccountSnapshot,
+): boolean {
+  return snapshot.accounts.some(
+    (account) =>
+      account.source === 'vault' &&
+      account.type === 'oauth' &&
+      account.enabled &&
+      account.state === 'needs_reauth',
+  )
+}
+
 /** A missing roster may be discovery still in progress, not an empty pool. */
 export async function readNativeAccountsForRequest(
   runtime: NativeAccountRuntime,
@@ -45,7 +61,11 @@ export async function readNativeAccountsForRequest(
   signal?.throwIfAborted()
   // A usable published roster is sufficient for routing. Its background watch
   // owns discovery; model requests must not contend on the roster write lock.
-  if (ready && hasActiveVaultAccount(snapshot)) return snapshot
+  if (
+    ready &&
+    (hasActiveVaultAccount(snapshot) || runtime.vault.hasCredentialRefusals())
+  )
+    return snapshot
 
   // Cold callers share discovery in the vault runtime, but each request owns
   // its deadline and can stop waiting without affecting any other request.
@@ -53,9 +73,12 @@ export async function readNativeAccountsForRequest(
 
   let pending = refreshing.get(runtime)
   if (!pending) {
-    pending = refreshForRequest(runtime, 'ready').finally(() =>
-      refreshing.delete(runtime),
-    )
+    pending = refreshForRequest(
+      runtime,
+      'ready',
+      undefined,
+      nativeVaultNeedsSignIn(snapshot),
+    ).finally(() => refreshing.delete(runtime))
     refreshing.set(runtime, pending)
   }
   return waitForRequest(pending, signal)
@@ -65,6 +88,7 @@ async function refreshForRequest(
   runtime: NativeAccountRuntime,
   admission: 'cold' | 'ready',
   signal?: AbortSignal,
+  needsSignIn = false,
 ): Promise<NativeAccountSnapshot> {
   const deadline = new AbortController()
   const timer = setTimeout(
@@ -83,14 +107,16 @@ async function refreshForRequest(
       const snapshot = await waitForRequest(runtime.read(), combined).catch(
         (error) => {
           signal?.throwIfAborted()
-          if (deadline.signal.aborted) throw new NativeVaultNoAccountError()
+          if (deadline.signal.aborted)
+            throw new NativeVaultNoAccountError(undefined, needsSignIn)
           throw error
         },
       )
       if (snapshot.mode !== 'claustrum' || hasActiveVaultAccount(snapshot))
         return snapshot
+      needsSignIn = nativeVaultNeedsSignIn(snapshot)
     }
-    throw new NativeVaultNoAccountError()
+    throw new NativeVaultNoAccountError(undefined, needsSignIn)
   } finally {
     clearTimeout(timer)
   }

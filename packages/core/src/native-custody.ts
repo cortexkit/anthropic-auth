@@ -264,6 +264,8 @@ export type NativeCustodyErrorCode =
   | 'insufficient-validity'
   | 'invalid-material'
   | 'not-active'
+  | 'sign-in-required'
+  | 'record-not-found'
   | 'route-unavailable'
   | 'route-declined'
   | 'no-receipt'
@@ -288,6 +290,8 @@ function nativeCode(value: unknown): NativeCustodyErrorCode {
     case 'insufficient-validity':
     case 'invalid-material':
     case 'not-active':
+    case 'sign-in-required':
+    case 'record-not-found':
     case 'route-unavailable':
     case 'route-declined':
     case 'no-receipt':
@@ -319,15 +323,28 @@ export class NativeCustodyError extends Error {
   ) {
     const safeCode = nativeCode(code)
     super(
-      safeCode === 'vault-unreachable'
-        ? 'The vault could not be reached. Claude requests fail until it answers again.'
-        : `Native custody refused: ${safeCode}`,
+      safeCode === 'sign-in-required'
+        ? 'This Claude login needs a new sign-in.'
+        : safeCode === 'vault-unreachable'
+          ? 'The vault could not be reached. Claude requests fail until it answers again.'
+          : `Native custody refused: ${safeCode === 'record-not-found' ? 'unavailable' : safeCode}`,
     )
     this.name = 'NativeCustodyError'
     this.code = safeCode
     if (options?.refreshFailed)
       Object.defineProperty(this, 'refreshFailed', { value: true })
   }
+}
+
+function perLoginVaultRefusal(error: unknown) {
+  if (!(error instanceof ClaustrumCredentialError)) return undefined
+  if (error.class === 'auth_required' && error.code === 'needs_reauth')
+    return 'sign-in-required'
+  if (error.class !== 'permanent') return undefined
+  // Only discovery can distinguish a missing login from a revoked enrollment.
+  if (error.code === 'not_found') return 'record-not-found'
+  if (error.code === 'corrupt' || error.code === 'federation_setup_invalid')
+    return 'not-active'
 }
 
 export type NativeCustodyRetry =
@@ -504,7 +521,11 @@ export function createNativeCustody(
       // Local shutdown and adapter validation are not evidence of a vault outage.
       if (error instanceof NativeCustodyError)
         throw new ClaustrumConsumerError(
-          error.code === 'vault-unreachable' ? 'unavailable' : error.code,
+          error.code === 'vault-unreachable' ||
+            error.code === 'sign-in-required' ||
+            error.code === 'record-not-found'
+            ? 'unavailable'
+            : error.code,
           'Native custody operation refused',
         )
       if (classifyVaultFailure(error) === 'unreachable')
@@ -890,16 +911,23 @@ export function createNativeCustody(
         await ready()
         check(signal)
         const owner = currentPrimitive()
-        const receipt = await owner.authorize(
-          {
-            credentialId,
-            accountIdentity,
-            credentialType: 'oauth',
-          },
-          signal,
-          undefined,
-          authorizeOptions,
-        )
+        const receipt = await owner
+          .authorize(
+            {
+              credentialId,
+              accountIdentity,
+              credentialType: 'oauth',
+            },
+            signal,
+            undefined,
+            authorizeOptions,
+          )
+          .catch((error: unknown) => {
+            const code = perLoginVaultRefusal(error)
+            if (!code) throw error
+            vaultRecovered('accessor')
+            throw new NativeCustodyError(code)
+          })
         check(signal)
         receipts.set(receipt, generation)
         // Fixed OAuth input narrows common-auth's two-credential-type declaration.
