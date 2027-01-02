@@ -9,6 +9,7 @@ import {
   nativeAccountCanServe,
 } from './native-account-view.ts'
 import { NativeVaultNoAccountError } from './native-vault-admission.ts'
+import { NativeCustodyError } from './native-custody.ts'
 import { describeUsedUpAccounts } from './quota-refusal.ts'
 import {
   createExhaustedNoRouteResponse,
@@ -32,6 +33,8 @@ export function createNativeVaultNoRouteResponse(input: {
   exhaustedIds?: ReadonlySet<string>
   /** Use the provider-exhaustion response when the caller has ruled out every route. */
   fallbackToProviderExhaustion?: boolean
+  /** This request tried a login whose computer did not answer. */
+  homeAway?: boolean
   sticky?: boolean
   sessionId?: string | null
   waitForReset?: boolean
@@ -51,7 +54,13 @@ export function createNativeVaultNoRouteResponse(input: {
   const needsSignIn = accounts.some(
     (account) => account.enabled && account.state === 'needs_reauth',
   )
-  if (needsSignIn)
+  // Keep the existing reset explanation when another login is proved used up.
+  if (
+    input.homeAway &&
+    !input.providerBlockers?.some(({ resetAt }) => resetAt !== undefined)
+  )
+    throw new NativeCustodyError('home-away')
+  if (needsSignIn && !input.homeAway)
     throw new NativeVaultNoAccountError(
       describeUsedUpAccounts(input.providerBlockers ?? [], !!unread),
       true,
@@ -103,7 +112,7 @@ export function createNativeVaultNoRouteResponse(input: {
           input.providerBlockers.length >= active.length &&
           input.providerBlockers.every((blocker) => blocker.provedBy),
       })
-    throw new NativeVaultNoAccountError(undefined, needsSignIn)
+    throw new NativeVaultNoAccountError()
   }
   return createStickyNoRouteResponse({
     routeQuotas: active.flatMap((account) =>

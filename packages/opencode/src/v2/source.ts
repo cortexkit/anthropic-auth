@@ -35,6 +35,7 @@ import {
   isDumpPersistentlyEnabled,
   isKillswitchEnabled,
   isNativeTransientAccountError,
+  isNativeVaultLoginRefusal,
   isQuotaBearingHeaderFrame,
   joinQuota,
   localMessageThreadCredential,
@@ -49,6 +50,7 @@ import {
   type NativeAccountView,
   type NativeApiSubject,
   NativeCustodyError,
+  type NativeVaultLoginRefusalCode,
   type NativeCustodyReceipt,
   type NativeLocalCredentialValidation as NativeKnownCredentialSubject,
   type NativePoolPaths,
@@ -707,7 +709,7 @@ export function createNativeAnthropicSource(
   // Routing still hears of it, and a saved reset can open its included limit.
   type RemovedLogin = RoutingLogin & {
     readonly passedLimit?: ProvedLimitWindow
-    readonly vaultRefusal?: 'sign-in-required' | 'not-active'
+    readonly vaultRefusal?: NativeVaultLoginRefusalCode
     readonly vaultRetry?: { limit: LimitSignal; laneStart?: boolean }
   }
   const removedLogins = new Map<string, Map<string, RemovedLogin[]>>()
@@ -721,11 +723,14 @@ export function createNativeAnthropicSource(
       ?.some((login) => sameRoutingLogin(login, account)) === true
   const hasRemovals = (chain: RequestChain) =>
     removedLogins.get(chain.sessionID)?.has(chainKey(chain)) === true
-  const provedSignInRefusal = (chain: RequestChain) =>
+  const provedVaultRefusal = (
+    chain: RequestChain,
+    code: NativeVaultLoginRefusalCode,
+  ) =>
     removedLogins
       .get(chain.sessionID)
       ?.get(chainKey(chain))
-      ?.some((login) => login.vaultRefusal === 'sign-in-required') === true
+      ?.some((login) => login.vaultRefusal === code) === true
   const removeLogin = (
     chain: RequestChain,
     account: RoutingLogin,
@@ -4530,6 +4535,7 @@ export function createNativeAnthropicSource(
           if (holdForPool) return holdForPool
           let response: Response
           let reason = 'quota-policy'
+          const homeAway = reselecting && provedVaultRefusal(input, 'home-away')
           try {
             response = createNativeVaultNoRouteResponse({
               snapshot,
@@ -4538,6 +4544,7 @@ export function createNativeAnthropicSource(
               policies,
               providerBlockers: exhausted,
               exhaustedIds,
+              homeAway,
               sticky,
             })
           } catch (error) {
@@ -4546,12 +4553,20 @@ export function createNativeAnthropicSource(
             // quota they set), and throws when none applies. Accounts left out
             // because they're confirmed out of quota get the plain exhausted
             // refusal instead, unless a sign-in failure explains it.
+            if (
+              error instanceof NativeCustodyError &&
+              error.code === 'home-away'
+            ) {
+              if (input.phase === 'retry') retryRefusals.add(error)
+              throw error
+            }
             if (!(error instanceof NativeVaultNoAccountError)) throw error
             // A retry without sign-in evidence must keep Claude's own failure.
             // A fresh inventory can remove the mark before this retry starts.
             if (
+              !homeAway &&
               (input.phase === 'retry' || reselecting) &&
-              provedSignInRefusal(input)
+              provedVaultRefusal(input, 'sign-in-required')
             ) {
               const refusal = new NativeVaultNoAccountError(
                 describeUsedUpAccounts(exhausted, unreadAccount()),
@@ -4560,7 +4575,7 @@ export function createNativeAnthropicSource(
               if (input.phase === 'retry') retryRefusals.add(refusal)
               throw refusal
             }
-            if (!quotaExplainsRefusal()) throw error
+            if (!homeAway && !quotaExplainsRefusal()) throw error
             response = exhaustedRefusal()
             reason = 'quota-exhausted'
           }
@@ -4869,15 +4884,15 @@ export function createNativeAnthropicSource(
       syncDumpEnabled(snapshot)
       assertTransport(snapshot, gateway())
       const account = snapshot.accounts.find((row) => row.id === accountId)
-      const refuseVaultLogin = (code: 'sign-in-required' | 'not-active') => {
+      const refuseVaultLogin = (code: NativeVaultLoginRefusalCode) => {
         if (onRefusal) {
           onRefusal('account-unavailable')
           return undefined
         }
         const message =
-          code === 'sign-in-required'
-            ? 'This Claude login needs a new sign-in.'
-            : 'This Claude login is unavailable in the vault.'
+          code === 'not-active'
+            ? 'This Claude login is unavailable in the vault.'
+            : new NativeCustodyError(code).message
         if (extraSend || options.isLaneStart?.(scope.sessionID))
           throw new Error(message)
         if (account) removeLogin(scope, account, undefined, code)
@@ -5189,7 +5204,7 @@ export function createNativeAnthropicSource(
           signal.throwIfAborted()
           if (
             error instanceof NativeCustodyError &&
-            (error.code === 'sign-in-required' || error.code === 'not-active')
+            isNativeVaultLoginRefusal(error.code)
           )
             return refuseVaultLogin(error.code)
           throw error

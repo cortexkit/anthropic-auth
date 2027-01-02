@@ -50,7 +50,9 @@ import {
   type NativeCustody,
   type NativeCustodyAuthorizeOptions,
   type NativeCustodyClient,
+  isNativeVaultLoginRefusal,
   NativeCustodyError,
+  type NativeVaultLoginRefusalCode,
   type NativeCustodyInventory,
   type NativeCustodyReceipt,
   type NativeCustodyReporterSource,
@@ -514,7 +516,6 @@ export function createNativeVaultRuntime(
   let foregroundWake = new AbortController()
   let enrollmentStamp: string | undefined
   type RosterRow = NativeVaultRosterDocument['rows'][number]
-  type RefusalCode = 'not-active' | 'sign-in-required'
   const refusalTime = options.now ?? Date.now
   const refusalLifetimeMs = 60_000
   const refusals = new Map<
@@ -525,11 +526,12 @@ export function createNativeVaultRuntime(
       recordVersion: number | undefined
       generation: number
       sequence: number
-      code: RefusalCode
+      code: NativeVaultLoginRefusalCode
       expiresAt: number
     }
   >()
   let refusalSequence = 0
+  let refusalDiscoverySequence = 0
   let refusalDiscovery: Promise<void> | undefined
   function resetForegroundRetry() {
     foregroundEpoch++
@@ -813,7 +815,7 @@ export function createNativeVaultRuntime(
   const observedRecordVersion = (row: RosterRow) =>
     versions.get(versionKey(row.routeId, row.credentialId, row.accountIdentity))
 
-  function refusalOf(row: RosterRow): RefusalCode | undefined {
+  function refusalOf(row: RosterRow): NativeVaultLoginRefusalCode | undefined {
     const mark = refusals.get(row.routeId)
     if (!mark) return
     if (
@@ -831,12 +833,20 @@ export function createNativeVaultRuntime(
 
   function projectRefusals(roster: NativeVaultRosterDocument | undefined) {
     if (!roster || !refusals.size) return roster
+    // An absent home can come back any time. Prefer an unmarked login, but
+    // keep the marked ones on offer if there's no unaffected login to ask.
+    const hasUnmarkedLogin = roster.rows.some(
+      (row) =>
+        row.credentialType === 'oauth' &&
+        nativeAccountCanServe(row) &&
+        !refusalOf(row),
+    )
     return {
       ...roster,
       rows: roster.rows.map((row) => {
         if (!nativeAccountCanServe(row)) return row
         const code = refusalOf(row)
-        return code
+        return code && (code !== 'home-away' || hasUnmarkedLogin)
           ? {
               ...row,
               state: code === 'sign-in-required' ? 'needs_reauth' : 'cold',
@@ -849,13 +859,16 @@ export function createNativeVaultRuntime(
   function markRefusal(
     row: RosterRow,
     generation: number,
-    code: RefusalCode,
+    code: NativeVaultLoginRefusalCode,
     readSequence: number,
   ) {
-    // Reads already in flight when the first refusal arrived share its mark.
+    const previous = refusalOf(row)
+    // A temporary preference cannot replace a definite refusal. Reads already
+    // in flight when the first refusal arrived share its mark.
     if (
-      refusalOf(row) === code &&
-      (refusals.get(row.routeId)?.sequence ?? 0) > readSequence
+      (code === 'home-away' && previous && previous !== 'home-away') ||
+      (previous === code &&
+        (refusals.get(row.routeId)?.sequence ?? 0) > readSequence)
     )
       return
     refusals.set(row.routeId, {
@@ -867,20 +880,21 @@ export function createNativeVaultRuntime(
       code,
       expiresAt: refusalTime() + refusalLifetimeMs,
     })
-    discoverAfterRefusal()
+    if (code !== 'home-away') discoverAfterRefusal()
   }
 
   function discoverAfterRefusal() {
+    refusalDiscoverySequence = refusalSequence
     // The failed caller never owns a discovery lock or waits for the list.
     // Reuse the normal discovery lifecycle so close can drain its publication.
     refusalDiscovery ??= withDetachedNativeLocks(async () => {
       let requested: number
       do {
-        requested = refusalSequence
+        requested = refusalDiscoverySequence
         await refreshDiscovery('refusal').catch(() => {})
       } while (
         !shutdown.signal.aborted &&
-        requested !== refusalSequence &&
+        requested !== refusalDiscoverySequence &&
         refusals.size
       )
     }).finally(() => {
@@ -1164,7 +1178,8 @@ export function createNativeVaultRuntime(
           listSequence !== undefined
         ) {
           for (const [routeId, mark] of refusals)
-            if (mark.sequence <= listSequence) refusals.delete(routeId)
+            if (mark.code !== 'home-away' && mark.sequence <= listSequence)
+              refusals.delete(routeId)
         }
         // Save the primary account selection once per discovery, not once per
         // caller waiting for it.
@@ -1545,8 +1560,7 @@ export function createNativeVaultRuntime(
         .catch((error: unknown) => {
           if (
             error instanceof NativeCustodyError &&
-            (error.code === 'sign-in-required' ||
-              error.code === 'not-active' ||
+            (isNativeVaultLoginRefusal(error.code) ||
               error.code === 'record-not-found')
           ) {
             check(combined)
@@ -1609,10 +1623,14 @@ export function createNativeVaultRuntime(
       const currentRefusal = refusalOf(current)
       if (currentRefusal) {
         const mark = refusals.get(current.routeId)
-        // A read already in flight cannot disprove the newer refusal.
-        if (mark && mark.sequence > readSequence)
-          throw new NativeCustodyError(currentRefusal)
-        refusals.delete(current.routeId)
+        // A read already in flight cannot disprove a newer refusal. A home
+        // preference does not invalidate an otherwise usable receipt.
+        if (mark && mark.sequence > readSequence) {
+          if (currentRefusal !== 'home-away')
+            throw new NativeCustodyError(currentRefusal)
+        } else {
+          refusals.delete(current.routeId)
+        }
       }
       issued.set(receipt, {
         routeId: row.routeId,

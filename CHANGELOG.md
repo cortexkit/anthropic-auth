@@ -4,6 +4,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 
 ## 2.34.0
 
+- If the computer holding a Claude login goes offline, new messages can use another available login instead.
 - When a Claude login in the vault loses its sign-in, messages go on with another available login instead of failing until the account list is read again (#1143).
 
 ## 2.33.1

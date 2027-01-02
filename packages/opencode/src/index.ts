@@ -156,7 +156,9 @@ import {
   isFastModePersistentlyEnabled,
   isFastModeSupportedModel,
   isKillswitchEnabled,
+  isNativeAuxiliaryHomeAway,
   isNativeTransientAccountError,
+  isNativeVaultLoginRefusal,
   isOAuthAccount,
   isPermanentRefreshError,
   isPrimePersistentlyEnabled,
@@ -185,6 +187,7 @@ import {
   type NativeCustodyClient,
   NativeCustodyError,
   type NativeCustodyReceipt,
+  type NativeVaultLoginRefusalCode,
   type NativeLocalCredentialValidation as NativeKnownCredentialSubject,
   type NativeMenuDispatch,
   type NativeQuotaObservation,
@@ -2175,15 +2178,17 @@ const anthropicAuthPlugin = async (
     }
   }
 
-  type VaultLoginRefusalCode = 'not-active' | 'sign-in-required'
   class VaultLoginRefusal extends NativeCustodyError {
     constructor(
       readonly routeId: string,
-      code: VaultLoginRefusalCode,
+      code: NativeVaultLoginRefusalCode,
     ) {
       super(code)
     }
   }
+  const isVaultRefusalForRequest = (error: unknown, laneStart: boolean) =>
+    error instanceof VaultLoginRefusal ||
+    (laneStart && isNativeAuxiliaryHomeAway(error))
   type VaultOmissions = Map<string, VaultLoginRefusal | undefined>
   type VaultSend = Pick<
     NativeCustodyReceipt,
@@ -2200,9 +2205,6 @@ const anthropicAuthPlugin = async (
         sameAccount(login.assertedAccountIdentity, account.accountIdentity),
     )
 
-  function isVaultLoginRefusal(code: unknown): code is VaultLoginRefusalCode {
-    return code === 'not-active' || code === 'sign-in-required'
-  }
   class NativeCredentialChangedError extends Error {
     override readonly name = 'NativeCredentialChangedError'
   }
@@ -2379,7 +2381,7 @@ const anthropicAuthPlugin = async (
           if (
             (intent === 'serve' || intent === 'last-main') &&
             error instanceof NativeCustodyError &&
-            isVaultLoginRefusal(error.code)
+            isNativeVaultLoginRefusal(error.code)
           )
             throw new VaultLoginRefusal(routeId, error.code)
           if (
@@ -7349,7 +7351,7 @@ const anthropicAuthPlugin = async (
                 spentVaultRetries,
               )
           } catch (error) {
-            if (error instanceof VaultLoginRefusal) throw error
+            if (isVaultRefusalForRequest(error, laneStartRequest)) throw error
             if (error instanceof NativeUnsupportedCredentialError) throw error
             if (certificateFailure(error, 'OpenCode')) throw error
             // Main is still being saved by another writer: retry the request
@@ -7410,7 +7412,8 @@ const anthropicAuthPlugin = async (
                   )
                   denied = undefined
                 } catch (retryError) {
-                  if (retryError instanceof VaultLoginRefusal) throw retryError
+                  if (isVaultRefusalForRequest(retryError, laneStartRequest))
+                    throw retryError
                   if (certificateFailure(retryError, 'OpenCode'))
                     throw retryError
                   if (isNativeTransientAccountError(retryError))
@@ -9543,9 +9546,10 @@ const anthropicAuthPlugin = async (
               })
             return trackDispatch(async () => {
               let response: Response
-              let vaultRefusal: VaultLoginRefusalCode | undefined
+              let vaultRefusal: 'not-active' | 'sign-in-required' | undefined
               const retainVaultRefusal = (code: unknown) => {
-                if (isVaultLoginRefusal(code)) vaultRefusal = code
+                if (code === 'not-active' || code === 'sign-in-required')
+                  vaultRefusal = code
               }
               for (;;) {
                 try {
@@ -11700,6 +11704,10 @@ const anthropicAuthPlugin = async (
                   )
                 }
                 const routingModelId = requestModelId
+                const homeAway = () =>
+                  [...vaultOmissions.values()].some(
+                    (error) => error?.code === 'home-away',
+                  )
                 const withVaultOmissions = (snapshot: NativeAccountSnapshot) =>
                   !vaultOmissions.size
                     ? snapshot
@@ -12306,7 +12314,8 @@ const anthropicAuthPlugin = async (
                             : advice,
                         )
                       } catch (error) {
-                        if (error instanceof VaultLoginRefusal) throw error
+                        if (isVaultRefusalForRequest(error, laneStartRequest))
+                          throw error
                         // The plugin itself kept the session's stored login.
                         // While nothing has reached Claude, any failure of it
                         // leaves the message to the local order.
@@ -12604,6 +12613,7 @@ const anthropicAuthPlugin = async (
                         providerBlockers: [...exhausted.values()],
                         exhaustedIds: new Set(exhausted.keys()),
                         fallbackToProviderExhaustion: true,
+                        homeAway: homeAway(),
                         sessionId,
                         waitForReset:
                           getWaitForReset(storage) && !sharedRoutingDecision,
@@ -12861,6 +12871,7 @@ const anthropicAuthPlugin = async (
                             providerBlockers: [...usedUp.values()],
                             exhaustedIds: new Set(usedUp.keys()),
                             fallbackToProviderExhaustion: true,
+                            homeAway: homeAway(),
                             snapshot: {
                               ...current,
                               // Use the refusal's quota before its background write reaches account storage.
@@ -13663,7 +13674,7 @@ const anthropicAuthPlugin = async (
                     init?.signal?.throwIfAborted()
                     if (
                       stickyRouteSelected ||
-                      error instanceof VaultLoginRefusal ||
+                      isVaultRefusalForRequest(error, laneStartRequest) ||
                       error instanceof NativeVaultNoAccountError ||
                       certificateFailure(error, 'OpenCode') ||
                       isNativeTransientAccountError(error) ||
@@ -13814,7 +13825,7 @@ const anthropicAuthPlugin = async (
                       ...errorSummary(error),
                     })
                     if (
-                      error instanceof VaultLoginRefusal ||
+                      isVaultRefusalForRequest(error, laneStartRequest) ||
                       certificateFailure(error, 'OpenCode')
                     )
                       throw error
@@ -13983,7 +13994,8 @@ const anthropicAuthPlugin = async (
                       )
                       return wrapResponse(response)
                     } catch (error) {
-                      if (error instanceof VaultLoginRefusal) throw error
+                      if (isVaultRefusalForRequest(error, laneStartRequest))
+                        throw error
                       if (certificateFailure(error, 'OpenCode')) throw error
                       const fallbackAccounts = replayableRequest
                         ? await getRoutableFallbackAccounts(storage, {

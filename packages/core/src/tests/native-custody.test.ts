@@ -54,6 +54,7 @@ export type ErrorParity = Assert<
     | ClaustrumConsumerFailureKind
     | 'vault-unreachable'
     | 'sign-in-required'
+    | 'home-away'
     | 'record-not-found'
   >
 >

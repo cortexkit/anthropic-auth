@@ -9955,6 +9955,7 @@ async function vaultLoginRefusalStream(
   shared: boolean | 'scripted',
   single = false,
   qualifyAfterRefusal = false,
+  onVaultReadRefused?: () => void,
 ) {
   const f = await fixture(mode)
   const main = 'oauth:anthropic'
@@ -10011,7 +10012,10 @@ async function vaultLoginRefusalStream(
         'reauth',
       )
     }
-    if (input.credentialId === main && refusal) throw refusal
+    if (input.credentialId === main && refusal) {
+      onVaultReadRefused?.()
+      throw refusal
+    }
     return get(input)
   }
   const key = Symbol.for('cortexkit.routing')
@@ -10117,7 +10121,9 @@ async function vaultLoginRefusalStream(
       failure = status
       refusalAfter401 = vaultRefusal
     },
-    async send() {
+    async send(laneStart = false) {
+      const lane = laneStart ? queuePiLaneStart(sessionId) : undefined
+      if (lane) deferCleanup(() => forgetPiLaneStarts(sessionId))
       beginPiPrimaryTurn(f.path, sessionId)
       try {
         return await streamCortexKitAnthropic(
@@ -10127,12 +10133,15 @@ async function vaultLoginRefusalStream(
             messages: [
               {
                 role: 'user',
-                content: 'Send one Claude message',
+                content: lane ?? 'Send one Claude message',
                 timestamp: ++turn,
               },
             ],
           },
           { sessionId },
+          undefined,
+          undefined,
+          laneStart ? 'agent-loop' : undefined,
         ).result()
       } finally {
         endPiPrimaryTurn(f.path, sessionId)
@@ -10140,6 +10149,67 @@ async function vaultLoginRefusalStream(
     },
   }
 }
+
+async function piHomeAwayFixture(shared: boolean, single: boolean) {
+  const now = Date.now.bind(Date)
+  let timeOffset = 0
+  const clock = spyOn(Date, 'now').mockImplementation(() => now() + timeOffset)
+  deferCleanup(() => clock.mockRestore())
+  const f = await vaultLoginRefusalStream(
+    'main-first',
+    shared,
+    single,
+    false,
+    () => {
+      timeOffset += 10_000
+    },
+  )
+  await f.runtime.updateSettings((settings) => ({
+    ...settings,
+    quota: { checkIntervalMinutes: 30 },
+  }))
+  // Expire the receipts from the fixture's quota setup, not its quota readings.
+  timeOffset += 600_000
+  f.refuse(
+    new ClaustrumCredentialError('home_unreachable', 'transient', 'retry'),
+  )
+  return f
+}
+
+for (const shared of [false, true]) {
+  test(`Pi moves before sending when the login's home is away (shared: ${shared})`, async () => {
+    const f = await piHomeAwayFixture(shared, false)
+    expect((await f.send()).errorMessage).toBeUndefined()
+    expect(f.gets).toEqual([f.main, f.work])
+    expect(f.sends).toEqual([f.work])
+    if (shared) {
+      expect(f.asks[1]).toEqual({ accounts: [f.work], warm: undefined })
+      expect(f.questionIds[1]).not.toBe(f.questionIds[0])
+    }
+    expect(f.lists()).toBe(0)
+  })
+}
+
+test('Pi asks a lone login again on the next message when its home is away', async () => {
+  const f = await piHomeAwayFixture(true, true)
+  for (let message = 0; message < 2; message++)
+    expect((await f.send()).errorMessage).toBe(
+      "The computer that holds this Claude login can't be reached right now.",
+    )
+  expect(f.sends).toEqual([])
+  expect(f.gets).toEqual([f.main, f.main])
+  expect(f.lists()).toBe(0)
+})
+
+test('Pi lane start does not move when the login home is away', async () => {
+  const f = await piHomeAwayFixture(false, false)
+  expect((await f.send(true)).errorMessage).toBe(
+    'Native custody refused: unavailable',
+  )
+  expect(f.sends).toEqual([])
+  expect(f.gets).toEqual([f.main])
+  expect(f.lists()).toBe(0)
+})
 
 test('Pi keeps waiting for another login after ten minutes of routing answers', async () => {
   const f = await vaultLoginRefusalStream('main-first', 'scripted')

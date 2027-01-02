@@ -265,6 +265,7 @@ export type NativeCustodyErrorCode =
   | 'invalid-material'
   | 'not-active'
   | 'sign-in-required'
+  | 'home-away'
   | 'record-not-found'
   | 'route-unavailable'
   | 'route-declined'
@@ -291,6 +292,7 @@ function nativeCode(value: unknown): NativeCustodyErrorCode {
     case 'invalid-material':
     case 'not-active':
     case 'sign-in-required':
+    case 'home-away':
     case 'record-not-found':
     case 'route-unavailable':
     case 'route-declined':
@@ -325,9 +327,11 @@ export class NativeCustodyError extends Error {
     super(
       safeCode === 'sign-in-required'
         ? 'This Claude login needs a new sign-in.'
-        : safeCode === 'vault-unreachable'
-          ? 'The vault could not be reached. Claude requests fail until it answers again.'
-          : `Native custody refused: ${safeCode === 'record-not-found' ? 'unavailable' : safeCode}`,
+        : safeCode === 'home-away'
+          ? "The computer that holds this Claude login can't be reached right now."
+          : safeCode === 'vault-unreachable'
+            ? 'The vault could not be reached. Claude requests fail until it answers again.'
+            : `Native custody refused: ${safeCode === 'record-not-found' ? 'unavailable' : safeCode}`,
     )
     this.name = 'NativeCustodyError'
     this.code = safeCode
@@ -336,10 +340,35 @@ export class NativeCustodyError extends Error {
   }
 }
 
+export type NativeVaultLoginRefusalCode =
+  'not-active' | 'sign-in-required' | 'home-away'
+
+export function isNativeVaultLoginRefusal(
+  code: unknown,
+): code is NativeVaultLoginRefusalCode {
+  return (
+    code === 'not-active' || code === 'sign-in-required' || code === 'home-away'
+  )
+}
+
+const auxiliaryHomeAway = new WeakSet<NativeCustodyError>()
+
+/** A lane can stop on an auxiliary home refusal without asking for another login. */
+export function isNativeAuxiliaryHomeAway(error: unknown): boolean {
+  return error instanceof NativeCustodyError && auxiliaryHomeAway.has(error)
+}
+
 function perLoginVaultRefusal(error: unknown) {
   if (!(error instanceof ClaustrumCredentialError)) return undefined
   if (error.class === 'auth_required' && error.code === 'needs_reauth')
     return 'sign-in-required'
+  if (
+    error.class === 'transient' &&
+    (error.code === 'home_unreachable' ||
+      error.code === 'home_unavailable' ||
+      error.code === 'credential_moving')
+  )
+    return 'home-away'
   if (error.class !== 'permanent') return undefined
   // Only discovery can distinguish a missing login from a revoked enrollment.
   if (error.code === 'not_found') return 'record-not-found'
@@ -360,7 +389,7 @@ export type NativeCustodyRetry =
     }
 
 export interface NativeCustodyAuthorizeOptions {
-  /** Set false for auxiliary reads that should refuse on a vault refresh failure. */
+  /** Set false for auxiliary reads that must not wait for a refresh or an absent home. */
   refreshRetry?: boolean
 }
 
@@ -523,6 +552,7 @@ export function createNativeCustody(
         throw new ClaustrumConsumerError(
           error.code === 'vault-unreachable' ||
             error.code === 'sign-in-required' ||
+            error.code === 'home-away' ||
             error.code === 'record-not-found'
             ? 'unavailable'
             : error.code,
@@ -844,6 +874,8 @@ export function createNativeCustody(
       }
       if (primitive && error instanceof ClaustrumCredentialError)
         vaultRecovered('accessor')
+      // This error already carries only the closed auxiliary refusal.
+      if (isNativeAuxiliaryHomeAway(error)) throw error
       // Copy no vault error details into public errors. Map only common-auth's
       // closed error kind and whether the refresh failed; discard code, message,
       // cause and data.
@@ -926,6 +958,14 @@ export function createNativeCustody(
             const code = perLoginVaultRefusal(error)
             if (!code) throw error
             vaultRecovered('accessor')
+            if (
+              code === 'home-away' &&
+              authorizeOptions?.refreshRetry === false
+            ) {
+              const refusal = new NativeCustodyError('unavailable')
+              auxiliaryHomeAway.add(refusal)
+              throw refusal
+            }
             throw new NativeCustodyError(code)
           })
         check(signal)

@@ -153,7 +153,13 @@ export type {
   NativeScopedWatchHandle,
   NativeScopedWatchNotice,
 } from './native-custody.ts'
-export { createNativeCustody, NativeCustodyError } from './native-custody.ts'
+export {
+  createNativeCustody,
+  isNativeAuxiliaryHomeAway,
+  isNativeVaultLoginRefusal,
+  NativeCustodyError,
+  type NativeVaultLoginRefusalCode,
+} from './native-custody.ts'
 export type {
   NativeCustodyActivationErrorCode,
   NativeCustodyActivationHooks,
