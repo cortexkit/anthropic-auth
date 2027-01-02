@@ -3794,8 +3794,9 @@ test('Pi kept-login fallback logs only fixed fields and codes, never the vault e
   f.withholdCredential(routingWork.credential_id, undefined, failure)
   expect((await f.run(false, 1)).stopReason).toBe('stop')
 
-  // The withheld credential reached Pi's vault-unreachable handling, which
-  // logged a fixed class label rather than the exception text.
+  // The vault outage warning is scheduled with setImmediate so it does not
+  // delay the request. Let that callback run before inspecting the log.
+  await new Promise<void>((resolve) => setImmediate(resolve))
   const warnings = f.records.filter((record) => record.level === 'warn')
   expect(
     warnings.some(

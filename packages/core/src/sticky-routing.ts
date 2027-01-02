@@ -1326,6 +1326,10 @@ function samePin(a: SavedPin, b: SavedPin) {
   )
 }
 
+function readInputBytes(input: number | (() => number)): number {
+  return typeof input === 'function' ? input() : input
+}
+
 export class StickySessionRouter {
   private loaded = false
   private state: StickyRouteState
@@ -1913,7 +1917,7 @@ export class StickySessionRouter {
     family: StickyRouteFamily
     modelId?: string
     storage: AccountStorage | null
-    inputBytes: number
+    inputBytes: number | (() => number)
     usedUpAccountIds?: ReadonlySet<string>
   }) {
     const { candidates } = input
@@ -1987,11 +1991,13 @@ export class StickySessionRouter {
       )
     }
 
+    if (!weighted.length) return undefined
+    const inputBytes = readInputBytes(input.inputBytes)
     return weighted
       .map(({ candidate, weight }) => ({
         candidate,
         score:
-          ((pendingBytes.get(candidate.accountId) ?? 0) + input.inputBytes) /
+          ((pendingBytes.get(candidate.accountId) ?? 0) + inputBytes) /
           Math.max(weight, MIN_WEIGHT),
       }))
       .sort(
@@ -2036,7 +2042,8 @@ export class StickySessionRouter {
     /** Verified UUIDs for every vault account the host retains, even when quota prevents selection. Omit when credentials are stored by the host instead of the vault. */
     accountIdentities?: ReadonlyMap<string, string>
     storage: AccountStorage | null
-    inputBytes: number
+    /** A size callback is only needed when placing the session, not when retaining its pin. */
+    inputBytes: number | (() => number)
     preferredAccountId?: string
     /** Prefer live cache activity over the sticky assignment when choosing our own retry. */
     preferWarmRetryAccount?: boolean
@@ -2311,7 +2318,7 @@ export class StickySessionRouter {
       affinityModelId,
       assignedAt: now,
       lastSeenAt: now,
-      initialInputBytes: Math.max(1, input.inputBytes),
+      initialInputBytes: Math.max(1, readInputBytes(input.inputBytes)),
       quotaCheckedAt: selectedQuota ? snapshotCheckedAt(selectedQuota) : 0,
     }
     state.assignments[key] = assignment

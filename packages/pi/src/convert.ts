@@ -870,6 +870,7 @@ export async function buildAnthropicRequest(
 ): Promise<{
   body: AnthropicRequestBody
   bodyText: string
+  sentBody: AnthropicRequestBody
   toolNames: ReadonlyMap<string, string>
   cacheTtlMs: number
   /** Set only when `controls.forkEffort` changed the request. */
@@ -1251,6 +1252,7 @@ export async function buildAnthropicRequest(
   return {
     body,
     bodyText,
+    sentBody,
     toolNames,
     cacheTtlMs,
     ...(forkEffortApplied && { forkEffortApplied }),
