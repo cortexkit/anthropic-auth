@@ -285,11 +285,11 @@ test.each([400, 413, 429, 500, 503])(
     f.keep.onResponseHeaders({ ...failed, status })
     expect(f.manager.trackedRequest(f.input.sessionID)).toEqual(before)
     f.keep.onResponseHeaders({ ...next, status: 200 })
-    expect(f.manager.trackedRequest(f.input.sessionID)?.bodyText).toBe(
+    expect(await f.manager.trackedRequest(f.input.sessionID)?.body.text()).toBe(
       next.bodyText,
     )
     f.keep.onResponseHeaders({ ...failed, status: 200 })
-    expect(f.manager.trackedRequest(f.input.sessionID)?.bodyText).toBe(
+    expect(await f.manager.trackedRequest(f.input.sessionID)?.body.text()).toBe(
       next.bodyText,
     )
   },

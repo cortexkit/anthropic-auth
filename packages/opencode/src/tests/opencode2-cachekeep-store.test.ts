@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import {
   mkdir,
   mkdtemp,
@@ -17,6 +17,7 @@ import {
   __setLogTestSink,
   type CacheKeepTarget,
   getHostDataHome,
+  KeptBody,
   type LogTestRecord,
   type OwnerOnlyOptions,
 } from '@cortexkit/anthropic-auth-core'
@@ -43,10 +44,12 @@ async function fixture(ownerOnly?: OwnerOnlyOptions, sessionClaims = false) {
   if (sessionClaims) cleanups.push(() => store.releaseClaims(() => true))
   const target: CacheKeepTarget = {
     id: 'private-session',
-    bodyText: JSON.stringify({
-      model: 'claude-sonnet-4-6',
-      system: 'Cache me',
-    }),
+    body: new KeptBody(
+      JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        system: 'Cache me',
+      }),
+    ),
     url: 'https://api.anthropic.com/v1/messages',
     headers: {
       authorization: 'Bearer SECRET-access',
@@ -54,6 +57,7 @@ async function fixture(ownerOnly?: OwnerOnlyOptions, sessionClaims = false) {
       cookie: 'SECRET-cookie',
     },
     bodyBytes: 50,
+    requestTtlMs: 0,
     cacheExpiresAt: Date.now() + 3600_000,
     nextPrewarmAt: Date.now() + 3300_000,
     consecutiveFailures: 0,
@@ -109,7 +113,7 @@ test('a restart scan preserves a writer’s new temporary file but removes old l
 
 test('restart files exclude headers and credential fields, use gzip and owner-only modes', async () => {
   const f = await fixture()
-  f.target.bodyText = JSON.stringify({
+  const original = JSON.stringify({
     model: 'claude-sonnet-4-6',
     system: 'Cache me',
     authorization: 'SECRET-auth',
@@ -118,6 +122,8 @@ test('restart files exclude headers and credential fields, use gzip and owner-on
     access_token: 'SECRET-token',
     refreshToken: 'SECRET-refresh',
   })
+  f.target.body = new KeptBody(original)
+  const seal = spyOn(f.target.body, 'seal')
   expect(f.store.changed(f.target)).toBeUndefined()
   await f.store.drain()
   const [name] = await readdir(f.store.directory)
@@ -129,6 +135,10 @@ test('restart files exclude headers and credential fields, use gzip and owner-on
     /authorization|x-api-key|cookie|token|SECRET|headers/,
   )
   expect(JSON.parse((await f.saved()).bodyText).system).toBe('Cache me')
+  expect(seal).toHaveBeenCalledWith(undefined)
+  await seal.mock.results[0]?.value
+  expect(f.target.body.unsealedText()).toBeUndefined()
+  expect(await f.target.body.text()).toBe(original)
   if (process.platform !== 'win32') {
     const { stat } = await import('node:fs/promises')
     expect((await stat(f.store.directory)).mode & 0o777).toBe(0o700)
@@ -140,38 +150,37 @@ test('restart files exclude headers and credential fields, use gzip and owner-on
 
 test('restart storage does not redact tool schemas or change ordinary cached body bytes', async () => {
   const f = await fixture()
-  f.target.bodyText =
+  const bodyText =
     '{ "tools": [{ "name": "http", "input_schema": { "properties": { "headers": { "type": "object" }, "token": { "type": "string" } } } }], "system": "Cache me" }'
+  f.target.body = new KeptBody(bodyText)
   f.store.changed(f.target)
   await f.store.drain()
-  expect((await f.saved()).bodyText).toBe(f.target.bodyText)
+  expect((await f.saved()).bodyText).toBe(bodyText)
 })
 
 test('restart writes coalesce the latest body and drain includes later tool steps', async () => {
   const f = await fixture()
   f.store.changed(f.target)
-  f.target.bodyText = '{"system":"latest before flush"}'
+  f.target.body = new KeptBody('{"system":"latest before flush"}')
   f.store.changed(f.target)
   await f.store.drain()
   expect((await f.saved()).bodyText).toContain('latest before flush')
-  f.target.bodyText = '{"system":"later tool step"}'
+  f.target.body = new KeptBody('{"system":"later tool step"}')
   f.store.changed(f.target)
   await f.store.drain()
   expect((await f.saved()).bodyText).toContain('later tool step')
 })
 
-test('a replacement restart store drains the old pending body before loading or writing', async () => {
+test('abandoning another restart writer does not discard the pending body', async () => {
   const f = await fixture()
-  f.store.changed(f.target)
-  const next = new CacheKeepStore({ storageId: 'store', root: f.root }, f.store)
-  const restored: string[] = []
-  await next.load(Date.now(), (entry) => {
-    restored.push(entry.bodyText)
-    return true
-  })
-  expect(restored).toEqual([f.target.bodyText])
+  // An extra constructor argument must not link the stores' state.
+  const next: CacheKeepStore = Reflect.construct(CacheKeepStore, [
+    { storageId: 'store', root: f.root },
+    f.store,
+  ])
   const newest = '{"system":"Written by the newer store"}'
-  next.changed({ ...f.target, bodyText: newest })
+  next.changed({ ...f.target, body: new KeptBody(newest) })
+  f.store.abandonWrites()
   await next.drain()
   expect((await f.saved()).bodyText).toBe(newest)
 })
@@ -185,7 +194,7 @@ test('removal and policy-off cancel queued writes without resurrecting a file', 
   f.store.changed(f.target)
   await f.store.drain()
   expect(await readdir(f.store.directory)).toHaveLength(1)
-  f.store.changed({ ...f.target, bodyText: '{"system":"new body"}' })
+  f.store.changed({ ...f.target, body: new KeptBody('{"system":"new body"}') })
   f.store.clear()
   await f.store.drain()
   expect(await readdir(f.store.directory)).toEqual([])
@@ -325,10 +334,7 @@ test('warm reservations bypass coalescing and cannot be overwritten by an older 
     prefixTokens: 1000,
     hasWarmed: true,
   })
-  const replacement = new CacheKeepStore(
-    { storageId: 'store', root: f.root },
-    f.store,
-  )
+  const replacement = new CacheKeepStore({ storageId: 'store', root: f.root })
   const counts: number[] = []
   await replacement.load(Date.now(), (entry) => {
     counts.push(entry.policyState!.warmsSinceLastRealRequest)

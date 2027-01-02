@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
-import { gunzip, gzip } from 'node:zlib'
+import { gzip } from 'node:zlib'
 import { LockOwnershipError } from '@cortexkit/common-auth/fs'
 import {
   CACHE_KEEP_MAX_BODY_BYTES,
@@ -25,6 +25,11 @@ import {
   processIncarnation,
 } from './holder-registry.ts'
 import { getHostDataHome } from './host-paths.ts'
+import {
+  inflateCacheKeepRecord,
+  KeptBody,
+  MAX_CACHE_KEEP_RECORD_BYTES,
+} from './kept-body.ts'
 import { logger } from './logger.ts'
 import { withNativeLock } from './native-lock-observer.ts'
 import {
@@ -37,7 +42,6 @@ import {
 import { renameWithWindowsSharingRetry } from './publication-rename.ts'
 
 const compress = promisify(gzip)
-const decompress = promisify(gunzip)
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const FILE = /^[a-f0-9]{64}\.json\.gz$/
 const TEMP = /^[a-f0-9]{64}\.json\.gz\.[a-f0-9-]+\.tmp$/
@@ -47,7 +51,6 @@ const TEMP_STALE_MS = 60 * 60 * 1000
 const RECORD_CLOCK_SKEW_MS = 1000
 // Allow a clock rollback of one hour, the longest cache lifetime, plus margin.
 const RECORD_MAX_FUTURE_MS = 2 * 60 * 60 * 1000
-const MAX_RECORD_BYTES = 2 * CACHE_KEEP_MAX_BODY_BYTES + 64 * 1024
 // Replay compatibility depends only on the record format, not the plugin
 // version. Bump this for format changes; the loader must accept or migrate the
 // previous format so updates do not discard still-live caches.
@@ -84,7 +87,6 @@ export function legacyCacheKeepStoreDirectory(
 export type SavedCacheKeepTarget = Pick<
   CacheKeepTarget,
   | 'id'
-  | 'bodyText'
   | 'url'
   | 'cacheExpiresAt'
   | 'nextPrewarmAt'
@@ -95,9 +97,19 @@ export type SavedCacheKeepTarget = Pick<
   | 'lastTouchKind'
   | 'policyState'
 > & {
+  bodyText: string
   v: typeof RECORD_FORMAT_VERSION
   pluginVersion: string
   /** Legacy round record: the saved body contains only the serving prefix. */
+}
+
+type StoredTarget = Omit<SavedCacheKeepTarget, 'bodyText'> & {
+  bodyHash?: string
+  body?: KeptBody
+}
+
+function bodyHash(entry: StoredTarget) {
+  return entry.body?.hash ?? entry.bodyHash
 }
 
 type DropReason =
@@ -565,14 +577,14 @@ export class CacheKeepClaim {
 function record(
   target: Readonly<CacheKeepTarget>,
   pluginVersion: string,
-): SavedCacheKeepTarget {
+): StoredTarget {
   // Deliberately whitelist fields: transport headers and account credentials
   // must never become part of the restart record, even if tracking gains them.
   return {
     v: RECORD_FORMAT_VERSION,
     pluginVersion,
     id: target.id,
-    bodyText: target.bodyText,
+    body: target.body,
     url: target.url,
     cacheExpiresAt: target.cacheExpiresAt,
     nextPrewarmAt: target.nextPrewarmAt,
@@ -601,7 +613,7 @@ function record(
 }
 
 function acceptedAt(
-  entry: SavedCacheKeepTarget | undefined,
+  entry: Pick<SavedCacheKeepTarget, 'policyState' | 'lastTouchAt'> | undefined,
   fallback = -Infinity,
 ) {
   // A warm extends the expiry but does not accept a new request body.
@@ -627,6 +639,19 @@ function sanitizedBody(text: string): string {
     }
   }
   return stripped ? JSON.stringify(body) : text
+}
+
+async function encodeRecord(
+  fields: Omit<SavedCacheKeepTarget, 'bodyText'>,
+  text: string,
+) {
+  const bodyText = sanitizedBody(await withoutFallbackCredit(text))
+  const exact = bodyText === text
+  const { v, pluginVersion, id, ...rest } = fields
+  const compressed = compress(
+    JSON.stringify({ v, pluginVersion, id, bodyText, ...rest }),
+  )
+  return { compressed, exact }
 }
 
 function recordStatus(
@@ -760,7 +785,9 @@ type StoreClaim = {
   retained: boolean
   restoreOnly: boolean
   scanOnly: boolean
-  adopted?: { entry: SavedCacheKeepTarget; acceptedAt: number }
+  adopted?: Pick<StoredTarget, 'bodyHash' | 'url' | 'oauthAccountIdentity'> & {
+    acceptedAt: number
+  }
   retiring?: boolean
   closing?: Promise<boolean>
   releaseRetry?: ReturnType<typeof setTimeout>
@@ -770,7 +797,7 @@ type StoreClaim = {
 
 function claimCoversEntry(
   item: StoreClaim | undefined,
-  entry: SavedCacheKeepTarget | undefined,
+  entry: StoredTarget | undefined,
 ) {
   if (!item?.restoreOnly) return true
   // Without a fresh real claim, only the adopted acceptance may be changed.
@@ -779,10 +806,10 @@ function claimCoversEntry(
     !!adopted &&
     !!entry &&
     acceptedAt(entry) === adopted.acceptedAt &&
-    entry.bodyText === adopted.entry.bodyText &&
-    entry.url === adopted.entry.url &&
+    bodyHash(entry) === adopted.bodyHash &&
+    entry.url === adopted.url &&
     cacheKeepAccountMatches(
-      adopted.entry.oauthAccountIdentity,
+      adopted.oauthAccountIdentity,
       entry.oauthAccountIdentity,
     )
   )
@@ -810,39 +837,23 @@ export class CacheKeepStore {
   private writeWarning = false
   private legacyLoadAttempted = false
   private chain: Promise<void> = Promise.resolve()
-  private readonly pending = new Map<string, SavedCacheKeepTarget>()
+  private readonly pending = new Map<string, StoredTarget>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly lastWrite = new Map<string, number>()
-  private readonly latest: Map<string, SavedCacheKeepTarget>
-  private readonly committed: Map<string, SavedCacheKeepTarget>
-  private readonly pendingRealClaims: Map<string, RealClaimIntent>
-  private switchingWriter: boolean
+  private readonly latest = new Map<string, StoredTarget>()
+  private readonly committed = new Map<string, StoredTarget>()
+  private readonly pendingRealClaims = new Map<string, RealClaimIntent>()
   private claimReleases = 0
   /** Aborted when a host gives up on the writes that began under it. */
   private writes = new AbortController()
 
-  constructor(
-    private readonly options: CacheKeepStoreOptions,
-    previous?: CacheKeepStore,
-  ) {
+  constructor(private readonly options: CacheKeepStoreOptions) {
     this.directory = cacheKeepStoreDirectory(
       options.storageId,
       options.root,
       options.host,
     )
-    if (options.sessionClaims) this.claims = previous?.claims ?? new Map()
-    this.latest = previous?.latest ?? new Map()
-    this.committed = previous?.committed ?? new Map()
-    this.pendingRealClaims = previous?.pendingRealClaims ?? new Map()
-    // Capture pending writes before the shared entry switches writers. New
-    // writes and loads wait for them, so an old write cannot land last.
-    const drainingPrevious = previous?.drain()
-    this.switchingWriter = !!drainingPrevious
-    this.chain = drainingPrevious
-      ? drainingPrevious.finally(() => {
-          this.switchingWriter = false
-        })
-      : Promise.resolve()
+    if (options.sessionClaims) this.claims = new Map()
   }
 
   get isMemoryOnly() {
@@ -1043,10 +1054,9 @@ export class CacheKeepStore {
     const key = hash(id)
     const item = this.retainedClaim(key)
     if (!item?.retained && !acquire) return
-    // The old writer or an overlapping last-lease release can still drop this
-    // token. Queue a fresh acquisition behind that release before persisting.
+    // An overlapping last-lease release can still drop this token. Queue a
+    // fresh acquisition behind that release before persisting.
     if (
-      !this.switchingWriter &&
       this.claimReleases === 0 &&
       item?.retained &&
       !item.restoreOnly &&
@@ -1082,7 +1092,7 @@ export class CacheKeepStore {
    * compares its acceptance time with a newer record of another process.
    * Does nothing if the text can still be saved or belongs to a newer entry.
    */
-  private dropText(entry: SavedCacheKeepTarget) {
+  private dropText(entry: StoredTarget) {
     const { id } = entry
     const intent = this.pendingRealClaims.get(id)
     if (
@@ -1092,10 +1102,22 @@ export class CacheKeepStore {
       (intent && !intent.settled)
     )
       return
-    const textless = { ...entry, bodyText: '' }
-    this.latest.set(id, textless)
-    if (this.committed.get(id) === entry) this.committed.set(id, textless)
-    else this.committed.delete(id)
+    entry.bodyHash = bodyHash(entry)
+    this.releaseBody(entry)
+    if (this.committed.get(id) !== entry) this.committed.delete(id)
+  }
+
+  private releaseBody(entry: StoredTarget | undefined) {
+    entry?.body?.release()
+    if (entry) entry.body = undefined
+  }
+
+  private remember(entry: StoredTarget) {
+    entry.body?.retain()
+    // The superseded entry can still be queued or committed, but only the
+    // latest entry can publish and needs a body for a future write.
+    this.releaseBody(this.latest.get(entry.id))
+    this.latest.set(entry.id, entry)
   }
 
   /**
@@ -1160,7 +1182,9 @@ export class CacheKeepStore {
       (this.options.clearTimeoutImpl ?? clearTimeout)(timer)
     this.timers.clear()
     this.pending.clear()
+    for (const entry of this.latest.values()) this.releaseBody(entry)
     this.latest.clear()
+    this.committed.clear()
     this.lastWrite.clear()
     logger.warn(
       'cachekeep',
@@ -1250,6 +1274,7 @@ export class CacheKeepStore {
       (this.options.clearTimeoutImpl ?? clearTimeout)(timer)
     this.timers.clear()
     this.pending.clear()
+    for (const entry of this.latest.values()) this.releaseBody(entry)
     this.writes.abort(new Error('CacheKeep stopped saving'))
     this.writes = new AbortController()
   }
@@ -1258,7 +1283,11 @@ export class CacheKeepStore {
   // restore, for example when its session is already tracked in this process.
   async load(
     now: number,
-    accept: (entry: SavedCacheKeepTarget, acceptedAt: number) => Acceptance,
+    accept: (
+      entry: SavedCacheKeepTarget,
+      acceptedAt: number,
+      body: KeptBody,
+    ) => Acceptance,
     claim?: (sessionHash: string) => Promise<CacheKeepStoreRelease | undefined>,
     guard?: (sessionHash: string) => boolean | Promise<boolean>,
     mode: 'restore' | 'sweep' = 'restore',
@@ -1343,6 +1372,7 @@ export class CacheKeepStore {
         }
         let reason: DropReason | undefined
         let entry: SavedCacheKeepTarget | undefined
+        let body: KeptBody | undefined
         const permitted = async () => {
           try {
             return (
@@ -1365,7 +1395,7 @@ export class CacheKeepStore {
             throw new Error('Unsafe restart file')
           }
           reason = 'unreadable'
-          const raw = await this.inflateRecord(bytes)
+          const raw = await inflateCacheKeepRecord(bytes)
           reason = 'invalid'
           entry = JSON.parse(raw) as SavedCacheKeepTarget
           const status = recordStatus(entry, name, clock())
@@ -1419,7 +1449,9 @@ export class CacheKeepStore {
           // Old records have no acceptance time. Give tracking and the claim
           // the same fallback without changing the saved record or its age.
           const restoredAcceptedAt = acceptedAt(entry, clock())
-          const acceptance = accept(entry, restoredAcceptedAt)
+          body = new KeptBody(entry.bodyText, undefined, false)
+          if (!removedCredit) void body.seal(bytes)
+          const acceptance = accept(entry, restoredAcceptedAt, body)
           if (acceptance === undefined) continue
           const accepted = expired ? 'expired' : acceptance
           if (accepted !== true && accepted !== undefined) {
@@ -1430,13 +1462,19 @@ export class CacheKeepStore {
             if (owned) {
               owned.retained = true
               owned.scanOnly = false
-              owned.adopted = { entry, acceptedAt: restoredAcceptedAt }
+              owned.adopted = {
+                bodyHash: body.hash,
+                url: entry.url,
+                oauthAccountIdentity: entry.oauthAccountIdentity,
+                acceptedAt: restoredAcceptedAt,
+              }
             }
             // Replace a credited file with its signed, replayable body. Retire
             // legacy paths only after the private copy is durable.
             if (removedCredit || directory !== this.directory) {
               try {
-                const adopted = entry
+                const { bodyText: _, ...fields } = entry
+                const adopted = { ...fields, body, bodyHash: body.hash }
                 const migrate = async (assertOwned?: () => Promise<void>) => {
                   await this.writeEntry(adopted, assertOwned)
                   // The durable copy is authoritative; the old source must
@@ -1464,6 +1502,7 @@ export class CacheKeepStore {
             continue
           }
           const drop = async () => {
+            if (signal.aborted) return
             if (temp && !(await this.staleTemp(path))) return
             if (guard && !(await guard(key))) return
             if (release?.withCurrent) {
@@ -1488,6 +1527,7 @@ export class CacheKeepStore {
             await this.chain
           }
         } finally {
+          body?.release()
           await release?.()
         }
       }
@@ -1504,7 +1544,11 @@ export class CacheKeepStore {
 
   private async readRecordBytes(path: string) {
     const stat = await lstat(path)
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_RECORD_BYTES)
+    if (
+      !stat.isFile() ||
+      stat.isSymbolicLink() ||
+      stat.size > MAX_CACHE_KEEP_RECORD_BYTES
+    )
       return 'unsafe-file' as const
     const bytes = await readWindowsOwnerOnly(
       path,
@@ -1522,11 +1566,6 @@ export class CacheKeepStore {
     }
   }
 
-  private async inflateRecord(bytes: Buffer) {
-    const raw = await decompress(bytes, { maxOutputLength: MAX_RECORD_BYTES })
-    return raw.toString('utf8')
-  }
-
   private async hasNewerRecord(id: string, when: number) {
     const name = `${hash(id)}.json.gz`
     const bytes = await this.readRecordBytes(join(this.directory, name)).catch(
@@ -1537,7 +1576,7 @@ export class CacheKeepStore {
     if (!bytes || bytes === 'unsafe-file') return false
     try {
       const saved = JSON.parse(
-        await this.inflateRecord(bytes),
+        await inflateCacheKeepRecord(bytes),
       ) as SavedCacheKeepTarget
       const status = recordStatus(
         saved,
@@ -1559,17 +1598,18 @@ export class CacheKeepStore {
   }
 
   changed(target: Readonly<CacheKeepTarget>, realTurn = true) {
-    if (this.disabled) return
-    if (hasFallbackCreditInRequest(target.bodyText)) return
+    if (this.disabled) {
+      target.body.scheduleSeal(0)
+      return
+    }
+    if (target.body.hasFallbackCredit) return
     const entry = record(target, this.options.pluginVersion)
     if (realTurn) this.realTurn(entry.id)
     const previous = this.latest.get(entry.id)
     // A session restored after its release brings back the text that is saved.
-    const regained =
-      !realTurn && previous?.bodyText === '' && this.isCommitted(entry.id)
+    const regained = !realTurn && !previous?.body && this.isCommitted(entry.id)
     if (
       previous &&
-      (regained || previous.bodyText === entry.bodyText) &&
       previous.url === entry.url &&
       previous.oauthAccountIdentity === entry.oauthAccountIdentity &&
       previous.cacheExpiresAt === entry.cacheExpiresAt &&
@@ -1579,15 +1619,24 @@ export class CacheKeepStore {
       previous.lastTouchKind === entry.lastTouchKind &&
       JSON.stringify(previous.policyState) ===
         JSON.stringify(entry.policyState) &&
-      previous.isSubagent === entry.isSubagent
+      previous.isSubagent === entry.isSubagent &&
+      (regained ||
+        previous.body === entry.body ||
+        bodyHash(previous) === bodyHash(entry))
     ) {
       if (regained) {
-        this.latest.set(entry.id, entry)
+        this.remember(entry)
         this.committed.set(entry.id, entry)
+      } else if (previous.body !== entry.body) {
+        // A newly accepted identical request can have a different holder.
+        // Leave the queued snapshot current, but share the live holder.
+        const body = entry.body?.retain()
+        this.releaseBody(previous)
+        previous.body = body
       }
       return
     }
-    this.latest.set(entry.id, entry)
+    this.remember(entry)
     this.pending.set(entry.id, entry)
     if (this.timers.has(entry.id)) return
     // Coalesce nearby preparations into the latest body, including tool steps
@@ -1599,8 +1648,9 @@ export class CacheKeepStore {
         5000 -
         (this.options.now?.() ?? Date.now()),
     )
+    const { id } = entry
     const timer = (this.options.setTimeoutImpl ?? setTimeout)(
-      () => this.flush(entry.id),
+      () => this.flush(id),
       delay,
     )
     timer.unref?.()
@@ -1631,16 +1681,16 @@ export class CacheKeepStore {
    */
   async reserveWarm(
     target: Readonly<CacheKeepTarget>,
+    originalBodyText?: string,
   ): Promise<CacheKeepWarmReservation> {
-    if (hasFallbackCreditInRequest(target.bodyText))
-      return 'ownership-unverified'
+    if (target.body.hasFallbackCredit) return 'ownership-unverified'
     if (this.disabled) return this.memoryOnly || 'ownership-unverified'
     const entry = record(target, this.options.pluginVersion)
     const timer = this.timers.get(entry.id)
     if (timer) (this.options.clearTimeoutImpl ?? clearTimeout)(timer)
     this.timers.delete(entry.id)
     this.pending.delete(entry.id)
-    this.latest.set(entry.id, entry)
+    this.remember(entry)
     this.lastWrite.set(entry.id, this.options.now?.() ?? Date.now())
     const authority = this.writeAuthority(entry.id)
     const { signal } = this.writes
@@ -1648,7 +1698,13 @@ export class CacheKeepStore {
     this.chain = this.chain
       .then(async () => {
         if (signal.aborted || !(await this.directoryReady())) return
-        result = await this.persist(entry, authority, signal, true)
+        result = await this.persist(
+          entry,
+          authority,
+          signal,
+          true,
+          originalBodyText,
+        )
       })
       .catch(() => {
         if (!signal.aborted) this.writeFailed()
@@ -1666,10 +1722,11 @@ export class CacheKeepStore {
   }
 
   private async persist(
-    entry: SavedCacheKeepTarget,
+    entry: StoredTarget,
     authority: WriteAuthority,
     signal: AbortSignal,
     reopen = false,
+    originalBodyText?: string,
   ): Promise<CacheKeepWarmReservation> {
     const { id } = entry
     const { intent, external } = authority
@@ -1701,7 +1758,13 @@ export class CacheKeepStore {
       return 'not-owner'
     }
     const write = async (assertOwned?: () => Promise<void>) => {
-      if (!(await this.writeEntry(entry, assertOwned, canPublish))) return false
+      const written = await this.writeEntry(
+        entry,
+        assertOwned,
+        canPublish,
+        originalBodyText,
+      )
+      if (!written) return false
       this.committed.set(id, entry)
       return true
     }
@@ -1736,18 +1799,21 @@ export class CacheKeepStore {
   }
 
   private async writeEntry(
-    entry: SavedCacheKeepTarget,
+    entry: StoredTarget,
     assertOwned?: () => Promise<void>,
     stillLatest?: () => boolean,
+    originalBodyText?: string,
   ) {
+    const { body, bodyHash: _, ...fields } = entry
+    if (!body) return false
     const path = join(this.directory, `${hash(entry.id)}.json.gz`)
     const temp = `${path}.${randomUUID()}.tmp`
     try {
-      const safe = {
-        ...entry,
-        bodyText: sanitizedBody(await withoutFallbackCredit(entry.bodyText)),
-      }
-      const bytes = await compress(JSON.stringify(safe))
+      const { compressed, exact } = await encodeRecord(
+        fields,
+        originalBodyText ?? (await body.text()),
+      )
+      const bytes = await compressed
       if (stillLatest && !stillLatest()) return false
       if (!(await createWindowsOwnerOnly(temp, bytes, this.options.ownerOnly)))
         await writeFile(temp, bytes, { flag: 'wx', mode: 0o600 })
@@ -1763,7 +1829,13 @@ export class CacheKeepStore {
           return stillLatest && !stillLatest() ? 'skip' : 'publish'
         },
       )
-      return publication === 'published'
+      if (publication !== 'published') return false
+      if (entry.body === body) {
+        // Cleaning can change the body for disk, but must never change the
+        // exact request replayed by the live target.
+        void body.seal(exact ? bytes : undefined).catch(() => {})
+      }
+      return true
     } finally {
       await rm(temp, { force: true })
     }
@@ -1774,6 +1846,7 @@ export class CacheKeepStore {
     if (timer) (this.options.clearTimeoutImpl ?? clearTimeout)(timer)
     this.timers.delete(id)
     this.pending.delete(id)
+    this.releaseBody(this.latest.get(id))
     this.latest.delete(id)
     this.committed.delete(id)
     this.pendingRealClaims.delete(id)
@@ -1869,6 +1942,7 @@ export class CacheKeepStore {
       (this.options.clearTimeoutImpl ?? clearTimeout)(timer)
     this.timers.clear()
     this.pending.clear()
+    for (const entry of this.latest.values()) this.releaseBody(entry)
     this.latest.clear()
     this.committed.clear()
     this.pendingRealClaims.clear()

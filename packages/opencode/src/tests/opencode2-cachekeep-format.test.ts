@@ -6,6 +6,7 @@ import { gunzipSync, gzipSync } from 'node:zlib'
 import {
   type CacheKeepTarget,
   CacheKeepStore as CoreStore,
+  KeptBody,
 } from '@cortexkit/anthropic-auth-core'
 import { CacheKeepStore } from '../v2/cachekeep-store.ts'
 import { CacheKeepStore as ReleasedStore } from './fixtures/cachekeep-store-2.5.5.ts'
@@ -26,11 +27,13 @@ async function root() {
 }
 
 const now = 1_800_000_000_000
+const bodyText = JSON.stringify({ model: 'claude-opus-4-6', messages: [] })
 const target: CacheKeepTarget = {
   id: 'session-release-compatibility',
   url: 'https://api.anthropic.com/v1/messages',
   headers: { authorization: 'never-persist-this' },
-  bodyText: JSON.stringify({ model: 'claude-opus-4-6', messages: [] }),
+  body: new KeptBody(bodyText),
+  requestTtlMs: 0,
   bodyBytes: 0,
   cacheExpiresAt: now + 3_600_000,
   nextPrewarmAt: now + 3_300_000,
@@ -189,7 +192,7 @@ test.each(['live-target', 'no-lease'] as const)(
         guarded = true
         current.changed({
           ...expired,
-          bodyText: liveBody,
+          body: new KeptBody(liveBody),
           cacheExpiresAt: target.cacheExpiresAt + 3_600_000,
         })
         return undefined
@@ -262,7 +265,7 @@ test('OC2 v2.5.5 reads current records and the current reader reads v2.5.5 recor
     oldRead.push(entry.bodyText)
     return true
   })
-  expect(oldRead).toEqual([target.bodyText])
+  expect(oldRead).toEqual([bodyText])
 
   const updated = {
     ...target,
@@ -287,7 +290,7 @@ test('the shared writer produces byte-identical v2.5.5 gzip records', async () =
   })
   const released = new ReleasedStore({ storageId: 'oc2', root: await root() })
   shared.changed(target)
-  released.changed(target)
+  released.changed({ ...target, bodyText })
   await Promise.all([shared.drain(), released.drain()])
   const [name] = await readdir(shared.directory)
   expect(name).toBeDefined()
@@ -330,7 +333,7 @@ test('published Core 2.6.0 reader accepts format-one records with bounded policy
     expect.objectContaining({
       v: 1,
       id: target.id,
-      bodyText: target.bodyText,
+      bodyText,
       policyState,
     }),
   ])

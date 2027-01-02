@@ -35,6 +35,7 @@ const MAX_AGE_MS = 5 * 60_000
 const MAX_SESSIONS = 2048
 // Bound digest storage too: session count alone does not bound long histories.
 const MAX_MESSAGE_HASHES = 131_072
+const MESSAGE_HASH_BYTES = 32
 
 type Body = Record<string, unknown>
 export interface MessageThreadInput {
@@ -58,7 +59,8 @@ export interface MessageThreadSnapshot {
   fingerprint: string
   // One short digest per fixed field, to name the fields that changed.
   fixedFields: FixedFieldDigests
-  messages: string[]
+  // Consecutive raw SHA-256 digests, in request order.
+  messages: Uint8Array
   prefix: string
 }
 export interface MessageThreadAnchor extends MessageThreadSnapshot {
@@ -139,26 +141,25 @@ function normalizedReplyName(name: string): string {
 function replyToolNameResolver(
   input: Pick<MessageThreadInput, 'body' | 'replyToolNames'>,
 ): ReplyToolName {
-  let exact: Map<string, string | null> | undefined
-  let aliases: Map<string, string | null> | undefined
-  return (value) => {
-    if (typeof value !== 'string' || !value) return undefined
-    if (input.replyToolNames) {
-      const target = input.replyToolNames.get(value)
+  const supplied = input.replyToolNames
+  if (supplied)
+    return (value) => {
+      if (typeof value !== 'string' || !value) return undefined
+      const target = supplied.get(value)
       return typeof target === 'string' ? target : undefined
     }
-    if (!exact || !aliases) {
-      exact = new Map()
-      aliases = new Map()
-      const tools = Array.isArray(input.body.tools) ? input.body.tools : []
-      for (const [index, tool] of tools.entries()) {
-        if (!isBody(tool) || typeof tool.name !== 'string') continue
-        const name = normalizedReplyName(tool.name)
-        const target = `${index}:${name}`
-        exact.set(tool.name, exact.has(tool.name) ? null : target)
-        aliases.set(name, aliases.has(name) ? null : target)
-      }
-    }
+  const exact = new Map<string, string | null>()
+  const aliases = new Map<string, string | null>()
+  const tools = Array.isArray(input.body.tools) ? input.body.tools : []
+  for (const [index, tool] of tools.entries()) {
+    if (!isBody(tool) || typeof tool.name !== 'string') continue
+    const name = normalizedReplyName(tool.name)
+    const target = `${index}:${name}`
+    exact.set(tool.name, exact.has(tool.name) ? null : target)
+    aliases.set(name, aliases.has(name) ? null : target)
+  }
+  return (value) => {
+    if (typeof value !== 'string' || !value) return undefined
     const target = exact.has(value)
       ? exact.get(value)
       : aliases.get(normalizedReplyName(value))
@@ -870,17 +871,30 @@ export function messageThreadSnapshot(
   identity = hash([input.account, input.credential]),
   fixed = fixedThreadFields(input),
 ): MessageThreadSnapshot {
-  const messages = (
-    Array.isArray(input.body.messages) ? input.body.messages : []
-  ).map((message) => hash(canonicalValue(withoutMessageCache(message))))
+  const history = Array.isArray(input.body.messages) ? input.body.messages : []
+  const messages = new Uint8Array(history.length * MESSAGE_HASH_BYTES)
+  for (const [index, message] of history.entries()) {
+    const digest = createHash('sha256')
+      .update(JSON.stringify(canonicalValue(withoutMessageCache(message))))
+      .digest()
+    messages.set(digest, index * MESSAGE_HASH_BYTES)
+  }
   return {
     identity,
     accountIdentity: hash(input.account),
     credentialIdentity: hash(input.credential),
     ...fixed,
     messages,
-    prefix: hash(messages),
+    prefix: messageHistoryDigest(messages),
   }
+}
+
+function messageHistoryDigest(messages: Uint8Array) {
+  return createHash('sha256').update(messages).digest('hex')
+}
+
+function messageCount(snapshot?: MessageThreadSnapshot) {
+  return (snapshot?.messages.byteLength ?? 0) / MESSAGE_HASH_BYTES
 }
 
 function anchorMetadataBlocker(
@@ -903,17 +917,15 @@ function continuationBlocker(
   const blocker = anchorMetadataBlocker(anchor, identity, now)
   if (blocker) return blocker
   const messages = Array.isArray(input.body.messages) ? input.body.messages : []
-  if (messages.length < anchor.messages.length + 2) return 'too_few_messages'
-  if (messages[anchor.messages.length]?.role !== 'assistant')
-    return 'assistant_missing'
+  const count = messageCount(anchor)
+  if (messages.length < count + 2) return 'too_few_messages'
+  if (messages[count]?.role !== 'assistant') return 'assistant_missing'
   if (
-    messages
-      .slice(anchor.messages.length + 1)
-      .some((message) => message?.role === 'assistant')
+    messages.slice(count + 1).some((message) => message?.role === 'assistant')
   )
     return 'extra_assistant'
   const reply = assistantReply(
-    messages[anchor.messages.length],
+    messages[count],
     replyToolNameResolver(input),
   )?.digest()
   if (!reply) return 'reply_invalid'
@@ -931,14 +943,16 @@ export function decideMessageThread(
     continuationBlocker(anchor, input, snapshot.identity, now) ||
     !anchor ||
     anchor.fingerprint !== snapshot.fingerprint ||
-    hash(snapshot.messages.slice(0, anchor.messages.length)) !== anchor.prefix
+    messageHistoryDigest(
+      snapshot.messages.subarray(0, anchor.messages.byteLength),
+    ) !== anchor.prefix
   )
     return { type: 'create' }
   const messages = Array.isArray(input.body.messages) ? input.body.messages : []
   return {
     type: 'continue',
     previousMessageId: anchor.messageId,
-    deltaMessages: messages.slice(anchor.messages.length + 1),
+    deltaMessages: messages.slice(messageCount(anchor) + 1),
   }
 }
 
@@ -1326,8 +1340,7 @@ export class MessageThreadTracker {
       this.consumedAnchors.delete(session)
     if (disposition === 'session_deleted')
       this.#tailStore?.changed(session, undefined, false)
-    this.messageHashes -=
-      this.sessions.get(session)?.anchor?.messages.length ?? 0
+    this.messageHashes -= messageCount(this.sessions.get(session)?.anchor)
     this.sessions.delete(session)
     this.dispositions.delete(session)
     this.dispositions.set(session, disposition)
@@ -1406,6 +1419,7 @@ export class MessageThreadTracker {
     normalizeToolName: ReplyToolName
     complete: (facts: MessageThreadCompletion) => void
     fail: (disposition?: MessageThreadDisposition) => void
+    releaseContinuation: () => void
   } {
     const normalizeToolName = replyToolNameResolver(input)
     const anchor = this.sessions.get(input.session)?.anchor
@@ -1509,7 +1523,7 @@ export class MessageThreadTracker {
       const messages = input.body.messages
       if (Array.isArray(messages)) {
         const reply = assistantReply(
-          messages[anchor.messages.length],
+          messages[messageCount(anchor)],
           normalizeToolName,
           true,
         )
@@ -1548,15 +1562,26 @@ export class MessageThreadTracker {
     let accepted = false
     let body: Body | undefined
     const previousFixedCacheLayout = anchor?.fixedCacheLayout
+    const continued = decision.type === 'continue'
+    const { session, stateless, cacheSlot } = input
+    let replay: MessageThreadInput | undefined = input
+    // A continuation already hashed its history to prove it matches the
+    // anchor. Only a create needs the request graph to publish its next anchor.
+    const continuationSnapshot = continued ? snapshot : undefined
+    const continuationShortCache =
+      continued &&
+      (anchor?.shortCacheSent ||
+        (continueBody && sendsShortCache(continueBody)))
     const outgoingBody = (): Body => {
       if (continueBody) return continueBody
       if (body) return body
-      const full = tailResult?.body ?? input.body
+      if (!replay) throw new Error('Thread request body was released')
+      const full = tailResult?.body ?? replay.body
       body = {
         ...full,
         thread: { type: 'create' },
       }
-      if (input.stateless) delete body.thread
+      if (stateless) delete body.thread
       return body
     }
     return {
@@ -1569,9 +1594,21 @@ export class MessageThreadTracker {
       },
       normalizeToolName,
       fail,
+      releaseContinuation: () => {
+        if (!continued) return
+        replay = undefined
+        continueBody = undefined
+      },
       complete: (facts) => {
-        const current = this.sessions.get(input.session)
+        const current = this.sessions.get(session)
         if (current?.token !== token || current.anchor || accepted) return
+        const original = replay?.body
+        const tooManyMessages =
+          (continued
+            ? messageCount(continuationSnapshot)
+            : Array.isArray(original?.messages)
+              ? original.messages.length
+              : 0) > this.hashBudget
         if (
           !facts.messageId ||
           !facts.stopped ||
@@ -1580,8 +1617,7 @@ export class MessageThreadTracker {
           facts.refusal ||
           facts.fallback ||
           facts.rewritten ||
-          (Array.isArray(input.body.messages) &&
-            input.body.messages.length > this.hashBudget)
+          tooManyMessages
         ) {
           fail(
             facts.refusal || facts.stopReason === 'refusal'
@@ -1590,8 +1626,7 @@ export class MessageThreadTracker {
                 ? 'response_fallback'
                 : facts.rewritten
                   ? 'response_rewritten'
-                  : Array.isArray(input.body.messages) &&
-                      input.body.messages.length > this.hashBudget
+                  : tooManyMessages
                     ? 'evicted'
                     : 'invalid_completion',
           )
@@ -1599,7 +1634,7 @@ export class MessageThreadTracker {
         }
         const reply =
           facts.replyFingerprint == null
-            ? assistantReply(facts.reply, normalizeToolName, !input.stateless)
+            ? assistantReply(facts.reply, normalizeToolName, !stateless)
             : undefined
         const replyFingerprint = facts.replyFingerprint ?? reply?.digest()
         if (!replyFingerprint) {
@@ -1608,41 +1643,38 @@ export class MessageThreadTracker {
         }
         const completedAt = this.now()
         accepted = true
-        this.consumedAnchors.delete(input.session)
-        const sentInput = { ...input, body: tailResult?.body ?? input.body }
-        if (
-          decision.type === 'continue' ||
-          !input.stateless ||
-          oldTail?.hadThread
-        ) {
-          const continued = decision.type === 'continue'
+        this.consumedAnchors.delete(session)
+        const sentInput = replay &&
+          original && { ...replay, body: tailResult?.body ?? original }
+        if (continued || !stateless || oldTail?.hadThread) {
           const tail = continued
             ? oldTail?.tail
-            : fullCacheTail(sentInput, completedAt)
-          this.rememberFullTail(input.session, {
+            : sentInput && fullCacheTail(sentInput, completedAt)
+          this.rememberFullTail(session, {
             hadThread: true,
             continued,
             tail,
           })
         }
         if (this.#tailStore) {
-          const history = this.fullTails.get(input.session)
+          const history = this.fullTails.get(session)
           this.#tailStore.changed(
-            input.session,
+            session,
             history?.tail,
             history?.continued ?? false,
           )
         }
-        if (input.stateless) return
+        if (stateless) return
         // Compute a create request's history fingerprint after response completion.
         const completedSnapshot =
-          decision.type === 'create'
-            ? snapshot
+          continuationSnapshot ??
+          (sentInput &&
+            (snapshot
               ? { ...snapshot, ...fixedThreadFields(sentInput) }
-              : messageThreadSnapshot(sentInput, identity)
-            : (snapshot ?? messageThreadSnapshot(threadInput, identity))
-        this.messageHashes += completedSnapshot.messages.length
-        this.sessions.set(input.session, {
+              : messageThreadSnapshot(sentInput, identity)))
+        if (!completedSnapshot) return
+        this.messageHashes += messageCount(completedSnapshot)
+        this.sessions.set(session, {
           token,
           anchor: {
             ...completedSnapshot,
@@ -1650,15 +1682,15 @@ export class MessageThreadTracker {
             completedAt,
             replyFingerprint,
             replySummary: facts.replySummary ?? reply?.takeSummary(),
-            shortCacheSent:
-              (decision.type === 'continue' && anchor?.shortCacheSent) ||
-              sendsShortCache(outgoingBody()),
-            ...(input.cacheSlot
+            shortCacheSent: continued
+              ? continuationShortCache
+              : sendsShortCache(outgoingBody()),
+            ...(cacheSlot
               ? {
-                  fixedCacheLayout:
-                    decision.type === 'continue'
-                      ? previousFixedCacheLayout
-                      : fixedCacheLayout(tailResult?.body ?? input.body),
+                  fixedCacheLayout: continued
+                    ? previousFixedCacheLayout
+                    : original &&
+                      fixedCacheLayout(tailResult?.body ?? original),
                 }
               : {}),
           },
@@ -1797,38 +1829,67 @@ function placeContinueCache(body: Body, full: Body): void {
   // Fixed fields and the top-level automatic control keep their wire shape.
   const fixed = fixedCacheHolders(body)
   let remaining = Math.max(0, 4 - fixed.length - (body.cache_control ? 1 : 0))
-  const messages = structuredClone(body.messages) as Array<Body>
-  body.messages = messages
-  const last = messages.findLast((message) => message.role !== 'system')
-  const selected = new Set(contentCacheHolders(last?.content))
+  const messages = body.messages as Body[]
+  const lastIndex = messages.findLastIndex(
+    (message) => message.role !== 'system',
+  )
+  let lastContent = messages[lastIndex]?.content
+  const selected = new Set(contentCacheHolders(lastContent))
   const fullMessages = Array.isArray(full.messages)
     ? full.messages.filter(
         (message) => isBody(message) && message.role !== 'system',
       )
     : []
   const template =
-    contentCacheHolders(last?.content).at(-1)?.cache_control ??
+    [...selected].at(-1)?.cache_control ??
     messageCacheHolders(fullMessages).at(-1)?.cache_control
-  if (last && remaining > 0 && template && typeof last.content === 'string') {
-    last.content = [{ type: 'text', text: last.content }]
-  }
-  const lastBlock = Array.isArray(last?.content)
-    ? last.content.at(-1)
+  if (remaining > 0 && template && typeof lastContent === 'string')
+    lastContent = [{ type: 'text', text: lastContent }]
+  const lastBlock = Array.isArray(lastContent) ? lastContent.at(-1) : undefined
+  const lastControl = isBody(lastBlock)
+    ? (lastBlock.cache_control ?? template)
     : undefined
-  const cacheableLastBlock = isBody(lastBlock) ? lastBlock : undefined
-  const lastControl = cacheableLastBlock?.cache_control ?? template
-  let reserved: Body | undefined
   // System turn controls are never cache targets; automatic caching stays top-level.
-  if (cacheableLastBlock && lastControl && remaining > 0) {
-    cacheableLastBlock.cache_control = lastControl
-    reserved = cacheableLastBlock
-    remaining--
+  const reserveLast = Boolean(lastControl && remaining > 0)
+  if (reserveLast) remaining--
+
+  // Keep the replay graph unchanged. Copy only the ancestors of edited
+  // controls, not text, tool arguments, or unmodified content blocks.
+  function editContent(value: unknown, reserve = false): unknown {
+    if (!Array.isArray(value)) return value
+    let updated: unknown[] | undefined
+    value.forEach((block, index) => {
+      if (!isBody(block)) return
+      let next = block
+      if (reserve && index === value.length - 1) {
+        if (block.cache_control !== lastControl)
+          next = { ...block, cache_control: lastControl }
+      } else if (block.cache_control) {
+        if (selected.has(block) && remaining > 0) remaining--
+        else {
+          next = { ...block }
+          delete next.cache_control
+        }
+      }
+      if (block.type === 'tool_result') {
+        const content = editContent(block.content)
+        if (content !== block.content) next = { ...next, content }
+      }
+      if (next !== block) {
+        updated ??= value.slice()
+        updated[index] = next
+      }
+    })
+    return updated ?? value
   }
-  for (const holder of messageCacheHolders(messages)) {
-    if (holder === reserved) continue
-    if (selected.has(holder) && remaining > 0) remaining--
-    else delete holder.cache_control
-  }
+  body.messages = messages.map((message, index) => {
+    const last = index === lastIndex
+    const content = editContent(
+      last ? lastContent : message.content,
+      last && reserveLast,
+    )
+    return content === message.content ? message : { ...message, content }
+  })
 }
 
 function requestHeaderBetas(headers: Headers): string[] {
@@ -1967,20 +2028,26 @@ function serializedStateless(text: string, full: () => Body): string {
 
 export async function prepareMessageThreadRequest(
   tracker: MessageThreadTracker,
-  input: Omit<MessageThreadInput, 'body' | 'betas' | 'session'> & {
+  {
+    bodyText: requestBodyText,
+    parsedBody,
+    ...input
+  }: Omit<MessageThreadInput, 'body' | 'betas' | 'session'> & {
     session?: string
     bodyText: string
+    /** The parsed value of bodyText, if the caller already read it. */
+    parsedBody?: Body
     headers: Headers
     signal?: AbortSignal
   },
 ) {
   // Only the one physical retry carries the credit. Thread history, cache
   // annotations and the snapshot are prepared from the signed replayable view.
-  const credited = hasFallbackCreditInRequest(input.bodyText)
-  const fullText = credited
-    ? await withoutFallbackCredit(input.bodyText)
-    : input.bodyText
-  let full: Body | undefined
+  const credited = hasFallbackCreditInRequest(requestBodyText)
+  let fullText = credited
+    ? await withoutFallbackCredit(requestBodyText)
+    : requestBodyText
+  let full = credited ? undefined : parsedBody
   const fullBody = () => (full ??= JSON.parse(fullText) as Body)
   if (input.session) {
     const loading = tracker.loadFullTail(input.session)
@@ -2031,6 +2098,7 @@ export async function prepareMessageThreadRequest(
         complete: () => {},
         normalizeToolName: () => undefined,
         fail: ignoreThreadFailure,
+        releaseContinuation: () => {},
       }
   const failure = threadFailureState(prepared.fail)
   const fullOutgoing = () =>
@@ -2048,12 +2116,13 @@ export async function prepareMessageThreadRequest(
     credited
       ? JSON.stringify({
           ...JSON.parse(outgoing),
-          fallback_credit_token: JSON.parse(input.bodyText)
-            .fallback_credit_token,
+          fallback_credit_token:
+            JSON.parse(requestBodyText).fallback_credit_token,
         })
       : outgoing,
   )
   let recovered = false
+  let released = false
   let credential = input.credential
   const mayResend = async (
     rejected: Response,
@@ -2091,13 +2160,30 @@ export async function prepareMessageThreadRequest(
       return bodyText
     },
     fail: failure.fail,
-    observe: (response: Response) => {
+    observe: (response: Response, releaseReplay = false) => {
       if (
         !input.session ||
         (threading && disabledThreadAccounts.has(accountKey))
       ) {
         prepared.fail('account_disabled')
         return response
+      }
+      if (
+        releaseReplay &&
+        response.ok &&
+        prepared.decision.type === 'continue'
+      ) {
+        // HTTP thread recovery has finished. Refusal fallback, if enabled,
+        // owns the text it can still resend; thread tracking needs only hashes.
+        released = true
+        full = undefined
+        fullText = ''
+        bodyText = ''
+        prepared.releaseContinuation()
+        prepared.decision = {
+          ...prepared.decision,
+          deltaMessages: [],
+        }
       }
       return observeMessageThreadResponse(response, {
         fail: (disposition) =>
@@ -2122,7 +2208,7 @@ export async function prepareMessageThreadRequest(
       // At most one create and one stateless resend for thread errors.
       // A separate gzip rejection may replay a request uncompressed once,
       // then turns gzip off until process restart.
-      if (credited || !threading || recovered) return response
+      if (credited || !threading || recovered || released) return response
       const rejectedCreate =
         prepared.decision.type === 'create' &&
         (await isThreadCreateRejection(response))

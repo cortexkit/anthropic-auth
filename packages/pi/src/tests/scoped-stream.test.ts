@@ -3794,8 +3794,9 @@ test('Pi kept-login fallback logs only fixed fields and codes, never the vault e
   f.withholdCredential(routingWork.credential_id, undefined, failure)
   expect((await f.run(false, 1)).stopReason).toBe('stop')
 
-  // The withheld credential reached Pi's vault-unreachable handling, which
-  // logged a fixed class label rather than the exception text.
+  // The vault outage warning is scheduled with setImmediate so it does not
+  // delay the request. Let that callback run before inspecting the log.
+  await new Promise<void>((resolve) => setImmediate(resolve))
   const warnings = f.records.filter((record) => record.level === 'warn')
   expect(
     warnings.some(
@@ -8719,7 +8720,7 @@ for (const cacheKeepEnabled of [true, false]) {
     status = 201
     await (await send('accepted next step')).text()
     if (cacheKeepEnabled)
-      expect(keep.trackedRequest(sessionId)?.bodyText).toContain(
+      expect(await keep.trackedRequest(sessionId)?.body.text()).toContain(
         'accepted next step',
       )
     const nextExpiry = sessionCacheActivity.holdUntil(
@@ -10770,7 +10771,9 @@ for (const [transport, credentialSource] of [
     expect(stored).toBeDefined()
     expect(tracking).toHaveBeenCalledTimes(2)
     expect(stored?.cacheExpiresAt).toBeGreaterThan(Date.now() + 55 * 60_000)
-    const warm = await buildCacheKeepPrewarmBody(stored?.bodyText ?? '{}')
+    const warm = await buildCacheKeepPrewarmBody(
+      (await stored?.body.text()) ?? '{}',
+    )
     expect(warm.ok).toBe(true)
     const prewarm = JSON.parse(warm.ok ? warm.bodyText : '{}')
     expect(prewarm.thread).toBeUndefined()
@@ -11099,7 +11102,7 @@ test('Pi WebSocket relay tracks exactly once only after the real upstream 200', 
     expect(await finished).toContain('message_stop')
     expect(tracking).toHaveBeenCalledTimes(1)
     expect(keep.trackedCount()).toBe(1)
-    expect(keep.trackedRequest(sessionId)?.bodyText).toContain('Hello')
+    expect(await keep.trackedRequest(sessionId)?.body.text()).toContain('Hello')
   } finally {
     upstream.open()
     await finished

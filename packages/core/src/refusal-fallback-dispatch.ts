@@ -219,20 +219,24 @@ async function wrongModel(response: Response, requestHeaders: Headers) {
  */
 export function dispatchRefusalFallback(
   response: Response,
-  options: RefusalFallbackDispatchOptions,
+  { origin: sent, ...options }: RefusalFallbackDispatchOptions,
 ): Response {
-  const { bodyText, fullBodyText, headers } = options.origin
+  const { bodyText, fullBodyText, headers } = sent
   const originHeaders = new Headers(headers)
   const origin: RefusalFallbackBinding = Object.freeze({
-    url: options.origin.url,
-    accountId: options.origin.accountId,
-    credentialId: options.origin.credentialId,
+    url: sent.url,
+    accountId: sent.accountId,
+    credentialId: sent.credentialId,
   })
   const sourceBody = parseBody(bodyText)
   const sentModel =
     typeof sourceBody?.model === 'string'
       ? sourceBody.model
       : options.sourceModel
+  const thread = record(sourceBody?.thread)?.type
+  // Retain only the template that can be resent. If a refusal arrives later,
+  // parse it then rather than holding a full parsed body while streaming.
+  const baseText = thread === 'continue' ? fullBodyText : bodyText
   const billingContext = options.hostRequestId && {
     hostRequestId: options.hostRequestId,
     requestedModel: options.sourceModel,
@@ -306,10 +310,7 @@ export function dispatchRefusalFallback(
     refusal: RefusalFallbackStreamRefusal,
     signal: AbortSignal,
   ): Promise<RefusalFallbackStreamRetry> {
-    const thread = record(sourceBody?.thread)?.type
-    const baseText = thread === 'continue' ? fullBodyText : bodyText
-    const baseBody =
-      thread === 'continue' ? baseText && parseBody(baseText) : sourceBody
+    const baseBody = baseText && parseBody(baseText)
     if (!baseBody || !baseText || !Array.isArray(baseBody.messages))
       return { kind: 'none', reason: 'missing-full-body' }
 

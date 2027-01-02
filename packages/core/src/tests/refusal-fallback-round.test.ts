@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,6 +9,7 @@ import {
 import { CacheKeepManager } from '../cachekeep.ts'
 import { hasValidRequestBodySignature, signRequestBody } from '../cch.ts'
 import { dispatchRefusalFallback } from '../refusal-fallback-dispatch.ts'
+import { KeptBody } from '../kept-body.ts'
 import {
   estimateRefusalFallbackInput,
   refusalFallbackEstimateBase,
@@ -126,7 +127,7 @@ test('an idle round ends only past the last accepted primary step lifetime and a
   expect(events.at(-1)).toMatchObject({ kind: 'step_served', stepsLeft: 19 })
 })
 
-test.each([
+const returnReasons = [
   'count',
   'idle',
   'interrupted return then completion',
@@ -136,9 +137,19 @@ test.each([
   'restart in off mode',
   'restart with fallback-only thinking',
   'restart after a deferred round step',
-] as const)(
-  'the %s return restores the ordinary kept prefix marker without replacing the tail marker',
-  async (end) => {
+] as const
+
+test.each(
+  returnReasons.flatMap(
+    (end) =>
+      [
+        [end, 'text'],
+        [end, 'sealed'],
+      ] as const,
+  ),
+)(
+  'the %s return restores the kept prefix without replacing the tail marker (%s)',
+  async (end, representation) => {
     let now = 1
     const cache = { ...binding, accountIdentity: 'original' }
     const route = { ...oauth, cache }
@@ -151,6 +162,8 @@ test.each([
     const cacheKeep = new CacheKeepManager({
       loadStorage: async () => storage,
       now: () => now,
+      // Give the live-text cases time to flush thinking without sealing the body.
+      onTargetChanged: () => {},
     })
     const directory = await mkdtemp(join(tmpdir(), 'refusal-return-'))
     const thinkingStore = new RecoveryThinkingStore({ directory })
@@ -165,19 +178,24 @@ test.each([
       role: 'user',
       content: [{ type: 'text', text: 'more', cache_control: control }],
     }
+    const trackedInput = {
+      sessionId: 's',
+      ...cache,
+      storage,
+      oauthAccountId: cache.accountId,
+      oauthAccountIdentity: cache.accountIdentity,
+      cacheMode: 'hybrid',
+      headers: new Headers(),
+      bodyText: JSON.stringify({ ...body, messages: [first] }),
+    }
     try {
-      expect(
-        cacheKeep.track({
-          sessionId: 's',
-          ...cache,
-          storage,
-          oauthAccountId: cache.accountId,
-          oauthAccountIdentity: cache.accountIdentity,
-          cacheMode: 'hybrid',
-          headers: new Headers(),
-          bodyText: JSON.stringify({ ...body, messages: [first] }),
-        }).tracked,
-      ).toBe(true)
+      expect(cacheKeep.track(trackedInput).tracked).toBe(true)
+      const kept = cacheKeep.trackedRequest('s')!.body
+      if (representation === 'sealed') {
+        await kept.seal()
+        expect(kept.unsealedText()).toBeUndefined()
+        expect(cacheKeep.trackedReturnMarker('s')).toBeUndefined()
+      }
       const extended = {
         oauth: route,
         bodyText: JSON.stringify({ ...body, messages: [prompt, tail] }),
@@ -208,6 +226,20 @@ test.each([
           lifecycle?.onRetryFinished?.()
         }
         await thinkingStore.flush()
+        const restoredBody = new KeptBody(trackedInput.bodyText)
+        try {
+          if (representation === 'sealed') await restoredBody.seal()
+          const { cacheExpiresAt } = cacheKeep.trackedRequest('s')!
+          expect(
+            cacheKeep.track({
+              ...trackedInput,
+              restoredBody,
+              retained: { cacheExpiresAt, nextPrewarmAt: cacheExpiresAt },
+            }).tracked,
+          ).toBe(true)
+        } finally {
+          restoredBody.release()
+        }
         const restarted = fixture({
           ...options,
           thinkingStore: new RecoveryThinkingStore({ directory }),
@@ -237,7 +269,17 @@ test.each([
           )
         expect(restarted.events).toEqual([])
       } else {
+        const prepare = spyOn(cacheKeep, 'prepareTrackedReturnMarker')
+        const read = spyOn(kept, 'text')
         begin('retry', plan(extended))
+        expect(read).toHaveBeenCalledTimes(1)
+        if (end === 'idle' && representation === 'sealed') {
+          now += 300_001
+          expect(plan(extended)).not.toHaveProperty('sourceCacheMarkerRestored')
+        }
+        await prepare.mock.results[0]?.value
+        read.mockRestore()
+        prepare.mockRestore()
         const interrupted = end.startsWith('interrupted return')
         if (end === 'count') {
           for (let step = 0; step < 9; step++)
@@ -267,8 +309,8 @@ test.each([
       }
       expect(returned).toMatchObject({
         kind: 'source',
-        sourceCacheMarkerRestored: true,
       })
+      expect(returned).toHaveProperty('sourceCacheMarkerRestored', true)
       expect(JSON.parse(returned.bodyText).messages).toEqual(expectedMessages)
     } finally {
       cacheKeep.stop()
@@ -276,6 +318,40 @@ test.each([
     }
   },
 )
+
+test('a session without recorded recovery thinking does not read its kept request during load', async () => {
+  const storage = {
+    version: 1 as const,
+    accounts: [],
+    claudeCache: { enabled: true, mode: 'hybrid' as const },
+    cacheKeep: { enabled: true, always: true },
+  }
+  const cacheKeep = new CacheKeepManager({ loadStorage: async () => storage })
+  const { engine } = fixture({ cacheKeep })
+  try {
+    expect(
+      cacheKeep.track({
+        sessionId: 's',
+        url: binding.url,
+        headers: new Headers(),
+        storage,
+        cacheMode: 'hybrid',
+        bodyText: JSON.stringify(body),
+      }).tracked,
+    ).toBe(true)
+    const kept = cacheKeep.trackedRequest('s')!.body
+    await kept.seal()
+    const read = spyOn(kept, 'text')
+    try {
+      await engine.loadThinking('s')
+      expect(read).not.toHaveBeenCalled()
+    } finally {
+      read.mockRestore()
+    }
+  } finally {
+    cacheKeep.stop()
+  }
+})
 
 test.each(['deferred', 'released tool'] as const)(
   'a %s refusal retires the previous model target when it installs the round',

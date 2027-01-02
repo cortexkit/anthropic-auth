@@ -11,6 +11,7 @@ import {
   isCacheKeepWarmWait,
 } from '../cachekeep.ts'
 import { CacheKeepClaim, CacheKeepStore } from '../cachekeep-store.ts'
+import { KeptBody } from '../kept-body.ts'
 import type { SessionCachePolicy } from '../session-cache-policy.ts'
 
 const managers: CacheKeepManager[] = []
@@ -849,11 +850,12 @@ test('accepted round activity resets the warm budget and idle clock without touc
   await f.manager.tick()
   expect(f.sends).toBe(1)
   expect(f.target.policyState?.warmsSinceLastRealRequest).toBe(1)
+  const originalBody = await f.target.body.text()
   const original = structuredClone(f.target)
   f.advance(1_800_000)
   f.manager.recordRoundActivity(f.input.sessionId, route)
+  expect(await f.target.body.text()).toBe(originalBody)
   expect(f.target).toMatchObject({
-    bodyText: original.bodyText,
     lastTouchAt: original.lastTouchAt,
     cacheExpiresAt: original.cacheExpiresAt,
     nextPrewarmAt: original.nextPrewarmAt,
@@ -1361,7 +1363,7 @@ test.each(['ownership-unverified', 'not-owner'] as const)(
     function saveUsage() {
       expect(target.policyState?.warmsSinceLastRealRequest).toBe(24)
       expect(target.policyState?.pendingWarmCost).toBeGreaterThan(0)
-      f.manager.recordAcceptedUsage(target.id, target.bodyText, {
+      f.manager.recordAcceptedUsage(target.id, f.input.bodyText, {
         cache_read_input_tokens: 2000,
       })
     }
@@ -1477,4 +1479,82 @@ test('accepted JSON body and known usage persist together while duplicate observ
     { prefixTokens: 1_100, inputTokens: 91_100 },
     { prefixTokens: 1_101, inputTokens: 91_101 },
   ])
+})
+
+test('reply usage checks the current request without hashing live text or a different length', async () => {
+  let target: Readonly<CacheKeepTarget> | undefined
+  const f = plannedFixture({
+    onTargetChanged: (entry) => {
+      target = entry
+    },
+  })
+  const usage = { cache_read_input_tokens: 1000 }
+  const old = f.input.bodyText
+  const current = `${old} `
+  expect(f.track().tracked).toBe(true)
+  expect(f.track({ bodyText: current }).tracked).toBe(true)
+  const kept = f.manager.trackedRequest(f.input.sessionId)!.body
+  const hashing = spyOn(KeptBody, 'hashText')
+  try {
+    f.manager.recordAcceptedUsage(f.input.sessionId, old, usage)
+    expect(target?.policyState?.prefixTokens).toBeUndefined()
+    f.manager.recordAcceptedUsage(f.input.sessionId, current, usage)
+    expect(target?.policyState?.prefixTokens).toBe(1000)
+    expect(hashing).not.toHaveBeenCalled()
+    await kept.seal()
+    hashing.mockClear()
+    const sealedUsage = { cache_read_input_tokens: 2000 }
+    f.manager.recordAcceptedUsage(f.input.sessionId, old, sealedUsage)
+    expect(hashing).not.toHaveBeenCalled()
+    f.manager.recordAcceptedUsage(f.input.sessionId, `${old}\n`, sealedUsage)
+    expect(target?.policyState?.prefixTokens).toBe(1000)
+    f.manager.recordAcceptedUsage(f.input.sessionId, current, sealedUsage)
+    expect(target?.policyState?.prefixTokens).toBe(2000)
+    expect(hashing.mock.calls).toEqual([[`${old}\n`], [current]])
+  } finally {
+    hashing.mockRestore()
+  }
+})
+
+test('a persistent warm reads its sealed body once and saves the original text', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cachekeep-warm-read-'))
+  const store = new CacheKeepStore({
+    root,
+    storageId: 'warm',
+    pluginVersion: 'test',
+  })
+  const f = plannedFixture(
+    {
+      prepareBody: (text) => `${text}\n`,
+      onTargetChanged: (target) => store.changed(target),
+      reserveWarm: store.reserveWarm.bind(store),
+    },
+    { ttl: 'long', keep_warm: 'always' },
+  )
+  try {
+    expect(
+      f.track({ acceptedUsage: { cache_read_input_tokens: 1000 } }).tracked,
+    ).toBe(true)
+    const body = f.manager.trackedRequest(f.input.sessionId)!.body
+    await store.drain()
+    expect(body.unsealedText()).toBeUndefined()
+    const read = spyOn(body, 'text')
+    try {
+      f.advance(3_570_000)
+      await f.manager.tick()
+      expect(read).toHaveBeenCalledTimes(1)
+      const [name] = await readdir(store.directory)
+      const saved = JSON.parse(
+        gunzipSync(await readFile(join(store.directory, name!))).toString(),
+      )
+      expect(saved.policyState.warmsSinceLastRealRequest).toBe(1)
+      expect(saved.bodyText).toBe(f.input.bodyText)
+    } finally {
+      read.mockRestore()
+    }
+  } finally {
+    store.abandonWrites()
+    await store.drain()
+    await rm(root, { recursive: true, force: true })
+  }
 })

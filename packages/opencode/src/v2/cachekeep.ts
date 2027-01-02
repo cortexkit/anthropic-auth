@@ -120,8 +120,7 @@ interface CacheKeepLease {
   readonly send: (
     target: CacheKeepTarget,
     warm: Request,
-    deadline?: AbortSignal,
-    onResponseHeaders?: () => void,
+    warmAttempt: CacheKeepPrewarmAttempt,
   ) => Promise<Response>
   /** Sends this lease started; its disposal waits for them to settle. */
   readonly inflight: Set<Promise<unknown>>
@@ -260,8 +259,10 @@ function createSharedCacheKeep(
       manager.releaseTarget(id)
     },
   })
-  const reserveRestartWarm = (target: Readonly<CacheKeepTarget>) =>
-    persistence.reserveWarm(target)
+  const reserveRestartWarm = (
+    target: Readonly<CacheKeepTarget>,
+    originalBodyText?: string,
+  ) => persistence.reserveWarm(target, originalBodyText)
   const registry = new CacheKeepSessionRegistry({
     ...getCacheKeepRegistryDirectories('opencode', options.registryDirectory),
     now: options.now,
@@ -300,9 +301,9 @@ function createSharedCacheKeep(
     setTimeoutImpl: options.setTimeoutImpl,
     clearTimeoutImpl: options.clearTimeoutImpl,
     reserveWarm: reserveRestartWarm,
-    settleWarm: (target) =>
+    settleWarm: (target, originalBodyText) =>
       manager.isCurrentTarget(target)
-        ? reserveRestartWarm(target)
+        ? reserveRestartWarm(target, originalBodyText)
         : Promise.resolve(false),
     deferWarmReservation: true,
     responseTtlMs: (response) => warmResponseLifetimes.get(response),
@@ -358,8 +359,7 @@ function createSharedCacheKeep(
       const sending = entry.lease.send(
         entry.target,
         request as Request,
-        entry.attempt.signal,
-        entry.attempt.onResponseHeaders,
+        entry.attempt,
       )
       const settled = sending.then(
         () => {},
@@ -449,6 +449,7 @@ function createSharedCacheKeep(
               (hash) => committed.has(hash),
             )
           }
+          manager.compactTrackedBodies()
           logger.debug('cachekeep', 'cachekeep claims released', {
             keeperId,
             ...released,
@@ -480,7 +481,7 @@ function createSharedCacheKeep(
         let overdue = 0
         await shared.persistence.load(
           now,
-          (entry, acceptedAt) => {
+          (entry, acceptedAt, restoredBody) => {
             // Disposal may race startup. Leave the file for the next live lease.
             const hash = sessionHash(entry.id)
             if (!leases.size || removed.has(hash)) return undefined
@@ -534,7 +535,7 @@ function createSharedCacheKeep(
               return 'invalid'
             // Saved sessions can fill spare capacity, but are not new user
             // turns. Leave overflow on disk for another lease to pick up.
-            if (!manager.hasRoomForRestore(entry.bodyText)) {
+            if (!manager.hasRoomForRestore(restoredBody.bytes)) {
               logRestoreSkip(hash, 'no_room')
               return undefined
             }
@@ -547,6 +548,7 @@ function createSharedCacheKeep(
               url: entry.url,
               headers: new Headers(),
               bodyText: entry.bodyText,
+              restoredBody,
               storage: snapshot.policyStorage,
               cacheMode: 'hybrid',
               oauthAccountId: account.id,
@@ -727,9 +729,9 @@ export function createNativeCacheKeep(
   const send = async (
     target: CacheKeepTarget,
     warm: Request,
-    deadline?: AbortSignal,
-    onResponseHeaders?: () => void,
+    warmAttempt: CacheKeepPrewarmAttempt,
   ) => {
+    const { signal: deadline, onResponseHeaders, reserveDispatch } = warmAttempt
     const signal = deadline
       ? AbortSignal.any([abort.signal, deadline])
       : abort.signal
@@ -877,10 +879,8 @@ export function createNativeCacheKeep(
       const snapshot = await runtime.read()
       dispatchStorage = snapshot.policyStorage
       const sessionId = target.policyState?.ownerSessionId ?? target.id
-      const sessionBody = manager.trackedRequest(sessionId)?.bodyText
-      const modelId = sessionBody
-        ? (JSON.parse(sessionBody) as { model?: string }).model
-        : body.model
+      const sessionTarget = manager.trackedRequest(sessionId)
+      const modelId = sessionTarget ? sessionTarget.modelId : body.model
       const routed = manager.trackedRequest(target.id)
         ? source.peekAccount?.(sessionId, modelId, snapshot)
         : undefined
@@ -938,17 +938,16 @@ export function createNativeCacheKeep(
         throw new CacheKeepPrewarmError('authorization', undefined)
       if (parent && !isCacheKeepSubagentsEnabled(dispatchStorage))
         throw new CacheKeepWarmRefusal('subagents-disabled')
-      const physical = await manager.reserveWarmDispatch(
-        target,
-        async () => {
-          await requireCatalogTrust()
-          signal.throwIfAborted()
-          source.assertBackgroundHandoff?.(provenance)
-          stage = 'send'
-          return (options.fetch ?? fetch)(request)
-        },
-        signal,
-      )
+      const dispatch = async () => {
+        await requireCatalogTrust()
+        signal.throwIfAborted()
+        source.assertBackgroundHandoff?.(provenance)
+        stage = 'send'
+        return (options.fetch ?? fetch)(request)
+      }
+      const physical = reserveDispatch
+        ? await reserveDispatch(dispatch, signal)
+        : await manager.reserveWarmDispatch(target, dispatch, signal)
       try {
         onResponseHeaders?.()
       } catch {}
@@ -1318,7 +1317,10 @@ export function createNativeCacheKeep(
           await closeCacheKeepInTime(work, async () => {
             // Sessions that were not saved stay in the keeper's memory, for a
             // later instance in this process.
-            if (owner.leases.size === 0) owner.persistence.abandonWrites()
+            if (owner.leases.size === 0) {
+              owner.persistence.abandonWrites()
+              owner.manager.compactTrackedBodies()
+            }
             await work
           })
         } finally {

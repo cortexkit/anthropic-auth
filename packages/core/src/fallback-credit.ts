@@ -286,11 +286,18 @@ function parseJson(text: string): unknown {
  */
 export function protectFallbackCreditResponse(
   response: Response,
-  options: ResponseOptions,
+  {
+    requestBodyText,
+    requestHeaders,
+    maxPendingBytes,
+    framing,
+    onRefusalCredit,
+    relayMessages,
+  }: ResponseOptions,
 ): Response {
-  const request = creditRequestBody(options.requestBodyText ?? '')
+  const request = creditRequestBody(requestBodyText ?? '')
   const sentCredit = request?.[CREDIT_FIELD]
-  const betas = options.requestHeaders.get('anthropic-beta')?.split(',')
+  const betas = requestHeaders.get('anthropic-beta')?.split(',')
   if (
     !request &&
     !betas?.some((beta) => beta.trim() === SERVER_SIDE_FALLBACK_BETA)
@@ -299,7 +306,7 @@ export function protectFallbackCreditResponse(
   if (!response.body && !genuineCredit(sentCredit)) return response
 
   const maxBytes = Math.min(
-    checkedLimit(options.maxPendingBytes ?? DEFAULT_SSE_MAX_FRAME_BYTES),
+    checkedLimit(maxPendingBytes ?? DEFAULT_SSE_MAX_FRAME_BYTES),
     DEFAULT_SSE_MAX_FRAME_BYTES,
   )
   const credits = new Set<string>()
@@ -327,7 +334,7 @@ export function protectFallbackCreditResponse(
   const sse =
     /text\/event-stream/i.test(contentType) ||
     (response.ok &&
-      options.framing === 'event-stream' &&
+      framing === 'event-stream' &&
       !/\bjson\b/i.test(contentType))
   const framer = sse ? createSseFramer({ maxFrameBytes: maxBytes }) : undefined
   let streamStart = true
@@ -355,7 +362,7 @@ export function protectFallbackCreditResponse(
         genuineCredit(credit)
       ) {
         captured = true
-        options.onRefusalCredit?.(credit)
+        onRefusalCredit?.(credit)
       }
     } else if (event !== 'error') {
       // A malformed data line cannot be inspected for a credit field.
@@ -402,7 +409,7 @@ export function protectFallbackCreditResponse(
           try {
             return await reader.read()
           } catch (error) {
-            const failure = lostConnection(error, options.relayMessages)
+            const failure = lostConnection(error, relayMessages)
             if (failure && hasWholeReply())
               return { done: true as const, value: undefined }
             lost = failure

@@ -314,8 +314,13 @@ export async function encodeGzipRequestBody(
   random: () => number = Math.random,
 ): Promise<Uint8Array> {
   const text = resetBillingHeaderCCH(identityBody) + requestGzipPadding(random)
+  const buffer = await gzipAsync(Buffer.from(text, 'utf8'), {
+    level: GZIP_LEVEL,
+  })
   const compressed = new Uint8Array(
-    await gzipAsync(Buffer.from(text, 'utf8'), { level: GZIP_LEVEL }),
+    buffer.buffer,
+    buffer.byteOffset,
+    buffer.byteLength,
   )
   // zlib writes OS byte 3 (Unix); Claude Code's runtime writes 255 (unknown)
   // for ordinary bodies. The OS byte is outside the CRC.

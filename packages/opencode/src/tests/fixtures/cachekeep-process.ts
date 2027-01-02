@@ -74,8 +74,8 @@ export async function openKeeper(
       loadStorage: async () => storage,
       onTargetChanged: (target) => lease.changed(target),
       onTargetRemoved: (_id, target) => lease.removed(target),
-      reserveWarm: (target) => lease.reserve(target),
-      settleWarm: (target) => lease.settle(target),
+      reserveWarm: (target, text) => lease.reserve(target, text),
+      settleWarm: (target, text) => lease.settle(target, text),
       fetchImpl,
     })
     const lease = adoptCacheKeepRestart(storageId, {
@@ -86,7 +86,7 @@ export async function openKeeper(
     })
     await lease.restore()
     const stores = (globalThis as Record<symbol, unknown>)[
-      Symbol.for('cortexkit.anthropic-auth.opencode1.cachekeep-restore')
+      Symbol.for('cortexkit.anthropic-auth.opencode1.cachekeep-restore.v2')
     ] as Map<string, { store: CacheKeepStore }>
     const store = stores.get(storageId)?.store
     if (!store) throw new Error('OpenCode 1 did not open a restart store')

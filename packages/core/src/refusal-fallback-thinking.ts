@@ -304,24 +304,33 @@ export class RecoveryThinkingStore {
     this.ownerOnly = options.ownerOnly
   }
 
-  /** Wait for the first disk record, but do not block a request indefinitely. */
-  async loadSession(sessionId: string): Promise<void> {
-    if (!this.directory) return
-    const record = this.session(sessionId)
-    if (record.ready) return
+  /** Read the first disk record and finish optional preparation within one wait. */
+  async loadSession(
+    sessionId: string,
+    prepare?: (signal: AbortSignal) => Promise<void>,
+  ): Promise<void> {
+    const record = this.directory ? this.session(sessionId) : undefined
+    if (!prepare && (!record || record.ready)) return
+    const deadline = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([
-        record.loading,
+        (async () => {
+          if (record && !record.ready) await record.loading
+          if (!deadline.signal.aborted) await prepare?.(deadline.signal)
+        })(),
         new Promise<void>((resolve) => {
           timer = setTimeout(() => {
-            record.ready = true
-            if (!this.warnedTimeout) {
-              this.warnedTimeout = true
-              logger.warn(
-                'fable-fallback',
-                'recovery thinking record read timed out; sending without it',
-              )
+            deadline.abort()
+            if (record && !record.ready) {
+              record.ready = true
+              if (!this.warnedTimeout) {
+                this.warnedTimeout = true
+                logger.warn(
+                  'fable-fallback',
+                  'recovery thinking record read timed out; sending without it',
+                )
+              }
             }
             resolve()
           }, READ_GRACE_MS)
@@ -330,6 +339,11 @@ export class RecoveryThinkingStore {
     } finally {
       clearTimeout(timer)
     }
+  }
+
+  hasDigests(sessionId: string): boolean {
+    const record = this.sessions.get(sessionId) ?? this.unwritten.get(sessionId)
+    return !!record?.families.size
   }
 
   peek(

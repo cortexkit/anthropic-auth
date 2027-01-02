@@ -21,7 +21,9 @@ const RESTORE_SPACING_MS = 3000
 // Plugin versions loaded in one OpenCode 1 process share the live store through
 // this globalThis slot. Keep store method signatures (such as removed())
 // compatible across releases, or use a new slot key.
-const SLOT = Symbol.for('cortexkit.anthropic-auth.opencode1.cachekeep-restore')
+const SLOT = Symbol.for(
+  'cortexkit.anthropic-auth.opencode1.cachekeep-restore.v2',
+)
 
 type Lease = {
   manager: CacheKeepManager
@@ -98,7 +100,7 @@ function restore(shared: Shared): Promise<void> {
 
     await shared.store.load(
       now,
-      (entry, acceptedAt) => {
+      (entry, acceptedAt, restoredBody) => {
         const hash = sessionHash(entry.id)
         if (!mayRestore(hash)) return undefined
         if (entry.cacheExpiresAt <= lease.now()) return 'expired'
@@ -124,6 +126,7 @@ function restore(shared: Shared): Promise<void> {
           url: entry.url,
           headers: new Headers(),
           bodyText: entry.bodyText,
+          restoredBody,
           storage: snapshot.policyStorage,
           cacheMode: 'hybrid',
           oauthAccountId: account.id,
@@ -197,12 +200,15 @@ export function adoptCacheKeepRestart(storageId: string, lease: Lease) {
       ? { ...target, oauthAccountIdentity: credential }
       : undefined
   }
-  const reserve = (target: Readonly<CacheKeepTarget>) => {
+  const reserve = (
+    target: Readonly<CacheKeepTarget>,
+    originalBodyText?: string,
+  ) => {
     const entry = persisted(target)
     if (!entry) return Promise.resolve(true)
     if (!active() || shared.owners.get(sessionHash(entry.id)) !== lease)
       return Promise.resolve(false)
-    return shared.store.reserveWarm(entry)
+    return shared.store.reserveWarm(entry, originalBodyText)
   }
 
   return {
@@ -244,9 +250,9 @@ export function adoptCacheKeepRestart(storageId: string, lease: Lease) {
       else shared.store.removed(id, true, acceptedAt)
     },
     reserve,
-    settle: (target: Readonly<CacheKeepTarget>) =>
+    settle: (target: Readonly<CacheKeepTarget>, originalBodyText?: string) =>
       lease.manager.isCurrentTarget(target)
-        ? reserve(target)
+        ? reserve(target, originalBodyText)
         : Promise.resolve(false),
     async stagger(target: Readonly<CacheKeepTarget>, signal?: AbortSignal) {
       if (!shared.restored.delete(sessionHash(target.id))) return

@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { type CacheChain, messageThreadCacheChain } from '../cache-chain.ts'
 import { buildCacheKeepPrewarmBody, CacheKeepManager } from '../cachekeep.ts'
 import { signRequestBody } from '../cch.ts'
@@ -17,6 +18,7 @@ import {
   type MessageThreadDisposition,
   type MessageThreadInput,
   MessageThreadTracker,
+  messageThreadSnapshot,
   observeMessageThreadResponse,
   prepareMessageThreadRequest,
 } from '../message-threads.ts'
@@ -44,6 +46,17 @@ function input(): MessageThreadInput {
 }
 const assistant = { role: 'assistant', content: 'answer' }
 const next = { role: 'user', content: 'two' }
+
+test('thread history stores one packed SHA-256 digest per message', () => {
+  const { messages } = messageThreadSnapshot(advance(input()))
+  expect(messages).toBeInstanceOf(Uint8Array)
+  expect(messages.byteLength).toBe(3 * 32)
+  expect(messages.subarray(0, 32)).toEqual(
+    Uint8Array.from(
+      createHash('sha256').update('{"content":"one","role":"user"}').digest(),
+    ),
+  )
+})
 
 test('a credited thread send keeps the token only in its signed physical body', async () => {
   const seen: string[] = []
@@ -1107,7 +1120,9 @@ test('prewarm strips create threads, refuses deltas and ends a target refused fo
     { type: 'continue', previous_message_id: 'msg_previous' },
   ]) {
     expect(keep.track(request).tracked).toBe(true)
-    expect(keep.trackedRequest('cache-thread')?.bodyText).toBe(request.bodyText)
+    expect(await keep.trackedRequest('cache-thread')?.body.text()).toBe(
+      request.bodyText,
+    )
     expect(
       keep.track({ ...request, bodyText: JSON.stringify({ ...body, thread }) })
         .tracked,

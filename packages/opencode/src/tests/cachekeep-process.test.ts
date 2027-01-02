@@ -10,6 +10,7 @@ import {
   CacheKeepStore,
   type CacheKeepTarget,
   cacheKeepStoreDirectory,
+  type KeptBody,
   StickySessionRouter,
   sessionCacheActivity,
 } from '@cortexkit/anthropic-auth-core'
@@ -505,11 +506,11 @@ test('OpenCode 1 gives up its claim and stops saving after a close that ran out 
     expect(await child().online).toEqual({ tracked: 1, sent: 0 })
   }))
 
-const heldTexts = ({ store }: Awaited<ReturnType<typeof openKeeper>>) =>
+const heldBodies = ({ store }: Awaited<ReturnType<typeof openKeeper>>) =>
   (['latest', 'committed'] as const).flatMap((name) =>
-    [
-      ...(Reflect.get(store, name) as Map<string, { bodyText: string }>),
-    ].flatMap(([, { bodyText }]) => (bodyText ? [bodyText] : [])),
+    [...(Reflect.get(store, name) as Map<string, { body?: KeptBody }>)].flatMap(
+      ([, { body }]) => (body ? [body] : []),
+    ),
   )
 
 test.each(['opencode1', 'opencode2'] as const)(
@@ -518,12 +519,14 @@ test.each(['opencode1', 'opencode2'] as const)(
     withRestoredOwner(host, async ({ owner, start, saved }) => {
       await owner.prepare('Last turn')
       await owner.store.drain()
-      expect(heldTexts(owner).join()).toContain('Last turn')
+      const body = owner.manager.trackedRequest(SESSION)!.body
+      expect(heldBodies(owner)).toContain(body)
+      expect(body.unsealedText()).toBeUndefined()
       await owner.dispose()
-      expect(heldTexts(owner)).toEqual([])
+      expect(heldBodies(owner)).toEqual([])
 
       const next = await start()
-      expect(next.manager.trackedRequest(SESSION)?.bodyText).toContain(
+      expect(await next.manager.trackedRequest(SESSION)?.body.text()).toContain(
         'Last turn',
       )
       expect((await saved())[0]).toContain('Last turn')

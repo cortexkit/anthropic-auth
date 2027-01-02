@@ -66,8 +66,8 @@ let dumpEnabled = false
 let nextDumpId = 0
 let lastDumpSweepAt = 0
 
-const DIRECT_DUMP_PREVIOUS_BODY_LIMIT = 100
-const directDumpPreviousBodies = new Map<string, string>()
+const DIRECT_DUMP_PREVIOUS_PATH_LIMIT = 100
+const directDumpPreviousPaths = new Map<string, string>()
 
 export type DumpCommandAction =
   | { type: 'status' }
@@ -95,7 +95,7 @@ export function resetDumpState() {
   dumpEnabled = false
   nextDumpId = 0
   lastDumpSweepAt = 0
-  directDumpPreviousBodies.clear()
+  directDumpPreviousPaths.clear()
 }
 
 export function getDumpDirectory() {
@@ -557,15 +557,23 @@ async function loadLatestDumpBody(input: {
   return undefined
 }
 
-function rememberDirectDumpBody(key: string, bodyText: string) {
-  if (!directDumpPreviousBodies.has(key)) {
-    while (directDumpPreviousBodies.size >= DIRECT_DUMP_PREVIOUS_BODY_LIMIT) {
-      const oldest = directDumpPreviousBodies.keys().next().value
+function rememberDirectDumpPath(key: string, path: string) {
+  if (!directDumpPreviousPaths.has(key)) {
+    while (directDumpPreviousPaths.size >= DIRECT_DUMP_PREVIOUS_PATH_LIMIT) {
+      const oldest = directDumpPreviousPaths.keys().next().value
       if (oldest === undefined) break
-      directDumpPreviousBodies.delete(oldest)
+      directDumpPreviousPaths.delete(oldest)
     }
   }
-  directDumpPreviousBodies.set(key, bodyText)
+  directDumpPreviousPaths.set(key, path)
+}
+
+async function readDirectDumpBaseline(path: string) {
+  try {
+    if ((await lstat(path)).isFile()) return await readFile(path, 'utf8')
+  } catch {
+    // The sweep can remove a dump before another request needs its baseline.
+  }
 }
 
 function headersToRecord(headers: DumpHeaders | undefined) {
@@ -702,6 +710,7 @@ async function dumpRequest(input: {
   bodyText: string
   diffBaseline?: false
   signals?: readonly AbortSignal[]
+  previousBodyPath?: string
   previousBodyText?: string
   directPreviousKey?: string
   payload?: unknown
@@ -758,7 +767,9 @@ async function dumpRequest(input: {
     const previousBodyText =
       input.diffBaseline === false
         ? undefined
-        : (input.previousBodyText ?? (await loadLatestDumpBody(input)))
+        : input.previousBodyPath
+          ? await readDirectDumpBaseline(input.previousBodyPath)
+          : (input.previousBodyText ?? (await loadLatestDumpBody(input)))
     const bodySummary = bodyStructureSummary(bodyText)
     const metadata = {
       thread: 'thread' in bodySummary ? bodySummary.thread : undefined,
@@ -816,7 +827,7 @@ async function dumpRequest(input: {
       await Promise.all(writes)
     }
     if (input.directPreviousKey !== undefined)
-      rememberDirectDumpBody(input.directPreviousKey, bodyText)
+      rememberDirectDumpPath(input.directPreviousKey, files.body)
     scheduleDumpSweep(dumpDir, Object.values(files))
 
     relayLog(
@@ -851,10 +862,10 @@ export async function dumpDirectRequest(input: {
   if (!dumpEnabled) return null
   const previousKey =
     input.diffBaseline === false ? undefined : directDumpPreviousKey(input)
-  const previousBodyText =
+  const previousBodyPath =
     previousKey === undefined
       ? undefined
-      : directDumpPreviousBodies.get(previousKey)
+      : directDumpPreviousPaths.get(previousKey)
   return dumpRequest({
     affinity: input.affinity,
     transport: 'direct',
@@ -864,7 +875,7 @@ export async function dumpDirectRequest(input: {
     bodyText: input.bodyText,
     diffBaseline: input.diffBaseline,
     signals: input.signals,
-    previousBodyText,
+    previousBodyPath,
     directPreviousKey: previousKey,
     request: {
       url: input.url,

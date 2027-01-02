@@ -34,6 +34,7 @@ import {
   withoutFallbackCredit,
 } from './fallback-credit.ts'
 import { claudeGatewaySecretValues } from './gateway.ts'
+import { CACHE_KEEP_MAX_BODY_BYTES, KeptBody } from './kept-body.ts'
 import { logger } from './logger.ts'
 import { getClaudeModelCatalogue } from './model-capabilities.ts'
 import {
@@ -46,10 +47,12 @@ import {
   type ProviderErrorSummary,
   summarizePrewarmProviderError,
 } from './provider-error.ts'
+import { refusalFallbackReturnMarker } from './refusal-fallback-return-marker.ts'
 import { sanitizeClaudeCodeRequestBody } from './server-fallback.ts'
 import { stripServerFallbackUsageMarkers } from './server-fallback-usage.ts'
 import { sessionCacheActivity } from './session-cache-activity.ts'
 import {
+  forgetRequestCacheLifetime,
   isSessionCacheWarmStopReason,
   readSessionCachePolicy,
   readSessionToolWait,
@@ -75,7 +78,7 @@ function replayPrewarmLeadMs(ttlMs: number, planned: boolean): number {
 export const CACHE_KEEP_TICK_MS = 60_000
 export const CACHE_KEEP_EXTENDED_TTL_BETA = 'extended-cache-ttl-2025-04-11'
 export const CACHE_KEEP_MAX_TARGETS = 32
-export const CACHE_KEEP_MAX_BODY_BYTES = 64 * 1024 * 1024
+export { CACHE_KEEP_MAX_BODY_BYTES, KeptBody }
 export const CACHE_KEEP_PREWARM_TIMEOUT_MS = 30_000
 export const CACHE_KEEP_RETRY_BASE_MS = 60_000
 export const CACHE_KEEP_RETRY_MAX_MS = 15 * 60_000
@@ -436,8 +439,10 @@ export type CacheKeepTarget = {
   id: string
   url: string
   headers: Record<string, string>
-  bodyText: string
+  body: KeptBody
   bodyBytes: number
+  modelId?: string
+  requestTtlMs: number
   cacheExpiresAt: number
   nextPrewarmAt: number
   consecutiveFailures: number
@@ -451,6 +456,23 @@ export type CacheKeepTarget = {
   policyState?: CacheKeepPolicyState
 } & Pick<CacheKeepTrackedSession, 'ttlMs' | 'lastTouchAt' | 'lastTouchKind'>
 
+// Authorization and billing can inspect the wire body of the active warm.
+type CacheKeepPreparedTarget = CacheKeepTarget & { bodyText: string }
+
+function parseKeptRequest(text: string): Record<string, unknown> | undefined {
+  try {
+    const body: unknown = JSON.parse(text)
+    if (isRecord(body)) return body
+  } catch {}
+}
+
+function releaseTargetBody(target: CacheKeepTarget) {
+  const text = target.body.unsealedText()
+  if (text !== undefined) forgetRequestCacheLifetime(text)
+  target.body.beforeDrop()
+  target.body.release()
+}
+
 type AcceptedCacheUsage = {
   cache_read_input_tokens?: number
   cache_creation_input_tokens?: number
@@ -459,13 +481,11 @@ type AcceptedCacheUsage = {
 
 function updateAcceptedUsage(
   target: CacheKeepTarget,
-  bodyText: string,
   usage: AcceptedCacheUsage,
 ): boolean {
   const state = target.policyState
   if (
     !state ||
-    target.bodyText !== bodyText ||
     (usage.cache_read_input_tokens === undefined &&
       usage.cache_creation_input_tokens === undefined)
   )
@@ -550,6 +570,11 @@ export type CacheKeepPrewarmAttempt = {
   signal?: AbortSignal
   /** Buffered host senders call this as soon as the physical response headers arrive. */
   onResponseHeaders?: () => void
+  /** Native senders reserve after authorization, using the request already read for this warm. */
+  reserveDispatch?: <T>(
+    dispatch: () => Promise<T>,
+    signal: AbortSignal,
+  ) => Promise<T>
 }
 
 function cacheKeepRetryDelayMs(targetId: string, failureCount: number) {
@@ -808,7 +833,7 @@ export class CacheKeepManager {
         attempt: CacheKeepPrewarmAttempt,
       ) => typeof fetch
       billingRequest?: (
-        target: CacheKeepTarget,
+        target: CacheKeepPreparedTarget,
         attempt: CacheKeepPrewarmAttempt,
       ) => AnthropicBillingRequest | undefined
       now?: () => number
@@ -824,7 +849,7 @@ export class CacheKeepManager {
       clearTimeoutImpl?: typeof globalThis.clearTimeout
       prepareHeaders?: (
         headers: Headers,
-        target: CacheKeepTarget,
+        target: CacheKeepPreparedTarget,
         attempt: CacheKeepPrewarmAttempt,
         /** Check the original target after waiting; `target` carries the rewritten body. */
         isTargetCurrent: () => boolean,
@@ -838,7 +863,7 @@ export class CacheKeepManager {
        * Return headers only for a verified newer version of the same account;
        * onResponse observes only the final physical attempt. */
       retryOnUnauthorized?: (input: {
-        target: CacheKeepTarget
+        target: CacheKeepPreparedTarget
         headers: Headers
         bodyText: string
         attempt: CacheKeepPrewarmAttempt
@@ -851,13 +876,15 @@ export class CacheKeepManager {
       onTargetRemoved?: (id: string, target: Readonly<CacheKeepTarget>) => void
       /** Called after the session's last real turn and its cleanup settle. */
       onRealTurnsSettled?: (id: string) => void
-      /** Persistent hosts must commit the reservation before any physical send. */
+      /** Commit before physical send. Reuse the unmodified text of target.body when provided. */
       reserveWarm?: (
         target: Readonly<CacheKeepTarget>,
+        originalBodyText?: string,
       ) => Promise<CacheKeepWarmReservation>
       /** Persist a known failed dispatch so restore need not charge its cost. */
       settleWarm?: (
         target: Readonly<CacheKeepTarget>,
+        originalBodyText?: string,
       ) => Promise<CacheKeepWarmReservation>
       /** Native hosts authorize asynchronously inside fetchImpl and reserve there. */
       deferWarmReservation?: boolean
@@ -945,6 +972,7 @@ export class CacheKeepManager {
     this.turnTimers.clear()
     for (const turns of this.realTurns.values()) turns.links.clear()
     this.realTurns.clear()
+    for (const target of this.targets.values()) releaseTargetBody(target)
     this.targets.clear()
     this.immediateTargets.clear()
     this.stoppedSessions.clear()
@@ -1280,13 +1308,13 @@ export class CacheKeepManager {
   }
 
   /**
-   * The last request actually sent for a session, as tracked live: the
-   * exact signed bytes, destination, and account they went out on. A copy
-   * of the headers; the body string itself is shared, never re-serialized.
+   * The last request actually sent for a session, with a copy of the headers.
+   * The body holder is shared; callers don't keep an extra copy of the bytes.
    */
   trackedRequest(id: string):
     | {
-        bodyText: string
+        body: KeptBody
+        modelId?: string
         url: string
         headers: Record<string, string>
         oauthAccountId?: string
@@ -1298,7 +1326,8 @@ export class CacheKeepManager {
     const target = this.targets.get(id)
     if (!target) return undefined
     return {
-      bodyText: target.bodyText,
+      body: target.body,
+      ...(target.modelId !== undefined && { modelId: target.modelId }),
       url: target.url,
       headers: { ...target.headers },
       ...(target.oauthAccountId !== undefined && {
@@ -1309,6 +1338,32 @@ export class CacheKeepManager {
       }),
       isSubagent: target.isSubagent,
       cacheExpiresAt: target.cacheExpiresAt,
+    }
+  }
+
+  trackedReturnMarker(id: string) {
+    const target = this.targets.get(id)
+    if (!target) return undefined
+    const text = target.body.unsealedText()
+    if (text === undefined) return undefined
+    const parsed = parseKeptRequest(text)
+    return parsed && refusalFallbackReturnMarker(parsed)
+  }
+
+  async prepareTrackedReturnMarker(id: string, isCurrent?: () => boolean) {
+    const target = this.targets.get(id)
+    if (!target) return undefined
+    const { body } = target
+    try {
+      const text = await body.text()
+      if (this.targets.get(id)?.body !== body || isCurrent?.() === false)
+        return undefined
+      const parsed = parseKeptRequest(text)
+      const marker = parsed && refusalFallbackReturnMarker(parsed)
+      return marker && { body, marker }
+    } catch {
+      // A retired request may no longer be readable for the return marker.
+      return undefined
     }
   }
 
@@ -1333,6 +1388,7 @@ export class CacheKeepManager {
       if (targetId === id) controller.abort()
     if (!target) return false
     this.options.onTargetRemoved?.(id, target)
+    releaseTargetBody(target)
     this.publishTrackedSessions()
     return true
   }
@@ -1340,7 +1396,10 @@ export class CacheKeepManager {
   /** Hand a target to another live host instance without reporting a stop. */
   releaseTarget(id: string) {
     this.immediateTargets.delete(id)
-    if (!this.targets.delete(id)) return
+    const target = this.targets.get(id)
+    if (!target) return
+    this.targets.delete(id)
+    releaseTargetBody(target)
     this.abortSessionWarms(id)
     this.publishTrackedSessions()
     this.scheduleDueTimer()
@@ -1353,6 +1412,11 @@ export class CacheKeepManager {
 
   trackedCount(): number {
     return this.targets.size
+  }
+
+  /** A paused keeper can hand off its unsaved targets without keeping plaintext. */
+  compactTrackedBodies() {
+    for (const target of this.targets.values()) target.body.scheduleSeal(0)
   }
 
   isCurrentTarget(target: Readonly<CacheKeepTarget>): boolean {
@@ -1377,11 +1441,7 @@ export class CacheKeepManager {
   untrackIfModelChanged(sessionId: string, requestedModel: string): boolean {
     const target = this.targets.get(sessionId)
     if (!target) return false
-    let model: unknown
-    try {
-      model = JSON.parse(target.bodyText)?.model
-    } catch {}
-    return model !== requestedModel && this.untrack(sessionId)
+    return target.modelId !== requestedModel && this.untrack(sessionId)
   }
 
   /** A fallback step spends on a different cache, so it only renews the budget. */
@@ -1499,7 +1559,8 @@ export class CacheKeepManager {
   /** An old response cannot price or reset a newer captured request. */
   recordAcceptedUsage(id: string, bodyText: string, usage: AcceptedCacheUsage) {
     const target = this.targets.get(id)
-    if (!target || !updateAcceptedUsage(target, bodyText, usage)) return
+    if (!target?.body.matches(bodyText)) return
+    if (!updateAcceptedUsage(target, usage)) return
     this.options.onTargetChanged?.(target)
     this.scheduleDueTimer()
   }
@@ -1507,13 +1568,8 @@ export class CacheKeepManager {
   private costs(target: CacheKeepTarget, ownReservation = false) {
     const state = target.policyState
     if (state?.prefixTokens === undefined) return undefined
-    let model: string
-    try {
-      model = JSON.parse(target.bodyText).model
-    } catch {
-      return undefined
-    }
-    if (typeof model !== 'string') return undefined
+    const model = target.modelId
+    if (model === undefined) return undefined
     let catalogue: ReturnType<typeof getClaudeModelCatalogue>
     try {
       catalogue = getClaudeModelCatalogue(model)
@@ -1655,16 +1711,23 @@ export class CacheKeepManager {
   }
 
   /** Called at the physical boundary, after authorization and before fetch. */
-  async reserveWarmDispatch(target: Readonly<CacheKeepTarget>): Promise<void>
+  async reserveWarmDispatch(
+    target: Readonly<CacheKeepTarget>,
+    dispatch?: undefined,
+    signal?: AbortSignal,
+    originalBodyText?: string,
+  ): Promise<void>
   async reserveWarmDispatch<T>(
     target: Readonly<CacheKeepTarget>,
     dispatch: () => Promise<T>,
     signal: AbortSignal,
+    originalBodyText?: string,
   ): Promise<T>
   async reserveWarmDispatch<T>(
     target: Readonly<CacheKeepTarget>,
     dispatch?: () => Promise<T>,
     signal?: AbortSignal,
+    originalBodyText?: string,
   ): Promise<T | undefined> {
     const generation = this.schedulerGeneration
     const initial = this.targets.get(target.id)
@@ -1680,12 +1743,13 @@ export class CacheKeepManager {
       loaded && this.options.resolveSettings
         ? this.targetSettings(
             this.options.resolveSettings(loaded),
-            target.bodyText,
+            target.modelId,
           )
         : loaded
     const current = this.targets.get(target.id)
     if (!current || !this.isCurrentTarget(target))
       throw new CacheKeepWarmRefusal('stopped')
+    const bodyText = current.body === target.body ? originalBodyText : undefined
     const state = current.policyState
     if (this.realTurnBusy(state?.ownerSessionId ?? target.id))
       throw new CacheKeepWarmWait()
@@ -1713,14 +1777,14 @@ export class CacheKeepManager {
       // A same-body update can copy the charge before the reservation returns.
       // Supersede that snapshot even if the warm cannot prove ownership.
       if (this.isCurrentTarget(target))
-        return this.options.settleWarm?.(current)
+        return this.options.settleWarm?.(current, bodyText)
     }
     // Process-only keepers have no restart replay. Persistent hosts must prove
     // the new count is stored before sending; a failed attempt keeps its slot.
     if (this.options.reserveWarm) {
       let reservation: CacheKeepWarmReservation = false
       try {
-        reservation = await this.options.reserveWarm(current)
+        reservation = await this.options.reserveWarm(current, bodyText)
       } catch {
         // A memory-only store returns success without I/O. An exception from
         // the reservation cannot establish ownership of a persisted session.
@@ -1833,11 +1897,10 @@ export class CacheKeepManager {
   }
 
   /** Restart scans can fill spare capacity without evicting a live target. */
-  hasRoomForRestore(bodyText: string) {
+  hasRoomForRestore(bodyBytes: number) {
     return (
       this.targets.size < CACHE_KEEP_MAX_TARGETS &&
-      this.totalBodyBytes() + Buffer.byteLength(bodyText, 'utf8') <=
-        CACHE_KEEP_MAX_BODY_BYTES
+      this.totalBodyBytes() + bodyBytes <= CACHE_KEEP_MAX_BODY_BYTES
     )
   }
 
@@ -1883,6 +1946,7 @@ export class CacheKeepManager {
     this.retainStopped(target, stopReason(reason), now)
     this.targets.delete(target.id)
     this.options.onTargetRemoved?.(target.id, target)
+    releaseTargetBody(target)
   }
 
   private retainStopped(
@@ -1963,6 +2027,7 @@ export class CacheKeepManager {
         this.reportStop(target, reason, now)
         this.targets.delete(id)
         this.options.onTargetRemoved?.(id, target)
+        releaseTargetBody(target)
       }
     }
     while (this.targets.size > CACHE_KEEP_MAX_TARGETS)
@@ -1979,6 +2044,8 @@ export class CacheKeepManager {
     url: string
     headers: Headers
     bodyText: string
+    /** A validated restart record can lend its already compressed body. */
+    restoredBody?: KeptBody
     storage: AccountStorage | null
     cacheMode: string
     oauthAccountId?: string
@@ -2004,9 +2071,14 @@ export class CacheKeepManager {
     // before handing it to CacheKeep; don't replace the last safe template.
     if (hasFallbackCreditInRequest(input.bodyText))
       return { tracked: false, reason: 'request contains fallback credit' }
+    let parsed: Record<string, unknown> | undefined
     if (input.storage && this.options.resolveSettings) {
+      parsed = parseKeptRequest(input.bodyText)
       const schedule = this.options.resolveSettings(input.storage)
-      const target = this.targetSettings(schedule, input.bodyText)
+      const target = this.targetSettings(
+        schedule,
+        typeof parsed?.model === 'string' ? parsed.model : undefined,
+      )
       input = {
         ...input,
         storage: target,
@@ -2110,25 +2182,22 @@ export class CacheKeepManager {
       keptOff()
       return refuse('cache mode is not hybrid', 'not-hybrid')
     }
-    bodyBytes = Buffer.byteLength(input.bodyText, 'utf8')
+    bodyBytes =
+      input.restoredBody?.bytes ?? Buffer.byteLength(input.bodyText, 'utf8')
     if (bodyBytes > CACHE_KEEP_MAX_BODY_BYTES) {
       if (planned) return retire('evicted')
       return refuse('body exceeds cachekeep memory budget', 'body-budget')
     }
-    if (input.bodyText.includes('"thread"')) {
-      try {
-        const body = JSON.parse(input.bodyText)
-        if (body.thread) {
-          if (planned) return retire('unsupported')
-          return refuse(
-            'thread wire bodies are not full stateless cache prefixes',
-            'message-thread-wire-body',
-          )
-        }
-      } catch {}
+    parsed ??= parseKeptRequest(input.bodyText)
+    if (parsed?.thread && input.bodyText.includes('"thread"')) {
+      if (planned) return retire('unsupported')
+      return refuse(
+        'thread wire bodies are not full stateless cache prefixes',
+        'message-thread-wire-body',
+      )
     }
     const window = getCacheKeepWindow(input.storage)
-    const appliedTtlMs = requestCacheLifetimeMs(input.bodyText)
+    const appliedTtlMs = parsed ? requestCacheLifetimeMs(parsed) : 0
     const replayTtlMs = planned ? appliedTtlMs : input.ttlMs
     if (planned && appliedTtlMs === 0) return retire('unsupported')
     if (!planned && !isCacheKeepActiveNow(input.storage, new Date(now))) {
@@ -2137,7 +2206,10 @@ export class CacheKeepManager {
     const today = cacheKeepPeriodKey(input.storage, window, new Date(now))
     this.pruneTargets(now, today)
     previous = this.targets.get(input.sessionId)
-    if (this.targets.has(input.sessionId)) this.targets.delete(input.sessionId)
+    if (previous) {
+      this.targets.delete(input.sessionId)
+      releaseTargetBody(previous)
+    }
     this.stoppedSessions.delete(input.sessionId)
     this.warmingRecords.delete(input.sessionId)
 
@@ -2150,8 +2222,12 @@ export class CacheKeepManager {
       id: input.sessionId,
       url: input.url,
       headers,
-      bodyText: input.bodyText,
+      body:
+        input.restoredBody?.retain() ??
+        new KeptBody(input.bodyText, bodyBytes, false),
       bodyBytes,
+      modelId: typeof parsed?.model === 'string' ? parsed.model : undefined,
+      requestTtlMs: appliedTtlMs,
       // Restoring a replay prefix is not evidence of a newly accepted response.
       ...(input.retained
         ? {
@@ -2226,8 +2302,7 @@ export class CacheKeepManager {
     this.publishTrackedSessions()
     if (this.targets.get(input.sessionId) !== target)
       return { tracked: false, reason: 'evicted by cachekeep limits' }
-    if (input.acceptedUsage)
-      updateAcceptedUsage(target, input.bodyText, input.acceptedUsage)
+    if (input.acceptedUsage) updateAcceptedUsage(target, input.acceptedUsage)
     if (planned) {
       target.ttlMs = appliedTtlMs
       if (!input.retained) target.cacheExpiresAt = acceptedAt + appliedTtlMs
@@ -2259,7 +2334,9 @@ export class CacheKeepManager {
         now,
       )
     }
+    target.body.beforeDrop(forgetRequestCacheLifetime)
     this.options.onTargetChanged?.(target)
+    target.body.scheduleSeal(this.options.onTargetChanged ? 10_000 : 0)
     this.start()
     this.scheduleDueTimer()
     return { tracked: true }
@@ -2280,7 +2357,7 @@ export class CacheKeepManager {
     const current = this.targets.get(input.sessionId)
     if (
       current &&
-      (current.bodyText !== bodyText ||
+      (current.body.hash !== KeptBody.hashText(bodyText) ||
         current.url !== input.url ||
         current.oauthAccountId !== input.oauthAccountId ||
         !cacheKeepAccountMatches(
@@ -2293,11 +2370,15 @@ export class CacheKeepManager {
     input.headers.forEach((value, key) => {
       headers[key] = value
     })
+    const body = current?.body ?? new KeptBody(bodyText, undefined, false)
+    const parsed = current ? undefined : parseKeptRequest(bodyText)
     const target: CacheKeepTarget = {
       id: input.sessionId,
       url: input.url,
-      bodyText,
-      bodyBytes: Buffer.byteLength(bodyText, 'utf8'),
+      body,
+      bodyBytes: body.bytes,
+      modelId: typeof parsed?.model === 'string' ? parsed.model : undefined,
+      requestTtlMs: parsed ? requestCacheLifetimeMs(parsed) : 0,
       cacheExpiresAt: this.options.now?.() ?? Date.now(),
       nextPrewarmAt: this.options.now?.() ?? Date.now(),
       consecutiveFailures: 0,
@@ -2321,6 +2402,7 @@ export class CacheKeepManager {
         }
       })
     } finally {
+      if (!current) body.release()
       if (this.immediateTargets.get(target.id) === target)
         this.immediateTargets.delete(target.id)
     }
@@ -2391,7 +2473,7 @@ export class CacheKeepManager {
       }
       if (!target.policyState?.planned) {
         const targetStorage = storage
-          ? this.targetSettings(storage, target.bodyText)
+          ? this.targetSettings(storage, target.modelId)
           : storage
         if (!isCacheKeepHybridActive(targetStorage)) {
           this.removeTarget(target, 'cachekeep-hybrid-inactive', attemptAt)
@@ -2458,13 +2540,8 @@ export class CacheKeepManager {
       this.publishTrackedSessions()
   }
 
-  private targetSettings(storage: AccountStorage, bodyText: string) {
+  private targetSettings(storage: AccountStorage, model?: string) {
     if (!this.options.resolveSettings) return storage
-    let model: string | undefined
-    try {
-      const body = JSON.parse(bodyText)
-      if (typeof body.model === 'string') model = body.model
-    } catch {}
     const resolved = this.options.resolveSettings(storage, model)
     // Schedule and status values are process-wide; only these target checks take a model.
     return {
@@ -2620,15 +2697,10 @@ export class CacheKeepManager {
       // One-off diagnostic probes are not idle sessions following a real turn.
       if (!this.targets.has(target.id)) return
       const sessionId = target.policyState?.ownerSessionId ?? target.id
-      const body = this.targets.get(sessionId)?.bodyText ?? target.bodyText
-      let modelId: string | undefined
-      try {
-        const parsed = JSON.parse(body)
-        if (typeof parsed.model === 'string') modelId = parsed.model
-      } catch {}
+      const owner = this.targets.get(sessionId) ?? target
       const routed = this.options.peekRoutingAccount?.(target, {
         sessionId,
-        modelId,
+        modelId: owner.modelId,
       })
       if (routed !== undefined && routed !== (target.oauthAccountId ?? 'main'))
         throw new CacheKeepWarmRefusal('routing-moved')
@@ -2636,7 +2708,15 @@ export class CacheKeepManager {
     try {
       ensureActive()
       checkRouting()
-      let bodyText = target.bodyText
+      let originalBodyText: string
+      try {
+        originalBodyText = await target.body.text()
+      } catch {
+        ensureActive()
+        return { ok: false, reason: 'body is not valid JSON' }
+      }
+      ensureActive()
+      let bodyText = originalBodyText
       if (this.options.prepareBody) {
         try {
           bodyText = await this.options.prepareBody(bodyText, target)
@@ -2648,7 +2728,6 @@ export class CacheKeepManager {
         }
         ensureActive()
       }
-      const preparedTarget = { ...target, bodyText }
       attempt.refusalFallbackMode = this.options.refusalFallbackMode?.()
       const prewarm = await buildCacheKeepPrewarmBody(bodyText, {
         refusalFallbackMode: attempt.refusalFallbackMode,
@@ -2683,11 +2762,14 @@ export class CacheKeepManager {
       }
 
       await requireCatalogTrust()
+      if (this.options.deferWarmReservation)
+        attempt.reserveDispatch = (dispatch, signal) =>
+          this.reserveWarmDispatch(target, dispatch, signal, originalBodyText)
       const fetchImpl =
         this.options.fetchForTarget?.(target, attempt) ??
         this.options.fetchImpl ??
         fetch
-      const prewarmTarget = { ...preparedTarget, bodyText: prewarm.bodyText }
+      const prewarmTarget = { ...target, bodyText: prewarm.bodyText }
       ensureActive()
       let headers = this.options.prepareHeaders
         ? await this.options.prepareHeaders(
@@ -2726,7 +2808,12 @@ export class CacheKeepManager {
         checkRouting()
         if (this.targets.has(target.id) || target.policyState) {
           if (!this.options.deferWarmReservation)
-            await this.reserveWarmDispatch(target)
+            await this.reserveWarmDispatch(
+              target,
+              undefined,
+              undefined,
+              originalBodyText,
+            )
         }
         await requireCatalogTrust()
         ensureActive()
@@ -2779,7 +2866,7 @@ export class CacheKeepManager {
               Math.max(0, (target.policyState.pendingWarmCost ?? 0) - cost) ||
               undefined
             this.admittedWarmCosts.delete(state)
-            await this.options.settleWarm?.(target)
+            await this.options.settleWarm?.(target, originalBodyText)
             ensureActive()
           }
           return sent
@@ -2944,6 +3031,7 @@ export class CacheKeepManager {
           totalMs: (this.options.now?.() ?? Date.now()) - startedAt,
         })
       } catch {}
+      attempt.reserveDispatch = undefined
       try {
         await this.options.onComplete?.({ target, attempt })
       } catch {}
@@ -3019,7 +3107,7 @@ export class CacheKeepManager {
       this.reportedStops.delete(state)
       reportSessionCacheTouch(state.ownerSessionId, {
         at: acceptedAt,
-        ttlMs: result.ttlMs ?? requestCacheLifetimeMs(target.bodyText),
+        ttlMs: result.ttlMs ?? target.requestTtlMs,
         source: 'warm',
       })
     }

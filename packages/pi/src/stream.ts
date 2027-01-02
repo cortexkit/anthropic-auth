@@ -1430,6 +1430,7 @@ function buildPiPrimeBody(identity?: ClaudeCodeIdentity) {
   return {
     body,
     bodyText: JSON.stringify(orderClaudeCodeBody(body, { isOAuth: true })),
+    sentBody: undefined,
     toolNames: new Map<string, string>(),
     cacheTtlMs: 0,
   }
@@ -1751,6 +1752,7 @@ async function sendAnthropicRequestAttempt(
   const {
     body,
     bodyText: builtBodyText,
+    sentBody,
     toolNames,
     cacheTtlMs,
     ...built
@@ -2505,6 +2507,7 @@ async function sendAnthropicRequestAttempt(
           ? nextAttempt.receipt.credentialId
           : localMessageThreadCredential(nextAttempt.admission.binding),
       bodyText,
+      parsedBody: bodyText === builtBodyText ? sentBody : undefined,
       replyToolNames: toolNames,
       cacheSlot:
         roundPlan?.kind === 'source' && roundPlan.sourceCacheMarkerRestored
@@ -2878,7 +2881,7 @@ async function sendAnthropicRequestAttempt(
           const safe = sourceScope?.redactResponse(guarded) ?? guarded
           if (!protectedOrigin)
             observeResponseHeaders(originAttempt, safe.headers, safe.status)
-          const observed = originalThread?.observe(safe) ?? safe
+          const observed = originalThread?.observe(safe, true) ?? safe
           return observePiFallbackAttempt(
             observed,
             originDump,
@@ -3543,7 +3546,7 @@ async function sendAnthropicRequestAttempt(
     response = resent
   }
   if (threadRequest && response !== observedThreadResponse && !terminalResend)
-    response = threadRequest.observe(response)
+    response = threadRequest.observe(response, true)
   if (lastTransport === 'direct') observeRequestId(response.headers)
   if (
     !terminalResend &&
@@ -3695,6 +3698,12 @@ async function sendAnthropicRequestAttempt(
           )
       })
     }
+  }
+  if (response.ok && cacheChain?.continued && !roundRequest) {
+    // Transport retries and diagnostics have consumed the outgoing delta.
+    // A client fallback, if offered, has its own full text to retry from.
+    init.body = undefined
+    wireBodyText = ''
   }
   return response
 }
@@ -5226,10 +5235,12 @@ async function chooseAndSend(
     routingState.trackStickyRefusals = !!step
     const router = stickyRouter
     let routes = stickyRoutes
-    const initialInputBytes = Math.max(
-      1,
-      Buffer.byteLength(JSON.stringify(options.context)),
-    )
+    let measuredBytes: number | undefined
+    const initialInputBytes = () =>
+      (measuredBytes ??= Math.max(
+        1,
+        Buffer.byteLength(JSON.stringify(options.context)),
+      ))
     const mainPermanentlyUnavailable = !primaryAvailable()
     const incompleteQuotaPool =
       (routes.allRoutes.length === 0 && !mainPermanentlyUnavailable) ||

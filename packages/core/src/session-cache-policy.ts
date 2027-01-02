@@ -209,6 +209,11 @@ function visitRequestCacheLifetimes(
 // Only strings are safe to memoize; callers may change an object between reads.
 let lastCacheLifetime: { bodyText: string; ttlMs: number } | undefined
 
+/** A keep-warm body that is being compacted must not still be pinned here. */
+export function forgetRequestCacheLifetime(bodyText: string) {
+  if (lastCacheLifetime?.bodyText === bodyText) lastCacheLifetime = undefined
+}
+
 /**
  * Cache-touch reports and our local activity, hold and keep-warm timing use the
  * longest sent lifetime: the cache is fully cold only after every prefix expires.

@@ -342,6 +342,25 @@ test('seeds a direct-request diff from the latest same-session dump after restar
   })
 })
 
+test('a swept direct dump stops being the session diff baseline', async () => {
+  const dumpDir = await mkdtemp(join(tmpdir(), 'swept-dump-diff-'))
+  dumpDirs.push(dumpDir)
+  process.env.OPENCODE_ANTHROPIC_AUTH_DUMP_DIR = dumpDir
+  setDumpEnabled(true)
+  const write = (value: string) =>
+    dumpDirectRequest({
+      affinity: 'ses-swept',
+      bodyText: JSON.stringify({ value }),
+    })
+  await write('older still on disk')
+  const previous = await write('most recent')
+  await unlink(previous!.responsePath.replace('.response.json', '.body.json'))
+
+  const current = await write('current')
+  const metadata = current!.responsePath.replace('.response.json', '.meta.json')
+  expect(JSON.parse(await readFile(metadata, 'utf8')).diff).toBeNull()
+})
+
 test('a late detached request dump does not replace the resend diff baseline', async () => {
   const dumpDir = await mkdtemp(join(tmpdir(), 'thread-dump-diff-'))
   dumpDirs.push(dumpDir)

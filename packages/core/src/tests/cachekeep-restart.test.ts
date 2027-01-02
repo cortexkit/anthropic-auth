@@ -171,7 +171,9 @@ test('an older real-turn abort neither clears a newer busy lease nor replaces it
   expect(newer.track({ ...f.input, bodyText }).tracked).toBe(true)
   expect(older.track(f.input).tracked).toBe(false)
   older.finish()
-  expect(f.manager.trackedRequest(f.input.sessionId)?.bodyText).toBe(bodyText)
+  expect(await f.manager.trackedRequest(f.input.sessionId)?.body.text()).toBe(
+    bodyText,
+  )
   expect(newer.active).toBe(false)
   f.advance(3_570_000)
   await f.manager.tick()
@@ -191,7 +193,7 @@ test('withdrawing the latest real turn releases its lease and restores the previ
   expect(f.sends).toBe(0)
   local.withdraw()
   expect(local.active).toBe(false)
-  expect(f.manager.trackedRequest(f.input.sessionId)?.bodyText).toBe(
+  expect(await f.manager.trackedRequest(f.input.sessionId)?.body.text()).toBe(
     f.input.bodyText,
   )
   await f.manager.tick()
@@ -199,7 +201,9 @@ test('withdrawing the latest real turn releases its lease and restores the previ
 
   const bodyText = f.input.bodyText.replace('PRIVATE PREFIX', 'accepted send')
   expect(send.track({ ...f.input, bodyText }).tracked).toBe(true)
-  expect(f.manager.trackedRequest(f.input.sessionId)?.bodyText).toBe(bodyText)
+  expect(await f.manager.trackedRequest(f.input.sessionId)?.body.text()).toBe(
+    bodyText,
+  )
 })
 
 test.each(['older first', 'newer first'] as const)(
@@ -327,9 +331,9 @@ test.each([false, true])(
     expect(result.tracked).toBe(!newer)
     if (newer)
       expect(result).toEqual({ tracked: false, reason: 'superseded real turn' })
-    expect(f.manager.trackedRequest(f.input.sessionId)?.bodyText).toContain(
-      newer ? 'newer prefix' : 'late prefix',
-    )
+    expect(
+      await f.manager.trackedRequest(f.input.sessionId)?.body.text(),
+    ).toContain(newer ? 'newer prefix' : 'late prefix')
     f.advance(3_570_000)
     await f.manager.tick()
     expect(f.sends).toBe(1)

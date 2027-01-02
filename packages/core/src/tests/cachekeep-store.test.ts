@@ -23,6 +23,7 @@ import {
   legacyCacheKeepStoreDirectory,
 } from '../cachekeep-store.ts'
 import { signRequestBody } from '../cch.ts'
+import { KeptBody } from '../kept-body.ts'
 import {
   __setLogTestSink,
   getLogLevel,
@@ -108,13 +109,14 @@ async function storeFixture() {
   const now = Date.now()
   const target = {
     id: session,
-    bodyText: '{}',
+    body: new KeptBody('{}'),
     url: 'https://api.anthropic.com/v1/messages',
     cacheExpiresAt: now + 60_000,
     nextPrewarmAt: now,
     oauthAccountIdentity: 'account',
     isSubagent: false,
     bodyBytes: 2,
+    requestTtlMs: 0,
     headers: {},
     consecutiveFailures: 0,
     dayKey: 'test',
@@ -286,7 +288,7 @@ test('a scan restores a record committed and released after the scan began', asy
           now += 10_000
           store.changed({
             ...target,
-            bodyText: '{"system":"newer"}',
+            body: new KeptBody('{"system":"newer"}'),
             policyState: acceptedPolicy(now),
           })
           await store.drain()
@@ -357,7 +359,7 @@ test('a scan keeps a newer peer commit written before a mid-scan clock rollback'
         now = start + 10_000
         store.changed({
           ...target,
-          bodyText: newer,
+          body: new KeptBody(newer),
           policyState: acceptedPolicy(now),
         })
         await store.drain()
@@ -433,7 +435,7 @@ test('a pending real claim cannot replace a newer peer commit', async () => {
   const contender = makeStore((id) => lost.push(id))
   const older = {
     ...target,
-    bodyText: '{"system":"older accepted body"}',
+    body: new KeptBody('{"system":"older accepted body"}'),
     policyState: acceptedPolicy(now - 2000),
   }
   const path = join(store.directory, `${key}.json.gz`)
@@ -447,7 +449,7 @@ test('a pending real claim cannot replace a newer peer commit', async () => {
     const newer = '{"system":"newer accepted body"}'
     store.changed({
       ...target,
-      bodyText: newer,
+      body: new KeptBody(newer),
       policyState: acceptedPolicy(now - 1000),
     })
     await store.drain()
@@ -487,7 +489,7 @@ test('a pending real claim cannot replace a newer peer commit after a clock roll
     now = start + 10_000
     store.changed({
       ...target,
-      bodyText: '{"system":"newer before rollback"}',
+      body: new KeptBody('{"system":"newer before rollback"}'),
       policyState: acceptedPolicy(now),
     })
     await store.drain()
@@ -700,7 +702,7 @@ test('a staged reservation does not publish after a newer body supersedes it', a
         reservation.then(() => 'finished before staging'),
       ]),
     ).toBe('staged')
-    store.changed({ ...target, bodyText: '{"system":"newer"}' })
+    store.changed({ ...target, body: new KeptBody('{"system":"newer"}') })
     resume.resolve()
     expect(await reservation).toBe('ownership-unverified')
   } finally {
@@ -914,7 +916,7 @@ test('a real turn claims again after a peer took over and released a restore-onl
     expect(await peer.acquire()).toBe(true)
     await peer.release()
 
-    restoring.changed({ ...target, bodyText: '{"model":"next"}' })
+    restoring.changed({ ...target, body: new KeptBody('{"model":"next"}') })
     await restoring.drain()
     expect(lost).toEqual([])
     expect(restoring.isCommitted(session)).toBe(true)
@@ -954,7 +956,10 @@ test('an uncovered removal releases a restore claim even if its promotion was in
     try {
       restoring.realTurn(session, false)
       expect(await promoted.promise).toBe(true)
-      restoring.removed({ ...target, bodyText: '{"system":"uncovered body"}' })
+      restoring.removed({
+        ...target,
+        body: new KeptBody('{"system":"uncovered body"}'),
+      })
       resume.resolve()
       await restoring.drain()
       // Only removal cleanup announces the release so the saved body can be adopted again.
@@ -1232,11 +1237,11 @@ test('a deletion tombstone does not block unrelated OpenCode 2 legacy migration'
   }
 })
 
-function heldTexts(store: CacheKeepStore) {
+function heldBodies(store: CacheKeepStore) {
   return (['latest', 'committed', 'pending'] as const).flatMap((name) =>
-    [
-      ...(Reflect.get(store, name) as Map<string, { bodyText: string }>),
-    ].flatMap(([, { bodyText }]) => (bodyText ? [bodyText] : [])),
+    [...(Reflect.get(store, name) as Map<string, { body?: KeptBody }>)].flatMap(
+      ([, { body }]) => (body ? [body] : []),
+    ),
   )
 }
 
@@ -1249,13 +1254,15 @@ test('a released session leaves no text in the store and is restored from disk',
   const { root, store, makeStore, target } = await storeFixture()
   const restarted = makeStore()
   try {
-    store.changed({ ...target, bodyText: '{"system":"released"}' })
+    const body = new KeptBody('{"system":"released"}')
+    store.changed({ ...target, body })
     await store.drain()
-    expect(heldTexts(store)).toContain('{"system":"released"}')
+    expect(heldBodies(store)).toContain(body)
+    expect(body.unsealedText()).toBeUndefined()
     await store.releaseClaims(() => false)
-    expect(heldTexts(store)).toContain('{"system":"released"}')
+    expect(heldBodies(store)).toContain(body)
     await store.releaseClaims(() => true)
-    expect(heldTexts(store)).toEqual([])
+    expect(heldBodies(store)).toEqual([])
     expect(store.isCommitted(session)).toBe(true)
 
     const restored: string[] = []
@@ -1274,22 +1281,23 @@ test('a released session leaves no text in the store and is restored from disk',
 test('a save that is running when its session is released still lands', async () => {
   const { root, store, target, claims } = await storeFixture()
   const text = '{"system":"last turn"}'
+  const body = new KeptBody(text)
   let unlock: (() => Promise<void>) | undefined
   try {
     store.changed(target)
     await store.drain()
     unlock = await holdClaimLock(claims)
-    store.changed({ ...target, bodyText: text })
+    store.changed({ ...target, body })
     const saving = store.drain()
     const releasing = store.releaseClaims(() => true)
     await delay(50)
     expect(await savedText(store)).toBe('{}')
-    expect(heldTexts(store)).toContain(text)
+    expect(heldBodies(store)).toContain(body)
     await unlock()
     await saving
     await releasing
     expect(await savedText(store)).toBe(text)
-    expect(heldTexts(store)).toEqual([])
+    expect(heldBodies(store)).toEqual([])
   } finally {
     await unlock?.()
     await store.releaseClaims(() => true)
@@ -1297,43 +1305,30 @@ test('a save that is running when its session is released still lands', async ()
   }
 })
 
-test.each(['the same store', 'a successor that shares its maps'] as const)(
-  'a release keeps the text of a newer turn accepted by %s',
-  async (writer) => {
-    const { root, store, target } = await storeFixture()
-    const now = Date.now()
-    const text = '{"system":"newer"}'
-    let current = store
-    try {
-      store.changed({ ...target, policyState: acceptedPolicy(now) })
-      await store.drain()
-      if (writer !== 'the same store')
-        current = new CacheKeepStore(
-          {
-            root,
-            storageId: 'test',
-            pluginVersion: 'test',
-            sessionClaims: true,
-          },
-          store,
-        )
-      const releasing = store.releaseClaims(() => true)
-      current.changed({
-        ...target,
-        bodyText: text,
-        policyState: acceptedPolicy(now + 1),
-      })
-      await releasing
-      expect(heldTexts(current)).toContain(text)
-      await current.drain()
-      expect(await savedText(current)).toBe(text)
-      expect(current.isCommitted(session)).toBe(true)
-    } finally {
-      await current.releaseClaims(() => true)
-      await rm(root, { recursive: true, force: true })
-    }
-  },
-)
+test('a release keeps the text of a newer turn accepted by the same store', async () => {
+  const { root, store, target } = await storeFixture()
+  const now = Date.now()
+  const text = '{"system":"newer"}'
+  const body = new KeptBody(text)
+  try {
+    store.changed({ ...target, policyState: acceptedPolicy(now) })
+    await store.drain()
+    const releasing = store.releaseClaims(() => true)
+    store.changed({
+      ...target,
+      body,
+      policyState: acceptedPolicy(now + 1),
+    })
+    await releasing
+    expect(heldBodies(store)).toContain(body)
+    await store.drain()
+    expect(await savedText(store)).toBe(text)
+    expect(store.isCommitted(session)).toBe(true)
+  } finally {
+    await store.releaseClaims(() => true)
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 test('a release drops the text of a session that another process claimed', async () => {
   const { root, store, makeStore, target } = await storeFixture()
@@ -1341,11 +1336,12 @@ test('a release drops the text of a session that another process claimed', async
   try {
     store.changed(target)
     await store.drain()
-    contender.changed({ ...target, bodyText: '{"system":"contender"}' })
+    const body = new KeptBody('{"system":"contender"}')
+    contender.changed({ ...target, body })
     await contender.drain()
-    expect(heldTexts(contender)).toEqual(['{"system":"contender"}'])
+    expect(heldBodies(contender)).toEqual([body])
     await contender.releaseClaims(() => true)
-    expect(heldTexts(contender)).toEqual([])
+    expect(heldBodies(contender)).toEqual([])
     expect(await savedText(store)).toBe('{}')
     expect(await store.reserveWarm(target)).toBe(true)
   } finally {
@@ -1361,13 +1357,13 @@ test('a release that succeeds only on a retry drops the text then', async () => 
   const unlock = await holdClaimLock(claims)
   try {
     await store.releaseClaims(() => true)
-    expect(heldTexts(store)).toContain('{}')
+    expect(heldBodies(store)).toContain(target.body)
     await unlock()
     while ((await readdir(claims)).includes(`${key}.claim.json`))
       await delay(20)
     await delay(0)
     await store.drain()
-    expect(heldTexts(store)).toEqual([])
+    expect(heldBodies(store)).toEqual([])
   } finally {
     await unlock()
     await rm(root, { recursive: true, force: true })
