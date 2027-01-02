@@ -36,10 +36,7 @@ import {
 import { claudeGatewaySecretValues } from './gateway.ts'
 import { CACHE_KEEP_MAX_BODY_BYTES, KeptBody } from './kept-body.ts'
 import { logger } from './logger.ts'
-import {
-  getClaudeModelCatalogue,
-  resolveClaudeModelCapabilities,
-} from './model-capabilities.ts'
+import { getClaudeModelCatalogue } from './model-capabilities.ts'
 import {
   NativeAccountRefusal,
   type NativeAccountRefusalReason,
@@ -446,7 +443,6 @@ export type CacheKeepTarget = {
   bodyBytes: number
   modelId?: string
   requestTtlMs: number
-  returnMarker?: ReturnType<typeof refusalFallbackReturnMarker>
   cacheExpiresAt: number
   nextPrewarmAt: number
   consecutiveFailures: number
@@ -468,34 +464,6 @@ function parseKeptRequest(text: string): Record<string, unknown> | undefined {
     const body: unknown = JSON.parse(text)
     if (isRecord(body)) return body
   } catch {}
-}
-
-function prepareToSeal(
-  target: CacheKeepTarget,
-  parsed: Record<string, unknown> | undefined,
-) {
-  const needsMarker = !!(
-    target.modelId &&
-    resolveClaudeModelCapabilities(target.modelId)?.refusalRecoveryFamily
-  )
-  if (target.body.unsealedText() === undefined) {
-    if (needsMarker) {
-      target.returnMarker = parsed && refusalFallbackReturnMarker(parsed)
-    }
-    return
-  }
-  target.body.beforeDrop(saveReturnMarker.bind(undefined, target, needsMarker))
-}
-
-function saveReturnMarker(
-  target: CacheKeepTarget,
-  needsMarker: boolean,
-  text: string,
-) {
-  forgetRequestCacheLifetime(text)
-  if (!needsMarker) return
-  const parsed = parseKeptRequest(text)
-  target.returnMarker = parsed && refusalFallbackReturnMarker(parsed)
 }
 
 function releaseTargetBody(target: CacheKeepTarget) {
@@ -602,6 +570,11 @@ export type CacheKeepPrewarmAttempt = {
   signal?: AbortSignal
   /** Buffered host senders call this as soon as the physical response headers arrive. */
   onResponseHeaders?: () => void
+  /** Native senders reserve after authorization, using the request already read for this warm. */
+  reserveDispatch?: <T>(
+    dispatch: () => Promise<T>,
+    signal: AbortSignal,
+  ) => Promise<T>
 }
 
 function cacheKeepRetryDelayMs(targetId: string, failureCount: number) {
@@ -903,13 +876,15 @@ export class CacheKeepManager {
       onTargetRemoved?: (id: string, target: Readonly<CacheKeepTarget>) => void
       /** Called after the session's last real turn and its cleanup settle. */
       onRealTurnsSettled?: (id: string) => void
-      /** Persistent hosts must commit the reservation before any physical send. */
+      /** Commit before physical send. Reuse the unmodified text of target.body when provided. */
       reserveWarm?: (
         target: Readonly<CacheKeepTarget>,
+        originalBodyText?: string,
       ) => Promise<CacheKeepWarmReservation>
       /** Persist a known failed dispatch so restore need not charge its cost. */
       settleWarm?: (
         target: Readonly<CacheKeepTarget>,
+        originalBodyText?: string,
       ) => Promise<CacheKeepWarmReservation>
       /** Native hosts authorize asynchronously inside fetchImpl and reserve there. */
       deferWarmReservation?: boolean
@@ -1368,11 +1343,25 @@ export class CacheKeepManager {
 
   trackedReturnMarker(id: string) {
     const target = this.targets.get(id)
-    if (!target) return undefined
+    if (!target || this.restoredTargets.has(target)) return undefined
     const text = target.body.unsealedText()
-    if (text === undefined) return target.returnMarker
+    if (text === undefined) return undefined
     const parsed = parseKeptRequest(text)
     return parsed && refusalFallbackReturnMarker(parsed)
+  }
+
+  async prepareTrackedReturnMarker(id: string) {
+    const target = this.targets.get(id)
+    if (!target || this.restoredTargets.has(target)) return undefined
+    const { body } = target
+    try {
+      const parsed = parseKeptRequest(await body.text())
+      const marker = parsed && refusalFallbackReturnMarker(parsed)
+      return marker && { body, marker }
+    } catch {
+      // A retired request may no longer be readable for the return marker.
+      return undefined
+    }
   }
 
   /**
@@ -1567,12 +1556,8 @@ export class CacheKeepManager {
   /** An old response cannot price or reset a newer captured request. */
   recordAcceptedUsage(id: string, bodyText: string, usage: AcceptedCacheUsage) {
     const target = this.targets.get(id)
-    if (
-      !target ||
-      target.body.hash !== KeptBody.hashText(bodyText) ||
-      !updateAcceptedUsage(target, usage)
-    )
-      return
+    if (!target?.body.matches(bodyText)) return
+    if (!updateAcceptedUsage(target, usage)) return
     this.options.onTargetChanged?.(target)
     this.scheduleDueTimer()
   }
@@ -1723,16 +1708,23 @@ export class CacheKeepManager {
   }
 
   /** Called at the physical boundary, after authorization and before fetch. */
-  async reserveWarmDispatch(target: Readonly<CacheKeepTarget>): Promise<void>
+  async reserveWarmDispatch(
+    target: Readonly<CacheKeepTarget>,
+    dispatch?: undefined,
+    signal?: AbortSignal,
+    originalBodyText?: string,
+  ): Promise<void>
   async reserveWarmDispatch<T>(
     target: Readonly<CacheKeepTarget>,
     dispatch: () => Promise<T>,
     signal: AbortSignal,
+    originalBodyText?: string,
   ): Promise<T>
   async reserveWarmDispatch<T>(
     target: Readonly<CacheKeepTarget>,
     dispatch?: () => Promise<T>,
     signal?: AbortSignal,
+    originalBodyText?: string,
   ): Promise<T | undefined> {
     const generation = this.schedulerGeneration
     const initial = this.targets.get(target.id)
@@ -1754,6 +1746,7 @@ export class CacheKeepManager {
     const current = this.targets.get(target.id)
     if (!current || !this.isCurrentTarget(target))
       throw new CacheKeepWarmRefusal('stopped')
+    const bodyText = current.body === target.body ? originalBodyText : undefined
     const state = current.policyState
     if (this.realTurnBusy(state?.ownerSessionId ?? target.id))
       throw new CacheKeepWarmWait()
@@ -1781,14 +1774,14 @@ export class CacheKeepManager {
       // A same-body update can copy the charge before the reservation returns.
       // Supersede that snapshot even if the warm cannot prove ownership.
       if (this.isCurrentTarget(target))
-        return this.options.settleWarm?.(current)
+        return this.options.settleWarm?.(current, bodyText)
     }
     // Process-only keepers have no restart replay. Persistent hosts must prove
     // the new count is stored before sending; a failed attempt keeps its slot.
     if (this.options.reserveWarm) {
       let reservation: CacheKeepWarmReservation = false
       try {
-        reservation = await this.options.reserveWarm(current)
+        reservation = await this.options.reserveWarm(current, bodyText)
       } catch {
         // A memory-only store returns success without I/O. An exception from
         // the reservation cannot establish ownership of a persisted session.
@@ -2338,7 +2331,7 @@ export class CacheKeepManager {
         now,
       )
     }
-    prepareToSeal(target, parsed)
+    target.body.beforeDrop(forgetRequestCacheLifetime)
     this.options.onTargetChanged?.(target)
     target.body.scheduleSeal(this.options.onTargetChanged ? 10_000 : 0)
     this.start()
@@ -2712,14 +2705,15 @@ export class CacheKeepManager {
     try {
       ensureActive()
       checkRouting()
-      let bodyText: string
+      let originalBodyText: string
       try {
-        bodyText = await target.body.text()
+        originalBodyText = await target.body.text()
       } catch {
         ensureActive()
         return { ok: false, reason: 'body is not valid JSON' }
       }
       ensureActive()
+      let bodyText = originalBodyText
       if (this.options.prepareBody) {
         try {
           bodyText = await this.options.prepareBody(bodyText, target)
@@ -2765,6 +2759,9 @@ export class CacheKeepManager {
       }
 
       await requireCatalogTrust()
+      if (this.options.deferWarmReservation)
+        attempt.reserveDispatch = (dispatch, signal) =>
+          this.reserveWarmDispatch(target, dispatch, signal, originalBodyText)
       const fetchImpl =
         this.options.fetchForTarget?.(target, attempt) ??
         this.options.fetchImpl ??
@@ -2808,7 +2805,12 @@ export class CacheKeepManager {
         checkRouting()
         if (this.targets.has(target.id) || target.policyState) {
           if (!this.options.deferWarmReservation)
-            await this.reserveWarmDispatch(target)
+            await this.reserveWarmDispatch(
+              target,
+              undefined,
+              undefined,
+              originalBodyText,
+            )
         }
         await requireCatalogTrust()
         ensureActive()
@@ -2861,7 +2863,7 @@ export class CacheKeepManager {
               Math.max(0, (target.policyState.pendingWarmCost ?? 0) - cost) ||
               undefined
             this.admittedWarmCosts.delete(state)
-            await this.options.settleWarm?.(target)
+            await this.options.settleWarm?.(target, originalBodyText)
             ensureActive()
           }
           return sent
@@ -3026,6 +3028,7 @@ export class CacheKeepManager {
           totalMs: (this.options.now?.() ?? Date.now()) - startedAt,
         })
       } catch {}
+      attempt.reserveDispatch = undefined
       try {
         await this.options.onComplete?.({ target, attempt })
       } catch {}

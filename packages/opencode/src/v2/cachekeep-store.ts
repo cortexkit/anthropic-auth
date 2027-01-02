@@ -16,7 +16,7 @@ export type CacheKeepStoreOptions = Omit<
 >
 
 export class CacheKeepStore extends SharedCacheKeepStore {
-  constructor(options: CacheKeepStoreOptions, previous?: CacheKeepStore) {
-    super({ ...options, pluginVersion }, previous)
+  constructor(options: CacheKeepStoreOptions) {
+    super({ ...options, pluginVersion })
   }
 }

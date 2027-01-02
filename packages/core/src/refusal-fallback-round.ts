@@ -133,7 +133,14 @@ type Round = Omit<RoundInfo, 'stepsLeft'> & {
   base?: RefusalFallbackEstimateBase
   checkpoint: RefusalFallbackPrefix | null
   idleClock: { at: number; ttlMs: number }
+  returning: Returning
   releaseThinking: () => void
+}
+
+type Returning = {
+  sourceMarker?: Awaited<
+    ReturnType<CacheKeepManager['prepareTrackedReturnMarker']>
+  >
 }
 
 type FamilyState = {
@@ -148,7 +155,7 @@ type Session = {
   lifetime: object
   latest?: symbol
   accountId?: string
-  returning?: symbol
+  returning?: Returning
   families: Map<ClaudeRefusalRecoveryFamily, FamilyState>
 }
 
@@ -168,7 +175,7 @@ type Request = {
   identity: symbol
   folded: boolean
   phase: 'planned' | 'sent' | 'refusal' | 'finished'
-  returning?: symbol
+  returning?: Returning
   category?: string
   handling400?: boolean
   billing?: {
@@ -357,7 +364,7 @@ export class RefusalFallbackRoundEngine {
     family.round = undefined
     round.releaseThinking()
     const session = this.#sessions.get(round.sessionId)
-    if (session) session.returning = round.identity
+    if (session) session.returning = round.returning
     this.#emit(round, 'round_ended', reason)
   }
 
@@ -365,6 +372,7 @@ export class RefusalFallbackRoundEngine {
     sessionId: string,
     body: Record<string, unknown>,
     cache: Request['cache'],
+    returning: Returning | undefined,
   ): boolean {
     if (!cache) return false
     // If the host hasn't finished tracking the accepted prefix, return without a marker.
@@ -380,11 +388,14 @@ export class RefusalFallbackRoundEngine {
       )
     )
       return false
+    const captured = returning?.sourceMarker
     return (
       target.modelId === body.model &&
       restoreRefusalFallbackReturnMarker(
         body,
-        this.#cacheKeep?.trackedReturnMarker(sessionId),
+        captured?.body === target.body
+          ? captured.marker
+          : this.#cacheKeep?.trackedReturnMarker(sessionId),
       )
     )
   }
@@ -456,7 +467,7 @@ export class RefusalFallbackRoundEngine {
       undefined,
       inferReturn
         ? () => {
-            returning ??= Symbol()
+            returning ??= {}
           }
         : undefined,
     )
@@ -467,7 +478,8 @@ export class RefusalFallbackRoundEngine {
     if (input.mode === 'server' || !oauth) return { kind: 'source', bodyText }
     const parsed = returning && !input.compacted ? parse(bodyText) : undefined
     const sourceCacheMarkerRestored = Boolean(
-      parsed && this.#restoreReturnMarker(sessionId, parsed, oauth.cache),
+      parsed &&
+        this.#restoreReturnMarker(sessionId, parsed, oauth.cache, returning),
     )
     if (sourceCacheMarkerRestored) bodyText = JSON.stringify(parsed)
     const source = {
@@ -742,12 +754,19 @@ export class RefusalFallbackRoundEngine {
       steps,
       stepsLeft: steps - (retry ? 1 : 0),
       folded: target.folded,
+      returning: {},
       releaseThinking: this.#thinking.retainSession(sessionId),
       ...step,
     }
     family.round = round
     try {
       this.#cacheKeep?.untrackIfModelChanged(sessionId, round.requestedModel)
+      const returning = round.returning
+      void this.#cacheKeep
+        ?.prepareTrackedReturnMarker(sessionId)
+        .then((marker) => {
+          returning.sourceMarker = marker
+        })
     } catch {
       // CacheKeep bookkeeping must not interrupt the response.
     }
@@ -1027,7 +1046,12 @@ export class RefusalFallbackRoundEngine {
       const body = parse(sourceBodyText)
       if (
         body &&
-        this.#restoreReturnMarker(request.sessionId, body, request.cache)
+        this.#restoreReturnMarker(
+          request.sessionId,
+          body,
+          request.cache,
+          round.returning,
+        )
       )
         sourceBodyText = JSON.stringify(body)
     }
@@ -1051,7 +1075,7 @@ export class RefusalFallbackRoundEngine {
         : undefined,
       request.kind === 'round'
         ? () => {
-            if (isNewest() && request.session.returning === round.identity)
+            if (isNewest() && request.session.returning === round.returning)
               request.session.returning = undefined
           }
         : undefined,

@@ -90,7 +90,7 @@ test('ten persisted wide requests give up their original strings', async () => {
   }
 })
 
-test('startup removes only the expired record without a live claim', async () => {
+test('startup leaves an expired record alone when the host declines it', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cachekeep-expiry-'))
   let now = Date.now()
   const options = {
@@ -121,7 +121,9 @@ test('startup removes only the expired record without a live claim', async () =>
     await live.releaseClaims((key) => key === hash('fresh'))
     await scanning.load(now, () => undefined)
     expect((await readdir(scanning.directory)).sort()).toEqual(
-      ['claimed', 'fresh'].map((id) => `${hash(id)}.json.gz`).sort(),
+      ['unclaimed', 'claimed', 'fresh']
+        .map((id) => `${hash(id)}.json.gz`)
+        .sort(),
     )
   } finally {
     await manager.dispose()

@@ -68,6 +68,15 @@ export class KeptBody {
     return this.#text
   }
 
+  matches(text: string) {
+    if (this.#text !== undefined) return this.#text === text
+    return (
+      this.#sealed !== undefined &&
+      Buffer.byteLength(text) === this.bytes &&
+      KeptBody.hashText(text) === this.#hash
+    )
+  }
+
   beforeDrop(action?: (text: string) => void) {
     this.#beforeDrop = action
   }

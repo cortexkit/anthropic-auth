@@ -74,8 +74,8 @@ export async function openKeeper(
       loadStorage: async () => storage,
       onTargetChanged: (target) => lease.changed(target),
       onTargetRemoved: (_id, target) => lease.removed(target),
-      reserveWarm: (target) => lease.reserve(target),
-      settleWarm: (target) => lease.settle(target),
+      reserveWarm: (target, text) => lease.reserve(target, text),
+      settleWarm: (target, text) => lease.settle(target, text),
       fetchImpl,
     })
     const lease = adoptCacheKeepRestart(storageId, {

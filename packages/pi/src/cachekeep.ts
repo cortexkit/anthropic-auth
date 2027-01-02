@@ -101,11 +101,14 @@ export class PiCacheKeep {
         ? { ...target, oauthAccountIdentity: identity }
         : undefined
     }
-    const persistWarm = async (target: Readonly<CacheKeepTarget>) => {
+    const persistWarm = async (
+      target: Readonly<CacheKeepTarget>,
+      originalBodyText?: string,
+    ) => {
       const entry = persisted(target)
       const session = entry && this.sessions.get(entry.id)
       if (this.stopping || !session || !entry) return 'not-owner' as const
-      return session.store.reserveWarm(entry)
+      return session.store.reserveWarm(entry, originalBodyText)
     }
     this.manager = new CacheKeepManager({
       ...managerOptions,
@@ -127,9 +130,9 @@ export class PiCacheKeep {
         managerOptions.onTargetChanged?.(target)
       },
       reserveWarm: persistWarm,
-      settleWarm: (target) =>
+      settleWarm: (target, originalBodyText) =>
         this.manager.isCurrentTarget(target)
-          ? persistWarm(target)
+          ? persistWarm(target, originalBodyText)
           : Promise.resolve(false),
       onTargetRemoved: (id, target) => {
         this.restored.delete(id)
@@ -327,7 +330,8 @@ export class PiCacheKeep {
       sessionHash: true,
     })
     if (!(await cleanup.acquire())) return undefined
-    const locallyIdle = () =>
+    const canRemove = async () =>
+      (await cleanup.isCurrent()) &&
       !this.stopping &&
       ![...this.claims.keys()].some(
         (id) => createHash('sha256').update(id).digest('hex') === hash,
@@ -335,19 +339,11 @@ export class PiCacheKeep {
       ![...this.sessions.keys()].some(
         (id) => createHash('sha256').update(id).digest('hex') === hash,
       )
-    const canRemove = async () => (await cleanup.isCurrent()) && locallyIdle()
     if (!(await canRemove())) {
       await cleanup.releaseEventually()
       return undefined
     }
-    return Object.assign(() => cleanup.releaseEventually(), {
-      canRemove,
-      withCurrent: (action: () => Promise<void>) =>
-        cleanup.withCurrent(async (assertOwned) => {
-          await assertOwned()
-          if (locallyIdle()) await action()
-        }),
-    })
+    return Object.assign(() => cleanup.releaseEventually(), { canRemove })
   }
 
   private startCleanup() {

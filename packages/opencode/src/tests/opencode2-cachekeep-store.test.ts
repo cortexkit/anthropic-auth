@@ -171,18 +171,16 @@ test('restart writes coalesce the latest body and drain includes later tool step
   expect((await f.saved()).bodyText).toContain('later tool step')
 })
 
-test('a replacement restart store drains the old pending body before loading or writing', async () => {
+test('abandoning another restart writer does not discard the pending body', async () => {
   const f = await fixture()
-  f.store.changed(f.target)
-  const next = new CacheKeepStore({ storageId: 'store', root: f.root }, f.store)
-  const restored: string[] = []
-  await next.load(Date.now(), (entry) => {
-    restored.push(entry.bodyText)
-    return true
-  })
-  expect(restored).toEqual([await f.target.body.text()])
+  // An extra constructor argument must not link the stores' state.
+  const next: CacheKeepStore = Reflect.construct(CacheKeepStore, [
+    { storageId: 'store', root: f.root },
+    f.store,
+  ])
   const newest = '{"system":"Written by the newer store"}'
   next.changed({ ...f.target, body: new KeptBody(newest) })
+  f.store.abandonWrites()
   await next.drain()
   expect((await f.saved()).bodyText).toBe(newest)
 })
@@ -336,10 +334,7 @@ test('warm reservations bypass coalescing and cannot be overwritten by an older 
     prefixTokens: 1000,
     hasWarmed: true,
   })
-  const replacement = new CacheKeepStore(
-    { storageId: 'store', root: f.root },
-    f.store,
-  )
+  const replacement = new CacheKeepStore({ storageId: 'store', root: f.root })
   const counts: number[] = []
   await replacement.load(Date.now(), (entry) => {
     counts.push(entry.policyState!.warmsSinceLastRealRequest)

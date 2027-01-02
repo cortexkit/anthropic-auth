@@ -1305,44 +1305,30 @@ test('a save that is running when its session is released still lands', async ()
   }
 })
 
-test.each(['the same store', 'a successor that shares its maps'] as const)(
-  'a release keeps the text of a newer turn accepted by %s',
-  async (writer) => {
-    const { root, store, target } = await storeFixture()
-    const now = Date.now()
-    const text = '{"system":"newer"}'
-    const body = new KeptBody(text)
-    let current = store
-    try {
-      store.changed({ ...target, policyState: acceptedPolicy(now) })
-      await store.drain()
-      if (writer !== 'the same store')
-        current = new CacheKeepStore(
-          {
-            root,
-            storageId: 'test',
-            pluginVersion: 'test',
-            sessionClaims: true,
-          },
-          store,
-        )
-      const releasing = store.releaseClaims(() => true)
-      current.changed({
-        ...target,
-        body,
-        policyState: acceptedPolicy(now + 1),
-      })
-      await releasing
-      expect(heldBodies(current)).toContain(body)
-      await current.drain()
-      expect(await savedText(current)).toBe(text)
-      expect(current.isCommitted(session)).toBe(true)
-    } finally {
-      await current.releaseClaims(() => true)
-      await rm(root, { recursive: true, force: true })
-    }
-  },
-)
+test('a release keeps the text of a newer turn accepted by the same store', async () => {
+  const { root, store, target } = await storeFixture()
+  const now = Date.now()
+  const text = '{"system":"newer"}'
+  const body = new KeptBody(text)
+  try {
+    store.changed({ ...target, policyState: acceptedPolicy(now) })
+    await store.drain()
+    const releasing = store.releaseClaims(() => true)
+    store.changed({
+      ...target,
+      body,
+      policyState: acceptedPolicy(now + 1),
+    })
+    await releasing
+    expect(heldBodies(store)).toContain(body)
+    await store.drain()
+    expect(await savedText(store)).toBe(text)
+    expect(store.isCommitted(session)).toBe(true)
+  } finally {
+    await store.releaseClaims(() => true)
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 test('a release drops the text of a session that another process claimed', async () => {
   const { root, store, makeStore, target } = await storeFixture()

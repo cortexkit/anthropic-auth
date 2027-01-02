@@ -4363,8 +4363,8 @@ const anthropicAuthPlugin = async (
     },
     setIntervalImpl: runtimeTimers.setInterval,
     clearIntervalImpl: runtimeTimers.clearInterval,
-    reserveWarm: (target) => cacheKeepRestart.reserve(target),
-    settleWarm: (target) => cacheKeepRestart.settle(target),
+    reserveWarm: (target, text) => cacheKeepRestart.reserve(target, text),
+    settleWarm: (target, text) => cacheKeepRestart.settle(target, text),
     onTargetChanged: (target) => cacheKeepRestart.changed(target),
     onTargetRemoved: (_id, target) => cacheKeepRestart.removed(target),
     onTrackedSessionsChanged: async (sessions) => {

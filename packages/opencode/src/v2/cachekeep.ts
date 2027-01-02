@@ -120,8 +120,7 @@ interface CacheKeepLease {
   readonly send: (
     target: CacheKeepTarget,
     warm: Request,
-    deadline?: AbortSignal,
-    onResponseHeaders?: () => void,
+    warmAttempt: CacheKeepPrewarmAttempt,
   ) => Promise<Response>
   /** Sends this lease started; its disposal waits for them to settle. */
   readonly inflight: Set<Promise<unknown>>
@@ -260,8 +259,10 @@ function createSharedCacheKeep(
       manager.releaseTarget(id)
     },
   })
-  const reserveRestartWarm = (target: Readonly<CacheKeepTarget>) =>
-    persistence.reserveWarm(target)
+  const reserveRestartWarm = (
+    target: Readonly<CacheKeepTarget>,
+    originalBodyText?: string,
+  ) => persistence.reserveWarm(target, originalBodyText)
   const registry = new CacheKeepSessionRegistry({
     ...getCacheKeepRegistryDirectories('opencode', options.registryDirectory),
     now: options.now,
@@ -300,9 +301,9 @@ function createSharedCacheKeep(
     setTimeoutImpl: options.setTimeoutImpl,
     clearTimeoutImpl: options.clearTimeoutImpl,
     reserveWarm: reserveRestartWarm,
-    settleWarm: (target) =>
+    settleWarm: (target, originalBodyText) =>
       manager.isCurrentTarget(target)
-        ? reserveRestartWarm(target)
+        ? reserveRestartWarm(target, originalBodyText)
         : Promise.resolve(false),
     deferWarmReservation: true,
     responseTtlMs: (response) => warmResponseLifetimes.get(response),
@@ -358,8 +359,7 @@ function createSharedCacheKeep(
       const sending = entry.lease.send(
         entry.target,
         request as Request,
-        entry.attempt.signal,
-        entry.attempt.onResponseHeaders,
+        entry.attempt,
       )
       const settled = sending.then(
         () => {},
@@ -729,9 +729,9 @@ export function createNativeCacheKeep(
   const send = async (
     target: CacheKeepTarget,
     warm: Request,
-    deadline?: AbortSignal,
-    onResponseHeaders?: () => void,
+    warmAttempt: CacheKeepPrewarmAttempt,
   ) => {
+    const { signal: deadline, onResponseHeaders, reserveDispatch } = warmAttempt
     const signal = deadline
       ? AbortSignal.any([abort.signal, deadline])
       : abort.signal
@@ -938,17 +938,16 @@ export function createNativeCacheKeep(
         throw new CacheKeepPrewarmError('authorization', undefined)
       if (parent && !isCacheKeepSubagentsEnabled(dispatchStorage))
         throw new CacheKeepWarmRefusal('subagents-disabled')
-      const physical = await manager.reserveWarmDispatch(
-        target,
-        async () => {
-          await requireCatalogTrust()
-          signal.throwIfAborted()
-          source.assertBackgroundHandoff?.(provenance)
-          stage = 'send'
-          return (options.fetch ?? fetch)(request)
-        },
-        signal,
-      )
+      const dispatch = async () => {
+        await requireCatalogTrust()
+        signal.throwIfAborted()
+        source.assertBackgroundHandoff?.(provenance)
+        stage = 'send'
+        return (options.fetch ?? fetch)(request)
+      }
+      const physical = reserveDispatch
+        ? await reserveDispatch(dispatch, signal)
+        : await manager.reserveWarmDispatch(target, dispatch, signal)
       try {
         onResponseHeaders?.()
       } catch {}

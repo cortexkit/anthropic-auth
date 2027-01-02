@@ -200,12 +200,15 @@ export function adoptCacheKeepRestart(storageId: string, lease: Lease) {
       ? { ...target, oauthAccountIdentity: credential }
       : undefined
   }
-  const reserve = (target: Readonly<CacheKeepTarget>) => {
+  const reserve = (
+    target: Readonly<CacheKeepTarget>,
+    originalBodyText?: string,
+  ) => {
     const entry = persisted(target)
     if (!entry) return Promise.resolve(true)
     if (!active() || shared.owners.get(sessionHash(entry.id)) !== lease)
       return Promise.resolve(false)
-    return shared.store.reserveWarm(entry)
+    return shared.store.reserveWarm(entry, originalBodyText)
   }
 
   return {
@@ -247,9 +250,9 @@ export function adoptCacheKeepRestart(storageId: string, lease: Lease) {
       else shared.store.removed(id, true, acceptedAt)
     },
     reserve,
-    settle: (target: Readonly<CacheKeepTarget>) =>
+    settle: (target: Readonly<CacheKeepTarget>, originalBodyText?: string) =>
       lease.manager.isCurrentTarget(target)
-        ? reserve(target)
+        ? reserve(target, originalBodyText)
         : Promise.resolve(false),
     async stagger(target: Readonly<CacheKeepTarget>, signal?: AbortSignal) {
       if (!shared.restored.delete(sessionHash(target.id))) return

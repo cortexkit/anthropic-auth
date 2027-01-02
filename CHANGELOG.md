@@ -5,6 +5,7 @@ This repo is a CortexKit-maintained Anthropic auth monorepo for OpenCode and Pi.
 ## Unreleased
 
 - OpenCode and Pi use less memory between messages, including while keeping idle chats warm.
+- Keeping large chats warm does less work when replies arrive or the saved request is compressed.
 
 ## 2.34.1
 

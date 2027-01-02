@@ -643,9 +643,8 @@ function sanitizedBody(text: string): string {
 
 async function encodeRecord(
   fields: Omit<SavedCacheKeepTarget, 'bodyText'>,
-  body: KeptBody,
+  text: string,
 ) {
-  const text = await body.text()
   const bodyText = sanitizedBody(await withoutFallbackCredit(text))
   const exact = bodyText === text
   const { v, pluginVersion, id, ...rest } = fields
@@ -841,36 +840,20 @@ export class CacheKeepStore {
   private readonly pending = new Map<string, StoredTarget>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly lastWrite = new Map<string, number>()
-  private readonly latest: Map<string, StoredTarget>
-  private readonly committed: Map<string, StoredTarget>
-  private readonly pendingRealClaims: Map<string, RealClaimIntent>
-  private switchingWriter: boolean
+  private readonly latest = new Map<string, StoredTarget>()
+  private readonly committed = new Map<string, StoredTarget>()
+  private readonly pendingRealClaims = new Map<string, RealClaimIntent>()
   private claimReleases = 0
   /** Aborted when a host gives up on the writes that began under it. */
   private writes = new AbortController()
 
-  constructor(
-    private readonly options: CacheKeepStoreOptions,
-    previous?: CacheKeepStore,
-  ) {
+  constructor(private readonly options: CacheKeepStoreOptions) {
     this.directory = cacheKeepStoreDirectory(
       options.storageId,
       options.root,
       options.host,
     )
-    if (options.sessionClaims) this.claims = previous?.claims ?? new Map()
-    this.latest = previous?.latest ?? new Map()
-    this.committed = previous?.committed ?? new Map()
-    this.pendingRealClaims = previous?.pendingRealClaims ?? new Map()
-    // Capture pending writes before the shared entry switches writers. New
-    // writes and loads wait for them, so an old write cannot land last.
-    const drainingPrevious = previous?.drain()
-    this.switchingWriter = !!drainingPrevious
-    this.chain = drainingPrevious
-      ? drainingPrevious.finally(() => {
-          this.switchingWriter = false
-        })
-      : Promise.resolve()
+    if (options.sessionClaims) this.claims = new Map()
   }
 
   get isMemoryOnly() {
@@ -1071,10 +1054,9 @@ export class CacheKeepStore {
     const key = hash(id)
     const item = this.retainedClaim(key)
     if (!item?.retained && !acquire) return
-    // The old writer or an overlapping last-lease release can still drop this
-    // token. Queue a fresh acquisition behind that release before persisting.
+    // An overlapping last-lease release can still drop this token. Queue a
+    // fresh acquisition behind that release before persisting.
     if (
-      !this.switchingWriter &&
       this.claimReleases === 0 &&
       item?.retained &&
       !item.restoreOnly &&
@@ -1431,19 +1413,6 @@ export class CacheKeepStore {
           const expired = entry.cacheExpiresAt <= now
           reason = undefined
           if (!(await permitted())) continue
-          // A startup scan has a temporary claim, not a live warming target.
-          // It may retire a validated, expired record even if the host would
-          // decline to adopt it for an unrelated reason.
-          if (
-            firstLoad &&
-            directory === this.directory &&
-            ownRelease &&
-            expired &&
-            entry.cacheExpiresAt <= clock()
-          ) {
-            reason = 'expired'
-            throw new Error('Expired restart file')
-          }
           let deleted = false
           try {
             if (this.claims)
@@ -1712,6 +1681,7 @@ export class CacheKeepStore {
    */
   async reserveWarm(
     target: Readonly<CacheKeepTarget>,
+    originalBodyText?: string,
   ): Promise<CacheKeepWarmReservation> {
     if (target.body.hasFallbackCredit) return 'ownership-unverified'
     if (this.disabled) return this.memoryOnly || 'ownership-unverified'
@@ -1728,7 +1698,13 @@ export class CacheKeepStore {
     this.chain = this.chain
       .then(async () => {
         if (signal.aborted || !(await this.directoryReady())) return
-        result = await this.persist(entry, authority, signal, true)
+        result = await this.persist(
+          entry,
+          authority,
+          signal,
+          true,
+          originalBodyText,
+        )
       })
       .catch(() => {
         if (!signal.aborted) this.writeFailed()
@@ -1750,6 +1726,7 @@ export class CacheKeepStore {
     authority: WriteAuthority,
     signal: AbortSignal,
     reopen = false,
+    originalBodyText?: string,
   ): Promise<CacheKeepWarmReservation> {
     const { id } = entry
     const { intent, external } = authority
@@ -1781,7 +1758,13 @@ export class CacheKeepStore {
       return 'not-owner'
     }
     const write = async (assertOwned?: () => Promise<void>) => {
-      if (!(await this.writeEntry(entry, assertOwned, canPublish))) return false
+      const written = await this.writeEntry(
+        entry,
+        assertOwned,
+        canPublish,
+        originalBodyText,
+      )
+      if (!written) return false
       this.committed.set(id, entry)
       return true
     }
@@ -1819,13 +1802,17 @@ export class CacheKeepStore {
     entry: StoredTarget,
     assertOwned?: () => Promise<void>,
     stillLatest?: () => boolean,
+    originalBodyText?: string,
   ) {
     const { body, bodyHash: _, ...fields } = entry
     if (!body) return false
     const path = join(this.directory, `${hash(entry.id)}.json.gz`)
     const temp = `${path}.${randomUUID()}.tmp`
     try {
-      const { compressed, exact } = await encodeRecord(fields, body)
+      const { compressed, exact } = await encodeRecord(
+        fields,
+        originalBodyText ?? (await body.text()),
+      )
       const bytes = await compressed
       if (stillLatest && !stillLatest()) return false
       if (!(await createWindowsOwnerOnly(temp, bytes, this.options.ownerOnly)))

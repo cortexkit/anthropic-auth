@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -147,7 +147,7 @@ test.each(
       ] as const,
   ),
 )(
-  'the %s return restores the ordinary kept prefix marker without replacing the tail marker (%s)',
+  'the %s return handles the kept prefix without replacing the tail marker (%s)',
   async (end, representation) => {
     let now = 1
     const cache = { ...binding, accountIdentity: 'original' }
@@ -161,6 +161,8 @@ test.each(
     const cacheKeep = new CacheKeepManager({
       loadStorage: async () => storage,
       now: () => now,
+      // Give the live-text cases time to flush thinking without sealing the body.
+      onTargetChanged: () => {},
     })
     const directory = await mkdtemp(join(tmpdir(), 'refusal-return-'))
     const thinkingStore = new RecoveryThinkingStore({ directory })
@@ -190,10 +192,9 @@ test.each(
       ).toBe(true)
       const kept = cacheKeep.trackedRequest('s')!.body
       if (representation === 'sealed') {
-        const fromText = cacheKeep.trackedReturnMarker('s')
         await kept.seal()
         expect(kept.unsealedText()).toBeUndefined()
-        expect(cacheKeep.trackedReturnMarker('s')).toEqual(fromText)
+        expect(cacheKeep.trackedReturnMarker('s')).toBeUndefined()
       }
       const extended = {
         oauth: route,
@@ -244,7 +245,7 @@ test.each(
         } as const
         returned = restarted.plan(afterRestart)
         expectedMessages = [
-          first,
+          representation === 'sealed' ? prompt : first,
           assistant(mixed ? sourceThought : targetThought),
           tail,
         ]
@@ -254,7 +255,17 @@ test.each(
           )
         expect(restarted.events).toEqual([])
       } else {
+        const prepare = spyOn(cacheKeep, 'prepareTrackedReturnMarker')
+        const read = spyOn(kept, 'text')
         begin('retry', plan(extended))
+        expect(read).toHaveBeenCalledTimes(1)
+        if (end === 'idle' && representation === 'sealed') {
+          now += 300_001
+          expect(plan(extended)).not.toHaveProperty('sourceCacheMarkerRestored')
+        }
+        await prepare.mock.results[0]?.value
+        read.mockRestore()
+        prepare.mockRestore()
         const interrupted = end.startsWith('interrupted return')
         if (end === 'count') {
           for (let step = 0; step < 9; step++)
@@ -284,8 +295,10 @@ test.each(
       }
       expect(returned).toMatchObject({
         kind: 'source',
-        sourceCacheMarkerRestored: true,
       })
+      if (end.startsWith('restart') && representation === 'sealed')
+        expect(returned).not.toHaveProperty('sourceCacheMarkerRestored')
+      else expect(returned).toHaveProperty('sourceCacheMarkerRestored', true)
       expect(JSON.parse(returned.bodyText).messages).toEqual(expectedMessages)
     } finally {
       cacheKeep.stop()
