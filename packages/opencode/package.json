@@ -1,6 +1,6 @@
 {
   "name": "@cortexkit/opencode-anthropic-auth",
-  "version": "2.34.0",
+  "version": "2.34.1",
   "type": "module",
   "repository": {
     "type": "git",
@@ -78,7 +78,7 @@
   },
   "dependencies": {
     "@clack/prompts": "^1.9.0",
-    "@cortexkit/anthropic-auth-core": "2.34.0",
+    "@cortexkit/anthropic-auth-core": "2.34.1",
     "@cortexkit/claustrum-client": "0.29.1",
     "@cortexkit/private-files": "0.2.2",
     "@cortexkit/subc-client": "^0.30.0",
